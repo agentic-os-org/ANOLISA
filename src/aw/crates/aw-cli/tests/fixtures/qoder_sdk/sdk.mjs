@@ -51,7 +51,9 @@ export function query({ options }) {
       const denied = await emit("PreToolUse");
       if (!denied) {
         writeFileSync("executed", "yes");
-        if (process.env.QODER_FAILURE) await emit("PostToolUseFailure", { error: "tool failed", is_interrupt: false });
+        if (process.env.QODER_FAILURE) await emit("PostToolUseFailure", {
+          error: process.env.QODER_FAILURE_TEXT ?? "tool failed", is_interrupt: false,
+        });
         else await emit("PostToolUse", { tool_response: "native result" });
       }
       this.recordInboundSessionMessage({ type: "user", message: { content: [

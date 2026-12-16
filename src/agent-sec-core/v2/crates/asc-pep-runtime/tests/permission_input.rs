@@ -1327,7 +1327,12 @@ fn task_policy_runtime_allows_narrow_case_one_launch() {
         .evaluate(&prepared.request, 100)
         .unwrap();
     assert_eq!(denied.verdict, DecisionVerdict::Deny);
-    assert!(denied.reason.contains(&launch.cwd));
+    assert_eq!(
+        denied.reason,
+        "Policy explicitly forbids file.read for the working directory."
+    );
+    assert!(!denied.reason.contains(&launch.cwd));
+    assert!(denied.effective_permissions.is_none());
     if std::env::var_os("ASC_SANDBOX_INTEGRATION").is_some() {
         assert!(
             helper.is_some(),

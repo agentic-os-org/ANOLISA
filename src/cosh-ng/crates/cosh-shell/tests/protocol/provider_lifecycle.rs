@@ -2352,6 +2352,17 @@ impl SharedDriverProvider {
         }
     }
 
+    fn terminal_script(self, mode: CoshApprovalMode, name: &str, body: &str) -> PathBuf {
+        // Keep stdin open until the driver has sent both lines for make_request's nonempty prompt.
+        let prelude = match self {
+            Self::Claude | Self::Qwen if mode.uses_control_protocol() => {
+                "IFS= read -r initialize || exit 1\nIFS= read -r user_message || exit 1\n"
+            }
+            _ => "",
+        };
+        mock_provider_script(name, &format!("{prelude}{body}"))
+    }
+
     fn start(self, program: &Path, mode: CoshApprovalMode, request_id: &str) -> AgentRunHandle {
         match self {
             Self::Claude => {
@@ -2430,7 +2441,8 @@ fn assert_single_terminal(events: &[AgentEvent], expected: ExpectedTerminal, con
 fn provider_drivers_emit_one_completed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-completed-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","is_error":false,"result":"done"}'"#,
@@ -2447,7 +2459,8 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","
 fn provider_drivers_emit_one_failed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-failed-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"error","session_id":"sess-shared","is_error":true,"errors":["provider failed"]}'"#,
@@ -2464,7 +2477,8 @@ printf '%s\n' '{"type":"result","subtype":"error","session_id":"sess-shared","is
 fn provider_drivers_nonzero_exit_emits_one_failed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-nonzero-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","is_error":false,"result":"must be replaced"}'

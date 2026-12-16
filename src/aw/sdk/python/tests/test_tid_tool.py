@@ -1,14 +1,21 @@
 """Exercise tool admission through the public SDK Task and a shared ABI mapping."""
 
 import asyncio
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 import json
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from aw_sdk import AwError, Instance, Task
 from aw_sdk.scope_watch import ScopeWatch
+from aw_sdk.session_carrier import SessionCarrier, SessionIdentity
 from tid_carrier_fixture import CarrierCase
+
+
+class Lines:
+    async def __aiter__(self) -> AsyncIterator[str]:
+        yield "line"
 
 
 class ToolTests(CarrierCase):
@@ -47,6 +54,82 @@ class ToolTests(CarrierCase):
 
     def run_a(self, function, *args, **kwargs):
         return self.carrier.run_tool(self.tasks["a"], "a", "epoch-a", function, *args, **kwargs)
+
+    def test_direct_identity_on_a_runtime_owned_thread(self):
+        self.registry.unlink()
+        marks = {}
+        outer = SessionIdentity("root", "B/测试", "first")
+        inner = outer._replace(session_epoch="second")
+
+        def publish(identity):
+            marks[threading.get_native_id()] = identity
+            return True
+
+        def check(expected):
+            self.assertEqual(marks[threading.get_native_id()], expected)
+
+        carrier = SessionCarrier(publish)
+        task = self.tasks["a"]
+
+        def tool():
+            check(outer)
+            carrier.run_tool_sync(task, inner.session_id, inner.session_epoch, check, inner)
+            check(outer)
+            raise LookupError("tool failed")
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            job = worker.submit(carrier.run_tool_sync, task, outer.session_id, outer.session_epoch, tool)
+            with self.assertRaisesRegex(LookupError, "tool failed"):
+                job.result(timeout=5)
+            worker.submit(check, None).result(timeout=5)
+        self.assertNotIn(threading.get_native_id(), marks)
+
+    def test_direct_tools_reject_deferred_work_before_entry(self):
+        writes = []
+        carrier = SessionCarrier(writes.append)
+
+        async def suspended():
+            try:
+                await asyncio.sleep(0)
+            finally:
+                self.fail("tool entered")
+
+        def lazy():
+            yield 1
+
+        for function in (suspended, lazy):
+            with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
+                carrier.run_tool_sync(self.tasks["a"], "a", "first", function)
+        self.assertEqual(writes, [])
+
+    def test_direct_async_iterable_rejection_restores_marker(self) -> None:
+        publish = Mock(return_value=True)
+        carrier = SessionCarrier(publish)
+        with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
+            carrier.run_tool_sync(self.tasks["a"], "a", "first", Lines)
+        self.assertEqual(
+            publish.call_args_list,
+            [call(SessionIdentity("root", "a", "first")), call(None)],
+        )
+
+    def test_direct_identity_requires_acknowledgement_and_a_successful_write(self):
+        writes = []
+        carrier = SessionCarrier(writes.append)
+        with self.assertRaisesRegex(AwError, "tid_carrier_session_unacknowledged"):
+            carrier.run_tool_sync(None, "B", "b1", self.fail)
+        with self.assertRaisesRegex(AwError, "tid_carrier_binding_mismatch"):
+            carrier.run_tool_sync(self.tasks["a"], "B", " ", self.fail)
+        self.assertEqual(writes, [])
+        with self.assertRaisesRegex(AwError, "tid_carrier_publication_failed"):
+            carrier.run_tool_sync(self.tasks["a"], "B", "b1", self.fail)
+        self.assertEqual(writes, [SessionIdentity("root", "B", "b1")])
+
+    def test_direct_restore_failure_stops_reuse(self):
+        carrier = SessionCarrier(lambda marker: marker is not None)
+        with self.assertRaisesRegex(AwError, "tid_carrier_publication_failed"):
+            carrier.run_tool_sync(self.tasks["a"], "a", "first", lambda: 1)
+        with self.assertRaisesRegex(AwError, "tid_carrier_publication_failed"):
+            carrier.run_tool_sync(self.tasks["a"], "a", "second", self.fail)
 
     def test_sync_nesting_exceptions_and_argument_names(self):
         def nested(*, task, session_id):
@@ -152,7 +235,13 @@ class ToolTests(CarrierCase):
         async def coroutine():
             self.fail()
 
-        for function in (stream, async_stream, lambda: stream(), lambda: coroutine()):
+        for function in (
+            stream,
+            async_stream,
+            Lines,
+            lambda: stream(),
+            lambda: coroutine(),
+        ):
             with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
                 self.run_a(function)
 

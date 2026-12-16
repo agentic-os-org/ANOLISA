@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -7,9 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, GuardedRollbackRejectionCodeV2, RecoveryPreview,
-    Request, Response, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
-    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
+    decode_payload, encode_frame, ErrorCode, GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2,
+    GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response, StatusReport,
+    WorkspaceGenerationTokenV2, WorkspaceInfo, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
 struct SocketDir(PathBuf);
@@ -163,6 +164,7 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
     for (code, expected) in [
         (ErrorCode::CwdOccupied, "known_no_effect"),
         (ErrorCode::DiskSpaceInsufficient, "known_no_effect"),
+        (ErrorCode::InvalidPath, "known_no_effect"),
         (ErrorCode::InternalError, "unknown"),
     ] {
         let code_name = format!("{code:?}");
@@ -275,6 +277,95 @@ fn rollback_guarded_checks_protocol_and_uses_operation_evidence() {
     assert!(!output.status.success());
     assert_eq!(body["status"], "known_no_effect");
     assert_eq!(body["code"], "DiffMismatch");
+
+    let uid = std::fs::metadata(&socket_dir.0).unwrap().uid();
+    let sample_evidence = |outcome: GuardedRollbackOutcomeV2| GuardedRollbackEvidenceV2 {
+        ws_id: "ws-abc123".into(),
+        registered_path: "/workspace".into(),
+        expected_generation: WorkspaceGenerationTokenV2::from_bytes([7; 32]),
+        target_snapshot_id: "s1".into(),
+        expected_diff_digest: [8; 32],
+        operation_id: "op-123".into(),
+        operation_digest: [9; 32],
+        caller_uid: uid,
+        outcome,
+    };
+
+    let mut wrong_op = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "unverified peer diagnostic".into(),
+    });
+    wrong_op.operation_id = "op-other".into();
+
+    let mut wrong_path = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong path diagnostic".into(),
+    });
+    wrong_path.registered_path = "/other-workspace".into();
+
+    let mut wrong_snapshot = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong snapshot diagnostic".into(),
+    });
+    wrong_snapshot.target_snapshot_id = "s2".into();
+
+    let contradictory_outcome = sample_evidence(GuardedRollbackOutcomeV2::Succeeded {
+        resulting_generation: WorkspaceGenerationTokenV2::from_bytes([10; 32]),
+    });
+
+    let guarded_exec = [
+        "rollback",
+        "--guarded",
+        "--json",
+        "-w",
+        "/workspace",
+        "-s",
+        "s1",
+    ];
+    for invalid_uncertain in [wrong_op, wrong_path, wrong_snapshot, contradictory_outcome] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: invalid_uncertain,
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UnexpectedResponse");
+    }
+
+    for (outcome, expected_msg) in [
+        (
+            GuardedRollbackOutcomeV2::Started,
+            "daemon could not confirm the rollback outcome",
+        ),
+        (
+            GuardedRollbackOutcomeV2::Unknown {
+                reason: "durable index save failed after switch".into(),
+            },
+            "durable index save failed after switch",
+        ),
+    ] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: sample_evidence(outcome),
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UncertainOutcome");
+        assert_eq!(body["message"], expected_msg);
+    }
 
     let output = run_cli_with_input(
         &socket_dir,

@@ -208,7 +208,7 @@ skillfs mount --config /path/to/skillfs-mount.toml
 视图位于 `/mnt/skillfs/skills`，discovery 输出挂载后的路径。
 继续使用目录名作为 skill 标识，不实现 OpenClaw 的 frontmatter 名称优先级规则。
 
-文件只接受 `mountpoint` 和 `sources`。至少指定一个源，所有路径必须为绝对路径，
+配置 `mountpoint` 并至少指定一个源或插件包。所有路径必须为绝对路径，
 不展开 `~` 或环境变量。源必须存在且可读；规范化后相同的源去重，保留原顺序。
 源与挂载点不能相互包含。无法解析的 skill 或合并后超过现有数量上限会导致启动失败。
 
@@ -222,7 +222,7 @@ view 的 skill 保持原有分组。
 
 挂载配置不能与位置参数或 security、activation、installation、layout 参数混用。
 允许的可选参数为 `--foreground`、`--managed`、`--allow-other`、`--read-only`、
-`--verbose` 和 `--log-file`。不含 `sources` 或 `mountpoint` 的文件继续支持原有
+`--verbose` 和 `--log-file`。不含 `sources`、`packages` 或 `mountpoint` 的文件继续支持原有
 位置参数用法 `mount SOURCE MOUNTPOINT --config security.toml`。
 
 要让此挂载跨 launcher 重启继续运行，可在同一 TOML 文件上使用 `--managed`：
@@ -256,6 +256,61 @@ skillfs stop /mnt/skillfs &&
 回退时，managed mount 使用 `skillfs stop /mnt/skillfs` 停止，foreground mount
 使用 `fusermount3 -u /mnt/skillfs` 卸载，再使用原有单源命令。
 
+### 挂载 Agent Plugins 包（Experimental）
+
+使用支持 `[[packages]]` 的构建，可以为客户端保留完整的 Agent Plugins 1.0.0
+目录结构。已发布版本截至 v0.6.1 尚无此挂载选项。将以下配置保存为
+`mount.toml`，将路径替换成实际挂载点和包含 `plugin.json` 的包目录。
+
+```toml
+mountpoint = "/mnt/skillfs"
+
+[[packages]]
+root = "/srv/plugins/reports"
+id = "reports"
+```
+
+```bash
+skillfs validate --package /srv/plugins/reports
+skillfs mount --config mount.toml --managed
+ls /mnt/skillfs/plugins/reports
+skillfs stop /mnt/skillfs
+```
+
+只读目录保留原始清单、有效 Skill 和资源。`SKILL.md` 沿用现有读时转换。
+包根下的点前缀条目和扩展目录默认隐藏。顶层校验通过的 `mcp.json` 按原文呈现，
+其中可能包含已跳过的服务。请先查看诊断，再通过客户端启用服务。
+SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。更新同一 Skill 目录内的文件后，
+重新打开文件即可读取最新内容。已打开的句柄保留打开时的转换结果。
+替换 Skill 目录或更改目录链接的目标后，SkillFS 会在插件包和扁平投影中同时隐藏该 Skill。
+请重新挂载以加载新目录。挂载期间，每个已接受的 Skill 占用一个目录句柄。
+如果启动时提示 `Too many open files`，请提高进程的文件描述符上限或减少挂载的插件包。
+
+Skill 目录链接的目标必须位于包内。指向 `skills` 目录本身或其任一上级目录
+（包括包根）的链接会被跳过。其他 Skill 仍可用。挂载前，请从 `project`
+移除被跳过的名称，或修正链接。
+
+重复添加 `[[packages]]` 可挂载多个包。`id` 默认取清单名称，须为唯一的单个路径段。
+各包根、来源和挂载点之间不得重叠。避免硬链接和绑定挂载别名。
+混合挂载时在首个包之前添加 `sources`。仅传统来源提供视图配置和安装收件箱。
+纯包挂载为只读。该模式不支持原地挂载和 Skill 激活。
+
+如果 Agent 只读取扁平 Skill 目录，且包内有 `skills/summarize`，请在上述
+`[[packages]]` 条目中添加一行。
+
+```toml
+project = ["summarize"]
+```
+
+运行 `skillfs explain --config mount.toml --skill summarize`，核对包 ID、
+声明的版本（如有）和根目录。挂载后读取 `/mnt/skillfs/skills/summarize/SKILL.md`，
+即可获得与包视图相同的转换结果。访问指向 Skill 目录外的链接时，请使用包视图。
+省略 `project` 时，所有包内 Skill 仅在包视图中可用。
+
+请填写精确的 Skill 目录名。名称无效、重复、与传统 Skill 或其他投影冲突，
+或使用保留名称 `skill-discover`，都会导致启动失败。移除冲突项后重新挂载。
+投影沿用现有视图配置，只读并保留名称直至重新挂载，安装收件箱也会保留该名称。
+
 ## CLI 工具
 
 ### explain
@@ -280,8 +335,8 @@ JSON 对象。日志默认写入 stderr，显式指定 `--log-file` 时写入对
 也不会启动 supervisor、watcher 或 FUSE session。显式请求的日志文件仍遵循现有的
 创建/追加规则。诊断结束后无需执行 stop 或回退操作。
 
-处理顺序固定为：解析配置，验证并规范化**全部**来源，按来源顺序加载 skills，最后读取
-首个规范化来源的 `skillfs-views.toml`。阻断错误会停止后续阶段，例如后续来源验证
+诊断依次解析配置、验证并规范化**全部**来源、按来源顺序加载 skills、应用包投影，
+最后读取首个规范化来源的 `skillfs-views.toml`。阻断错误会停止后续阶段，例如后续来源验证
 失败时，不会报告之前来源的 skill 加载证据。筛选在诊断后进行，不能隐藏其他 skill
 的阻断错误。同名 skill 整体选用较早来源；被遮蔽的损坏副本保持现有的非阻断处理，
 扫描深度和加载上限不变，规范化后相同的来源去重。完整报告按名称排序 skills，按来源
@@ -300,13 +355,17 @@ stdout 可写。
 | --- | --- |
 | `schema_version`、`target`、`status` | `1`、`"configuration"`，以及 `"complete"` 或 `"incomplete"` |
 | `config_path`、`mountpoint`、`sources` | 输入配置路径、规范化挂载点（或 `null`），以及已确认的 canonical 来源顺序 |
-| `phase`、`blocker` | 不完整报告中提供：`config`、`source_validation`、`source_loading` 或 `views_loading`，以及带上下文的错误 |
+| `phase`、`blocker` | 不完整报告中提供：`config`、`source_validation`、`source_loading`、`package_loading` 或 `views_loading`，以及带上下文的错误 |
 | `requested_skill`、`selection_status` | 请求的精确名称（或 `null`）；状态为 `all`、`discovered`、`not_discovered` 或 `unknown` |
 | `views` | 首个来源的 views `path`、`status`，以及有效默认 view 名称（或 `null`） |
 | `skills` | 已确认的胜出副本，仅在全部诊断工作结束后筛选 |
 | `skills[].selected`、`skills[].shadowed` | 副本的 canonical `source`、`SKILL.md` `path`、`parse_status`、`parse_message` 和 `enabled` 元数据 |
 | `skills[].effective_default`、`default_reason` | 布尔成员关系或 `"unknown"`，以及下表中的原因 |
 | `skills[].configured_views`、`secondary_views` | 按配置顺序排列的全部 configured/secondary view 名称；未知时为 `null` |
+
+投影的 `selected.source` 是包根目录的规范路径。配置报告和支持的运行报告都包含
+`selected.package_id` 及清单中声明的 `selected.version`（如有）。
+仅在包视图中可用的 Skill 没有扁平视图选中记录。
 
 选中副本的 parse status 为 `ok` 或 `degraded`。遮蔽副本还可能是 `error` 或
 `unloadable`；无法加载的副本使用 `enabled: null`。Parse message 为字符串或 `null`。
@@ -473,6 +532,10 @@ skillfs validate --package /path/to/package --format json
 该命令校验 Agent Plugins 1.0 manifest，发现有效的 skill 和 MCP server 配置，并输出诊断。
 校验过程离线运行，包文件保持原样。MCP 校验仅检查配置，不启动 server 或连接端点。
 
+stdio 服务的 `env` 键名不能为空，也不能包含 `=` 或 NUL。SkillFS 保留
+`PLUGIN_ROOT` 和 `PLUGIN_DATA`。如果键名违反这些规则，SkillFS 会跳过该服务，
+并在 `diagnostics` 中指出对应的键。
+
 每个 `plugin.json`、`mcp.json` 和 `SKILL.md` 文件的大小上限均为 1 MiB。
 离线校验以虚拟数据目录为根检查 `${PLUGIN_DATA}` 路径，实际数据目录的路径边界由
 MCP 消费端在运行时校验。此实验功能使用 `serde_yaml` 读取 skill frontmatter，
@@ -481,6 +544,84 @@ MCP 消费端在运行时校验。此实验功能使用 `serde_yaml` 读取 skil
 退出码 0 表示包根目录和 manifest 通过校验。报告仍可能包含警告、禁用的组件或跳过的
 skill 和 server。退出码 1 表示包被拒绝。指定 `--format json` 后，两种结果都会输出
 包含 `accepted` 和 `diagnostics` 的报告。
+
+### 从 Shell 运行插件工具（实验功能）
+
+只有 Shell 能力的 Agent 也可以用命令调用可信的本地 stdio 服务。此功能需要 Linux、
+FUSE 3、Bash、支持 `skillfs tools` 的构建，以及单独安装在 `PATH` 中的
+[mcpfs-fusefs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c)。
+请只使用可信的插件包和服务。选定服务后，服务代码会以你的账号运行并继承环境变量，
+与 Skill 激活相互独立。启动前先检查 `mcp.json` 中的配置和服务依赖。
+
+每个服务使用一个独立的空目录作为挂载点。每个已安装的插件包使用一个持久数据目录。
+两个目录都放在包外，路径互不包含。SkillFS 会按需创建数据目录并将其设为
+`PLUGIN_DATA`，将解析后的包路径设为 `PLUGIN_ROOT` 和默认工作目录。
+单个服务启动失败时，其他工具挂载仍可使用。
+
+#### 使用 Agentlas-OS 查找本地插件
+
+使用 [Agentlas-OS](https://github.com/agentlas-ai/Agentlas-OS/tree/914bc10a24909cef8ccf5097e4860855c218dddd)
+包读取 Skill 并查找本地插件。本例使用 [SkillFS 开发构建](https://github.com/agentic-os-org/ANOLISA/tree/ef1983d49fa28f1fb185efd5ed8c7283819383b7/src/skillfs)。
+准备 Python 3.9 或更高版本、curl、tar、sha256sum 和两个 Bash 终端。
+两个挂载点都必须允许执行文件。
+
+在第一个终端下载约 145 MiB 的归档。校验 SHA-256 后再解压。
+
+```bash
+work=$(mktemp -d "$HOME/agentlas.XXXXXXXX") && cd "$work"
+rev=914bc10a24909cef8ccf5097e4860855c218dddd
+digest=3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547
+mkdir source view mcp
+curl -fsSL "https://codeload.github.com/agentlas-ai/Agentlas-OS/tar.gz/$rev" -o plugin.tar.gz &&
+  printf '%s  plugin.tar.gz\n' "$digest" | sha256sum -c - &&
+  tar -xzf plugin.tar.gz --strip-components=1 -C source
+skillfs validate --package source
+```
+
+确认报告中包含 `agentlas` 和 `hephaestus-network`。挂载插件包，将
+`agentlas` 显示在扁平视图中。
+
+```bash
+cat > mount.toml <<TOML
+mountpoint = "$PWD/view"
+[[packages]]
+root = "$PWD/source"
+project = ["agentlas"]
+TOML
+skillfs mount --config mount.toml --managed
+head view/skills/agentlas/SKILL.md
+cat view/plugins/hephaestus/mcp.json
+```
+
+Skill 文件头中应有 `name: agentlas`。确认 `hephaestus-network` 运行
+`./bin/hephaestus mcp serve`。在前台启动服务，保持此终端打开。
+
+```bash
+printf 'cd %q\n' "$PWD"
+skillfs tools "$PWD/view/plugins/hephaestus" hephaestus-network "$PWD/mcp" \
+  --data-dir "$PWD/data"
+```
+
+在第二个终端执行第一个终端打印的 `cd` 命令。等到 `mcp/tools` 目录出现后，
+列出工具并在本地搜索 `hephaestus`。
+
+```bash
+ls mcp/tools
+mcp/tools/agentlas_resolve_plugins --help
+printf '%s\n' '{"need":"hephaestus","use_hub":false}' | mcp/tools/agentlas_resolve_plugins
+```
+
+仅安装此插件时，JSON 结果中 `local.count` 为 `1`，`hub.status` 为 `skipped`。
+先卸载工具，再停止插件包挂载。
+
+```bash
+fusermount3 -u -- "$PWD/mcp"
+skillfs stop "$PWD/view"
+```
+
+查看帮助只读取工具说明，不会触发调用。工具将结果输出到 stdout，出错时返回非零退出码。
+后端还可能在 `tools/` 同级提供 `resources/` 和 `skills/`，这些文件不参与 SkillFS 的
+发现和激活。卸载后前台会话结束。重新启动可刷新工具目录。
 
 ### list 和 classify
 
@@ -495,9 +636,15 @@ skillfs classify /path/to/skills --dry-run
 `skillfs-views.toml`；前 N 个 skills 进入 default view，其余进入 secondary view。
 
 选择默认视图中的技能时，可使用 `skillfs-mount` 技能附带的
-`skill_usage_from_session_logs.py` 分析 OpenClaw 日志。报告会统计
-`skills/triage/SKILL.md` 这样的技能路径引用，不会把
-`docs/soft-skills/communication/README.md` 这样的普通项目文件计为技能调用。
+`skill_usage_from_session_logs.py` 分析 OpenClaw 日志。当前源码中的脚本会统计
+`cat skills/triage/SKILL.md` 等 shell 命令中的技能引用，以及通过原生 `read`
+读取 `skills/<name>/SKILL.md` 的请求。脚本优先使用 `path`，缺少该字段时使用
+`file_path`。读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
+报告按请求估算使用量，即使读取最终失败也会计数。v0.6.1 随附的脚本只检查 shell 命令。
+
+对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
+次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
+`--all-tools` 增加的工具列表也单独按此规则展示。
 
 ## Views 与 Discovery
 
@@ -749,7 +896,8 @@ cp src/skillfs/crates/skillfs-core/assets/ubuntu-alinux.yaml \
   只有 substitution 自身的 mode 命中当前输入时才优先，否则命中的 protection 仍会
   保留整个 span。
 - 多对一的正向映射必须显式解决反向歧义：将一条标为 `bidirectional`（规范反向），
-  其余标为 `ubuntu_to_alinux_only`。在反向目标上冲突的 `bidirectional` 会被拒绝。
+  其余标为 `ubuntu_to_alinux_only`。无论 `target_os` 取何值，SkillFS 都会在启动时
+  检查两个方向的有效映射。每个方向上，同一源模式只能有一条有效映射。
 
 启用后，缺失或不可读的外部 `rules_path`、留空的 `rules_path`、YAML 格式错误、缺失或
 非法的 `direction`/`auto_apply` 值、非法的 `match` 值、重复或冲突的模式，或
@@ -847,6 +995,10 @@ control plane 是 opt-in 且需认证的。endpoint 按优先级解析：
 1. CLI `--control-socket <PATH>`
 2. 配置文件 `[control_socket].path`
 3. 默认的每用户 endpoint `/run/user/<uid>/skillfs/control.sock`
+
+请为控制套接字指定专用目录。绑定前，SkillFS 以 `0700` 权限创建缺失的目录。
+如果父目录已存在，SkillFS 会检查属主，并将权限设为 `0700`。卸载后该权限仍然生效。
+如果父目录属于其他用户，或 SkillFS 无法保护该目录，启动会失败。套接字权限为 `0600`。
 
 executable peer 未给显式 path 时使用默认 endpoint；HMAC mode 要求显式 path。仅给
 显式 path 而未配置 peer mode 为配置错误；两者都没有则 control plane 保持关闭。默认

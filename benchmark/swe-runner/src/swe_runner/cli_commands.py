@@ -28,6 +28,7 @@ from swe_runner.evaluation import run_evaluation as run_patch_evaluation
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
+from swe_runner.trace_extraction.analysis import validate_trim_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +96,11 @@ def run_instances_command(
     seed: int | None = None,
     redo: bool,
     verbose: bool,
+    retry_failed: bool = False,
 ) -> RunReport:
     """Build run settings, execute a run session, and return its report."""
+    if redo and retry_failed:
+        raise CommandUsageError("--redo and --retry-failed are mutually exclusive")
     settings = build_run_settings(
         agent=agent,
         subset=subset,
@@ -121,7 +125,7 @@ def run_instances_command(
         seed=seed,
     )
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
-    return RunSession(settings, redo=redo).execute()
+    return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
 
 def build_run_settings(
@@ -249,6 +253,8 @@ def analyze_traces_command(
     dry_run: bool = False,
 ) -> TraceAnalysisCommandResult | dict[str, object]:
     """Collect available traces and export analysis CSV files."""
+    # Collection publishes numbered traces that a retry would count again.
+    validate_trim_ratio(trim_ratio)
     analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
     effective_trace_root = trace_root or analyze_output / "traces"
     if not dry_run:

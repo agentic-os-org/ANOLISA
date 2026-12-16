@@ -75,6 +75,27 @@ class FreshnessTimestampTests(unittest.TestCase):
         self.assertIs(self.check_stamps([recent.strftime("%Y-%m-%d %H:%M:%S")])[0], True)
         self.assertIs(self.check_stamps([old.strftime("%Y-%m-%d %H:%M:%S")])[0], False)
 
+    def test_offset_timestamps_at_expiry_boundary(self) -> None:
+        cutoff = NOW - timedelta(days=check_docs.MAX_DAYS)
+        # The same instant falls on different calendar dates in these zones.
+        zones = (timezone(timedelta(hours=-8)), timezone(timedelta(hours=14)))
+        for seconds, expected in ((-1, False), (0, True), (1, True)):
+            with self.subTest(seconds=seconds):
+                instant = cutoff + timedelta(seconds=seconds)
+                stamps = [instant.astimezone(zone).isoformat() for zone in zones]
+                fresh, message = self.check_stamps(stamps)
+                self.assertIs(fresh, expected, message)
+
+    def test_extreme_utc_dates_still_reject_the_cache(self) -> None:
+        for stamp, reason in (
+            ("9999-12-31T23:59:59+00:00", "时间戳晚于当前时间"),
+            ("0001-01-01T00:00:00+00:00", "文档过期"),
+        ):
+            with self.subTest(stamp=stamp):
+                fresh, message = self.check_stamps([stamp])
+                self.assertIs(fresh, False)
+                self.assertIn(reason, message)
+
 
 if __name__ == "__main__":
     unittest.main()

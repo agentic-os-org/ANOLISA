@@ -67,6 +67,12 @@ pub struct HookOutput {
     #[serde(default, deserialize_with = "deserialize_present_string")]
     pub decision: Option<String>,
     pub reason: Option<String>,
+    /// Model-safe explanation for why approval was requested. Unlike `reason`
+    /// or `systemMessage`, this field is explicitly safe to return to the model
+    /// after a denial and must not contain commands, permission previews, or
+    /// secrets.
+    #[serde(alias = "approvalReason")]
+    pub approval_reason: Option<String>,
     #[serde(alias = "systemMessage")]
     pub system_message: Option<String>,
     #[serde(alias = "hookSpecificOutput")]
@@ -133,6 +139,8 @@ pub enum HookFailureKind {
     EmptyOutput,
     /// The hook's output exceeded the per-pipe size limit.
     OutputTruncated,
+    /// The hook output pipe stayed open past the drain deadline.
+    OutputDrainTimedOut,
 }
 
 impl HookFailureKind {
@@ -146,6 +154,7 @@ impl HookFailureKind {
             Self::InvalidJson => "returned invalid JSON",
             Self::EmptyOutput => "returned empty output",
             Self::OutputTruncated => "output exceeded the size limit",
+            Self::OutputDrainTimedOut => "output drain timed out",
         }
     }
 }
@@ -186,6 +195,10 @@ pub struct PreToolUseResult {
     pub decision: HookDecision,
     pub tool_input_patch: Option<Value>,
     pub notifications: Vec<HookNotification>,
+    /// Bounded, redacted explanations from hooks that requested approval for
+    /// this tool call. These are safe to return to the model if the user denies
+    /// the request; UI-only notification text is never included.
+    pub approval_reasons: Vec<String>,
     /// Hook execution failures, including explicitly configured fail-open hooks.
     pub hook_failures: Vec<HookFailure>,
 }
@@ -234,6 +247,9 @@ pub struct PostToolUseFailureResult {
     pub notifications: Vec<HookNotification>,
     /// If present, a hook is requesting sandbox bypass approval.
     pub sandbox_bypass_request: Option<SandboxBypassRequest>,
+    /// Context appended to the failing tool result so the model sees the
+    /// hook's diagnosis alongside the error, mirroring `PostToolUseResult`.
+    pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -595,6 +611,7 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
             };
         }
@@ -610,6 +627,7 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
             };
         }
@@ -778,6 +796,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -791,6 +810,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -813,10 +833,12 @@ impl HookSystem {
 
         let mut notifications = Vec::new();
         let mut sandbox_bypass_request = None;
+        let mut additional_context: Option<String> = None;
         for (i, execution) in outputs {
             let out = execution.output;
             let name = Self::hook_name(defs[i], i);
             self.collect_notifications(&out, &name, &mut notifications);
+            fold_additional_context(&mut additional_context, &out.hook_specific_output);
             // Extract sandbox_bypass_request from hookSpecificOutput (last valid wins).
             if let Some(ref specific) = out.hook_specific_output {
                 if let Some(req) = specific.get("sandbox_bypass_request") {
@@ -830,6 +852,7 @@ impl HookSystem {
         PostToolUseFailureResult {
             notifications,
             sandbox_bypass_request,
+            additional_context,
         }
     }
 
@@ -1146,15 +1169,22 @@ impl HookSystem {
             }
         };
 
-        if output.stdout_truncated || output.stderr_truncated {
-            tracing::warn!(
-                target: "cosh_hook",
-                "Hook '{safe_command}' output exceeded {MAX_PIPE_OUTPUT_BYTES} bytes; \
-                 the process group was killed and the output was cut short"
-            );
+        if let Some(failure) = incomplete_hook_output_failure(&output) {
+            if failure == HookFailureKind::OutputDrainTimedOut {
+                tracing::warn!(
+                    target: "cosh_hook",
+                    "Hook '{safe_command}' output drain timed out; collected output is incomplete"
+                );
+            } else {
+                tracing::warn!(
+                    target: "cosh_hook",
+                    "Hook '{safe_command}' output exceeded {MAX_PIPE_OUTPUT_BYTES} bytes; \
+                     the process group was killed and the output was cut short"
+                );
+            }
             return HookExecution {
                 output: HookOutput::default(),
-                failure: Some(HookFailureKind::OutputTruncated),
+                failure: Some(failure),
             };
         }
 
@@ -1242,6 +1272,9 @@ impl HookSystem {
         output.reason = output
             .reason
             .map(|value| crate::redaction::redact_text(&value));
+        output.approval_reason = output
+            .approval_reason
+            .map(|value| crate::redaction::redact_text(&value));
         output.system_message = output
             .system_message
             .map(|value| crate::redaction::redact_text(&value));
@@ -1264,6 +1297,7 @@ impl HookSystem {
         let mut decision = HookDecision::Passthrough;
         let mut tool_input_patch: Option<Value> = None;
         let mut notifications = Vec::new();
+        let mut approval_reasons = Vec::new();
         let mut hook_failures = Vec::new();
 
         for (i, execution) in outputs {
@@ -1286,6 +1320,15 @@ impl HookSystem {
             let out = execution.output;
             self.collect_notifications(&out, &name, &mut notifications);
 
+            if classify_hook_decision(out.decision.as_deref()) == HookDecisionClass::Ask {
+                if let Some(reason) = out.approval_reason.as_deref() {
+                    if let Some(reason) = model_safe_approval_reason(reason) {
+                        if !approval_reasons.contains(&reason) {
+                            approval_reasons.push(reason);
+                        }
+                    }
+                }
+            }
             decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
 
             if let Some(ref specific) = out.hook_specific_output {
@@ -1302,6 +1345,7 @@ impl HookSystem {
             decision,
             tool_input_patch,
             notifications,
+            approval_reasons,
             hook_failures,
         }
     }
@@ -1428,6 +1472,18 @@ impl HookSystem {
     }
 }
 
+fn incomplete_hook_output_failure(
+    output: &crate::process::BoundedOutput,
+) -> Option<HookFailureKind> {
+    if output.drain_timed_out {
+        Some(HookFailureKind::OutputDrainTimedOut)
+    } else if output.stdout_truncated || output.stderr_truncated {
+        Some(HookFailureKind::OutputTruncated)
+    } else {
+        None
+    }
+}
+
 /// Deep-merge two JSON values (b overwrites a for conflicting keys).
 fn merge_json(a: Value, b: Value) -> Value {
     match (a, b) {
@@ -1505,6 +1561,25 @@ fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String
         HookDecisionClass::Passthrough => current,
         HookDecisionClass::Invalid => fold_hook_failure(current, "returned invalid decision"),
     }
+}
+
+const MAX_APPROVAL_REASON_CHARS: usize = 500;
+
+fn model_safe_approval_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::redaction::redact_text(trimmed);
+    let truncated = redacted.chars().count() > MAX_APPROVAL_REASON_CHARS;
+    let mut bounded = redacted
+        .chars()
+        .take(MAX_APPROVAL_REASON_CHARS)
+        .collect::<String>();
+    if truncated {
+        bounded.push('…');
+    }
+    Some(bounded)
 }
 
 /// Extract `additionalContext` from `hook_specific_output` and append-merge
@@ -1714,6 +1789,20 @@ mod tests {
     }
 
     #[test]
+    fn approval_reason_is_bounded_and_redacted() {
+        let reason = format!(
+            "network access token=sk-approval-secret {}",
+            "x".repeat(600)
+        );
+        let safe = model_safe_approval_reason(&reason).expect("non-empty reason");
+
+        assert!(safe.contains("network access token=<redacted>"), "{safe}");
+        assert!(!safe.contains("sk-approval-secret"), "{safe}");
+        assert!(safe.ends_with('…'));
+        assert!(safe.chars().count() <= MAX_APPROVAL_REASON_CHARS + 1);
+    }
+
+    #[test]
     fn merge_json_deep() {
         let a = serde_json::json!({"a": 1, "b": {"x": 10}});
         let b = serde_json::json!({"b": {"y": 20}, "c": 3});
@@ -1894,6 +1983,51 @@ mod tests {
         assert!(result.notifications[0]
             .message
             .contains("output exceeded the size limit"));
+    }
+
+    #[test]
+    fn drain_timeout_has_a_distinct_fail_closed_hook_reason() {
+        let output = crate::process::BoundedOutput {
+            status: std::process::ExitStatus::default(),
+            stdout: br#"{"decision":"allow"}"#.to_vec(),
+            stderr: b"partial diagnostics".to_vec(),
+            stdout_truncated: true,
+            stderr_truncated: false,
+            drain_timed_out: true,
+        };
+        assert_eq!(
+            incomplete_hook_output_failure(&output),
+            Some(HookFailureKind::OutputDrainTimedOut)
+        );
+        let definition = RegisteredHook {
+            definition: HookDefinition {
+                command: "probe".to_string(),
+                name: Some("drain-probe".to_string()),
+                fail_open: false,
+                ..Default::default()
+            },
+            accepts_empty_output: false,
+        };
+        let result = HookSystem::new_disabled().aggregate_pre_tool_use(
+            vec![(
+                0,
+                HookExecution {
+                    output: HookOutput::default(),
+                    failure: Some(HookFailureKind::OutputDrainTimedOut),
+                },
+            )],
+            &[&definition],
+        );
+        assert!(matches!(result.decision, HookDecision::HookFailure(_)));
+        assert_eq!(
+            result.hook_failures[0].kind,
+            HookFailureKind::OutputDrainTimedOut
+        );
+        assert_eq!(
+            result.notifications[0].message,
+            "Hook failed: output drain timed out"
+        );
+        assert!(result.tool_input_patch.is_none());
     }
 
     #[tokio::test]
@@ -2254,6 +2388,7 @@ mod tests {
             HookFailureKind::InvalidJson,
             HookFailureKind::EmptyOutput,
             HookFailureKind::OutputTruncated,
+            HookFailureKind::OutputDrainTimedOut,
         ] {
             let result = system.aggregate_pre_tool_use(
                 vec![(
@@ -3113,5 +3248,49 @@ mod tests {
             "No replacement when hook doesn't emit updatedToolResponse"
         );
         assert_eq!(result.additional_context.as_deref(), Some("just context"),);
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_failure_folds_additional_context() {
+        let config = HooksConfig {
+            enabled: true,
+            enabled_override: None,
+            pre_tool_use: vec![],
+            post_tool_use: vec![],
+            post_tool_use_failure: vec![HookDefinition {
+                command: r#"python3 -c 'import sys,json; print(json.dumps({"hookSpecificOutput": {"additional_context": "W1_HOOK_CONTEXT_TOKEN"}}))'"#.to_string(),
+                name: Some("failure-context".to_string()),
+                matcher: Some("shell".to_string()),
+                timeout: Some(5000),
+                sequential: None,
+                fail_open: false,
+                require_output_when_env: None,
+                env: Default::default(),
+            }],
+            user_prompt_submit: vec![],
+            session_start: vec![],
+            stop: vec![],
+            before_model: vec![],
+            after_model: vec![],
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_post_tool_use_failure(
+                "s1",
+                "/tmp",
+                "call-1",
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                "[stderr]\nbad\n",
+                None,
+            )
+            .await;
+        assert_eq!(
+            result.additional_context.as_deref(),
+            Some("W1_HOOK_CONTEXT_TOKEN"),
+            "PostToolUseFailure must fold hookSpecificOutput.additional_context"
+        );
+        assert!(result.notifications.is_empty());
+        assert!(result.sandbox_bypass_request.is_none());
     }
 }

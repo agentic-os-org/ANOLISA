@@ -2,24 +2,24 @@
 
 [中文版](../../../zh/aw/deployment/process-attach.md)
 
-A container or process controller can start a native process and attach AW before its first request. The controller retains ownership of the PID, terminal, dispatch and shutdown.
+Attach AW to an already-started native process before its first request while your container or process controller retains ownership of its PID, terminal, dispatch, and shutdown.
 
 ## Supported entrypoints
 
-| Entrypoint | Support |
+| Entrypoint | Attachment support |
 | --- | --- |
-| Qoder 1.1.73 TUI | ConfigChange confirmation before input; native idle-prompt after requests |
-| QwenPaw 2.2.2.post1 / AgentScope 2.0.10 App | Initialized profile, loopback HTTP; direct API use supported |
-| Qoder print, headless or SDK; QwenPaw ACP/TUI/desktop | No PID attachment; SDK uses [managed factories](../agents/qoder-sdk.md) |
-
-The ordinary Qoder CLI minimum version range does not apply to this mode.
+| Qoder `1.1.73` TUI | `ConfigChange` confirmation before first input; native idle-prompt between requests (ordinary Qoder CLI minimum version does not apply here) |
+| QwenPaw `2.2.2.post1` / AgentScope `2.0.10` App | Initialized exclusive profile on loopback HTTP (`127.0.0.1`); direct API supported |
+| Qoder print/headless/SDK; QwenPaw ACP/TUI/desktop | Unsupported for PID attach; use [managed factories](../agents/qoder-sdk.md) |
 
 ## Prepare and attach
 
-1. Give each process an exclusive profile. AW and Agent share user, PID and mount namespaces; QwenPaw also shares the network namespace.
-2. Use a canonical absolute profile path owned by the runtime user with mode `0700`.
-3. Start the native process, record `NATIVE_PID` and pause first-request dispatch.
-4. Prepare `current.yaml` with the [Agent guide](../native-agents.md), then connect. Dispatch only after success returns instance, policy revision and process identity.
+1. Assign one exclusive, canonical, user-owned mode `0700` profile directory per process. Share user, PID, and mount namespaces between AW and the Agent (and network namespace for QwenPaw).
+2. Configure native prerequisites before launching:
+   - **Qoder**: Use default `$HOME/.qoder/settings.json` (user-owned regular file, no group/other write); omit `--settings`, custom config roots, and Hook-disabling flags.
+   - **QwenPaw**: Set absolute `QWENPAW_WORKING_DIR` in the initial process environment and bind `127.0.0.1` (every sibling App in the same environment must also set explicit profiles).
+3. Start the native process, record `NATIVE_PID`, and hold first-request dispatch.
+4. Prepare `current.yaml` per the [Agent guide](../native-agents.md), then attach, update when idle, and detach before stopping the native process:
 
 ```bash
 aw connect --config current.yaml --agent TARGET --pid "$NATIVE_PID"
@@ -27,20 +27,14 @@ aw update --config current.yaml --pid "$NATIVE_PID"
 aw disconnect --config current.yaml --agent TARGET --pid "$NATIVE_PID"
 ```
 
-The three commands cover attachment, [idle update](policy-updates.md) and removal; run each at its appropriate stage.
-Pause dispatch and wait for request completion before removal. `busy` retains the attachment for explicit retry. Successful removal retains the native process, unrelated Hooks and user configuration.
-
-## Native preparation
-
-- Qoder uses `$HOME/.qoder/settings.json`; omit `--settings`, custom configuration roots and Hook-disabling options. Existing settings must be a regular file owned by the same user, without group/other write permissions.
-- QwenPaw must set absolute `QWENPAW_WORKING_DIR` in its initial process environment and listen on `127.0.0.1`. Other Apps in that environment also need explicit profiles; stop or reconfigure a reported peer whose startup directory cannot be verified.
-
-The controller maintains profile exclusivity. Remove AW before stopping the external process.
+5. Dispatch requests only after `aw connect` returns instance ID, policy revision, and process identity.
+6. Before `aw disconnect` or `aw update`, pause dispatch and wait for in-flight requests to finish (`busy` keeps the attachment for retry; successful `disconnect` keeps the native process, unrelated Hooks, and user config intact). Always run `aw disconnect` before stopping the external process.
 
 ## Cleanup failures
 
-When native removal cannot be confirmed, AW retains ownership and bridge files. Restore native callbacks or the plugin API, then retry the same `aw disconnect` command.
-Restore a deleted plugin directory if it remains loaded. Restore Qoder's original AW configuration group if it was moved.
+| Failure | Recovery action |
+| --- | --- |
+| `aw disconnect` cannot confirm native removal | AW keeps ownership and bridge files. Restore native callbacks, the plugin API, a deleted loaded plugin directory, or a moved Qoder AW config group, then rerun the exact `aw disconnect` command. |
+| Forced termination during installation | Stop affected services via the supervisor, then inspect and remove leftover staging files or unrecorded bindings manually (no automatic crash collector). |
 
-Forced termination during installation can leave staging files or unrecorded bindings. Use the owning supervisor to stop affected services, then inspect and clean their private state; automatic crash collection is not implemented.
-See [policy update design](../../../../../src/aw/docs/design/en/runtime/policy-reload.md) for ownership and removal contracts.
+See [Policy update design](../../../../../src/aw/docs/design/en/runtime/policy-reload.md) for ownership and removal contracts.

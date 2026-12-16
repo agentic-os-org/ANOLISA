@@ -23,6 +23,11 @@ Cosh 还需要能够打开配置锁，并在目标目录中替换配置文件。
 `~/.copilot-shell/` 目录中，文件名为 `config.toml`。如果原路径是符号链接，
 用副本替换链接本身，并保留共享文件。然后重新运行 `/config language` 保存偏好。
 
+交互式模型配置更改会保留其他配置段及其注释。Cosh 支持普通、带引号或带空格的
+`[ai]` 表头。如果 AI 设置写成顶层点分键或内联 `ai` 表，模型配置更改可能被拒绝，
+以避免改坏文件。请将这些设置移到普通 `[ai]` 和 `[ai.providers.<name>]` 表中后重试。
+配置无效或格式不受支持时，原文件保持不变。
+
 ECS 免配接入（`aliyun` 且 `auth_source = "ecs_identity"`）始终使用固定模型
 `auto`，`active_model` 和 Provider 的 `model` 均不能修改；选择该接入方式不会把
 项目模型保存为用户配置。需要自选模型时，可用 `/auth` 配置其它 Provider；
@@ -124,10 +129,10 @@ Core 审批模式适用于直接集成：
 | 模式 | ReadOnly | FileEdit | Shell、network、MCP、external |
 |---|---|---|---|
 | `trust` | 执行 | 执行 | 执行 |
-| `auto` | 执行 | 执行 | 询问 |
+| `auto` | 执行 | 执行（敏感写入需询问） | 询问 |
 | `recommend` | 执行 | 询问 | 询问 |
 
-Core 和 Shell 统一使用 `recommend`、`auto` 和 `trust`。已有的 `balanced`、
+在 `auto` 模式下，敏感 `FileEdit` 仍会请求审批（含敏感内容的 `write_file`，以及 `scope: "global"` 或含密钥/敏感信息的 `save_memory`）。Core 和 Shell 统一使用 `recommend`、`auto` 和 `trust`。已有的 `balanced`、
 `suggest` 和 `strict` 会按 `recommend` 读取；非法配置值也会回退到
 `recommend`。`agent.max_turns` 限制一次 Agent 请求（默认 `50`），
 `max_tool_calls_per_turn` 默认 `10`。每次新 prompt 都会重新开始轮次预算。

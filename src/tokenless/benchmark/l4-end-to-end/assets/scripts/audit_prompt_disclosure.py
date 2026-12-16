@@ -55,7 +55,20 @@ def added_lines(patch):
 
 def gold_files(patch):
     """Paths the gold patch modifies, from its ``diff --git a/... b/...`` headers."""
-    return set(re.findall(r"diff --git a/(\S+) b/\S+", patch))
+    files = set()
+    for line in patch.split("\n"):
+        if not line.startswith("diff --git a/"):
+            continue
+        # Git leaves spaces unquoted. Match the repeated path first because
+        # a filename can itself contain the apparent " b/" separator.
+        header = line.rstrip("\r")
+        match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
+        if not match:
+            # Preserve the original source-path convention for renames.
+            match = re.fullmatch(r"diff --git a/(\S+) b/\S+", header)
+        if match:
+            files.add(match.group(1))
+    return files
 
 
 def bucket(ratios):
@@ -151,11 +164,20 @@ def main():
             "added_line_hit_ratio": round(hit / len(adds), 4) if adds else None,
         })
 
+    measured = [row for row in rows if row["in_shard"]]
+    missing_prompts = sorted(iid for iid in sel if not os.path.isfile(os.path.join(args.prompts, iid)))
+    missing_gold = sorted(sel.difference(gold))
     summary = {
         "corpus_prompts_audited": len(rows),
         "all_corpus": summarise(rows, "all corpus prompts"),
-        "measured_shard": summarise([r for r in rows if r["in_shard"]],
-                                    "the measured instance shard"),
+        "measured_shard": summarise(measured, "the measured instance shard")
+        if len(measured) == len(sel) else None,
+        "shard_coverage": {
+            "requested": len(sel),
+            "audited": len(measured),
+            "missing_prompt_ids": missing_prompts,
+            "missing_gold_ids": missing_gold,
+        },
         "method": "added_line_hit_ratio = whitespace-normalised gold '+' lines "
                   "(>=4 non-space chars) found verbatim in the prompt text",
         # This is intentionally stricter than the legacy published ratio, which

@@ -12,7 +12,7 @@ Tokenless 默认启用压缩、本地统计和 SLS 度量。由于本地统计�
 环境变量 > ~/.tokenless/config.json > 默认值
 ```
 
-空环境变量视为未设置。布尔环境变量中，`1`、`true`、`yes`（大小写不敏感）表示 true；其他非空值表示 false。为了可读性，建议明确使用 `true` 或 `false`。对于保留天数环境变量（`TOKENLESS_STATS_RETENTION_DAYS`、`TOKENLESS_STATS_TEXT_RETENTION_DAYS`），正整数设置保留天数，`0` 表示停用保留策略（覆盖 `config.json`），空值或非整数值则回退到 `config.json` 或默认值。
+空环境变量视为未设置。Tokenless 解析布尔环境变量前会去除首尾空白，去除后为空时会回退到 `config.json` 或默认值。`1`、`true`、`yes` 不区分大小写，均表示 true。其他非空值表示 false。为了可读性，建议明确使用 `true` 或 `false`。对于保留天数环境变量（`TOKENLESS_STATS_RETENTION_DAYS`、`TOKENLESS_STATS_TEXT_RETENTION_DAYS`），正整数设置保留天数，`0` 表示停用保留策略（覆盖 `config.json`），空值或非整数值则回退到 `config.json` 或默认值。
 
 当前实现有一个例外：在非命令路由子命令（`compress-schema`、`compress-toon`、`stats status`、`before_model`、`retrieve` 及 `TokenlessRuntime::new`）上，当五个基础配置项（`TOKENLESS_STATS_ENABLED`、`TOKENLESS_SLS_ENABLED`、`TOKENLESS_COMPRESSION_ENABLED`、`TOKENLESS_STATS_RETENTION_DAYS` 和 `TOKENLESS_STATS_TEXT_RETENTION_DAYS`）都提供了有效的非空环境变量覆盖时，代码会跳过配置文件读取，因为当前操作所需配置均已确定。对于 `PreTool`，仅当上述五个基础变量、包含全部 5 个域的合法 `TOKENLESS_RTK_ROLLOUT` 与合法 `TOKENLESS_EXCLUDE_COMMANDS` 均由环境变量提供时才跳过 `~/.tokenless/config.json`；对于 `PostTool`，只要五个基础变量与合法 `TOKENLESS_EXCLUDE_COMMANDS` 均由环境变量提供即跳过读盘（不依赖 `TOKENLESS_RTK_ROLLOUT`）。其余情况下仍会读取 `~/.tokenless/config.json` 补齐未覆盖的字段。
 
@@ -331,6 +331,40 @@ Stage 1 剥离 ANSI SGR 帧、Git CLI 用法提示行与冗余尾提醒，同时
 冲突及含特殊字符的路径不合并）。开关关闭时，状态输出标注为 `plain_text` 并透传，响应不携带
 新协议值。
 
+## VCS 日志压缩
+
+两阶段 `git log` / `git show --stat` 压缩默认开启。在 Tokenless 或其宿主 Agent 继承的环境中设置
+`TOKENLESS_VCS_LOG_ENABLED=0` 关闭。未设置或为空时保持开启，`1`、`true`、`yes`
+（不区分大小写）同样开启，其他非空值关闭。该开关独立于压缩总开关，不是 `config.json`
+字段。
+
+生命周期 `TokenlessConfig` 继承该环境默认值；显式
+`TokenlessConfig(vcs_log_enabled=False)` 参数优先。直接 `TokenlessRuntime` API
+保持显式构造配置：Rust 调用方设置 `RuntimeConfig.vcs_log_enabled` 为 `false`，
+Python 调用方传入同名原生关键字参数。
+
+压缩器处理在宿主支持文本替换时作为成功命令输出收到的标准 `git log`（`medium`、`full`、
+`fuller`、`short`，可选附带 `--stat` / `--summary`、`--shortstat`、`--numstat` 或
+`--name-status`）。文件读取、API 响应、错误输出、受搜索保护的输出、`--graph`、`--name-only`、
+`--raw`、`gpg:` 签名、`Notes:`、带注释的 `tag` 输出、`git log -p` 补丁（由 Diff 域处理）
+以及复合命令尾行均原样透传。
+
+中小型日志（`<= 10` 条 commit，或无损清理后 `< 1,500` 估算 Token）以及无 Stash 或恢复通路
+环境（`lossless_only` 宿主）中的所有日志均停留在严格无损的 Stage 1 且零 Stash 写入：逐字保留
+完整 40/64 位 SHA、分支/标签装饰、`Merge:` 父提交、完整作者与邮箱、完整日期字符串、完整提交
+正文与 trailer 以及完整 `--stat` 柱状图，仅剥离 ANSI SGR 帧、冗余头标签、4 空格正文缩进与
+`--stat` 对齐空白。在 Stash 与恢复通路可用且满足大型日志门槛（`> 10` 条 commit、Stage 1
+输出 `>= 1,500` 估算 Token 且预检相对 Stage 1 净多省 `>= 500` 估算 Token）时进入 Stage 2：
+将整份原始日志以单 Key 写入 Stash，折叠散文正文、样板 trailer（`Signed-off-by` /
+`Assisted-by` / `Co-Authored-By`）、时间戳秒数以及 `medium`/`short` 格式下的作者邮箱，
+同时保留全部 commit、完整 40/64 位 SHA、装饰、`Merge:` 父提交、`full`/`fuller` 下的完整
+作者与提交者身份（含邮箱）及 `CommitDate`、保留分钟精度与原始 UTC 偏移的时间戳
+（`YYYY-MM-DD HH:MM±HHMM` / `Z`，纯日期输入为 `YYYY-MM-DD`）、完整主题段落、展开后的关键
+trailer（`Fixes` / `Closes` / `Resolves` / `Refs` / `Supplements` / `Revert` /
+`cherry picked from` / 评审类 trailer / `BREAKING CHANGE`）以及
+`--stat` / `--numstat` / `--name-status` 中的全部文件名，并在顶部横幅如实声明折叠与保留项。
+开关关闭时，日志输出标注为 `plain_text` 并透传，响应不携带新协议值。
+
 ## 可选混合内容区域压缩
 
 混合内容区域压缩默认关闭。在 Tokenless 或宿主 Agent 继承的环境中设置
@@ -376,6 +410,7 @@ token 仲裁；没有区域发生变化、未产生暂存 Stash 写入且没有 
 | `TOKENLESS_SLS_PATH` | 覆盖 SLS JSONL 路径 | 必须位于 `/var/log/` 或 `/tmp/` 下 |
 | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | 启用 Git Diff 压缩（Stage 1 无损 ANSI 清理与 Stage 2 上下文裁剪／单文件折叠） | 默认开启；`0` 关闭；显式 SDK 参数优先 |
 | `TOKENLESS_VCS_STATUS_ENABLED` | 无损英文 `git status` 压缩开关 | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
+| `TOKENLESS_VCS_LOG_ENABLED` | 两阶段 `git log` / `git show --stat` 压缩开关 | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_HTML_EXTRACTION_ENABLED` | HTML 页面转写开关，包括 JSON 值中的 HTML | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | 浏览器快照重编码开关（Playwright MCP 快照；chrome-devtools-mcp 快照仅识别并直通） | 默认开启；`1`、`true`、`yes` 开启，其他非空值关闭；不覆盖 SDK 参数 |
 | `TOKENLESS_MIXED_CONTENT_ENABLED` | 混合内容区域压缩开关 | 默认关闭；`1`、`true`、`yes` 启用；不覆盖 SDK 参数 |

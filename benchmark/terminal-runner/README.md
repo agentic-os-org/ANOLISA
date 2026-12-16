@@ -140,6 +140,11 @@ harbor run \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
 
+The external agent applies `-m` to the trial profile. It accepts either a model
+name or an object with `primary` and `fallbacks` in the host's
+`agents.defaults.model`. For an object, the trial overrides `primary` and keeps
+the configured fallbacks.
+
 The external agent attributes per-round token usage to the session ID returned
 by OpenClaw. When that ID is known, the matching session JSONL must be present
 to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
@@ -190,7 +195,7 @@ cut short.
 
 ### Per-trial isolation
 
-Each trial gets its own `~/.openclaw-<profile>` directory (profile name derived from harbor session id), so concurrent trials don't collide.
+Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
 
 ### Auto-skill
 

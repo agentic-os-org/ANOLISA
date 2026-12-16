@@ -79,7 +79,7 @@ function decimalValue(text) {
 
 // JSON.parse validates the grammar but discards earlier members with the same
 // decoded name. Walk the original strings and object boundaries to find them.
-function checkUniqueMembers(raw) {
+export function checkUniqueMembers(raw) {
   const objects = [];
   const tokens = /[{}]|("(?:[^"\\]|\\.)*")(?:[ \t\r\n]*(:))?/g;
   for (const [token, name, colon] of raw.matchAll(tokens)) {
@@ -312,7 +312,22 @@ export function isAbortReason(reason, signals) {
   );
 }
 
-export async function* readStream(open, sessionSignal, callerSignal, active, onComplete) {
+// Preserve synchronous exits. Adopt a custom thenable inside the native
+// context, using the original receiver and reading its then method once.
+export function nativeAwaitable(value) {
+  if (types.isPromise(value)) return Promise.resolve(value);
+  const then = value?.then;
+  if (typeof then !== "function") return value;
+  return Promise.resolve({
+    then(resolve, reject) {
+      Reflect.apply(then, value, [resolve, reject]);
+    },
+  });
+}
+
+export async function* readStream(
+  open, sessionSignal, callerSignal, active, onComplete, runNative = (action) => action(),
+) {
   const signal = callerSignal
     ? AbortSignal.any([callerSignal, sessionSignal])
     : sessionSignal;
@@ -321,7 +336,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
   const opening = Promise.resolve().then(async () => {
     signal.throwIfAborted();
     const iterable = await open(signal);
-    const iterator = iterable?.[Symbol.asyncIterator]?.();
+    const iterator = runNative(() => iterable?.[Symbol.asyncIterator]?.());
     if (typeof iterator?.next !== "function")
       throw new AwError("source_stream_required");
     return iterator;
@@ -340,7 +355,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
       const iterator = opened.value;
       // return() can queue behind next(). Keep the Task until both settle.
       const results = await Promise.allSettled([
-        Promise.resolve().then(() => iterator.return?.()),
+        Promise.resolve().then(() => runNative(() => nativeAwaitable(iterator.return?.()))),
         pending,
       ]);
       for (const result of results) {
@@ -362,7 +377,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
     });
     while (true) {
       signal.throwIfAborted();
-      pending = Promise.resolve(iterator.next());
+      pending = Promise.resolve(runNative(() => nativeAwaitable(iterator.next())));
       const step = await withSignal(pending, signal, () => {
         pending = undefined;
       });

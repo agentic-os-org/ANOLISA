@@ -6,9 +6,11 @@ use asc_daemon_protocol::authorization::{
     ApprovalTarget, FileRight, FilesystemRule, NetworkMode, OsAuthorizationRequest,
     OsPermissionSet, RuleEffect, Validate,
 };
+use asc_policy_types::denial::Denial;
 
 use crate::{
     PdpError, PdpRuntime,
+    cedar::{Outcome, forbidden},
     decision::ScopedAdvice,
     path_conditions::{contains, probe},
     request,
@@ -35,17 +37,16 @@ impl PdpRuntime {
         let requested = &input.context.requested_permissions;
         if let Some(path) = &requested.execution.cwd_entry {
             if path != &input.context.launch.cwd {
-                return Err(PdpError::Denied(format!(
-                    "cwd entry does not match final launch: {path}"
-                )));
+                return Err(PdpError::Denied(
+                    Denial::ExecutionRestriction,
+                    "The requested working directory does not match the final launch.".into(),
+                ));
             }
             let outcome =
                 self.policy
                     .evaluate(&request::file(input, &self.schema, path, false)?)?;
             if !outcome.allowed {
-                return Err(PdpError::Denied(format!(
-                    "required launch path is not readable: {path}"
-                )));
+                return Err(unreadable(outcome, "the working directory"));
             }
             advice.extend(outcome.advice.into_iter().map(|value| {
                 (
@@ -62,7 +63,16 @@ impl PdpRuntime {
             let query = request::network(input, &self.schema)?;
             let outcome = self.policy.evaluate(&query)?;
             if !outcome.allowed {
-                return Err(PdpError::Denied("network.use".into()));
+                return Err(if outcome.forbids.is_empty() {
+                    PdpError::Denied(
+                        Denial::MissingPermission {
+                            actions: &["network.use"],
+                        },
+                        "No policy permits network.use.".into(),
+                    )
+                } else {
+                    forbidden(outcome.forbids, None)
+                });
             }
             advice.extend(
                 outcome
@@ -115,9 +125,13 @@ impl PdpRuntime {
                 if access == child {
                     region_advice.extend(child_advice);
                 } else if path == &input.context.launch.cwd {
-                    return Err(PdpError::Unsupported(format!(
-                        "directory-only rights at {path}"
-                    )));
+                    if !access.read {
+                        return Err(self.launch_read_denial(input, path));
+                    }
+                    return Err(PdpError::Denied(
+                        Denial::UnsupportedProjection,
+                        "The sandbox cannot enforce directory-only rights at the working directory.".into(),
+                    ));
                 } else {
                     // Only a file can implement point rights when its subtree would differ.
                     require_files.push(path.clone());
@@ -174,9 +188,7 @@ impl PdpRuntime {
             .then_some(&input.context.launch.cwd);
         for required in std::iter::once(&input.context.launch.resolved_program).chain(host_cwd) {
             if !rules_allow(&effective, required, FileRight::Read) {
-                return Err(PdpError::Denied(format!(
-                    "required launch path is not readable: {required}"
-                )));
+                return Err(self.launch_read_denial(input, required));
             }
         }
         effective.execution.deny_paths = noexec.into_iter().collect();
@@ -187,6 +199,7 @@ impl PdpRuntime {
             .any(|path| contains(path, &input.context.launch.resolved_program))
         {
             return Err(PdpError::Denied(
+                Denial::ExecutionRestriction,
                 "the initial executable is under a noexec restriction".into(),
             ));
         }
@@ -196,6 +209,31 @@ impl PdpRuntime {
             narrowed,
             require_files,
         })
+    }
+
+    // Region probes may represent many paths. Attribute only a failed required
+    // read to its concrete path, and never to a permission the caller excluded.
+    fn launch_read_denial(&self, input: &OsAuthorizationRequest, path: &str) -> PdpError {
+        if rules_allow(&input.context.requested_permissions, path, FileRight::Read) {
+            match request::file(input, &self.schema, path, false)
+                .and_then(|query| self.policy.evaluate(&query))
+            {
+                Ok(outcome) if !outcome.allowed => {
+                    let target = if path == input.context.launch.cwd {
+                        "the working directory"
+                    } else {
+                        "the executable"
+                    };
+                    return unreadable(outcome, target);
+                }
+                Err(error) => return error,
+                Ok(_) => {}
+            }
+        }
+        PdpError::Denied(
+            Denial::ExecutionRestriction,
+            "The launch permissions exclude a required file.read.".into(),
+        )
     }
 
     fn access(
@@ -241,6 +279,19 @@ impl PdpRuntime {
             advice.extend(write_advice);
         }
         Ok(Access { read, write })
+    }
+}
+
+fn unreadable(outcome: Outcome<'_>, target: &'static str) -> PdpError {
+    if outcome.forbids.is_empty() {
+        PdpError::Denied(
+            Denial::MissingPermission {
+                actions: &["file.read"],
+            },
+            format!("No policy permits file.read for {target}."),
+        )
+    } else {
+        forbidden(outcome.forbids, Some(target))
     }
 }
 

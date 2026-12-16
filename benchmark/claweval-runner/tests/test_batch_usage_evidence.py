@@ -48,6 +48,32 @@ def convert_trial(directory, usage):
     return trace
 
 
+@pytest.mark.parametrize("usage", [[("8", 3), (5, "4")], [(8.0, 3.0), (5, 4)]])
+def test_conversion_keeps_integral_counts_through_grading(tmp_path, usage):
+    trace = convert_trial(tmp_path, usage)
+    events = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    turns = [event["usage"] for event in events if event["type"] == "message"]
+    assert turns == [
+        {"input_tokens": 8, "output_tokens": 3},
+        {"input_tokens": 5, "output_tokens": 4},
+    ]
+    assert all(type(count) is int for turn in turns for count in turn.values())
+    scores, _ = pipeline._read_grading_scores(str(trace))
+    assert (scores["input_tokens"], scores["output_tokens"]) == (13, 7)
+    assert events[-1]["total_tokens"] == 20
+
+
+@pytest.mark.parametrize("value", [True, -1, "-1", 1.5, None, "unavailable"])
+@pytest.mark.parametrize("field", ["input", "output"])
+def test_invalid_usage_does_not_publish_a_trace(tmp_path, field, value):
+    invalid = (value, 1) if field == "input" else (1, value)
+    with pytest.raises(ValueError, match=rf"usage\.{field}"):
+        convert_trial(tmp_path, [(10, 5), invalid])
+    assert not (tmp_path / "T001_trial.jsonl").exists()
+
+
 def grader_config():
     return {"model": "test", "api_key": "offline", "base_url": "http://localhost"}
 

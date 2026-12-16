@@ -53,11 +53,23 @@ use self::public::{PublicHeadlessRuntime, PublicTerminalReason};
 mod trial_integration_tests;
 
 fn is_sensitive_write(tool_name: &str, params: &serde_json::Value) -> bool {
-    tool_name == "write_file"
-        && params
+    match tool_name {
+        "write_file" => params
             .get("content")
             .and_then(serde_json::Value::as_str)
-            .is_some_and(crate::redaction::contains_sensitive_text)
+            .is_some_and(crate::redaction::contains_sensitive_text),
+        "save_memory" => {
+            params
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|scope| scope == "global")
+                || params
+                    .get("fact")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(crate::redaction::contains_sensitive_text)
+        }
+        _ => false,
+    }
 }
 
 /// Typed terminal state for one user-request loop.
@@ -1675,6 +1687,7 @@ impl CoshCore {
                     hook_status,
                     hook_decision,
                 );
+                let approval_reasons = hook_result.approval_reasons.clone();
 
                 let (outcome, params) = match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
@@ -1981,10 +1994,17 @@ impl CoshCore {
                                 }
                                 ApprovalResult::Denied(reason) => {
                                     self.metrics.approval_deny += 1;
-                                    ToolResult::error(format!(
+                                    let mut message = format!(
                                         "Tool call denied: {}",
                                         reason.unwrap_or_else(|| "no reason given".to_string())
-                                    ))
+                                    );
+                                    if !approval_reasons.is_empty() {
+                                        message.push_str(
+                                            " The tool did not run. Approval was required: ",
+                                        );
+                                        message.push_str(&approval_reasons.join("; "));
+                                    }
+                                    ToolResult::error(message)
                                 }
                                 ApprovalResult::Interrupted => {
                                     self.metrics.approval_deny += 1;
@@ -2099,6 +2119,13 @@ impl CoshCore {
                         )
                         .await;
                     self.emit_hook_notifications(writer, &failure_hook.notifications, Some(&tc.id));
+                    // Mirror the PostToolUse context contract: the failure
+                    // hook's additional_context is appended to the failing
+                    // tool result so the next provider request carries it. A
+                    // later sandbox-bypass retry replaces this result entirely.
+                    if let Some(ref extra) = failure_hook.additional_context {
+                        result.output = format!("{}\n[Hook context] {extra}", result.output);
+                    }
                     let bypass_requested = failure_hook.sandbox_bypass_request.is_some();
                     self.audit.record_hook_decision(
                         tool_scope,

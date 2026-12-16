@@ -5,7 +5,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import { Instance } from "../src/client.mjs";
+import { AwError, Instance } from "../src/client.mjs";
 
 const binary =
   process.env.AW_TEST_BINARY ??
@@ -17,6 +17,36 @@ async function until(check) {
   while (!(await check())) {
     assert(Date.now() < deadline, "control deadline");
     await sleep(20);
+  }
+}
+
+async function checkLatePollTimeout(instance) {
+  const controller = instance.controller;
+  const original = controller.call;
+  let task, nextPoll;
+  controller.call = async (command) => {
+    const reply = await original.call(controller, command);
+    if (command.action === "poll") {
+      if (task) nextPoll = command;
+      else if (command.handle === null) {
+        // The application reconnects before the old poll reports its timeout.
+        await instance.connect();
+        task = await instance.task();
+        throw new AwError("ETIMEDOUT", { transport: true, requestSent: true });
+      }
+    }
+    return reply;
+  };
+  try {
+    await instance.releaseRegistration({ ...instance.connection });
+    await until(() => nextPoll);
+    assert.deepEqual(nextPoll.handle, task.connection.handle);
+    assert.equal(instance.connection, task.connection);
+    assert(task._activeScope());
+    assert(await task.call({ method: "status" }));
+  } finally {
+    controller.call = original;
+    await task?.close();
   }
 }
 
@@ -104,7 +134,7 @@ test(
         },
       });
     const first = create(),
-      second = create();
+      second = create({ endpoint: root + "/state/io.sock" });
     first.listen();
     second.listen();
     try {
@@ -133,11 +163,30 @@ test(
       assert(!active.fallback);
       await cli("connect", "--sdk-instance", second.applicationId);
       await until(() => second.state === "ready");
+      const sibling = first.connection;
+      const stale = await second.task();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = second.connection;
+        // Release the root at the Service only, leaving the listener's handle stale.
+        await second.releaseRegistration({ ...previous });
+        await until(() => second.state === "ready" && second.connection !== previous);
+        assert.deepEqual(second.connection.identity, previous.identity);
+        assert.notDeepEqual(second.connection.handle, previous.handle);
+        const fresh = await second.task();
+        assert(fresh._activeScope());
+        await fresh.close();
+      }
+      await checkLatePollTimeout(second);
+      assert(stale.fallback);
+      await stale.close();
+      assert.equal(first.connection, sibling);
+      assert(active._activeScope());
       await active.close();
       await cli("disconnect", "--sdk-instance", first.applicationId);
       await until(() => first.state === "detached");
       assert.equal(second.state, "ready");
       const poll = second.controller.poll.bind(second.controller);
+      const healthy = second.connection;
       let attempts = 0;
       second.controller.poll = async () => {
         if (++attempts === 1) throw Error("fixture control failure");
@@ -145,6 +194,7 @@ test(
       };
       await until(() => attempts >= 2 && !second.controller.pollFailed);
       assert.equal(second.lastError, undefined);
+      assert.equal(second.connection, healthy);
       const retained = await second.task();
       await stop();
       await until(() => retained.fallback);

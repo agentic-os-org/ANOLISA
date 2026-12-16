@@ -7,6 +7,7 @@ use asc_daemon_protocol::authorization::{
     AcceptedAuthorization, BackendSelection, ClaimPhase, ClaimResponse, Decision, DecisionClaim,
     DecisionVerdict, ExecutionPlan, ExecutionReceipt, OsAuthorizationRequest, ReceiptAck, Validate,
 };
+use asc_policy_types::denial::Denial;
 use asc_security_events::{EventResult, SecurityEvent};
 
 use crate::PeerCredentials;
@@ -21,7 +22,7 @@ const RECEIPT_GRACE_SECONDS: u64 = 86_400;
 
 /// Process-owned PDP port; requests cannot supply policies.
 pub trait AuthorizationEvaluator: Send + Sync {
-    /// Evaluates against one trusted policy snapshot.
+    /// Evaluates against one trusted policy snapshot and retains any denial details for audit.
     ///
     /// # Errors
     /// Returns invalid-input, policy-loading or evaluation failures.
@@ -29,7 +30,7 @@ pub trait AuthorizationEvaluator: Send + Sync {
         &self,
         request: &OsAuthorizationRequest,
         now: u64,
-    ) -> Result<Decision, AuthorizationError>;
+    ) -> Result<(Decision, Option<Denial>), AuthorizationError>;
 }
 
 /// Receipt storage port independent of the concrete event destinations.
@@ -45,6 +46,7 @@ struct PendingDecision {
     owner: u32,
     request: OsAuthorizationRequest,
     decision: Decision,
+    denial: Option<Denial>,
     accepted_at: Option<u64>,
     shell_executor: Option<ShellExecutor>,
     execution: Option<ExecutionPlan>,
@@ -96,6 +98,7 @@ impl PendingDecision {
         &mut self,
         peer: PeerCredentials,
         phase: ClaimPhase,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     ) -> Result<AcceptedAuthorization, AuthorizationError> {
         if self.claimed || (phase == ClaimPhase::ExecuteShell) != self.request.context.shell_handoff
         {
@@ -103,7 +106,7 @@ impl PendingDecision {
         }
         let accepted_at = self.accepted_at.ok_or(AuthorizationError::Conflict)?;
         if self.request.context.shell_handoff {
-            self.shell_executor = Some(ShellExecutor::pin(peer)?);
+            self.shell_executor = Some(ShellExecutor::pin(peer, pidfd)?);
         }
         let execution = self.execution.take().ok_or(AuthorizationError::Conflict)?;
         self.claimed = true;
@@ -168,7 +171,7 @@ impl AuthorizationService {
             });
             ensure_capacity(&pending, peer.uid())?;
         }
-        let decision = self.evaluator.evaluate(request, now)?;
+        let (decision, denial) = self.evaluator.evaluate(request, now)?;
         if decision.request_id != request.request_id
             || decision.execution_id != request.context.execution_id
             || decision.principal != request.context.agent
@@ -193,6 +196,7 @@ impl AuthorizationService {
                 owner: peer.uid(),
                 request: request.clone(),
                 decision: decision.clone(),
+                denial: denial.filter(|_| decision.verdict == DecisionVerdict::Deny),
                 accepted_at: None,
                 shell_executor: None,
                 claimed: false,
@@ -215,6 +219,20 @@ impl AuthorizationService {
         peer: PeerCredentials,
         claim: &DecisionClaim,
         now: u64,
+    ) -> Result<ClaimResponse, AuthorizationError> {
+        self.claim_with_pidfd(peer, claim, now, None)
+    }
+
+    /// Transfers a decision with an optional process descriptor from the authenticated socket.
+    ///
+    /// # Errors
+    /// Rejects foreign peers, expired acceptance, duplicate execution and invalid transitions.
+    pub fn claim_with_pidfd(
+        &self,
+        peer: PeerCredentials,
+        claim: &DecisionClaim,
+        now: u64,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
     ) -> Result<ClaimResponse, AuthorizationError> {
         let accepting = matches!(claim.phase, ClaimPhase::Accept | ClaimPhase::AcceptShell);
         if claim
@@ -302,7 +320,7 @@ impl AuthorizationService {
             return Ok(response);
         }
         let mut response = response;
-        response.authorization = Some(item.execute(peer, claim.phase)?);
+        response.authorization = Some(item.execute(peer, claim.phase, pidfd)?);
         Ok(response)
     }
 
@@ -329,7 +347,7 @@ impl AuthorizationService {
             return Err(AuthorizationError::Conflict);
         }
         validate_receipt(&item.decision, item.accepted_backend, receipt)?;
-        let event = receipt_event(peer, receipt, &item.decision)?;
+        let event = receipt_event(peer, receipt, &item.decision, item.denial.as_ref())?;
         if item
             .failed_receipt
             .as_ref()
@@ -380,7 +398,7 @@ fn host_finished_event(
         },
         recorded_at: now,
     };
-    let mut event = receipt_event(peer, &receipt, decision)?;
+    let mut event = receipt_event(peer, &receipt, decision, None)?;
     event.details.insert("host_finished".into(), true.into());
     if claimed {
         // The wrapper may have been killed after producing side effects.
@@ -449,6 +467,7 @@ fn receipt_event(
     peer: PeerCredentials,
     receipt: &ExecutionReceipt,
     decision: &Decision,
+    denial: Option<&Denial>,
 ) -> Result<SecurityEvent, AuthorizationError> {
     let serde_json::Value::Object(mut details) =
         serde_json::to_value(receipt).map_err(|_| AuthorizationError::Internal)?
@@ -475,6 +494,15 @@ fn receipt_event(
         "warnings".into(),
         serde_json::to_value(&decision.warnings).map_err(|_| AuthorizationError::Internal)?,
     );
+    if let Some(denial) = denial {
+        let serde_json::Value::Object(mut fields) =
+            serde_json::to_value(denial).map_err(|_| AuthorizationError::Internal)?
+        else {
+            return Err(AuthorizationError::Internal);
+        };
+        fields.insert("message".into(), decision.reason.clone().into());
+        details.insert("denial".into(), fields.into());
+    }
     let mut event = SecurityEvent::new("authorization_receipt", "sandbox", details);
     event.uid = peer.uid();
     event.pid = peer.pid();
@@ -534,9 +562,9 @@ mod tests {
             &self,
             request: &OsAuthorizationRequest,
             now: u64,
-        ) -> Result<Decision, AuthorizationError> {
+        ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
             let index = self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Decision {
+            let decision = Decision {
                 decision_id: format!("decision-{index}"),
                 request_id: request.request_id.clone(),
                 execution_id: request.context.execution_id.clone(),
@@ -551,7 +579,12 @@ mod tests {
                 approval_requirements: vec![],
                 warnings: vec!["test warning".into()],
                 require_files: vec![],
-            })
+            };
+            let denial =
+                (self.verdict == DecisionVerdict::Deny).then_some(Denial::MissingPermission {
+                    actions: &["network.use"],
+                });
+            Ok((decision, denial))
         }
     }
     #[derive(Default)]
@@ -872,7 +905,11 @@ mod tests {
         assert!(service.claim(peer(1000), &claim, 103).is_err());
     }
 
-    fn claim_shell(service: &AuthorizationService, launcher: PeerCredentials) -> Decision {
+    fn claim_shell(
+        service: &AuthorizationService,
+        launcher: PeerCredentials,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    ) -> Decision {
         let decision = service.evaluate(launcher, &shell_request(), 100).unwrap();
         let mut plan = execution(&decision);
         plan.spec.launch.env.clear();
@@ -885,20 +922,48 @@ mod tests {
         service.claim(launcher, &claim, 101).unwrap();
         claim.phase = ClaimPhase::ExecuteShell;
         claim.execution = None;
-        service.claim(launcher, &claim, 102).unwrap();
+        service
+            .claim_with_pidfd(launcher, &claim, 102, pidfd)
+            .unwrap();
         decision
     }
 
     #[test]
     fn exited_shell_releases_quota_and_live_shell_outlives_decision_expiry() {
-        let (service, _, sink) = setup(DecisionVerdict::Allow);
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        verify_shell_exit_receipts(child, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shell_pidfd_keeps_live_quota_and_records_exit() {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
         let mut child = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
             .unwrap();
+        match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+            Ok(fd) => verify_shell_exit_receipts(child, Some(Arc::new(fd))),
+            Err(error) => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                assert_eq!(error, rustix::io::Errno::NOSYS, "pidfd_open failed");
+            }
+        }
+    }
+
+    fn verify_shell_exit_receipts(
+        mut child: std::process::Child,
+        pidfd: Option<Arc<std::os::fd::OwnedFd>>,
+    ) {
+        let (service, _, sink) = setup(DecisionVerdict::Allow);
         let launcher = PeerCredentials::new(1000, 1000, child.id());
         let decisions: Vec<_> = (0..MAX_PENDING_PER_UID)
-            .map(|_| claim_shell(&service, launcher))
+            .map(|_| claim_shell(&service, launcher, pidfd.clone()))
             .collect();
         service.reap_shell_receipts(100_000).unwrap();
         assert!(sink.events.lock().unwrap().is_empty());
@@ -909,6 +974,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         service.reap_shell_receipts(100_001).unwrap();
+        service.reap_shell_receipts(100_002).unwrap();
         let events = sink.events.lock().unwrap();
         assert_eq!(events.len(), MAX_PENDING_PER_UID);
         assert!(events.iter().all(|event| {
@@ -922,7 +988,11 @@ mod tests {
             execution: None,
             run_id: None,
         };
-        assert!(service.claim(launcher, &replay, 100_002).is_err());
+        assert!(
+            service
+                .claim_with_pidfd(launcher, &replay, 100_002, pidfd)
+                .is_err()
+        );
     }
 
     #[test]
@@ -931,7 +1001,7 @@ mod tests {
         let launcher = PeerCredentials::new(1000, 1000, std::process::id());
         let mut decisions = Vec::new();
         for _ in 0..MAX_PENDING_PER_UID {
-            decisions.push(claim_shell(&service, launcher));
+            decisions.push(claim_shell(&service, launcher, None));
         }
         sink.fails.store(true, Ordering::SeqCst);
         for decision in &decisions {
@@ -1094,6 +1164,7 @@ mod tests {
         assert_eq!(events[0].details["policy_version"], "publication-1");
         assert_eq!(events[0].details["principal"]["agentType"], "codex");
         assert_eq!(events[0].details["warnings"], json!(["test warning"]));
+        assert!(!events[0].details.contains_key("denial"));
     }
 
     #[test]
@@ -1162,15 +1233,35 @@ mod tests {
         report.approval = Some(true);
         assert!(service.report(peer(1000), &report).is_ok());
         for verdict in [DecisionVerdict::Deny, DecisionVerdict::Defer] {
-            let (service, _, _) = setup(verdict);
+            let (service, _, sink) = setup(verdict);
             let decision = service.evaluate(peer(1000), &request(), 100).unwrap();
             let mut report = receipt(&decision);
             assert!(matches!(
                 service.report(peer(1000), &report),
                 Err(AuthorizationError::InvalidArgument)
             ));
-            report.result = ExecutionResult::default();
+            assert!(sink.events.lock().unwrap().is_empty());
+            report.result = ExecutionResult {
+                error: Some("caller supplied explanation".into()),
+                ..Default::default()
+            };
             assert!(service.report(peer(1000), &report).unwrap().recorded);
+            let events = sink.events.lock().unwrap();
+            assert_eq!(events.len(), 1);
+            let details = &events[0].details;
+            assert_eq!(details["result"]["error"], "caller supplied explanation");
+            if verdict == DecisionVerdict::Deny {
+                assert_eq!(
+                    details["denial"],
+                    json!({
+                        "reason_code": "missing_permission",
+                        "actions": ["network.use"],
+                        "message": "test"
+                    })
+                );
+            } else {
+                assert!(!details.contains_key("denial"));
+            }
         }
     }
 

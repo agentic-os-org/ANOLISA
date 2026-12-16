@@ -188,7 +188,8 @@ PDP 的请求转换按请求类型复用，不按每个 PEP 建立 adaptor；不
 
 Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的 `asc-policy-cedar`、`PolicySource::Cedar` 和精确 schema 引用为基础，复用其 PST（公共语法树），还原 `PolicySet` 后由进程内 `cedar-policy::Authorizer` 求值。策略快照固定版本，Request 表达本次主体、动作、资源引用和 context，Entities 提供所引用对象的属性。
 
-共享 schema revision 1 支持 `Subject.agentType`、主体条件、`process.spawn` 和约定的 `@advice`。OS 授权 PDP 对请求主体求值；AgentSight 使用 Scope/Binding 选择进程，拒绝带主体条件或注解的策略。
+OS 授权 PDP 对请求主体求值。AgentSight 使用 Scope/Binding 选择进程，文件规则转换时将
+`@id` 和经过校验的 `forbid` 文案作为元数据处理，详见[转换契约](AGENTSIGHT_CEDAR_TRANSLATION_zh.md)。
 
 ### 4.1 程序调用与文件执行
 
@@ -208,6 +209,35 @@ Cedar 接入以 [#9298](https://github.com/agentic-os-org/ANOLISA/pull/9298) 的
 ### 4.2 五态与处理要求
 
 Cedar 给出每次查询的 Allow/Deny、原因规则 ID 和 diagnostics；PDP 结合调用授权、范围计算及相关 permit 的 advice，形成五态与有效权限。不能仅凭一次目录查询或 Cedar Allow 启动；advice 汇总也不能遗漏其他相关许可规则。
+
+PDP 通过 `evaluate_detailed` 向 daemon 返回决定和可选的 `Denial`。只有 DENY 带有结构化原因。
+RPC 仍通过 `Decision.reason` 返回可读文案，不回传内部规则标识、路径探针或 Cedar 诊断。
+导致拒绝的规则可提供[静态文案](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#cedar-policy-源码)。
+目录裁剪、未命中的规则和求值出错的规则均不贡献拒绝文案。
+
+daemon 将原因与原决定一起保存。回执校验通过后，`authorization_receipt.details.denial`
+中的 `message` 取自原决定，`reason_code` 区分以下情况。
+
+| 原因码 | 诊断依据 |
+|---|---|
+| `explicit_forbid` | `matched_rules` 记录导致拒绝的规则，启动检查合并两个视角 |
+| `missing_permission` | `actions` 列出缺少授权的操作，启动时任一视角获准即可满足该项 |
+| `evaluation_error` | `failed_rules` 记录 Cedar 报错的规则，构造查询失败时可为空 |
+| `unsupported_projection` | 无法将权限投影为可执行的沙箱约束 |
+| `invalid_transform` | 命令替换无效或存在冲突 |
+| `execution_restriction` | 请求中的启动限制阻止执行，例如初始程序位于 noexec 范围 |
+
+规则引用包含 `action`、`policy_id`、`revision` 和原始 `statement_id`。
+可选 `rule_id` 取自不超过 128 字节且满足拒绝文案显示要求的 `@id`。
+含控制字符、双向文本控制符或只含空白和零宽字符的标签会从回执中省略，策略仍按原规则求值。
+每次最多保存 16 条引用，`omitted_rules` 记录其余数量。
+回执沿用决定时的 `policy_version`，不重新求值，
+也不从调用方上报的 `result.error` 推断原因。未收到回执时不会单独写入拒绝事件。
+
+`sec.events.list` 和 `sec.events.get` 沿用 UID 查询范围，仅 root 可跨 UID 查询。
+daemon 根据已认证的调用方角色返回事件详情。`PolicyAdministrator` 可查看完整的
+`details.denial`，普通用户只能查看其中的 `reason_code`、`message` 和 `actions`。
+此过滤仅作用于查询响应，SQLite 和 JSONL 保留完整审计记录。
 
 advice 沿用 AGT 的 `warn / escalate / transform` JSON 结构，例如 `{"verdict":"escalate","reason":"approval_required"}`；transform 使用 `{"path":"$target.args","value":["--safe"]}` 结构。普通 permit 不能取消重叠规则的审批要求；带 advice 的 permit 本身也必须包含完整授权条件。
 

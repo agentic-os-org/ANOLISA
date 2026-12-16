@@ -83,6 +83,23 @@ fn resolve_one(
     diagnostics: &mut Vec<String>,
 ) -> (EnvValue, EnvValue) {
     match spec.kind {
+        EnvKind::IntentMode => {
+            let mode = match raw {
+                Some(mode @ ("observe" | "block")) => mode,
+                None | Some("") => "-",
+                Some(_) => {
+                    diagnostics.push(fallback(spec.name, &EnvValue::text("-")));
+                    "-"
+                }
+            };
+            (EnvValue::text(mode), EnvValue::text("-"))
+        }
+        EnvKind::ExactOne => {
+            if !matches!(raw, None | Some("" | "0" | "1")) {
+                diagnostics.push(fallback(spec.name, &EnvValue::Bool(false)));
+            }
+            (EnvValue::Bool(raw == Some("1")), EnvValue::Bool(false))
+        }
         EnvKind::Literal(default) => (
             EnvValue::text(raw.unwrap_or(default)),
             EnvValue::text(default),
@@ -362,6 +379,11 @@ fn printable(character: char) -> bool {
 
 /// Reports whether the hook runs, applying the PII enable-switch precedence.
 pub(crate) fn enabled(values: &[ResolvedEnv]) -> bool {
+    if let Some(mode) = find(values, "ASC_INTENT_DRIFT_MODE") {
+        return mode.effective.as_str() != "-"
+            || find(values, "ASC_INTENT_DRIFT_AUDIT")
+                .is_some_and(|value| value.effective == EnvValue::Bool(true));
+    }
     let hook = find(values, "PII_CHECKER_HOOK_ENABLED");
     let legacy = find(values, "PII_CHECKER_ENABLED");
     if let (Some(hook), Some(legacy)) = (hook, legacy) {
@@ -388,6 +410,7 @@ pub(crate) fn mode(values: &[ResolvedEnv], default: &str) -> String {
         return "all-shell".to_owned();
     }
     for name in [
+        "ASC_INTENT_DRIFT_MODE",
         "CODE_SCANNER_MODE",
         "PROMPT_SCANNER_MODE",
         "PII_CHECKER_MODE",

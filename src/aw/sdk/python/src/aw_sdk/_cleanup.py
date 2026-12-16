@@ -27,7 +27,9 @@ def fresh_error(error: BaseException) -> Exception:
     return AwError("attachment_failed")
 
 
-async def close_task_event(task: "Task", hook: dict, payload: dict, rpc_fn: Callable) -> None:
+async def close_task_event(
+    task: "Task", hook: dict, payload: dict, rpc_fn: Callable, cause: BaseException | None
+) -> None:
     """Drain an interrupted event without poisoning healthy sibling Tasks on transport faults."""
     if task._closing:
         await asyncio.shield(task._closing)
@@ -55,6 +57,13 @@ async def close_task_event(task: "Task", hook: dict, payload: dict, rpc_fn: Call
             task.instance.timeout_ms,
         )
     except AwError as error:
+        # An earlier step may own an event. Only the close reply can rule it out.
+        if (
+            isinstance(cause, AwError)
+            and cause.code == "invocation_input_mismatch"
+            and error.code == "invocation_retired_or_unknown"
+        ):
+            return
         if error.code == "stale_service":
             task.instance.lost(task.connection, error)
         elif error.code != "sdk_input_invalid":

@@ -33,11 +33,12 @@ export class Controller {
   }
   async loop() {
     while (!this.stopped) {
+      const connection = this.instance.connection;
       try {
         await this.cycle();
       } catch (error) {
-        if (error.unavailable && this.instance.connection)
-          this.instance.lost(this.instance.connection, error);
+        if (error.unavailable && connection && this.instance.connection === connection)
+          this.instance.lost(connection, error);
         if (!error.unavailable && error.code !== "stale_service") {
           this.instance.lastError = error;
           this.enabled = false;
@@ -100,13 +101,30 @@ export class Controller {
         },
       };
     }
-    return this.call({
+    const connection = instance.connection;
+    const poll = {
       action: "poll",
       key: instance.controlKey,
       target: o.target,
       availability: o.availability,
-      handle: instance.connection?.handle ?? null,
-    });
+      handle: connection?.handle ?? null,
+    };
+    try {
+      return await this.call(poll);
+    } catch (error) {
+      if (!connection || error.code !== "sdk_control_not_ready") throw error;
+      // A closing registration can still own work. Only retire a confirmed terminal handle.
+      const { result } = await rpc(o.endpoint, connection.identity, {
+        method: "registration",
+        command: { action: "query", key: connection.handle.key },
+      }, o.timeoutMs);
+      if (instance.connection !== connection || !isDeepStrictEqual(result.handle, connection.handle) ||
+          !["released", "expired"].includes(result.state)) throw error;
+      connection.released = true;
+      instance.lost(connection, error);
+      // Read any pending detach before the normal reconnect path runs.
+      return this.call({ ...poll, handle: null });
+    }
   }
   async cycle() {
     const instance = this.instance;

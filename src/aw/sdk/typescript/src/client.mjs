@@ -276,7 +276,7 @@ export class Instance {
       this.presenter?.abort();
       this.state = "unavailable";
       this.attachmentUnavailable = true;
-      this.retired = connection;
+      this.retired = connection.released ? undefined : connection;
       this.connection = undefined;
     }
     for (const task of this.tasks)
@@ -433,13 +433,13 @@ export class Task {
     try {
       return await this.invokeStep(hook, payload, signal);
     } catch (error) {
-      await this.abortEvent(hook, payload);
+      await this.abortEvent(hook, payload, error);
       throw error;
     }
   }
-  async abortEvent(hook, payload) {
+  async abortEvent(hook, payload, cause) {
     try {
-      await this.closeEvent(hook, payload);
+      await this.closeEvent(hook, payload, cause);
     } catch (error) {
       // Normalization rejected this payload before the Service could open an event.
       if (error instanceof AwError && error.code === "sdk_input_invalid") return;
@@ -448,7 +448,7 @@ export class Task {
     }
   }
   /** Drain an interrupted event independently of the caller's aborted signal. */
-  async closeEvent(hook, payload) {
+  async closeEvent(hook, payload, cause) {
     if (this.closing) return this.closing;
     if (!this.binding || this.closed || this.instance.releases?.has(this) || this.fallback || this.connectionError)
       return;
@@ -467,6 +467,9 @@ export class Task {
         this.instance.options.timeoutMs,
       );
     } catch (error) {
+      // An earlier step may own an event. Only the close reply can rule it out.
+      if (cause instanceof AwError && cause.code === "invocation_input_mismatch" &&
+          error instanceof AwError && error.code === "invocation_retired_or_unknown") return;
       if (error.code === "stale_service") this.instance.lost(this.connection, error);
       else if (error.code !== "sdk_input_invalid") this.connectionError = error;
       throw error;
@@ -538,7 +541,7 @@ export class Task {
     try {
       return await this.invokeStepRaw(hook, payload, signal, checkSnapshot);
     } catch (error) {
-      await this.abortEvent(hook, payload);
+      await this.abortEvent(hook, payload, error);
       throw error;
     }
   }

@@ -220,6 +220,32 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
+def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+    args = item.get("arguments")
+    if not isinstance(args, dict):
+        return None
+
+    if item.get("name") == "read":
+        # A native read names one literal file, not a shell command. Only
+        # the entry file is evidence of loading a skill from this path.
+        path = args.get("path", args.get("file_path"))
+        if not isinstance(path, str) or "\0" in path:
+            return None
+        parts = path.rsplit("/", 3)
+        if len(parts) < 3 or parts[-3] != "skills" or parts[-1] != "SKILL.md":
+            return None
+        name = parts[-2]
+        if not name or name in _NAVIGATION or any(c in name for c in _GLOB_CHARS):
+            return None
+        return name
+
+    command = args.get("command")
+    if not isinstance(command, str):
+        return None
+    skill = find_skill_in_command(command, skill_paths)
+    return skill or extract_skill_from_command_direct(command, skill_paths)
+
+
 def parse_timestamp(ts) -> str:
     if isinstance(ts, bool):
         return "unknown"
@@ -260,7 +286,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
                 try:
                     data = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (ValueError, RecursionError):
+                    # ValueError covers invalid UTF-8, JSON syntax and oversized
+                    # integers. Excessive nesting can raise RecursionError.
                     continue
 
                 # A non-object line (array/scalar) has no event fields; skip it
@@ -283,24 +311,7 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            args = item.get("arguments", {})
-                            if not isinstance(args, dict):
-                                continue
-                            command = args.get("command", "")
-
-                            # Only strings can be matched against skill paths;
-                            # a list/number/object command must not reach
-                            # re.search, which would abort the whole file and
-                            # drop every later valid skill call.
-                            if not isinstance(command, str):
-                                continue
-
-                            skill_name = find_skill_in_command(command, skill_paths)
-                            if not skill_name:
-                                skill_name = extract_skill_from_command_direct(
-                                    command, skill_paths
-                                )
-
+                            skill_name = _skill_from_tool_call(item, skill_paths)
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1

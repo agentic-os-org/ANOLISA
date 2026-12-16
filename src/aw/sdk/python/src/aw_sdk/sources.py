@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Iterable, Mapping
 from uuid import uuid4
 
+from aw_sdk._execution_context import ExecutionContext, current_execution_context
 from aw_sdk._source_helpers import (
     ActiveStream,
     compaction_fields,
@@ -49,6 +50,7 @@ __all__ = [
     "DEFAULT_EVENTS",
     "DEFAULT_MAX_STREAM_BYTES",
     "DEFAULT_MAX_STREAM_ITEMS",
+    "ExecutionContext",
     "Instrumentation",
     "LanguageSource",
     "SOURCE_PROTOCOL",
@@ -56,6 +58,7 @@ __all__ = [
     "SourceResultWithheld",
     "SourceSession",
     "confirm_source_routes",
+    "current_execution_context",
     "source_capabilities",
 ]
 
@@ -590,19 +593,18 @@ class LanguageSource:
         reconnect_ms: int = 1000,
     ) -> "LanguageSource":
         """Create an owned sdk/application Instance with canonical route confirmation."""
-        if events is None:
-            events = (
-                (*DEFAULT_EVENTS, "permission.request")
-                if on_approval_requested
-                else DEFAULT_EVENTS
-            )
         capabilities = source_capabilities(
-            events,
+            DEFAULT_EVENTS if events is None else events,
             on_approval_requested=on_approval_requested,
             replace_input=replace_input,
             replace_result=replace_result,
             withhold_result=withhold_result,
         )
+        # Instance infers approval events when a presenter has no declared ask.
+        if callable(on_approval_requested) and not any(
+            "ask" in effects for effects in capabilities["events"].values()
+        ):
+            on_approval_requested = None
         instance = Instance(
             reloadable=reloadable,
             on_approval_requested=on_approval_requested,

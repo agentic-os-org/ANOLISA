@@ -45,7 +45,11 @@ cosh-cli audit prune --dry-run
 
 在 `cosh-shell` 中，`/audit status`、`/audit trace current` 和 `/audit export current <dir>` 是相同操作的有界入口。
 
-导出目录包含 `events.jsonl`、`summary.json`、`manifest.json` 和 `SHA256SUMS`。导出内容会脱敏并以原子方式发布；`--force` 只能替换带有有效 cosh 审计清单的目录。版本 1 只支持预览保留计划，因此 `audit prune` 必须带 `--dry-run`，不会删除数据。
+导出目录包含 `events.jsonl`、`summary.json`、`manifest.json` 和 `SHA256SUMS`。Cosh 对导出内容脱敏并以原子方式发布。`--force` 只替换完整的导出包，目录须只包含这四个普通文件且校验和匹配。如果添加了附件或修改了导出文件，请选择新的输出目录。
+
+如果 `--force` 报告 `export published; could not clean backup`，新导出包已经发布。Cosh 仍会尝试记录 `export.created`，并以 `AuditExportError` 退出。请先检查错误消息中指定的备份目录，再决定是否删除剩余文件。无需重新导出。
+
+版本 1 只支持预览保留计划，因此 `audit prune` 必须带 `--dry-run`，不会删除数据。
 
 审计默认在每用户范围内为 active 和 closed v1 segment 合计提供 100 MiB 预算。
 写入准入通过共享锁计入缓冲字节，持续写入与多个 writer 仍受同一个上限约束。

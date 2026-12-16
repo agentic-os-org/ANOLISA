@@ -395,5 +395,5 @@ fn final_legacy_gate_binds_plaintext_and_foreground_readiness() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "{evidence}");
-    assert!(evidence.contains("# pass 8"), "{evidence}");
+    assert!(evidence.contains("# pass 10"), "{evidence}");
 }

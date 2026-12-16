@@ -76,6 +76,7 @@ struct EventEntry {
 }
 
 enum Job {
+    Wake,
     Resume {
         request_id: String,
         raw: String,
@@ -382,7 +383,7 @@ impl Runtime {
                 key.clone(),
                 EventEntry {
                     instance_id: instance_id.clone(),
-                    sender,
+                    sender: sender.clone(),
                     cancelled: Arc::clone(&cancelled),
                     context: Arc::clone(&context),
                 },
@@ -419,7 +420,9 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
-                    let event = event.with_obligation_audit(&obligation_audit);
+                    let event = event
+                        .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
+                        .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({
                         "generation":runtime.identity.generation,"config_revision":host.revision(),
                         "binding_id":host.target(),"instance_id":instance_id,"event_id":thread_key,
@@ -466,7 +469,7 @@ impl Runtime {
                             } else {
                                 let _ = ready.send(Ok(json!(handle)));
                             }
-                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), receiver, automatic, ordered, approval_timeout, prompt_selected);
+                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), (sender, receiver), automatic, ordered, approval_timeout, prompt_selected);
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }
@@ -506,7 +509,7 @@ impl Runtime {
                 entry.cancelled.store(true, Ordering::Release);
             }
             self.cancel_shadow(|_| true)?;
-            // Dropping registry senders wakes idle event workers; in-flight handlers are bounded.
+            // Each worker keeps a sender and checks cancellation after at most 20 ms of idle wait.
             events.clear();
             self.expired
                 .lock()

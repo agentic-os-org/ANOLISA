@@ -23,7 +23,7 @@ impl Runtime {
         identity: (&str, &str, &Value),
         event: &aw_host::Event<'_>,
         lease: (&AtomicBool, &evidence::Cell, Option<&policy::Execution>),
-        receiver: Receiver<Job>,
+        (sender, receiver): (SyncSender<Job>, Receiver<Job>),
         automatic: bool,
         ordered: bool,
         approval_timeout: Option<std::time::Duration>,
@@ -36,7 +36,7 @@ impl Runtime {
         let mut claimed = BTreeSet::new();
         let mut panicked = false;
         let completed_steps = AtomicU64::new(0);
-        let settled_steps = Mutex::new(0);
+        let final_reply = Mutex::new(None);
         let completed_mask = AtomicU64::new(0);
         let callbacks = event.callback_steps();
         let native_prompt = original["name"] == "permission.request" && approval_timeout.is_some();
@@ -57,12 +57,13 @@ impl Runtime {
         let deliver = |reply: SyncSender<Result<Value>>, result| {
             // Publish the native replies in the same order as settlement. The
             // final reply may immediately cause another event to be opened.
-            let Ok(mut settled) = settled_steps.lock() else {
+            let Ok(mut deferred) = final_reply.lock() else {
                 let _ = reply.send(Err(rejected("state_poisoned")));
                 return;
             };
-            *settled += 1;
-            if *settled == step_count && !holding() {
+            let settled = completed_steps.load(Ordering::Relaxed) + 1;
+            let done = settled == step_count && !holding();
+            if done {
                 if has_shadows {
                     // A replayable Stop keeps its slot until the terminal receipt commits.
                     reserve_shadow();
@@ -75,8 +76,15 @@ impl Runtime {
                     cancelled.store(true, Ordering::Release);
                 }
             }
-            completed_steps.fetch_add(1, Ordering::Release);
-            let _ = reply.send(result);
+            completed_steps.store(settled, Ordering::Release);
+            if automatic && done {
+                *deferred = Some((reply, result));
+                // A full queue already wakes the loop. Never block a scoped worker
+                // or the event thread itself on a send to its own queue.
+                let _ = sender.try_send(Job::Wake);
+            } else {
+                let _ = reply.send(result);
+            }
         };
         thread::scope(|scope| {
             let mut children = Vec::new();
@@ -112,12 +120,16 @@ impl Runtime {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 match job {
+                    Job::Wake => continue,
                     Job::Resume {
                         request_id,
                         raw,
                         cwd,
                         reply,
                     } => {
+                        // The final step can request approval while recv_timeout waits.
+                        let callbacks_done = completed_steps.load(Ordering::Acquire) == step_count;
+                        let pending = holding();
                         let result = self.resume_approval(key, &request_id, &raw, &cwd, event).and_then(|mut result| {
                             if callbacks_done && result["decision"] == "allow_once" {
                                 let state = rewrite.lock().map_err(|_| rejected("input_replacement_state"))?;
@@ -134,8 +146,15 @@ impl Runtime {
                         {
                             reserve_shadow();
                         }
-                        if pending && result.is_err() && !holding() {
-                            cancelled.store(true, Ordering::Release);
+                        if pending && !holding() {
+                            if result.is_err() {
+                                cancelled.store(true, Ordering::Release);
+                            }
+                            if automatic && callbacks_done {
+                                *final_reply.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some((reply, result));
+                                break;
+                            }
                         }
                         let _ = reply.send(result);
                     }
@@ -381,8 +400,7 @@ impl Runtime {
             for child in children {
                 panicked |= child.join().is_err();
             }
-            // Moving the event can disconnect the foreground queue while the final
-            // callback is sending its reply. Check delivery after joining the senders.
+            // A callback can finish during cancellation or expiry.
             let callbacks_done = completed_steps.load(Ordering::Acquire) == step_count;
             context.close();
             let status = if panicked {
@@ -409,14 +427,22 @@ impl Runtime {
                 automatic,
                 execution,
             );
-            if let Some(reply) = close {
-                let _ = reply
-                    .send(completed.map(|evidence| json!({"closed": true, "evidence": evidence})));
-            }
             if panicked {
                 self.stopped.store(true, Ordering::Release);
             }
             self.audit.release(key);
+            if let Some((reply, result)) =
+                final_reply.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let retired = completed
+                    .as_ref()
+                    .map_err(|_| rejected("event_retirement_failed"));
+                let _ = reply.send(retired.and(result));
+            }
+            if let Some(reply) = close {
+                let _ = reply
+                    .send(completed.map(|evidence| json!({"closed": true, "evidence": evidence})));
+            }
 
             if automatic && callbacks_done && shadow_reserved.load(Ordering::Acquire) {
                 self.evaluate_shadows(key, instance_id, event, execution, cancelled);

@@ -13,8 +13,23 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
+
+
+class _DuplicateKeyError(ValueError):
+    """Keep ambiguous settings out of the malformed-file recovery path."""
+
+
+def _unique_object(pairs: list) -> dict:
+    # The default decoder silently drops every occurrence except the last.
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
+        obj[key] = value
+    return obj
 
 
 def _backup_privately(src_path, dst_path):
@@ -50,6 +65,29 @@ def _backup_privately(src_path, dst_path):
                 pass
 
 
+def _try_merge_lock(target: str) -> int:
+    # Replacing the settings changes its inode. Keep the lock on an object
+    # that survives publication, even when the destination is initially absent.
+    parent = os.path.dirname(target)
+    if os.name == "nt":
+        # Delete on close also releases the reservation on process exit.
+        guard = os.path.join(parent, f".{os.path.basename(target)}.merge.lock")
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+        return os.open(guard, flags, 0o600)
+
+    import fcntl
+
+    # A directory lock leaves no stale file after a crash. Merges in the
+    # same directory share this short critical section on POSIX.
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def merge(json_str, config_path):
     """Parse input JSON, merge mcpServers into existing config, write back.
 
@@ -62,8 +100,10 @@ def merge(json_str, config_path):
         sys.exit(1)
 
     try:
-        new = json.loads(json_str)
-    except json.JSONDecodeError as e:
+        new = json.loads(
+            json_str.removeprefix("\ufeff"), object_pairs_hook=_unique_object
+        )
+    except (json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -77,13 +117,54 @@ def merge(json_str, config_path):
     if not servers:
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
+    # Reject the entire update before touching the settings or their backup.
+    if not _check_servers(servers, warn_unsupported=False):
+        sys.exit(1)
 
-    # Read existing config
+    # Follow an existing dotfile link, but replace a dangling link itself.
+    if os.path.islink(config_path) and not os.path.exists(config_path):
+        parent = os.path.realpath(os.path.dirname(config_path) or ".")
+        target = os.path.join(parent, os.path.basename(config_path))
+    else:
+        target = os.path.realpath(config_path)
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                lock = _try_merge_lock(target)
+                break
+            except (BlockingIOError, FileExistsError):
+                if time.monotonic() >= deadline:
+                    print(f"ERROR: Config busy: {config_path}", file=sys.stderr)
+                    sys.exit(1)
+                time.sleep(0.025)
+    except OSError as e:
+        print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        merged = _merge_locked(new, config_path, target)
+    finally:
+        os.close(lock)
+
+    print(json.dumps(merged, indent=2, ensure_ascii=False))
+    print(f"\nWritten to: {config_path}", file=sys.stderr)
+
+
+def _merge_locked(new: dict, config_path: str, target: str) -> dict:
+    """Read the current settings only after the preceding writer has finished."""
     existing = {}
     if os.path.exists(config_path):
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                existing = json.load(f)
+            with open(config_path, "r", encoding="utf-8-sig") as f:
+                existing = json.load(f, object_pairs_hook=_unique_object)
+        except _DuplicateKeyError as e:
+            print(
+                f"ERROR: {e} in {config_path}; refusing to overwrite it",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         except UnicodeDecodeError as e:
             # This merge rewrites the file, so an undecodable one is fatal:
             # the settings it holds may be ones this script cannot represent,
@@ -98,6 +179,17 @@ def merge(json_str, config_path):
             # pre-existing `.bak` symlink cannot be overwritten with secrets.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
             backup = f"{config_path}.bak"
+            # A regular .bak holds an earlier recovery copy; replacing it would
+            # destroy that copy before the caller can inspect this failure.
+            # Preserve both files and fail closed. Symlinks are still replaced
+            # atomically without following the link target (see below).
+            if os.path.lexists(backup) and not os.path.islink(backup):
+                print(
+                    f"ERROR: Cannot back up {config_path}: backup already exists at {backup}; "
+                    "refusing to overwrite it",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             try:
                 _backup_privately(config_path, backup)
             except OSError as backup_error:
@@ -120,7 +212,7 @@ def merge(json_str, config_path):
             print(f"WARNING: mcpServers in {config_path} is not an object; resetting it",
                   file=sys.stderr)
         existing["mcpServers"] = {}
-    existing["mcpServers"].update(servers)
+    existing["mcpServers"].update(new["mcpServers"])
 
     if "mcp" in new and isinstance(new["mcp"], dict):
         if not isinstance(existing.get("mcp"), dict):
@@ -139,17 +231,7 @@ def merge(json_str, config_path):
     # mode: a fresh staging file must start private (`0600`) from creation via
     # `mkstemp` before any headers or `env` secrets are written, avoiding both
     # a pre-chmod world-readable window and a predictable `<target>.tmp` path.
-    # `realpath` valid symlinks so renaming writes through to the linked
-    # dotfile, while keeping dangling symlinks at their own path so `os.replace`
-    # replaces the broken link instead of creating its missing target or
-    # parent directories.
-    if os.path.islink(config_path) and not os.path.exists(config_path):
-        parent = os.path.realpath(os.path.dirname(config_path) or ".")
-        target = os.path.join(parent, os.path.basename(config_path))
-    else:
-        target = os.path.realpath(config_path)
     target_dir = os.path.dirname(target) or "."
-    os.makedirs(target_dir, exist_ok=True)
     try:
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except OSError:
@@ -189,8 +271,7 @@ def merge(json_str, config_path):
             except OSError:
                 pass
 
-    print(json.dumps(existing, indent=2, ensure_ascii=False))
-    print(f"\nWritten to: {config_path}", file=sys.stderr)
+    return existing
 
 
 def check(config_path):
@@ -200,9 +281,9 @@ def check(config_path):
         sys.exit(1)
 
     try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        with open(config_path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f, object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
@@ -220,6 +301,13 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
+    ok = _check_servers(servers, warn_unsupported=True)
+    if ok:
+        print(f"OK: {len(servers)} server(s) in {config_path}")
+    sys.exit(0 if ok else 1)
+
+
+def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -246,14 +334,14 @@ def check(config_path):
                 )
                 ok = False
 
-        # No forbidden fields
-        bad = FORBIDDEN_FIELDS & cfg.keys()
-        if bad:
-            print(f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr)
+        if warn_unsupported:
+            bad = FORBIDDEN_FIELDS & cfg.keys()
+            if bad:
+                print(
+                    f"WARNING: [{name}] has unsupported fields: {bad}", file=sys.stderr
+                )
 
-    if ok:
-        print(f"OK: {len(servers)} server(s) in {config_path}")
-    sys.exit(0 if ok else 1)
+    return ok
 
 
 def main():

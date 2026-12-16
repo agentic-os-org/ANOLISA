@@ -22,6 +22,7 @@ from typing import Any, Dict, Optional, Tuple
 from .config import load_config
 from .checkpoint_manager import (
     DEFAULT_TIMEOUT_S,
+    checkpoint_message_args,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
@@ -69,6 +70,24 @@ def _reject_if_cwd_inside_workspace(workspace: str) -> Optional[str]:
             "retryable": False,
         })
     return None
+
+
+def _resolve_and_check_workspace_cwd(workspace: str) -> Tuple[str, Optional[str]]:
+    """Resolve a workspace selector and refuse when cwd is inside it.
+
+    Bare workspace IDs must be resolved through the daemon before checking
+    ``cwd_inside_workspace``; otherwise ``Path(selector).resolve()`` would
+    treat the bare ID as a relative path under the current directory and
+    bypass the guard.
+    """
+    try:
+        registration_path = resolve_workspace_path(workspace)
+    except ValueError as error:
+        return "", _err(str(error))
+    rejection = _reject_if_cwd_inside_workspace(registration_path)
+    if rejection:
+        return "", rejection
+    return registration_path, None
 
 
 def _run_ws_ckpt_cmd(cmd: list) -> Tuple[bool, str]:
@@ -470,7 +489,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             "Current ws-ckpt plugin configuration:",
             f"  autoCheckpoint: {cfg.auto_checkpoint}",
             f"  autoCheckpointRuntime: {runtime_auto_checkpoint}{runtime_note}",
-            f"  workspace:      {cfg.workspace}",
+            f"  workspace:      {ws or cfg.workspace}",
         ]
         if cfg.cron_schedules:
             lines.append("  cronSchedules:")
@@ -576,7 +595,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             workspace, ws_err = _require_workspace()
             if ws_err:
                 return ws_err
-            rejection = _reject_if_cwd_inside_workspace(workspace)
+            _, rejection = _resolve_and_check_workspace_cwd(workspace)
             if rejection:
                 return rejection
         err = _persist_plugin_yaml(autoCheckpoint=coerced)
@@ -605,7 +624,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
         # session would then be refused by the same guard — switching the
         # config now would silently point the plugin at a workspace it
         # cannot operate on. Mirrors the autoCheckpoint branch above.
-        rejection = _reject_if_cwd_inside_workspace(new_path)
+        _, rejection = _resolve_and_check_workspace_cwd(new_path)
         if rejection:
             return rejection
         mgr = get_manager()
@@ -642,11 +661,19 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             return _err(f"Failed to persist config: {err}")
         mgr.config.cron_schedules = new_schedules
         cron_note = ""
+        CrontabManager.clear_last_lock_error()
         if not CrontabManager.sync_with_retry(ws, new_schedules):
-            cron_note = (
-                "\n\nWARNING: Failed to sync crontab after 3 attempts. "
-                "Config saved but cron snapshots will not run until next session start or manual retry."
-            )
+            lock_err = CrontabManager.last_lock_error()
+            if lock_err is not None:
+                cron_note = (
+                    f"\n\nWARNING: Failed to sync crontab due to cron lock failure: {lock_err.message} "
+                    "Config saved, but cron snapshots will not run until the lock issue is resolved."
+                )
+            else:
+                cron_note = (
+                    "\n\nWARNING: Failed to sync crontab after 3 attempts. "
+                    "Config saved but cron snapshots will not run until next session start or manual retry."
+                )
         return _ok(
             f"cronSchedules updated: {new_schedules or '(disabled)'}"
             + cron_note
@@ -714,14 +741,14 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
     workspace, ws_err = _resolve_workspace(args)
     if ws_err:
         return ws_err
-    rejection = _reject_if_cwd_inside_workspace(workspace)
+    _, rejection = _resolve_and_check_workspace_cwd(workspace)
     if rejection:
         return rejection
 
     message = (args.get("message") or "").strip() or "manual checkpoint"
 
-    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id,
-           "-m", message]
+    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id]
+    cmd.extend(checkpoint_message_args(message))
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 
@@ -769,11 +796,7 @@ def handle_ws_ckpt_rollback(
         return ws_err
     registration = None
     if not preview:
-        try:
-            registration_path = resolve_workspace_path(workspace)
-        except ValueError as error:
-            return _err(str(error))
-        rejection = _reject_if_cwd_inside_workspace(registration_path)
+        registration_path, rejection = _resolve_and_check_workspace_cwd(workspace)
         if rejection:
             return rejection
         registration = workspace_registration_path(registration_path)

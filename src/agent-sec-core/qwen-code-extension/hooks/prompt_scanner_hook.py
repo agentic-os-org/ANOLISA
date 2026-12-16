@@ -103,7 +103,7 @@ def _build_reason(scan_result: dict[str, Any]) -> str:
 def _block(scan_result: dict[str, Any]) -> None:
     """Output a blocking decision to reject the prompt."""
     reason = _build_reason(scan_result)
-    print(json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False))
+    print(json.dumps({"decision": "deny", "reason": reason}))
 
 
 def _invalid_mode_output() -> str:
@@ -116,8 +116,7 @@ def _invalid_mode_output() -> str:
                 f"[prompt-scanner] Invalid PROMPT_SCANNER_MODE {configured_mode!r}; expected "
                 "'observe' or 'deny'. Falling back to observe mode; execution will continue."
             ),
-        },
-        ensure_ascii=False,
+        }
     )
 
 
@@ -133,7 +132,7 @@ def main() -> None:
 
     # 1. Read stdin JSON (fail-open)
     try:
-        input_data = json.load(sys.stdin)
+        input_data = json.load(sys.stdin.buffer)
     except (json.JSONDecodeError, EOFError, ValueError):
         print(_noop())
         return
@@ -144,7 +143,7 @@ def main() -> None:
 
     # 2. Extract user prompt text
     prompt_text = input_data.get("prompt", "")
-    if not isinstance(prompt_text, str) or not prompt_text.strip():
+    if not isinstance(prompt_text, str) or not (scan_input := prompt_text.strip()):
         print(_noop())
         return
 
@@ -174,11 +173,13 @@ def main() -> None:
             cmd,
             capture_output=True,
             check=False,
-            input=prompt_text,
-            text=True,
+            input=scan_input,
+            encoding="utf-8",
+            # The Python CLI decodes its stdin independently of the parent pipe.
+            env={**os.environ, "PYTHONIOENCODING": "utf-8"},
             timeout=_TIMEOUT,
         )
-    except (OSError, subprocess.SubprocessError, TimeoutError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         print(_noop())
         return
 

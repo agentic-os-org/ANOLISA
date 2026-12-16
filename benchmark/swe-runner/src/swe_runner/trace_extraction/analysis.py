@@ -119,6 +119,12 @@ def _counter_from_row(row: dict[str, str | int], key: str) -> Counter[str]:
         return Counter()
 
 
+def validate_trim_ratio(trim_ratio: float) -> None:
+    """Check the tail fraction for both CLI requests and direct analysis calls."""
+    if not 0 <= trim_ratio < 0.5:
+        raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+
+
 def analyze_trace_files(
     trace_root: str | Path,
     trim_ratio: float = 0.1,
@@ -126,8 +132,7 @@ def analyze_trace_files(
     include_metrics: bool = False,
 ) -> tuple[list[dict[str, str | int]], list[dict[str, str | int]]]:
     """Analyze trace JSON files and return per-trace and per-instance rows."""
-    if not 0 <= trim_ratio < 0.5:
-        raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+    validate_trim_ratio(trim_ratio)
 
     per_trace_rows: list[dict[str, str | int]] = []
     grouped_rows: dict[str, list[dict[str, str | int]]] = {}

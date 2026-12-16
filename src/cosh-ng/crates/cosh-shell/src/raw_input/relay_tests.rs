@@ -2267,8 +2267,11 @@ fn zsh_candidate_submit_precedes_later_tab_in_same_read() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            RawInputEvent::NativePathPromptIntercept { input, .. }
-                if input == "打开./definitely-not-command"
+            RawInputEvent::NativePathPromptIntercept {
+                input,
+                hold_until_prompt_boundary: None,
+                ..
+            } if input == "打开./definitely-not-command"
         )),
         "{events:?}"
     );

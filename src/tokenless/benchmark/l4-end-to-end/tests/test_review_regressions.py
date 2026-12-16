@@ -1241,8 +1241,8 @@ def test_interrupted_sweep_revokes_previous_clean_verdict(
 @pytest.mark.parametrize(
     ("root_name", "host", "arm", "decoy_root"),
     [
-        ("runs[ab]", "hostX-1", "a", "runsa"),
-        ("runs", "host[Y]-1", "b[z]", None),
+        ("runs[ab]", "host1-X", "a", "runsa"),
+        ("runs", "host1-[Y]", "b[z]", None),
     ],
 )
 def test_reproducibility_reads_literal_run_paths(
@@ -1273,7 +1273,7 @@ def test_reproducibility_reads_literal_run_paths(
     runs = tmp_path / root_name
     write_runs(runs, host, arm, 100)
     if decoy_root is not None:
-        write_runs(tmp_path / decoy_root, "hostDECOY-1", "decoy", 999)
+        write_runs(tmp_path / decoy_root, "host2-DECOY", "decoy", 999)
 
     output = tmp_path / "output" / "reproducibility.json"
     result = subprocess.run(
@@ -1538,6 +1538,17 @@ def test_capture_maximum_one_never_divides_by_zero() -> None:
         {"original": "second", "compressed": "b"},
     ]
     assert capture.thin(rows, 1, 0) == rows[:1]
+
+
+def test_capture_thin_keeps_nul_distinct_tool_result_pairs() -> None:
+    capture = load_analysis("extract_tool_results")
+    prefix = "path/" * 50
+    pairs = [(prefix, "a\0b"), (prefix + "\0a", "b"), (prefix, "a\0b")]
+    rows = [
+        {"original": original, "compressed": compressed, "call_id": index}
+        for index, (original, compressed) in enumerate(pairs)
+    ]
+    assert [row["call_id"] for row in capture.thin(rows, 400, 200)] == [0, 1]
 
 
 @pytest.mark.parametrize("dry", ["0", "1"])

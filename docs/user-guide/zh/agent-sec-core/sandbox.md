@@ -339,6 +339,21 @@ SQLite/JSONL 安全事件存储。Ack 表示全部必需写入完成，不代表
 导致上报失败。上报失败不重跑命令。待上报决定仅保存在进程内，daemon 重启后丢失。
 未配置授权接入时这些 RPC 返回 `unavailable`；直接 `sandbox run` 仍然可用。
 
+遇到 DENY 时，查看 `Decision.reason` 获取拒绝说明。导致拒绝的 `forbid` 可在
+[PAP 策略中配置文案](policy-cli.md#cedar-policy-源码)。缺少授权和求值失败时，
+PDP 分别给出对应的解释。收到有效回执后，daemon 会在 `authorization_receipt` 事件的
+`details.denial` 中记录拒绝原因。仅调用 `authorization.evaluate` 不会生成回执。
+
+使用 `sec.events.list` 查询回执详情时，需设置 `include_details: true`。
+如果已知 `event_id`，调用 `sec.events.get` 即可直接获取详情。
+两个接口都会按调用方角色过滤结果。普通用户可在 `details.denial` 中看到
+`reason_code`、`message` 和缺少授权时的 `actions`。策略管理员还可结合
+`details.policy_version` 查看 `matched_rules` 或 `failed_rules`。
+只有 root 可以查询其他 UID 的事件。
+
+回退到不支持上述字段过滤的旧版 daemon 时，请单独保留含有这些回执的安全事件库，
+避免旧版 daemon 向普通用户返回历史回执中的规则标识。只恢复 Policy 数据库不会隔离历史回执。
+
 schema、组件分工和验证范围见[实现设计](../../../../src/agent-sec-core/docs/design/LINUX_SANDBOX_PEP_DESIGN_zh.md)。
 
 ## 在 Cosh NG 中启用授权

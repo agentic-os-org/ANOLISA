@@ -25,6 +25,15 @@ impl SkillFs {
         };
 
         let path_type = self.parse_fuse_path(Path::new(&path));
+        if let Some(key) = self.package_path(&path) {
+            return match self.package_node(key) {
+                Ok(skillfs_core::plugin::PackageNode::Link(target)) => {
+                    reply.data(target.as_os_str().as_bytes())
+                }
+                Ok(_) => reply.error(libc::EINVAL),
+                Err(e) => reply.error(e),
+            };
+        }
         match self.readlink_target(req, &path, &path_type) {
             Ok((target, relative_path))
                 if symlink_policy::target_stays_in_view(relative_path, &target) =>

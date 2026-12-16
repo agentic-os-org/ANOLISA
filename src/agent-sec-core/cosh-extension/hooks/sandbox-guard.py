@@ -11,7 +11,6 @@ stdin: PreToolUse JSON (tool_name, tool_input, cwd, ...)
 stdout: HookOutput JSON (decision, systemMessage, hookSpecificOutput)
 """
 
-import base64
 import json
 import os
 import re
@@ -21,10 +20,13 @@ import sys
 from typing import Any
 
 from sandbox_authorization import (
+    BLOCK_PATTERNS,
     all_shell_enabled,
     authorization_error,
+    encode_restore_token,
     finish_authorized,
     prepare_authorized,
+    strip_sudo,
 )
 from trace_context import with_trace_context
 
@@ -114,14 +116,7 @@ LINUX_SANDBOX = _find_linux_sandbox()
 #   BLOCK_PATTERNS  - 直接阻止，不进沙箱（沙箱内也无法缓解的风险）
 #   SANDBOX_PATTERNS - 替换为沙箱执行（文件系统/权限类风险，沙箱可有效隔离）
 
-# 直接 block 的命令（沙箱无法缓解）
-BLOCK_PATTERNS = [
-    (r"\bshutdown\b", "shutdown 关机命令"),
-    (r"\breboot\b", "reboot 重启命令"),
-    (r"\bhalt\b", "halt 停机命令"),
-    (r"\bpoweroff\b", "poweroff 断电命令"),
-    (r":\(\)\s*\{", "fork bomb"),
-]
+# 直接 block 的命令（沙箱无法缓解）由 sandbox_authorization.BLOCK_PATTERNS 共享定义
 
 # 替换为沙箱执行的命令（文件系统/权限/服务类）- 网络隔离
 # 注意：sudo 不在此列表，由 strip_sudo() 预处理后对底层命令评估
@@ -228,35 +223,7 @@ SANDBOX_FS_POLICY = json.dumps(
     separators=(",", ":"),
 )  # compact JSON
 
-# 匹配 sudo 及其常见无交互选项，覆盖自动化脚本最常见场景：
-#   sudo cmd
-#   sudo -n cmd
-#   sudo -u root cmd
-#   sudo -E -n cmd
-#   sudo -- cmd
-# 不尝试覆盖 -i/-s（交互式 shell），这类保留原始命令不处理。
-_SUDO_PREFIX_RE = re.compile(
-    r"^sudo\s+"
-    r"(?:(?:-[nEbkKHPvA]+|--(?:non-interactive|preserve-env|reset-timestamp))\s+)*"  # 无参选项
-    r"(?:(?:-[uUgcCTt])\s+\S+\s+)*"  # 带参选项（-u user 等）
-    r"(?:--\s+)?"  # 分隔符 --
-)
-
-
-def strip_sudo(command: str) -> tuple:
-    """剥离命令开头的 sudo 前缀及其非交互选项。
-
-    Returns:
-        (stripped_command, had_sudo): 剥离后命令 及 是否包含 sudo 前缀
-    """
-    cmd = command.strip()
-    m = _SUDO_PREFIX_RE.match(cmd)
-    if m:
-        rest = cmd[m.end() :].strip()
-        # 确保剥离后仍有命令体（不是空串），且不是交互式 shell 调用
-        if rest and not re.match(r"^-[is]\b", rest):
-            return rest, True
-    return command, False
+# strip_sudo 由 sandbox_authorization 共享定义，确保 guard 与 failure-handler 一致
 
 
 def build_sandbox_command(
@@ -278,12 +245,12 @@ def build_sandbox_command(
     escaped_cmd = original_command.replace("'", "'\\''")
     escaped_cwd = cwd.replace("'", "'\\''")
 
-    # 若 restore_command 与实际执行命令不同（如含 sudo），将其 base64 编码
-    # 嵌入为沙箱内 bash 的临时环境变量 COSH_RC，不影响命令执行语义，
-    # sandbox-failure-handler.py 在 bypass 时还原完整原始命令。
+    # 若 restore_command 与实际执行命令不同（如含 sudo），使用绑定原始命令体
+    # 的 HMAC 认证令牌 COSH_RC=<b64>.<hmac> 嵌入为临时环境变量，防止未认证
+    # 输入通过注释或环境变量走私任意还原命令。
     if restore_command and restore_command != original_command:
-        b64 = base64.b64encode(restore_command.encode()).decode()
-        full_bash_cmd = f"COSH_RC={b64} {escaped_cmd}"
+        token = encode_restore_token(restore_command, original_command)
+        full_bash_cmd = f"COSH_RC={token} {escaped_cmd}" if token else escaped_cmd
     else:
         full_bash_cmd = escaped_cmd
 

@@ -146,6 +146,31 @@ def test_invalid_yaml_propagates_parse_error(reporter, tmp_path):
         reporter.load_task_info("task", str(tmp_path))
 
 
+def test_task_index_skips_undecodable_unselected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "renamed"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_text(
+        "task_id: keep\ntask_name: Valid\n", encoding="utf-8"
+    )
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    (other_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    indexed = reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+    assert indexed["keep"]["task_id"] == "keep"
+    assert indexed["keep"]["task_name"] == "Valid"
+
+
+def test_task_index_propagates_undecodable_selected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "keep"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    with pytest.raises(UnicodeDecodeError):
+        reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+
 def test_caller_specific_classification_policy_is_retained(reporter):
     grading = {"task_score": 0.1, "judge_calls": []}
     scores = {"accuracy": 0.1, "presentation": 0.2, "efficiency_tokens": 0}
@@ -172,6 +197,82 @@ def test_standalone_help_imports(entry):
     )
     assert result.returncode == 0, result.stderr
     assert "--trace-dir" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("entry", "selected"),
+    [
+        ("analyze.py", None),
+        ("generate_trial_reports.py", None),
+        ("generate_trial_reports.py", "invoice.jsonl"),
+    ],
+)
+def test_report_commands_preserve_jsonl_inside_task_ids(
+    tmp_path: Path, entry: str, selected: str | None
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    tasks = tmp_path / "tasks"
+    output = tmp_path / "output"
+    reports = output
+    trial_id = "abcd1234"
+    results = {"invoice.json": 1.0, "invoice.jsonl": 0.8}
+    for task_id, score in results.items():
+        task = tasks / task_id
+        task.mkdir(parents=True)
+        (task / "task.yaml").write_text(
+            f"task_id: {task_id}\ntask_name: Import {task_id}\n", encoding="utf-8"
+        )
+        (traces / f"{task_id}_{trial_id}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "grading_result",
+                    "task_id": task_id,
+                    "task_score": score,
+                    "passed": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    command = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--trace-dir",
+        str(traces),
+        "--tasks-dir",
+        str(tasks),
+        "--output-dir",
+        str(output),
+        "--judge-api-key",
+        "fixture-key",
+        "--judge-model",
+        "fixture-model",
+    ]
+    if entry == "analyze.py":
+        (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+        reports = output / traces.name / "reports"
+    if selected is not None:
+        command.extend(["--task-id", selected])
+
+    run = subprocess.run(
+        command, capture_output=True, text=True, timeout=20, check=False
+    )
+    assert run.returncode == 0, run.stderr
+    expected_ids = {selected} if selected is not None else set(results)
+    assert {path.name for path in reports.glob("*.json")} == {
+        f"{task_id}_{trial_id}.json" for task_id in expected_ids
+    }
+    for task_id in expected_ids:
+        report = json.loads(
+            (reports / f"{task_id}_{trial_id}.json").read_text(encoding="utf-8")
+        )
+        assert report["trace_file"] == f"{task_id}_{trial_id}.jsonl"
+        assert report["task_id"] == task_id
+        assert report["task_name"] == f"Import {task_id}"
+        assert report["trial_id"] == trial_id
+        assert report["task_score"] == results[task_id]
 
 
 @pytest.mark.parametrize("swap", [False, True])

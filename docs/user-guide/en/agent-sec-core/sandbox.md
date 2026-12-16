@@ -465,6 +465,24 @@ can fail reporting. A failed report never reruns a command. Pending decisions ar
 process-local and lost on daemon restart. Without an authorization configuration
 these RPCs return `unavailable`; direct `sandbox run` remains usable.
 
+For DENY, read `Decision.reason` for an explanation. A determining `forbid`
+can supply a [message in the PAP policy](policy-cli.md#cedar-policy-source).
+The PDP supplies separate explanations for a missing grant and an evaluation
+failure. After a valid report, the daemon records `details.denial` on the
+`authorization_receipt` event.
+Calling `authorization.evaluate` alone does not create a receipt.
+
+To read receipt details with `sec.events.list`, set `include_details: true`.
+If you know the `event_id`, `sec.events.get` returns the details directly.
+Both methods filter the result by caller role. Local users see `reason_code`,
+`message` and any missing `actions` in `details.denial`. Policy administrators
+can also inspect `matched_rules` or `failed_rules` alongside `details.policy_version`.
+Only root can query events from other UIDs.
+
+When rolling back to a daemon without this field filter, keep the security
+event database containing these receipts separate from the older daemon.
+Restoring the Policy database alone leaves historical receipts readable.
+
 See the [implementation design](../../../../src/agent-sec-core/docs/design/LINUX_SANDBOX_PEP_DESIGN_zh.md)
 for schemas, component responsibilities and validation coverage.
 

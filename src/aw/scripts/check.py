@@ -98,6 +98,19 @@ def output(**values: str) -> None:
             stream.write(lines)
 
 
+def ws_ckpt_input(path: str) -> bool:
+    """Select the Provider, its shared SDK, bundled Skill and verification inputs."""
+    return path.startswith((
+        "providers/ws-ckpt/", "src/aw/crates/aw-provider/",
+        "src/ws-ckpt/src/skills/ws-ckpt/", "distribution/packaging/aw/",
+        "src/aw/scripts/check", "src/aw/tests/test_ci_",
+    )) or path in {
+        "src/aw/Cargo.toml", "src/aw/Cargo.lock", "src/aw/rust-toolchain.toml",
+        "src/aw/Makefile", "distribution/Makefile", ".github/workflows/aw-ci.yml",
+        ".github/workflows/aw-integration.yml", ".github/workflows/aw-release.yml",
+    }
+
+
 def tokenless_input(path: str) -> bool:
     """Select real backend contracts only for their source and build inputs."""
     return path.startswith((
@@ -176,6 +189,7 @@ class Scope(NamedTuple):
     selected: bool
     tokenless: bool
     adapters: str = "all"
+    ws_ckpt: bool = True
 
 
 def scope(event_name: str, event: dict, actual: str, repo: Path = REPO) -> Scope:
@@ -209,15 +223,18 @@ def scope(event_name: str, event: dict, actual: str, repo: Path = REPO) -> Scope
     changed = set(git("diff", "--name-only", "-z", "--no-renames", comparison, "--",
                       repo=repo).split("\0"))
     changed.discard("")
+    ws_ckpt = any(map(ws_ckpt_input, changed))
     selected = any(
-        path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/"))
+        path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/",
+                         "src/ws-ckpt/src/skills/ws-ckpt/"))
         or path == "distribution/Makefile"
         or path in {".github/workflows/aw-ci.yml", ".github/workflows/aw-integration.yml",
                     ".github/workflows/aw-release.yml"}
         for path in changed
     )
     return Scope(selected, any(map(tokenless_input, changed)),
-                 adapter_tests(changed) if event_name == "pull_request" else "all")
+                 adapter_tests(changed) if event_name == "pull_request" else "all",
+                 ws_ckpt=event_name != "pull_request" or ws_ckpt)
 
 
 def check_inventory(metadata: dict) -> set[str]:
@@ -322,7 +339,12 @@ def workspace_tests(targets: set[str], adapters: str) -> None:
 def check(*, daily: bool = False) -> None:
     """Run the existing contract checks and the gate's own behavior tests."""
     actual = candidate()
-    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ask")]
+    all_providers = [
+        REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ask", "ws-ckpt")
+    ]
+    daily_pr = daily and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    skip_ckpt = daily_pr and os.environ.get("AW_CHECK_WS_CKPT") == "false"
+    provider_roots = [p for p in all_providers if not skip_ckpt or p.name != "ws-ckpt"]
     for root in [AW, *provider_roots]:
         run(["cargo", "fmt", "--all", "--", "--check"], root)
     selftest()
@@ -342,21 +364,23 @@ def check(*, daily: bool = False) -> None:
             capture=True,
         )
     )
-    metadata["provider_workspaces"] = []
-    for root in provider_roots:
-        metadata["provider_workspaces"].append(json.loads(run(
+    # Layout covers every workspace. Inventory compiles only the selected Providers.
+    providers = {}
+    for root in all_providers:
+        providers[root] = json.loads(run(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
             root, capture=True,
-        )))
-    structure(metadata, AW)
+        ))
+    structure({**metadata, "provider_workspaces": list(providers.values())}, AW)
     for root in [AW, *provider_roots]:
         run(["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"], root)
+    metadata["provider_workspaces"] = [providers[root] for root in provider_roots]
     targets = check_inventory(metadata)
     # Surface a Provider regression before starting the longer framework suite.
     for root in provider_roots:
         run(["cargo", "test", "--workspace", "--locked", "--no-fail-fast"], root)
     adapters = "all"
-    if daily and os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+    if daily_pr:
         adapters = os.environ.get("AW_ADAPTER_TESTS", "all")
     workspace_tests(targets, adapters)
     run(["make", "check-switch"], REPO / "providers/ask")
@@ -410,7 +434,7 @@ def main() -> int:
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
             plan = scope(os.environ["GITHUB_EVENT_NAME"], event, actual)
             output(selected=str(plan.selected).lower(), tokenless=str(plan.tokenless).lower(),
-                   adapters=plan.adapters, candidate_sha=actual)
+                   adapters=plan.adapters, ws_ckpt=str(plan.ws_ckpt).lower(), candidate_sha=actual)
         elif command in ("check", "daily"):
             check(daily=command == "daily")
         else:

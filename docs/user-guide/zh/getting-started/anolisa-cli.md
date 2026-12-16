@@ -388,6 +388,12 @@ anolisa bug
 
 ## 恢复行为
 
+首次写入旧版安装状态（schema 4 或更早版本）时，ANOLISA 会先把原始字节保存在
+同目录的 `installed.toml.v4.bak` 中，再迁移状态。备份写入并同步完成后才发布
+最终文件名。备份写入失败时，旧状态保留并可重试。已有的普通备份文件会被保留，
+包括早期版本创建的备份。如果备份路径被目录、符号链接或其他非普通文件占用，
+迁移会停止，旧状态保持不变。请移走占用该路径的条目后重试。
+
 install、uninstall、update、adopt 和 repair 会先在所选 state root 写入
 recovery intent，再执行 lifecycle 副作用。native package 操作采用
 forward-only 策略：如果 dnf 可能已经提交而 ANOLISA record 尚未提交，journal

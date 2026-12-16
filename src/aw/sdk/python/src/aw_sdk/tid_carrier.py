@@ -1,7 +1,7 @@
 """Attribute trusted Python tool execution to AW sessions on Linux (TID ABI v1)."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -12,7 +12,6 @@ import inspect
 import json
 import mmap
 import os
-import stat
 import threading
 from types import coroutine
 from typing import Any, Callable, Self
@@ -21,18 +20,18 @@ from aw_sdk._tid_map import (
     AW_ROLE_AGENT_TOOL,
     AW_ROLE_HARNESS,
     AW_TID_ABI_VERSION,
-    SIZE,
     SLOTS,
     STRIDE,
     check_atomics,
-    check_map,
     claim,
+    map_region,
     open_pin,
     open_private,
     store,
 )
 from aw_sdk._tid_streams import AsyncGeneratorSteps, GeneratorSteps, StreamLifetimes
 from aw_sdk.client import Task
+from aw_sdk.session_carrier import _async_tool, _eager, _tool_identity
 from aw_sdk.transport import AwError
 
 __all__ = [
@@ -157,12 +156,6 @@ class TidCarrier:
     def __init__(
         self, fd: int, resolver: SessionSlotResolver, *, translate_eperm: bool = False
     ) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISREG(info.st_mode):
-            if info.st_size != SIZE:
-                raise AwError("tid_carrier_invalid_size")
-        else:
-            check_map(fd)
         self.resolver = resolver
         self.translate_eperm = translate_eperm
         self._tgid = os.getpid()
@@ -173,9 +166,7 @@ class TidCarrier:
         self._threads = {}
         self._active = 0
         self._loops = {}
-        self._region = mmap.mmap(
-            fd, SIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
-        )
+        self._region = map_region(fd)
         try:
             self._region.madvise(mmap.MADV_DONTFORK)
             self._base = ctypes.addressof(ctypes.c_char.from_buffer(self._region))
@@ -186,7 +177,7 @@ class TidCarrier:
 
     @classmethod
     def from_fd(cls, fd: int, resolver: SessionSlotResolver, **options: Any) -> Self:
-        """Borrow a writable BPF array or regular shared file descriptor."""
+        """Borrow a writable BPF array or private fixture FD during construction."""
         return cls(fd, resolver, **options)
 
     @classmethod
@@ -241,17 +232,7 @@ class TidCarrier:
 
     def _tool_request(self, task: Task, session_id: str, session_epoch: str):
         self._check()
-        if not isinstance(task, Task) or not task._active_scope():
-            raise AwError("tid_carrier_session_unacknowledged")
-        identity = dict(
-            cwd=task.cwd,
-            adapter=task.instance.capabilities.get("adapter"),
-            binding_id=task.instance.target,
-            instance_id=task.connection["handle"]["binding"]["instance_id"],
-            session_epoch=session_epoch,
-        )
-        if any(not isinstance(v, str) or not v.strip() for v in (session_id, *identity.values())):
-            raise AwError("tid_carrier_binding_mismatch")
+        identity = _tool_identity(task, session_id, session_epoch)
         try:
             bound = self.bind_request(session_id, **identity)
         except FileNotFoundError as error:
@@ -274,33 +255,19 @@ class TidCarrier:
         Keep the Scope and carrier open through completion of all tool work.
         An active registry row proves identity only, not kernel policy readiness.
         """
-        call = function if inspect.isroutine(function) else getattr(function, "__call__", None)
-        if not callable(function) or any(
-            inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
-            for fn in (function, call)
-        ):
-            raise AwError("tid_carrier_unsupported_tool")
-
-        def eager(result):
-            if inspect.isawaitable(result) or isinstance(result, (Iterator, AsyncIterator)):
-                if inspect.iscoroutine(result):
-                    result.close()
-                raise AwError("tid_carrier_unsupported_tool")
-            return result
-
-        if inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call):
+        if _async_tool(function):
 
             async def run():
                 with self._tool_request(task, session_id, session_epoch):
                     slot = self._session()
                     result = await self._await(slot, function, *args, **kwargs)
                     with self._scope(slot):
-                        return eager(result)
+                        return _eager(result)
 
             return run()
 
         with self._tool_request(task, session_id, session_epoch), self._scope(self._session()):
-            return eager(function(*args, **kwargs))
+            return _eager(function(*args, **kwargs))
 
     def _register(self) -> int:
         tid = threading.get_native_id()

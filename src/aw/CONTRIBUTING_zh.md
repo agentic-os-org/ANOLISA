@@ -17,8 +17,8 @@ python3 src/aw/scripts/check.py
 日志标出失败命令，每条命令有期限和所属进程清理。修改 AW 实现需通过完整 Linux 门禁；打包流程见[源码构建](../../contribute/zh/aw/building.md)。
 
 仅涉及 Adapter 的 PR 按完整差异选择对应的 CLI 专属测试和关联消费者。例如 Pi 和
-Qoder SDK 相互验证工具选择，修改 Pi 时两组都会运行。AW 变更始终保留公共测试、
-所有 Provider 工作区和完整编译清单。上面的本地命令、合并队列、主线与发行分支推送
+Qoder SDK 相互验证工具选择，修改 Pi 时两组都会运行。所有 AW 变更都运行公共测试和工作区结构检查。
+PR 仅在涉及 ws-ckpt Provider 的输入时才编译和测试该 Provider。上面的本地命令、合并队列、主线与发行分支推送
 及手动检查均运行全部测试。详见 [CI 选择规则](docs/design/zh/development/validation.md)。
 
 | 改动范围 | 最小本地验证命令 |

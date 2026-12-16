@@ -58,20 +58,44 @@ library_tests! {
             let config = guidance_config_at(Some(&path));
             assert_eq!(config.log_level, "info");
             assert_eq!(config.recommendations.enabled, CoshConfig::default().recommendations.enabled);
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
+            assert_eq!(
+                startup_config.recommendations.enabled,
+                CoshConfig::default().recommendations.enabled
+            );
             std::fs::remove_file(&path).unwrap();
             nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR).unwrap();
             assert_eq!(guidance_config_at(Some(&path)).log_level, "info");
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
             assert_eq!(guidance_config_at(Some(&path)).log_level, "info");
+            let mut startup_config = CoshConfig::default();
+            load_config_file_into(&path, &mut startup_config);
+            assert_eq!(startup_config.log_level, "info");
         }
     }
 }
 
 pub(super) fn load_config_file_into(path: &Path, config: &mut CoshConfig) {
-    if let Ok(content) = std::fs::read_to_string(path) {
-        parse_simple_config(&content, config);
-        parse_toml_config(&content, config);
+    match read_config_text(path) {
+        Ok(content) => {
+            parse_simple_config(&content, config);
+            parse_toml_config(&content, config);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "cosh_config",
+                path = %path.display(),
+                error = ?error,
+                "read shell config failed"
+            );
+        }
     }
 }
 

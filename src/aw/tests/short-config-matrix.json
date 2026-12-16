@@ -6,7 +6,7 @@
   "providers": {
     "sec-core": {
       "package": "aw-provider-sec-core",
-      "version": "0.2.4",
+      "version": "0.3.0",
       "protocol": "aw-provider/v1alpha2",
       "program": "libexec/aw/providers/sec-core/aw-provider-sec-core",
       "backend": {
@@ -37,7 +37,7 @@
     },
     "tokenless": {
       "package": "aw-provider-tokenless",
-      "version": "0.2.4",
+      "version": "0.3.0",
       "protocol": "aw-provider/v1alpha2",
       "program": "libexec/aw/providers/tokenless/aw-provider-tokenless",
       "backend": {

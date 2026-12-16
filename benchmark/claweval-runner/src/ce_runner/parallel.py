@@ -27,9 +27,30 @@ import httpx
 
 from ._common import (_PYTHON, init_config_defaults, is_sandbox_task,
                        load_task_yaml, log)
+from .mcp_mock_services import _parse_command, _shift_url
 from .tool_injector import ToolInjector
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
+
+
+def _terminate_spawned(spawned: list) -> None:
+    """Stop already-spawned service processes in reverse order (best-effort)."""
+    for proc in reversed(spawned):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
 
 
 def setup_parallel_workers(
@@ -55,96 +76,118 @@ def setup_parallel_workers(
     )
 
 
+def _probe_health(url: str, method: str, timeout: float):
+    """Send a single HTTP health-check request using the normalized method."""
+    if method == "POST":
+        return httpx.post(url, json={}, timeout=timeout)
+    if method == "GET":
+        return httpx.get(url, timeout=timeout)
+    return httpx.request(method, url, timeout=timeout)
+
+
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
     """Start mock services for a task with the given port offset."""
-    task = load_task_yaml(task_yaml)
+    task = load_task_yaml(task_yaml) or {}
     project_root = os.path.abspath(os.path.join(task_dir, "..", ".."))
-    services = task.get("services", [])
+    services = task.get("services") or []
+    spawned: list = []
 
-    for svc in services:
-        name = svc["name"]
-        port = svc["port"] + port_offset
-        health_check = svc.get("health_check", "")
-        health_method = svc.get("health_check_method", "POST")
-
-        # Apply port offset to health_check URL
-        if health_check and port_offset:
-            health_check = re.sub(
-                r"localhost:(\d+)",
-                lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-                health_check,
-            )
-
-        # Check if already running
-        try:
-            if health_method == "POST":
-                r = httpx.post(health_check, json={}, timeout=3)
-            else:
-                r = httpx.get(health_check, timeout=3)
-            if r.status_code == 200:
+    try:
+        for svc in services:
+            if not isinstance(svc, dict):
                 continue
-        except Exception:
-            pass
+            name = svc["name"]
+            port = svc["port"] + port_offset
+            health_check = _shift_url(svc.get("health_check") or "", port_offset)
+            health_method = str(svc.get("health_check_method") or "POST").upper()
 
-        # Start service
-        cmd = svc["command"].split()
-        env = os.environ.copy()
-        env["no_proxy"] = "localhost,127.0.0.1"
-        env["NO_PROXY"] = "localhost,127.0.0.1"
-        env["PORT"] = str(port)
-        for k, v in svc.get("env", {}).items():
-            if v.startswith("tasks/"):
-                v = os.path.join(project_root, v)
-            env[k] = v
+            # Check if already running (only when a health_check URL is configured)
+            if health_check:
+                try:
+                    r = _probe_health(health_check, health_method, timeout=3)
+                    if r.status_code == 200:
+                        continue
+                except Exception:
+                    pass
 
-        # Apply limits in a fresh interpreter. A preexec_fn can deadlock
-        # between fork and exec when the batch runner has active threads.
-        launcher = Path(__file__).with_name("_service_exec.py")
-        subprocess.Popen(
-            [_PYTHON, str(launcher), *cmd], env=env, cwd=project_root,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+            # Start service
+            cmd = _parse_command(svc["command"])
+            if not cmd:
+                raise ValueError(f"mock service '{name}' has an empty command")
+            env = os.environ.copy()
+            env["no_proxy"] = "localhost,127.0.0.1"
+            env["NO_PROXY"] = "localhost,127.0.0.1"
+            env["PORT"] = str(port)
+            for k, v in (svc.get("env") or {}).items():
+                if v is None:
+                    continue
+                v_str = str(v)
+                if v_str.startswith("tasks/"):
+                    v_str = os.path.join(project_root, v_str)
+                env[str(k)] = v_str
 
-        # Wait for health
-        timeout_s = svc.get("ready_timeout", 15)
-        deadline = time.monotonic() + timeout_s
-        ready = False
-        last_error: Exception | None = None
-        while time.monotonic() < deadline:
-            try:
-                if health_method == "POST":
-                    r = httpx.post(health_check, json={}, timeout=2)
-                else:
-                    r = httpx.get(health_check, timeout=2)
-                if r.status_code == 200:
-                    ready = True
-                    break
-                last_error = RuntimeError(
-                    f"health check returned HTTP {r.status_code}"
-                )
-            except Exception as exc:
-                last_error = exc
-            time.sleep(0.5)
-        if not ready:
-            raise RuntimeError(
-                f"mock service '{name}' failed to become healthy within "
-                f"{timeout_s}s (port {port}, health check {health_check}): "
-                f"{last_error or 'no health response before the deadline'}"
+            # Apply limits in a fresh interpreter. A preexec_fn can deadlock
+            # between fork and exec when the batch runner has active threads.
+            launcher = Path(__file__).with_name("_service_exec.py")
+            proc = subprocess.Popen(
+                [_PYTHON, str(launcher), *cmd], env=env, cwd=project_root,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
+            spawned.append(proc)
+
+            if not health_check:
+                rc = proc.poll()
+                if isinstance(rc, int) and rc != 0:
+                    raise RuntimeError(
+                        f"mock service '{name}' exited prematurely with code {rc} "
+                        f"(port {port})"
+                    )
+                continue
+
+            # Wait for health
+            timeout_s = svc.get("ready_timeout")
+            if timeout_s is None:
+                timeout_s = 15
+            deadline = time.monotonic() + timeout_s
+            ready = False
+            last_error: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    r = _probe_health(health_check, health_method, timeout=2)
+                    if r.status_code == 200:
+                        ready = True
+                        break
+                    last_error = RuntimeError(
+                        f"health check returned HTTP {r.status_code}"
+                    )
+                except Exception as exc:
+                    last_error = exc
+                rc = proc.poll()
+                if isinstance(rc, int):
+                    last_error = RuntimeError(
+                        f"process exited prematurely with code {rc}"
+                    )
+                    break
+                time.sleep(0.5)
+            if not ready:
+                raise RuntimeError(
+                    f"mock service '{name}' failed to become healthy within "
+                    f"{timeout_s}s (port {port}, health check {health_check}): "
+                    f"{last_error or 'no health response before the deadline'}"
+                )
+    except BaseException:
+        _terminate_spawned(spawned)
+        raise
 
 
 def reset_services_with_offset(task_yaml: str, port_offset: int):
     """Reset services for a task with port offset."""
-    task = load_task_yaml(task_yaml)
-    for svc in task.get("services", []):
+    task = load_task_yaml(task_yaml) or {}
+    for svc in task.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
         name = svc["name"]
-        reset_ep = svc.get("reset_endpoint", "")
-        if reset_ep and port_offset:
-            reset_ep = re.sub(
-                r"localhost:(\d+)",
-                lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-                reset_ep,
-            )
+        reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
         if reset_ep:
             try:
                 r = httpx.post(reset_ep, json={}, timeout=5)

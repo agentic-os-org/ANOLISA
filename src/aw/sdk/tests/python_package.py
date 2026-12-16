@@ -66,6 +66,7 @@ def assert_core_wheel_boundary(wheel: Path) -> None:
         "aw_sdk/deployment.py",
         "aw_sdk/control.py",
         "aw_sdk/sources.py",
+        "aw_sdk/_execution_context.py",
         "aw_sdk/_source_profile.py",
         "aw_sdk/_source_mutation.py",
     ):

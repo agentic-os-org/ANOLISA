@@ -9,7 +9,7 @@ use tokenless_compressors::{
     BrowserSnapshotCompressor, BuildLogCompressor, BuildLogMode, BuildLogOperation, DiffCompressor,
     DiffOperation, HtmlExtractor, JsonCompressionConfig, JsonCompressionContext, JsonCompressor,
     JsonError, JsonOperation, SearchResultsCompressor, TabularCompressor, TabularOperation,
-    VcsStatusCompressor, VcsStatusOperation,
+    VcsLogCompressor, VcsLogOperation, VcsStatusCompressor, VcsStatusOperation,
 };
 use tokenless_protocol::{
     AppliedOperation, BYTE_ESTIMATOR_ID, ContentOrigin, ContentType, Disposition, PostToolRequest,
@@ -40,6 +40,7 @@ pub(crate) struct PostToolPipelineConfig {
     pub(crate) search_path_sharing_enabled: bool,
     pub(crate) diff_compression_enabled: bool,
     pub(crate) vcs_status_enabled: bool,
+    pub(crate) vcs_log_enabled: bool,
     pub(crate) html_extraction_enabled: bool,
     pub(crate) browser_snapshot_enabled: bool,
     pub(crate) stash_enabled: bool,
@@ -93,6 +94,7 @@ impl PostToolPipeline {
                 ContentType::PlainText
             }
             ContentType::VcsStatus if !config.vcs_status_enabled => ContentType::PlainText,
+            ContentType::VcsLog if !config.vcs_log_enabled => ContentType::PlainText,
             other => other,
         };
         let is_error = request.status == ToolResultStatus::Error;
@@ -135,7 +137,7 @@ impl PostToolPipeline {
         // On error status (`is_error`), restrict compression to domains whose
         // transforms are lossless (`Search` path sharing, Stage 1 `Diff`) or
         // error-aware (`BuildLog` in `DiagnosticFailure` mode, `JSON`, Stage 2
-        // `Diff` with Stage 1 fallback); `VcsStatus`, `HTML`, `BrowserSnapshot`,
+        // `Diff` with Stage 1 fallback); `VcsStatus`, `VcsLog`, `HTML`, `BrowserSnapshot`,
         // `Tabular`, and `Mixed` stay excluded via `!is_error`, with
         // `FactInvariantGuard` at arbitration serving as the universal backstop.
         let diff_candidate = config.diff_compression_enabled
@@ -147,6 +149,12 @@ impl PostToolPipeline {
             && !is_error
             && !protect_search_output
             && content_type == ContentType::VcsStatus
+            && request.content_origin == ContentOrigin::CommandOutput
+            && request.capabilities.replace_with_text;
+        let vcs_log_candidate = config.vcs_log_enabled
+            && !is_error
+            && !protect_search_output
+            && content_type == ContentType::VcsLog
             && request.content_origin == ContentOrigin::CommandOutput
             && request.capabilities.replace_with_text;
         let html_candidate = config.html_extraction_enabled
@@ -191,6 +199,7 @@ impl PostToolPipeline {
             && !protect_search_output
             && !diff_candidate
             && !vcs_status_candidate
+            && !vcs_log_candidate
             && !html_candidate
             && !browser_snapshot_candidate
             && !json_candidate
@@ -200,6 +209,7 @@ impl PostToolPipeline {
             && request.capabilities.replace_with_text;
         if !diff_candidate
             && !vcs_status_candidate
+            && !vcs_log_candidate
             && !html_candidate
             && !browser_snapshot_candidate
             && !json_candidate
@@ -255,6 +265,21 @@ impl PostToolPipeline {
                 recoverability: outcome.recoverability,
                 stash_writes: outcome.stash_writes,
                 stash_errors: 0,
+                unrecoverable_truncations: None,
+                lossless_fallback: None,
+            }
+        } else if vcs_log_candidate {
+            let outcome = VcsLogCompressor.compress_with_recovery(
+                &request.content,
+                attached_store,
+                &request.capabilities.recovery,
+            );
+            DomainCandidate {
+                output: outcome.output,
+                operations: vcs_log_operations(&outcome.operations),
+                recoverability: outcome.recoverability,
+                stash_writes: outcome.stash_writes,
+                stash_errors: outcome.metrics.stash_errors,
                 unrecoverable_truncations: None,
                 lossless_fallback: None,
             }
@@ -505,10 +530,10 @@ impl PostToolPipeline {
                 original: &request.content,
                 candidate: &candidate.output,
                 has_operations: !candidate.operations.is_empty(),
-                // Reject marginal retrievable Diff, HTML, and snapshot estimates
+                // Reject marginal retrievable Diff, VCS log, HTML, and snapshot estimates
                 // after including wrapper and recovery text; Stage 1 lossless
-                // diffs have no wrapper overhead and use the 1-token threshold.
-                min_token_savings: if (diff_candidate
+                // diffs and logs have no wrapper overhead and use the 1-token threshold.
+                min_token_savings: if ((diff_candidate || vcs_log_candidate)
                     && candidate.recoverability != tokenless_compressors::Recoverability::Lossless)
                     || html_candidate
                     || browser_snapshot_candidate
@@ -675,6 +700,16 @@ fn vcs_status_operations(operations: &[VcsStatusOperation]) -> Vec<AppliedOperat
         .map(|operation| match operation {
             VcsStatusOperation::TerminalCleanup => AppliedOperation::TerminalCleanup,
             VcsStatusOperation::Reduction => AppliedOperation::VcsStatusReduction,
+        })
+        .collect()
+}
+
+fn vcs_log_operations(operations: &[VcsLogOperation]) -> Vec<AppliedOperation> {
+    operations
+        .iter()
+        .map(|operation| match operation {
+            VcsLogOperation::TerminalCleanup => AppliedOperation::TerminalCleanup,
+            VcsLogOperation::Reduction => AppliedOperation::VcsLogReduction,
         })
         .collect()
 }

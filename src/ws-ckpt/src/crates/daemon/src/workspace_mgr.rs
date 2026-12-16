@@ -87,33 +87,12 @@ async fn adopt_existing_subvol(
     }
     let mut index = existing_index.unwrap_or_else(|| SnapshotIndex::new(registered_path.clone()));
     index.workspace_path = registered_path.clone();
-    if index.snapshots.is_empty() {
-        if let Ok(mut rebuilt) =
-            index_store::rebuild_from_fs(&btrfs_snap_dir, registered_path.clone()).await
-        {
-            if !rebuilt.snapshots.is_empty() {
-                // Re-adoption may recover orphan snapshot metadata, but it
-                // must not discard guarded receipts loaded from index.json.
-                rebuilt.governed_evidence = index.governed_evidence.clone();
-                rebuilt.guarded_rollbacks = index.guarded_rollbacks.clone();
-                info!(
-                    "Recovered {} snapshot(s) from filesystem for {}",
-                    rebuilt.snapshots.len(),
-                    ws_id
-                );
-                index = rebuilt;
-                // A failed save leaves the recovered metadata only in
-                // memory, so the same recovery repeats on every re-adoption
-                // — surface it instead of dropping it silently.
-                if let Err(error) = index_store::save(&snap_dir, &index).await {
-                    warn!(
-                        "Failed to persist recovered index for {}: {error:#}; \
-                         recovery will repeat on next re-adoption",
-                        ws_id
-                    );
-                }
-            }
-        }
+    // Recovery is transactional: scan and persist before publishing registration.
+    // A failed scan must not turn existing storage into an empty successful init.
+    if index_store::reconcile_from_fs(&btrfs_snap_dir, &mut index).await? {
+        index_store::save(&snap_dir, &index)
+            .await
+            .context("persist reconciled index before workspace re-adoption")?;
     }
     // Re-adoption must honor any pre-existing per-ws policy.toml; shared
     // fail-safe helper means missing→inherit, on read error→auto_cleanup=false
@@ -371,6 +350,18 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
         ));
     }
 
+    // Migrating this directory would make each child anchor's parent resolve
+    // into backend storage, preventing the daemon from restoring its registry.
+    if state.has_registered_descendant(&abs_path) {
+        return Ok(error_resp(
+            ErrorCode::InvalidPath,
+            format!(
+                "cannot initialize {}: directory contains a registered workspace",
+                abs_path.display()
+            ),
+        ));
+    }
+
     let abs_path_str = abs_path.to_string_lossy().to_string();
 
     // Every backend's init moves the original directory aside as a backup, and
@@ -448,19 +439,10 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     // Note: rebuild_from_fs scans the btrfs snapshot directory (backend snapshots_root),
     //       not the index directory
     let snapshots_ws_dir = state.backend.snapshots_root().join(&ws_id);
-    let index = if let Ok(rebuilt) =
-        index_store::rebuild_from_fs(&snapshots_ws_dir, abs_path.clone()).await
-    {
-        if !rebuilt.snapshots.is_empty() {
-            info!(
-                "Found {} existing snapshot(s) for {}, rebuilding index",
-                rebuilt.snapshots.len(),
-                ws_id
-            );
-            rebuilt
-        } else {
-            SnapshotIndex::new(abs_path.clone())
-        }
+    let index = if tokio::fs::try_exists(&snapshots_ws_dir).await? {
+        index_store::rebuild_from_fs(&snapshots_ws_dir, abs_path.clone())
+            .await
+            .context("rebuild snapshot index during workspace initialization")?
     } else {
         SnapshotIndex::new(abs_path.clone())
     };
@@ -1224,6 +1206,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn init_rejects_ancestor_before_migrating_a_registered_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let outer = temp.path().join("project");
+        let child = outer.join("nested/child");
+        let alias = temp.path().join("alias");
+        let backend = Arc::new(RecorderStubBackend {
+            data_root_path: temp.path().join("data"),
+            snapshots_root_path: temp.path().join("snapshots"),
+            ..RecorderStubBackend::new()
+        });
+        let live = backend.data_root().join("ws-child");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(child.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&live, &child).unwrap();
+        std::os::unix::fs::symlink(&outer, &alias).unwrap();
+        let state_dir = temp.path().join("state");
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend.clone(),
+            state_dir.clone(),
+        ));
+        state
+            .register_workspace(
+                "ws-child".into(),
+                child.clone(),
+                SnapshotIndex::new(child.clone()),
+            )
+            .unwrap();
+        state.save_manifest().await.unwrap();
+        let manifest = state_dir.join("state.json");
+        let before = std::fs::read(&manifest).unwrap();
+
+        for path in [&outer, &alias] {
+            let resp = init(&state, path.to_str().unwrap()).await.unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Response::Error {
+                        code: ErrorCode::InvalidPath,
+                        ..
+                    }
+                ),
+                "expected rejection before migration, got {resp:?}"
+            );
+        }
+        assert_eq!(
+            backend.init_calls.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(std::fs::read(manifest).unwrap(), before);
+        assert_eq!(std::fs::read_link(&child).unwrap(), live);
+
+        // A shared filename prefix does not make one directory an ancestor.
+        let sibling = temp.path().join("proj");
+        std::fs::create_dir(&sibling).unwrap();
+        assert!(matches!(
+            init(&state, sibling.to_str().unwrap()).await.unwrap(),
+            Response::InitOk { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn init_skips_ws_id_reserved_only_by_registry() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
@@ -1683,6 +1727,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn adoption_propagates_scan_errors_and_reconciles_nonempty_indexes() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("data"),
+            temp.path().join("image"),
+        ));
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend.clone(),
+            temp.path().join("state"),
+        ));
+        let ws_id = "ws-abcdef";
+        let live = backend.data_root().join(ws_id);
+        std::fs::create_dir_all(&live).unwrap();
+        let owner = temp.path().join("owner");
+        std::os::unix::fs::symlink(&live, &owner).unwrap();
+        let snapshots = backend.snapshots_root().join(ws_id);
+        std::fs::create_dir_all(snapshots.join(ws_ckpt_common::LIVE_CHILD)).unwrap();
+        let mut index = SnapshotIndex::new(owner.clone());
+        index.snapshots.insert(
+            "retained".into(),
+            ws_ckpt_common::SnapshotMeta {
+                message: Some("keep metadata".into()),
+                metadata: None,
+                pinned: true,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: None,
+                child_ids: vec![],
+            },
+        );
+        index_store::save(&state.index_dir(ws_id), &index)
+            .await
+            .unwrap();
+        assert!(adopt_existing_subvol(&state, ws_id, owner.clone())
+            .await
+            .is_err());
+        assert!(state.all_workspaces().is_empty());
+        let unchanged = index_store::load(&state.index_dir(ws_id)).await.unwrap();
+        assert!(!unchanged.snapshots["retained"].missing);
+        std::fs::remove_dir(snapshots.join(ws_ckpt_common::LIVE_CHILD)).unwrap();
+        std::fs::create_dir(snapshots.join("orphan")).unwrap();
+        assert!(matches!(
+            adopt_existing_subvol(&state, ws_id, owner).await.unwrap(),
+            Response::InitOk { .. }
+        ));
+        let restored = index_store::load(&state.index_dir(ws_id)).await.unwrap();
+        assert!(restored.snapshots["retained"].missing);
+        assert_eq!(
+            restored.snapshots["retained"].message.as_deref(),
+            Some("keep metadata")
+        );
+        assert!(restored.recovered_orphans.contains("orphan"));
+        assert!(restored.snapshots["orphan"].pinned);
+    }
+    #[tokio::test]
+    async fn adoption_refuses_publication_when_recovered_index_cannot_be_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let backend = Arc::new(crate::backends::btrfs_loop::BtrfsLoopBackend::new(
+            temp.path().join("data"),
+            temp.path().join("image"),
+        ));
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            backend.clone(),
+            temp.path().join("state"),
+        ));
+        let ws_id = "ws-abcdef";
+        let live = backend.data_root().join(ws_id);
+        std::fs::create_dir_all(&live).unwrap();
+        let owner = temp.path().join("owner");
+        std::os::unix::fs::symlink(&live, &owner).unwrap();
+        std::fs::create_dir_all(backend.snapshots_root().join(ws_id).join("orphan")).unwrap();
+        // Block the index parent without relying on process privileges.
+        std::fs::create_dir_all(&state.state_dir).unwrap();
+        std::fs::write(state.state_dir.join("indexes"), b"block directory creation").unwrap();
+        assert!(adopt_existing_subvol(&state, ws_id, owner).await.is_err());
+        assert!(state.all_workspaces().is_empty());
+        assert!(backend.snapshots_root().join(ws_id).join("orphan").is_dir());
+    }
+
+    #[tokio::test]
     async fn adoption_preserves_owner_and_rejects_nested_storage() {
         for base in [false, true] {
             let temp = tempfile::tempdir().unwrap();
@@ -1860,7 +1986,7 @@ mod tests {
                 .unwrap();
             assert!(index.snapshots.is_empty());
             assert!(matches!(
-                crate::snapshot_mgr::list_snapshot_page(&state, Some("ws-del-absent"), 10, None, false).await.unwrap(),
+                crate::snapshot_mgr::list_snapshot_page(&state, Some("ws-del-absent"), 10, None, false, false).await.unwrap(),
                 Response::ListPageOk { snapshots, next_cursor: None } if snapshots.is_empty()
             ));
         }
@@ -2199,10 +2325,9 @@ mod tests {
             .unwrap();
         state.save_manifest().await.unwrap();
         let manifest = tokio::fs::read(state_dir.join("state.json")).await.unwrap();
-        // Fail before atomic_write can rename the manifest into place.
-        tokio::fs::create_dir(state_dir.join("state.json.tmp"))
-            .await
-            .unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(
+            state_dir.join("state.json"),
+        );
         assert!(unregister_missing_workspace(&state, ws_id).await.is_err());
         let still_registered = state.get_by_wsid(ws_id).unwrap();
         assert!(Arc::ptr_eq(&registered, &still_registered));
@@ -2215,9 +2340,6 @@ mod tests {
         assert!(index_dir.join("policy.toml").exists());
         assert!(!index_dir.with_file_name("ws-retry.unregistered").exists());
         assert!(tokio::fs::symlink_metadata(&original).await.is_ok());
-        tokio::fs::remove_dir(state_dir.join("state.json.tmp"))
-            .await
-            .unwrap();
         assert!(matches!(
             unregister_missing_workspace(&state, ws_id).await.unwrap(),
             Response::UnregisterOk { .. }
@@ -2482,8 +2604,7 @@ mod tests {
         state.save_manifest().await.unwrap();
         let manifest_path = state_dir.join("state.json");
         let manifest = tokio::fs::read(&manifest_path).await.unwrap();
-        let blocked_write = state_dir.join("state.json.tmp");
-        tokio::fs::create_dir(&blocked_write).await.unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(manifest_path.clone());
 
         let response = recover_workspace(&state, ws_id).await.unwrap();
         assert!(
@@ -2499,7 +2620,6 @@ mod tests {
         assert_eq!(tokio::fs::read(&manifest_path).await.unwrap(), manifest);
         assert_eq!(tokio::fs::read(&index_path).await.unwrap(), saved_index);
 
-        tokio::fs::remove_dir(&blocked_write).await.unwrap();
         let saved = ws_ckpt_common::persist::load_state(&state_dir)
             .unwrap()
             .unwrap();

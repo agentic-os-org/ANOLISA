@@ -115,7 +115,7 @@ assignments = sys.argv[3:]
 if len(assignments) % 2 != 0:
     raise SystemExit("render_json_template requires <dotted.key> <env_var> pairs")
 
-with template_path.open("r", encoding="utf-8") as fh:
+with template_path.open("r", encoding="utf-8-sig") as fh:
     data = json.load(fh)
 
 for i in range(0, len(assignments), 2):
@@ -241,7 +241,9 @@ done
 
 # 验证 JSON 合法性
 for jf in "$QWENPAW_DIR/config.json" "$SECRET_DIR/providers/builtin/dashscope.json" "$SECRET_DIR/providers/active_model.json"; do
-  if python3 -c 'import json, sys; json.load(open(sys.argv[1], encoding="utf-8"))' "$jf" 2>/dev/null; then
+  if python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8-sig") as fh:
+    json.load(fh)' "$jf" 2>/dev/null; then
     echo "  JSON OK: $jf"
   else
     echo "  JSON ERROR: $jf"

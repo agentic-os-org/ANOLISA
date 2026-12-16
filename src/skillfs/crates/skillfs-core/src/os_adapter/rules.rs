@@ -163,7 +163,7 @@ pub(crate) struct CompiledProtection {
 ///
 /// Returns [`OsAdapterError`] for malformed YAML, an empty rule list, an
 /// invalid `direction`/`auto_apply`/`match`, an empty pattern, or
-/// duplicate/ambiguous source patterns for the resolved target.
+/// duplicate/ambiguous active source patterns for either target.
 pub(crate) fn compile(
     bytes: &[u8],
     target: OsTarget,
@@ -182,7 +182,7 @@ pub(crate) fn compile(
     let total_rules = raw_rules.len();
 
     let mut rules: Vec<CompiledRule> = Vec::new();
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut seen = HashMap::new();
     // Sources of ineligible rules (never / identity / direction-disallowed).
     // Kept so their full span is preserved during the longest-match scan and a
     // shorter eligible rule cannot rewrite inside them. Substitutions win, so we
@@ -225,41 +225,38 @@ pub(crate) fn compile(
             });
         }
 
-        // Source is the opposite side of the target we convert toward.
-        let (from, to) = match target {
-            OsTarget::Alinux => (&raw.ubuntu, &raw.alinux),
-            OsTarget::Ubuntu => (&raw.alinux, &raw.ubuntu),
+        let (from, to, reverse) = match target {
+            OsTarget::Alinux => (&raw.ubuntu, &raw.alinux, OsTarget::Ubuntu),
+            OsTarget::Ubuntu => (&raw.alinux, &raw.ubuntu, OsTarget::Alinux),
         };
 
-        // Every rule eligible for this target (`auto_apply: always` in an
-        // allowed direction) claims `from -> to` for duplicate and ambiguity
-        // detection, including eligible identity mappings (`from == to`) so a
-        // conflicting substitution cannot silently override or strip an active
-        // identity rule's protection.
-        let is_eligible = auto_apply && direction.applies_to(target);
-        if is_eligible {
-            if let Some(existing) = seen.get(from) {
-                if existing == to {
+        // Validate the entire artifact, including identity mappings. Only
+        // compilation of substitutions and protections depends on the host.
+        for (os, source, replacement) in [(target, from, to), (reverse, to, from)] {
+            if !auto_apply || !direction.applies_to(os) {
+                continue;
+            }
+            if let Some(existing) = seen.insert((os.as_str(), source), replacement) {
+                if existing == replacement {
                     return Err(OsAdapterError::DuplicateRule {
-                        pattern: from.clone(),
-                        target: target.as_str(),
+                        pattern: source.clone(),
+                        target: os.as_str(),
                     });
                 }
                 return Err(OsAdapterError::AmbiguousRule {
-                    pattern: from.clone(),
-                    target: target.as_str(),
+                    pattern: source.clone(),
+                    target: os.as_str(),
                     existing: existing.clone(),
-                    conflicting: to.clone(),
+                    conflicting: replacement.clone(),
                 });
             }
-            seen.insert(from.clone(), to.clone());
         }
 
         // A rule emits a byte-changing substitution only when it is eligible
         // for this target and `from != to`. Everything else (never,
         // direction-disallowed, or identity `from == to`) becomes a protection
         // source so eligibility is not bypassed by a shorter overlapping rule.
-        if !is_eligible || from == to {
+        if !auto_apply || !direction.applies_to(target) || from == to {
             if protect_seen.insert((from.clone(), match_mode)) {
                 protects.push(CompiledProtection {
                     source: from.clone(),
@@ -519,13 +516,16 @@ mod tests {
   direction: bidirectional
   auto_apply: always
 "#;
-        // Forward target has distinct sources: fine.
-        assert_eq!(compile_str(yaml, OsTarget::Alinux).unwrap().rules.len(), 2);
-        // Reverse target: both reverse to `ncurses-devel` -> ambiguous.
-        assert!(matches!(
-            compile_str(yaml, OsTarget::Ubuntu).unwrap_err(),
-            OsAdapterError::AmbiguousRule { .. }
-        ));
+        for target in [OsTarget::Alinux, OsTarget::Ubuntu] {
+            assert!(matches!(
+                compile_str(yaml, target),
+                Err(OsAdapterError::AmbiguousRule {
+                    target: "ubuntu",
+                    ref pattern,
+                    ..
+                }) if pattern == "ncurses-devel"
+            ));
+        }
     }
 
     #[test]
@@ -602,22 +602,17 @@ mod tests {
   direction: bidirectional
   auto_apply: always
 "#;
-        // Forward target has distinct Ubuntu sources ("php-fpm" and "php7.4-fpm").
-        let forward = compile_str(ambiguous_yaml, OsTarget::Alinux).unwrap();
-        assert_eq!(forward.rules.len(), 1);
-        assert_eq!(forward.rules[0].source, "php7.4-fpm");
-        assert_eq!(forward.rules[0].target, "php-fpm");
-
-        // Reverse target has two active bidirectional mappings for Alinux "php-fpm".
-        assert!(matches!(
-            compile_str(ambiguous_yaml, OsTarget::Ubuntu).unwrap_err(),
-            OsAdapterError::AmbiguousRule {
-                ref pattern,
-                target: "ubuntu",
-                ref existing,
-                ref conflicting,
-            } if pattern == "php-fpm" && existing == "php-fpm" && conflicting == "php7.4-fpm"
-        ));
+        for target in [OsTarget::Alinux, OsTarget::Ubuntu] {
+            assert!(matches!(
+                compile_str(ambiguous_yaml, target),
+                Err(OsAdapterError::AmbiguousRule {
+                    ref pattern,
+                    target: "ubuntu",
+                    ref existing,
+                    ref conflicting,
+                }) if pattern == "php-fpm" && existing == "php-fpm" && conflicting == "php7.4-fpm"
+            ));
+        }
 
         // Scoping the alternate to ubuntu_to_alinux_only resolves the reverse conflict.
         let resolved_yaml = r#"
@@ -630,6 +625,11 @@ mod tests {
   direction: ubuntu_to_alinux_only
   auto_apply: always
 "#;
+        let forward = compile_str(resolved_yaml, OsTarget::Alinux).unwrap();
+        assert_eq!(forward.rules.len(), 1);
+        assert_eq!(forward.rules[0].source, "php7.4-fpm");
+        assert_eq!(forward.rules[0].target, "php-fpm");
+
         let reverse = compile_str(resolved_yaml, OsTarget::Ubuntu).unwrap();
         assert_eq!(reverse.rules.len(), 0);
         assert_eq!(reverse.protects.len(), 1);

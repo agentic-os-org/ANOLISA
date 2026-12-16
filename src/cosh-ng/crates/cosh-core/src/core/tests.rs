@@ -38,6 +38,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
         decision: crate::hook::HookDecision::Allow,
         tool_input_patch: None,
         notifications: Vec::new(),
+        approval_reasons: Vec::new(),
         hook_failures: Vec::new(),
     };
     assert_eq!(
@@ -49,6 +50,7 @@ fn hook_failure_audit_is_distinct_from_real_allow() {
         decision: crate::hook::HookDecision::Allow,
         tool_input_patch: None,
         notifications: Vec::new(),
+        approval_reasons: Vec::new(),
         hook_failures: vec![crate::hook::HookFailure {
             hook_name: "probe".to_string(),
             kind: crate::hook::HookFailureKind::InvalidJson,
@@ -344,6 +346,59 @@ fn sensitive_write_requires_auto_approval_but_preserves_bypass_modes() {
         core.classify_tool("write_file", &sensitive),
         Outcome::Allow,
         "explicit allowlist entries remain authoritative"
+    );
+}
+
+#[test]
+fn save_memory_global_and_sensitive_require_auto_approval() {
+    let global_fact = serde_json::json!({
+        "scope": "global",
+        "fact": "always prefer verbose output"
+    });
+    let sensitive_project_fact = serde_json::json!({
+        "scope": "project",
+        "fact": "AWS_ACCESS_KEY_ID=AKIA1234567890ABCDEF"
+    });
+    let ordinary_project_fact = serde_json::json!({
+        "scope": "project",
+        "fact": "prefer cargo nextest"
+    });
+
+    for (mode, expected) in [
+        ("trust", Outcome::Allow),
+        ("auto", Outcome::RequireApproval),
+        ("balanced", Outcome::RequireApproval),
+    ] {
+        let mut config = CoreConfig::default();
+        config.agent.approval_mode = ApprovalMode::from_config(mode);
+        let core = CoshCore::new_legacy(
+            config,
+            Box::new(MockProvider::new(Vec::new())),
+            ToolRegistry::with_defaults_for_test(),
+        );
+        assert_eq!(
+            core.classify_tool("save_memory", &global_fact),
+            expected,
+            "unexpected global save_memory policy in {mode} mode"
+        );
+        assert_eq!(
+            core.classify_tool("save_memory", &sensitive_project_fact),
+            expected,
+            "unexpected sensitive save_memory policy in {mode} mode"
+        );
+    }
+
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Auto;
+    let core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(Vec::new())),
+        ToolRegistry::with_defaults_for_test(),
+    );
+    assert_eq!(
+        core.classify_tool("save_memory", &ordinary_project_fact),
+        Outcome::Allow,
+        "ordinary project save_memory remains allowed in auto mode"
     );
 }
 
@@ -1835,6 +1890,72 @@ async fn approval_flow_deny() {
             assert!(content.contains("denied"));
         }
     }
+}
+
+#[tokio::test]
+async fn approval_denial_returns_only_shareable_hook_reason() {
+    let provider = MockProvider::new(vec![
+        vec![
+            GenerateEvent::ToolCallStart {
+                index: 0,
+                id: "call-1".to_string(),
+                name: "shell".to_string(),
+            },
+            GenerateEvent::ToolCallDelta {
+                index: 0,
+                arguments_delta: r#"{"command":"echo hi"}"#.to_string(),
+            },
+            GenerateEvent::ToolCallEnd { index: 0 },
+            GenerateEvent::MessageEnd,
+        ],
+        vec![
+            GenerateEvent::TextDelta("The tool was not run.".to_string()),
+            GenerateEvent::MessageEnd,
+        ],
+    ]);
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks.enabled = true;
+    let hook = crate::config::HookDefinition {
+        command: r#"python3 -c 'print("""{"decision":"ask","approvalReason":"network access token=sk-approval-secret","systemMessage":"UI-only cat /etc/shadow"}""")'"#
+            .to_string(),
+        name: Some("approval-reason".to_string()),
+        matcher: None,
+        timeout: Some(10_000),
+        sequential: None,
+        fail_open: false,
+        require_output_when_env: None,
+        env: Default::default(),
+    };
+    config.hooks.pre_tool_use = vec![hook.clone(), hook];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingShellTool {
+        calls: Arc::clone(&calls),
+    }));
+    let mut core = CoshCore::new_legacy(config, Box::new(provider), tools);
+    let deny_response = r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-0","response":{"behavior":"deny","message":"User denied this operation"}}}"#;
+    let input = format!("{deny_response}\n");
+    let mut reader = BufReader::new(input.as_bytes()).lines();
+    let mut output = Vec::new();
+
+    core.handle_user_message("run echo hi", &mut reader, &mut output)
+        .await
+        .unwrap();
+
+    let tool_results = core
+        .messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_results.len(), 1);
+    let text = tool_results[0].content.as_text();
+    assert!(text.contains("network access token=<redacted>"), "{text}");
+    assert_eq!(text.matches("network access").count(), 1, "{text}");
+    assert!(!text.contains("sk-approval-secret"), "{text}");
+    assert!(!text.contains("UI-only"), "{text}");
+    assert!(!text.contains("/etc/shadow"), "{text}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

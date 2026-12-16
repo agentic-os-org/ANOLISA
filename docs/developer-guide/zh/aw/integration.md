@@ -2,12 +2,18 @@
 
 [English](../../en/aw/integration.md)
 
-使用一个布尔脚本，在本地验证允许、阻断和故障，再接入真实 Agent。
-需要 Linux、rustup、C 编译器和 Python 3。仓库固定 Rust 工具链；原生验收另需所选 Agent 与模型账号。
+使用本地布尔脚本通过 `aw-host` 验证允许、阻断和故障阻断，再接入真实 Agent。
+
+## 前提条件
+
+- Linux 主机，已安装 `rustup`（仓库固定 Rust 工具链）、C 编译器和 Python 3。
+- 第 3 步（原生验收）另需安装目标 Agent 并准备模型凭据。
 
 ## 1. 构建并准备配置
 
-从仓库根目录执行，后续保留同一终端的变量。
+从仓库根目录执行以下命令，并在同一终端保留环境变量：
+
+1. 编译 `aw` 与 `aw-host` 示例程序，复制示例配置和脚本到私有临时目录。
 
 ```bash
 cd src/aw
@@ -24,19 +30,20 @@ chmod 600 "$AW_CONFIG" "$AW_DEMO/check-tool.py"
 printf 'AW_BIN=%s\nAW_CONFIG=%s\nAW_DEMO=%s\n' "$AW_BIN" "$AW_CONFIG" "$AW_DEMO"
 ```
 
-编辑 `$AW_CONFIG`，将占位符换成展开后的绝对路径，AW 不对 YAML 做 shell 插值。
+2. 编辑 `$AW_CONFIG`，将占位符替换为真实绝对路径（AW 不对 YAML 做 Shell 变量展开）：
 
 | 字段 | 填入内容 |
 | --- | --- |
-| `spec.daemon.state_dir` | 打印出的 AW_DEMO 加 `/state` |
-| `spec.providers.check-tool.transport.argv[0]` | Python 3 绝对路径 |
-| `spec.providers.check-tool.transport.argv[1]` | 打印出的 AW_DEMO 加 `/check-tool.py` |
-| `spec.agents.<id>.argv` | 原生验收前填写所选框架入口，本地 Host 验证可保留占位符 |
+| `spec.daemon.state_dir` | 上步打印的 `$AW_DEMO/state` |
+| `spec.providers.check-tool.transport.argv[0]` | Python 3 绝对路径（如 `$(command -v python3)`） |
+| `spec.providers.check-tool.transport.argv[1]` | 上步打印的 `$AW_DEMO/check-tool.py` |
+| `spec.agents.<id>.argv` | 原生验收前填写目标框架入口（本地 Host 检查可保留占位符） |
 
-示例在 before 输入含 `AW_DENY_TEST` 时请求阻断，after 请求观察。它是接线测试规则。
-已安装 core 的应用也可用 `aw config init` 创建 Qoder/OpenClaw 配置，再按[编辑教程](reference/configuration-editor.md)添加规则。
+该接线测试规则会在 `tool.before` 输入包含 `AW_DENY_TEST` 时阻断，并在 `tool.after` 执行观察。若已安装 AW core，也可用 `aw config init` 初始化 Qoder/OpenClaw 配置，再按[配置编辑教程](reference/configuration-editor.md)添加规则。
 
 ## 2. 验证规则
+
+1. 校验 `$AW_CONFIG` 并通过 `$AW_HOST` 发送三条合成事件。
 
 ```bash
 "$AW_BIN" config validate --config "$AW_CONFIG"
@@ -46,30 +53,34 @@ timeout 15s "$AW_HOST" "$AW_CONFIG" tool.before demo_shell '{"command":"printf A
 timeout 15s "$AW_HOST" "$AW_CONFIG" tool.after demo_shell '{"command":"printf AW_OK"}'
 ```
 
-预期依次为 `candidate_effects: []`、`block/demo_marker_denied`、`observe/demo_tool_observed`，每次 `failure` 为 null。
-Host 使用合成事件，输出 `adoption: not_tested`，不会执行事件中的 Shell 命令。
+2. 确认三次返回结果的 `failure` 均为 `null`：
+   - 第 1 次：`candidate_effects: []`
+   - 第 2 次：`block/demo_marker_denied`
+   - 第 3 次：`observe/demo_tool_observed`
 
-复制配置为 `$AW_DEMO/aw.failure.yaml`，仅把脚本路径改为不存在的文件，使用该副本重跑第一条 Host 命令。
-应非零退出、failure 非 null、`failure_action: block`。验证后删除该副本。
+   `aw-host` 仅发送合成事件、输出 `adoption: not_tested`，不会执行事件载荷中的 Shell 命令。
+
+3. 验证故障阻断：将 `$AW_CONFIG` 复制为 `$AW_DEMO/aw.failure.yaml`，仅把 `argv[1]` 改为不存在的脚本，重跑第一条 `$AW_HOST` 命令。确认返回非零退出码、非空 `failure` 和 `failure_action: block`，然后删除该副本。
 
 ## 3. 接入原生 Agent
 
-按[Agent 索引](native-agents.md)准备框架与 profile，沿用 `AW_BIN`、`AW_CONFIG`、`AW_DEMO` 执行[原生效果验收](validation.md)。
-验收同时核对 AW 拒绝结果、工具标记和审计；模型自行拒绝时应重新选择能到达工具回调的用例。
+1. 按 [Agent 索引](native-agents.md)准备目标框架和 profile。
+2. 沿用 `AW_BIN`、`AW_CONFIG` 和 `AW_DEMO` 执行[原生效果验收](validation.md)，同步核对 AW 拒绝、工具标记与审计记录（若模型自行拒绝，请换用会触发工具回调的用例）。
 
-扩展规则时选择所需协议。
+扩展自定义规则时按需选择协议形式：
 
-| 方式 | 程序实现 | 参考 |
+| 形式 | 实现方式 | 参考 |
 | --- | --- | --- |
-| 布尔 Hook | 读取事件，输出 JSON true/false，退出 0 | [Hook 教程](providers/hooks.md) |
-| 原生 Hook | 所选框架的原始输入、输出与退出状态 | [Hook 教程](providers/hooks.md) |
-| 结构化 Provider | `describe`、`validate_config`、`invoke` | [协议](providers/protocol.md) |
+| 布尔 Hook | 读取事件 JSON，打印 `true` 或 `false`，退出 `0` | [Hook 教程](providers/hooks.md) |
+| 原生 Hook | 按框架原生输入、输出与退出码交互 | [Hook 教程](providers/hooks.md) |
+| 结构化 Provider | 通过 stdio JSON 实现 `describe`、`validate_config` 与 `invoke` | [协议](providers/protocol.md) |
 
-安全 Provider 还需映射实际工具名和输入指针，见 [sec-core](providers/sec-core.md)。
+安全 Provider 还需映射工具名与输入指针，见 [sec-core](providers/sec-core.md)。
 
 ## 4. 清理
 
-退出 Agent，停止共享 AW 服务并确认所属进程退出。保留所需证据后删除本次目录。
+1. 退出 Agent、停止共享 AW 服务，并确认所属进程已退出。
+2. 留存所需证据后删除本次临时目录。
 
 ```bash
 cd "$AW_SOURCE"
@@ -78,5 +89,4 @@ test ! -e "$AW_DEMO"
 unset AW_CONFIG AW_DEMO AW_HOST AW_BIN AW_SOURCE
 ```
 
-框架 profile 单独保留，Hermes 插件按[回退步骤](agents/hermes.md#升级与清理)处理。构建产物保留在 `src/aw/target/`。
-修改 AW 实现后的检查见[贡献指南](../../../../src/aw/CONTRIBUTING_zh.md)。
+框架 profile 独立保留；Hermes 插件清理见 [Hermes 升级与清理](agents/hermes.md#升级与清理)。构建产物留在 `src/aw/target/`。修改 AW 源码后的检查见[贡献指南](../../../../src/aw/CONTRIBUTING_zh.md)。

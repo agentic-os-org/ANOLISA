@@ -150,8 +150,8 @@ print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
     config = state / "aw.json"
     if args.short_policy:
         config = short_policy.write(document, state, {
-            "shell_scan": {"provider": "scan", "version": "0.2.4"},
-            "tool_output_compression": {"provider": "tokenless", "version": "0.2.4"},
+            "shell_scan": {"provider": "scan", "version": "0.3.0"},
+            "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"},
         })
     else:
         config.write_text(json.dumps(document))

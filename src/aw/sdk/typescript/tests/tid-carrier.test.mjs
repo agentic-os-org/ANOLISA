@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync, cpSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync,
-  symlinkSync, writeFileSync,
+  chmodSync, closeSync, cpSync, fstatSync, mkdtempSync, openSync, readFileSync,
+  readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -23,7 +24,7 @@ function build(root) {
   ], { cwd: root, timeout: 15000 });
 }
 
-async function fixture(root) {
+async function fixture(root, map = join(root, "map"), fd) {
   const { Instance, Task } = await import(pathToFileURL(join(root, "client.mjs")));
   const { TidCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
   const instance = new Instance({
@@ -38,7 +39,6 @@ async function fixture(root) {
   task.call = async () => {};
   await task.acknowledge();
 
-  const map = join(root, "map");
   const registry = join(root, "registry");
   const row = {
     adapter: "sdk", binding_id: "app", instance_id: "root", session_epoch: "epoch",
@@ -52,7 +52,9 @@ async function fixture(root) {
     writeFileSync(registry + ".new", JSON.stringify(data), { mode: 0o600 });
     renameSync(registry + ".new", registry);
   }
-  const carrier = TidCarrier.fromMmapFile(map, registry);
+  const carrier = fd === undefined
+    ? TidCarrier.fromMmapFile(map, registry)
+    : TidCarrier.fromFd(fd, registry);
   const run = (fn, id = "a") => carrier.runToolSync(task, id, "epoch", fn);
   const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
   const index = tid % 1024;
@@ -63,27 +65,54 @@ async function fixture(root) {
     assert.equal(entries[index * 2 + 1], slot ? (BigInt(slot) << 32n) | 1n : 0n);
     return slot;
   }
-  return { check, index, instance, map, publish, registry, run, task, tid, TidCarrier };
+  return { carrier, check, index, instance, map, publish, registry, run, task, tid, TidCarrier };
 }
 
 if (!isMainThread) {
-  const { run, check, tid } = await fixture(workerData);
+  const { carrier, run, check, tid } = await fixture(workerData.root, workerData.map, workerData.fd);
   assert.notEqual(tid, process.pid);
   run(() => check(2), "b");
   check(0);
+  carrier.close();
 } else {
   test("trusted synchronous tools publish only on the executing Linux thread", async (t) => {
-    const temp = mkdtempSync(join(tmpdir(), "aw-node-tid-"));
+    const temp = mkdtempSync(join(realpathSync(tmpdir()), "aw-node-tid-"));
     t.after(() => rmSync(temp, { recursive: true, force: true }));
     // Keep the source layout so shared native helpers resolve as in a checkout.
     symlinkSync(join(sdk, "../../crates"), join(temp, "crates"));
     const root = join(temp, "sdk/typescript/src");
     build(root);
-    const { check, index, instance, map, publish, registry, run, task, TidCarrier } = await fixture(root);
+    const { carrier, check, index, instance, map, publish, registry, run, task, TidCarrier } =
+      await fixture(root);
+    t.after(() => carrier.close());
     const reset = () => writeFileSync(map, Buffer.alloc(1024 * 16), { mode: 0o600 });
     reset();
     publish();
     const denied = (code) => assert.throws(() => run(assert.fail), { code });
+
+    await t.test("a profile can select an existing host binding at a sync operation", async (t) => {
+      const { currentExecutionContext } = await import("../src/sources.mjs");
+      const { appFixture, field, hook, installProfile, policyFixture, profile, target, toolRoutes } =
+        await import("./profile-fixture.mjs");
+      const app = appFixture(t, {
+        "main.cjs": "exports.invoke = async (input, session, op) => { await Promise.resolve(); return op(); };",
+      });
+      const service = await policyFixture(t, app.root, [toolRoutes[0]]);
+      const source = await installProfile(t, profile([target("invoke", {
+        call: "async",
+        hooks: { "tool.before": hook(["block", "replace_input"], ["block"]) },
+        fields: { tool_name: { const: "read" }, input: field("arg.0", "json"), session_id: field("arg.1") },
+      })]), { resolveFrom: app.entry });
+      const { invoke } = createRequire(app.entry)("profile-fixture");
+      await source.activate({ endpoint: service.endpoint, target: "fixture" });
+      try {
+        const operation = () => run(() => check(2), currentExecutionContext().sessionId);
+        assert.equal(await invoke({}, "b", operation), 2);
+        check(0);
+      } finally {
+        await source.teardown();
+      }
+    });
 
     await t.test("success, nested collision, throw and thread reuse", () => {
       assert.equal(run(() => {
@@ -96,16 +125,61 @@ if (!isMainThread) {
       check(0);
     });
 
-    await t.test("worker uses the native TID", async () => {
-      const worker = new Worker(new URL(import.meta.url), { workerData: root });
+    await t.test("worker publishes its native TID in its own delegated mapping", async () => {
+      const workerMap = map + ".worker";
+      writeFileSync(workerMap, Buffer.alloc(1024 * 16), { mode: 0o600 });
+      const fd = openSync(workerMap, "r+");
+      const worker = new Worker(new URL(import.meta.url), { workerData: { root, map: workerMap, fd } });
       try {
         const code = await new Promise((resolve, reject) => {
           worker.on("error", reject);
           worker.on("exit", resolve);
         });
         assert.equal(code, 0);
+        assert.deepEqual(readFileSync(map), Buffer.alloc(1024 * 16));
+        fstatSync(fd);
       } finally {
+        closeSync(fd);
         await worker.terminate();
+      }
+    });
+
+    await t.test("direct dispatch keeps the original epoch on the calling thread", async () => {
+      const { SessionCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const marks = [];
+      const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+      const direct = new SessionCarrier((marker) => {
+        assert.equal(Number(readlinkSync("/proc/thread-self").split("/").at(-1)), tid);
+        marks.push(marker);
+        return true;
+      });
+      const first = { instanceId: "root", sessionId: "B/测试", sessionEpoch: "first" };
+      const second = { ...first, sessionEpoch: "second" };
+      const call = (fn, epoch = "first") => direct.runToolSync(task, first.sessionId, epoch, fn);
+      assert.throws(() => call(async () => {}), { code: "tid_carrier_unsupported_tool" });
+      assert.throws(() => call(assert.fail, " "), { code: "tid_carrier_binding_mismatch" });
+      assert.throws(() => direct.runToolSync(null, "B", "first", assert.fail),
+        { code: "tid_carrier_session_unacknowledged" });
+      assert.deepEqual(marks, []);
+      assert.throws(() => call(() => {
+        assert.ok(Object.isFrozen(marks.at(-1)));
+        assert.equal(call(() => "result", "second"), "result");
+        throw new Error("tool failed");
+      }), /tool failed/);
+      assert.deepEqual(marks, [first, second, first, null]);
+      assert.throws(() => new SessionCarrier(async () => true), { code: "tid_carrier_invalid_writer" });
+      const broken = new SessionCarrier((marker) => marker !== null);
+      assert.throws(() => broken.runToolSync(task, "B", "first", () => 1),
+        { code: "tid_carrier_publication_failed" });
+      assert.throws(() => broken.runToolSync(task, "B", "second", assert.fail),
+        { code: "tid_carrier_publication_failed" });
+      const rejected = () => Promise.reject(new Error("unexpected async result"));
+      assert.throws(() => call(rejected), { code: "tid_carrier_unsupported_tool" });
+      assert.equal(marks.at(-1), null);
+      for (const write of [() => false, () => undefined, rejected]) {
+        const denied = new SessionCarrier(write);
+        assert.throws(() => denied.runToolSync(task, "B", "first", assert.fail),
+          { code: "tid_carrier_publication_failed" });
       }
     });
 
@@ -161,6 +235,83 @@ if (!isMainThread) {
       run(() => check(1));
     });
 
+    await t.test("descriptor admission rejects invalid inputs and frees failed duplicates", () => {
+      for (const fd of [null, -1, 1.5, NaN, 2 ** 32, "3", {}, true])
+        assert.throws(() => TidCarrier.fromFd(fd, registry), { code: "tid_carrier_invalid_fd" });
+      const count = () => readdirSync("/proc/self/fd").length;
+      for (const [path, flags] of [[map, "r"], [registry, "r+"], ["/dev/null", "r+"]]) {
+        const fd = openSync(path, flags);
+        try {
+          const before = count();
+          assert.throws(() => TidCarrier.fromFd(fd, registry), { code: "tid_carrier_invalid_map" });
+          assert.equal(count(), before);
+          fstatSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        assert.throws(() => TidCarrier.fromFd(fd, registry), { code: "tid_carrier_map_unavailable" });
+      }
+    });
+
+    await t.test("one mapping survives caller close, FD reuse and a thrown tool", () => {
+      const mappings = () => readFileSync("/proc/self/maps", "utf8").split("\n")
+        .filter((line) => line.endsWith(" " + map)).length;
+      const before = mappings();
+      const fd = openSync(map, "r+");
+      let delegated;
+      try {
+        delegated = TidCarrier.fromFd(fd, registry);
+        fstatSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      const other = map + ".other";
+      writeFileSync(other, Buffer.alloc(1024 * 16), { mode: 0o600 });
+      const replacement = openSync(other, "r+");
+      const invoke = (fn, id = "a") => delegated.runToolSync(task, id, "epoch", fn);
+      try {
+        assert.equal(replacement, fd);
+        assert.equal(mappings(), before + 1);
+        assert.throws(() => invoke(() => {
+          assert.throws(() => delegated.close(), { code: "tid_carrier_busy" });
+          check(1);
+          throw new Error("tool failed");
+        }), /tool failed/);
+        check(0);
+        publish({ active: false });
+        assert.throws(() => invoke(assert.fail), { code: "tid_carrier_session_unbound" });
+        publish();
+        invoke(() => check(2), "b");
+        check(0);
+        assert.deepEqual(readFileSync(other), Buffer.alloc(1024 * 16));
+      } finally {
+        delegated.close();
+        closeSync(replacement);
+      }
+      delegated.close();
+      assert.equal(mappings(), before);
+      assert.throws(() => invoke(assert.fail), { code: "tid_carrier_closed" });
+    });
+
+    await t.test("path replacement leaves active and new mappings independent", () => {
+      const original = map + ".old";
+      renameSync(map, original);
+      reset();
+      const next = TidCarrier.fromMmapFile(map, registry);
+      try {
+        run(() => {
+          assert.notEqual(readFileSync(original).readBigUInt64LE(index * 16), 0n);
+          check(0);
+          next.runToolSync(task, "b", "epoch", () => check(2));
+          check(0);
+        });
+        assert.deepEqual(readFileSync(original), Buffer.alloc(1024 * 16));
+      } finally {
+        next.close();
+        renameSync(original, map);
+      }
+    });
+
     await t.test("occupied, malformed or missing maps prevent tool entry", () => {
       const occupied = readFileSync(map);
       occupied[index * 16] = 1;
@@ -173,6 +324,9 @@ if (!isMainThread) {
       const pin = TidCarrier.fromBpfPin(map, registry);
       assert.throws(() => pin.runToolSync(task, "a", "epoch", assert.fail),
         { code: "tid_carrier_map_unavailable" });
+      pin.close();
+      assert.throws(() => pin.runToolSync(task, "a", "epoch", assert.fail),
+        { code: "tid_carrier_closed" });
       check(0);
     });
   });

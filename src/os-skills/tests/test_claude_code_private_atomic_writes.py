@@ -149,6 +149,42 @@ class ClaudeCodeEmbeddedMergeHelperTestCase(unittest.TestCase):
         self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-overwrite")
         self.assertTrue(tmp_link.is_symlink())
 
+    def test_same_second_backups_retain_each_settings_version(self) -> None:
+        self.settings.write_bytes(b'{"env": {}, "keep": true}\r\n')
+        snapshots = []
+        for index in range(3):
+            snapshots.append(self.settings.read_bytes())
+            result = self._run_helper(api_key=f"fixture-{index}", backup=self.backup)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            backups = list(self.root.glob("settings.json.bak.*"))
+            self.assertCountEqual([path.read_bytes() for path in backups], snapshots)
+            current = next(
+                path for path in backups if path.read_bytes() == snapshots[-1]
+            )
+            self.assertIn(f"Existing settings backed up to {current}\n", result.stdout)
+            if os.name == "posix":
+                self.assertEqual(_mode_of(current), 0o600)
+
+        self.assertEqual(self.backup.read_bytes(), snapshots[0])
+        self.assertEqual(list(self.root.glob("*.tmp")), [])
+
+    def test_failed_backup_publication_keeps_settings_untouched(self) -> None:
+        original = b'{"keep": true}\n'
+        self.settings.write_bytes(original)
+        result = self._run_helper(
+            backup=self.backup,
+            prologue=(
+                "import os\n"
+                "def fail_link(*args):\n"
+                "    raise OSError('backup unavailable')\n"
+                "os.link = fail_link\n"
+            ),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backup unavailable", result.stderr)
+        self.assertEqual(self.settings.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [self.settings])
+
     def test_backup_replaces_preexisting_symlink_instead_of_following_it(self) -> None:
         self.settings.write_text(
             json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": ROTATED_KEY}}) + "\n",

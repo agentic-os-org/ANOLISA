@@ -18,7 +18,7 @@ mod shutdown;
 
 pub use config::{ConfigError, ServiceConfig};
 pub use dispatcher::{
-    ConnectionSession, DispatchControl, DispatchError, DispatchRequest, PeerCredentials,
+    ConnectionSession, DispatchControl, DispatchError, DispatchRequest, PeerCredentials, PeerPidfd,
     RejectedRequest, RejectionEncoder, RejectionReason, RequestDispatcher, ResponseDisposition,
     SessionStep, StartedSession,
 };

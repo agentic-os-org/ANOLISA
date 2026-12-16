@@ -333,7 +333,10 @@ opaque strings for path validation.
 
 Resolve package-supplied paths against the filesystem-resolved package
 root and enforce component-wise containment on the resolved target.
-Contained symlinks are allowed. At the fixed JSON paths, C1 presents the
+Contained symlinks are allowed. A Skill directory that resolves to the
+physical `skills/` directory or one of its ancestors receives `skip-skill`.
+Such a directory would claim the resources of all sibling Skills.
+At the fixed JSON paths, C1 presents the
 validated bytes and their size as regular files, including when a source
 symlink points into a dot-hidden directory inside the package. C2 presents
 the validated `skills/` directory and Skill subdirectories by their logical
@@ -424,6 +427,63 @@ activation. Codex serves as an install-copy compatibility check.
 [OpenClaw link option](https://github.com/openclaw/openclaw/blob/v2026.11.10/src/cli/plugins-cli.ts#L150) ·
 [Codex cache copy](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core-plugins/src/store.rs#L736)
 
+### Optional shell consumer
+
+A shell agent can read a package Skill and run the same plugin's tools
+without implementing MCP. The proposed `skillfs tools` command selects
+one trusted local stdio server from a mounted package. Hermes remains the
+native acceptance client. Choose one consumer for each workload to avoid
+starting a second copy of a stateful server.
+
+For example, a user with an existing `reports` package view could start
+its `docs` server in the foreground. The tool mount sits outside SkillFS
+so the operator can stop or restart it independently.
+
+```sh
+mkdir -p "$HOME/mcp/reports/docs"
+skillfs tools /mnt/agent-skills/plugins/reports docs "$HOME/mcp/reports/docs" \
+  --data-dir "$HOME/.local/share/reports"
+```
+
+In another terminal, the agent inspects the schema and supplies a JSON
+object on standard input. Only the last command invokes the tool.
+
+```sh
+cd "$HOME/mcp/reports/docs/tools"
+ls
+./lookup --help
+printf '%s\n' '{"query":"quarterly report"}' | ./lookup
+```
+
+The consumer revalidates the mounted package, checks the selected server
+against the accepted declarations and resolves its runtime paths as above.
+A valid MCP envelope can still contain skipped entries. Package discovery,
+Skill activation and reads never grant permission to start a process.
+Starting the consumer authorizes the selected server and makes its catalog
+available to the mount user. Use a dedicated data directory per installation
+and a trusted package, server and runtime environment.
+
+The proposed backend is the external Linux
+[mcpfs FUSE command](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c).
+It initializes the server and discovers its catalog at startup. Its scripts
+write results to stdout and return a nonzero status for invalid input or
+tool errors. Treat a timeout as an unknown outcome for operations with
+side effects. The backend may also expose server resources and Skills in
+its own mount. Those files remain outside SkillFS discovery and activation.
+There is no per-tool authorization or shared Hermes session in this design.
+
+Use one foreground mount per server because a failed initialization
+[stops siblings in a shared backend](https://github.com/openai/mcpfs/blob/48b359f59fb58b7d679594d42dadaa205fd2e62c/vfs/src/session.rs#L191-L249).
+Keep the package mounted while its consumers run. Leave the tool directory,
+run `fusermount3 -u -- "$HOME/mcp/reports/docs"` and wait for the foreground
+process to exit. Restart to refresh the catalog.
+
+For acceptance, run Hermes and the shell consumer in turn against one
+mounted fixture. Compare the Skill read, tool name, arguments and response
+with the local server's records. Check that help makes zero calls, a failing
+server leaves the healthy tool and Skill available, and teardown releases
+the mounts and processes.
+
 ## 4. Skill activation and provenance
 
 Apply the existing Skill-level policy to each Skill and its companion
@@ -479,47 +539,12 @@ tree with host permissions or deployment isolation.
 
 ### P3 external activation and trusted snapshots (C4)
 
-The baseline `activation-mode file` reads a per-Skill xattr or
-`.skill-meta/activation.json` and resolves snapshots underneath the live
-Skill. Existing control writes also target the live directory. S1's
-`canonicalRoot`/`liveRoot` mapping separates identity from live I/O
-while the current sec-core ledger still stores per-Skill activation and
-versions in the live tree. `--decision-command` shares the snapshot
-coupling. Its `fallback` result requires `targetKind` equal to
-`relative_to_skill_dir` and a target under
-`.skill-meta/versions/<version>.snapshot`. An immutable package therefore
-requires external state for both activation paths.
-[File activation](../../crates/skillfs-fuse/src/security/activation.rs) ·
-[Control write contract](control-socket-resolver.md#relationship-to-activation-writes) ·
-[External decision fallback](../security/external-decision-protocol.md#fallback) ·
-[sec-core ledger](../../../agent-sec-core/v2/crates/asc-capability-skill-sec/src/ledger.rs)
-
-SkillFS and sec-core must agree on these interfaces before enabling P3:
-
-- Identify the trusted writer of activation records and approved snapshots
-  outside the package, the authenticated control operations that update
-  them, and how reload observes a complete state update.
-- Specify how startup and reload map `canonicalSkillDir` to the trusted
-  record and snapshot for file mode and decision-command fallback.
-  Define the state root, its ownership and validation, the reload
-  trigger, and the external fallback target contract. Account for S1's
-  layout constraints and the mapping for contained symlinked Skills.
-- Define fail-closed handling. Missing, unreadable, invalid, or untrusted
-  external state keeps the affected Skill `Hidden` and reports the reason.
-  On reload failure, new lookups and opens cannot fall back to live
-  content. Existing transformed handles follow the open-time contract.
-
-P3 runtime acceptance uses a genuinely read-only package filesystem such
-as SquashFS and the authenticated control socket in its required
-owner-only directory. Exercise trusted activation publication and reload.
-Check that control writes update only the external state and that
-package contents and xattrs remain unchanged. Cover missing and invalid
-state at startup and reload. Verify that cross-Skill symbolic links cannot
-surface hidden content in either view, with a same-Skill symbolic link as
-a positive control. D1 rejects hard-linked backing files. Include package
-resources, discovery metadata, and inbox paths in the visibility checks.
-For both views, verify that `Hidden` (`ENOENT`) and reserved `.skill-meta`
-(`EACCES` with audit) take precedence over read-only refusal (`EROFS`).
+Read-only packages need a separate location for activation records and
+approved snapshots. The [P3 proposal](package-activation.md)
+([中文版](package-activation_zh.md)) defines how sec-core publishes state
+and how SkillFS selects one target for both views. It includes the
+decision-command fallback, the control socket changes and the checks
+required before enabling this combination.
 
 ## 5. Regression coverage
 
@@ -574,10 +599,8 @@ Cover these cases with local fixtures in ordinary PR checks.
 Run the existing SkillFS regression suite and Linux FUSE checks for mount
 changes.
 
-Keep the 22-package corpus pinned by revision, archive digest, and tree
-identity for scheduled or manual replay. It contains 20 public package
-snapshots and two upstream conformance packages, covering 382 valid
-Skills and 14 valid MCP declarations. Retain the paired
-`github/awesome-copilot` source and materialized snapshots to verify
-the published package layout. Local checks use controlled consumers
-and run independently of live community services.
+The [package corpus](../testing/plugin-corpus.md) pins each public snapshot
+by revision, archive digest, and exported tree ID. It includes both source
+and published snapshots of `github/awesome-copilot`. Use the corpus for
+scheduled or manual replay. Ordinary PR checks use local fixtures and
+require no live community services.

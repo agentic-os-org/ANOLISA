@@ -141,6 +141,31 @@ describe("SelectiveContextEngine", () => {
   });
 
   describe("assemble", () => {
+    it("matches assembled summaries to archived turns across a custom host message", async () => {
+      const writer = new SelectiveContextEngine(db, { freshTailTurns: 1, dbPath: ":memory:", enabled: true });
+      writer.setSummarizeFn(async (text) => text.split("\n").at(-1) ?? text);
+      const messages: AgentMessage[] = [
+        { role: "user", content: "Where is the artifact?" },
+        { role: "assistant", content: "The artifact is on stable." },
+        { role: "custom", content: "Build tag recorded." },
+        { role: "user", content: "When does stable ship?" },
+        { role: "assistant", content: "Stable ships on Friday." },
+        { role: "user", content: "Continue the review." },
+      ];
+
+      const result = await writer.assemble({ sessionId: "custom-turns", messages });
+      const expanded = writer.expandTurns("custom-turns", [2, 3]);
+      expect(expanded.turns.map((turn) => turn.messages.at(-1)?.content))
+        .toEqual(["Build tag recorded.", "Stable ships on Friday."]);
+      expect(result.messages[0].content).toContain("Turn 2: custom: Build tag recorded.");
+      expect(result.messages[0].content).toContain("Turn 3: assistant: Stable ships on Friday.");
+      expect(result.messages.slice(1)).toEqual(messages.slice(-1));
+
+      const reader = new SelectiveContextEngine(db, { freshTailTurns: 1, dbPath: ":memory:", enabled: true });
+      const restored = await reader.assemble({ sessionId: "custom-turns", messages: [] });
+      expect(restored.messages).toEqual(result.messages);
+    });
+
     it.each(["bootstrap", "ingest", "gateway"] as const)("restores structured %s messages after reopening the archive", async (source) => {
       const directory = mkdtempSync(join(tmpdir(), "selective-claw-restore-"));
       const dbPath = join(directory, "archive.db");

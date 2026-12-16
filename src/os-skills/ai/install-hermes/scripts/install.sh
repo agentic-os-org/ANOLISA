@@ -98,6 +98,14 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Later setup steps reuse both paths after entering the checkout.
+if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="$PWD/$INSTALL_DIR"
+fi
+if [[ -n "$HERMES_HOME" && "$HERMES_HOME" != /* ]]; then
+    HERMES_HOME="$PWD/$HERMES_HOME"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -258,7 +266,7 @@ install_uv() {
     # Check common locations for uv
     if command -v uv &> /dev/null; then
         UV_CMD="uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found ($UV_VERSION)"
         return 0
     fi
@@ -266,7 +274,7 @@ install_uv() {
     # Check ~/.local/bin (default uv install location) even if not on PATH yet
     if [ -x "$HOME/.local/bin/uv" ]; then
         UV_CMD="$HOME/.local/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found at ~/.local/bin ($UV_VERSION)"
         return 0
     fi
@@ -274,7 +282,7 @@ install_uv() {
     # Check ~/.cargo/bin (alternative uv install location)
     if [ -x "$HOME/.cargo/bin/uv" ]; then
         UV_CMD="$HOME/.cargo/bin/uv"
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv found at ~/.cargo/bin ($UV_VERSION)"
         return 0
     fi
@@ -294,7 +302,7 @@ install_uv() {
             log_info "Try adding ~/.local/bin to your PATH and re-running"
             exit 1
         fi
-        UV_VERSION=$($UV_CMD --version 2>/dev/null)
+        UV_VERSION=$("$UV_CMD" --version 2>/dev/null)
         log_success "uv installed ($UV_VERSION)"
     else
         log_error "Failed to install uv"
@@ -430,13 +438,24 @@ install_node() {
         log_info "Installing Node.js via pkg..."
         if pkg install -y nodejs >/dev/null; then
             local installed_ver
-            installed_ver=$(node --version 2>/dev/null)
-            log_success "Node.js $installed_ver installed via pkg"
-            HAS_NODE=true
+            if installed_ver=$(node --version 2>/dev/null); then
+                log_success "Node.js $installed_ver installed via pkg"
+                HAS_NODE=true
+            else
+                log_warn "Node.js could not run after pkg install; continuing without it"
+                HAS_NODE=false
+            fi
         else
             log_warn "Failed to install Node.js via pkg"
             HAS_NODE=false
         fi
+        return 0
+    fi
+
+    local node_dir="$HERMES_HOME/node"
+    if [ -e "$node_dir" ] || [ -L "$node_dir" ]; then
+        log_warn "Keeping existing path $node_dir. Skipping optional Node.js installation."
+        HAS_NODE=false
         return 0
     fi
 
@@ -499,10 +518,15 @@ install_node() {
     fi
 
     log_info "Extracting to ~/.hermes/node/..."
-    if [[ "$tarball_name" == *.tar.xz ]]; then
-        tar xf "$tmp_dir/$tarball_name" -C "$tmp_dir"
-    else
-        tar xzf "$tmp_dir/$tarball_name" -C "$tmp_dir"
+    local tar_flags=xf
+    if [[ "$tarball_name" != *.tar.xz ]]; then
+        tar_flags=xzf
+    fi
+    if ! tar "$tar_flags" "$tmp_dir/$tarball_name" -C "$tmp_dir"; then
+        log_warn "Extraction failed"
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
     fi
 
     local extracted_dir
@@ -515,21 +539,32 @@ install_node() {
         return 0
     fi
 
-    # Place into ~/.hermes/node/ and symlink binaries to ~/.local/bin/
-    rm -rf "$HERMES_HOME/node"
-    mkdir -p "$HERMES_HOME"
-    mv "$extracted_dir" "$HERMES_HOME/node"
+    # Publish by basename so a directory created during the download cannot
+    # become a parent of the extracted tree. mv -n can skip a move and exit 0.
+    local staged_node="$tmp_dir/node"
+    if ! mkdir -p "$HERMES_HOME" ||
+       ! mv "$extracted_dir" "$staged_node" ||
+       ! mv -n "$staged_node" "$HERMES_HOME/" ||
+       [ -e "$staged_node" ]; then
+        log_warn "Could not install Node.js at $node_dir without replacing an existing path."
+        rm -rf "$tmp_dir"
+        HAS_NODE=false
+        return 0
+    fi
     rm -rf "$tmp_dir"
 
     mkdir -p "$HOME/.local/bin"
-    ln -sf "$HERMES_HOME/node/bin/node" "$HOME/.local/bin/node"
-    ln -sf "$HERMES_HOME/node/bin/npm"  "$HOME/.local/bin/npm"
-    ln -sf "$HERMES_HOME/node/bin/npx"  "$HOME/.local/bin/npx"
+    local tool
+    for tool in node npm npx; do
+        if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+            log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+        fi
+    done
 
-    export PATH="$HERMES_HOME/node/bin:$PATH"
+    export PATH="$node_dir/bin:$PATH"
 
     local installed_ver
-    installed_ver=$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)
+    installed_ver=$("$node_dir/bin/node" --version 2>/dev/null)
     log_success "Node.js $installed_ver installed to ~/.hermes/node/"
     HAS_NODE=true
 }
@@ -769,7 +804,7 @@ check_venv_deps_satisfied() {
 clone_repo() {
     log_info "Installing to $INSTALL_DIR..."
 
-    if [ -d "$INSTALL_DIR" ]; then
+    if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
         if [ -d "$INSTALL_DIR/.git" ]; then
             log_info "Existing installation found, updating..."
             cd "$INSTALL_DIR"
@@ -777,10 +812,13 @@ clone_repo() {
             local autostash_ref=""
             if [ -n "$(git status --porcelain)" ]; then
                 local stash_name
-                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)"
+                stash_name="hermes-install-autostash-$(date -u +%Y%m%d-%H%M%S)-$$-$RANDOM"
                 log_info "Local changes detected, stashing before update..."
                 git stash push --include-untracked -m "$stash_name"
-                autostash_ref="$(git rev-parse --verify refs/stash)"
+                # A dirty submodule shows up in status, but stash push can
+                # succeed without saving anything in the parent. Only restore
+                # an entry bearing this invocation's marker.
+                autostash_ref="$(git stash list -1 --format=%H --grep-reflog="$stash_name$")"
             fi
 
             git fetch origin
@@ -833,8 +871,8 @@ clone_repo() {
                 fi
             fi
         else
-            log_error "Directory exists but is not a git repository: $INSTALL_DIR"
-            log_info "Remove it or choose a different directory with --dir"
+            log_error "Path exists but is not a git repository: $INSTALL_DIR"
+            log_info "Choose a different directory with --dir"
             exit 1
         fi
     else
@@ -846,7 +884,13 @@ clone_repo() {
            git clone --branch "$BRANCH" "$REPO_URL_SSH" "$INSTALL_DIR" 2>/dev/null; then
             log_success "Cloned via SSH"
         else
-            rm -rf "$INSTALL_DIR" 2>/dev/null  # Clean up partial SSH clone
+            # Git cleans up failed clones. A path left here may belong to
+            # another installer, so never remove it to make room for a retry.
+            if [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; then
+                log_error "SSH clone failed and the destination exists: $INSTALL_DIR"
+                log_info "Check the path or choose a different directory with --dir"
+                exit 1
+            fi
             log_info "SSH failed, trying HTTPS..."
             if git clone --branch "$BRANCH" "$REPO_URL_HTTPS" "$INSTALL_DIR"; then
                 log_success "Cloned via HTTPS"
@@ -911,8 +955,10 @@ setup_venv() {
 }
 
 install_deps() {
-    # Skip if the venv was already verified as up-to-date by setup_venv
-    if [ "$VENV_DEPS_OK" = true ]; then
+    # A healthy minimal venv passes pip check without the optional extras.
+    # Termux uses its own dependency set regardless of --full.
+    if [ "$VENV_DEPS_OK" = true ] &&
+        { [ "$INSTALL_MINIMAL" = true ] || [ "$DISTRO" = "termux" ]; }; then
         log_success "Dependencies already satisfied, skipping installation"
         return 0
     fi
@@ -1322,8 +1368,8 @@ install_node_deps() {
     fi
 
     if [ -f "$INSTALL_DIR/package.json" ]; then
-        log_info "Configuring npm registry to $NPM_REGISTRY ..."
-        npm config set registry "$NPM_REGISTRY" 2>/dev/null || true
+        # Let npx inherit the mirror without changing the user's npmrc.
+        local -x npm_config_registry="$NPM_REGISTRY"
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"

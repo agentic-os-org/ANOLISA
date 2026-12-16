@@ -244,7 +244,8 @@ def _run_first_turn_via_api(text: str,
             continue
         except httpx.RequestError as exc:
             wall = time.monotonic() - t_attempt
-            ctx = diag_tpl.format(cls=type(exc).__name__, wall=wall, attempt=attempt)
+            ctx = diag_tpl.format(cls=type(exc).__name__, wall=wall,
+                                  attempt=attempt, read_s=read_s)
             reason = f"http_error: {exc!r} {ctx}"
             log(f"  [ERROR] HTTP API /v1/chat/completions failed: {reason}")
             _set_agent_error(reason)
@@ -472,8 +473,10 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
+        return ""
     elif rc is not None and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
 
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
@@ -541,17 +544,21 @@ def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "message":
+                if not isinstance(event, dict) or event.get("type") != "message":
                     continue
-                msg = event.get("message", {})
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 if msg.get("role") != "assistant":
                     continue
                 content = msg.get("content", [])
                 if isinstance(content, list):
-                    has_tools = any(
-                        c.get("type") == "toolCall" for c in content
+                    last_assistant_has_tools = any(
+                        isinstance(c, dict) and c.get("type") == "toolCall"
+                        for c in content
                     )
-                    last_assistant_has_tools = has_tools
+                elif isinstance(content, str):
+                    last_assistant_has_tools = False
     except Exception:
         pass
     return last_assistant_has_tools
@@ -574,9 +581,11 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("type") != "message":
+                if not isinstance(event, dict) or event.get("type") != "message":
                     continue
-                msg = event.get("message", {})
+                msg = event.get("message")
+                if not isinstance(msg, dict):
+                    continue
                 role = msg.get("role", "")
                 if role not in ("user", "assistant"):
                     continue
@@ -586,7 +595,8 @@ def _build_conversation_for_user_agent(session_file: str) -> list:
                 elif isinstance(content, list):
                     texts = [
                         c.get("text", "") for c in content
-                        if c.get("type") == "text"
+                        if isinstance(c, dict) and c.get("type") == "text"
+                        and isinstance(c.get("text"), str)
                     ]
                     text = "\n".join(t for t in texts if t)
                 else:
@@ -726,8 +736,10 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
     rc = proc.returncode
     if timed_out:
         _set_agent_error(f"cli_timeout_after_{proc_timeout}s")
+        return ""
     elif rc is not None and rc != 0:
         _set_agent_error(f"cli_exit_{rc}: {_read_err_tail(err_log)}")
+        return ""
 
     actual_id = _extract_session_id_from_result(result_json)
     session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,

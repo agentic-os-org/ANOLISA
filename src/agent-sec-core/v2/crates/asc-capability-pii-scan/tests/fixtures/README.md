@@ -40,8 +40,13 @@ becomes a generic deny finding with a fully masked value. Two boundary cases
 with bare AccessKey IDs now have no finding. The separate Rust scanner tests
 exercise the new assignments with synthetic inputs.
 
+Scanner 2.2.1 validates whitespace-delimited card fragments independently when the
+complete expression is invalid, trimming trailing spaces/hyphens from each fragment,
+in both Python V1 and Rust V2.
+
 `credit_cards.json` is a separate, explicit card-structure corpus shared by the retained
-Python detector and Rust 2.0.1. It includes synthetic network/format boundaries and
-the original 214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs, with input
-SHA-256 identities. Its expected findings and redactions describe the new contract;
-adding or changing these cases does not regenerate the historical `v1.json` oracle.
+Python detector and Rust 2.2.1. It includes synthetic network/format boundaries,
+adjacent card/number regressions, trailing-hyphen fragment cases and the original
+214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs, with input SHA-256
+identities. Its expected findings and redactions describe the new contract; adding or
+changing these cases does not regenerate the historical `v1.json` oracle.

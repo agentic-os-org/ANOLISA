@@ -67,6 +67,15 @@ def get_crawl_time(filepath: Path) -> datetime | None:
         return None
 
 
+def _format_crawl_time(stamp: datetime, fmt: str) -> str:
+    """Keep cache diagnostics usable outside the local clock's range."""
+    try:
+        return stamp.astimezone().strftime(fmt)
+    except (OSError, OverflowError, ValueError):
+        # get_crawl_time normalizes every parsed timestamp to UTC.
+        return stamp.strftime(fmt) + " UTC"
+
+
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
     if not directory.exists():
@@ -86,7 +95,7 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
             continue
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
-            return False, f"文档时间戳晚于当前时间（{crawl_time.astimezone().strftime('%Y-%m-%d %H:%M:%S')}）"
+            return False, f"文档时间戳晚于当前时间（{_format_crawl_time(crawl_time, '%Y-%m-%d %H:%M:%S')}）"
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
     
@@ -95,9 +104,9 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     
     if newest_time < threshold:
         days_old = (now - newest_time).days
-        return False, f"文档过期（{newest_time.astimezone().strftime('%Y-%m-%d')}，已 {days_old} 天）"
+        return False, f"文档过期（{_format_crawl_time(newest_time, '%Y-%m-%d')}，已 {days_old} 天）"
     
-    return True, f"文档时效性良好（{newest_time.astimezone().strftime('%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{_format_crawl_time(newest_time, '%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:
@@ -107,6 +116,8 @@ def get_venv_python() -> Path:
 
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
+    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir() or (VENV_DIR / "bin").is_symlink():
+        return False
     venv_python = get_venv_python()
     if not venv_python.exists():
         return False
@@ -222,7 +233,9 @@ def main():
     
     # 2. 检查用户缓存目录
     cache_ready = False
-    if CACHE_DIR.is_dir():
+    if CACHE_DIR.is_symlink():
+        print(f"[警告] 缓存路径不能是符号链接: {CACHE_DIR}")
+    elif CACHE_DIR.is_dir():
         fresh, msg = check_freshness(CACHE_DIR)
         
         if fresh:
@@ -248,7 +261,7 @@ def main():
         return 0
     
     # 4. 爬取失败，使用静态文档兜底
-    if STATIC_DIR.exists():
+    if STATIC_DIR.is_dir() and any(page.is_file() for page in STATIC_DIR.glob("*.md")):
         print("[兜底] 使用静态文档")
         print(STATIC_DIR)
         return 0

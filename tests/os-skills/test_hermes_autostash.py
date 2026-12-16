@@ -56,6 +56,16 @@ class HermesAutostashTests(unittest.TestCase):
         self.git("stash", "push", "-m", "user-owned stash")
         return self.git("rev-parse", "refs/stash")
 
+    def dirty_submodule(self) -> Path:
+        # Use the seed commit as a local submodule. Only the child worktree
+        # changes, so status sees it but the parent's stash push saves nothing.
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(self.remote), "child")
+        self.git("commit", "-m", "add local submodule")
+        self.git("push", "origin", "main")
+        child_file = self.checkout / "child" / "local.txt"
+        child_file.write_text("child edit\n", encoding="utf-8")
+        return child_file
+
     def run_update(self, wrapper: str = "") -> subprocess.CompletedProcess[str]:
         source = SCRIPT.read_text(encoding="utf-8")
         function = re.search(r"^clone_repo\(\) \{.*?^\}", source, re.M | re.S)
@@ -106,6 +116,25 @@ class HermesAutostashTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_customizations_restored()
         self.assertEqual(self.git("stash", "list", "--format=%H"), previous)
+
+    def test_dirty_submodule_without_a_stash_does_not_abort_update(self) -> None:
+        child_file = self.dirty_submodule()
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Repository ready", result.stdout)
+        self.assertEqual(child_file.read_text(encoding="utf-8"), "child edit\n")
+        self.assertEqual(self.git("stash", "list"), "")
+
+    def test_dirty_submodule_does_not_restore_or_drop_a_user_stash(self) -> None:
+        child_file = self.dirty_submodule()
+        previous = self.existing_stash()
+        result = self.run_update()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("stash", "list", "--format=%H"), previous)
+        self.assertEqual(
+            (self.checkout / "other.txt").read_text(encoding="utf-8"), "other committed\n"
+        )
+        self.assertEqual(child_file.read_text(encoding="utf-8"), "child edit\n")
 
     def test_newer_unrelated_stash_is_not_dropped(self) -> None:
         previous = self.existing_stash()

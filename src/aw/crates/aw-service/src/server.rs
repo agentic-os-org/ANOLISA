@@ -214,7 +214,11 @@ fn serve_connection(
     // while the total window still matches the protocol's call deadline cap.
     let stall = Duration::from_secs(1);
     let limit = Instant::now() + deadline::MAX_BUDGET;
-    let Ok(request) = ipc::read_initial::<Request>(stream, stall, limit) else {
+    let Ok(frame) = ipc::read_initial_frame(stream, stall, limit) else {
+        return;
+    };
+    let Ok(request) = ipc::decode::<Request>(&frame) else {
+        reject_malformed(&connection, &runtime, Instant::now() + stall);
         return;
     };
     let deadline = deadline::decode(request.deadline_ns);
@@ -356,6 +360,27 @@ fn serve_connection(
             );
         }
     }
+}
+
+/// A complete, bounded frame that does not decode (an integer outside i64/u64,
+/// a non-finite number, a lone surrogate or a protocol mismatch) is caller
+/// input, not a lost peer. Answer it with the stable input error the SDKs
+/// already treat as "rejected before an event opened", so one bad payload does
+/// not look like connection loss and retire the caller's registration.
+/// Oversized prefixes, short reads and stalls still close without a reply.
+fn reject_malformed(connection: &Connection, runtime: &Runtime, expires: Instant) {
+    let response = Response {
+        api_version: VERSION.into(),
+        identity: runtime.identity.clone(),
+        result: None,
+        error: Some("sdk_input_invalid".into()),
+        audit_key: None,
+    };
+    let _ = connection.begin_reply().and_then(|()| {
+        ipc::write_releasing(connection.stream(), &response, expires, |pending| {
+            connection.send_reply(pending)
+        })
+    });
 }
 
 fn prepare_connected(

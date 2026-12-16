@@ -2,90 +2,146 @@
 
 [中文版](../../../zh/aw/agents/openclaw.md)
 
-Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
+Use this guide to run OpenClaw `2026.9.6` (verified baseline) under AW with
+managed foreground launch, startup-bridge reloadable updates, or application-owned
+`exec` single-use approvals. Run source examples from `src/aw` after building AW
+with the [integration tutorial](../integration.md).
 
-With fixed policy on the verified 2026.9.6 Gateway, `compact.before` covers direct embedded client compaction. AW observes the first nonempty history or turn prefix after selection and before the client's summary extensions. Thinking retries and model fallbacks reuse the same request, so observers run once. Separate requests in the same session receive distinct IDs. Manual requests report `manual`. Budget, overflow and timeout recovery report `automatic` and include the original run ID as `turn_id` when available. AW omits `turn_id` for manual requests, missing run IDs and unknown triggers (`unknown`).
+Choose your integration mode:
 
-The client waits for observers within the event budget. Only metadata is sent. Empty selections, server-side compaction, native CLI backends and reloadable policy are outside this boundary. The Gateway's earlier `before_compaction` notification alone does not establish that any history was selected.
+| Mode | Entrypoint | Key capabilities |
+| --- | --- | --- |
+| Managed foreground Gateway | `aw run --agent openclaw` | `input.submit`, `tool.before`, `tool.after` (`replace_result`), `compact.before`, experimental `security.violation` |
+| Native startup + idle policy updates | `aw instance setup` + `aw update` | Fixed per-run policy between `before_agent_run` and `agent_end`; add/remove tool steps while idle |
+| Application-owned Gateway `exec` approval | `@anolisa/aw-sdk-openclaw` (`openclaw-exec-approvals`) | Interactive single-use `ask` approval on `native:openclaw:exec` |
+
+### Context compaction (`compact.before`)
+
+With fixed policy on the verified `2026.9.6` Gateway, `compact.before` observes
+direct embedded-client compaction after the client selects the first nonempty
+history or turn prefix and before summary extensions run.
+
+- Thinking retries and model fallbacks reuse the same request, so observers run
+  once; separate requests in the same session get distinct IDs.
+- Manual requests report `manual`. Budget, overflow, and timeout recovery report
+  `automatic` and include the original run ID as `turn_id` when available
+  (`turn_id` is omitted for `manual`, missing run IDs, and `unknown`).
+- The client waits within the event budget and sends metadata only. Empty
+  selections, server-side compaction, native CLI backends, and reloadable policy
+  are outside this boundary. The Gateway's earlier `before_compaction`
+  notification alone does not confirm that any history was selected.
 
 ## User submission
 
-On the verified OpenClaw 2026.9.6 foreground Gateway, configure `input.submit` with a boolean Hook or Provider to observe or block the text supplied to `before_agent_run`. AW checks the native user trigger and binds the prompt to its session and run before model dispatch. A fallback model reuses the decision for identical text, including the pinned runtime’s standard retry prefix. A change to that text blocks the retry. Scheduled and heartbeat runs bypass the input check. A blocked run returns the Gateway's native error. Only the AW plugin receives conversation access in the private overlay; it forwards the prompt and identities. History, system prompts, attachments and routes outside this callback are outside the check. Reloadable mode rejects this event.
+On the verified OpenClaw `2026.9.6` foreground Gateway, configure `input.submit`
+with a boolean Hook or Provider to observe or block text passed to
+`before_agent_run`.
+
+- AW checks native user triggers and binds the prompt to its session and run
+  before model dispatch.
+- A fallback model reuses the decision for identical text (including the pinned
+  runtime's standard retry prefix); any other text change blocks the retry.
+- Scheduled and heartbeat runs bypass `input.submit`. A blocked run returns the
+  Gateway's native error.
+- Only the AW plugin receives conversation access in the private overlay, and it
+  forwards only the prompt and identities. History, system prompts, attachments,
+  and routes outside this callback are excluded. Reloadable mode rejects
+  `input.submit`.
 
 ## Start OpenClaw
 
-Install OpenClaw separately; 2026.9.6 is the verified baseline. AW records the
-installed version and requires native plugin registration and Gateway readiness
-for other releases. The example uses `argv: [openclaw, gateway, run]`;
-set an absolute executable path if needed. Supply the existing native JSON
-configuration and an existing absolute state directory. AW writes a private
-configuration overlay and retains that directory's authentication and sessions.
-It refuses conflicting Gateway ownership and does not attach to a running one.
-AW disables Node compile caching for the owned Gateway to prevent launcher
-respawns from changing its readiness PID; custom wrappers must exec the Gateway.
+Prerequisites:
 
-Each AW step becomes one native plugin handler. OpenClaw runs before handlers
-serially by native priority and after handlers concurrently; other plugins retain
-their priorities. Event budgets must be 1..12,000 ms. Blocked attempts can still
-produce after callbacks with an error, so after does not imply successful execution.
-The supported path is Agent execution inside the new Gateway; operator
-`tools.invoke` is not a complete before/after entrypoint. AW reports native Hooks
-ready after the Gateway startup callback, separately from service availability.
+- Install OpenClaw separately (`2026.9.6` is verified; other releases record
+  their version and still require native plugin registration and Gateway
+  readiness).
+- Prepare an existing native JSON config file and an existing absolute state
+  directory. If `openclaw` is not on `PATH`, set `argv` to its absolute path.
+- Ensure no conflicting Gateway owns that state directory (AW refuses ownership
+  conflicts and does not attach to a running Gateway). Custom wrappers must
+  `exec` the Gateway because AW disables Node compile caching to keep readiness
+  PID stable.
+
+1. Run the [neutral OpenClaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.openclaw.yaml)
+   from `src/aw`:
 
 ```bash
 target/debug/aw run --config crates/aw-service/examples/aw.openclaw.yaml --agent openclaw \
   --native-settings /absolute/openclaw.json --native-state-dir /absolute/openclaw-state
 ```
 
-The [neutral OpenClaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.openclaw.yaml)
-runs commands before and after tools; it installs no security policy. Use the
-same `aw-provider/v1alpha2` policy configuration across supported adapters.
-The native Hook output dialect and event coverage remain framework-specific.
+2. Verify that AW reports native Hooks ready after the Gateway startup callback
+   (reported separately from Service availability).
+
+Runtime rules:
+
+- AW writes a private configuration overlay and preserves existing
+  authentication and sessions in the state directory.
+- Each AW step becomes one native plugin handler: OpenClaw runs before handlers
+  serially by priority and after handlers concurrently while keeping other
+  plugins' priorities.
+- Event budgets must stay within `1..12,000 ms`. Blocked attempts can still emit
+  after callbacks with an error, so an after callback does not prove execution
+  succeeded.
+- Supported coverage applies to Agent execution inside the owned Gateway;
+  operator `tools.invoke` is not a complete before/after entrypoint.
+- The neutral example installs no security policy; reuse the same
+  `aw-provider/v1alpha2` policy across supported adapters while respecting
+  framework-specific Hook dialects and event coverage.
 
 ## Tool result replacement
 
-AW applies `tool.after` replacements through OpenClaw's tool-result middleware.
-It can replace a plain string or the text of a single text block. For `exec`
-(including its `bash` alias), AW updates `details.aggregated` together with
-`content[0].text` when the two strings match exactly. A different aggregate
-stays in the result and remains subject to the Provider's retained-field checks.
-Paired replacement was verified with OpenClaw 2026.9.6 and Node 24.16.0
-on the foreground Gateway.
+AW applies `tool.after` replacements through OpenClaw's tool-result middleware
+for a plain string or a single text block. For `exec` (and its `bash` alias), AW
+updates `details.aggregated` together with `content[0].text` when both strings
+match exactly; if they differ, `details.aggregated` stays unchanged and remains
+subject to the Provider's retained-field checks. Paired replacement is verified
+on OpenClaw `2026.9.6` with Node `24.16.0` on the foreground Gateway.
 
 ## Final tool result checks
 
-The development implementation supports experimental `security.violation`
-`observe` and `block` for exact OpenClaw 2026.9.5, 2026.9.6 and 2026.9.7 builds,
-verified with Node 24.16.0. Use the owned foreground Gateway, explicitly configure
-its primary model provider as `openai-completions`, and omit model fallbacks.
-The policy must use `on_error: block`. Native package files remain unchanged;
-the launcher installs a private preload only when the final event is configured.
+Experimental `security.violation` (`observe` and `block`) supports exact
+OpenClaw `2026.9.5`, `2026.9.6`, and `2026.9.7` builds on Node `24.16.0`.
 
-The stream resolver is also fingerprinted and instrumented. Only the native
-`boundary-aware:openai-completions` strategy is admitted; Provider stream
-overrides and custom session streams are rejected before dispatch. Transcript
-records without a native tool identity (`bashExecution`, custom messages,
-branch and compaction summaries) stop projection before conversion. Session
-teardown or request cancellation kills the active callback and skips later
-steps; an interrupted final event is explicitly closed.
+> [!IMPORTANT]
+> Run the
+> [native acceptance fixture](../../../../../src/aw/docs/design/en/js-final-gate-compatibility.md#admission-and-scope)
+> against your installed package before deploying this gate.
 
-The final check uses the serialized text after result middleware, context
-conversion and payload hooks; 2026.9.7 additionally waits for native request
-encoding. Policy denial, error, timeout or invalid identity withholds the tool
-text. Changes to other request fields stop the model request. Already completed
-tool side effects remain. Unknown builds, other model APIs, reloadable policy,
-multimodal results, nested and background delivery are outside this capability.
-Run the [native acceptance fixture](../../../../../src/aw/docs/design/en/js-final-gate-compatibility.md#admission-and-scope)
-against the actual installed package before deployment. Remove the final event
-and restart the owned Gateway to return to ordinary Hook behavior.
+Prerequisites:
+
+- Use the owned foreground Gateway (`aw run`), set the primary model provider
+  explicitly to `openai-completions`, omit model fallbacks, and set
+  `on_error: block` on the policy.
+- Native package files stay untouched; AW installs a private preload only when
+  `security.violation` is configured.
+
+Behavior and exclusions:
+
+- AW fingerprints and instruments the stream resolver and admits only the native
+  `boundary-aware:openai-completions` strategy (Provider stream overrides and
+  custom session streams fail before dispatch).
+- Transcript records without native tool identity (`bashExecution`, custom
+  messages, branch/compaction summaries) stop projection before conversion.
+- The check inspects serialized text after result middleware, context
+  conversion, and payload hooks (`2026.9.7` also waits for native request
+  encoding). Policy denial, error, timeout, or invalid identity withholds the
+  tool text, and changes to other request fields stop the model request
+  (already-executed tool side effects remain).
+- Session teardown or request cancellation kills the active callback, skips
+  later steps, and closes the interrupted final event explicitly.
+- Unknown builds, other model APIs, reloadable policy, multimodal results, and
+  nested or background delivery are excluded. Remove `security.violation` and
+  restart the Gateway to restore standard Hook behavior.
 
 ## Prepare native startup and update policy
 
-For the verified OpenClaw 2026.9.6 foreground Gateway, install the startup bridge
-once in a dedicated directory. Use a dedicated shell for its environment, and
-restart the Gateway once. Node must satisfy the installed OpenClaw release's
-runtime requirements. Keep the same Gateway arguments in `aw.yaml` and in the
-native command.
+For the verified OpenClaw `2026.9.6` foreground Gateway, install the startup
+bridge once in a dedicated directory and launch the Gateway from a dedicated
+shell. Keep the same Gateway arguments in `aw.yaml` and your native command.
+
+1. Generate the startup bootstrap files and export the returned variables into a
+   dedicated shell, then start the Gateway:
 
 ```bash
 aw instance setup --config /absolute/aw.yaml --agent openclaw \
@@ -97,105 +153,110 @@ export NODE_OPTIONS="$(python3 -c 'import json; print(json.load(open("openclaw-s
 openclaw gateway run
 ```
 
-The preload prepares the binding before native startup; the plugin confirms
-readiness at `gateway_start`. The private overlay grants only the AW plugin
-conversation-hook access so it can reserve each native run. The bridge retains
-session/run identities and policy metadata; it does not export the conversation
-received by that lifecycle hook. The user's native configuration stays intact.
+   The preload prepares the binding before startup and the plugin confirms
+   readiness at `gateway_start`. The private overlay grants only the AW plugin
+   conversation-hook access to reserve runs (it does not export conversation
+   content) and leaves your native configuration intact.
 
-From another terminal, update an idle instance using the same configuration:
+2. From another terminal, apply policy changes while the Gateway is idle:
 
 ```bash
 aw update --config /absolute/aw.yaml --agent openclaw
 ```
 
-The policy stays fixed from `before_agent_run` through completed tool callbacks
-and successful `agent_end`. Both tool events support adding or removing steps
-between runs, including an initially empty policy. Missing completion, native
-cancellation, duplicate active run identities and uncertain cleanup keep updates busy;
-restart that Gateway before resuming management. Tool calls without admitted
-runs are blocked. Native `tools.invoke` remains outside this managed entrypoint.
+### Reloadable bridge rules and limits
 
-The bridge retains completed identities to reject delayed callbacks and run-ID
-reuse. Each binding admits at most 4,096 distinct runs, including active and
-completed runs. At that limit, new runs are blocked; restart the Gateway to
-create a new binding before continuing.
-
-The stable bridge executes before steps sequentially and ordinary after
-observers concurrently. A replacement policy executes its final replacement
-step after its preceding observations. Native completion after a denied tool is
-still audited. Event budgets remain at most 12,000 ms.
-
-To stop using this startup bridge, exit the Gateway and the dedicated shell,
-then remove the files listed by `setup` from the selected startup directory.
-A subsequent native launch uses the original configuration. Existing Gateway
-processes need their own restart before this preparation takes effect.
+- **Per-run policy lock**: Policy stays fixed from `before_agent_run` through
+  tool callbacks and successful `agent_end`. Both tool events support adding or
+  removing steps between runs (including starting from an empty policy). Tool
+  calls without an admitted run are blocked; `tools.invoke` remains outside this
+  entrypoint.
+- **Busy update gate**: Missing completion, native cancellation, duplicate
+  active run IDs, or uncertain cleanup keep updates busy; restart the Gateway
+  before resuming management.
+- **4,096-run binding cap**: The bridge retains completed run IDs to reject
+  delayed callbacks and ID reuse, up to 4,096 total distinct runs (active plus
+  completed). Once reached, new runs are blocked until you restart the Gateway.
+- **Execution order and budgets**: Before steps run sequentially; ordinary after
+  observers run concurrently; a final replacement step runs after preceding
+  observations. Denied tools' native completions are still audited. Event
+  budgets stay `<= 12,000 ms`.
+- **Teardown**: Exit the Gateway and dedicated shell, then remove the files
+  listed by `aw instance setup` from the startup directory. Existing Gateways
+  must restart before setup takes effect.
 
 ## Single-use approval for Gateway exec
 
-An application that owns a foreground OpenClaw 2026.9.6 Gateway can select
-`openclaw-exec-approvals`. This profile supports a Provider returning `ask`
-on `tool.before` for the native `exec` tool. Use the pinned npm installation
-with the matching `@anolisa/aw-sdk` and `@anolisa/aw-sdk-openclaw` packages,
-Node 24.16.0 on Linux, the native OpenAI Completions model transport and
-the local Gateway exec host. The accepted model arguments are `command`, an
-optional `workdir` and an optional `timeoutSeconds`.
+An application owning a foreground OpenClaw `2026.9.6` Gateway on Linux (Node
+`24.16.0`, pinned npm install, native OpenAI Completions transport, local
+Gateway exec host) can enable `openclaw-exec-approvals` so a `tool.before`
+Provider can return `ask` for `native:openclaw:exec`. Accepted model arguments
+are `command`, optional `workdir`, and optional `timeoutSeconds`.
 
-1. Start the AW Service with `aw service serve --config /absolute/aw.yaml`.
-   Set an absolute Service endpoint or state directory. Scope the enabled
-   `tool.before` event to `match.tools: ["native:openclaw:exec"]`. Configure
-   `approval_timeout_ms`, a Provider operation that declares the `ask` effect,
-   and `on_error: block` for every step.
-2. From the application, obtain the approval plugin's absolute directory with
-   the following command. Put this path in the native `plugins.load.paths`,
-   include `aw-native-hooks` in `plugins.allow`, and enable its entry.
-   Use one installation of that plugin ID per Gateway.
+Prerequisites:
 
-   ```sh
-   node --input-type=module -e 'import {openClawApprovalPluginDirectory as dir} from "@anolisa/aw-sdk-openclaw"; console.log(dir)'
-   ```
+- Install matching `@anolisa/aw-sdk` and `@anolisa/aw-sdk-openclaw` packages.
+- Configure `aw.yaml` with an absolute Service endpoint or state directory,
+  `tool.before` scoped to `match.tools: ["native:openclaw:exec"]`,
+  `approval_timeout_ms`, a Provider declaring `ask`, and `on_error: block` on
+  every step. Match the `aw.yaml` agent command to the exact Node binary, native
+  entry, and Gateway arguments.
 
-3. Create an application preload such as `approval-app.mjs`. Supply a UI
-   callback that displays the session, tool name, native call ID, absolute
-   execution directory and verbatim `request.toolCall.rawInputJson`. Return
-   the user's `allow_once`, `reject_once` or `cancelled` choice. Close the
-   prompt when the signal aborts.
+1. Start AW Service with the private state directory configured in `aw.yaml`:
 
-   ```js
-   import { installOpenClawExecApprovals } from "@anolisa/aw-sdk-openclaw";
-   import { showApprovalDialog } from "./approval-ui.mjs";
+```bash
+aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
+```
 
-   await installOpenClawExecApprovals({
-     configFile: "/absolute/aw.yaml",
-     onApprovalRequested: showApprovalDialog,
-   });
-   ```
+2. Print the approval plugin directory, add it to OpenClaw's
+   `plugins.load.paths`, add `aw-native-hooks` to `plugins.allow`, and enable
+   that plugin entry (use only one `aw-native-hooks` installation per Gateway):
 
-4. Start the application-owned Gateway with this preload before importing
-   OpenClaw. Its `aw.yaml` agent command should identify the same Node binary,
-   native entry and Gateway arguments.
+```sh
+node --input-type=module -e 'import {openClawApprovalPluginDirectory as dir} from "@anolisa/aw-sdk-openclaw"; console.log(dir)'
+```
 
-   ```sh
-   OPENCLAW_NO_RESPAWN=1 NODE_DISABLE_COMPILE_CACHE=1 \
-     node --import /absolute/approval-app.mjs /absolute/node_modules/openclaw/openclaw.mjs gateway run
-   ```
+3. Create an application preload (for example `approval-app.mjs`). Your
+   `showApprovalDialog` callback must display the session, tool name, native
+   call ID, absolute execution directory, and verbatim
+   `request.toolCall.rawInputJson`, return `allow_once`, `reject_once`, or
+   `cancelled`, and close the prompt if the signal aborts:
 
-The Gateway binds the native call object to its original argument text and
-resolved working directory before presentation. Unknown builds, unverified
-directories and numeric values lost in JavaScript parsing stop the call.
-After native hooks and parameter finalization, the executor consumes the
-single-use decision and checks the arguments and directory again. At process launch, including after deferred host approval,
-the Linux launcher opens the directory and checks its path, device and inode.
-The spawn broker receives the same binding over IPC. Both launchers start the
-child through the checked directory descriptor in procfs. Gateway modes that
-require a separate service-child relay reject the call. Native
-plugin vetoes, `requireApproval` and the host exec policy keep their own
-decision. A denial from `exec.approval.resolve` after AW allows the call
-still prevents host execution. Native approval RPCs carry a command or presentation summary that
-lacks the model's verbatim inputs, so this profile exposes no
-`permission.request` route and declares `post_permission: false`.
+```js
+import { installOpenClawExecApprovals } from "@anolisa/aw-sdk-openclaw";
+import { showApprovalDialog } from "./approval-ui.mjs";
 
-The normal Gateway profile, operator `tools.invoke` and unattended `aw run`
-have no AW presenter for this route. To disable it, stop the Gateway, remove
-the approval preload and its plugin entry, and restart with the previous native
-configuration.
+await installOpenClawExecApprovals({
+  configFile: "/absolute/aw.yaml",
+  onApprovalRequested: showApprovalDialog,
+});
+```
+
+4. Launch the application-owned Gateway with the preload before importing
+   OpenClaw:
+
+```sh
+OPENCLAW_NO_RESPAWN=1 NODE_DISABLE_COMPILE_CACHE=1 \
+  node --import /absolute/approval-app.mjs /absolute/node_modules/openclaw/openclaw.mjs gateway run
+```
+
+### Approval binding and disable steps
+
+- **Verified execution binding**: Before displaying the prompt, the Gateway
+  binds the native call object to its verbatim argument text and resolved
+  working directory (unknown builds, unverified directories, and numeric values
+  lost in JS parsing stop the call). After native hooks and parameter
+  finalization, the executor consumes the single-use decision and re-verifies
+  arguments and directory. At launch (including after deferred host approval),
+  both the Linux launcher and IPC spawn broker verify directory path, device,
+  and inode and start the child through the checked directory descriptor in
+  procfs. Gateway modes requiring a separate service-child relay reject the
+  call.
+- **Native policy coexistence**: Native plugin vetoes, `requireApproval`, host
+  exec policy, and `exec.approval.resolve` denials still block execution even
+  after AW allows a call. Because native approval RPCs omit verbatim model
+  inputs, this profile exposes no `permission.request` route and declares
+  `post_permission: false`. The normal Gateway profile, `tools.invoke`, and
+  unattended `aw run` have no presenter for this route.
+- **Disable**: Stop the Gateway, remove the approval preload and its plugin
+  entry, and restart with your previous native configuration.

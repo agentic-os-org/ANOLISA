@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise overlapping MCP merges without depending on process scheduling."""
+
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+SCRIPT = Path(__file__).resolve().parents[1] / "ai/setup-mcp/scripts/validate_mcp.py"
+
+
+class ConcurrentMergeTests(unittest.TestCase):
+    def test_competing_merge_before_replace_can_retry(self) -> None:
+        merge = runpy.run_path(str(SCRIPT))["merge"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_text('{"theme":"day"}', encoding="utf-8")
+            first = '{"mcpServers":{"one":{"command":"echo"}}}'
+            second = '{"mcpServers":{"two":{"command":"echo"}}}'
+            args = [sys.executable, str(SCRIPT), second, "--merge", str(path)]
+            replace = os.replace
+            attempts = []
+
+            def compete(src: str, dst: str) -> None:
+                # The first writer has already read the file. A second successful
+                # write here would be discarded by the pending replacement.
+                attempts.append(subprocess.run(args, capture_output=True, timeout=15))
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", side_effect=compete):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    merge(first, str(path))
+
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0].returncode, 1, attempts[0].stderr)
+            self.assertIn(b"busy", attempts[0].stderr)
+            self.assertEqual(attempts[0].stdout, b"")
+            retry = subprocess.run(args, capture_output=True, timeout=15)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            saved = json.loads(path.read_bytes())
+            self.assertEqual(set(saved["mcpServers"]), {"one", "two"})
+            self.assertEqual(saved["theme"], "day")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_invalid_existing_data_releases_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            path.write_bytes(b"[]")
+            update = '{"mcpServers":{"docs":{"command":"echo"}}}'
+            args = [sys.executable, str(SCRIPT), update, "--merge", str(path)]
+            failed = subprocess.run(args, capture_output=True, timeout=15)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn(b"not a JSON object", failed.stderr)
+            self.assertEqual(path.read_bytes(), b"[]")
+            path.write_bytes(b"{}")
+            retry = subprocess.run(args, capture_output=True, timeout=15)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertIn("docs", json.loads(path.read_bytes())["mcpServers"])
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+
+if __name__ == "__main__":
+    unittest.main()

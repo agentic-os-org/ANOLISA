@@ -267,6 +267,44 @@ fn command_risk_assessment_high_risk_cases() {
     assert_interpreter_inline_code_is_high_risk();
 }
 
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+library_tests! {
+    #[test]
+    fn command_risk_sensitive_credential_stores_require_approval() {
+        // The standard per-user credential stores that the platform audit
+        // guard already gates (#4972) must stay gated on the shell side too:
+        // `is_sensitive_target` is shared by the simple assessment, the
+        // pipeline stages, and the guarded/readonly validators, so every
+        // spelling below resolves to the same AskUser/High/sensitive-path
+        // verdict instead of an AutoAllow through the readonly broker.
+        for command in [
+            "cat ~/.git-credentials",
+            "grep token /home/deploy/.git-credentials",
+            "cat ~/.docker/config.json",
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.gnupg/secring.gpg",
+            "head /root/.gnupg/private-keys-v1.d/1.key",
+            "cat ~/.git-credentials | head -1",
+            "pwd && cat ~/.docker/config.json",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+        }
+    }
+}
+
 library_tests! {
     #[test]
     fn sensitive_search_is_never_auto_allowed() {

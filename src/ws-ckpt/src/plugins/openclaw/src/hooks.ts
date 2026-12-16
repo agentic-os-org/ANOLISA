@@ -1,41 +1,34 @@
 /**
  * Hook registration for the ws-ckpt OpenClaw plugin.
  *
- * Contains SnapshotTracker (tracks user messages across turns) and
- * registerHooks() which wires up message_received, agent_end, and
- * session_start hooks.
+ * Registers the before_prompt_build, agent_end, and session_start hooks.
  */
 
 import crypto from "node:crypto";
 import { CommandExecutor } from "./commands.js";
-import type { OpenClawPluginApi, OpenClawSessionContext, PluginHookMessageReceivedEvent } from "../types-shim.js";
+import type {
+  OpenClawAgentContext, OpenClawPluginApi, OpenClawSessionContext,
+  PluginHookBeforePromptBuildEvent,
+} from "../types-shim.js";
 import type { PluginConfig } from "./types.js";
 import {
   pluginState, defaultWorkspaceError, cwdInsideWorkspace, cwdInsideWorkspaceReason,
   workspaceRegistrationPath, takeRollbackWorkspaces, beginWorkspaceSetup,
 } from "./state.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
-import { CrontabManager } from "./cron.js";
+import { CrontabManager, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
-// SnapshotTracker — tracks message / step counters for hooks
+// Checkpoint descriptions
 // ---------------------------------------------------------------------------
 
-class SnapshotTracker {
-  private lastUserMessage: string | undefined;
+const MAX_PENDING_DESCRIPTIONS = 256;
 
-  onMessageReceived(content?: string): void {
-    this.lastUserMessage = content
-      ? content.slice(0, 80) + (content.length > 80 ? "..." : "")
-      : undefined;
-  }
-
-  getLastUserMessage(): string | undefined {
-    return this.lastUserMessage;
-  }
+function checkpointRunId(context: unknown): string | undefined {
+  if (!context || typeof context !== "object") return undefined;
+  const { runId } = context as OpenClawAgentContext;
+  return typeof runId === "string" && runId ? runId : undefined;
 }
-
-const tracker = new SnapshotTracker();
 
 async function resolveCheckpointPath(workspace: string): Promise<string | undefined> {
   try {
@@ -59,23 +52,35 @@ function disableAutoCheckpointInside(config: PluginConfig, workspacePath: string
 // ---------------------------------------------------------------------------
 
 /**
- * Register all ws-ckpt lifecycle hooks with the OpenClaw API.
+ * Register ws-ckpt lifecycle hooks with the OpenClaw API.
  *
  * @param api    - Plugin API provided by the OpenClaw runtime.
  * @param config - Resolved plugin configuration.
  */
 export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): void {
-  // Hook: message_received — record user message for checkpoint context
-  api.on("message_received", (event: unknown) => {
-    const e = event as PluginHookMessageReceivedEvent;
-    tracker.onMessageReceived(e.content);
+  // Both hooks carry the same runId in OpenClaw 2026.4.24 and later.
+  const pendingMessages = new Map<string, string>();
+  api.on("before_prompt_build", (event: unknown, context: unknown) => {
+    const runId = checkpointRunId(context);
+    if (!runId || !event || typeof event !== "object") return;
+    const { prompt } = event as PluginHookBeforePromptBuildEvent;
+    if (typeof prompt !== "string" || !prompt) return;
+
+    if (!pendingMessages.has(runId) && pendingMessages.size >= MAX_PENDING_DESCRIPTIONS) {
+      const oldest = pendingMessages.keys().next();
+      if (!oldest.done) pendingMessages.delete(oldest.value);
+      console.warn("[ws-ckpt] Pending checkpoint description limit reached. Evicted the oldest description.");
+    }
+    pendingMessages.set(runId, prompt.slice(0, 80) + (prompt.length > 80 ? "..." : ""));
   }, { priority: 0 });
 
   // Hook: agent_end — create end-of-turn checkpoint
   api.on("agent_end", async (_event: unknown, context: unknown) => {
+    const runId = checkpointRunId(context);
+    const message = (runId ? pendingMessages.get(runId) : undefined) ?? "turn end";
+    if (runId) pendingMessages.delete(runId);
     const restored = takeRollbackWorkspaces(context as OpenClawSessionContext | undefined);
     if (!config.autoCheckpoint || defaultWorkspaceError()) return;
-    const message = tracker.getLastUserMessage() ?? "turn end";
 
     // A bare-selector lookup can yield while the plugin is reconfigured.
     let workspace = config.workspace;
@@ -119,8 +124,16 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
       const schedules = config.cronSchedules ?? [];
       if (schedules.length > 0) {
         try {
-          if (await CrontabManager.syncWithRetry(cronWs, schedules)) {
+          const diagnostics: CronSyncDiagnostics = {};
+          if (await CrontabManager.syncWithRetry(cronWs, schedules, undefined, {
+            diagnostics,
+            suppressLockWarning: true,
+          })) {
             console.log(`[ws-ckpt] Cron synced: ${schedules.length} schedule(s)`);
+          } else if (diagnostics.lockError) {
+            console.warn(
+              `[ws-ckpt] Cron sync failed due to cron lock failure: ${diagnostics.lockError.message}`,
+            );
           } else {
             console.warn("[ws-ckpt] Cron sync failed after 3 attempts");
           }

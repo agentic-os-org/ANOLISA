@@ -121,8 +121,8 @@ class RunOutputStore:
             result_file,
         )
 
-    def load_attempted_instance_ids(self) -> set[str]:
-        """Load instance IDs that already have per-instance result files."""
+    def load_attempted_instance_ids(self, *, successful_only: bool = False) -> set[str]:
+        """Load saved result IDs, optionally restricted to explicitly successful runs."""
         if not self.results_dir.exists():
             logger.info("OUTPUT_LOAD_ATTEMPTED_IDS instance=global count=0 output_dir=%s", self.output_dir)
             return set()
@@ -131,6 +131,8 @@ class RunOutputStore:
         for result_file in self.results_dir.glob("*.json"):
             try:
                 data = json.loads(result_file.read_text(encoding="utf-8"))
+                if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
+                    continue
                 instance_id = data.get("instance_id") if isinstance(data, dict) else None
                 if isinstance(instance_id, str) and instance_id:
                     ids.add(instance_id)
@@ -155,15 +157,29 @@ class RunOutputStore:
         )
         if result.prediction:
             self.write_prediction(result.prediction)
+        else:
+            self._remove_prediction(result.instance.instance_id)
         self.write_instance_result_file(result)
         logger.info("OUTPUT_SAVE_END instance=%s", result.instance.instance_id)
 
+    def _remove_prediction(self, instance_id: str) -> None:
+        """Remove an obsolete prediction when the latest saved attempt has none."""
+        with _predictions_lock:
+            if not self.predictions_path.exists():
+                return
+            predictions = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            if instance_id not in predictions:
+                return
+            del predictions[instance_id]
+            self.predictions_path.write_text(json.dumps(predictions, indent=2), encoding="utf-8")
+        logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
+
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
-        if not self.run_metadata_path.exists():
-            return None
         try:
             payload = load_run_metadata(self.run_metadata_path)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
             logger.warning("RUN_METADATA_LOAD_EXISTING_FAILED file=%s error=%s", self.run_metadata_path, exc)
             return None
         return payload

@@ -50,16 +50,16 @@ evidence，不会再次调用 backend。legacy `Checkpoint` 也拒绝复用被�
 
 ## 保留与持久化
 
-每个 workspace 最多保留 256 条 guarded evidence。达到上限时，daemon 可以淘汰 `Skipped`
+每个工作区最多保留 1000 条 Guarded 快照凭据。达到上限时，daemon 可以淘汰 `Skipped`
 记录或 index metadata 已明确为 `missing` 的 `Created` 记录。被淘汰的记录之后查询为 Unknown，
 且 ID 可以重新使用。cleanup 或 delete 成功时，只有 backend 确认对应 snapshot 已删除后才会
 移除 evidence。临时从 index detach、但 backend 尚未确认删除的记录不可淘汰。
 
-如果 256 条记录全部对应仍可能存在的 `Created` snapshot，新请求在 backend 前以
+如果 1000 条记录全部对应仍可能存在的 `Created` snapshot，新请求在 backend 前以
 `EvidenceCapacityReached` 拒绝。该上限避免 world-writable socket 被用于无限放大
 root-owned index；可见 snapshot 本身仍受既有 cleanup 与 pin policy 管理。
 
-Guarded rollback receipt 单独保存，同样以 256 条为上限。receipt 让重试同一
+每个工作区单独保留最多 256 条 Guarded 回滚凭据。凭据让重试同一
 operation ID 时返回已记录的结果。达到上限时，新的 guarded rollback 在 generation
 检查通过后，daemon 按 operation ID 从小到大淘汰 `resulting_generation` 已不是当前
 workspace generation 的 `Succeeded` receipt。`Started`、`Unknown` receipt 以及产生
@@ -136,6 +136,22 @@ Cosh 将 `InsufficientSpace` 映射为 `CheckpointCreateFailed` 或
 `InsufficientSpace` 在 ws-ckpt 和 cosh 的 bincode 枚举末尾追加，checkpoint 拒绝码
 编号为 12，rollback 拒绝码编号为 17。旧版 cosh 无法解码新拒绝码，会以不可重试的
 protocol error 安全拒绝。
+
+## Guarded checkpoint CLI JSON 契约
+
+`checkpoint --guarded --json` 输出的 `schema` 为 `ws-ckpt.checkpoint.v1`。
+传入 `--check -w <registered_path>` 时，成功响应中 `status` 为 `compatible`，
+同时返回 `registered_path`、`ws_id` 和 `generation`。每次新提交先获取代次，再核对
+当前登记链接与已保存的登记身份是否一致。
+
+创建和 `--result` 回查都传入 `-w <ws_id>`，从标准输入读取同一份 JSON 对象，
+最多 4096 字节。必填字段为查询返回的 `ws_id`、`generation`、唯一的 `checkpoint_id`
+和调用方生成的 `operation_digest`。代次和摘要都是 32 字节数组。可选字段为字符串
+`message` 和 JSON 值 `metadata`。摘要应覆盖操作及其内容，回查时须保持原值。
+
+创建成功返回 `succeeded` 和匹配的 `evidence`。执行前拒绝返回 `known_no_effect`。
+返回 `unknown` 或响应丢失时，使用 `--result` 回查。回查成功返回 `result` 和匹配的凭据，
+无法确认时凭据为 `null`。身份查询或回查失败返回 `error`。失败时退出码非零。
 
 ## Guarded rollback CLI JSON 契约
 
