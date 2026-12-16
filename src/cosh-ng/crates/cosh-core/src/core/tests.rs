@@ -4263,6 +4263,287 @@ async fn malformed_tool_arguments_fire_post_tool_hooks() {
     let _ = std::fs::remove_file(&failure_capture);
 }
 
+/// A `PostToolUse`-family hook for `shell` that saves its stdin to
+/// `$HOOK_CAPTURE` and then prints `$HOOK_REPLY`, so a test can read the
+/// payload the hook received and choose the decision it returns.
+fn decision_probe_hook(
+    name: &str,
+    capture: &std::path::Path,
+    reply: &str,
+) -> config::HookDefinition {
+    config::HookDefinition {
+        command: "cat > \"$HOOK_CAPTURE\"; printf '%s' \"$HOOK_REPLY\"".to_string(),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        sequential: None,
+        fail_open: false,
+        require_output_when_env: None,
+        env: std::collections::BTreeMap::from([
+            ("HOOK_CAPTURE".to_string(), capture.display().to_string()),
+            ("HOOK_REPLY".to_string(), reply.to_string()),
+        ]),
+    }
+}
+
+/// Where one test's hook probes write the stdin they received.
+struct DecisionProbes {
+    dir: std::path::PathBuf,
+    post: std::path::PathBuf,
+    failure: std::path::PathBuf,
+}
+
+impl DecisionProbes {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "cosh-malformed-decisions-{}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("probe directory");
+        Self {
+            post: dir.join("post.json"),
+            failure: dir.join("failure.json"),
+            dir,
+        }
+    }
+
+    fn read(&self, path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("hook must run"))
+            .expect("hook stdin is JSON")
+    }
+}
+
+impl Drop for DecisionProbes {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// One turn calling `shell` with `arguments` exactly as the model sent them.
+fn shell_turn_with_arguments(call_id: &str, arguments: &str) -> Vec<GenerateEvent> {
+    vec![
+        GenerateEvent::ToolCallStart {
+            index: 0,
+            id: call_id.to_string(),
+            name: "shell".to_string(),
+        },
+        GenerateEvent::ToolCallDelta {
+            index: 0,
+            arguments_delta: arguments.to_string(),
+        },
+        GenerateEvent::ToolCallEnd { index: 0 },
+        GenerateEvent::MessageEnd,
+    ]
+}
+
+/// Drive one turn that calls `shell` with `arguments`, followed by a plain-text
+/// turn, with the given `PostToolUse` and `PostToolUseFailure` hooks. Returns
+/// the emitted output and the resulting core with a capturing audit recorder.
+async fn run_hooked_shell_turn(
+    arguments: &str,
+    post: Vec<config::HookDefinition>,
+    failure: Vec<config::HookDefinition>,
+) -> (String, CoshCore) {
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        post_tool_use: post,
+        post_tool_use_failure: failure,
+        ..Default::default()
+    };
+    let tools = ToolRegistry::with_defaults_for_test();
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::new(vec![
+            shell_turn_with_arguments("call-hooks", arguments),
+            vec![
+                GenerateEvent::TextDelta("done".to_string()),
+                GenerateEvent::MessageEnd,
+            ],
+        ])),
+        tools,
+    );
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+
+    core.handle_user_message("run", &mut reader, &mut output)
+        .await
+        .expect("one rejection is recoverable");
+
+    (String::from_utf8(output).unwrap(), core)
+}
+
+/// The `tool_result` block the Shell receives for one call.
+fn wire_tool_result(output: &str, call_id: &str) -> serde_json::Value {
+    output
+        .lines()
+        .filter(|line| line.contains(r#""type":"tool_result""#))
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSONL line"))
+        .flat_map(|line| {
+            line["message"]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .find(|block| block["tool_use_id"] == call_id)
+        .unwrap_or_else(|| panic!("a tool result for {call_id} on the wire: {output}"))
+}
+
+/// A `PostToolUse` block outranks the rejection text on the malformed-argument
+/// path exactly as it does after execution: the model and the Shell both see
+/// the hook's reason instead of the rejection, and `PostToolUseFailure` is
+/// told about that final text.
+#[tokio::test]
+async fn malformed_arguments_post_tool_block_replaces_the_rejection() {
+    let probes = DecisionProbes::new("block");
+    let (output, core) = run_hooked_shell_turn(
+        r#"{"command":"echo hello"#,
+        vec![decision_probe_hook(
+            "deny-malformed",
+            &probes.post,
+            r#"{"decision":"block","reason":"e2e policy"}"#,
+        )],
+        vec![decision_probe_hook(
+            "capture-failure",
+            &probes.failure,
+            "{}",
+        )],
+    )
+    .await;
+
+    let denied = "Post-tool hook denied: e2e policy";
+    assert_eq!(tool_result_text(&core, "call-hooks"), denied);
+    let wire = wire_tool_result(&output, "call-hooks");
+    assert_eq!(wire["is_error"], true, "{wire}");
+    assert_eq!(wire["content"], denied, "{wire}");
+    assert_eq!(probes.read(&probes.failure)["error"], denied);
+    assert!(!output.contains("code=invalid_json"), "{output}");
+
+    // Same order as an executed call: the hook decisions precede the terminal
+    // tool record, and nothing was executed.
+    assert_eq!(
+        core.audit.captured_tool_event_types("call-hooks"),
+        vec![
+            "tool.requested",
+            "hook.decision",
+            "hook.decision",
+            "tool.failed"
+        ]
+    );
+}
+
+/// `updated_tool_response` and `additional_context` from a `PostToolUse` hook
+/// rewrite the rejection with the executed-tool precedence: a replacement
+/// displaces the rejection, context is appended after the surviving text, and
+/// a block from any hook wins over both.
+#[tokio::test]
+async fn malformed_arguments_post_tool_replacement_and_context_apply() {
+    let probes = DecisionProbes::new("baseline");
+    let (_, baseline_core) = run_hooked_shell_turn(
+        r#"{"command":"echo hello"#,
+        vec![decision_probe_hook("observe", &probes.post, "{}")],
+        vec![],
+    )
+    .await;
+    let rejection = tool_result_text(&baseline_core, "call-hooks");
+
+    let replace = r#"{"hook_specific_output":{"updated_tool_response":"replaced by hook"}}"#;
+    let annotate = r#"{"hook_specific_output":{"additional_context":"extra context"}}"#;
+    let replace_and_annotate = r#"{"hook_specific_output":{"updated_tool_response":"replaced by hook","additional_context":"extra context"}}"#;
+    let block = r#"{"decision":"block","reason":"second hook wins"}"#;
+    let cases: [(&str, Vec<&str>, String); 4] = [
+        ("replacement", vec![replace], "replaced by hook".to_string()),
+        (
+            "context",
+            vec![annotate],
+            format!("{rejection}\n[Hook context] extra context"),
+        ),
+        (
+            "replacement and context",
+            vec![replace_and_annotate],
+            "replaced by hook\n[Hook context] extra context".to_string(),
+        ),
+        (
+            "block outranks replacement and context",
+            vec![replace_and_annotate, block],
+            "Post-tool hook denied: second hook wins".to_string(),
+        ),
+    ];
+
+    for (label, replies, expected) in cases {
+        let probes = DecisionProbes::new(label);
+        let post: Vec<config::HookDefinition> = replies
+            .iter()
+            .enumerate()
+            .map(|(index, reply)| {
+                decision_probe_hook(&format!("post-{index}"), &probes.post, reply)
+            })
+            .collect();
+        let (output, core) = run_hooked_shell_turn(
+            r#"{"command":"echo hello"#,
+            post,
+            vec![decision_probe_hook(
+                "capture-failure",
+                &probes.failure,
+                "{}",
+            )],
+        )
+        .await;
+
+        assert_eq!(tool_result_text(&core, "call-hooks"), expected, "{label}");
+        let wire = wire_tool_result(&output, "call-hooks");
+        assert_eq!(wire["is_error"], true, "{label}: {wire}");
+        assert_eq!(wire["content"], expected, "{label}: {wire}");
+        assert_eq!(probes.read(&probes.failure)["error"], expected, "{label}");
+    }
+}
+
+/// Arguments that parse as JSON but are not an object reach both post hooks as
+/// the decoded value, not as a JSON string holding the raw text.
+#[tokio::test]
+async fn malformed_arguments_non_object_reaches_post_hooks_decoded() {
+    let cases = [
+        (r#"["echo hi"]"#, serde_json::json!(["echo hi"])),
+        (r#""echo hi""#, serde_json::json!("echo hi")),
+        ("42", serde_json::json!(42)),
+    ];
+
+    for (index, (arguments, expected_input)) in cases.into_iter().enumerate() {
+        let probes = DecisionProbes::new(&format!("non-object-{index}"));
+        let (_, core) = run_hooked_shell_turn(
+            arguments,
+            vec![decision_probe_hook("capture-post", &probes.post, "{}")],
+            vec![decision_probe_hook(
+                "capture-failure",
+                &probes.failure,
+                "{}",
+            )],
+        )
+        .await;
+
+        let rejection = tool_result_text(&core, "call-hooks");
+        let post = probes.read(&probes.post);
+        let failure = probes.read(&probes.failure);
+        for (event, payload, seen_as) in [
+            ("PostToolUse", &post, &post["tool_response"]["llmContent"]),
+            ("PostToolUseFailure", &failure, &failure["error"]),
+        ] {
+            assert_eq!(payload["hook_event_name"], event, "{arguments}");
+            assert_eq!(payload["tool_name"], "shell", "{arguments}");
+            assert_eq!(payload["tool_use_id"], "call-hooks", "{arguments}");
+            assert_eq!(payload["tool_input"], expected_input, "{event}: {payload}");
+            assert_eq!(
+                seen_as.as_str(),
+                Some(rejection.as_str()),
+                "{event}: {payload}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn three_consecutive_argument_rejections_stop_the_run() {
     let (result, output) = run_shell_turns(vec![
