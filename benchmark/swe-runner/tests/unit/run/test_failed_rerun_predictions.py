@@ -14,8 +14,11 @@
 
 """The evaluator sees predictions from the latest saved attempt only."""
 
+import errno
 import json
 from pathlib import Path
+
+import pytest
 
 from swe_runner.common.models import AgentResult, InstanceResult, Prediction, SWEInstance
 from swe_runner.run.io.output_store import RunOutputStore
@@ -77,3 +80,34 @@ def test_missing_prediction_leaves_other_entries_unchanged(tmp_path: Path, sampl
 
     assert store.predictions_path.read_bytes() == before
     assert store.predictions_path.stat().st_mtime_ns == modified_at
+
+
+def test_interrupted_removal_preserves_other_predictions_on_retry(
+    tmp_path: Path, sample_instance: SWEInstance, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RunOutputStore(tmp_path)
+    other = sample_instance.model_copy(update={"instance_id": "other"})
+    store.save_instance_result(_result(sample_instance, success=True))
+    store.save_instance_result(_result(other, success=True))
+    previous_predictions = store.predictions_path.read_bytes()
+    result_path = store.results_dir / f"{sample_instance.instance_id}.json"
+    previous_result = result_path.read_bytes()
+    write_text = Path.write_text
+
+    def interrupted_write(path: Path, data: str, *, encoding: str) -> int:
+        write_text(path, data[:8], encoding=encoding)
+        raise OSError(errno.ENOSPC, "simulated full output disk")
+
+    failed = _result(sample_instance, success=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", interrupted_write)
+        with pytest.raises(OSError) as exc:
+            store.save_instance_result(failed)
+    assert exc.value.errno == errno.ENOSPC
+    assert store.predictions_path.read_bytes() == previous_predictions
+    assert result_path.read_bytes() == previous_result
+
+    store.save_instance_result(failed)
+    predictions = json.loads(store.predictions_path.read_bytes())
+    assert predictions == {"other": json.loads(previous_predictions)["other"]}
+    assert store.load_attempted_instance_ids(successful_only=True) == {"other"}
