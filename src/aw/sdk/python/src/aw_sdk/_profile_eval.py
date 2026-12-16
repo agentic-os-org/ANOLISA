@@ -580,8 +580,12 @@ class CallFields:
 
     def mapped_identity(self, bindings: dict[str, Any]) -> tuple:
         return tuple(
-            self.read(bindings[key], nullable=True) if key in bindings else None
-            for key in ("session_id", "call_id", "tool_name")
+            (
+                self.read(bindings[key], nullable=key != "tool_name")
+                if key in bindings
+                else None
+            )
+            for key in ("session_id", "call_id", "tool_name", "turn_id")
         )
 
     def _positional(self, index: int) -> tuple[Any, Callable[[Any], None]]:
