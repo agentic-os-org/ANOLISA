@@ -466,7 +466,7 @@ set `AGENT_SEC_DAEMON_SOCKET` or pass top-level `--socket`; the CLI never starts
 
 ```bash
 agent-sec-cli scan-pii --text "contact alice@example.com" --source manual
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 agent-sec-cli scan-pii --text "card 4111111111111111" --redact-output
 agent-sec-cli scan-pii --input ./sample.log --include-low-confidence
 ```

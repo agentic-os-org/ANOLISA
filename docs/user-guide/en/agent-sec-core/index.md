@@ -435,7 +435,7 @@ Detects personal information and credentials in text input.
 agent-sec-cli scan-pii --text "Contact alice@example.com" --source manual
 
 # Scan from stdin
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 
 # Scan from file
 agent-sec-cli scan-pii --input ./sample.log --source user_input
