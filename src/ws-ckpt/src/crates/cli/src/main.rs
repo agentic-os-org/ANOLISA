@@ -2470,7 +2470,7 @@ async fn handle_reload() -> Result<()> {
 async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
     let workspace = resolve_workspace_arg(workspace);
     if !force {
-        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", workspace);
+        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", escape_terminal_text(&workspace));
         eprint!("Proceed? [y/N] ");
         io::stderr().flush()?;
         let mut line = String::new();
@@ -2487,8 +2487,12 @@ async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
         } => {
             println!(
                 "Registration removed: {}. The live subvolume was missing; no data was restored.",
-                workspace
+                escape_terminal_text(&workspace)
             );
+            let retained_paths = retained_paths
+                .iter()
+                .map(|path| escape_terminal_text(path))
+                .collect::<Vec<_>>();
             println!(
                 "Retained recovery locations (if present): {}",
                 retained_paths.join(", ")
@@ -2556,7 +2560,8 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             for preview in &previews {
                 println!(
                     "  {} ({} snapshots)",
-                    preview.registration_path, preview.snapshot_count
+                    escape_terminal_text(&preview.registration_path),
+                    preview.snapshot_count
                 );
             }
             println!(
@@ -2593,14 +2598,16 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
                 Response::Error { code, message } => {
                     eprintln!(
                         "\x1b[31mError [{:?}] recovering {}: {}\x1b[0m",
-                        code, preview.registration_path, message
+                        code,
+                        escape_terminal_text(&preview.registration_path),
+                        message
                     );
                     failed += 1;
                 }
                 _ => {
                     eprintln!(
                         "\x1b[33mUnexpected response for {}\x1b[0m",
-                        preview.registration_path
+                        escape_terminal_text(&preview.registration_path)
                     );
                     failed += 1;
                 }
@@ -2628,7 +2635,8 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
         if !force {
             println!(
                 "Workspace: {} ({} snapshots)",
-                preview.registration_path, preview.snapshot_count
+                escape_terminal_text(&preview.registration_path),
+                preview.snapshot_count
             );
             println!(
                 "This restores a registered workspace and deletes its snapshots. For interrupted, unregistered init, it restores the pre-init backup and retains migrated storage for inspection.\n\
