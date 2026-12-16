@@ -123,6 +123,17 @@ def merge(json_str, config_path):
             # pre-existing `.bak` symlink cannot be overwritten with secrets.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
             backup = f"{config_path}.bak"
+            # A regular .bak holds an earlier recovery copy; replacing it would
+            # destroy that copy before the caller can inspect this failure.
+            # Preserve both files and fail closed. Symlinks are still replaced
+            # atomically without following the link target (see below).
+            if os.path.lexists(backup) and not os.path.islink(backup):
+                print(
+                    f"ERROR: Cannot back up {config_path}: backup already exists at {backup}; "
+                    "refusing to overwrite it",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             try:
                 _backup_privately(config_path, backup)
             except OSError as backup_error:
