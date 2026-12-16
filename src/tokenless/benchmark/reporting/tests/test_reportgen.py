@@ -873,6 +873,77 @@ def test_missing_prediction_files_are_not_observed_zero(tmp_path):
     assert "未知" in report(rows) and "None" not in report(rows)
 
 
+@pytest.mark.parametrize(
+    "ended_at",
+    [
+        True,
+        "   ",
+        "not-a-time",
+        "2026-12-01",
+        "2026-02-30T00:00:00Z",
+        "2026-12-01T01:45:00+00:60",
+    ],
+)
+def test_l4_invalid_end_time_cannot_establish_completion(tmp_path, ended_at):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(arm / "run/run_metadata.json", {"instance_ids": ["fixture"], "ended_at": ended_at})
+    row = load(tmp_path)[0]
+    assert row.task["selected"] == 1
+    assert row.task["submitted"] is None and row.task["resolved"] is None
+    assert row.task["status"] == "unscored"
+
+
+def test_l4_metadata_completion_yields_to_a_new_selection(tmp_path):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["fixture"], "ended_at": "2026-12-01T00:00:00.123456789Z"},
+    )
+    row = load(tmp_path)[0]
+    assert row.task["status"] == "completed_no_predictions"
+    assert row.task["submitted"] == row.task["resolved"] == 0
+
+    save(arm / "selection.json", {"instance_ids": ["retry"], "attempt_complete": False})
+    assert load(tmp_path)[0].task["status"] == "unscored"
+
+
+def test_l4_completion_rules_agree_with_the_standalone_collector():
+    import runpy
+
+    from reportgen.l4 import valid_end_time
+
+    benchmark = Path(__file__).resolve().parents[2]
+    script = benchmark / "l4-end-to-end/assets/scripts/analyze_solve_rate.py"
+    collector = runpy.run_path(str(script))["valid_end_time"]
+    for value, expected in [
+        ("2026-12-01T00:00:00Z", True),
+        ("2026-12-01T00:00:00.123456789Z", True),
+        ("2026-12-01t00:00:00z", True),
+        ("2026-12-01 00:00:00-07:30", True),
+        ("2026-12-01T00:00:00+00:60", False),
+        ("2026-12-01T00:00:00-24:00", False),
+        ("20261201T000000Z", False),
+        ("2026-12-01T24:00:00Z", False),
+    ]:
+        assert valid_end_time(value) is collector(value) is expected, value
+
+
+@pytest.mark.parametrize("ended_at", [True, "bad", "2026-12-01T01:45:00+00:60"])
+def test_l4_invalid_duration_cannot_publish_a_score(tmp_path, ended_at):
+    from reportgen.l4 import load
+
+    save(
+        tmp_path / "out/repeat-1/arm-b/run/run_metadata.json",
+        {"instance_ids": ["fixture"], "started_at": "2026-12-01T00:00:00Z", "ended_at": ended_at},
+    )
+    with pytest.raises(ReportError, match="时间记录不可解析"):
+        load(tmp_path)
+
+
 def test_explicit_null_run_id_uses_recorded_id(tmp_path):
     from reportgen.l4 import load
 

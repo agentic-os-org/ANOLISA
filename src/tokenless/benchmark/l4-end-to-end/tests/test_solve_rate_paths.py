@@ -211,3 +211,44 @@ def test_metadata_only_shard_reports_invalid_predictions(
     assert result.returncode == 1
     assert result.stderr.strip() == f"invalid predictions document: {predictions}"
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "ended_at",
+    [
+        True,
+        "   ",
+        "not-a-time",
+        "2026-12-01",
+        "2026-02-30T00:00:00Z",
+        "2026-12-01T01:45:00+00:60",
+    ],
+)
+def test_invalid_end_time_keeps_metadata_only_shard_pending(
+    tmp_path: Path, ended_at: object
+) -> None:
+    seed_run_tree(tmp_path, tmp_path, "current")
+    write_json(
+        tmp_path / "host2/out/repeat-1/arm-a/run/run_metadata.json",
+        {"instance_ids": ["waiting"], "ended_at": ended_at},
+    )
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_bytes())
+    pooled = report["pooled_by_arm_over_repeats"]["a"]
+
+    assert cell["unscored_ids"] == ["waiting"]
+    assert cell["selected"] == pooled["selected"] == 3
+    assert cell["resolved"] == pooled["resolved"] == 1
+    assert not cell["evaluation_complete"] and not pooled["evaluation_complete"]
+    assert cell["solve_rate_pct"] is pooled["solve_rate_pct"] is None
+
+
+@pytest.mark.parametrize("ended_at", ["2026-12-01T00:00:00Z", "2026-12-01T00:00:00.123456789Z"])
+def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str) -> None:
+    write_json(
+        tmp_path / "host1/out/repeat-1/arm-a/run/run_metadata.json",
+        {"instance_ids": ["case-one"], "ended_at": ended_at},
+    )
+    cell = solve_rate_cells(tmp_path, str(tmp_path))["repeat1-arma"]
+    assert cell["evaluation_complete"]
+    assert cell["solve_rate_pct"] == 0.0
