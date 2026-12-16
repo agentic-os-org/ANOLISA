@@ -42,8 +42,8 @@ use skillfs_fuse::security::{
     RuntimeMetricsWriter, SecurityConfig, SecurityEventWriter, SecurityModeConfig,
     SessionStatsWriter, SkillfsSessionStats, SourceDriftObserver, StagingMatcher,
     SummaryWriteOutcome, TrustedPeerConfig, TrustedWriterConfig, UnixSocketNotifyClient,
-    bootstrap_activation_with_source, resolve_events_path, resolve_events_path_outside_source,
-    resolve_protocol_events_path, spawn_drift_watcher,
+    bootstrap_activation_with_roots, bootstrap_activation_with_source, resolve_events_path,
+    resolve_events_path_outside_source, resolve_protocol_events_path, spawn_drift_watcher,
 };
 use skillfs_fuse::{FuseError as FuseErr, MountConfig, MountOptions, mount_configured_observed};
 use tokio::signal;
@@ -855,6 +855,7 @@ async fn cmd_mount(
         activation_events_log,
         activation_reload_mode: activation_reload_mode_raw,
         ledger_backing_root,
+        central_store_root,
         control_socket,
         trusted_peer_exe,
         trusted_peer_key_file,
@@ -893,11 +894,19 @@ async fn cmd_mount(
     // fails at startup instead of silently hiding every skill.
     let activation_source = match activation_mode {
         ActivationMode::Central => {
-            let store = CentralStore::from_env().ok_or_else(|| {
-                "--activation-mode central requires XDG_DATA_HOME or HOME to locate \
-                 the central ledger store"
-                    .to_string()
-            })?;
+            let store = match central_store_root.as_ref() {
+                Some(root) => {
+                    if !root.is_absolute() {
+                        return Err("--central-store-root must be an absolute path".into());
+                    }
+                    CentralStore::new(root)
+                }
+                None => CentralStore::from_env().ok_or_else(|| {
+                    "--activation-mode central requires --central-store-root, \
+                     XDG_DATA_HOME or HOME to locate the central ledger store"
+                        .to_string()
+                })?,
+            };
             ActivationSource::Central(std::sync::Arc::new(store))
         }
         ActivationMode::File | ActivationMode::Off => ActivationSource::File,
@@ -1598,8 +1607,11 @@ async fn cmd_mount(
         // `central`, it reads the schema-v2 activation contract from the
         // central ledger store instead. Invalid or missing activation
         // data maps to hidden (fail-safe).
-        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root())
+        let mut resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root())
             .with_target_root(daemon_root.clone());
+        if let Some(root) = activation_source.central_store_root() {
+            resolver = resolver.with_central_backing_root(root.to_path_buf());
+        }
         let (resolver, skill_names) = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
             (
                 resolver,
@@ -1622,8 +1634,9 @@ async fn cmd_mount(
             layout = ?skill_layout,
             "activation: loading activation contract for skill mapping"
         );
-        let results = bootstrap_activation_with_source(
+        let results = bootstrap_activation_with_roots(
             daemon_root.as_path(),
+            runtime_roots.notify_canonical_root(),
             &skill_names,
             &resolver,
             &activation_source,
@@ -1808,13 +1821,16 @@ async fn cmd_mount(
             let resolver_for_reload = active_resolver
                 .clone()
                 .expect("active_resolver presence checked above");
-            let ctrl = Arc::new(ActivationReloadController::new_with_source(
-                daemon_root.clone(),
-                resolver_for_reload,
-                std::time::Duration::from_millis(reload_interval_ms),
-                std::time::Duration::from_millis(reload_timeout_ms),
-                activation_source.clone(),
-            ));
+            let ctrl = Arc::new(
+                ActivationReloadController::new_with_source(
+                    daemon_root.clone(),
+                    resolver_for_reload,
+                    std::time::Duration::from_millis(reload_interval_ms),
+                    std::time::Duration::from_millis(reload_timeout_ms),
+                    activation_source.clone(),
+                )
+                .with_identity_root(runtime_roots.notify_canonical_root().to_path_buf()),
+            );
             info!(
                 reload_mode = %reload_mode,
                 interval_ms = reload_interval_ms,

@@ -18,13 +18,15 @@
 //! readable. An exclusive store lock serializes publishers across processes.
 
 use super::content::Content;
-use super::storage::{Directory, missing, nonce};
+use super::storage::{Directory, MAX_RECORD_BYTES, missing, nonce};
 use crate::{Manifest, SigningIdentity, SkillIdentity, SkillSecError, check_deadline, io_error};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustix::fs::{FlockOperation, Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SKILLS_DIR: &str = "skills";
@@ -33,6 +35,9 @@ const SNAPSHOTS_DIR: &str = "snapshots";
 const IDENTITY_JSON: &str = "identity.json";
 const ACTIVATION_JSON: &str = "activation.json";
 const INSTALLATION_JSON: &str = "installation.json";
+const VERSIONS_DIR: &str = "versions";
+const TRUST_JSON: &str = "trust.json";
+const TRUST_SCHEMA: u64 = 1;
 const STORE_LOCK: &str = ".lock";
 const IDENTITY_SCHEMA: u64 = 2;
 const ACTIVATION_SCHEMA: u64 = 2;
@@ -95,9 +100,10 @@ impl CentralPublisher {
             }
             None => None,
         };
-        std::fs::create_dir_all(&self.root).map_err(|e| io_error(&self.root, e))?;
+        create_publication_root(&self.root)?;
         let store = Directory::open(&self.root)?;
         let _lock = exclusive(&store, deadline)?;
+        publish_trust(&store, key, deadline)?;
         let skills = store.child(SKILLS_DIR, true)?;
         let skill_id = derive_skill_id(identity);
         let skill = skills.child(&skill_id, true)?;
@@ -106,16 +112,23 @@ impl CentralPublisher {
         let installation = installation(&ledger.meta, deadline)?;
         let existing = read_identity(&skill, &skill_id, identity, deadline)?;
         let registered = existing.is_some();
+        let same_installation = existing
+            .as_ref()
+            .is_some_and(|record| record.installation_id == installation.id);
         let (generation_id, register) = match existing {
-            Some(generation_id) if !installation.fresh => {
-                match generations.child(&generation_id, false) {
-                    Ok(_) => (generation_id, false),
+            Some(record) if same_installation => {
+                match generations.child(&record.generation_id, false) {
+                    Ok(_) => (record.generation_id, false),
                     Err(error) if missing(&error) => {
                         (next_generation(&generations, deadline)?, true)
                     }
                     Err(error) => return Err(error),
                 }
             }
+            // A persisted installation record whose identity was not committed
+            // (or a reinstalled Skill) must never reuse the previous owner's
+            // generation: retries allocate a fresh generation and leave the
+            // previously trusted snapshot bytes untouched.
             _ => (next_generation(&generations, deadline)?, true),
         };
         let generation = generations.child(&generation_id, true)?;
@@ -123,6 +136,8 @@ impl CentralPublisher {
         if let Some((version, manifest, content)) = &target {
             let snapshots = generation.child(SNAPSHOTS_DIR, true)?;
             snapshot_created = ensure_snapshot(&snapshots, version, manifest, content, deadline)?;
+            let versions = generation.child(VERSIONS_DIR, true)?;
+            publish_manifest(&versions, version, manifest, deadline)?;
         }
         let activation_updated = write_activation(
             &generation,
@@ -161,7 +176,11 @@ impl CentralPublisher {
 
 struct Installation {
     id: String,
-    fresh: bool,
+}
+
+struct RegisteredIdentity {
+    generation_id: String,
+    installation_id: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -197,7 +216,7 @@ fn installation(meta: &Directory, deadline: Instant) -> Result<Installation, Ski
         Err(error) => return Err(error),
     };
     if let Some(id) = existing {
-        return Ok(Installation { id, fresh: false });
+        return Ok(Installation { id });
     }
     let id = nonce("")?;
     let record = InstallationRecord {
@@ -207,7 +226,7 @@ fn installation(meta: &Directory, deadline: Instant) -> Result<Installation, Ski
         created_at: now(),
     };
     meta.write_atomic(INSTALLATION_JSON, &serde_json::to_vec(&record)?, true)?;
-    Ok(Installation { id, fresh: true })
+    Ok(Installation { id })
 }
 
 fn read_identity(
@@ -215,7 +234,7 @@ fn read_identity(
     skill_id: &str,
     identity: &SkillIdentity,
     deadline: Instant,
-) -> Result<Option<String>, SkillSecError> {
+) -> Result<Option<RegisteredIdentity>, SkillSecError> {
     let bytes = match skill.read(IDENTITY_JSON, MAX_DOCUMENT_BYTES, deadline) {
         Ok(bytes) => bytes,
         Err(error) if missing(&error) => return Ok(None),
@@ -252,7 +271,128 @@ fn read_identity(
             "central identity generationId is not canonical".into(),
         ));
     }
-    Ok(Some(generation.to_owned()))
+    let installation = field("installationId")?;
+    if installation.len() != 64 || !installation.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(SkillSecError::Integrity(
+            "central identity installationId is not canonical".into(),
+        ));
+    }
+    Ok(Some(RegisteredIdentity {
+        generation_id: generation.to_owned(),
+        installation_id: installation.to_owned(),
+    }))
+}
+
+fn publish_trust(
+    store: &Directory,
+    key: &SigningIdentity,
+    deadline: Instant,
+) -> Result<(), SkillSecError> {
+    check_deadline(deadline)?;
+    let public_key = STANDARD.encode(key.public_key());
+    let document = json!({
+        "schemaVersion": TRUST_SCHEMA,
+        "algorithm": "ed25519",
+        "publicKey": public_key,
+        "keyFingerprint": key.fingerprint(),
+    });
+    let bytes = serde_json::to_vec(&document)?;
+    match store.read(TRUST_JSON, MAX_DOCUMENT_BYTES, deadline) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(existing) => {
+            let parsed: Value = serde_json::from_slice(&existing).map_err(|_| {
+                SkillSecError::Integrity("central trust document is not valid JSON".into())
+            })?;
+            if parsed.get("keyFingerprint").and_then(Value::as_str)
+                != Some(key.fingerprint().as_str())
+            {
+                return Err(SkillSecError::Integrity(
+                    "central store trust anchor belongs to a different signing key".into(),
+                ));
+            }
+        }
+        Err(error) if missing(&error) => {}
+        Err(error) => return Err(error),
+    }
+    store.write_atomic(TRUST_JSON, &bytes, true)?;
+    Ok(())
+}
+
+fn publish_manifest(
+    versions: &Directory,
+    version: &str,
+    manifest: &Manifest,
+    deadline: Instant,
+) -> Result<(), SkillSecError> {
+    check_deadline(deadline)?;
+    let name = format!("{version}.json");
+    let bytes = serde_json::to_vec(manifest)?;
+    match versions.read(&name, MAX_RECORD_BYTES, deadline) {
+        Ok(existing) if existing == bytes => return Ok(()),
+        Ok(_) => {
+            return Err(SkillSecError::Integrity(
+                "published version evidence already exists with different bytes".into(),
+            ));
+        }
+        Err(error) if missing(&error) => {}
+        Err(error) => return Err(error),
+    }
+    versions.write_atomic(&name, &bytes, false)?;
+    Ok(())
+}
+
+/// Creates the publication root and missing namespace parents with an explicit
+/// reader-searchable mode. Existing ancestors are never relaxed; the private
+/// signing state lives outside this tree and keeps its own permissions.
+fn create_publication_root(root: &Path) -> Result<(), SkillSecError> {
+    let mut current = PathBuf::from("/");
+    for component in root.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(part) => current.push(part),
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(SkillSecError::Invalid(
+                    "central store root must be lexically normalized".into(),
+                ));
+            }
+        }
+        let mut created = false;
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&current) {
+                    Ok(()) => created = true,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(io_error(&current, error)),
+                }
+            }
+            Err(error) => return Err(io_error(&current, error)),
+        }
+        let meta = std::fs::symlink_metadata(&current).map_err(|e| io_error(&current, e))?;
+        if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            return Err(SkillSecError::Integrity(format!(
+                "central publication path is not a plain directory: {}",
+                current.display()
+            )));
+        }
+        if created {
+            std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| io_error(&current, e))?;
+        } else if current == root {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o005 != 0o005 {
+                std::fs::set_permissions(&current, std::fs::Permissions::from_mode(mode | 0o055))
+                    .map_err(|e| io_error(&current, e))?;
+            }
+        }
+    }
+    let meta = std::fs::symlink_metadata(root).map_err(|e| io_error(root, e))?;
+    if meta.uid() != 0 && meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(SkillSecError::Integrity(
+            "central store root is owned by another user".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_snapshot(
@@ -485,6 +625,12 @@ mod tests {
             fs::read(snapshot.join("SKILL.md")).unwrap(),
             fs::read(root.io_dir.join("SKILL.md")).unwrap()
         );
+        let trust = read_json(&store(&root).join(TRUST_JSON));
+        assert_eq!(trust["algorithm"], "ed25519");
+        assert_eq!(trust["keyFingerprint"], key.fingerprint());
+        let manifest = read_json(&generation.join(VERSIONS_DIR).join("v000001.json"));
+        assert_eq!(manifest["versionId"], "v000001");
+        assert_eq!(manifest["signature"]["keyFingerprint"], key.fingerprint());
         assert_eq!(
             fs::read(snapshot.join("run.sh")).unwrap(),
             fs::read(root.io_dir.join("run.sh")).unwrap()
@@ -563,7 +709,7 @@ mod tests {
 
     #[test]
     fn interrupted_registration_keeps_the_previous_generation_effective() {
-        let (_temporary, _service, root, ledger, key) = certified();
+        let (_temporary, service, root, ledger, key) = certified();
         let publisher = CentralPublisher::new(store(&root)).unwrap();
         let first = publisher
             .publish(&ledger, &key, &root.identity, Some("v000001"), deadline())
@@ -601,26 +747,72 @@ mod tests {
             json!({"kind":"snapshot","versionId":"v000001"})
         );
 
-        // The next run completes the same intent; the persisted installation
-        // record lets it reuse the generation that readers already trust.
-        let completed = publisher
-            .publish(&ledger, &key, &root.identity, Some("v000001"), deadline())
+        // A different-content reinstall interrupted before identity commit must
+        // never reuse or overwrite the previous installation's generation.
+        let previous_snapshot = skill_root
+            .join(GENERATIONS_DIR)
+            .join("g000001")
+            .join(SNAPSHOTS_DIR)
+            .join("v000001")
+            .join("SKILL.md");
+        let previous_bytes = fs::read(&previous_snapshot).unwrap();
+        let previous_contract = fs::read(
+            skill_root
+                .join(GENERATIONS_DIR)
+                .join("g000001")
+                .join(ACTIVATION_JSON),
+        )
+        .unwrap();
+        fs::write(root.io_dir.join("SKILL.md"), b"reinstalled content\n").unwrap();
+        service
+            .certify(&root, "fixture", None, &json!([]), deadline())
             .unwrap();
-        assert_eq!(completed["registered"], false);
+        fs::remove_file(root.io_dir.join(".skill-meta").join(INSTALLATION_JSON)).unwrap();
+        let second_failure = publisher
+            .publish_with(
+                &ledger,
+                &key,
+                &root.identity,
+                Some("v000002"),
+                deadline(),
+                |_| Err(SkillSecError::Integrity("injected identity failure".into())),
+            )
+            .unwrap_err();
+        assert!(matches!(second_failure, SkillSecError::Integrity(_)));
+        let completed = publisher
+            .publish(&ledger, &key, &root.identity, Some("v000002"), deadline())
+            .unwrap();
+        assert_eq!(completed["registered"], true);
+        assert_eq!(completed["rotated"], true);
+        assert_ne!(completed["generationId"], "g000001");
         let identity = read_json(&skill_root.join(IDENTITY_JSON));
         let effective = skill_root
             .join(GENERATIONS_DIR)
             .join(identity["generationId"].as_str().unwrap());
         assert_eq!(
             read_json(&effective.join(ACTIVATION_JSON))["target"],
-            json!({"kind":"snapshot","versionId":"v000001"})
+            json!({"kind":"snapshot","versionId":"v000002"})
         );
-        assert!(
-            effective
-                .join(SNAPSHOTS_DIR)
-                .join("v000001")
-                .join("SKILL.md")
-                .exists()
+        assert_eq!(
+            fs::read(
+                effective
+                    .join(SNAPSHOTS_DIR)
+                    .join("v000002")
+                    .join("SKILL.md")
+            )
+            .unwrap(),
+            b"reinstalled content\n"
+        );
+        assert_eq!(fs::read(&previous_snapshot).unwrap(), previous_bytes);
+        assert_eq!(
+            fs::read(
+                skill_root
+                    .join(GENERATIONS_DIR)
+                    .join("g000001")
+                    .join(ACTIVATION_JSON)
+            )
+            .unwrap(),
+            previous_contract
         );
     }
 
@@ -707,8 +899,11 @@ mod tests {
             .unwrap()
             .with_central_store(CentralPublisher::new(&blocker).unwrap());
         let activated = service.activate(&root, deadline()).unwrap();
-        assert_eq!(activated["activationPending"], false);
+        assert_eq!(activated["activationPending"], true);
+        assert_eq!(activated["contractWritten"], false);
         assert_eq!(activated["activationXattr"]["written"], true);
+        assert_eq!(activated["central"]["published"], false);
+        assert_eq!(activated["central"]["activationPending"], true);
         assert!(
             activated["central"]["error"].is_string(),
             "central failure must be reported beside the embedded result"

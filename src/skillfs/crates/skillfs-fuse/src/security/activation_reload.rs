@@ -123,6 +123,7 @@ impl ReloadOutcome {
 /// and updates the [`ActiveSkillResolver`].
 pub struct ActivationReloadController {
     source_root: PathBuf,
+    identity_root: PathBuf,
     resolver: Arc<ActiveSkillResolver>,
     interval: Duration,
     timeout: Duration,
@@ -154,14 +155,23 @@ impl ActivationReloadController {
         timeout: Duration,
         source: ActivationSource,
     ) -> Self {
+        let source_root = source_root.into();
         Self {
-            source_root: source_root.into(),
+            identity_root: source_root.clone(),
+            source_root,
             resolver,
             interval,
             timeout,
             source,
             publication: Mutex::new(()),
         }
+    }
+
+    /// Separate the canonical identity root used for contract lookup from the
+    /// physical target root used for I/O (for example a ledger backing alias).
+    pub fn with_identity_root(mut self, identity_root: impl Into<PathBuf>) -> Self {
+        self.identity_root = identity_root.into();
+        self
     }
 
     /// Build with default interval / timeout values.
@@ -183,6 +193,18 @@ impl ActivationReloadController {
 
     pub(super) fn skill_dir(&self, skill_name: &str) -> PathBuf {
         self.resolver.skill_dir_under(&self.source_root, skill_name)
+    }
+
+    pub(super) fn identity_skill_dir(&self, skill_name: &str) -> PathBuf {
+        self.resolver
+            .skill_dir_under(&self.identity_root, skill_name)
+    }
+
+    fn identity_dir_for(&self, skill_dir: &Path) -> PathBuf {
+        skill_dir
+            .strip_prefix(&self.source_root)
+            .map(|relative| self.identity_root.join(relative))
+            .unwrap_or_else(|_| skill_dir.to_path_buf())
     }
 
     fn publish_in_dir(&self, skill_name: &str, skill_dir: &Path, target: ActiveTarget) -> bool {
@@ -216,7 +238,9 @@ impl ActivationReloadController {
 
     /// Freshness token over this controller's contract source.
     pub fn freshness(&self, skill_dir: &Path) -> ActivationFreshness {
-        self.source.freshness(skill_dir)
+        let identity_dir = self.identity_dir_for(skill_dir);
+        self.source
+            .freshness_with_identity(skill_dir, &identity_dir)
     }
 
     /// Reload activation for a single skill once (no polling).
@@ -232,7 +256,8 @@ impl ActivationReloadController {
         skill_name: &str,
         skill_dir: &Path,
     ) -> ReloadOutcome {
-        match self.source.load(skill_dir) {
+        let identity_dir = self.identity_skill_dir(skill_name);
+        match self.source.load_with_identity(skill_dir, &identity_dir) {
             Ok(target) => {
                 if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
                     return ReloadOutcome::Unchanged;
@@ -292,7 +317,9 @@ impl ActivationReloadController {
     /// ctime (for xattr changes).
     pub fn snapshot_freshness(&self, skill_name: &str) -> ActivationFreshness {
         let skill_dir = self.skill_dir(skill_name);
-        self.source.freshness(&skill_dir)
+        let identity_dir = self.identity_skill_dir(skill_name);
+        self.source
+            .freshness_with_identity(&skill_dir, &identity_dir)
     }
 
     /// Poll activation for `skill_name` until the activation artifact
@@ -324,6 +351,7 @@ impl ActivationReloadController {
         baseline_freshness: ActivationFreshness,
     ) -> ReloadOutcome {
         let skill_dir = baseline_freshness.skill_dir();
+        let identity_dir = self.identity_skill_dir(skill_name);
         let baseline = self.resolver.get(skill_name);
         let deadline = Instant::now() + self.timeout;
 
@@ -331,11 +359,13 @@ impl ActivationReloadController {
             if self.skill_dir(skill_name) != skill_dir {
                 return ReloadOutcome::Unchanged;
             }
-            let current = self.source.freshness(skill_dir);
+            let current = self
+                .source
+                .freshness_with_identity(skill_dir, &identity_dir);
             let is_fresh = baseline_freshness.has_advanced(&current);
 
             if is_fresh {
-                match self.source.load(skill_dir) {
+                match self.source.load_with_identity(skill_dir, &identity_dir) {
                     Ok(target) => {
                         if !targets_equal(baseline.as_ref(), &target) {
                             if !self.publish_in_dir(skill_name, skill_dir, target.clone()) {
@@ -429,6 +459,7 @@ pub struct ActivationFreshness {
     skill_dir: PathBuf,
     pub json_mtime: Option<SystemTime>,
     pub dir_ctime: Option<SystemTime>,
+    pub identity_mtime: Option<SystemTime>,
 }
 
 impl ActivationFreshness {
@@ -448,6 +479,26 @@ impl ActivationFreshness {
             skill_dir: skill_dir.to_path_buf(),
             json_mtime,
             dir_ctime,
+            identity_mtime: None,
+        }
+    }
+
+    /// Freshness token owned by `owner_skill_dir` (the physical mount path)
+    /// whose change signals come from the central store identity, contract
+    /// and skill directory. Missing or corrupt identity files leave timestamp
+    /// fields empty; creation, replacement or removal still advances the token.
+    pub fn snapshot_central(
+        owner_skill_dir: &Path,
+        watch_dir: &Path,
+        identity_path: &Path,
+        contract_path: &Path,
+    ) -> Self {
+        let modified = |path: &Path| std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        Self {
+            skill_dir: owner_skill_dir.to_path_buf(),
+            json_mtime: modified(contract_path),
+            dir_ctime: dir_ctime_systemtime(watch_dir),
+            identity_mtime: modified(identity_path),
         }
     }
 
@@ -464,7 +515,8 @@ impl ActivationFreshness {
     pub fn has_advanced(&self, current: &ActivationFreshness) -> bool {
         self.skill_dir == current.skill_dir
             && (time_advanced(&self.json_mtime, &current.json_mtime)
-                || time_advanced(&self.dir_ctime, &current.dir_ctime))
+                || time_advanced(&self.dir_ctime, &current.dir_ctime)
+                || time_advanced(&self.identity_mtime, &current.identity_mtime))
     }
 }
 
@@ -472,7 +524,8 @@ fn time_advanced(baseline: &Option<SystemTime>, current: &Option<SystemTime>) ->
     match (baseline, current) {
         (None, Some(_)) => true,
         (Some(b), Some(c)) => c > b,
-        _ => false,
+        (Some(_), None) => true,
+        (None, None) => false,
     }
 }
 

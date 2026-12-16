@@ -137,6 +137,13 @@ pub(super) struct Mount {
     #[arg(long, value_name = "MODE", help_heading = help_text::HEADING_LEDGER)]
     pub(super) activation_mode: Option<String>,
 
+    /// Explicit trusted central ledger store root for `--activation-mode central`.
+    ///
+    /// Must match the administrator-configured daemon `ledger.storeDir`. When
+    /// omitted, central mode falls back to `$XDG_DATA_HOME/agent-sec/skill-ledger/store`.
+    #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_LEDGER)]
+    pub(super) central_store_root: Option<PathBuf>,
+
     /// Notify a ledger daemon after debounced FUSE mutations.
     ///
     /// SkillFS sends change notifications over this Unix socket. The

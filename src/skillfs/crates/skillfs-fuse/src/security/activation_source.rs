@@ -28,17 +28,42 @@ pub enum ActivationSource {
 impl ActivationSource {
     /// Read the activation state for one physical skill directory.
     pub fn load(&self, skill_dir: &Path) -> Result<ActiveTarget, ActivationError> {
+        self.load_with_identity(skill_dir, skill_dir)
+    }
+
+    /// Read activation using a separate canonical identity path.
+    pub fn load_with_identity(
+        &self,
+        physical_skill_dir: &Path,
+        canonical_skill_dir: &Path,
+    ) -> Result<ActiveTarget, ActivationError> {
         match self {
-            Self::File => load_activation_prefer_xattr(skill_dir),
-            Self::Central(store) => store.load(skill_dir),
+            Self::File => load_activation_prefer_xattr(physical_skill_dir),
+            Self::Central(store) => store.load_for(physical_skill_dir, canonical_skill_dir),
         }
     }
 
     /// Freshness token for the artifact this source consumes.
     pub fn freshness(&self, skill_dir: &Path) -> ActivationFreshness {
+        self.freshness_with_identity(skill_dir, skill_dir)
+    }
+
+    pub fn freshness_with_identity(
+        &self,
+        physical_skill_dir: &Path,
+        canonical_skill_dir: &Path,
+    ) -> ActivationFreshness {
         match self {
-            Self::File => ActivationFreshness::snapshot(skill_dir),
-            Self::Central(store) => store.freshness(skill_dir),
+            Self::File => ActivationFreshness::snapshot(physical_skill_dir),
+            Self::Central(store) => store.freshness_for(physical_skill_dir, canonical_skill_dir),
+        }
+    }
+
+    /// Trusted central store root when this mount consumes the central store.
+    pub fn central_store_root(&self) -> Option<&Path> {
+        match self {
+            Self::File => None,
+            Self::Central(store) => Some(store.root()),
         }
     }
 
@@ -61,13 +86,26 @@ pub fn bootstrap_activation_with_source(
     resolver: &ActiveSkillResolver,
     source: &ActivationSource,
 ) -> Vec<(String, Result<ActiveTarget, ActivationError>)> {
+    bootstrap_activation_with_roots(source_root, source_root, skill_names, resolver, source)
+}
+
+/// Bootstrap with separate physical and canonical identity roots so central
+/// lookup ids match writer-derived ids even behind a backing alias.
+pub fn bootstrap_activation_with_roots(
+    source_root: &Path,
+    identity_root: &Path,
+    skill_names: &[String],
+    resolver: &ActiveSkillResolver,
+    source: &ActivationSource,
+) -> Vec<(String, Result<ActiveTarget, ActivationError>)> {
     if matches!(source, ActivationSource::File) {
         return bootstrap_activation(source_root, skill_names, resolver);
     }
     let mut results = Vec::with_capacity(skill_names.len());
     for name in skill_names {
         let skill_dir = source_root.join(name);
-        let outcome = source.load(&skill_dir);
+        let identity_dir = resolver.skill_dir_under(identity_root, name);
+        let outcome = source.load_with_identity(&skill_dir, &identity_dir);
         let target = match &outcome {
             Ok(target) => target.clone(),
             Err(e) => super::activation::fail_safe_hidden(e),
@@ -106,41 +144,36 @@ mod tests {
     }
 
     fn central_store_with_snapshot(tmp: &Path, skill_dir: &Path) -> CentralStore {
+        use super::super::central::fixtures::{
+            TEST_INSTALLATION_ID, create_snapshot, snapshot_target, write_contract, write_identity,
+            write_installation, write_trust,
+        };
         let store = CentralStore::new(tmp.join("store"));
         let canonical = super::super::central::canonical_skill_path(skill_dir).unwrap();
         let canonical_str = canonical.to_str().unwrap().to_string();
         let skill_id = python_skill_id(&canonical_str);
-        write_file(
-            &store
-                .root()
-                .join("skills")
-                .join(&skill_id)
-                .join("identity.json"),
-            &serde_json::json!({
-                "schemaVersion": 2,
-                "skillId": skill_id,
-                "canonicalSkillDir": canonical_str,
-                "generationId": "g000001",
-                "installationMarker": "dev=1:ino=2",
-            })
-            .to_string(),
+        write_installation(skill_dir, TEST_INSTALLATION_ID);
+        write_trust(store.root());
+        write_identity(
+            store.root(),
+            &skill_id,
+            &canonical_str,
+            "g000001",
+            TEST_INSTALLATION_ID,
         );
-        let generation = store
-            .root()
-            .join("skills")
-            .join(&skill_id)
-            .join("generations")
-            .join("g000001");
-        fs::create_dir_all(generation.join("snapshots/v000001")).unwrap();
-        write_file(
-            &generation.join("activation.json"),
-            &serde_json::json!({
-                "schemaVersion": 2,
-                "skillId": skill_id,
-                "generationId": "g000001",
-                "target": {"kind": "snapshot", "versionId": "v000001"},
-            })
-            .to_string(),
+        create_snapshot(
+            &store,
+            skill_dir,
+            &skill_id,
+            "g000001",
+            "v000001",
+            &[("SKILL.md", "# alpha\n")],
+        );
+        write_contract(
+            store.root(),
+            &skill_id,
+            "g000001",
+            snapshot_target("v000001"),
         );
         store
     }

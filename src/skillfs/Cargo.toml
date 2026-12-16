@@ -25,6 +25,7 @@ unicode-normalization = "0.1"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
+ring = "0.17"
 getrandom = "0.4"
 toml = "0.8"
 tokio = { version = "1", features = ["full"] }

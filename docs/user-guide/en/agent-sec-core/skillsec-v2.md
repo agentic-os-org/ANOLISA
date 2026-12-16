@@ -189,11 +189,17 @@ An administrator enables a central store explicitly:
 `storeDir` must be absolute and must not nest with `stateDir`; `mode` `central` without a
 `storeDir`, or a `storeDir` with `mode` `embedded`, fails startup. After each trust change the
 daemon publishes the verified effective version to `skills/<skillId>/identity.json`, including
-the generation contract, activation and snapshots consumed by SkillFS central activation mode. Identity is
+the generation contract, activation, snapshots, signed version evidence under
+`generations/<g>/versions/<versionId>.json`, and the store trust anchor `trust.json` consumed by
+SkillFS central activation mode. `identity.json` binds the physical installation marker
+(`.skill-meta/installation.json` device/inode and `installationId`); a missing marker or changed
+installation allocates a fresh generation instead of reusing the previous snapshot. Identity is
 written last, so an interrupted or concurrent publication keeps the previous committed generation
-effective. The embedded data is unchanged, and a publication failure appears as an `error` in that
-result's `activation.central` without affecting the embedded outcome. Disabling the central
-configuration stops publication and leaves existing central data in place for rollback review.
+effective. The embedded data is unchanged, and a publication failure appears as an `error` with
+`activationPending: true` in that result's `activation.central` and on the activation outcome
+without affecting the embedded outcome; retrying activate or reconcile completes publication.
+Disabling the central configuration stops publication and leaves existing central data in place
+for rollback review.
 
 Default directories are enabled even when an existing configuration omits
 `enableDefaultSkillDirs`. The daemon authorizes these locations at startup:

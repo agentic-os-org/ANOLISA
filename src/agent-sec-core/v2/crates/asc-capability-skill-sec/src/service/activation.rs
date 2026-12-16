@@ -223,7 +223,25 @@ pub(super) fn refresh_locked(
         Ok(selected) => {
             let mut result = publish(ledger, directory, root, &selected, deadline);
             if let Some(central) = central {
-                result["central"] = central_result(central, ledger, key, root, &selected, deadline);
+                let central_result =
+                    central_result(central, ledger, key, root, &selected, deadline);
+                let failed = central_result
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                result["central"] = central_result;
+                if let Some(error) = failed {
+                    // A configured central consumer boundary is still serving its
+                    // previous contract after a failed refresh. Never present the
+                    // embedded publication as a complete revocation; recovery is
+                    // an explicit retry (`activate`/`reconcile`) which republishes
+                    // the committed decision as the target.
+                    result["activationPending"] = json!(true);
+                    result["contractWritten"] = json!(false);
+                    result["activationError"] = json!(format!(
+                        "central publication incomplete; retry activate or reconcile: {error}"
+                    ));
+                }
             }
             result
         }
@@ -245,8 +263,12 @@ fn central_result(
 ) -> Value {
     let active = selected["activeVersionId"].as_str();
     match central.publish(ledger, key, &root.identity, active, deadline) {
-        Ok(result) => result,
+        Ok(mut result) => {
+            result["published"] = json!(true);
+            result
+        }
         Err(error) => json!({"enabled":true,"storeDir":central.root(),
+        "published":false,"activationPending":true,
         "error":error.to_string().replace(
             root.io_dir.to_string_lossy().as_ref(),
             root.identity.path().to_string_lossy().as_ref()

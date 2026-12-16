@@ -135,7 +135,9 @@ pub use activation_reload::{
     ActivationFreshness, ActivationReloadController, DEFAULT_RELOAD_INTERVAL_MS,
     DEFAULT_RELOAD_TIMEOUT_MS, ReloadMode, ReloadOutcome,
 };
-pub use activation_source::{ActivationSource, bootstrap_activation_with_source};
+pub use activation_source::{
+    ActivationSource, bootstrap_activation_with_roots, bootstrap_activation_with_source,
+};
 pub use activation_watcher::{ActivationWatcher, DEFAULT_WATCHER_INTERVAL_MS, WatcherRegistrar};
 pub use active::{ActiveMappingError, ActiveResolverError, ActiveSkillResolver, ActiveTarget};
 pub use audit::{

@@ -23,6 +23,7 @@ base64 = { workspace = true }
 getrandom = { workspace = true }
 toml = "0.8"
 libc = { workspace = true }
+ring = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
