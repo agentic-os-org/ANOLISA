@@ -22,6 +22,11 @@ SHELL_RECURSIVE_DELETE_CASES = [
     ("rm -rvf /tmp/build", "bash", "shell-recursive-delete", 1),
     ("rm -rfv /tmp/dir", "bash", "shell-recursive-delete", 1),
     ("rm --recursive /tmp/build", "bash", "shell-recursive-delete", 1),
+    ("rm -f -r /tmp/build", "bash", "shell-recursive-delete", 1),
+    ("rm --force --recursive /tmp/build", "bash", "shell-recursive-delete", 1),
+    ("rm --force -r /tmp/build", "bash", "shell-recursive-delete", 1),
+    ("rm -f --recursive /tmp/build", "bash", "shell-recursive-delete", 1),
+    ("rm -i -v -f -r /tmp/build", "bash", "shell-recursive-delete", 1),
     ('rm -rf "$DIR"', "bash", "shell-recursive-delete", 1),
     ("rm -rf ${TMPDIR}/*", "bash", "shell-recursive-delete", 1),
     ("sudo rm -rf /var/cache/*", "bash", "shell-recursive-delete", 1),
@@ -33,6 +38,8 @@ SHELL_RECURSIVE_DELETE_CASES = [
     ("rm file.txt", "bash", "shell-recursive-delete", 0),
     ("rm -f file.txt", "bash", "shell-recursive-delete", 0),
     ("rm -i file.txt", "bash", "shell-recursive-delete", 0),
+    ("rm --force file.txt", "bash", "shell-recursive-delete", 0),
+    ("rm -f -- -r file.txt", "bash", "shell-recursive-delete", 0),
     # Note: '# rm -rf /tmp/build' is NOT tested here — comment filtering
     # is handled upstream by the hook adapter, not the regex engine.
     ("ls -la", "bash", "shell-recursive-delete", 0),

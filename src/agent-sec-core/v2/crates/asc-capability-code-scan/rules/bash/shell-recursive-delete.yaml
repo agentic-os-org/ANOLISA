@@ -5,5 +5,5 @@ desc_en: >-
   that can cause irreversible data loss.
 desc_zh: >-
   使用 rm -r 进行递归删除是高风险操作，可能导致不可逆的数据丢失。
-regex: '\brm[ \t]+(-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive\b)'
+regex: '\brm(?:[ \t]+(?:--[a-z][a-z0-9-]*|-[a-zA-Z]+))*?[ \t]+(?:--recursive|-[a-zA-Z]*[rR][a-zA-Z]*)\b'
 severity: warn
