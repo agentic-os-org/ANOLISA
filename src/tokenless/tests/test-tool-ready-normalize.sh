@@ -53,13 +53,12 @@ r_b1="$(normalize_deps '["mocktool>=1.6.0-rc1","mocktool>=1.0,<2.0","mocktool>=v
 [ "$(echo "$r_b1" | jq -r '.[3].version')" = ">=1.6" ] || fail "spaced version mismatch: $r_b1"
 pass "normalize_deps handles pre-release, range, v-prefix, and whitespace constraints"
 
-# 3. Invalid version tokens without digits must not crash jq or drop sibling entries
-r2="$(normalize_deps '["jq","foo=abc","bad>=."]')"
-[ "$(echo "$r2" | jq 'length')" -eq 3 ] || fail "malformed entry dropped sibling deps: $r2"
-[ "$(echo "$r2" | jq -r '.[0].binary')" = "jq" ] || fail "sibling jq lost: $r2"
-[ -z "$(echo "$r2" | jq -r '.[1].version // empty')" ] || fail "foo=abc should not produce version: $r2"
-[ -z "$(echo "$r2" | jq -r '.[2].version // empty')" ] || fail "bad>=. should not produce version: $r2"
-pass "normalize_deps preserves sibling entries on non-numeric constraints"
+# 3. Malformed constraint tokens and empty strings are dropped (fail-open) while preserving siblings (B-1)
+r2="$(normalize_deps '["jq","foo=abc",">=1.0","mocktool>=","mocktool >= abc","bad>=.",""]')"
+[ "$(echo "$r2" | jq 'length')" -eq 1 ] || fail "malformed entries must be dropped, keeping only jq: $r2"
+[ "$(echo "$r2" | jq -r '.[0].binary')" = "jq" ] || fail "sibling jq binary lost: $r2"
+[ "$(echo "$r2" | jq -r '.[0].package')" = "jq" ] || fail "sibling jq package lost: $r2"
+pass "normalize_deps drops malformed constraint tokens and preserves sibling entries"
 
 # 4. Invalid JSON input logs warning on stderr and fails open with [] (S-2)
 err_file="$TMP_DIR/err.log"

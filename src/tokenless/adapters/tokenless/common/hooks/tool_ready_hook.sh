@@ -219,10 +219,12 @@ normalize_deps() {
         if $m != null then
           {binary: $m.bn, version: $m.vc, package: $m.bn, manager: "auto"}
         else
-          {binary: ., package: ., manager: "auto"}
+          empty
         end
-      else
+      elif length > 0 then
         {binary: ., package: ., manager: "auto"}
+      else
+        empty
       end
     else
       .
