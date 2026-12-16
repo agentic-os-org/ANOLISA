@@ -46,7 +46,7 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.1`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.2`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
@@ -86,7 +86,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.1` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.2` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -176,11 +176,14 @@ fragment: `4111111111111111- 13812345678` masks the card and keeps the hyphen, a
 `4111111111111111  4000000000000002-` masks both cards; standalone
 `4111111111111111-` becomes `[REDACTED_CARD:1111]-`. Commas and newlines
 separate expressions; two card numbers joined only by spaces validate as independent
-fragments and are both masked. A space-grouped card must form the complete expression;
-it is not reassembled from fragments when joined to another whitespace-separated
-number, so `4111 1111 1111 1111 13812345678` leaves the grouped PAN unchanged
-while masking the phone. The same rule removes version/timestamp path false
-positives without exempting paths.
+fragments and are both masked. Version and timestamp paths receive the same checks.
+
+Rust V2 scanner 2.2.2 also checks space-grouped cards next to other numeric fields.
+At each field boundary it keeps the longest valid card spanning up to five groups.
+For example, `4111 1111 1111 1111 13800138000` becomes
+`[REDACTED_CARD:1111] 138****8000`. A neighboring order number stays intact unless
+it independently matches a detector. The retained Python V1 scanner still requires
+a space-grouped card to fill the entire numeric expression.
 
 This is a deliberately bounded format/network set, not an issued-card lookup. Formats
 outside it can be missed, and unrelated numeric identifiers can still satisfy every
