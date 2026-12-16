@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from hook_utils import (
     SHELL_TOOLS,
@@ -79,6 +80,110 @@ def pre_tool_input(data: dict) -> tuple[str, dict | None]:
     return data.get("tool_name", ""), None
 
 
+_TRAILING_EXIT_CODE_RE = re.compile(r"\n\[exit code: -?\d+\]\n?$")
+# Notice `OutputTruncator::truncate` appends when a tool result exceeds the
+# host's context budget.
+_ENGINE_TRUNCATION_RE = re.compile(
+    r"\n\n\[output truncated: \d+ bytes / \d+ lines → \d+ bytes\]$"
+)
+_STDERR_SECTION_SEP = "\n[stderr]\n"
+_STDERR_SECTION_HEAD = "[stderr]\n"
+# Status lines the shell formatters prepend when the capture is incomplete.
+# They say why the output is incomplete and must never be compressed.
+_PUBLIC_BANNERS = (
+    "command output exceeded the 32 MiB pipe limit; the session was killed\n",
+    "command output drain timed out; showing the collected head\n",
+)
+_SHELL_DRAIN_BANNER = "[command output drain timed out; showing the collected head]\n"
+_SHELL_TRUNCATION_BANNER_RE = re.compile(
+    r"\[shell (?:stdout and stderr|stdout|stderr) exceeded the \d+-byte limit;"
+    r" [^\n]*\]\n\n"
+)
+_SHELL_EXIT_CODE_LINE_RE = re.compile(r"\[exit code: -?\d+\]\n")
+
+
+def _peel_status_header(text: str) -> tuple[str, str]:
+    """Split the status lines ``format_shell_output`` prepends to the output."""
+    header = ""
+    body = text
+    if body.startswith(_SHELL_DRAIN_BANNER):
+        header += _SHELL_DRAIN_BANNER
+        body = body[len(_SHELL_DRAIN_BANNER) :]
+    truncated = _SHELL_TRUNCATION_BANNER_RE.match(body)
+    if truncated is not None:
+        header += truncated.group()
+        body = body[truncated.end() :]
+    if header:
+        exit_line = _SHELL_EXIT_CODE_LINE_RE.match(body)
+        if exit_line is not None:
+            header += exit_line.group()
+            body = body[exit_line.end() :]
+    return header, body
+
+
+def _unwrap_cosh_shell_text(text: str):
+    """Unwrap Cosh-NG shell framing around the primary stdout stream.
+
+    Returns ``(primary, recompose)`` or ``None`` when *text* has no shell
+    framing or nothing is left to compress. The framing is kept out of the
+    stream and restored verbatim by ``recompose``:
+
+    - the status lines ``format_public_command_output`` (``run_command``) and
+      ``format_shell_output`` (``shell``) prepend for an incomplete capture;
+    - the ``[stderr]`` section, which opens at the last ``\\n[stderr]\\n``
+      marker and may start a stderr-only ``shell`` body as ``[stderr]\\n``;
+    - the trailing ``\\n[exit code: N]\\n`` of ``run_command`` output;
+    - the ``[output truncated: ...]`` notice the host appends when a result
+      exceeds its context budget.
+
+    Stdout that prints a ``[stderr]`` marker line itself is split at the last
+    one: the primary stream ends early and the rest is kept verbatim in the
+    stderr position, so the text stays intact and only the compression
+    opportunity shrinks.
+    """
+    prefix = ""
+    body = text
+    for banner in _PUBLIC_BANNERS:
+        if body.startswith(banner):
+            prefix += banner
+            body = body[len(banner) :]
+    header, body = _peel_status_header(body)
+    prefix += header
+    suffix = ""
+    truncated = _ENGINE_TRUNCATION_RE.search(body)
+    if truncated is not None:
+        suffix = body[truncated.start() :]
+        body = body[: truncated.start()]
+    exit_match = _TRAILING_EXIT_CODE_RE.search(body)
+    if exit_match is not None:
+        suffix = body[exit_match.start() :] + suffix
+        body = body[: exit_match.start()]
+
+    if _STDERR_SECTION_SEP in body:
+        stdout_part, stderr_part = body.rsplit(_STDERR_SECTION_SEP, 1)
+        if stdout_part:
+            return (
+                stdout_part,
+                lambda compressed: (
+                    f"{prefix}{compressed}{_STDERR_SECTION_SEP}{stderr_part}{suffix}"
+                ),
+            )
+        if stderr_part:
+            return (
+                stderr_part,
+                lambda compressed: f"{prefix}{_STDERR_SECTION_SEP}{compressed}{suffix}",
+            )
+    elif body.startswith(_STDERR_SECTION_HEAD) and body != _STDERR_SECTION_HEAD:
+        stderr_part = body[len(_STDERR_SECTION_HEAD) :]
+        return (
+            stderr_part,
+            lambda compressed: f"{prefix}{_STDERR_SECTION_HEAD}{compressed}{suffix}",
+        )
+    if body and (prefix or suffix):
+        return body, lambda compressed: f"{prefix}{compressed}{suffix}"
+    return None
+
+
 def pre_tool_output(arguments: dict) -> dict:
     return {
         "hookSpecificOutput": {
@@ -120,15 +225,21 @@ def response(data: dict) -> ToolResult:
             value = wrapper["llmContent"]
     if isinstance(value, str) and is_skill_file(value):
         skip()
-    envelope = value
+    original_value = value
+    recompose = None
     if tool in SHELL_TOOLS and isinstance(value, str):
+        framed = _unwrap_cosh_shell_text(value)
+        if framed is not None:
+            value, recompose = framed
+    envelope = value
+    if tool in SHELL_TOOLS and isinstance(value, str) and recompose is None:
         parsed = try_parse_json(value)
         if isinstance(parsed, dict):
             envelope = parsed
     # Keep the legacy structured result route; current llmContent is text.
     minimum = 2000 if isinstance(value, dict) else 200
     field = None
-    if tool in SHELL_TOOLS:
+    if tool in SHELL_TOOLS and recompose is None:
         if (
             tool == "Bash"
             and isinstance(envelope, dict)
@@ -151,7 +262,7 @@ def response(data: dict) -> ToolResult:
         data.get("status", ""),
         data.get("is_error") is True
         or (isinstance(raw, dict) and raw.get("isError") is True),
-        process_result(value) if tool in SHELL_TOOLS else None,
+        process_result(original_value) if tool in SHELL_TOOLS else None,
     )
     return ToolResult(
         value,
@@ -162,11 +273,16 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         True,
+        recompose=recompose,
     )
 
 
 def response_output(data: dict, result: ToolResult, output: str, message: str) -> dict:
-    updated = result.replacement(output)
+    updated = (
+        result.recompose(output)
+        if result.recompose is not None
+        else result.replacement(output)
+    )
     # The host only consumes string replacements, including shell JSON.
     if not isinstance(updated, str):
         updated = json.dumps(updated, separators=(",", ":"), ensure_ascii=False)

@@ -216,6 +216,44 @@ function commandFailed(value) {
     || value.ok === false
 }
 
+/** Match the host bash tool's `renderResult` framing for dual-stream output.
+ *
+ * Stdout comes first, then a marked stderr section behind a single newline,
+ * which stdout usually already ends with. Status markers such as
+ * `[exit code: N]` follow and are not part of this frame.
+ */
+function renderShellStreams(stdout, stderr) {
+  let body = stdout
+  if (stderr.length > 0) {
+    if (body.length > 0 && !body.endsWith('\n')) body += '\n'
+    body += `[stderr]\n${stderr}`
+  }
+  return body
+}
+
+/** Return foreground shell streams when the rendered text carries their framing.
+ *
+ * Only a non-empty, non-truncated stdout beside a non-empty stderr is split, and
+ * only when the host text starts with the frame rebuilt from the streams. The
+ * truncation notice of a truncated stdout sits inside that text, so it is never
+ * split. Anything else the host rendered, such as another framing or a
+ * placeholder, keeps the rendered-text path so no host output is dropped.
+ */
+function structuredShellStreams(value, rendered) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (value.kind !== 'foreground') return undefined
+  const stdout = value.stdout
+  const stderr = value.stderr
+  if (!stdout || typeof stdout !== 'object' || Array.isArray(stdout)
+    // A truncated stdout keeps its notice; never offer it without that notice.
+    || typeof stdout.text !== 'string' || stdout.truncated === true) return undefined
+  if (!stderr || typeof stderr !== 'object' || Array.isArray(stderr)
+    || typeof stderr.text !== 'string' || stderr.text.length === 0) return undefined
+  if (stdout.text.length === 0) return undefined
+  if (!rendered.startsWith(renderShellStreams(stdout.text, stderr.text))) return undefined
+  return { stdout: stdout.text, stderr: stderr.text }
+}
+
 /** Extract the failure payload while leaving diagnostic classification to Core. */
 function failureText(result, value) {
   const parts = []
@@ -504,7 +542,12 @@ export function apply(ctx, config = {}) {
     if (status === 'success') {
       if (!compressionEnabled || exec.parent !== undefined) return decision
       const effectiveContent = decision.content ?? result.content
-      const content = singleText(effectiveContent)
+      const rendered = singleText(effectiveContent)
+      const streams = decision.content === undefined && isCommand
+        && rendered !== undefined
+        ? structuredShellStreams(effectiveValue, rendered)
+        : undefined
+      const content = streams ? streams.stdout : rendered
       if (content === undefined) return decision
       const retrieveResult = isTokenlessRetrieveCommand(exec.name, exec.arguments)
       const request = postToolRequest(
@@ -524,6 +567,19 @@ export function apply(ctx, config = {}) {
       const response = await runOperation(request, exec, config)
       if (response?.disposition !== 'applied' || typeof response.output !== 'string') {
         return decision
+      }
+      if (streams) {
+        // Keep whatever the host rendered after the streams, such as its
+        // trailing exit-code line, and only shrink relative to that text.
+        const hostTail = rendered.slice(
+          renderShellStreams(streams.stdout, streams.stderr).length,
+        )
+        const updated = renderShellStreams(response.output, streams.stderr) + hostTail
+        if (updated.length >= rendered.length) return decision
+        return {
+          ...decision,
+          content: [{ type: 'text', text: updated }],
+        }
       }
       return {
         ...decision,

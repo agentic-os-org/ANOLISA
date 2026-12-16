@@ -1690,6 +1690,38 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertIsInstance(updated, dict, "Qoder must retain the structured tool result")
         self.assertEqual(updated, self._bash_envelope(log[:40], ""))
 
+    def test_claude_bash_empty_stderr_uses_stdout_slot_below_old_threshold(self) -> None:
+        binary = _create_mock_tokenless(self.tmpdir, "no-savings")
+        for length in (5, 50, 199):
+            with self.subTest(length=length):
+                stdout = "x" * length
+                envelope = self._bash_envelope(stdout, "")
+                result = _run_hook(
+                    {"tool_name": "Bash", "tool_response": envelope},
+                    agent_id="claude-code",
+                    mock_tokenless_path=binary,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertEqual(result, {})
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    request = json.load(captured)
+                self.assertEqual(request["content"], stdout)
+                self.assertTrue(request["capabilities"]["replace_with_text"])
+
+        # A separate stderr keeps the dominant-field route: the slot is taken
+        # unconditionally only when the host merged both streams.
+        envelope = self._bash_envelope("x" * 50, "warning: unused variable")
+        result = _run_hook(
+            {"tool_name": "Bash", "tool_response": envelope},
+            agent_id="claude-code",
+            mock_tokenless_path=binary,
+            isolated_home=self.isolated_home,
+        )
+        self.assertEqual(result, {})
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            request = json.load(captured)
+        self.assertEqual(json.loads(request["content"]), envelope)
+
     def test_qoder_uses_stdout_text_slot_even_below_compression_threshold(self) -> None:
         binary = _create_mock_tokenless(self.tmpdir, "no-savings")
         for length in (0, 199, 200):

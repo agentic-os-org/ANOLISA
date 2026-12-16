@@ -14,6 +14,9 @@ the unified-entry architecture (roadmap §5.4):
   envelope — and the replacement is delivered through
   ``hookSpecificOutput.updatedToolResponse``, the key Cosh-NG's
   ``pick_updated_tool_response`` reads.
+- PostToolUse shell framing: the status lines of an incomplete capture, the
+  ``[stderr]`` section, exit-status lines and the host's output-truncation
+  notice stay out of the stream sent to Core and come back verbatim.
 - Unknown/unsupported Cosh-NG versions fail open (compression disabled) so
   hosts that cannot replace the response never receive a duplicate payload.
 - Attribution-only paths emit exactly one JSON document.
@@ -57,6 +60,8 @@ _HOOKS_DIR = (
 sys.path.insert(0, str(_HOOKS_DIR))
 sys.path.insert(0, str(_HOOKS_DIR.parent.parent))
 import hook_dispatch
+import result_utils
+
 cosh_adapter = hook_dispatch.load_adapter("cosh-ng")
 
 
@@ -66,6 +71,26 @@ REWRITE_HOOK = _HOOKS_DIR / "rewrite_hook.py"
 # owns the PreTool rewrite decision, so the hook is exercised against the
 # same mock `tokenless` the contract goldens use.
 MOCK_TOKENLESS = Path(__file__).resolve().parent / "contract" / "mock_tokenless.py"
+
+# Status lines of the Cosh-NG ``shell`` tool (``format_shell_output``) and the
+# notice of ``OutputTruncator::truncate``, as cosh-core emits them.
+_SHELL_TRUNCATION_NOTICE = (
+    "the process group was killed and only the beginning of the output is "
+    "shown. Rerun the command with a narrower filter (for example "
+    "`... | tail -c 20000`) or redirect output to a file and read it in "
+    "chunks."
+)
+
+
+def _shell_truncation_banner(pipes: str) -> str:
+    return f"[{pipes} exceeded the 33554432-byte limit; {_SHELL_TRUNCATION_NOTICE}]\n\n"
+
+
+_SHELL_STDOUT_BANNER = _shell_truncation_banner("shell stdout")
+_SHELL_DRAIN_BANNER = "[command output drain timed out; showing the collected head]\n"
+_PIPE_BANNER = "command output exceeded the 32 MiB pipe limit; the session was killed\n"
+_PUBLIC_DRAIN_BANNER = "command output drain timed out; showing the collected head\n"
+_ENGINE_NOTICE = "\n\n[output truncated: 30272 bytes / 4 lines → 25000 bytes]"
 
 
 def _write_exec(path: Path, content: str) -> None:
@@ -357,6 +382,99 @@ class TestCoshNGAgentAttribution(CoshNGEnvTestCase):
         self.assertEqual(hook_dispatch.resolve_agent_id(), "unknown")
 
 
+class TestCoshNGShellFraming(CoshNGEnvTestCase):
+    """Cosh-NG shell framing is detached from the stream sent to Core.
+
+    The texts are what cosh-core hands a PostToolUse hook: ``shell`` output
+    from ``format_shell_output`` and ``run_command`` output from
+    ``format_public_command_output``, each cut by ``OutputTruncator::truncate``
+    once it exceeds the context budget. For every shape the stream sent to
+    Core must carry no status line, and recomposing it must rebuild the host
+    text byte for byte.
+    """
+
+    def _unwrap(self, text: str, tool_name: str = "shell"):
+        """Return ``(stream sent to Core, recompose)`` for a shell result."""
+        os.environ["COSH_NG_VERSION"] = "0.21.0"
+        result = cosh_adapter.response(
+            {"tool_name": tool_name, "tool_response": {"llmContent": text}}
+        )
+        content, _, _ = result_utils.post_tool_payload_fields(result)
+        return content, result.recompose
+
+    def test_shell_framing_round_trips_and_stays_out_of_the_stream(self):
+        """Framing is restored byte for byte and never reaches Core."""
+        out = "o" * 500 + "\n"
+        err = "e" * 300
+        head = "h" * 500
+        cut = _ENGINE_NOTICE
+        killed = "[exit code: 137]\n"
+        exited = "[exit code: 0]\n"
+        framed = f"{out}\n[stderr]\n{err}"
+        stdout_banner = f"{_SHELL_STDOUT_BANNER}{killed}"
+        stderr_banner = _shell_truncation_banner("shell stderr")
+        both_banner = _shell_truncation_banner("shell stdout and stderr")
+        cases = (
+            ("stdout and stderr", "shell", framed, out),
+            ("stderr only", "shell", f"[stderr]\n{err}", err),
+            ("budget cut", "shell", f"{head}{cut}", head),
+            ("budget cut inside stderr", "shell", f"{framed}{cut}", out),
+            ("truncated stdout", "shell", f"{stdout_banner}{head}{cut}", head),
+            (
+                "truncated stderr",
+                "shell",
+                f"{stderr_banner}{killed}\n[stderr]\n{err}",
+                err,
+            ),
+            ("drained", "shell", f"{_SHELL_DRAIN_BANNER}{exited}{head}", head),
+            (
+                "drained and truncated",
+                "shell",
+                f"{_SHELL_DRAIN_BANNER}{both_banner}{exited}{framed}",
+                out,
+            ),
+            (
+                "run_command",
+                "Bash",
+                f"{_PIPE_BANNER}{framed}\n[exit code: 0]\n",
+                out,
+            ),
+            ("run_command budget cut", "Bash", f"{_PIPE_BANNER}{head}{cut}", head),
+        )
+        for label, tool_name, text, stream in cases:
+            with self.subTest(shape=label):
+                content, recompose = self._unwrap(text, tool_name)
+                self.assertEqual(content, stream)
+                for framing in (
+                    "[stderr]",
+                    "[exit code",
+                    "exceeded the",
+                    "drain timed out",
+                    "[output truncated",
+                ):
+                    self.assertNotIn(framing, content)
+                start = text.index(stream)
+                self.assertEqual(recompose(content), text)
+                self.assertEqual(
+                    recompose("<C>"),
+                    f"{text[:start]}<C>{text[start + len(stream) :]}",
+                )
+
+    def test_unframed_shell_text_is_sent_whole(self):
+        """Text without shell framing keeps the plain-text route."""
+        for text in (
+            "x" * 500,
+            "x" * 500 + "\n[stderr]",
+            "(exit code: 1)",
+            # An exit-status line is framing only behind a status banner.
+            "[exit code: 0]\n" + "x" * 500,
+        ):
+            with self.subTest(text=text[-12:]):
+                content, recompose = self._unwrap(text)
+                self.assertEqual(content, text)
+                self.assertIsNone(recompose)
+
+
 class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
     """Integration tests for compress_response_hook.py under Cosh-NG.
 
@@ -493,6 +611,171 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         specific = out.get("hookSpecificOutput", {})
         self.assertIn("updatedToolResponse", specific)
         self.assertEqual(specific["updatedToolResponse"], "x" * 20)
+
+    def test_cosh_ng_framed_shell_text_preserves_stderr_and_exit_code(self):
+        """Real shell framing is detached before Core and re-attached after."""
+        stdout = "x" * 500
+        stderr = "warning: skipped 2 entries"
+        framed = f"{stdout}\n[stderr]\n{stderr}\n[exit code: 0]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash completed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"{stdout[:20]}\n[stderr]\n{stderr}\n[exit code: 0]\n",
+        )
+
+    def test_cosh_ng_framed_shell_text_preserves_exit_code_without_stderr(self):
+        """Trailing exit code framing survives primary-stream compression."""
+        stdout = "y" * 500
+        framed = f"{stdout}\n[exit code: 0]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash completed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"{stdout[:20]}\n[exit code: 0]\n",
+        )
+
+    def test_cosh_ng_framed_stderr_only_text_is_compressed_and_reframed(self):
+        """A framed stderr-only shell result keeps its leading section marker."""
+        stderr = "warning: " + "z" * 500
+        framed = f"\n[stderr]\n{stderr}\n[exit code: 1]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash failed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"\n[stderr]\n{stderr[:20]}\n[exit code: 1]\n",
+        )
+
+    def test_cosh_ng_capture_banner_is_kept_out_of_the_compressed_stream(self):
+        """A capture status banner is framing and never reaches Core."""
+        stdout = "x" * 500
+        stderr = "warning: " + "z" * 500
+        ok = "\n[exit code: 0]\n"
+        failed = "\n[exit code: 1]\n"
+        shapes = (
+            ("stdout only", f"{stdout}\n{ok}", f"{stdout}\n"),
+            ("stdout and stderr", f"{stdout}\n[stderr]\n{stderr}{ok}", stdout),
+            ("stderr only", f"\n[stderr]\n{stderr}{failed}", stderr),
+            ("leading stderr marker", f"[stderr]\n{stderr}{failed}", stderr),
+        )
+        for banner in (_PIPE_BANNER, _PUBLIC_DRAIN_BANNER):
+            for label, framed, stream in shapes:
+                with self.subTest(banner=banner.split(";")[0], shape=label):
+                    stdin_data = {
+                        "tool_name": "Bash",
+                        "tool_response": {
+                            "llmContent": f"{banner}{framed}",
+                            "returnDisplay": "Bash completed",
+                        },
+                    }
+                    out = self._run_hook(
+                        stdin_data,
+                        env_overrides={"COSH_NG_VERSION": "0.6.0"},
+                    )
+                    specific = out.get("hookSpecificOutput", {})
+                    # Only the stream was shortened; the banner and the other
+                    # framing came back unchanged.
+                    self.assertEqual(
+                        specific.get("updatedToolResponse"),
+                        f"{banner}{framed.replace(stream, stream[:20], 1)}",
+                    )
+
+    def test_cosh_ng_stderr_marker_inside_stdout_splits_at_the_last_one(self):
+        """The last ``[stderr]`` marker opens the stderr section, even in stdout.
+
+        Stdout that prints the marker itself is cut at its last occurrence:
+        everything before it is the primary stream and the remainder travels
+        verbatim in the stderr position, so the text survives with only the
+        compression opportunity reduced.
+        """
+        head = "y" * 500
+        framed = f"{head}\n[stderr]\nfirst\n[stderr]\nsecond\n[exit code: 0]\n"
+        stdin_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "Bash completed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.6.0"},
+        )
+        specific = out.get("hookSpecificOutput", {})
+        self.assertEqual(
+            specific.get("updatedToolResponse"),
+            f"{head[:20]}\n[stderr]\nsecond\n[exit code: 0]\n",
+        )
+
+    def test_cosh_ng_shell_status_lines_and_budget_notice_stay_verbatim(self):
+        """The ``shell`` tool's framing comes back unchanged around the stream.
+
+        ``format_shell_output`` prepends bracketed status lines for an
+        incomplete capture, and ``OutputTruncator::truncate`` appends its
+        notice once a result exceeds the context budget.
+        """
+        head = "h" * 500
+        warning = "w" * 300
+        truncated = f"{_SHELL_STDOUT_BANNER}[exit code: 137]\n"
+        cases = (
+            ("stdout and stderr", f"{head}\n[stderr]\n{warning}", head),
+            (
+                "newline-terminated stdout",
+                f"{head}\n\n[stderr]\n{warning}\n",
+                f"{head}\n",
+            ),
+            ("stderr only", f"[stderr]\n{warning}", warning),
+            ("budget cut", f"{head}{_ENGINE_NOTICE}", head),
+            ("truncated capture", f"{truncated}{head}{_ENGINE_NOTICE}", head),
+        )
+        for label, framed, stream in cases:
+            with self.subTest(shape=label):
+                stdin_data = {
+                    "tool_name": "shell",
+                    "tool_response": {
+                        "llmContent": framed,
+                        "returnDisplay": "shell",
+                    },
+                }
+                out = self._run_hook(
+                    stdin_data,
+                    env_overrides={"COSH_NG_VERSION": "0.21.0"},
+                )
+                specific = out.get("hookSpecificOutput", {})
+                self.assertEqual(
+                    specific.get("updatedToolResponse"),
+                    framed.replace(stream, stream[:20], 1),
+                )
 
     def test_cosh_ng_wrapped_string_response(self):
         """A JSON-string wrapper is unwrapped; only llmContent is compressed."""

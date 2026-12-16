@@ -239,6 +239,168 @@ assert.deepEqual(requests(), [{
   },
 }])
 
+// The host bash tool renders a finished run as stdout, then a marked stderr
+// section behind a single newline, then status markers such as an exit code.
+function renderResult(stdout, stderr, markers = []) {
+  let body = stdout
+  if (stderr.length > 0) {
+    if (body.length > 0 && !body.endsWith('\n')) body += '\n'
+    body += `[stderr]\n${stderr}`
+  }
+  if (markers.length === 0) return body
+  if (!body.endsWith('\n')) body += '\n'
+  return body + markers.join('\n')
+}
+
+// Successful foreground shell output with non-empty stderr compresses only
+// stdout and re-renders the framing when that shrinks output. Stdout usually
+// ends with a newline, so no extra one separates the sections.
+const shellSuccessExec = { ...exec, name: 'Bash', arguments: { command: 'cargo test' } }
+const shellStdout = 'compiler output line\n'.repeat(40)
+const shellStderr = 'warning: unused variable\n'
+const shellValue = (stdout = shellStdout) => ({
+  kind: 'foreground',
+  exitCode: 0,
+  signal: null,
+  timedOut: false,
+  stdout: { text: stdout, truncated: false },
+  stderr: { text: shellStderr, truncated: false },
+})
+const compressedStreams = `{"ok":true}\n[stderr]\n${shellStderr}`
+clearRequests()
+const shellApplied = await listener(
+  shellSuccessExec,
+  success(renderResult(shellStdout, shellStderr), shellValue()),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(shellApplied.content, [{
+  type: 'text',
+  text: compressedStreams,
+}])
+let shellRequest = requests()[0].request
+assert.equal(shellRequest.input.content, shellStdout)
+assert.equal(shellRequest.input.status, 'success')
+assert.equal(shellRequest.input.content_origin, 'command_output')
+assert.equal(shellRequest.input.capabilities.replace_output, true)
+assert.equal(shellRequest.input.capabilities.replace_with_text, true)
+assert.equal(shellRequest.input.result_kind, 'tool')
+
+// Stdout that does not end with a newline gets the separating newline.
+const unterminatedStdout = 'compiler output without final newline'
+clearRequests()
+const unterminatedApplied = await listener(
+  shellSuccessExec,
+  success(renderResult(unterminatedStdout, shellStderr), shellValue(unterminatedStdout)),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(unterminatedApplied.content, [{
+  type: 'text',
+  text: compressedStreams,
+}])
+assert.equal(requests()[0].request.input.content, unterminatedStdout)
+
+// Status markers the host appends after the streams survive the re-render.
+for (const markers of [['[exit code: 1]'], ['[timed out after 5000ms]', '[exit code: 1]']]) {
+  clearRequests()
+  const markedApplied = await listener(
+    shellSuccessExec,
+    success(renderResult(shellStdout, shellStderr, markers), shellValue()),
+    async () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(markedApplied.content, [{
+    type: 'text',
+    text: renderResult('{"ok":true}', shellStderr, markers),
+  }])
+  assert.equal(requests()[0].request.input.content, shellStdout)
+}
+
+// When re-rendering would not shrink the result, keep the original decision.
+const shortStdout = 'hi'
+const shortDecision = { kind: 'accept' }
+clearRequests()
+assert.strictEqual(await listener(
+  shellSuccessExec,
+  success(renderResult(shortStdout, shellStderr), shellValue(shortStdout)),
+  async () => shortDecision,
+), shortDecision)
+assert.equal(requests()[0].request.input.content, shortStdout)
+
+// A truncated stdout carries its truncation notice inside the rendered text,
+// so the result keeps the rendered-content path instead of rewriting it.
+clearRequests()
+const truncApplied = await listener(
+  shellSuccessExec,
+  success(renderResult(`${shellStdout}[output truncated; full output: (unavailable)]`, shellStderr), {
+    ...shellValue(),
+    stdout: { text: shellStdout, truncated: true },
+  }),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(truncApplied.content, [{ type: 'text', text: '{"ok":true}' }])
+assert.equal(
+  requests()[0].request.input.content,
+  renderResult(`${shellStdout}[output truncated; full output: (unavailable)]`, shellStderr),
+)
+
+// A truncated stderr keeps its truncation notice verbatim in the host tail
+// while the complete stdout is compressed.
+const noticedStderr = `${shellStderr}[output truncated; full output: (unavailable)]`
+clearRequests()
+const noticedApplied = await listener(
+  shellSuccessExec,
+  success(renderResult(shellStdout, noticedStderr), {
+    ...shellValue(),
+    stderr: { text: shellStderr, truncated: true },
+  }),
+  async () => ({ kind: 'accept' }),
+)
+assert.deepEqual(noticedApplied.content, [{
+  type: 'text',
+  text: renderResult('{"ok":true}', noticedStderr),
+}])
+assert.equal(requests()[0].request.input.content, shellStdout)
+
+// Rendered text that is not the stream frame keeps the rendered path, so
+// nothing the host wrote is discarded: empty stdout, text that does not
+// start with the frame, or a frame placed behind other host text.
+const emptyStdout = {
+  ...shellValue(),
+  stdout: { text: '', truncated: false },
+}
+for (const [rendered, value] of [
+  [renderResult('', shellStderr), emptyStdout],
+  [`${shellStdout}${shellStderr}`, shellValue()],
+  [`stdout:\n${shellStdout}stderr:\n${shellStderr}`, shellValue()],
+  [`prefix\n${renderResult(shellStdout, shellStderr)}`, shellValue()],
+]) {
+  clearRequests()
+  const renderedApplied = await listener(
+    shellSuccessExec,
+    success(rendered, value),
+    async () => ({ kind: 'accept' }),
+  )
+  assert.deepEqual(renderedApplied.content, [{ type: 'text', text: '{"ok":true}' }])
+  assert.equal(requests()[0].request.input.content, rendered)
+}
+
+// A projection replaced by a later waterfall listener is sent as rendered
+// text: the adapter does not rebuild it from the structured streams.
+clearRequests()
+const replacedProjection = {
+  kind: 'accept',
+  content: [{ type: 'text', text: renderResult(shellStdout, shellStderr) }],
+}
+const replacedApplied = await listener(
+  shellSuccessExec,
+  success(renderResult(shellStdout, shellStderr), shellValue()),
+  async () => replacedProjection,
+)
+assert.deepEqual(replacedApplied.content, [{ type: 'text', text: '{"ok":true}' }])
+assert.equal(
+  requests()[0].request.input.content,
+  renderResult(shellStdout, shellStderr),
+)
+
 // A CLI found only through an absolute plugin path cannot support the bare
 // command emitted by a Marker.
 const isolatedPath = join(tmp, 'isolated-path')
