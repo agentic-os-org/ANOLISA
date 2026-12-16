@@ -4,14 +4,27 @@
 //! matching rule wins; if no rule matches, `policy.default` is used.
 //! See `docs/audit-design.md` §4.
 
-use cosh_types::audit::{Action, ActionSubsystem, ArgMatch, Decision, Match, StringMatch};
+use cosh_types::audit::{Action, ActionSubsystem, ArgMatch, Decision, Match, Outcome, StringMatch};
 
+use super::builtin::BuiltinPreset;
 use super::glob::glob_match;
-use super::policy::LoadedPolicy;
+use super::policy::{LoadedPolicy, PolicySource};
+use super::readonly_guard::has_write_capability;
 
 pub fn evaluate(action: &Action, loaded: &LoadedPolicy) -> Decision {
+    let mut read_only_allow_vetoed = false;
     for rule in &loaded.policy.rules {
         if rule_matches(action, &rule.matches) {
+            if rule.outcome == Outcome::Allow
+                && matches!(
+                    &loaded.source,
+                    PolicySource::Builtin(BuiltinPreset::Balanced | BuiltinPreset::Strict)
+                )
+                && has_write_capability(action)
+            {
+                read_only_allow_vetoed = true;
+                continue;
+            }
             return Decision {
                 outcome: rule.outcome,
                 reason: rule
@@ -25,7 +38,11 @@ pub fn evaluate(action: &Action, loaded: &LoadedPolicy) -> Decision {
     }
     Decision {
         outcome: loaded.policy.default,
-        reason: format!("no rule matched, default = {:?}", loaded.policy.default),
+        reason: if read_only_allow_vetoed {
+            "write-capable arguments are not eligible for built-in read-only auto-allow".to_string()
+        } else {
+            format!("no rule matched, default = {:?}", loaded.policy.default)
+        },
         matched_rule: None,
         policy_version: loaded.policy_version.clone(),
     }
@@ -144,7 +161,6 @@ mod tests {
     use super::*;
     use crate::audit::action::parse_action_string;
     use crate::audit::builtin;
-    use cosh_types::audit::{ActionSubsystem, Outcome};
 
     fn balanced() -> LoadedPolicy {
         builtin::balanced()
@@ -178,6 +194,292 @@ mod tests {
         ] {
             assert_outcome(cmd, Outcome::Allow);
         }
+    }
+
+    #[test]
+    fn balanced_requires_approval_for_issue_13414_write_commands() {
+        use crate::audit::action::ParseError;
+
+        for cmd in [
+            "ip link set eth0 down",
+            "date -s 2020-01-01",
+            "journalctl --vacuum-time=1s",
+            "rg --pre id foo",
+            "uniq /etc/hosts /tmp/out",
+        ] {
+            let decision = evaluate_str(cmd);
+            assert_eq!(decision.outcome, Outcome::RequireApproval, "{cmd}");
+            assert_eq!(decision.matched_rule, None, "{cmd}");
+            assert!(
+                decision.reason.contains("write-capable arguments"),
+                "unexpected reason for {cmd:?}: {}",
+                decision.reason
+            );
+        }
+
+        // Control-byte and unspaced shell-meta forms fail closed at parse time.
+        assert_eq!(
+            parse_action_string("date\n-s 2020-01-01"),
+            Err(ParseError::ContainsControlByte)
+        );
+        assert_eq!(
+            parse_action_string("uniq /etc/hosts>/tmp/out"),
+            Err(ParseError::ContainsShellMeta('>'))
+        );
+        assert_eq!(
+            parse_action_string("rg --pre id foo;id"),
+            Err(ParseError::ContainsShellMeta(';'))
+        );
+    }
+
+    #[test]
+    fn balanced_keeps_issue_13414_readonly_controls_auto_allowed() {
+        for cmd in [
+            "ip addr show",
+            "date",
+            "journalctl -n 1",
+            "rg foo",
+            "uniq /etc/hosts",
+        ] {
+            let decision = evaluate_str(cmd);
+            assert_eq!(decision.outcome, Outcome::Allow, "{cmd}");
+            assert_eq!(
+                decision.matched_rule.as_deref(),
+                Some("shell-allow-readonly-singletons"),
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn balanced_rejects_all_date_clock_setting_forms() {
+        for cmd in [
+            "date --set 2020-01-01",
+            "date --set=2020-01-01",
+            "date --s 2020-01-01",
+            "date --se=2020-01-01",
+            "date -s2020-01-01",
+            "date -us2020-01-01",
+            "date -t0",
+            "date 010101012020",
+            "date -u 010101012020",
+            "date -- 010101012020",
+            "date\t-s\t2020-01-01",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "date -u",
+            "date +%Y-%m-%d",
+            "date -d tomorrow",
+            "date -dtomorrow",
+            "date --date=tomorrow",
+            "date --rfc-3339 seconds",
+            "date -R",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_only_auto_allows_proven_ip_reads() {
+        for cmd in [
+            "ip link set eth0 up",
+            "ip -force link set eth0 down",
+            "ip -4 link set eth0 down",
+            "ip addr add 192.0.2.1/24 dev lo",
+            "ip addr del 192.0.2.1/24 dev lo",
+            "ip route add 192.0.2.0/24 via 192.0.2.1",
+            "ip route del default",
+            "ip netns exec test id",
+            "ip -b /tmp/ip-commands",
+            "ip -batch /tmp/ip-commands",
+            "ip l s eth0 down",
+            "ip\tlink\tset\teth0\tdown",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "ip addr",
+            "ip link show",
+            "ip -br link show",
+            "ip -4 addr show",
+            "ip -c=never addr show",
+            "ip route list",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_rejects_journal_maintenance_and_vacuum_variants() {
+        for cmd in [
+            "journalctl --vacuum-time=1s",
+            "journalctl --vacuum-time 1s",
+            "journalctl --vacuum-t=1s",
+            "journalctl --vacuum-size=1M",
+            "journalctl --vacuum-files 1",
+            "journalctl --rotate",
+            "journalctl --rot",
+            "journalctl --flush",
+            "journalctl --fl",
+            "journalctl --sync",
+            "journalctl --syn",
+            "journalctl --relinquish-var",
+            "journalctl --smart-relinquish-var",
+            "journalctl --update-catalog",
+            "journalctl --setup-keys",
+            "journalctl --cursor-file=/tmp/cursor",
+            "journalctl --cursor-file /tmp/cursor",
+            "journalctl\t--vacuum-time=1s",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "journalctl -n 1",
+            "journalctl --verify",
+            "journalctl --no-pager -u ssh",
+            "journalctl --since today --until now",
+            "journalctl --system --cursor=s=123",
+            "journalctl -- --vacuum-time=1s",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_rejects_rg_external_process_options_only_before_separator() {
+        for cmd in [
+            "rg --pre id foo",
+            "rg --pre=id foo",
+            "rg -n --pre id foo",
+            "rg foo --pre id",
+            "rg --pre-glob *.zip foo",
+            "rg --pre-glob=*.zip foo",
+            "rg --hostname-bin id foo",
+            "rg --hostname-bin=id foo",
+            "rg\t--pre\tid\tfoo",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in ["rg foo", "rg --pretty foo", "rg -- --pre"] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_rejects_uniq_output_operand_across_option_spellings() {
+        for cmd in [
+            "uniq /etc/hosts /tmp/out",
+            "uniq -c /etc/hosts /tmp/out",
+            "uniq -f 1 /etc/hosts /tmp/out",
+            "uniq -f1 /etc/hosts /tmp/out",
+            "uniq -cf 1 /etc/hosts /tmp/out",
+            "uniq -cf5 /etc/hosts /tmp/out",
+            "uniq --skip-fields 1 /etc/hosts /tmp/out",
+            "uniq --check-chars=4 /etc/hosts /tmp/out",
+            "uniq -- /etc/hosts /tmp/out",
+            "uniq - /tmp/out",
+            "uniq /etc/hosts -c /tmp/out",
+            "uniq\t/etc/hosts\t/tmp/out",
+        ] {
+            assert_outcome(cmd, Outcome::RequireApproval);
+        }
+        for cmd in [
+            "uniq /etc/hosts",
+            "uniq -c /etc/hosts",
+            "uniq -f 1 /etc/hosts",
+            "uniq -cf 1 /etc/hosts",
+            "uniq -cf5 /etc/hosts",
+            "uniq --skip-chars 2 /etc/hosts",
+            "uniq -w 4 /etc/hosts",
+            "uniq -- /etc/hosts",
+            "uniq -",
+        ] {
+            assert_outcome(cmd, Outcome::Allow);
+        }
+    }
+
+    #[test]
+    fn balanced_guards_structured_actions_with_target_and_arg_values() {
+        let balanced = balanced();
+        for action in [
+            Action {
+                subsystem: ActionSubsystem::Shell,
+                operation: "date".to_string(),
+                target: Some("-s".to_string()),
+                args: vec![],
+                raw: None,
+            },
+            Action {
+                subsystem: ActionSubsystem::Shell,
+                operation: "uniq".to_string(),
+                target: Some("/etc/hosts".to_string()),
+                args: vec![("/tmp/out".to_string(), String::new())],
+                raw: None,
+            },
+            Action {
+                subsystem: ActionSubsystem::Shell,
+                operation: "uniq".to_string(),
+                target: None,
+                args: vec![("/etc/hosts".to_string(), "/tmp/out".to_string())],
+                raw: None,
+            },
+            Action {
+                subsystem: ActionSubsystem::Shell,
+                operation: "ip".to_string(),
+                target: Some("link".to_string()),
+                args: vec![("set".to_string(), "eth0".to_string())],
+                raw: None,
+            },
+        ] {
+            assert_eq!(
+                evaluate(&action, &balanced).outcome,
+                Outcome::RequireApproval,
+                "structured action {action:?} must require approval"
+            );
+        }
+    }
+
+    #[test]
+    fn write_capability_guard_preserves_non_default_policy_semantics() {
+        let strict = builtin::strict();
+        for cmd in [
+            "ip link set eth0 down",
+            "date -s 2020-01-01",
+            "journalctl --vacuum-time=1s",
+            "rg --pre id foo",
+            "uniq /etc/hosts /tmp/out",
+        ] {
+            let action = parse_action_string(cmd).expect("test input must parse");
+            assert_eq!(evaluate(&action, &strict).outcome, Outcome::Deny, "{cmd}");
+            assert_eq!(
+                evaluate(&action, &builtin::permissive()).outcome,
+                Outcome::Allow,
+                "permissive must remain permissive for {cmd}"
+            );
+        }
+
+        // An explicitly configured user Allow is not silently overridden by a
+        // guard reserved for the built-in read-only presets.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("audit.toml");
+        std::fs::write(
+            &path,
+            r#"
+                version = "v1-custom"
+                default = "Deny"
+                [[rules]]
+                name = "custom-date-allow"
+                outcome = "Allow"
+                matches.subsystem = "shell"
+                matches.operation = "date"
+            "#,
+        )
+        .unwrap();
+        let custom = LoadedPolicy::from_user_file(&path).unwrap();
+        let action = parse_action_string("date -s 2020-01-01").unwrap();
+        assert_eq!(evaluate(&action, &custom).outcome, Outcome::Allow);
     }
 
     #[test]

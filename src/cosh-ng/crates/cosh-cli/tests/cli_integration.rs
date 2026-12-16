@@ -1072,6 +1072,56 @@ fn test_audit_policy_explain_returns_match_decision() {
 }
 
 #[test]
+fn test_audit_policy_explain_requires_approval_for_write_capable_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    for cmd in [
+        "ip link set eth0 down",
+        "date -s 2020-01-01",
+        "journalctl --vacuum-time=1s",
+        "rg --pre id foo",
+        "uniq /etc/hosts /tmp/out",
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "policy", "explain", cmd])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["decision"]["outcome"], "RequireApproval",
+            "expected RequireApproval for {cmd:?}"
+        );
+        assert!(
+            json["data"]["decision"].get("matched_rule").is_none(),
+            "expected no Allow matched_rule for {cmd:?}"
+        );
+    }
+
+    for cmd in [
+        "ip addr show",
+        "date",
+        "journalctl -n 1",
+        "rg foo",
+        "uniq /etc/hosts",
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "policy", "explain", cmd])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["decision"]["outcome"], "Allow",
+            "expected Allow for {cmd:?}"
+        );
+        assert_eq!(
+            json["data"]["decision"]["matched_rule"], "shell-allow-readonly-singletons",
+            "expected readonly singleton rule for {cmd:?}"
+        );
+    }
+}
+
+#[test]
 fn test_audit_policy_explain_matches_check_for_parse_errors_without_logging() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.log");
