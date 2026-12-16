@@ -828,6 +828,8 @@ including neighboring shell commands, inline code in lists or prose, and command
 followed by parenthetical notes. Each inline code span is inspected separately.
 Interpreter-specific `python -m pip` calls remain unchanged. Unfinished arguments,
 line continuations, and command substitutions also keep the original pip invocation.
+For example, SkillFS preserves both `echo $(pip install requests)` and
+`pip install $(cat reqs)`.
 
 Pip is also preserved when `PIP_USER` is present in the mount-startup environment
 snapshot or referenced before the invocation on the same line, including

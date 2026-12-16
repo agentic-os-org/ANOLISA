@@ -729,7 +729,8 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 重定向之前或之后。普通 pip 安装仍可改写成 `uv pip install`，包括相邻的 shell
 命令、列表或散文中的行内代码，以及后接括号说明的命令。每个行内代码片段单独
 检查。指定解释器的 `python -m pip` 调用保持不变。未结束的参数、续行和命令
-替换也会保留原始 pip 调用。
+替换也会保留原始 pip 调用。例如，SkillFS 会保留 `echo $(pip install requests)`
+和 `pip install $(cat reqs)`。
 
 挂载启动时的环境快照中存在 `PIP_USER`，或同一行调用前的文本引用了该变量时，
 也会保留 pip，包括 `PIP_USER=1 pip install requests` 和
