@@ -40,6 +40,18 @@ _predictions_lock = threading.Lock()
 _run_metadata_lock = threading.Lock()
 
 
+class RunResumeError(ValueError):
+    """Saved run artifacts cannot be safely reused for this batch."""
+
+
+def _check_agent(saved: object, requested: str, path: Path) -> None:
+    if isinstance(saved, str) and saved.strip() and saved != requested:
+        raise RunResumeError(
+            f"{path.name} records agent {saved!r}, but this run uses {requested!r}. "
+            "Use a separate --output directory for each agent."
+        )
+
+
 def _write_json_atomic(path: Path, payload: Any) -> None:
     """Replace *path* with *payload* without leaving a truncated or temp file behind."""
     serialized = json.dumps(payload, indent=2)
@@ -130,7 +142,7 @@ class RunOutputStore:
     def _load_predictions(self) -> dict[str, Any]:
         """Load ``preds.json``, ignoring a file a previous run left incomplete."""
         try:
-            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            loaded = json.loads(self.predictions_path.read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             return {}
         except ValueError as exc:
@@ -176,20 +188,56 @@ class RunOutputStore:
             result_file,
         )
 
-    def load_attempted_instance_ids(self, *, successful_only: bool = False) -> set[str]:
+    def check_resume(self, agent_name: str, *, successful_only: bool = False) -> set[str]:
+        """Check the entire run for conflicting agents and return the IDs to skip."""
+        try:
+            return self._check_resume(agent_name, successful_only=successful_only)
+        except ResultScanError:
+            raise
+        except OSError as exc:
+            raise RunResumeError(f"Cannot check saved run in {self.output_dir}: {exc}") from exc
+
+    def _check_resume(self, agent_name: str, *, successful_only: bool) -> set[str]:
+        metadata = self._load_existing_run_metadata() or {}
+        _check_agent(metadata.get("agent_name"), agent_name, self.run_metadata_path)
+        history = metadata.get("agent_names")
+        if isinstance(history, list):
+            for previous in history:
+                _check_agent(previous, agent_name, self.run_metadata_path)
+
+        # An interrupted attempt can leave a manifest or prediction without a result.
+        for prediction in self._load_predictions().values():
+            if isinstance(prediction, dict):
+                _check_agent(prediction.get("model_name_or_path"), agent_name, self.predictions_path)
+        for path in self.output_dir.glob("input-manifests/*/input_manifest.json"):
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                logger.warning("OUTPUT_LOAD_MANIFEST_SKIP file=%s", path)
+                continue
+            if isinstance(manifest, dict):
+                _check_agent(manifest.get("agent_name"), agent_name, path)
+
+        return self.load_attempted_instance_ids(successful_only=successful_only, agent_name=agent_name)
+
+    def load_attempted_instance_ids(self, *, successful_only: bool = False, agent_name: str | None = None) -> set[str]:
         """Load saved result IDs, optionally restricted to explicitly successful runs."""
         ids: set[str] = set()
         for result_file in _result_files(self.results_dir):
             try:
-                data = json.loads(result_file.read_text(encoding="utf-8"))
-                if successful_only and (not isinstance(data, dict) or data.get("success") is not True):
+                data = json.loads(result_file.read_text(encoding="utf-8-sig"))
+                if not isinstance(data, dict):
                     continue
-                instance_id = data.get("instance_id") if isinstance(data, dict) else None
+                instance_id = data.get("instance_id")
                 if not isinstance(instance_id, str) or not instance_id:
                     continue
                 # Namespaced IDs are written under their own subdirectories.
                 # Only count nested files at the exact path the writer uses.
                 if result_file.parent != self.results_dir and result_file != self.results_dir / f"{instance_id}.json":
+                    continue
+                if agent_name is not None:
+                    _check_agent(data.get("agent_name"), agent_name, result_file)
+                if successful_only and data.get("success") is not True:
                     continue
                 ids.add(instance_id)
             except (json.JSONDecodeError, OSError, UnicodeDecodeError):
@@ -241,7 +289,7 @@ class RunOutputStore:
 
 def load_run_metadata(path: Path) -> dict[str, Any]:
     """Load run metadata JSON from disk."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text(encoding="utf-8-sig"))
     if not isinstance(payload, dict):
         raise ValueError(f"Run metadata must be a JSON object: {path}")
     return payload
