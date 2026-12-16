@@ -20,3 +20,16 @@ export class TidCarrier {
     fn: () => T & (T extends Deferred ? never : unknown),
   ): T;
 }
+
+/** The SDK instance and the session generation supplied at dispatch. */
+export interface SessionIdentity {
+  readonly instanceId: string;
+  readonly sessionId: string;
+  readonly sessionEpoch: string;
+}
+
+/** A synchronous writer must return true after it sets or clears the marker. */
+export class SessionCarrier {
+  constructor(publish: (identity: SessionIdentity | null) => boolean);
+  runToolSync: TidCarrier["runToolSync"];
+}

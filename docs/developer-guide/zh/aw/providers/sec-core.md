@@ -60,7 +60,7 @@ session.start:
 注册表合同（`aw-sec-session-registry/v1alpha2`）：
 - 键由根 `identity.instance.instance_id` 与原生会话 ID 以 `\u0000` 拼接（回调 Scope 不新建行；兼容读取 `v1alpha1` 并在下次写入升级——升级或回滚前排空活跃会话）。
 - 开始返回 `session_bound`（重复相同元数据幂等，元数据冲突或复用已结束 ID 返回 `session_binding_conflict`）；结束返回 `session_ended`。将原生 `session_binding_epoch`（缺省回退 `session_epoch`）记为 `session_epoch`。
-- 开启 `notify_daemon: true` 时调用 V2 daemon `session.bind`（使用 `identity.session.binding_generation`），确认前新槽保持 `pending: true, active: false`（重命名后若回复丢失，用原归属与 epoch 重放同一事件即可对账）。
+- 开启 `notify_daemon: true` 后，Provider 用 `identity.session.binding_generation` 调用 V2 daemon 的 `session.bind`。新槽在确认前保持 `pending: true, active: false`。回复丢失时，即使事件显示 `coverage=checked`，也要核对绑定状态。若事件已关闭，在同一注册下新建 Task，使用原会话 ID、归属和代次重试。复用已关闭的事件会返回 `native_event_closed`。
 - 详见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)与 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
 
 ### 自定义 SDK 工具的线程归属
@@ -102,6 +102,8 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 # Inside an admitted tool
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
+
+让工具返回已完成的结果。若工具返回异步可迭代对象，Python 的 `run_tool` 会抛出 `tid_carrier_unsupported_tool` 错误。
 
 **Node.js**。每次升级 SDK 后，在应用目录编译可选原生扩展。如果 `node_api.h` 不在 `/usr/include/node`，请设置 `NODE_INCLUDE`。
 

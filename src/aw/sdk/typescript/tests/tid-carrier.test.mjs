@@ -144,6 +144,45 @@ if (!isMainThread) {
       }
     });
 
+    await t.test("direct dispatch keeps the original epoch on the calling thread", async () => {
+      const { SessionCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const marks = [];
+      const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+      const direct = new SessionCarrier((marker) => {
+        assert.equal(Number(readlinkSync("/proc/thread-self").split("/").at(-1)), tid);
+        marks.push(marker);
+        return true;
+      });
+      const first = { instanceId: "root", sessionId: "B/测试", sessionEpoch: "first" };
+      const second = { ...first, sessionEpoch: "second" };
+      const call = (fn, epoch = "first") => direct.runToolSync(task, first.sessionId, epoch, fn);
+      assert.throws(() => call(async () => {}), { code: "tid_carrier_unsupported_tool" });
+      assert.throws(() => call(assert.fail, " "), { code: "tid_carrier_binding_mismatch" });
+      assert.throws(() => direct.runToolSync(null, "B", "first", assert.fail),
+        { code: "tid_carrier_session_unacknowledged" });
+      assert.deepEqual(marks, []);
+      assert.throws(() => call(() => {
+        assert.ok(Object.isFrozen(marks.at(-1)));
+        assert.equal(call(() => "result", "second"), "result");
+        throw new Error("tool failed");
+      }), /tool failed/);
+      assert.deepEqual(marks, [first, second, first, null]);
+      assert.throws(() => new SessionCarrier(async () => true), { code: "tid_carrier_invalid_writer" });
+      const broken = new SessionCarrier((marker) => marker !== null);
+      assert.throws(() => broken.runToolSync(task, "B", "first", () => 1),
+        { code: "tid_carrier_publication_failed" });
+      assert.throws(() => broken.runToolSync(task, "B", "second", assert.fail),
+        { code: "tid_carrier_publication_failed" });
+      const rejected = () => Promise.reject(new Error("unexpected async result"));
+      assert.throws(() => call(rejected), { code: "tid_carrier_unsupported_tool" });
+      assert.equal(marks.at(-1), null);
+      for (const write of [() => false, () => undefined, rejected]) {
+        const denied = new SessionCarrier(write);
+        assert.throws(() => denied.runToolSync(task, "B", "first", assert.fail),
+          { code: "tid_carrier_publication_failed" });
+      }
+    });
+
     await t.test("async and lazy functions are rejected", () => {
       let entered = false;
       const asyncFn = async () => { entered = true; };
