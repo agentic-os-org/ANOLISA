@@ -6,10 +6,12 @@
 //! enters, a structured `Action` (or a parse error) leaves.
 //!
 //! The parser is deliberately strict — it shares the same heuristics as the
-//! TUI's `is_safe_command` (CLAUDE.md::Security Heuristics): tokenize on any
-//! whitespace, reject control bytes (\n / \r) and shell metacharacters
-//! anywhere in the input. Callers should map a parse failure to
-//! `Outcome::Deny` with reason "parse failed" — never auto-allow.
+//! TUI's `is_safe_command` (CLAUDE.md::Security Heuristics): reject control
+//! bytes (\n / \r) and shell metacharacters anywhere in the input, then split
+//! into POSIX shell words with quote removal and backslash unescaping.
+//! Malformed quoting (unclosed quotes or trailing backslash escapes) fails
+//! closed. Callers should map a parse failure to `Outcome::Deny` with reason
+//! "parse failed" — never auto-allow.
 
 use cosh_types::audit::{Action, ActionSubsystem};
 
@@ -18,6 +20,8 @@ pub enum ParseError {
     Empty,
     ContainsControlByte,
     ContainsShellMeta(char),
+    UnclosedQuote(char),
+    TrailingEscape,
     NoTokens,
 }
 
@@ -27,6 +31,8 @@ impl std::fmt::Display for ParseError {
             ParseError::Empty => write!(f, "empty action string"),
             ParseError::ContainsControlByte => write!(f, "contains control byte (\\n or \\r)"),
             ParseError::ContainsShellMeta(c) => write!(f, "contains shell metacharacter '{}'", c),
+            ParseError::UnclosedQuote(q) => write!(f, "unclosed quote '{}'", q),
+            ParseError::TrailingEscape => write!(f, "trailing backslash escape"),
             ParseError::NoTokens => write!(f, "no tokens after split"),
         }
     }
@@ -35,6 +41,92 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 const SHELL_METAS: &[u8] = b";|&><$`(){}";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuoteMode {
+    None,
+    Single,
+    Double,
+}
+
+/// Split an action string into POSIX shell words with quote removal and
+/// backslash unescaping.
+///
+/// Fails closed on unclosed quotes or a trailing unquoted backslash so
+/// malformed input cannot downgrade policy decisions.
+fn tokenize_action_words(input: &str) -> Result<Vec<String>, ParseError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote = QuoteMode::None;
+    let mut chars = input.chars();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            QuoteMode::Single => {
+                if ch == '\'' {
+                    quote = QuoteMode::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            QuoteMode::Double => match ch {
+                '"' => quote = QuoteMode::None,
+                '\\' => match chars.next() {
+                    // POSIX double-quotes only treat `\` as an escape before
+                    // `$`, `` ` ``, `"`, `\`, or newline; control bytes and
+                    // shell metacharacters are rejected before tokenization.
+                    Some(next @ ('"' | '\\')) => current.push(next),
+                    Some(next) => {
+                        current.push('\\');
+                        current.push(next);
+                    }
+                    None => return Err(ParseError::UnclosedQuote('"')),
+                },
+                _ => current.push(ch),
+            },
+            QuoteMode::None => match ch {
+                '\'' => {
+                    quote = QuoteMode::Single;
+                    in_token = true;
+                }
+                '"' => {
+                    quote = QuoteMode::Double;
+                    in_token = true;
+                }
+                '\\' => match chars.next() {
+                    Some(next) => {
+                        current.push(next);
+                        in_token = true;
+                    }
+                    None => return Err(ParseError::TrailingEscape),
+                },
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    match quote {
+        QuoteMode::Single => return Err(ParseError::UnclosedQuote('\'')),
+        QuoteMode::Double => return Err(ParseError::UnclosedQuote('"')),
+        QuoteMode::None => {}
+    }
+
+    if in_token {
+        tokens.push(current);
+    }
+
+    Ok(tokens)
+}
 
 /// Tokenize and structure a raw command string into an `Action`.
 ///
@@ -60,21 +152,20 @@ pub fn parse_action_string(raw: &str) -> Result<Action, ParseError> {
         }
     }
 
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    let head = tokens.first().copied().ok_or(ParseError::NoTokens)?;
+    let tokens = tokenize_action_words(trimmed)?;
+    let head = tokens
+        .first()
+        .filter(|token| !token.is_empty())
+        .ok_or(ParseError::NoTokens)?;
 
     let head_lower = head.to_ascii_lowercase();
     if matches!(head_lower.as_str(), "pkg" | "svc" | "checkpoint" | "cosh") {
         let subsystem = ActionSubsystem::from_token(&head_lower);
-        let operation = tokens.get(1).copied().unwrap_or("").to_string();
-        let target = tokens.get(2).map(|s| s.to_string());
+        let operation = tokens.get(1).cloned().unwrap_or_default();
+        let target = tokens.get(2).cloned();
         let args: Vec<(String, String)> = tokens
             .get(3..)
-            .map(|rest| {
-                rest.iter()
-                    .map(|t| (t.to_string(), String::new()))
-                    .collect()
-            })
+            .map(|rest| rest.iter().map(|t| (t.clone(), String::new())).collect())
             .unwrap_or_default();
         return Ok(Action {
             subsystem,
@@ -92,12 +183,7 @@ pub fn parse_action_string(raw: &str) -> Result<Action, ParseError> {
     // intentional: it lets the same parse output serve both lookup styles
     // without forcing rule authors to know which token-position the head
     // tool happens to put its subcommand in.
-    let args = tokens
-        .iter()
-        .skip(1)
-        .map(|token| token.to_string())
-        .collect::<Vec<_>>();
-    let mut action = shell_action_from_argv(head, &args);
+    let mut action = shell_action_from_argv(head, &tokens[1..]);
     action.raw = Some(trimmed.to_string());
     Ok(action)
 }
@@ -273,6 +359,119 @@ mod tests {
     fn raw_field_preserves_original() {
         let a = parse_action_string("  ls   -la  ").unwrap();
         assert_eq!(a.raw.as_deref(), Some("ls   -la"));
+    }
+
+    #[test]
+    fn shell_quotes_and_escapes_are_normalized() {
+        for raw in [
+            r#"cat "/etc/passwd""#,
+            "cat '/etc/passwd'",
+            r#"cat /etc/\passwd"#,
+            r#"cat /etc/""passwd"#,
+            "cat /etc/''passwd",
+            r#"cat "/etc/"'passwd'"#,
+            r#""cat" /etc/passwd"#,
+            r#"\cat /etc/passwd"#,
+        ] {
+            let a = parse_action_string(raw).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
+            assert_eq!(a.subsystem, ActionSubsystem::Shell, "raw={raw:?}");
+            assert_eq!(a.operation, "cat", "raw={raw:?}");
+            assert_eq!(a.target.as_deref(), Some("/etc/passwd"), "raw={raw:?}");
+            assert_eq!(
+                a.args,
+                vec![("/etc/passwd".to_string(), String::new())],
+                "raw={raw:?}"
+            );
+            assert_eq!(a.raw.as_deref(), Some(raw));
+        }
+
+        for raw in [
+            r#"find . "-delete""#,
+            "find . '-delete'",
+            r#"find . \-delete"#,
+            r#"find . -de""lete"#,
+            r#"""find . -delete"#,
+        ] {
+            let a = parse_action_string(raw).unwrap_or_else(|err| panic!("{raw:?}: {err}"));
+            assert_eq!(a.operation, "find", "raw={raw:?}");
+            assert_eq!(a.target.as_deref(), Some("."), "raw={raw:?}");
+            assert_eq!(
+                a.args,
+                vec![
+                    (".".to_string(), String::new()),
+                    ("-delete".to_string(), String::new()),
+                ],
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_whitespace_and_posix_escape_rules_are_preserved() {
+        let spaced = parse_action_string(r#"cat "/tmp/my file.txt""#).unwrap();
+        assert_eq!(spaced.operation, "cat");
+        assert_eq!(spaced.target.as_deref(), Some("/tmp/my file.txt"));
+        assert_eq!(
+            spaced.args,
+            vec![("/tmp/my file.txt".to_string(), String::new())]
+        );
+
+        let escaped_space = parse_action_string(r#"cat /tmp/my\ file.txt"#).unwrap();
+        assert_eq!(escaped_space.target.as_deref(), Some("/tmp/my file.txt"));
+
+        // Inside double quotes, backslash only escapes `"` and `\` (shell metas
+        // and newlines are rejected upfront); other backslashes stay literal.
+        let dq_escapes = parse_action_string(r#"echo "a\"b\\c\d""#).unwrap();
+        assert_eq!(dq_escapes.target.as_deref(), Some(r#"a"b\c\d"#));
+
+        // Inside single quotes, backslashes are always literal.
+        let sq_literal = parse_action_string(r#"echo 'a\"b\\c'"#).unwrap();
+        assert_eq!(sq_literal.target.as_deref(), Some(r#"a\"b\\c"#));
+
+        // Explicit empty quoted arguments remain distinct argv entries.
+        let empty_arg = parse_action_string(r#"echo "" hi"#).unwrap();
+        assert_eq!(empty_arg.target.as_deref(), Some(""));
+        assert_eq!(
+            empty_arg.args,
+            vec![
+                (String::new(), String::new()),
+                ("hi".to_string(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_quotes_and_trailing_escapes_fail_closed() {
+        assert_eq!(
+            parse_action_string(r#"cat "/etc/passwd"#),
+            Err(ParseError::UnclosedQuote('"'))
+        );
+        assert_eq!(
+            parse_action_string("cat '/etc/passwd"),
+            Err(ParseError::UnclosedQuote('\''))
+        );
+        assert_eq!(
+            parse_action_string(r#"cat "/etc/passwd\""#),
+            Err(ParseError::UnclosedQuote('"'))
+        );
+        assert_eq!(
+            parse_action_string(r#"cat "/etc/passwd\"#),
+            Err(ParseError::UnclosedQuote('"'))
+        );
+        assert_eq!(
+            parse_action_string(r#"cat /etc/passwd\"#),
+            Err(ParseError::TrailingEscape)
+        );
+        assert_eq!(parse_action_string(r#""""#), Err(ParseError::NoTokens));
+        assert_eq!(
+            parse_action_string("'' /etc/passwd"),
+            Err(ParseError::NoTokens)
+        );
+        // ANSI-C quoting (`$'...'`) still hits shell metacharacter rejection upfront.
+        assert_eq!(
+            parse_action_string("cat $'/etc/passwd'"),
+            Err(ParseError::ContainsShellMeta('$'))
+        );
     }
 }
 
