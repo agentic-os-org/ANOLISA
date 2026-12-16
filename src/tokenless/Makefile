@@ -769,7 +769,7 @@ help:
 	@echo "  test-rtk-integration  Test the embedded RTK's Tokenless patches"
 	@echo "  test-benchmark-rtk-probe  Test the L1 runner's bounded rtk --version probe"
 	@echo "  test-benchmark-l4  Test the offline L4 harness and SQLite billing (L4_TEST_PYTHON)"
-	@echo "  test-hook-scripts  Test the dependency-free hook bash suites (run in CI)"
+	@echo "  test-hook-scripts  Test the hook bash suites (run in CI)"
 	@echo "  test-openclaw-host-contract  Replay the installed host contract (OPENCLAW_TEST_DIST required)"
 	@echo "  lint              Run clippy checks"
 	@echo "  fmt               Format code"
