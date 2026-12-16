@@ -130,6 +130,16 @@ fn request_str(event: &Value, field: &str) -> String {
         .to_owned()
 }
 
+/// The skill-ledger command: legacy events record it in `details.result`, V2
+/// audit projections only in `details.request`.
+fn skill_ledger_command(event: &Value) -> String {
+    let command = result_str(event, "command");
+    if !command.is_empty() {
+        return command;
+    }
+    request_str(event, "command")
+}
+
 fn details_str(event: &Value, field: &str) -> String {
     event
         .get("details")
@@ -592,7 +602,7 @@ fn summarize_skill_ledger(events: &[Value]) -> String {
     let mut checks: Vec<&Value> = Vec::new();
     let mut certifications: Vec<&Value> = Vec::new();
     for event in events {
-        let command = result_str(event, "command");
+        let command = skill_ledger_command(event);
         if command == "check" {
             checks.push(event);
         } else if command == "certify" {
@@ -748,7 +758,7 @@ fn skill_ledger_latest_statuses(events: &[Value]) -> std::collections::BTreeMap<
         if str_of(event, "result") != "succeeded" {
             continue;
         }
-        if result_str(event, "command") != "check" {
+        if skill_ledger_command(event) != "check" {
             continue;
         }
         let skill_dir = request_str(event, "skill_dir");
@@ -994,6 +1004,49 @@ mod tests {
         assert!(text.contains("System Status: Good"), "{text}");
         assert!(text.contains("--- Code Scanning ---"), "{text}");
         assert!(text.contains("Verdict: pass: 1"), "{text}");
+    }
+
+    #[test]
+    fn v2_skill_ledger_counters_resolve_the_command_from_the_request() {
+        let passed = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "pass"},
+            }),
+        );
+        let failed_check = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 0},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        );
+        let text = format_summary(&[passed, failed_check], "last 24 hours");
+        assert!(
+            text.contains("Checks performed: 2 (succeeded: 1, failed: 1)"),
+            "{text}"
+        );
+        assert!(!text.contains("Skills tracked"), "{text}");
+    }
+
+    #[test]
+    fn a_legacy_result_command_wins_over_the_request_command() {
+        let mixed = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"command": "scan"},
+                "result": {"command": "check", "status": "pass"},
+            }),
+        );
+        let text = format_summary(&[mixed], "last 24 hours");
+        assert!(
+            text.contains("Checks performed: 1 (succeeded: 1, failed: 0)"),
+            "{text}"
+        );
     }
 
     #[test]
