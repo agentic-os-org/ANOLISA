@@ -316,6 +316,35 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _token_count(value: object) -> int | None:
+    """Accept whole JSON numbers, excluding booleans and negative counts."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _session_usage(line: bytes) -> tuple[int, int] | None:
+    """Validate a whole round before either running total can change."""
+    try:
+        event = json.loads(line.decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        # A damaged JSONL record must not discard neighboring measurements.
+        return None
+    if not isinstance(event, dict) or event.get("type") != "message":
+        return None
+    message = _dict_or_empty(event.get("message"))
+    usage = _dict_or_empty(message.get("usage"))
+    if not _token_count(usage.get("totalTokens")):
+        return None
+    inp = _token_count(usage.get("input", 0))
+    out = _token_count(usage.get("output", 0))
+    if inp is None or out is None:
+        return None
+    return inp, out
+
+
 class OpenClawExternalAgent(BaseAgent):
     """Route between an OpenClaw process on the **host** and a Harbor Docker container.
 
@@ -878,32 +907,27 @@ class OpenClawExternalAgent(BaseAgent):
         prev_input = 0
 
         try:
-            with open(jsonl_path) as f:
+            with open(jsonl_path, "rb") as f:
                 for line in f:
-                    try:
-                        d = json.loads(line.strip())
-                        if d.get("type") != "message":
-                            continue
-                        usage = (d.get("message") or {}).get("usage") or {}
-                        if usage.get("totalTokens", 0) <= 0:
-                            continue
-                        inp: int = usage.get("input", 0)
-                        out: int = usage.get("output", 0)
-                        delta = inp - prev_input
-                        total_input += inp
-                        total_output += out
-                        prev_input = inp
-                        rounds.append({
+                    counts = _session_usage(line)
+                    if counts is None:
+                        continue
+                    inp, out = counts
+                    delta = inp - prev_input
+                    total_input += inp
+                    total_output += out
+                    prev_input = inp
+                    rounds.append(
+                        {
                             "round": len(rounds) + 1,
                             "input": inp,
                             "input_delta": delta,
                             "output": out,
                             "total": inp + out,
                             "cumulative": total_input + total_output,
-                        })
-                    except (json.JSONDecodeError, KeyError, TypeError):
-                        continue
-        except Exception:
+                        }
+                    )
+        except OSError:
             self.logger.warning(
                 "%s: failed to read session tokens from %s",
                 _LOG_PREFIX, jsonl_path, exc_info=True,
