@@ -88,7 +88,7 @@ pub fn exec_best_effort(
 
 /// Standalone Landlock invocation prepared in a short-lived launcher process.
 pub struct Launch<'a> {
-    /// Cedar policy text or source envelope.
+    /// File path, inline Cedar policy text or inline source envelope.
     pub policy_path: &'a Path,
     /// Executable path or name to resolve on PATH.
     pub program: &'a OsStr,
@@ -398,7 +398,33 @@ fn apply_ruleset(rules: RulesetCreated) -> Result<(), LandlockError> {
     Ok(())
 }
 
+// Decide before opening anything: a file in the working directory named
+// after an inline statement must never override the caller's policy.
+fn inline_policy(input: &str) -> bool {
+    let mut start = input.trim_start();
+    while let Some(comment) = start.strip_prefix("//") {
+        let Some((_, rest)) = comment.split_once('\n') else {
+            return false;
+        };
+        start = rest.trim_start();
+    }
+    start.starts_with('{')
+        || (start.starts_with('@') && start.contains('('))
+        || ["permit", "forbid"].iter().any(|keyword| {
+            start.strip_prefix(keyword).is_some_and(|tail| {
+                let tail = tail.trim_start();
+                tail.starts_with('(') || tail.starts_with("//")
+            })
+        })
+}
+
 fn read_policy(path: &Path) -> Result<String, LandlockError> {
+    if let Some(input) = path.to_str().filter(|text| inline_policy(text)) {
+        if input.len() as u64 > MAX_POLICY_BYTES {
+            return Err(invalid("the inline policy exceeds 4 MiB"));
+        }
+        return Ok(input.to_owned());
+    }
     let mut text = String::new();
     let size = File::open(path)?
         .take(MAX_POLICY_BYTES + 1)

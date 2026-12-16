@@ -76,6 +76,16 @@ agent-sec-cli landlock --check --policy policy.cedar -- /bin/true
 agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
 ```
 
+`--policy` 也接受以单个参数传入的内联 Cedar 文本或 Cedar 源封装。以下命令预检一条
+允许读取整个文件系统的策略。
+
+```bash
+agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Action::"file.read", resource);' -- /bin/true
+```
+
+策略较长或需要避免在进程参数中暴露策略内容时，请使用文件。文件名形似内联策略时，
+可在文件名前加 `./`。
+
 `--check` 演练规则映射和内核安装，不启动目标。JSON 的 `projected` 列出拟授予的路径权限，
 `diagnostics` 记录规则映射结果。退出码 `0` 表示预检安装成功。拒绝时返回 `1`，并报告
 `error.stage`。依赖 best-effort 结果前，请检查诊断信息。
