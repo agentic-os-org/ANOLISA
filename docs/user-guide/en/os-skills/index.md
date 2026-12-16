@@ -119,6 +119,13 @@ pre-flight or configuration changes. To generate configuration only, combine
 `--install-dingtalk-plugin`. Configuration-only runs and `--dry-run` previews
 remain available without the CLI.
 
+Local installers take turns reading, merging and writing the OpenClaw
+configuration. On POSIX systems, this also applies to different config files
+in the same directory. After about two seconds of contention, the waiting
+installer exits with `OpenClaw config busy` without writing the config or its
+backup. Wait for the other installer to finish, then retry the same command.
+This coordination does not cover manual edits or Gateway operations.
+
 ---
 
 ## Kernel development setup

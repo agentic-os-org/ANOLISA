@@ -726,14 +726,45 @@ def write_private_json(target_path, data):
     _write_private_file(target_path, "w", _dump)
 
 
-def apply_config(config, config_path, *, dry_run=False):
-    print("\n--- Writing OpenClaw config ---\n")
-    if dry_run:
-        print(f"  # dry-run: would write OpenClaw config to {config_path}")
-        for key in config:
-            print(f"  [OK] {key}")
-        return
+def _try_config_lock(config_path: Path) -> int:
+    # The config may not exist yet, and every replacement changes its inode.
+    # Use a reservation that survives both creation and replacement.
+    if os.name == "nt":
+        guard = config_path.with_name(f".{config_path.name}.install.lock")
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+        return os.open(guard, flags, 0o600)
 
+    import fcntl
+
+    fd = os.open(config_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _lock_config(config_path: Path) -> int:
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                return _try_config_lock(config_path)
+            except (BlockingIOError, FileExistsError):
+                if time.monotonic() >= deadline:
+                    raise SystemExit(
+                        f"OpenClaw config busy: {config_path}. "
+                        "Retry after the other installer finishes."
+                    ) from None
+                time.sleep(0.025)
+    except OSError as exc:
+        raise SystemExit(f"Cannot lock OpenClaw config {config_path}: {exc}") from exc
+
+
+def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]":
+    """Read only after acquiring the lock and publish before releasing it."""
     existing = {}
     raw_existing = None
     if config_path.exists():
@@ -765,13 +796,28 @@ def apply_config(config, config_path, *, dry_run=False):
                 directories.append(directory)
         merged["skills"]["load"]["extraDirs"] = directories
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_existing is not None:
         backup_path = config_path.with_name(config_path.name + ".bak")
         # The backup keeps the previous API key in cleartext.
         write_private_bytes(backup_path, raw_existing)
 
     write_private_json(config_path, merged)
+    return existing, merged
+
+
+def apply_config(config, config_path, *, dry_run=False):
+    print("\n--- Writing OpenClaw config ---\n")
+    if dry_run:
+        print(f"  # dry-run: would write OpenClaw config to {config_path}")
+        for key in config:
+            print(f"  [OK] {key}")
+        return
+
+    lock = _lock_config(config_path)
+    try:
+        existing, merged = _merge_config_locked(config, config_path)
+    finally:
+        os.close(lock)
 
     dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
     if dropped_refs:
