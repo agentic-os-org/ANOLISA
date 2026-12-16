@@ -541,13 +541,24 @@ impl ExtensionInstaller {
 
         let next_state =
             self.state_without_user_selection(name, &metadata.source_identity, &lock)?;
+        // A failed atomic save leaves the previous state document untouched, so
+        // restoring the package alone returns the store to its prior state.
         if let Err(error) = state::save(&next_state, self.state_dir_override.as_deref(), &lock) {
-            return Err(InstallerError::new(
-                "extension_uninstall_recovery_required",
-                format!(
-                    "failed to persist extension state: {error}; commit-intent journal retained"
-                ),
-            ));
+            return match fs::rename(&rollback, &installation) {
+                Ok(()) => {
+                    remove_file_if_exists(&journal_path)?;
+                    Err(InstallerError::new(
+                        "extension_uninstall_rolled_back",
+                        format!("failed to persist extension state: {error}"),
+                    ))
+                }
+                Err(restore) => Err(InstallerError::new(
+                    "extension_uninstall_recovery_required",
+                    format!(
+                        "failed to persist extension state: {error}; rollback also failed: {restore}"
+                    ),
+                )),
+            };
         }
         let result = uninstall_mutation_result(&operation_id, name, &metadata, risk_summary);
         self.store
