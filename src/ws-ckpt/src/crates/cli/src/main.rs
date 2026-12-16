@@ -53,6 +53,28 @@ fn take_json_output() -> Option<serde_json::Value> {
     JSON_OUTPUT.with(|buf| buf.borrow_mut().take())
 }
 
+/// Write one already-rendered stdout body through the pipe policy.
+///
+/// A consumer that stops reading (`ws-ckpt status | head`) closes the pipe,
+/// and `println!` panics on that EPIPE with exit 101 and a Rust backtrace.
+/// A closed pipe is the normal end of a pipeline, so it is not an error; any
+/// other write failure (a full disk behind a redirect) still is.
+fn write_body(writer: &mut impl Write, rendered: &str) -> io::Result<()> {
+    match writer
+        .write_all(rendered.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
+/// Write one already-rendered stdout body. See [`write_body`].
+fn write_stdout(rendered: &str) -> Result<()> {
+    write_body(&mut io::stdout().lock(), rendered)
+        .map_err(|error| anyhow::anyhow!("cannot write to stdout: {error}"))
+}
+
 // Parse CLI value for `--auto-cleanup-keep`: integer -> Count mode, duration
 // string (e.g. "30d", units s/m/h/d/w) -> Age mode. Mirrors TOML semantics in
 // `CleanupRetention::deserialize`.
@@ -406,14 +428,20 @@ async fn main() {
                     if let serde_json::Value::Object(map) = &mut data {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
-                    println!("{}", serde_json::to_string_pretty(&data).unwrap());
+                    let rendered = format!("{}\n", serde_json::to_string_pretty(&data).unwrap());
+                    if let Err(error) = write_stdout(&rendered) {
+                        eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                        process::exit(1);
+                    }
                     if (rollback_json && !rollback::succeeded(&data))
                         || (checkpoint_json && !checkpoint::succeeded(&data))
                     {
                         process::exit(1);
                     }
-                } else {
-                    println!("Completed in {:.3}s", elapsed);
+                } else if let Err(error) = write_stdout(&format!("Completed in {:.3}s\n", elapsed))
+                {
+                    eprintln!("\x1b[31mError: {error:#}\x1b[0m");
+                    process::exit(1);
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
@@ -1867,33 +1895,49 @@ fn handle_status_response(
                 }
                 emit_json(value);
             } else {
-                println!("\x1b[1mDaemon Status\x1b[0m");
-                println!("  Uptime: {} seconds", report.uptime_secs);
-                println!(
+                // Render the report first: `println!` panics on EPIPE, so
+                // `ws-ckpt status | head` exited 101 with a Rust panic instead
+                // of ending the pipeline.
+                use std::fmt::Write as _;
+                let mut rendered = String::new();
+                let _ = writeln!(&mut rendered, "\x1b[1mDaemon Status\x1b[0m");
+                let _ = writeln!(&mut rendered, "  Uptime: {} seconds", report.uptime_secs);
+                let _ = writeln!(
+                    &mut rendered,
                     "  Filesystem: {:.2} GB used / {:.2} GB total",
                     report.fs_used_bytes as f64 / 1_073_741_824.0,
                     report.fs_total_bytes as f64 / 1_073_741_824.0,
                 );
-                println!();
+                let _ = writeln!(&mut rendered);
                 if report.workspaces.is_empty() {
-                    println!("  No workspaces registered.");
+                    let _ = writeln!(&mut rendered, "  No workspaces registered.");
                 } else {
-                    println!("  {:<25} {:<40} SNAPSHOTS", "WORKSPACE", "PATH");
-                    println!("  {}", "-".repeat(75));
+                    let _ = writeln!(
+                        &mut rendered,
+                        "  {:<25} {:<40} SNAPSHOTS",
+                        "WORKSPACE", "PATH"
+                    );
+                    let _ = writeln!(&mut rendered, "  {}", "-".repeat(75));
                     for ws in &report.workspaces {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "  {:<25} {:<40} {}",
                             escape_terminal_text(&ws.ws_id),
                             escape_terminal_text(&ws.path),
                             ws.snapshot_count
                         );
                     }
-                    println!("\n  Total: {} workspace(s)", report.workspaces.len());
+                    let _ = writeln!(
+                        &mut rendered,
+                        "\n  Total: {} workspace(s)",
+                        report.workspaces.len()
+                    );
                 }
                 if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
                 {
                     if !workspaces_without_watcher.is_empty() {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: {} workspace(s) run without a live file \
                              watcher (change detection degraded): {}\x1b[0m",
                             workspaces_without_watcher.len(),
@@ -1901,13 +1945,15 @@ fn handle_status_response(
                         );
                     }
                     if *watcher_queue_overflows > 0 {
-                        println!(
+                        let _ = writeln!(
+                            &mut rendered,
                             "\x1b[33m  Watcher: the shared inotify queue overflowed {} \
                              time(s); dropped events forced quiescence re-checks\x1b[0m",
                             watcher_queue_overflows
                         );
                     }
                 }
+                write_stdout(&rendered)?;
             }
         }
         Response::Error { code, message } => {
@@ -2884,6 +2930,39 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use std::io::{self, Write};
+
+    struct Pipe(std::io::Result<usize>);
+
+    impl Write for Pipe {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            match &self.0 {
+                Ok(written) => Ok(*written),
+                Err(error) => Err(io::Error::new(error.kind(), "write failed")),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn closed_stdout_is_a_normal_pipeline_end() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+        assert!(super::write_body(&mut pipe, "Daemon Status\n").is_ok());
+    }
+
+    #[test]
+    fn other_stdout_failures_stay_errors() {
+        let mut pipe = Pipe(Err(io::Error::from(io::ErrorKind::Other)));
+        let error = super::write_body(&mut pipe, "Daemon Status\n").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+    }
 }
 
 #[cfg(test)]
