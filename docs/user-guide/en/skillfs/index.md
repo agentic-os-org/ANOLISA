@@ -321,6 +321,11 @@ package and its flat projection. Remount to load the new directory.
 The mount keeps one directory handle per accepted Skill. If startup reports
 `Too many open files`, raise the open file limit or mount fewer packages.
 
+A Skill directory link must resolve inside the package. SkillFS skips a
+link to the `skills` directory itself or any of its ancestors, including
+the package root. Other Skills remain available. Remove the skipped name
+from `project` or correct the link before mounting.
+
 Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
 name and must be a unique path segment. Package roots must be separate
 from each other, sources and the mountpoint. Avoid hard links and bind aliases.
