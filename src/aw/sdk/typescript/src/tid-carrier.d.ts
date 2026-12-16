@@ -2,6 +2,12 @@ import type { Task } from "./index.js";
 
 type Deferred = PromiseLike<unknown> | Iterator<unknown> | AsyncIterator<unknown> | AsyncIterable<unknown>;
 
+/** A direct writer owns its mapping until close. */
+export function createSessionWriter(fd: number): {
+  (identity: { instanceId: string; sessionId: string; sessionEpoch: string } | null): boolean;
+  close(): void;
+};
+
 /** Publishes trusted AW session identity on the calling Linux thread. */
 export class TidCarrier {
   private constructor();

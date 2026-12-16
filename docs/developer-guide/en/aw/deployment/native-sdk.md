@@ -802,6 +802,45 @@ The SDK hashes the body locally with SHA-256 and sends only
 AW. Generic function profiles cannot infer this send boundary from a request
 object; built-in Agent adapters require separate verification.
 
+## Publish a direct thread identity on Linux
+
+Use this optional SDK writer when a trusted host supplies the original dispatch
+identity and the reader supports the layout below. Agree on this layout before
+deployment. The existing [registry-backed carrier](../providers/sec-core.md)
+uses a separate 16-byte record.
+
+1. Give each process instance a fresh, zeroed, writable `BPF_F_MMAPABLE`
+   array with 1,024 entries, a 32-bit key and a 1,024-byte value. Delegate only
+   that descriptor. For tests, use a private 0600 file of the same total size.
+2. In Python, import `SessionWriter` from `aw_sdk.session_writer` and call
+   `writer = SessionWriter(fd)`. In Node.js, [build the native addon](../providers/sec-core.md),
+   import `createSessionWriter` from `@anolisa/aw-sdk/tid-carrier` and call
+   `const writer = createSessionWriter(fd)` in the worker. You can close the
+   original descriptor after construction.
+3. Use one host callback per writer. Before each nonempty write, check the
+   SDK instance and the original session and epoch against the current
+   authorization. On mismatch, reject the call and leave the table intact.
+   The writer only stores the supplied identity. On the executing thread, publish
+   the SDK instance ID, session ID and original epoch as a Python tuple or a
+   JavaScript object with `instanceId`, `sessionId` and `sessionEpoch`.
+   Require `true` before tool entry. Restore the previous identity in a
+   `finally` block. Clear the outermost call with `None` or `null`.
+   Retire the worker on a failed restore. After all calls finish, call
+   `writer.close()`.
+
+The reader selects the table by verified process instance. At index
+`local_tid % 1024`, read two native-endian 64-bit words followed by three
+zero-padded UTF-8 fields in the order above. The fields occupy 256, 512 and
+240 bytes. The writer rejects embedded NULs and oversized fields. A busy
+entry rejects a competing writer.
+
+Read the sequence at offset 8 with acquire ordering. Copy the owner at offset
+0 and the fields at offset 16. Order these reads before the second sequence
+read. Require equal even sequences, owner `(local_tgid << 32) | local_tid`,
+and three nonempty fields. Use IDs in the writer's PID namespace. Check
+the identity and epoch against active policy before allowing access. A table
+entry reports execution identity only. The host supplies the policy and reader.
+
 ## Install and connect
 
 1. Install the core candidate tarball and only the optional framework adapter

@@ -45,6 +45,40 @@ function identity(task, sessionId, sessionEpoch) {
   return expected;
 }
 
+function addon() {
+  try {
+    return createRequire(import.meta.url)("./tid-carrier.node");
+  } catch (cause) {
+    throw new AwError("tid_carrier_native_unavailable", {
+      message: "Compile the optional tid-carrier.c addon beside tid-carrier.mjs",
+      cause,
+    });
+  }
+}
+
+/** Borrow a per-process table FD. Publish directly on this worker's thread. */
+export function createSessionWriter(fd) {
+  if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+    throw new AwError("tid_carrier_invalid_fd");
+  const write = addon()(fd, true);
+  function publish(identity) {
+    if (identity === null) return write(null);
+    const bytes = Buffer.alloc(1008);
+    function field(text, offset, size) {
+      if (typeof text !== "string" || !/[^\s\u0085\u001c-\u001f]/u.test(text) || text.includes("\0") ||
+          !text.isWellFormed() || Buffer.byteLength(text) > size)
+        throw new AwError("tid_carrier_binding_mismatch");
+      bytes.write(text, offset, size);
+    }
+    field(identity.instanceId, 0, 256);
+    field(identity.sessionId, 256, 512);
+    field(identity.sessionEpoch, 768, 240);
+    return write(bytes);
+  }
+  publish.close = () => write();
+  return publish;
+}
+
 export class TidCarrier {
   #open;
   #run;
@@ -70,15 +104,7 @@ export class TidCarrier {
     if ((pinned !== undefined && !isAbsolute(source)) || !isAbsolute(registryPath))
       throw new AwError("tid_carrier_path_must_be_absolute");
     this.#registry = registryPath;
-    let native;
-    try {
-      native = createRequire(import.meta.url)("./tid-carrier.node");
-    } catch (cause) {
-      throw new AwError("tid_carrier_native_unavailable", {
-        message: "Compile the optional tid-carrier.c addon beside tid-carrier.mjs",
-        cause,
-      });
-    }
+    const native = addon();
     // Path callers can provision the map before the first admitted tool.
     // A borrowed FD is valid only for the duration of this constructor.
     if (pinned === undefined) this.#run = native(source, pinned);

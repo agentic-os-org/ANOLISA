@@ -23,6 +23,9 @@ try:
     store = getattr(_atomic, "__atomic_store_8")
     store.argtypes = [C.c_void_p, C.c_uint64, C.c_int]
     store.restype = None
+    advance = getattr(_atomic, "__atomic_fetch_add_8")
+    advance.argtypes = store.argtypes
+    advance.restype = C.c_uint64
     _cas = getattr(_atomic, "__atomic_compare_exchange_8")
     _cas.argtypes = [
         C.c_void_p,
@@ -88,7 +91,7 @@ def open_pin(path: str) -> int:
     return _bpf(7, struct.pack("=QII", C.addressof(name), 0, 0))  # BPF_OBJ_GET
 
 
-def check_map(fd: int) -> None:
+def check_map(fd: int, stride: int = STRIDE) -> None:
     # The launcher can delegate mmap access to a worker without bpf(2).
     try:
         with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as source:
@@ -104,16 +107,17 @@ def check_map(fd: int) -> None:
         kind, _, key_size, value_size, entries, flags = info
     except (KeyError, ValueError) as error:
         raise AwError("tid_carrier_invalid_map") from error
-    if (kind, key_size, value_size, entries) != (2, 4, STRIDE, SLOTS) or not flags & (
+    if (kind, key_size, value_size, entries) != (2, 4, stride, SLOTS) or not flags & (
         1 << 10
     ):
         raise AwError("tid_carrier_invalid_map")
 
 
-def map_region(fd: int) -> mmap.mmap:
+def map_region(fd: int, stride: int = STRIDE) -> mmap.mmap:
     """Validate and map the same open file, even if the caller reuses its FD."""
     if type(fd) is not int or not 0 <= fd < 2**31:
         raise AwError("tid_carrier_invalid_fd")
+    size = stride * SLOTS
     owned = os.dup(fd)
     try:
         if fcntl.fcntl(owned, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDWR:
@@ -122,12 +126,12 @@ def map_region(fd: int) -> mmap.mmap:
         if stat.S_ISREG(info.st_mode):
             if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
                 raise AwError("tid_carrier_private_file_required")
-            if info.st_size != SIZE:
+            if info.st_size != size:
                 raise AwError("tid_carrier_invalid_size")
         else:
-            check_map(owned)
+            check_map(owned, stride)
         return mmap.mmap(
-            owned, SIZE, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
+            owned, size, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE
         )
     finally:
         os.close(owned)
