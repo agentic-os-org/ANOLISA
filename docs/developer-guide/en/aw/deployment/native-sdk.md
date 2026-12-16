@@ -622,6 +622,11 @@ asyncio.run(main())
   `source.session(...)` in TypeScript; `async with source.session(...)` in
   Python), owning one `Admission` and immutable `Task`. Narrowing session events
   cannot skip admitted Task routes (`source_route_coverage_incomplete`).
+- **Approval events**. When you supply `onApprovalRequested` (TypeScript) or
+  `on_approval_requested` (Python), `LanguageSource.create` adds
+  `permission.request` if you omit `events` or pass the default set
+  (`input.submit`, `tool.before`, `tool.after`) in any order. For other event
+  sets, include `permission.request` explicitly to handle native prompts.
 - **Compaction observation**: Include `compact.before` in the Source events and
   configure an `observe` step with `on_error: report`. After selecting content
   and before the first fold or summary, call

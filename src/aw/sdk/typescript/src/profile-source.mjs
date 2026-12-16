@@ -43,6 +43,8 @@ function wireCapabilities(hooks, targets, onApprovalRequested) {
     withholdResult:
       hooks["tool.after"]?.failure_actions.includes("withhold_result"),
   });
+  // A profile can present native prompts only at an installed permission hook.
+  if (!hooks["permission.request"]) delete base.events["permission.request"];
   for (const [event, hook] of Object.entries(hooks))
     base.events[event] = base.events[event].filter((effect) =>
       hook.effects.includes(effect),
