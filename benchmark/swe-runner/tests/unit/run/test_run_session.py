@@ -335,10 +335,11 @@ class TestRunSession:
 
         with (
             patch("swe_runner.run.session.check_agent_environment"),
-            patch("swe_runner.run.session.get_agent"),
+            patch("swe_runner.run.session.get_agent") as get_agent,
             patch("swe_runner.run.session.load_dataset", return_value=cases),
             patch("swe_runner.run.session.Orchestrator.run_single", side_effect=save),
         ):
+            get_agent.return_value.name = settings.agent.name
             with pytest.raises(OSError):
                 RunSession(settings).execute()
             assert store.load_attempted_instance_ids() == {"first"}
