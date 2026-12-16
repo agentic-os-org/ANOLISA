@@ -161,11 +161,11 @@ class RunOutputStore:
         logger.info("OUTPUT_SAVE_END instance=%s", result.instance.instance_id)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:
-        if not self.run_metadata_path.exists():
-            return None
         try:
             payload = load_run_metadata(self.run_metadata_path)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+        except FileNotFoundError:
+            return None
+        except ValueError as exc:
             logger.warning("RUN_METADATA_LOAD_EXISTING_FAILED file=%s error=%s", self.run_metadata_path, exc)
             return None
         return payload
