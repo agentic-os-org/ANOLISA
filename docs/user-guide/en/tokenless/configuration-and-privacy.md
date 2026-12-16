@@ -605,7 +605,12 @@ them from source control or backups as required by your data policy.
 - Business data returned by an API.
 - Access tokens, cookies, or credentials found in logs.
 
-The `tokenless` CLI's SQLite recorder attempts to set `stats.db` to `0600` whenever it opens the database. The bundled RTK statistics patch can create or open the same file directly and does not apply that permission change itself. Do not rely on the process umask; verify the deployed database and sidecars:
+On Unix, both writers enforce `0600` on `stats.db` and its existing `-wal`, `-shm`, and `-journal` sidecars before SQLite opens the file, so new databases and SQLite-created sidecars are not left world-readable:
+
+- The `tokenless` CLI's SQLite recorder creates or tightens `stats.db` and existing sidecars before opening SQLite, checks sidecars again after WAL initialization (and re-tightens existing files during space reclamation), and then reuses the open connection for ordinary record writes. If `stats.db` or an existing sidecar cannot be secured before open—or sidecars fail the post-WAL check—opening fails closed (`tokenless stats` commands return an error, while compression hooks warn and continue without recording).
+- The bundled RTK statistics patch runs the same pre-open check before opening `stats.db`—silently skipping the stats write while preserving wrapped command output and exit status if securing fails—and performs a best-effort sidecar check after the write attempt.
+
+Legacy `0644` files created by earlier versions are tightened on the next write; do not rely on the process umask, and verify the deployed database and sidecars:
 
 ```bash
 ls -l ~/.tokenless/stats.db*
