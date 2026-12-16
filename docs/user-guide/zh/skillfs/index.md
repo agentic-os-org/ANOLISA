@@ -991,6 +991,10 @@ control plane 是 opt-in 且需认证的。endpoint 按优先级解析：
 2. 配置文件 `[control_socket].path`
 3. 默认的每用户 endpoint `/run/user/<uid>/skillfs/control.sock`
 
+请为控制套接字指定专用目录。绑定前，SkillFS 以 `0700` 权限创建缺失的目录。
+如果父目录已存在，SkillFS 会检查属主，并将权限设为 `0700`。卸载后该权限仍然生效。
+如果父目录属于其他用户，或 SkillFS 无法保护该目录，启动会失败。套接字权限为 `0600`。
+
 executable peer 未给显式 path 时使用默认 endpoint；HMAC mode 要求显式 path。仅给
 显式 path 而未配置 peer mode 为配置错误；两者都没有则 control plane 保持关闭。默认
 endpoint 绝不 fallback 到 `/tmp` 或 `/var/tmp`——若 `/run/user/<uid>` 不可用，启动会返回明确且可操作的
