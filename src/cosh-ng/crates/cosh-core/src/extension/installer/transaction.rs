@@ -447,6 +447,11 @@ impl ExtensionInstaller {
     }
 
     /// Cancels a prepared operation and removes its staged payload.
+    ///
+    /// Only a still-prepared operation can be cancelled: a receipt means the
+    /// operation already completed, and a missing record means the operation
+    /// id never existed in this store. Both must report an error instead of a
+    /// silent `cancelled` success that leaves committed state untouched.
     pub fn cancel(&self, operation_id: &str) -> Result<(), InstallerError> {
         self.recover()?;
         validate_operation_id(operation_id)?;
@@ -460,8 +465,21 @@ impl ExtensionInstaller {
                 "operation has entered atomic switch and cannot be cancelled",
             ));
         }
+        let operation = self.store.operation(operation_id);
+        if !operation.exists() {
+            if self.store.receipt(operation_id).exists() {
+                return Err(InstallerError::new(
+                    "extension_operation_already_committed",
+                    "operation has already completed and cannot be cancelled",
+                ));
+            }
+            return Err(InstallerError::new(
+                "extension_operation_not_found",
+                format!("no prepared operation exists for {operation_id}"),
+            ));
+        }
         remove_dir_if_exists(&self.store.staging(operation_id))?;
-        remove_file_if_exists(&self.store.operation(operation_id))
+        remove_file_if_exists(&operation)
     }
 
     /// Removes one managed installation and rolls back if state persistence fails.

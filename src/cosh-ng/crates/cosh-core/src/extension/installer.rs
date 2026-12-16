@@ -1257,4 +1257,65 @@ mod tests {
             preflight.risk_summary.credential
         );
     }
+
+    #[test]
+    fn cancel_removes_prepared_operation_staging_and_record() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        assert!(installer.store.staging(&preflight.operation_id).exists());
+        assert!(installer.store.operation(&preflight.operation_id).exists());
+
+        installer.cancel(&preflight.operation_id).unwrap();
+
+        assert!(!installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.operation(&preflight.operation_id).exists());
+        assert!(!installer.store.receipt(&preflight.operation_id).exists());
+        assert!(!installer.store.installation("example.ops").exists());
+    }
+
+    #[test]
+    fn cancel_rejects_committed_operation_without_touching_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+
+        let error = installer.cancel(&preflight.operation_id).unwrap_err();
+
+        assert_eq!(error.code(), "extension_operation_already_committed");
+        assert!(installer.store.receipt(&preflight.operation_id).exists());
+        assert!(installer
+            .store
+            .installation("example.ops")
+            .join(PAYLOAD_DIR)
+            .is_dir());
+        let error = installer.cancel(&preflight.operation_id).unwrap_err();
+        assert_eq!(error.code(), "extension_operation_already_committed");
+    }
+
+    #[test]
+    fn cancel_rejects_operation_that_never_existed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let unknown = "deadbeef-0000-4000-8000-000000000000";
+
+        let error = installer.cancel(unknown).unwrap_err();
+
+        assert_eq!(error.code(), "extension_operation_not_found");
+        assert!(!installer.store.receipt(unknown).exists());
+    }
 }

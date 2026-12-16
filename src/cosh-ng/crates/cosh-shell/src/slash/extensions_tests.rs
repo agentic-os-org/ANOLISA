@@ -316,6 +316,48 @@ esac"#,
 }
 
 #[test]
+fn extensions_cancel_surfaces_registry_error_for_committed_operation() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"cancel"'*)
+    printf '%s\n' '{"success":false,"error":"extension_operation_already_committed: operation has already completed and cannot be cancelled"}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = en_state();
+    let mut buf = Vec::new();
+    render_extensions_command("cancel op-1", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(
+        output.contains("extension_operation_already_committed"),
+        "{output}"
+    );
+    assert!(!output.contains("Operation cancelled"), "{output}");
+}
+
+#[test]
+fn extensions_cancel_reports_success_for_pending_operation() {
+    let (_executable_guard, adapter, script) = mock_core(
+        r#"read REQUEST
+case "$REQUEST" in
+  *'"action":"cancel"'*'"operation_id":"op-1"'*)
+    printf '%s\n' '{"success":true,"data":{"operation_id":"op-1","cancelled":true}}'
+    ;;
+  *) printf '%s\n' '{"success":false,"error":"unexpected action"}' ;;
+esac"#,
+    );
+    let mut state = en_state();
+    let mut buf = Vec::new();
+    render_extensions_command("cancel op-1", &adapter, &mut state, &mut buf).unwrap();
+    let _ = std::fs::remove_file(script);
+    let output = String::from_utf8(buf).unwrap();
+    assert!(output.contains("Operation cancelled."), "{output}");
+}
+
+#[test]
 fn extensions_settings_redacts_sensitive_registry_values() {
     let (_executable_guard, adapter, script) = mock_core(
         r#"read REQUEST
