@@ -220,7 +220,10 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 ### `aw service status` 与 `aw service stop`
 
-在 `--config FILE` 与 `--socket ABS_PATH` 中二选一。两者均不启动服务且返回 JSON。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
+用 `--config FILE` 定位服务。使用短策略时，可加上 `--binding FILE` 指定部署绑定。仅指定 `--binding` 时，AW 读取当前目录的 `aw.yaml`。如果使用完整配置，或绑定指定的服务与已记录的连接不一致，AW 会拒绝该绑定。
+直接使用 socket 时，单独指定 `--socket ABS_PATH`，不同时传入 `--config` 或 `--binding`。
+
+两条命令均返回 JSON，且不会启动服务。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
 
 ### `aw update`
 
