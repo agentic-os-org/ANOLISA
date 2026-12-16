@@ -49,7 +49,9 @@ BLOCK_SCALAR_START_RE = re.compile(r"""^[|>][+-]?[1-9]?[+-]?(?:[ \t]|$)""")
 BLOCK_SCALAR_END_RE = re.compile(r"""(?:^|[:\-?][ \t]+)(?:(?:&|!)[^\s,\[\]{}:]+[ \t]+)*[|>][+-]?[1-9]?[+-]?$""")
 DOC_MARKER_RE = re.compile(r"""^(?:---|\.\.\.)(?:[ \t]|$)""")
 ANCHOR_ALIAS_RE = re.compile(r"""(?:^|[\s,\[\{:?\-])(?:&|\*)[^\s,\[\]{}:]+""")
-MERGE_KEY_RE = re.compile(r"""^[ \t]*<<[ \t]*:""")
+MERGE_KEY_RE = re.compile(r"""^[ \t]*(?:<<[ \t]*:(?:[ \t]|$)|(?:"<<"|'<<')[ \t]*:)""")
+FLOW_MERGE_KEY_RE = re.compile(r"""(?:^|[\s,{])(?:<<|"<<"|'<<')[ \t]*:""")
+FLOW_TAG_RE = re.compile(r"""(?:^|[\s,])!""")
 WS_CKPT_MENTION_RE = re.compile(r"""(?:^|[\s,\[\{:,'"])ws-ckpt(?:$|[\s,\[\}\]:,'"])""")
 XATTR_UNSUPPORTED_ERRNOS = tuple(
     e for e in (getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None)) if e is not None
@@ -126,6 +128,8 @@ def _clean_flow_list(rest):
     code, unquoted, unclosed, _, single_outer = _scan_line(stripped)
     if unclosed or not code.endswith("]") or not single_outer or any(c in unquoted[1:-1] for c in "[]{}"):
         _fail("multi-line, nested, or malformed flow list in plugins.enabled is not supported")
+    if FLOW_TAG_RE.search(unquoted[1:-1]):
+        _fail("tagged entry in plugins.enabled is not supported")
     kept, removed = [], False
     for item in (it for it in _scan_line(code[1:-1], split_commas=True) if it):
         unq = item[1:-1] if len(item) >= 2 and item[0] == item[-1] and item[0] in ("'", '"') else item
@@ -327,15 +331,22 @@ def _clean_config_text(original):
                     if seen_plugins:
                         _fail("duplicate top-level plugins: key is not supported")
                     seen_plugins = True
-                    rc, _, rq, _, single_outer = _scan_line(pm.group(2) or "")
+                    rc, ru, rq, _, single_outer = _scan_line(pm.group(2) or "")
                     if rc == "":
                         in_plugins, p_hdr, p_indent = True, len(out), None
                         p_kept = p_removed = seen_enabled = seen_ws_ckpt = False
                     elif not (
                         rc.lower() in ("{}", "null", "~")
-                        or (not rq and rc.startswith("{") and single_outer and not WS_CKPT_MENTION_RE.search(rc))
+                        or (
+                            not rq
+                            and rc.startswith("{")
+                            and single_outer
+                            and not WS_CKPT_MENTION_RE.search(rc)
+                            and not FLOW_MERGE_KEY_RE.search(rc)
+                            and not ANCHOR_ALIAS_RE.search(ru)
+                        )
                     ):
-                        _fail("unsupported plugins: syntax (flow mapping, anchor, or tag)")
+                        _fail("unsupported plugins: syntax (flow mapping, merge key, anchor, or tag)")
                     out.append(line)
                     continue
             top_quote, bad, outer_u = _advance_outer_state(body, top_quote, top_flow_stack)
@@ -411,6 +422,8 @@ def _clean_config_text(original):
         if indent == p_indent:
             if stripped == "?" or stripped.startswith(("? ", "?\t")):
                 _fail("explicit complex key under plugins: is not supported")
+            if MERGE_KEY_RE.match(body):
+                _fail("merge key (<<) under plugins: is not supported")
             wm = WS_CKPT_RE.match(body)
             if wm:
                 if seen_ws_ckpt:
