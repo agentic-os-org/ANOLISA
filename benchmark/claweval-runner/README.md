@@ -443,6 +443,10 @@ batch results. A configured `defaults.trace_dir` can name a batch directory or i
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 
+When using `summarize_results.py --output`, choose a file separate from the selected batch,
+the configuration used to locate it, and any loaded trial reports. The command rejects
+links to those inputs too. You can still replace an existing summary.
+
 | Issue | Fix |
 |---|---|
 | `uv` command not found after setup | `python -m pip install --upgrade uv` (rerun setup) |
