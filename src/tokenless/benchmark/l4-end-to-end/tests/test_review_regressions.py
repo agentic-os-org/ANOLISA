@@ -2106,3 +2106,29 @@ def test_disclosure_audit_uses_the_cached_runner_dataset(
     )
     audit.main()
     assert requested == ["SWE-bench/SWE-bench_Lite"]
+
+
+@pytest.mark.parametrize("consumer", ["analysis", "reproducibility"])
+def test_foreign_repeat_cannot_certify_an_interrupted_sweep(tmp_path: Path, consumer: str):
+    repeat = tmp_path / "host1" / "out" / "repeat-2"
+    base = repeat / "arm-a"
+    (base / "run" / "results").mkdir(parents=True)
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=2 arms=a instances=1\n"
+        "[sweep] sweep repeat=1 arms=a instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n"
+    )
+    (base / "report.json").write_text(
+        json.dumps({"instances": {"case": {"prompt_tokens": 50}}})
+    )
+    (base / "run" / "results" / "case.json").write_text(
+        json.dumps({"instance_id": "case", "success": True, "patch_produced": True})
+    )
+    if consumer == "analysis":
+        analysis = load_analysis()
+        analysis.ARMS = ["a"]
+        with pytest.raises(SystemExit, match="repeat"):
+            analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 2)
+    else:
+        repro = load_analysis("analyze_reproducibility")
+        assert repro.read_cell(str(tmp_path), "host1", 2, "a") is None

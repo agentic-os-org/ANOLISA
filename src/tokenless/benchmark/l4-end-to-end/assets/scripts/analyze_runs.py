@@ -152,7 +152,7 @@ def guard_clean(runs, hosts_map, repeat):
     A flagged arm is voided when its final attempt failed activation or report
     generation (see :data:`ACTIVATION_FAILURE_MARKERS`).
     """
-    start_re = re.compile(r"sweep repeat=\d+ arms=([^ ]+)")
+    start_re = re.compile(r"sweep repeat=(\d+) arms=([^ ]+)")
     bad_re = re.compile(r"arms whose evidence did not hold:([^\n]*)")
     out = {}
     for host, hdir in hosts_map.items():
@@ -166,7 +166,9 @@ def guard_clean(runs, hosts_map, repeat):
         for line in text.splitlines():
             start = start_re.search(line)
             if start:
-                current = set(start.group(1).split(","))
+                if (start.group(1).lstrip("0") or "0") != str(repeat):
+                    raise SystemExit(f"{host}: sweep repeat {start.group(1)} does not match {repeat}")
+                current = set(start.group(2).split(","))
                 # 新 attempt 未完成时，旧 verdict 不再有效；未重跑的其他臂仍保留。
                 for arm in current:
                     verdict[arm] = None
