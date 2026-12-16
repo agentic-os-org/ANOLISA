@@ -919,6 +919,66 @@ def test_token_report_writes_totals_and_the_metric_definition(tmp_path: Path) ->
     assert "requests" in result.output, "prompt volume must never be printed without the round count"
 
 
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+def test_token_report_preserves_input_stores(tmp_path: Path, alias: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "first", aggregate_input=100)
+    _write_token_store(profiles, "second", aggregate_input=100)
+    store = next((profiles / "second").rglob("openclaw-agent.sqlite"))
+    previous = store.read_bytes()
+    output = tmp_path / "report.json"
+    if alias == "direct":
+        output = store
+    elif alias == "hardlink":
+        output.hardlink_to(store)
+    else:
+        try:
+            output.symlink_to(store)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "input SQLite store" in result.output
+    assert store.read_bytes() == previous
+    assert output.samefile(store)
+
+
+@pytest.mark.parametrize("failure", ["serialize", "flush", "replace"])
+def test_token_report_preserves_previous_report_on_io_error(tmp_path: Path, failure: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    output = reports / "report.json"
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    target = {"serialize": "json.dump", "flush": "os.fsync", "replace": "os.replace"}[failure]
+    with patch(target, side_effect=OSError("simulated I/O failure")):
+        result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "simulated I/O failure" in result.output
+    assert output.read_bytes() == previous
+    assert list(reports.iterdir()) == [output]
+
+
+def test_token_report_replaces_existing_report(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    output.write_text("old report", encoding="utf-8")
+    previous_mode = output.stat().st_mode
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["totals"]["requests"] == 2
+    assert output.stat().st_mode == previous_mode
+
+
 def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> None:
     """A schema drift must break the run instead of shipping a plausible number."""
     import json as json_mod
