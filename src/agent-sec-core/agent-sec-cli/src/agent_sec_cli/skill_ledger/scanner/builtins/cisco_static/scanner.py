@@ -25,8 +25,7 @@ _SKILL_MANIFEST = "SKILL.md"
 _DEFAULT_MAX_FILE_BYTES = 1_000_000
 _FRONT_MATTER_MAX_DEPTH = 32
 _FRONT_MATTER_MAX_NODES = 10_000
-_FRONT_MATTER_MAX_CHARS = 8 * 1024 * 1024
-_YAML_BLOCK_HEADER_TOKEN_RE = re.compile(r"[|>][0-9+-]*")
+_FRONT_MATTER_MAX_BYTES = 8 * 1024 * 1024
 _SKIP_DIRS = frozenset(
     {
         ".git",
@@ -157,7 +156,7 @@ def scan_skill(
     skill_text = _read_required_text(skill_path, _SKILL_MANIFEST, findings)
     front_matter: dict[str, Any] = {}
     body_text = skill_text
-    front_matter_scan: str | None = None
+    front_matter_scan: list[str] = []
     if skill_text is not None:
         front_matter, body_text, front_matter_scan = _scan_skill_manifest(
             skill_text, findings
@@ -182,14 +181,15 @@ def scan_skill(
         try:
             if rule.target == "skill" and skill_text is not None:
                 _apply_rule(rule, _SKILL_MANIFEST, body_text, findings)
-                if front_matter_scan:
-                    _apply_rule(
+                for segment in front_matter_scan:
+                    if _apply_rule(
                         rule,
                         _SKILL_MANIFEST,
-                        front_matter_scan,
+                        segment,
                         findings,
                         line_override=1,
-                    )
+                    ):
+                        break
             elif rule.target == "all_text":
                 for text_file in text_files:
                     _apply_rule(rule, text_file.rel_path, text_file.text, findings)
@@ -256,15 +256,104 @@ def _load_rules() -> tuple[StaticRule, ...]:
     return tuple(rules)
 
 
+class _FrontMatterLimitError(Exception):
+    """Raised when bounded YAML construction exceeds a front-matter limit."""
+
+
+class _FrontMatterBudget:
+    """Track UTF-8 echo bytes accepted into front-matter rule scanning."""
+
+    def __init__(self) -> None:
+        self.remaining = _FRONT_MATTER_MAX_BYTES
+
+    def take(self, text: str) -> bool:
+        size = len(text.encode("utf-8"))
+        if size > self.remaining:
+            return False
+        self.remaining -= size
+        return True
+
+
+class _BoundedFrontMatterLoader(yaml.SafeLoader):
+    """Compose only bounded YAML graphs before SafeConstructor builds metadata."""
+
+    def __init__(self, stream: str) -> None:
+        super().__init__(stream)
+        self._front_matter_nodes = 0
+        self._front_matter_depth = 0
+
+    def compose_node(self, parent: Any, index: Any) -> yaml.Node:
+        self._front_matter_depth += 1
+        try:
+            if self._front_matter_depth > _FRONT_MATTER_MAX_DEPTH + 1:
+                raise _FrontMatterLimitError()
+            if not self.check_event(yaml.AliasEvent):
+                self._front_matter_nodes += 1
+                if self._front_matter_nodes > _FRONT_MATTER_MAX_NODES:
+                    raise _FrontMatterLimitError()
+            return super().compose_node(parent, index)
+        finally:
+            self._front_matter_depth -= 1
+
+
+def _validate_front_matter_graph(node: yaml.Node) -> None:
+    """Bound alias expansion, nesting and decoded scalar bytes before construction."""
+    remaining_nodes = _FRONT_MATTER_MAX_NODES
+    remaining_bytes = _FRONT_MATTER_MAX_BYTES
+    active: set[int] = set()
+
+    def visit(current: yaml.Node, depth: int) -> None:
+        nonlocal remaining_nodes, remaining_bytes
+        if depth > _FRONT_MATTER_MAX_DEPTH:
+            raise _FrontMatterLimitError()
+        marker = id(current)
+        if marker in active:
+            raise _FrontMatterLimitError()
+        remaining_nodes -= 1
+        if remaining_nodes < 0:
+            raise _FrontMatterLimitError()
+        if isinstance(current, yaml.ScalarNode):
+            remaining_bytes -= len(str(current.value).encode("utf-8"))
+            if remaining_bytes < 0:
+                raise _FrontMatterLimitError()
+            return
+        active.add(marker)
+        try:
+            if isinstance(current, yaml.SequenceNode):
+                for child in current.value:
+                    visit(child, depth + 1)
+            elif isinstance(current, yaml.MappingNode):
+                for key, value in current.value:
+                    visit(key, depth + 1)
+                    visit(value, depth + 1)
+        finally:
+            active.remove(marker)
+
+    visit(node, 0)
+
+
+def _parse_front_matter(raw_yaml: str) -> Any:
+    """Parse bounded front matter without constructing metadata before limits run."""
+    loader = _BoundedFrontMatterLoader(raw_yaml)
+    try:
+        node = loader.get_single_node()
+        if node is None:
+            return None
+        _validate_front_matter_graph(node)
+        return loader.construct_document(node)
+    finally:
+        loader.dispose()
+
+
 def _scan_skill_manifest(
     text: str,
     findings: list[dict[str, Any]],
-) -> tuple[dict[str, Any], str, str | None]:
-    """Validate SKILL.md front matter and return ``(metadata, body, front_matter_scan)``."""
+) -> tuple[dict[str, Any], str, list[str]]:
+    """Validate SKILL.md front matter and return ``(metadata, body, scan_segments)``."""
     metadata: dict[str, Any] = {}
     body = text
     front_matter_present = False
-    front_matter_scan: str | None = None
+    front_matter_scan: list[str] = []
 
     lines = text.splitlines()
     if lines and lines[0].strip() == "---":
@@ -295,61 +384,35 @@ def _scan_skill_manifest(
         else:
             raw_yaml = "\n".join(lines[1:closing_idx])
             body = "\n".join(lines[closing_idx + 1 :])
-            front_matter_scan = raw_yaml
-            try:
-                parsed = yaml.safe_load(raw_yaml) or {}
-                if isinstance(parsed, dict):
-                    metadata = parsed
-                    strings, complete = _collect_metadata_strings(metadata)
-                    if not complete:
-                        findings.append(
-                            _finding(
-                                rule="skill-frontmatter-invalid",
-                                severity="medium",
-                                message="SKILL.md front matter exceeds metadata scan limits.",
-                                file=_SKILL_MANIFEST,
-                                line=1,
-                                metadata={
-                                    "category": "manifest",
-                                    "title": "Skill metadata exceeds scan limits",
-                                    "remediation": "Keep SKILL.md front matter small and non-recursive.",
-                                },
+            if len(raw_yaml.encode("utf-8")) > _FRONT_MATTER_MAX_BYTES:
+                findings.append(_front_matter_limit_finding())
+            else:
+                try:
+                    parsed_value = _parse_front_matter(raw_yaml)
+                    parsed = parsed_value or {}
+                    if isinstance(parsed, dict):
+                        metadata = parsed
+                        budget = _FrontMatterBudget()
+                        strings, complete = _collect_metadata_strings(metadata, budget)
+                        if complete:
+                            comments, complete = _collect_comment_strings(
+                                raw_yaml, budget
                             )
-                        )
-                    comments = _yaml_comment_text(raw_yaml)
-                    if comments:
-                        strings.append(comments)
-                    front_matter_scan = "\n".join(strings)
-                else:
-                    findings.append(
-                        _finding(
-                            rule="skill-frontmatter-invalid",
-                            severity="medium",
-                            message="SKILL.md front matter must be a YAML object.",
-                            file=_SKILL_MANIFEST,
-                            line=1,
-                            metadata={
-                                "category": "manifest",
-                                "title": "Invalid Skill metadata",
-                                "remediation": "Use key-value YAML front matter.",
-                            },
-                        )
-                    )
-            except (yaml.YAMLError, RecursionError) as exc:
-                findings.append(
-                    _finding(
-                        rule="skill-frontmatter-invalid",
-                        severity="medium",
-                        message=f"SKILL.md front matter is invalid YAML: {exc}",
-                        file=_SKILL_MANIFEST,
-                        line=1,
-                        metadata={
-                            "category": "manifest",
-                            "title": "Invalid Skill metadata",
-                            "remediation": "Fix YAML syntax in SKILL.md front matter.",
-                        },
-                    )
-                )
+                            strings.extend(comments)
+                        if complete:
+                            front_matter_scan = strings
+                        else:
+                            findings.append(_front_matter_limit_finding())
+                            front_matter_scan = _raw_front_matter_segment(raw_yaml)
+                    else:
+                        findings.append(_front_matter_not_object_finding())
+                        front_matter_scan = _raw_front_matter_segment(raw_yaml)
+                except _FrontMatterLimitError:
+                    findings.append(_front_matter_limit_finding())
+                    front_matter_scan = _raw_front_matter_segment(raw_yaml)
+                except (yaml.YAMLError, RecursionError, TypeError, ValueError) as exc:
+                    findings.append(_front_matter_invalid_yaml_finding(exc))
+                    front_matter_scan = _raw_front_matter_segment(raw_yaml)
 
     if not front_matter_present:
         findings.append(
@@ -387,18 +450,68 @@ def _scan_skill_manifest(
     return metadata, body, front_matter_scan
 
 
+def _front_matter_limit_finding() -> dict[str, Any]:
+    return _finding(
+        rule="skill-frontmatter-invalid",
+        severity="medium",
+        message="SKILL.md front matter exceeds metadata scan limits.",
+        file=_SKILL_MANIFEST,
+        line=1,
+        metadata={
+            "category": "manifest",
+            "title": "Skill metadata exceeds scan limits",
+            "remediation": "Keep SKILL.md front matter small and non-recursive.",
+        },
+    )
+
+
+def _front_matter_not_object_finding() -> dict[str, Any]:
+    return _finding(
+        rule="skill-frontmatter-invalid",
+        severity="medium",
+        message="SKILL.md front matter must be a YAML object.",
+        file=_SKILL_MANIFEST,
+        line=1,
+        metadata={
+            "category": "manifest",
+            "title": "Invalid Skill metadata",
+            "remediation": "Use key-value YAML front matter.",
+        },
+    )
+
+
+def _front_matter_invalid_yaml_finding(exc: Exception) -> dict[str, Any]:
+    return _finding(
+        rule="skill-frontmatter-invalid",
+        severity="medium",
+        message=f"SKILL.md front matter is invalid YAML: {exc}",
+        file=_SKILL_MANIFEST,
+        line=1,
+        metadata={
+            "category": "manifest",
+            "title": "Invalid Skill metadata",
+            "remediation": "Fix YAML syntax in SKILL.md front matter.",
+        },
+    )
+
+
+def _raw_front_matter_segment(raw_yaml: str) -> list[str]:
+    return [raw_yaml] if raw_yaml else []
+
+
 def _normalize_front_matter_scalar(value: str) -> str:
     """Flatten decoded scalar line breaks so line-based rules see YAML folding."""
     return value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", " ")
 
 
-def _collect_metadata_strings(value: Any) -> tuple[list[str], bool]:
-    """Collect decoded metadata strings without following cycles or alias blowups."""
+def _collect_metadata_strings(
+    value: Any,
+    budget: _FrontMatterBudget,
+) -> tuple[list[str], bool]:
+    """Collect decoded metadata strings, counting alias expansion against the budget."""
     strings: list[str] = []
-    seen_containers: set[int] = set()
     queue: deque[tuple[Any, int]] = deque([(value, 0)])
     nodes = 0
-    chars = 0
     while queue:
         item, depth = queue.popleft()
         nodes += 1
@@ -406,19 +519,14 @@ def _collect_metadata_strings(value: Any) -> tuple[list[str], bool]:
             return strings, False
         if isinstance(item, str):
             text = _normalize_front_matter_scalar(item)
-            if chars + len(text) > _FRONT_MATTER_MAX_CHARS:
+            if not budget.take(text):
                 return strings, False
-            chars += len(text)
             if text:
                 strings.append(text)
             continue
         if isinstance(item, (dict, list, tuple, set, frozenset)):
-            marker = id(item)
-            if marker in seen_containers:
-                continue
             if depth >= _FRONT_MATTER_MAX_DEPTH:
                 return strings, False
-            seen_containers.add(marker)
             if isinstance(item, dict):
                 children: list[Any] = []
                 for key, child in item.items():
@@ -432,71 +540,88 @@ def _collect_metadata_strings(value: Any) -> tuple[list[str], bool]:
     return strings, True
 
 
-def _is_yaml_block_scalar_header(code: str) -> bool:
-    stripped = code.rstrip()
-    if not stripped:
-        return False
-    token_start = len(stripped)
-    while token_start > 0 and stripped[token_start - 1] not in " \t":
-        token_start -= 1
-    token = stripped[token_start:]
-    if _YAML_BLOCK_HEADER_TOKEN_RE.fullmatch(token) is None:
-        return False
-    prefix = stripped[:token_start].rstrip()
-    return bool(prefix) and prefix[-1] in ":-"
-
-
-def _yaml_comment_text(raw: str) -> str:
-    """Extract YAML comments outside quoted and block scalars."""
-    comments: list[str] = []
-    quote: str | None = None
-    block_indent: int | None = None
-    for line in raw.splitlines():
-        indent = len(line) - len(line.lstrip(" "))
-        if block_indent is not None:
-            if not line.strip():
-                continue
-            if indent > block_indent:
-                continue
-            block_indent = None
-        stripped = line.lstrip(" \t")
-        if quote is None and stripped.startswith("#"):
-            comments.append(stripped)
+def _yaml_scalar_spans(raw: str) -> list[tuple[int, int]]:
+    """Return source spans that YAML tokenizes as scalar content, not comments."""
+    spans: list[tuple[int, int]] = []
+    for token in yaml.scan(raw, Loader=yaml.SafeLoader):
+        if not isinstance(token, yaml.ScalarToken):
             continue
+        start = token.start_mark.index
+        end = token.end_mark.index
+        if token.style in ("|", ">"):
+            header_end = raw.find("\n", start)
+            if header_end != -1 and header_end < end:
+                start = header_end + 1
+            else:
+                continue
+        if end > start:
+            spans.append((start, end))
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _collect_comment_strings(
+    raw: str,
+    budget: _FrontMatterBudget,
+) -> tuple[list[str], bool]:
+    """Extract contiguous comment regions outside YAML scalar source spans."""
+    spans = _yaml_scalar_spans(raw)
+    span_index = 0
+    comments: list[str] = []
+    group: list[str] = []
+
+    def flush_group() -> bool:
+        if not group:
+            return True
+        comment = "\n".join(group)
+        group.clear()
+        if not budget.take(comment):
+            return False
+        comments.append(comment)
+        return True
+
+    offset = 0
+    for line in raw.split("\n"):
+        while span_index < len(spans) and spans[span_index][1] <= offset:
+            span_index += 1
         comment_start: int | None = None
-        index = 0
-        length = len(line)
-        while index < length:
-            char = line[index]
-            if quote == "'":
-                if char == "'":
-                    if index + 1 < length and line[index + 1] == "'":
-                        index += 2
-                        continue
-                    quote = None
-                index += 1
+        for rel, char in enumerate(line):
+            if char != "#":
                 continue
-            if quote == '"':
-                if char == "\\":
-                    index += 2
-                    continue
-                if char == '"':
-                    quote = None
-                index += 1
+            absolute = offset + rel
+            while span_index < len(spans) and spans[span_index][1] <= absolute:
+                span_index += 1
+            if (
+                span_index < len(spans)
+                and spans[span_index][0] <= absolute < spans[span_index][1]
+            ):
                 continue
-            if char in ("'", '"') and (index == 0 or line[index - 1] in " \t:,[{"):
-                quote = char
-            elif char == "#" and (index == 0 or line[index - 1] in " \t"):
-                comment_start = index
+            if rel == 0 or line[rel - 1] in (" ", "\t"):
+                comment_start = rel
                 break
-            index += 1
-        code = line
-        if comment_start is not None:
-            comments.append(line[comment_start:])
-            code = line[:comment_start]
-        if quote is None and _is_yaml_block_scalar_header(code):
-            block_indent = indent
-    return "\n".join(comments)
+        if comment_start is None:
+            if not flush_group():
+                return comments, False
+        else:
+            comment = line[comment_start:]
+            if not line[:comment_start].strip():
+                group.append(comment)
+            else:
+                if not flush_group():
+                    return comments, False
+                if not budget.take(comment):
+                    return comments, False
+                comments.append(comment)
+        offset += len(line) + 1
+    if not flush_group():
+        return comments, False
+    return comments, True
 
 
 def _walk_skill_files(root: Path, findings: list[dict[str, Any]]) -> list[Path]:
@@ -718,11 +843,11 @@ def _apply_rule(
     findings: list[dict[str, Any]],
     *,
     line_override: int | None = None,
-) -> None:
-    """Apply one regex rule to one text buffer."""
+) -> bool:
+    """Apply one regex rule to one text buffer and report whether it matched."""
     match = rule.compiled.search(text)
     if match is None:
-        return
+        return False
     findings.append(
         _finding(
             rule=rule.id,
@@ -742,6 +867,7 @@ def _apply_rule(
             },
         )
     )
+    return True
 
 
 def _scan_undeclared_network(

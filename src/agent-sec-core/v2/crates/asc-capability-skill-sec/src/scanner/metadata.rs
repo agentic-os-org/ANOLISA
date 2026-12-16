@@ -9,16 +9,27 @@ use yaml_rust2::scanner::TScalarStyle;
 // Metadata needs only a small tree. Count alias expansion as well as source nodes.
 const MAX_NODES: usize = 10_000;
 const MAX_DEPTH: usize = 32;
+pub(super) const FRONT_MATTER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn parse(source: &str) -> Result<Value, ()> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ParseError {
+    Invalid,
+    Limit,
+}
+
+pub(super) fn parse(source: &str) -> Result<Value, ParseError> {
+    if source.len() > FRONT_MATTER_MAX_BYTES {
+        return Err(ParseError::Limit);
+    }
     let mut reader = Reader {
         parser: Parser::new_from_str(source),
         anchors: BTreeMap::new(),
+        active: Vec::new(),
         remaining: MAX_NODES,
-        bytes: 8 * 1024 * 1024,
+        bytes: FRONT_MATTER_MAX_BYTES,
     };
     if reader.next()? != Event::StreamStart {
-        return Err(());
+        return Err(ParseError::Invalid);
     }
     match reader.next()? {
         Event::StreamEnd => Ok(Value::Null),
@@ -26,17 +37,18 @@ pub(super) fn parse(source: &str) -> Result<Value, ()> {
             let event = reader.next()?;
             let value = reader.node(event, 0)?;
             if reader.next()? != Event::DocumentEnd || reader.next()? != Event::StreamEnd {
-                return Err(());
+                return Err(ParseError::Invalid);
             }
             Ok(value)
         }
-        _ => Err(()),
+        _ => Err(ParseError::Invalid),
     }
 }
 
 struct Reader<'a> {
     parser: Parser<std::str::Chars<'a>>,
     anchors: BTreeMap<usize, (Value, bool)>,
+    active: Vec<usize>,
     remaining: usize,
     bytes: usize,
 }
@@ -53,25 +65,32 @@ impl Reader<'_> {
         }
     }
 
-    fn next(&mut self) -> Result<Event, ()> {
+    fn next(&mut self) -> Result<Event, ParseError> {
         self.parser
             .next_token()
             .map(|(event, _)| event)
-            .map_err(|_| ())
+            .map_err(|_| ParseError::Invalid)
     }
 
-    fn node(&mut self, event: Event, depth: usize) -> Result<Value, ()> {
-        self.remaining = self.remaining.checked_sub(1).ok_or(())?;
+    fn node(&mut self, event: Event, depth: usize) -> Result<Value, ParseError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(ParseError::Limit)?;
         if depth > MAX_DEPTH {
-            return Err(());
+            return Err(ParseError::Limit);
         }
         let merge_key = self.is_merge_key(&event);
         let (value, anchor) = match event {
             Event::Scalar(value, style, anchor, tag) => {
-                self.bytes = self.bytes.checked_sub(value.len()).ok_or(())?;
+                self.bytes = self
+                    .bytes
+                    .checked_sub(value.len())
+                    .ok_or(ParseError::Limit)?;
                 (scalar(&value, style, tag.as_ref())?, anchor)
             }
-            Event::SequenceStart(anchor, _) => {
+            Event::SequenceStart(anchor, tag) => {
+                validate_container_tag(tag.as_ref(), "seq")?;
+                if anchor != 0 {
+                    self.begin_anchor(anchor)?;
+                }
                 let mut values = Vec::new();
                 loop {
                     let event = self.next()?;
@@ -80,9 +99,16 @@ impl Reader<'_> {
                     }
                     values.push(self.node(event, depth + 1)?);
                 }
+                if anchor != 0 {
+                    self.active.pop();
+                }
                 (Value::Array(values), anchor)
             }
-            Event::MappingStart(anchor, _) => {
+            Event::MappingStart(anchor, tag) => {
+                validate_container_tag(tag.as_ref(), "map")?;
+                if anchor != 0 {
+                    self.begin_anchor(anchor)?;
+                }
                 let mut values = Map::new();
                 let mut merges = Vec::new();
                 loop {
@@ -93,6 +119,9 @@ impl Reader<'_> {
                     // Resolve merge semantics before JSON erases the scalar's style and tag.
                     let merge = self.is_merge_key(&event);
                     let key = self.node(event, depth + 1)?;
+                    if key.is_array() || key.is_object() {
+                        return Err(ParseError::Invalid);
+                    }
                     let event = self.next()?;
                     let value = self.node(event, depth + 1)?;
                     if merge {
@@ -104,6 +133,9 @@ impl Reader<'_> {
                         );
                     }
                 }
+                if anchor != 0 {
+                    self.active.pop();
+                }
                 let mut combined = Map::new();
                 for merge in merges {
                     merge_values(&mut combined, merge)?;
@@ -112,20 +144,37 @@ impl Reader<'_> {
                 (Value::Object(combined), anchor)
             }
             Event::Alias(anchor) => {
-                let (value, _) = self.anchors.get(&anchor).ok_or(())?;
-                if depth + tree_depth(value) > MAX_DEPTH {
-                    return Err(());
+                if self.active.contains(&anchor) {
+                    return Err(ParseError::Limit);
                 }
-                self.remaining = self.remaining.checked_sub(nodes(value)).ok_or(())?;
-                self.bytes = self.bytes.checked_sub(bytes(value)).ok_or(())?;
+                let (value, _) = self.anchors.get(&anchor).ok_or(ParseError::Invalid)?;
+                if depth + tree_depth(value) > MAX_DEPTH {
+                    return Err(ParseError::Limit);
+                }
+                self.remaining = self
+                    .remaining
+                    .checked_sub(nodes(value))
+                    .ok_or(ParseError::Limit)?;
+                self.bytes = self
+                    .bytes
+                    .checked_sub(bytes(value))
+                    .ok_or(ParseError::Limit)?;
                 return Ok(value.clone());
             }
-            _ => return Err(()),
+            _ => return Err(ParseError::Invalid),
         };
         if anchor != 0 {
             self.anchors.insert(anchor, (value.clone(), merge_key));
         }
         Ok(value)
+    }
+
+    fn begin_anchor(&mut self, anchor: usize) -> Result<(), ParseError> {
+        if self.active.contains(&anchor) {
+            return Err(ParseError::Invalid);
+        }
+        self.active.push(anchor);
+        Ok(())
     }
 }
 
@@ -157,7 +206,7 @@ fn bytes(value: &Value) -> usize {
     }
 }
 
-fn merge_values(target: &mut Map<String, Value>, value: Value) -> Result<(), ()> {
+fn merge_values(target: &mut Map<String, Value>, value: Value) -> Result<(), ParseError> {
     match value {
         Value::Object(values) => target.extend(values),
         Value::Array(values) => {
@@ -165,7 +214,7 @@ fn merge_values(target: &mut Map<String, Value>, value: Value) -> Result<(), ()>
                 merge_values(target, value)?;
             }
         }
-        _ => return Err(()),
+        _ => return Err(ParseError::Invalid),
     }
     Ok(())
 }
@@ -174,23 +223,51 @@ fn is_merge_tag(tag: &Tag) -> bool {
     tag.handle == "tag:yaml.org,2002:" && tag.suffix == "merge"
 }
 
-fn scalar(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Result<Value, ()> {
+fn validate_container_tag(tag: Option<&Tag>, expected: &str) -> Result<(), ParseError> {
+    let Some(tag) = tag else {
+        return Ok(());
+    };
+    if tag.handle != "tag:yaml.org,2002:" || tag.suffix != expected {
+        return Err(ParseError::Invalid);
+    }
+    Ok(())
+}
+
+fn validate_scalar_tag(tag: &Tag) -> Result<(), ParseError> {
+    if tag.handle != "tag:yaml.org,2002:" {
+        return Err(ParseError::Invalid);
+    }
+    if ![
+        "str",
+        "timestamp",
+        "bool",
+        "int",
+        "float",
+        "null",
+        "binary",
+        "merge",
+    ]
+    .contains(&tag.suffix.as_str())
+    {
+        return Err(ParseError::Invalid);
+    }
+    Ok(())
+}
+
+fn scalar(value: &str, style: TScalarStyle, tag: Option<&Tag>) -> Result<Value, ParseError> {
     if tag.is_some_and(is_merge_tag) {
         return Ok(json!(value));
     }
-    if style != TScalarStyle::Plain {
-        return Ok(json!(value));
-    }
     if let Some(tag) = tag {
-        if tag.handle != "tag:yaml.org,2002:" {
-            return Err(());
-        }
-        if tag.suffix == "str" || tag.suffix == "timestamp" {
+        validate_scalar_tag(tag)?;
+        if tag.suffix == "str" || tag.suffix == "timestamp" || tag.suffix == "binary" {
             return Ok(json!(value));
         }
-        if !["bool", "int", "float", "null"].contains(&tag.suffix.as_str()) {
-            return Err(());
+        if style != TScalarStyle::Plain && tag.suffix == "null" {
+            return Ok(Value::Null);
         }
+    } else if style != TScalarStyle::Plain {
+        return Ok(json!(value));
     }
     // PyYAML's safe loader uses YAML 1.1; quoted words stay strings.
     match value {

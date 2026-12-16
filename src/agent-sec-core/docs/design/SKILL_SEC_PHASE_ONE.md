@@ -128,6 +128,10 @@ workspace are not repeated in this run. Hook and phase-two scope remain deferred
 If an earlier PR candidate produced unsafe pass/warn records, updating the daemon does not rewrite
 that history. Force-rescan affected current content with `--force --scanners static-scanner` and
 inspect older activation candidates; use existing block/version decisions where isolation is needed.
+Front-matter scanning changes what the existing static scanner examines without changing signed
+content, so Ledger reuse does not automatically rescan Skills certified before rollout. Release must
+schedule `--force --scanners static-scanner` rescan for existing certified Skills and inspect their
+older activation candidates; unchanged records do not cover front matter until rescanned.
 
 ## Historical scope validation
 
@@ -361,11 +365,19 @@ adapter must expand user paths before sending its absolute request.
 The V1 analyze limits (2,000 regular files, 50 MiB total, directory depth 32) also bound built-in
 Ledger scans; exceeding them fails the scan rather than certifying a partial inventory. Per-file
 limits remain 1 MiB for Code Scan and configurable `maxFileBytes` (default 1,000,000) for Static
-Scan. Metadata decoding uses the existing YAML tokenizer, preserves V1 unquoted booleans,
-duplicate-key replacement and ordinary anchors/merges, and rejects recursive or excessive metadata
-(depth 32, 10,000 expanded nodes, 8 MiB scalar content). These resource limits protect the shared
-daemon. Scanner diagnostic wording may change with the implementation language; rule identifiers,
-risk levels, evidence and coverage outcomes remain the tested business contract.
+Scan. Front-matter decoding is bounded before metadata construction and preserves V1 unquoted
+booleans, duplicate-key replacement and ordinary anchors/merges: input and expanded scalar content
+are limited to 8 MiB each, depth to 32 and expanded nodes to 10,000, rejecting recursive or
+excessive metadata. A single 8 MiB UTF-8 scan-input budget is shared by decoded metadata values,
+contiguous comment regions and the raw fallback. Decoded values and contiguous comment regions
+outside YAML scalar token spans are scanned as separate segments, deduplicated per rule so a
+multiline expression cannot join unrelated fields; the body is scanned independently. Parser
+rejection or crossing a bound emits `skill-frontmatter-invalid` at line 1 with bounded raw fallback
+while the body still scans, and remains a completed `warn` analysis (`coverage_complete: true`,
+exit 0). Syntax diagnostic text is normalized, while limit messages and evidence match across
+implementations. These resource limits protect the shared daemon. Scanner diagnostic wording may
+change with the implementation language; rule identifiers, risk levels, evidence and coverage
+outcomes remain the tested business contract.
 
 Inventory stops on the first limit and retains at most 20,000 enumerated names across the tree,
 including directories, links and special files. Excluded directories count as one name and are not
@@ -375,12 +387,14 @@ content comparisons and rollback reject incomplete inventories. Quoted or explic
 YAML `<<` keys remain ordinary keys, including aliases to those keys; only merge keys combine maps.
 
 `tests/reference_scanners.py` freezes V1 results with source revision and SHA-256 file hashes into
-`tests/fixtures/scanners.json`. Its 50 cases compare both built-ins and analyze, including false
-positive suppression, Unicode, metadata, symlinks, excluded directories and incomplete coverage.
-Only elapsed time, engine version and language/platform diagnostic wording are normalized; risk
-results and evidence are compared. Rust tests also cover scanner selection, disabled/import-only
-entries, parser fallback, aliases, invalid input, resource limits, deadlines and absence of state
-writes. Fixture generation is a developer tool; the deployed Rust binary never invokes Python.
+`tests/fixtures/scanners.json`. Its 98 cases compare both built-ins and analyze, including false
+positive suppression, Unicode, metadata, symlinks, excluded directories, incomplete coverage and
+the shared parser contract for scalar/comment token boundaries, recursive or expanding aliases,
+complex keys, binary and unknown tags. Only elapsed time, engine version and language/platform
+diagnostic wording are normalized; risk results and evidence are compared. Rust tests also cover
+scanner selection, disabled/import-only entries, parser fallback, aliases, invalid input, resource
+limits, deadlines and absence of state writes. Fixture generation is a developer tool; the deployed
+Rust binary never invokes Python.
 
 
 ## Ledger and Service boundary in batch three
