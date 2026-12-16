@@ -20,6 +20,28 @@ from test_source_mutation import start_aw_service, stop_service, read_provider_l
 
 
 class AcpTests(unittest.TestCase):
+    def test_response_requires_an_aw_request_id(self) -> None:
+        options = [
+            {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "no", "name": "Reject", "kind": "reject_once"},
+        ]
+        response = {"outcome": {"outcome": "cancelled"}}
+        for key in ("", " ", "a b", "a\n", "a\x7f", "é", "x" * 129, 1, None):
+            with (
+                self.subTest(key=key),
+                self.assertRaisesRegex(AwError, "invalid_acp_permission"),
+            ):
+                resolve_acp_permission_response(key, options, response)
+        for key in ("req-1", "!", "~" * 128):
+            self.assertEqual(
+                resolve_acp_permission_response(key, options, response),
+                {
+                    "version": "aw-approval/v1alpha1",
+                    "requestId": key,
+                    "decision": "cancelled",
+                },
+            )
+
     def test_lossless_and_single_use(self):
         snapshot = '{"n":9007199254740993,"f":1.0000000000000001}'
         params = to_acp_permission_request(

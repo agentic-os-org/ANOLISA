@@ -35,6 +35,26 @@ test("raw snapshots require unique decoded names within each object", () => {
   }
 });
 
+test("ACP responses require an AW request ID", () => {
+  const options = [
+    { optionId: "yes", name: "Allow", kind: "allow_once" },
+    { optionId: "no", name: "Reject", kind: "reject_once" },
+  ];
+  const response = { outcome: { outcome: "cancelled" } };
+  for (const id of ["", " ", "a b", "a\n", "a\x7f", "é", "x".repeat(129), 1, null]) {
+    assert.throws(() => resolveAcpPermissionResponse(id, options, response), {
+      code: "invalid_acp_permission",
+    });
+  }
+  for (const requestId of ["req-1", "!", "~".repeat(128)]) {
+    assert.deepEqual(resolveAcpPermissionResponse(requestId, options, response), {
+      version: "aw-approval/v1alpha1",
+      requestId,
+      decision: "cancelled",
+    });
+  }
+});
+
 test("ACP v1 preserves exact numbers and withholds persistent options", () => {
   const snapshot = '{"n":9007199254740993,"f":1.0000000000000001}';
   const { toolCall, options } = toAcpPermissionRequest({
