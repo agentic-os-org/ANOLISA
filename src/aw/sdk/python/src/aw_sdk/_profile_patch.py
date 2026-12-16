@@ -151,12 +151,22 @@ class Seam:
             signature = None
         if receiver and INPUT_ISOLATION_EVENTS.intersection(target["hooks"]):
             root, _ = parse_path(target["fields"]["input"]["from"])
-            first = (
-                next(iter(signature.parameters.values()), None) if signature else None
+            params = list(signature.parameters.values()) if signature else []
+            first = params[0] if params else None
+            can_pass_first_as_kwarg = (
+                first is not None
+                and first.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                and any(
+                    param.kind is inspect.Parameter.VAR_KEYWORD for param in params
+                )
             )
             if root == "receiver" or (
                 first is not None
-                and first.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+                and not can_pass_first_as_kwarg
                 and root == f"kwarg.{first.name}"
             ):
                 raise AwError("source_probe_receiver_input_unsupported")
