@@ -181,6 +181,7 @@ impl ShortPolicy {
         adapters: &[AdapterPolicy],
     ) -> Result<ExpandedPolicy, Error> {
         let catalog = adapter_map(adapters)?;
+        validate_target_tools(deployment, &catalog)?;
         let mut effective = deployment.configuration.as_value().clone();
         effective["spec"]["execution"]["explicit_hooks"] = json!(true);
         let mut provider_versions = BTreeMap::new();
@@ -235,6 +236,60 @@ fn adapter_map(adapters: &[AdapterPolicy]) -> Result<BTreeMap<&str, &AdapterPoli
     Ok(catalog)
 }
 
+fn target_adapter<'a>(
+    target: &str,
+    agent: &Value,
+    catalog: &BTreeMap<&str, &'a AdapterPolicy>,
+) -> Result<&'a AdapterPolicy, Error> {
+    let path = || format!("/configuration/spec/agents/{target}/adapter");
+    let name = agent["adapter"]
+        .as_str()
+        .ok_or_else(|| deployment_error(path(), "expected a name"))?;
+    catalog.get(name).copied().ok_or_else(|| {
+        deployment_error(
+            path(),
+            format!("no short-policy mapping for Adapter {name}"),
+        )
+    })
+}
+
+// Explicit mappings must be valid even when the policy never requests Shell tools.
+fn validate_target_tools(
+    deployment: &Deployment,
+    catalog: &BTreeMap<&str, &AdapterPolicy>,
+) -> Result<(), Error> {
+    let Some(targets) = deployment.document["targets"].as_object() else {
+        return Ok(());
+    };
+    let agents = &deployment.configuration.as_value()["spec"]["agents"];
+    for (target, binding) in targets {
+        let adapter = target_adapter(target, &agents[target], catalog)?;
+        if !adapter.allow_target_tools {
+            return Err(deployment_error(
+                format!("/targets/{target}/shell_tools"),
+                "this Adapter does not accept application-supplied Shell mappings",
+            ));
+        }
+        let tools = binding["shell_tools"]
+            .as_array()
+            .ok_or(Error::InvalidSchema)?;
+        for (index, tool) in tools.iter().enumerate() {
+            // Application-bound dialects pass the tool name through to the Provider.
+            if tool["native_name"] != tool["provider_name"]
+                || tool["native_name"]
+                    .as_str()
+                    .is_none_or(|name| name.trim().is_empty() || name == "*")
+            {
+                return Err(deployment_error(
+                    format!("/targets/{target}/shell_tools/{index}"),
+                    "bind the exact reported tool name in both native_name and provider_name",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_tools(
     deployment: &Deployment,
     catalog: &BTreeMap<&str, &AdapterPolicy>,
@@ -243,51 +298,16 @@ fn collect_tools(
     let agents = deployment.configuration.as_value()["spec"]["agents"]
         .as_object()
         .ok_or_else(|| deployment_error("/configuration/spec/agents", "expected an object"))?;
-    let target_bindings = deployment
-        .document
-        .get("targets")
-        .and_then(Value::as_object);
     let mut tools = BTreeSet::new();
     for (target, agent) in agents {
-        let adapter_name = agent["adapter"].as_str().ok_or_else(|| {
-            deployment_error(
-                format!("/configuration/spec/agents/{target}/adapter"),
-                "expected a name",
-            )
-        })?;
-        let adapter = catalog.get(adapter_name).ok_or_else(|| {
-            deployment_error(
-                format!("/configuration/spec/agents/{target}/adapter"),
-                format!("no short-policy mapping for Adapter {adapter_name}"),
-            )
-        })?;
-        let bound = target_bindings
-            .and_then(|targets| targets.get(target))
-            .map(|target| target["shell_tools"].as_array());
-        if bound.is_some() && !adapter.allow_target_tools {
-            return Err(deployment_error(
-                format!("/targets/{target}/shell_tools"),
-                "this Adapter does not accept application-supplied Shell mappings",
-            ));
-        }
+        let adapter = target_adapter(target, agent, catalog)?;
         let selectors = selectors.entry(target.clone()).or_default();
-        if let Some(bound) = bound {
-            for (index, tool) in bound.into_iter().flatten().enumerate() {
-                // Application-bound dialects pass the tool name through to the Provider.
-                if tool["native_name"] != tool["provider_name"]
-                    || tool["native_name"]
-                        .as_str()
-                        .is_none_or(|name| name.trim().is_empty() || name == "*")
-                {
-                    return Err(deployment_error(
-                        format!("/targets/{target}/shell_tools/{index}"),
-                        "bind the exact reported tool name in both native_name and provider_name",
-                    ));
-                }
+        if let Some(bound) = deployment.document["targets"][target]["shell_tools"].as_array() {
+            for tool in bound {
                 insert_tool(
                     &mut tools,
                     selectors,
-                    adapter_name,
+                    adapter.adapter,
                     tool["native_name"].as_str().unwrap_or_default(),
                     tool["provider_name"].as_str().unwrap_or_default(),
                     tool["input_pointer"].as_str().unwrap_or_default(),
@@ -304,7 +324,7 @@ fn collect_tools(
                 insert_tool(
                     &mut tools,
                     selectors,
-                    adapter_name,
+                    adapter.adapter,
                     tool.native_name,
                     tool.provider_name,
                     tool.input_pointer,

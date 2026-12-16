@@ -221,6 +221,41 @@ fn missing_bindings_unauthorized_overrides_and_pointer_conflicts_fail() {
 }
 
 #[test]
+fn unused_target_shell_tools_still_require_adapter_permission() -> Result<(), aw_config::Error> {
+    let with_tools = |adapter: AdapterPolicy| {
+        let mut bound = deployment(base(adapter.adapter));
+        bound["targets"] = json!({"app":{"shell_tools":[{
+            "native_name":"Bash","provider_name":"Bash","input_pointer":"/command"
+        }]}});
+        parse_deployment(bound)
+    };
+    let denied = with_tools(QODER);
+    let allowed = with_tools(APPLICATION);
+    for selection in ["{summarizer: {compact: best_effort}}", "{}"] {
+        let source = format!("apiVersion: aw/v1alpha2\nproviders: {selection}");
+        let policy = ShortPolicy::parse(source.as_bytes())?;
+        policy.expand(&parse_deployment(deployment(base(QODER.adapter))), &[QODER])?;
+        assert!(matches!(
+            policy.expand(&denied, &[QODER]),
+            Err(aw_config::Error::Deployment { path, reason })
+                if path == "/targets/app/shell_tools"
+                    && reason == "this Adapter does not accept application-supplied Shell mappings"
+        ));
+
+        let unbound = parse_deployment(deployment(base(APPLICATION.adapter)));
+        let unbound = policy.expand(&unbound, &[APPLICATION])?;
+        let expanded = policy.expand(&allowed, &[APPLICATION])?;
+        assert_eq!(expanded.mapping_sha256(), unbound.mapping_sha256());
+        assert!(matches!(
+            policy.expand(&allowed, &[]),
+            Err(aw_config::Error::Deployment { path, .. })
+                if path == "/configuration/spec/agents/app/adapter"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn deployment_rejects_custom_events_and_unknown_targets() {
     let mut custom = base("qoder");
     custom["spec"]["events"]["tool.before"] = json!({
@@ -236,7 +271,7 @@ fn deployment_rejects_custom_events_and_unknown_targets() {
 }
 
 #[test]
-fn application_shell_bindings_require_an_exact_reported_name() {
+fn application_shell_bindings_require_an_exact_reported_name() -> Result<(), aw_config::Error> {
     let sdk = AdapterPolicy {
         adapter: "sdk",
         ..APPLICATION
@@ -246,13 +281,16 @@ fn application_shell_bindings_require_an_exact_reported_name() {
         bound["targets"] = json!({"app":{"shell_tools":[{
             "native_name":native,"provider_name":provider,"input_pointer":"/command"
         }]}});
-        let error = ShortPolicy::parse(POLICY)
-            .unwrap()
-            .expand(&parse_deployment(bound), &[sdk])
-            .err()
-            .unwrap();
-        assert!(error.to_string().contains("/targets/app/shell_tools/0"));
+        let bound = parse_deployment(bound);
+        for source in [POLICY, b"apiVersion: aw/v1alpha2\nproviders: {}"] {
+            let policy = ShortPolicy::parse(source)?;
+            assert!(matches!(
+                policy.expand(&bound, &[sdk]),
+                Err(aw_config::Error::Deployment { path, .. }) if path == "/targets/app/shell_tools/0"
+            ));
+        }
     }
+    Ok(())
 }
 
 #[test]
