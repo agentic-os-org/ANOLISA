@@ -32,16 +32,8 @@ pub struct AnalyzeResult {
 /// A consumed deadline remains an execution failure, never a completed risk verdict.
 pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSecError> {
     check_deadline(deadline)?;
-    let invalid = match root.symlink_metadata() {
-        Ok(m) if m.file_type().is_symlink() => {
-            Some(("root-symlink", "Skill root must not be a symbolic link."))
-        }
-        Ok(m) if !m.is_dir() => Some(("root-not-directory", "Skill root is not a directory.")),
-        Err(_) => Some(("root-not-found", "Skill root does not exist.")),
-        _ => None,
-    };
-    if let Some((code, message)) = invalid {
-        return Ok(failure(vec![json!({"code":code,"message":message})], 2));
+    if let Some(error) = invalid_root(root) {
+        return Ok(error);
     }
     match open_directory(root) {
         Ok(directory) => analyze_directory(root, directory, deadline),
@@ -53,6 +45,20 @@ pub fn analyze(root: &Path, deadline: Instant) -> Result<AnalyzeResult, SkillSec
             1,
         )),
     }
+}
+
+/// Classifies unusable input without opening a directory for scanning.
+pub(crate) fn invalid_root(root: &Path) -> Option<AnalyzeResult> {
+    let invalid = match root.symlink_metadata() {
+        Ok(m) if m.file_type().is_symlink() => {
+            Some(("root-symlink", "Skill root must not be a symbolic link."))
+        }
+        Ok(m) if !m.is_dir() => Some(("root-not-directory", "Skill root is not a directory.")),
+        Err(_) => Some(("root-not-found", "Skill root does not exist.")),
+        _ => None,
+    };
+    let (code, message) = invalid?;
+    Some(failure(vec![json!({"code":code,"message":message})], 2))
 }
 
 /// Analyzes the descriptor the caller authorized; the path only labels output and redaction.

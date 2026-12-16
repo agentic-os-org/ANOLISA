@@ -118,6 +118,12 @@ impl SkillRoot {
         self.host_backed
     }
 
+    /// Only a direct input can be a caller typo. Losing a pinned or mapped root
+    /// during execution is a service failure.
+    pub(crate) fn is_unpinned_input(&self) -> bool {
+        self.host_backed && self.file_identity.is_none() && self.access.is_none()
+    }
+
     pub(crate) fn open_verified(&self) -> Result<Directory, SkillSecError> {
         if [self.identity.path(), self.io_dir.as_path()]
             .iter()
