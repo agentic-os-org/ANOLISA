@@ -219,11 +219,14 @@ def isolate_call_args(
 def snapshot_input_arg(value: Any, snapshot_arg: Callable[[Any], Any] | None) -> Any:
     if is_plain_json(value):
         return deepcopy(value)
-    if type(value) in (bytes, float, complex):
+    if type(value) in (float, complex):
         return value
     if snapshot_arg is not None:
         copy = snapshot_arg(value)
-        if copy is not value:
+        # CPython can reuse the empty bytes singleton even for an explicit copy.
+        if copy is not value or (
+            type(value) is bytes and not value and type(copy) is bytes
+        ):
             return copy
     raise AwError("source_input_snapshot_required")
 

@@ -650,9 +650,13 @@ asyncio.run(main())
   those copies to both extractors and native execution (including the first
   stream read). For class instances or custom arguments, provide `snapshotArg`
   (TypeScript) or `snapshot_arg` (Python) returning an independent copy of all
-  mutable inputs (for example, `snapshotArg: req => new RequestData(req.text)`);
-  omitting it or returning the original object raises
-  `source_input_snapshot_required`. Configure it per method in
+  mutable inputs (for example, `snapshotArg: req => new RequestData(req.text)`).
+  Binary inputs such as TypeScript `Uint8Array` and Python `bytes` also require
+  a snapshot (e.g. `lambda v: memoryview(v).tobytes()` in Python). Use
+  `extractInput` or `extract_input` for a lossless JSON projection.
+  Omitting the snapshot callback or returning the original object raises
+  `source_input_snapshot_required`. Only empty built-in Python `bytes` may
+  reuse the original object. Configure the snapshot callback per method in
   `toolMethods`/`tool_methods` (Python also accepts a default `snapshot_arg` on
   `instrument`). Custom extractors must read the copied arguments and include
   every field required by policy; the SDK rechecks that projection before
