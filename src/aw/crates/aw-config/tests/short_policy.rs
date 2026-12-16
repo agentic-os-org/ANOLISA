@@ -336,6 +336,32 @@ fn capabilities_bind_only_their_declared_events_and_modes() {
 }
 
 #[test]
+fn command_reason_codes_survive_expansion() -> Result<(), aw_config::Error> {
+    let deploy = parse_deployment(deployment(base("qoder")));
+    let validator = Validator::new()?;
+    let mut policy = json!({
+        "apiVersion":"aw/v1alpha2", "providers":{},
+        "hooks":{"tool.before":[{"id":"local","command":["/bin/check"],"mode":"enforce"}]}
+    });
+    for code in ["-x", "_x", ".x", "-", &"x".repeat(128)] {
+        policy["hooks"]["tool.before"][0]["reason_code"] = json!(code);
+        let expanded =
+            ShortPolicy::parse(&serde_json::to_vec(&policy)?)?.expand(&deploy, &[QODER])?;
+        let config = validator.parse(expanded.as_bytes())?;
+        let step = &config.as_value()["spec"]["events"]["tool.before"]["steps"][0];
+        assert_eq!(step["reason_code"], code);
+    }
+    for code in ["", "a b", "a/b", "é", "x\n", &"x".repeat(129)] {
+        policy["hooks"]["tool.before"][0]["reason_code"] = json!(code);
+        assert!(
+            ShortPolicy::parse(&serde_json::to_vec(&policy)?).is_err(),
+            "{code:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn command_and_provider_hooks_compose_in_delivery_order() {
     let deploy = parse_deployment(deployment(base("qoder")));
     let source = [
@@ -368,6 +394,7 @@ fn command_and_provider_hooks_compose_in_delivery_order() {
     );
     assert_eq!(ids("tool.after"), ["sample", "summarizer.compact.compact"]);
     let local = &spec["events"]["tool.before"]["steps"][1];
+    assert_eq!(local["reason_code"], "local");
     assert_eq!(local["effects"], json!(["block"]));
     assert_eq!(
         spec["providers"][local["provider"].as_str().unwrap()]["transport"]["argv"],
