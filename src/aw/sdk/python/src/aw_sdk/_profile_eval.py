@@ -567,6 +567,21 @@ class CallFields:
     receiver: bool
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
+    entry_identity: tuple | None = None
+
+    def capture_identity(self, bindings: dict[str, Any]) -> None:
+        try:
+            self.entry_identity = self.mapped_identity(bindings)
+        except (AwError, TypeError):
+            # Defer field errors until the Scope selects policy execution.
+            # An invalid entry cannot match a later valid identity.
+            self.entry_identity = ()
+
+    def mapped_identity(self, bindings: dict[str, Any]) -> tuple:
+        return tuple(
+            self.read(bindings[key], nullable=True) if key in bindings else None
+            for key in ("session_id", "call_id", "tool_name")
+        )
 
     def _positional(self, index: int) -> tuple[Any, Callable[[Any], None]]:
         def replace(value: Any) -> None:

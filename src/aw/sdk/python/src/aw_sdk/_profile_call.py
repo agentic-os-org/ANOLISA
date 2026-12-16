@@ -177,7 +177,11 @@ class Invocation:
         if self.session.fallback:
             self.native_step = _fallback_step(self.target)
             return
-        mapped_session = self._field("session_id", optional=True)
+        identity = self.fields.mapped_identity(self.bindings)
+        entry = self.fields.entry_identity
+        if entry is not None and identity != entry:
+            raise AwError("source_input_mutated")
+        mapped_session, mapped_id, tool_name = identity
         dynamic = mapped_session
         if dynamic is None:
             context = self.identity_context
@@ -194,8 +198,7 @@ class Invocation:
         self.audit_after = "tool.after" in self.hooks and self.session._observe_after()
         gated = bool({"tool.before", "permission.request"}.intersection(self.hooks))
         if gated or self.audit_after:
-            self.tool_name = validate_identity(self._field("tool_name"))
-            mapped_id = self._field("call_id", optional=True)
+            self.tool_name = validate_identity(tool_name)
             self.call_id = (
                 str(uuid4()) if mapped_id is None else validate_identity(mapped_id)
             )
@@ -222,11 +225,7 @@ class Invocation:
             return
 
         def verify_identity() -> None:
-            if (
-                self._field("tool_name") != self.tool_name
-                or self._field("session_id", optional=True) != mapped_session
-                or self._field("call_id", optional=True) != mapped_id
-            ):
+            if self.fields.mapped_identity(self.bindings) != identity:
                 raise AwError("source_input_mutated")
 
         verify_identity()
@@ -421,13 +420,12 @@ def _admission(
     source: ProfileSource,
     request: _Request | None,
     seam: Seam,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    fields: CallFields,
 ) -> AbstractContextManager[Invocation | None]:
     # A cached wrapper can still run during drain and after teardown.
     if request is None:
         return nullcontext()
-    return source._admit(request, seam, args, kwargs)
+    return source._admit(request, seam, fields)
 
 
 def _stream_owner(request: _Request | None) -> AbstractContextManager[None]:
@@ -440,20 +438,18 @@ def _sync_stream(
     source: ProfileSource,
     seam: Seam,
     request: _Request | None,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    fields: CallFields,
 ) -> Iterator[Any]:
-    with _admission(source, request, seam, args, kwargs) as call:
+    with _admission(source, request, seam, fields) as call:
         config = None
         buffer = retain = False
         if call is not None:
             config, buffer, retain = source._sync(call.before_stream())
-            args, kwargs = call.fields.args, call.fields.kwargs
         with tool_executed():
             captured = _StreamItems(config) if config is not None else None
         native_step = call.native_step if call is not None else _fallback_step(seam.target)
         with native_step():
-            stream = iter(seam.fn(*args, **kwargs))
+            stream = iter(seam.fn(*fields.args, **fields.kwargs))
         try:
             step: Callable[..., Any] = stream.__next__
             arguments: tuple[Any, ...] = ()
@@ -526,20 +522,18 @@ async def _async_stream(
     source: ProfileSource,
     seam: Seam,
     request: _Request | None,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
+    fields: CallFields,
 ) -> AsyncIterator[Any]:
-    with _admission(source, request, seam, args, kwargs) as call:
+    with _admission(source, request, seam, fields) as call:
         config = None
         buffer = retain = False
         if call is not None:
             config, buffer, retain = await source._async(call.before_stream())
-            args, kwargs = call.fields.args, call.fields.kwargs
         with tool_executed():
             captured = _StreamItems(config) if config is not None else None
         native_step = call.native_step if call is not None else _fallback_step(seam.target)
         with native_step():
-            stream = _AsyncStream(aiter(seam.fn(*args, **kwargs)))
+            stream = _AsyncStream(aiter(seam.fn(*fields.args, **fields.kwargs)))
         try:
             sent = error = None
             while True:
@@ -594,50 +588,55 @@ class _LazyWrapper:
 def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
     fn = seam.fn
     shape = seam.target["call"]
+    bindings = seam.target["fields"]
 
-    async def run_async(
-        request: _Request | None, args: tuple[Any, ...], kwargs: dict[str, Any]
-    ) -> Any:
+    async def run_async(request: _Request | None, fields: CallFields) -> Any:
         with ExitStack() as admission:
-            call = admission.enter_context(_admission(source, request, seam, args, kwargs))
+            call = admission.enter_context(_admission(source, request, seam, fields))
             if call is None:
                 with _fallback_step(seam.target)():
-                    return await fn(*args, **kwargs)
+                    return await fn(*fields.args, **fields.kwargs)
             await source._async(call.before())
             with call.native_step():
-                result = await fn(*call.fields.args, **call.fields.kwargs)
+                result = await fn(*fields.args, **fields.kwargs)
             _reject_foreign_future(result, source, request, admission)
             return await source._async(call.after(result))
 
-    def dispatch(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    def dispatch(fields: CallFields) -> Any:
         request = source._call_request()
         if request is None and (
-            "tool_name" not in seam.target["fields"] or current_execution_context() is None
+            "tool_name" not in bindings or current_execution_context() is None
         ):
-            return fn(*args, **kwargs)
+            return fn(*fields.args, **fields.kwargs)
+        if (
+            request is not None
+            and not request.session.fallback
+            and "tool_name" in bindings
+            and fields.entry_identity is None
+        ):
+            fields.capture_identity(bindings)
         if shape == "async":
-            return run_async(request, args, kwargs)
+            return run_async(request, fields)
         if shape == "sync_iter":
-            stream = _sync_stream(source, seam, request, args, kwargs)
+            stream = _sync_stream(source, seam, request, fields)
             return stream if request is None else _RequestStream(stream, source, request)
         if shape == "async_iter":
-            chunks = _async_stream(source, seam, request, args, kwargs)
+            chunks = _async_stream(source, seam, request, fields)
             if request is None:
                 return chunks
             return _RequestAsyncStream(chunks, source, request)
         with ExitStack() as admission:
-            call = admission.enter_context(_admission(source, request, seam, args, kwargs))
+            call = admission.enter_context(_admission(source, request, seam, fields))
             if call is None:
                 with _fallback_step(seam.target)():
-                    return fn(*args, **kwargs)
+                    return fn(*fields.args, **fields.kwargs)
             source._sync(call.before())
             with call.native_step():
-                result = fn(*call.fields.args, **call.fields.kwargs)
+                result = fn(*fields.args, **fields.kwargs)
             _reject_foreign_future(result, source, request, admission)
             return source._sync(call.after(result))
 
-    @functools.wraps(fn)
-    def wrapped(*args: Any, **kwargs: Any) -> Any:
+    def invoke(fields: CallFields) -> Any:
         request = source._request_context.get(None)
         if request is not None and request.cleanup_tasks:
             try:
@@ -646,12 +645,25 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                 task = None
             if task in request.cleanup_tasks:
                 with request.session._admitted_native_step(request):
-                    return dispatch(args, kwargs)
-        return dispatch(args, kwargs)
+                    return dispatch(fields)
+        return dispatch(fields)
 
     wrap_process = getattr(source, "_wrap_process", None)
     if wrap_process is not None:
-        wrapped = functools.wraps(wrapped)(wrap_process(wrapped, shape))
+        invoke = wrap_process(invoke, shape)
+
+    @functools.wraps(fn)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        fields = CallFields(seam.signature, seam.receiver, args, kwargs)
+        # An implicit Scope can suspend before dispatch sees the request.
+        if (
+            "tool_name" in bindings
+            and getattr(source, "cooperative", False)
+            and source._current_request() is None
+        ):
+            fields.capture_identity(bindings)
+        return invoke(fields)
+
     if any(
         test(fn)
         for test in (
