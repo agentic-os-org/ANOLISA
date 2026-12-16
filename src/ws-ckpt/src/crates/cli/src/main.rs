@@ -1,6 +1,10 @@
-use std::io::{self, BufRead, Write};
+use std::collections::hash_map::RandomState;
+use std::future::Future;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use clap::builder::{StringValueParser, TypedValueParser};
@@ -31,6 +35,9 @@ const ADVISORY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3
 /// it gets more headroom than the post-command advisory poll.
 const WATCHER_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const DEFAULT_LIST_PAGE_LIMIT: u32 = 1000;
+/// Maximum attempts for a CLI auto-generated checkpoint ID when the daemon
+/// reports `ErrorCode::SnapshotAlreadyExists`.
+const AUTO_ID_MAX_ATTEMPTS: usize = 16;
 
 // JSON output buffer: handlers stage their payload here so main() can wrap
 // it with `elapsed_secs` and emit a single JSON object on stdout.
@@ -525,27 +532,28 @@ async fn run(cli: Cli) -> Result<()> {
                 emit_json(checkpoint::run_json(&workspace, check, result).await);
                 return Ok(());
             }
-            let id = match (snapshot, legacy_id) {
+            let explicit_id = match (snapshot, legacy_id) {
                 (_, Some(legacy)) => {
                     eprintln!("Warning: --id/-i is deprecated, use --snapshot/-s instead");
-                    legacy
+                    Some(legacy)
                 }
-                (Some(s), _) => s,
-                (None, None) => generate_auto_id(),
+                (Some(s), _) => Some(s),
+                (None, None) => None,
             };
             // Validate metadata is valid JSON if provided
             if let Some(ref s) = metadata {
                 serde_json::from_str::<serde_json::Value>(s)
                     .context("invalid JSON in --metadata")?;
             }
-            let request = Request::Checkpoint {
-                workspace: resolve_workspace_arg(&workspace)?,
-                id,
+            let (request, response) = execute_checkpoint_request(
+                resolve_workspace_arg(&workspace)?,
+                explicit_id,
                 message,
                 metadata,
-                pin: false,
-            };
-            let response = send_request_to_daemon(&request).await?;
+                generate_auto_id,
+                |request| async move { send_request_to_daemon(&request).await },
+            )
+            .await?;
             handle_response(response, &request).await?;
         }
         Commands::Rollback {
@@ -768,10 +776,90 @@ fn snapshot_id_value_parser() -> impl TypedValueParser<Value = String> {
     })
 }
 
+/// Generate a unique auto checkpoint ID with a timestamp prefix and 48-bit
+/// random hex suffix (`ckpt-YYYYMMDDTHHmmss.fff-xxxxxxxxxxxx`).
 fn generate_auto_id() -> String {
-    chrono::Utc::now()
-        .format("ckpt-%Y%m%dT%H%M%S%.3f")
-        .to_string()
+    let now = chrono::Utc::now();
+    format!(
+        "{}-{:012x}",
+        now.format("ckpt-%Y%m%dT%H%M%S%.3f"),
+        auto_id_suffix(now)
+    )
+}
+
+fn auto_id_suffix(now: chrono::DateTime<chrono::Utc>) -> u64 {
+    let mut bytes = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes[..6]))
+        .is_ok()
+    {
+        return u64::from_le_bytes(bytes);
+    }
+    auto_id_fallback_suffix(now)
+}
+
+fn auto_id_fallback_suffix(now: chrono::DateTime<chrono::Utc>) -> u64 {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    process::id().hash(&mut hasher);
+    seq.hash(&mut hasher);
+    now.timestamp_subsec_nanos().hash(&mut hasher);
+    hasher.finish() & 0x0000_ffff_ffff_ffff
+}
+
+/// Send a checkpoint request, retrying with a fresh auto-generated ID when the
+/// caller omitted `--snapshot`/`--id` and the daemon reports a collision.
+///
+/// Explicit snapshot IDs are sent once without retry so duplicate caller IDs
+/// keep failing with `ErrorCode::SnapshotAlreadyExists`.
+async fn execute_checkpoint_request<G, S, Fut>(
+    workspace: String,
+    explicit_id: Option<String>,
+    message: Option<String>,
+    metadata: Option<String>,
+    mut generate_id: G,
+    mut send: S,
+) -> Result<(Request, Response)>
+where
+    G: FnMut() -> String,
+    S: FnMut(Request) -> Fut,
+    Fut: Future<Output = Result<Response>>,
+{
+    if let Some(id) = explicit_id {
+        let request = Request::Checkpoint {
+            workspace,
+            id,
+            message,
+            metadata,
+            pin: false,
+        };
+        let response = send(request.clone()).await?;
+        return Ok((request, response));
+    }
+
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let request = Request::Checkpoint {
+            workspace: workspace.clone(),
+            id: generate_id(),
+            message: message.clone(),
+            metadata: metadata.clone(),
+            pin: false,
+        };
+        let response = send(request.clone()).await?;
+        let is_collision = matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        );
+        if !is_collision || attempt >= AUTO_ID_MAX_ATTEMPTS {
+            return Ok((request, response));
+        }
+    }
 }
 
 const ADAPTER_RELATIVE_ROOT: &str = "anolisa/adapters/ws-ckpt";
@@ -3741,17 +3829,275 @@ mod tests {
         );
         assert_eq!(
             id.len(),
-            "ckpt-YYYYMMDDTHHmmss.fff".len(),
+            "ckpt-YYYYMMDDTHHmmss.fff-xxxxxxxxxxxx".len(),
             "auto id {:?} has unexpected length",
             id
         );
-        let body = &id[5..];
+        let timestamp = &id[5..24];
         assert!(
-            body.chars()
+            timestamp
+                .chars()
                 .all(|c| c.is_ascii_digit() || c == 'T' || c == '.'),
-            "auto id body {:?} contains unexpected characters",
-            body
+            "auto id timestamp {:?} contains unexpected characters",
+            timestamp
         );
+        assert_eq!(
+            id.as_bytes()[24],
+            b'-',
+            "auto id {:?} missing suffix separator",
+            id
+        );
+        let suffix = &id[25..];
+        assert_eq!(suffix.len(), 12);
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "auto id suffix {:?} must be lowercase hex",
+            suffix
+        );
+        assert_eq!(
+            ws_ckpt_common::validate_snapshot_id(&id),
+            Ok(()),
+            "auto id {:?} must pass snapshot ID validation",
+            id
+        );
+    }
+
+    #[test]
+    fn generate_auto_id_produces_unique_ids_under_burst() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier};
+
+        let threads = 16;
+        let per_thread = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                (0..per_thread)
+                    .map(|_| generate_auto_id())
+                    .collect::<Vec<_>>()
+            }));
+        }
+
+        let mut ids = HashSet::with_capacity(threads * per_thread);
+        for handle in handles {
+            for id in handle.join().unwrap() {
+                assert!(ids.insert(id), "duplicate auto-generated checkpoint ID");
+            }
+        }
+        assert_eq!(ids.len(), threads * per_thread);
+    }
+
+    #[test]
+    fn auto_id_fallback_suffix_varies_within_same_timestamp() {
+        use std::collections::HashSet;
+
+        let fixed = chrono::Utc::now();
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            let suffix = auto_id_fallback_suffix(fixed);
+            assert!(suffix <= 0x0000_ffff_ffff_ffff);
+            assert!(seen.insert(suffix), "duplicate fallback suffix");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_retries_auto_id_on_collision() {
+        use std::collections::VecDeque;
+
+        let mut candidates = VecDeque::from([
+            "ckpt-dup-1".to_string(),
+            "ckpt-dup-2".to_string(),
+            "ckpt-fresh-3".to_string(),
+        ]);
+        let mut sent = Vec::new();
+        let (request, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            Some("auto msg".to_string()),
+            Some(r#"{"k":1}"#.to_string()),
+            || candidates.pop_front().expect("candidate ID"),
+            |req| {
+                let attempt = sent.len() + 1;
+                let id = match &req {
+                    Request::Checkpoint {
+                        workspace,
+                        id,
+                        message,
+                        metadata,
+                        pin,
+                    } => {
+                        assert_eq!(workspace, "/tmp/ws-demo");
+                        assert_eq!(message.as_deref(), Some("auto msg"));
+                        assert_eq!(metadata.as_deref(), Some(r#"{"k":1}"#));
+                        assert!(!pin);
+                        id.clone()
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                sent.push(id.clone());
+                async move {
+                    if attempt < 3 {
+                        Ok(Response::Error {
+                            code: ErrorCode::SnapshotAlreadyExists,
+                            message: format!("snapshot id '{id}' already exists in workspace"),
+                        })
+                    } else {
+                        Ok(Response::CheckpointOk { snapshot_id: id })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent, vec!["ckpt-dup-1", "ckpt-dup-2", "ckpt-fresh-3"]);
+        assert!(matches!(
+            request,
+            Request::Checkpoint { id, .. } if id == "ckpt-fresh-3"
+        ));
+        assert!(matches!(
+            response,
+            Response::CheckpointOk { snapshot_id } if snapshot_id == "ckpt-fresh-3"
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_bounds_auto_id_retries() {
+        let mut generated = 0usize;
+        let mut attempts = 0usize;
+        let (_, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            None,
+            None,
+            || {
+                generated += 1;
+                format!("ckpt-collide-{generated}")
+            },
+            |_| {
+                attempts += 1;
+                async move {
+                    Ok(Response::Error {
+                        code: ErrorCode::SnapshotAlreadyExists,
+                        message: "already exists".to_string(),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(generated, AUTO_ID_MAX_ATTEMPTS);
+        assert_eq!(attempts, AUTO_ID_MAX_ATTEMPTS);
+        assert!(matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_does_not_retry_explicit_id() {
+        let mut generated = 0usize;
+        let mut attempts = 0usize;
+        let (request, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            Some("user-snap".to_string()),
+            None,
+            None,
+            || {
+                generated += 1;
+                "unexpected-auto".to_string()
+            },
+            |_| {
+                attempts += 1;
+                async move {
+                    Ok(Response::Error {
+                        code: ErrorCode::SnapshotAlreadyExists,
+                        message: "snapshot id 'user-snap' already exists in workspace".to_string(),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(generated, 0);
+        assert_eq!(attempts, 1);
+        assert!(matches!(
+            request,
+            Request::Checkpoint { id, .. } if id == "user-snap"
+        ));
+        assert!(matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_does_not_retry_other_errors_or_ipc_failures() {
+        for reply in [
+            Response::Error {
+                code: ErrorCode::WriteLockConflict,
+                message: "active write".to_string(),
+            },
+            Response::Error {
+                code: ErrorCode::DiskSpaceInsufficient,
+                message: "no space".to_string(),
+            },
+            Response::Error {
+                code: ErrorCode::WorkspaceNotFound,
+                message: "not found".to_string(),
+            },
+            Response::CheckpointSkipped {
+                reason: "Empty workspace, no snapshot created.".to_string(),
+            },
+        ] {
+            let mut attempts = 0usize;
+            let (_, response) = execute_checkpoint_request(
+                "/tmp/ws-demo".to_string(),
+                None,
+                None,
+                None,
+                || "ckpt-auto-1".to_string(),
+                |_| {
+                    attempts += 1;
+                    let reply = reply.clone();
+                    async move { Ok(reply) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(format!("{response:?}"), format!("{reply:?}"));
+        }
+
+        let mut ipc_attempts = 0usize;
+        let err = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            None,
+            None,
+            || "ckpt-auto-1".to_string(),
+            |_| {
+                ipc_attempts += 1;
+                async move { Err(anyhow::anyhow!("ipc disconnected")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ipc_attempts, 1);
+        assert!(err.to_string().contains("ipc disconnected"));
     }
 
     #[test]
