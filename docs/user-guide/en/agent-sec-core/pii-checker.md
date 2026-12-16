@@ -176,8 +176,9 @@ fragment: `4111111111111111- 13812345678` masks the card and keeps the hyphen, a
 separate expressions; two card numbers joined only by spaces validate as independent
 fragments and are both masked. A space-grouped card must form the complete expression;
 it is not reassembled from fragments when joined to another whitespace-separated
-number. The same rule removes version/timestamp path false positives without
-exempting paths.
+number, so `4111 1111 1111 1111 13812345678` leaves the grouped PAN unchanged
+while masking the phone. The same rule removes version/timestamp path false
+positives without exempting paths.
 
 This is a deliberately bounded format/network set, not an issued-card lookup. Formats
 outside it can be missed, and unrelated numeric identifiers can still satisfy every
