@@ -2,7 +2,8 @@
 //! The daemon canonicalizes a relative selector in its own working directory,
 //! so a name the CLI forwards unresolved can select a different workspace that
 //! happens to share it there (#13179). A selector the CLI cannot turn into an
-//! exact path must not be sent at all.
+//! exact path must not be sent at all. `rollback --json`, which promises one
+//! JSON document, reports that refusal through the document.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -104,17 +105,52 @@ fn run(
     cwd: &Path,
     args: &[&str],
 ) -> (Option<Request>, Output) {
+    run_child(registry, socket, || {
+        Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .env("WS_CKPT_SOCKET", socket)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    })
+}
+
+/// Run `ws-ckpt` with a working directory that was removed while the process
+/// was already in it, so the process can no longer name that directory.
+fn run_from_removed_directory(
+    registry: &mut Registry,
+    socket: &Path,
+    dir: &Path,
+    args: &[&str],
+) -> (Option<Request>, Output) {
+    run_child(registry, socket, || {
+        Command::new("sh")
+            .arg("-c")
+            .arg("cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"")
+            .arg("sh")
+            .arg(dir)
+            .arg(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .env("WS_CKPT_SOCKET", socket)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    })
+}
+
+fn run_child(
+    registry: &mut Registry,
+    socket: &Path,
+    spawn: impl FnOnce() -> std::process::Child,
+) -> (Option<Request>, Output) {
     let listener = UnixListener::bind(socket).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
-        .env("WS_CKPT_SOCKET", socket)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn();
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let request = loop {
@@ -282,4 +318,98 @@ fn unrepresentable_directory_names_no_workspace() {
     assert!(stderr.contains("not valid UTF-8"), "{stderr}");
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(registry.snapshots[&neighbour_ws], ["s1"]);
+}
+
+/// `rollback --json` promises one JSON document. A selector the CLI cannot
+/// resolve is still refused before any request is sent, and the refusal is
+/// reported through that document: `known_no_effect` for an execution, which
+/// the CLI knows it did not start, and `error` for the read-only modes.
+#[test]
+fn rollback_json_reports_an_unresolvable_selector() {
+    for (args, status) in [
+        (
+            vec!["rollback", "--json", "-w", "relws", "-s", "s1"],
+            "known_no_effect",
+        ),
+        (
+            vec!["rollback", "--json", "--preview", "-w", "relws", "-s", "s1"],
+            "error",
+        ),
+        (
+            vec!["rollback", "--json", "--guarded", "--check", "-w", "relws"],
+            "error",
+        ),
+        (
+            vec!["rollback", "--json", "--guarded", "--result", "-w", "relws"],
+            "error",
+        ),
+    ] {
+        let root = TempRoot::new("rollback-json");
+        let caller = root.0.join("removed");
+        std::fs::create_dir(&caller).unwrap();
+        let mut registry = Registry {
+            daemon_cwd: root.0.clone(),
+            snapshots: BTreeMap::new(),
+        };
+
+        let (request, output) =
+            run_from_removed_directory(&mut registry, &root.0.join("ckpt.sock"), &caller, &args);
+
+        assert!(
+            request.is_none(),
+            "{args:?}: no request may leave the CLI: {request:?}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stdout: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {output:?}"));
+        assert_eq!(
+            stdout["schema"], "ws-ckpt.rollback.v1",
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(stdout["status"], status, "{args:?}: {stdout}");
+        assert_eq!(stdout["code"], "PreflightFailed", "{args:?}: {stdout}");
+        assert!(
+            stdout["message"].as_str().is_some_and(
+                |message| message.contains("cannot resolve relative workspace \"relws\"")
+            ),
+            "{args:?}: {stdout}"
+        );
+    }
+}
+
+/// The same contract for a working directory whose name is not valid UTF-8.
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_json_reports_an_unrepresentable_directory() {
+    let root = TempRoot::new("non-utf8-json");
+    let caller = root.0.join(OsStr::from_bytes(b"dir-\xff"));
+    std::fs::create_dir_all(&caller).unwrap();
+    let mut registry = Registry {
+        daemon_cwd: std::fs::canonicalize(&root.0).unwrap(),
+        snapshots: BTreeMap::new(),
+    };
+
+    let (request, output) = run(
+        &mut registry,
+        &root.0.join("ckpt.sock"),
+        &caller,
+        &["rollback", "--json", "-w", "relws", "-s", "s1"],
+    );
+
+    assert!(
+        request.is_none(),
+        "no request may leave the CLI: {request:?}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+    assert_eq!(stdout["schema"], "ws-ckpt.rollback.v1", "{stdout}");
+    assert_eq!(stdout["status"], "known_no_effect", "{stdout}");
+    assert_eq!(stdout["code"], "PreflightFailed", "{stdout}");
+    assert!(
+        stdout["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("not valid UTF-8")),
+        "{stdout}"
+    );
 }

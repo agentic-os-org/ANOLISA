@@ -570,7 +570,7 @@ async fn run(cli: Cli) -> Result<()> {
                 };
                 emit_json(
                     rollback::run_json(
-                        resolve_workspace_arg(&workspace)?,
+                        resolve_workspace_arg(&workspace),
                         to,
                         num_ancestors,
                         guarded,
