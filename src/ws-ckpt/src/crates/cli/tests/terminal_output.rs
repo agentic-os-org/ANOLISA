@@ -1003,3 +1003,72 @@ fn recover_confirmation_escapes_registration_paths() {
         "{stderr:?}"
     );
 }
+
+/// `ws-ckpt status | true`: the reader closes the pipe before the report is
+/// written. That write used to panic with exit 101 and a Rust backtrace
+/// instead of ending the pipeline (#13317).
+#[test]
+fn status_ends_the_pipeline_when_stdout_is_closed() {
+    let socket_dir = SocketDir::new();
+    let socket = socket_dir.0.join("ckpt.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+        .env("WS_CKPT_SOCKET", &socket)
+        .args(["status"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Close the only read end before answering, exactly like `| true` does.
+    drop(child.stdout.take());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let output = child.wait_with_output().unwrap();
+                    panic!("CLI stopped before sending its request: {output:?}");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("IPC accept failed: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut len = [0; 4];
+    stream.read_exact(&mut len).unwrap();
+    let mut payload = vec![0; u32::from_le_bytes(len) as usize];
+    stream.read_exact(&mut payload).unwrap();
+    let request: Request = decode_payload(&payload).unwrap();
+    assert!(matches!(request, Request::Status { .. }));
+
+    let report = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![WorkspaceInfo {
+                ws_id: "ws".into(),
+                path: "/workspace".into(),
+                snapshot_count: 1,
+            }],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    stream.write_all(&encode_frame(&report).unwrap()).unwrap();
+    // The watcher-health sidecar follows. Dropping the listener makes it fail
+    // fast, like an older daemon, so the section is omitted.
+    drop(stream);
+    drop(listener);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
