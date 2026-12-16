@@ -1258,6 +1258,51 @@ mod tests {
         assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
     }
 
+    #[test]
+    fn failed_uninstall_state_save_restores_installation_and_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.uninstall-state");
+        let state_dir = temporary.path().join("states");
+        let installer =
+            ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        let before = state::load(Some(&state_dir)).unwrap().state;
+
+        // Deterministic state persistence failure: the atomic-save temporary
+        // path is occupied by a directory, so the state file stays untouched.
+        let state_temp = state_dir.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE));
+        fs::create_dir_all(&state_temp).unwrap();
+        let error = installer.uninstall("example.uninstall-state").unwrap_err();
+
+        assert_eq!(error.code(), "extension_uninstall_rolled_back");
+        assert!(installer
+            .store
+            .installation("example.uninstall-state")
+            .exists());
+        assert_eq!(state::load(Some(&state_dir)).unwrap().state, before);
+        assert!(fs::read_dir(installer.store.root.join(ROLLBACK_DIR))
+            .unwrap()
+            .all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".uninstall.json")
+            }));
+
+        // Once the failure is cleared the normal uninstall path still completes.
+        fs::remove_dir(&state_temp).unwrap();
+        installer.uninstall("example.uninstall-state").unwrap();
+        assert!(!installer
+            .store
+            .installation("example.uninstall-state")
+            .exists());
+        assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn link_commit_keeps_external_payload() {
