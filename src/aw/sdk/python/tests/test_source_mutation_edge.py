@@ -236,7 +236,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                     "config": {},
                 },
                 "p": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",
@@ -251,6 +251,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                 {"id": "native", "provider": "nh", "native": {}, "on_error": "report"},
                 {
                     "id": "flt",
+                    "assurance": "best_effort",
                     "provider": "p",
                     "operation": "filter",
                     "effects": ["observe", "replace_result"],
@@ -273,6 +274,11 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
                             yield args["out"]
 
                         w_echo = session.wrap_tool(echo, name="echo")
+                        live_stream = session.wrap_tool(echo_stream, name="echo_stream")
+                        self.assertEqual(
+                            [chunk async for chunk in live_stream({"command": "ok", "out": "live"})],
+                            ["live"],
+                        )
                         w_stream = session.wrap_tool(
                             echo_stream, name="echo_stream", buffer_stream=True
                         )
@@ -394,7 +400,7 @@ class LanguageSourceEdgeTests(unittest.IsolatedAsyncioTestCase):
             )
             providers = {
                 "obs": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {
                         "type": "stdio",
                         "location": "agent",

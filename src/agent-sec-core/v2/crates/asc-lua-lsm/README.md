@@ -35,6 +35,15 @@ private state under `/var/lib/agent-sec/lua-lsm`; preserve it with the Policy
 database. Modules survive daemon stops. When discovery observes a root process
 exit or an administrator deletes its Scope, the daemon schedules Binding cleanup.
 Surviving descendants lose that Binding's protection when the module unloads.
+The lifetime statements above — the daemon schedules cleanup on root exit or
+Scope deletion, and descendants lose protection when the module unloads — remain
+the `[CURRENT]` behavior. `[TARGET]`: automatic discovery keeps each existing
+Binding's module until the backend proves, on the same instance, that the module
+is atomically drained (double-ended `ever` fence with `ever == exited`, followed
+by refusal of new members); an explicit Scope deletion still revokes
+immediately. Templates or Clients without that proof keep the `[CURRENT]`
+cleanup and do not satisfy the target. Not implemented yet; see
+[file Binding member lifecycle](../../../docs/design/FILE_BINDING_MEMBER_LIFECYCLE_zh.md).
 Deleting a Policy Template keeps existing frozen Scope snapshots.
 
 ## Implementation
@@ -103,9 +112,9 @@ a symlink. A new symlink inside a tree does not pull an external referent into
 scope. Cedar `like` compares ordered literal fragments.
 Each pattern allows up to 4,096 bytes and 64 unescaped wildcards.
 
-Mixed Cedar Bindings share one validated PST: the selected file Translator consumes
-the file projection, and Gateway consumes the network projection. All plans prepare
-before mutation. Binding cleanup covers both deployments.
+Mixed Cedar Bindings share one validated PST. The selected file Translator consumes
+the file projection, and Gateway consumes the network projection. Each backend
+prepares and applies its own plan independently. Binding cleanup covers both deployments.
 
 `prepare_apply` only validates internal input. `create` writes complete Lua source
 to `register` in one syscall. `update` confirms the new version before unregistering

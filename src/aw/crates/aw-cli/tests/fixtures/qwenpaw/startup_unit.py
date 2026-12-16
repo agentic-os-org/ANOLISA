@@ -338,6 +338,7 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
 plugin = Plugin()
 """)
         (source / "aw_native.py").write_text("""from qwenpaw.runtime.builder import AgentBuilder
+from .plugin import Plugin
 def install_guard(*, build=None):
     if getattr(AgentBuilder, '_guarded', False):return
     original = AgentBuilder.build if build is None else build
@@ -428,14 +429,16 @@ def install_guard(*, build=None):
                 self.assertEqual(first.registry.middleware, ["user", source.name])
                 self.assertEqual(first.registry.startup, ["user", source.name])
 
-    async def test_failed_registration_can_retry_through_another_loader(self):
+    async def test_failed_registration_stops_startup_and_releases_registry(self):
         with tempfile.TemporaryDirectory() as directory:
             source, config, modules, Loader, _ = self.fixture(Path(directory))
             with patch.dict(sys.modules, modules):
                 LAUNCH.install(source, config)
                 first, second = Loader(), Loader()
-                with self.assertRaisesRegex(RuntimeError, "registration rejected"):
+                with self.assertRaisesRegex(SystemExit, "registration failed") as failure:
                     await first.load_all_plugins(configs={source.name: {"failure": True}})
+                self.assertIsInstance(failure.exception.__cause__, RuntimeError)
+                self.assertEqual(str(failure.exception.__cause__), "registration rejected")
                 self.assertEqual(first.registry.manifests, {"user": {"id": "user"}})
                 self.assertEqual(first.registry.middleware, ["user"])
                 self.assertEqual(first.registry.startup, [])
@@ -514,7 +517,7 @@ def install_guard(*, build=None):
             with patch.dict(sys.modules, modules):
                 LAUNCH.install(source, config)
                 loader = Loader()
-                with self.assertRaisesRegex(RuntimeError, "registration rejected"):
+                with self.assertRaisesRegex(SystemExit, "registration failed"):
                     await loader.load_all_plugins(configs={source.name: {"failure": True}})
                 self.assertEqual(loader.registry.manifests, {"user": {"id": "user"}})
                 self.assertEqual(loader.registry.middleware, ["user"])

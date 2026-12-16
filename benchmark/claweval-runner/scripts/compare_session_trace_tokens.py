@@ -45,7 +45,7 @@ def _token_count(value: Any) -> int | None:
         return None
     try:
         count = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return count if count >= 0 else None
 
@@ -66,14 +66,20 @@ def session_totals(path: Path) -> dict:
             continue
         input_tokens = _token_count(u.get("input"))
         output_tokens = _token_count(u.get("output"))
-        if input_tokens is not None and output_tokens is not None:
+        total_tokens = _token_count(u.get("totalTokens", 0))
+        cache_read = _token_count(u.get("cacheRead", 0))
+        cache_write = _token_count(u.get("cacheWrite", 0))
+        if all(
+            count is not None
+            for count in (input_tokens, output_tokens, total_tokens, cache_read, cache_write)
+        ):
             measured += 1
         in_sum += input_tokens or 0
         out_sum += output_tokens or 0
-        total_sum += int(u.get("totalTokens", 0) or 0)
-        cache_r += int(u.get("cacheRead", 0) or 0)
-        cache_w += int(u.get("cacheWrite", 0) or 0)
-        last_total = u.get("totalTokens")
+        total_sum += total_tokens or 0
+        cache_r += cache_read or 0
+        cache_w += cache_write or 0
+        last_total = total_tokens if "totalTokens" in u else None
     return {
         "assistants": n_assist,
         "has_usage_evidence": n_assist > 0 and measured == n_assist,
@@ -118,21 +124,36 @@ def trace_totals(path: Path) -> dict:
         "end_total": None,
     }
     if end:
-        out["end_input"] = end.get("model_input_tokens")
-        out["end_output"] = end.get("model_output_tokens")
-        out["end_total"] = end.get("total_tokens")
+        for source, target in (
+            ("model_input_tokens", "end_input"),
+            ("model_output_tokens", "end_output"),
+            ("total_tokens", "end_total"),
+        ):
+            if source in end:
+                out[target] = _token_count(end[source])
+                if out[target] is None:
+                    out["has_usage_evidence"] = False
     return out
 
 
 def find_pairs(run_dir: Path):
     sess_dir = run_dir / "sessions"
-    if not sess_dir.is_dir():
-        return []
+    sessions = {
+        path.name.removesuffix(".session.jsonl"): path
+        for path in sess_dir.glob("*.session.jsonl")
+    }
     pairs = []
-    for sess in sorted(sess_dir.glob("*.session.jsonl")):
-        stem = sess.name[: -len(".session.jsonl")]
+    for stem, session in sessions.items():
         trace = run_dir / f"{stem}.jsonl"
-        pairs.append((stem, sess, trace if trace.exists() else None))
+        pairs.append((stem, session, trace if trace.is_file() else None))
+    # Conversion writes trace_start first. Other JSONL files at the run
+    # root (logs, timers) do not represent trials with a missing archive.
+    for trace in run_dir.glob("*.jsonl"):
+        if trace.stem not in sessions and trace.is_file():
+            first = next(_iter_jsonl_records(trace), {})
+            if first.get("type") == "trace_start":
+                pairs.append((trace.stem, None, trace))
+    pairs.sort(key=lambda pair: pair[0])
     return pairs
 
 
@@ -164,6 +185,7 @@ def main():
         "total_pairs": 0,
         "matched": 0,
         "missing_trace": 0,
+        "missing_session": 0,
         "insufficient_evidence": 0,
         "input_mismatch": 0,
         "output_mismatch": 0,
@@ -180,6 +202,12 @@ def main():
             continue
         for stem, sess, trace in pairs:
             summary["total_pairs"] += 1
+            if sess is None:
+                summary["missing_session"] += 1
+                rows.append(
+                    (run_dir.name, stem, None, trace_totals(trace), "missing_session")
+                )
+                continue
             srow = session_totals(sess)
             if trace is None:
                 summary["missing_trace"] += 1
@@ -201,13 +229,12 @@ def main():
             if srow["output"] != trow["output"]:
                 issues.append("output")
                 summary["output_mismatch"] += 1
-            if (
-                trow["end_input"] is not None
-                and (
-                    trow["end_input"] != trow["input"]
-                    or trow["end_output"] != trow["output"]
-                )
-            ):
+            end_counts = (
+                (trow["end_input"], trow["input"]),
+                (trow["end_output"], trow["output"]),
+                (trow["end_total"], trow["input"] + trow["output"]),
+            )
+            if any(reported is not None and reported != measured for reported, measured in end_counts):
                 issues.append("trace_end")
                 summary["trace_end_mismatch"] += 1
             if srow["cache_read"] or srow["cache_write"]:
@@ -226,6 +253,11 @@ def main():
     if bad:
         print(f"\n=== {len(bad)} trials with discrepancies ===")
         for run, stem, s, t, why in bad:
+            if s is None:
+                print(
+                    f"  [{why}] {run}/{stem}  session=MISSING  trace(in={t['input']}, out={t['output']})"
+                )
+                continue
             si = s["input"]
             so = s["output"]
             sa = s["assistants"]
@@ -236,13 +268,13 @@ def main():
                     f"  [{why}] {run}/{stem}  "
                     f"session(in={si}, out={so}, n={sa})  "
                     f"trace(in={t['input']}, out={t['output']}, n={t['assistants']}, "
-                    f"end_in={t['end_input']}, end_out={t['end_output']})"
+                    f"end_in={t['end_input']}, end_out={t['end_output']}, end_total={t['end_total']})"
                 )
 
     if args.detail:
         print("\n=== All rows ===")
         for run, stem, s, t, why in rows:
-            print(f"  [{why}] {run}/{stem}  s_in={s['input']} s_out={s['output']} "
+            print(f"  [{why}] {run}/{stem}  s_in={(s or {}).get('input')} s_out={(s or {}).get('output')} "
                   f"t_in={(t or {}).get('input')} t_out={(t or {}).get('output')}")
 
     if args.csv:
@@ -259,8 +291,7 @@ def main():
             for run, stem, s, t, why in rows:
                 w.writerow([
                     run, stem, why,
-                    s["assistants"], s["input"], s["output"], s["total"],
-                    s["cache_read"], s["cache_write"],
+                    *((s or {}).get(k) for k in ("assistants", "input", "output", "total", "cache_read", "cache_write")),
                     (t or {}).get("assistants"), (t or {}).get("input"), (t or {}).get("output"),
                     (t or {}).get("end_input"), (t or {}).get("end_output"), (t or {}).get("end_total"),
                 ])

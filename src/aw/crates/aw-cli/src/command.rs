@@ -142,6 +142,9 @@ struct Native {
     /// Target name declared in the configuration
     #[arg(long, value_name = "TARGET")]
     agent: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Native framework profile, not an AW deployment profile
     #[arg(long, value_name = "NAME")]
     native_profile: Option<String>,
@@ -166,14 +169,21 @@ struct Run {
 }
 
 #[derive(Args, Debug, PartialEq)]
-#[group(id = "endpoint", required = true, multiple = false)]
 struct Endpoint {
-    /// Original launch configuration used to locate the service
-    #[arg(long, value_name = "FILE")]
+    /// Original launch configuration (defaults to aw.yaml with --binding)
+    #[arg(
+        long,
+        value_name = "FILE",
+        required_unless_present_any = ["socket", "binding"],
+        default_value_if("binding", clap::builder::ArgPredicate::IsPresent, "aw.yaml")
+    )]
     config: Option<String>,
     /// Explicit local service socket
-    #[arg(long, value_name = "ABS_PATH")]
+    #[arg(long, value_name = "ABS_PATH", conflicts_with_all = ["config", "binding"])]
     socket: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -184,6 +194,9 @@ struct Serve {
     /// Absolute private service state directory
     #[arg(long, value_name = "ABS_DIR")]
     state_dir: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
 }
 
 #[derive(Args, Debug, PartialEq)]
@@ -194,11 +207,15 @@ struct Validate {
     /// Baseline for policy-only scope comparison; does not activate changes
     #[arg(long, value_name = "BASELINE_FILE")]
     against: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     #[command(flatten)]
     output: crate::output::Options,
 }
 
 #[derive(Args, Debug, PartialEq)]
+#[command(group(clap::ArgGroup::new("selection").required(true).multiple(true).args(["agent", "instance", "pid"])))]
 struct Update {
     /// Original launch configuration; defaults to aw.yaml without --socket
     #[arg(
@@ -211,15 +228,21 @@ struct Update {
     /// Explicit service socket; requires a separate --policy
     #[arg(long, value_name = "ABS_PATH", requires = "policy")]
     socket: Option<String>,
-    /// Select a configured target; combine with --instance to disambiguate
-    #[arg(long, value_name = "TARGET", required_unless_present = "instance")]
+    /// Select a configured target or constrain --instance or --pid
+    #[arg(long, value_name = "TARGET")]
     agent: Option<String>,
     /// Select an instance, optionally intersecting --agent
-    #[arg(long, value_name = "ID", required_unless_present = "agent")]
+    #[arg(long, value_name = "ID")]
     instance: Option<String>,
+    /// Select the root instance associated with this live local process
+    #[arg(long, conflicts_with = "instance", value_name = "PID", value_parser = clap::value_parser!(u32).range(1..))]
+    pid: Option<u32>,
     /// Separate candidate; defaults to --config for an existing connection
     #[arg(long, value_name = "FILE")]
     policy: Option<String>,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Optimistic concurrency precondition; no automatic retry on conflict
     #[arg(long, value_name = "SHA256")]
     expected_revision: Option<String>,
@@ -230,6 +253,9 @@ struct Inspect {
     /// Absolute configuration file for service and Provider view queries
     #[arg(long, value_name = "ABS_FILE")]
     config: String,
+    /// Generated target and Provider binding for an aw/v1alpha2 policy
+    #[arg(long, value_name = "FILE")]
+    binding: Option<String>,
     /// Required legacy JSON output; never a global option
     #[arg(long, required = true)]
     json: bool,

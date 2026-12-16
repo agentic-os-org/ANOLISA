@@ -257,6 +257,40 @@ describe("handlers — validation", () => {
     expect(r.text).toContain("s2");
   });
 
+  it("renders a list larger than the argument limit of a single function call", async () => {
+    const count = 140_000;
+    const row = { snapshot: "middle", createdAt: "2024-01-01T00:00:00Z" };
+    const rows = Array(count).fill(row);
+    rows[0] = { ...row, snapshot: "first" };
+    rows[count - 1] = { ...row, snapshot: "last" };
+    mockManager.listCheckpoints.mockResolvedValue(rows);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    expect(result.text.split("\n")).toHaveLength(count + 4);
+    expect(result.text).toContain("\nfirst  ");
+    expect(result.text).toMatch(/\nlast  [^\n]+$/);
+  });
+
+  it("keeps wide metadata intact without widening every short row to match", async () => {
+    const metadata = { note: "x".repeat(4096) };
+    const createdAt = "2024-01-01T00:00:00Z";
+    mockManager.listCheckpoints.mockResolvedValue([
+      { snapshot: "wide", createdAt, metadata },
+      { snapshot: "short", createdAt, message: "next" },
+    ]);
+
+    const result = await handleListCheckpoints();
+    expect(result.isError).toBe(false);
+    const lines = result.text.split("\n");
+    expect(lines[4]).toContain(JSON.stringify(metadata));
+    expect(lines[4]).toContain("  full");
+    expect(lines[5]).toContain("next");
+    for (const index of [2, 3, 5]) {
+      expect(lines[index].length).toBeLessThan(512);
+    }
+  });
+
   it("handleDelete requires snapshot", async () => {
     const r = await handleDelete();
     expect(r.isError).toBe(true);
@@ -300,6 +334,30 @@ describe("handlers — validation", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("daemon down");
   });
+
+  it.each([
+    ["unbound after failed switch", null],
+    ["bound to stale previous workspace", "/ws-old"],
+  ])("guards list, diff, and status when default workspace is %s", async (_label, boundPath) => {
+    pluginState.resolvedConfig = { workspace: "/ws-new", autoCheckpoint: false };
+    mockManager.getWorkspacePath.mockReturnValue(boundPath);
+
+    const listRes = await handleListCheckpoints();
+    expect(listRes.isError).toBe(true);
+    expect(listRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(listRes.text).not.toContain("workspace is active");
+    expect(mockManager.listCheckpoints).not.toHaveBeenCalled();
+
+    const diffRes = await handleDiff("snap-1", "snap-2");
+    expect(diffRes.isError).toBe(true);
+    expect(diffRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.execDiffRaw).not.toHaveBeenCalled();
+
+    const statusRes = await handleStatus();
+    expect(statusRes.isError).toBe(true);
+    expect(statusRes.text).toContain("Default workspace /ws-new is not ready");
+    expect(mockManager.getStatus).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -313,7 +371,7 @@ describe("handlers — explicit workspace", () => {
   let origCwd: () => string;
 
   beforeEach(() => {
-    vi.clearAllMocks();
+    promisifiedMock.mockReset();
     origManager = pluginState.manager;
     origReady = pluginState.environmentReady;
     origConfig = pluginState.resolvedConfig;
@@ -485,6 +543,74 @@ describe("handlers — explicit workspace", () => {
     expect(r.isError).toBe(true);
     expect(r.text).toContain("No workspace");
   });
+
+  it.each([
+    { workspace: "/ws", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "active-id", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "/ws", active: "active-id", deletedId: "active-id", evicts: true },
+    { workspace: "/alias", active: "/ws", deletedId: "active-id", evicts: true },
+    { workspace: "other-id", active: "/ws", deletedId: "other-id", evicts: false },
+    { workspace: "/other-ws", active: "/ws", deletedId: "other-id", evicts: false },
+  ])("delete in $workspace evicts only from the matching active workspace $active", async ({ workspace, active, deletedId, evicts }) => {
+    const manager = pluginState.manager!;
+    vi.mocked(manager.getWorkspacePath).mockReturnValue(active);
+    const remove = manager.getStore().remove;
+    const registration = (id: string) => ({ stdout: JSON.stringify({ workspaces: [{ ws_id: id }] }), stderr: "" });
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockResolvedValueOnce(registration(deletedId))
+      .mockResolvedValueOnce(registration("active-id"));
+
+    expect(await handleDelete("daily", workspace)).toEqual({ text: "Snapshot daily deleted", isError: false });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      1, "ws-ckpt", ["delete", "--workspace", workspace, "--snapshot", "daily", "--force"], expect.any(Object),
+    );
+    expect(promisifiedMock).toHaveBeenCalledTimes(workspace === active ? 1 : 3);
+    if (workspace !== active) {
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        2, "ws-ckpt", ["status", "--workspace", workspace, "--format", "json"], expect.any(Object),
+      );
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        3, "ws-ckpt", ["status", "--workspace", active, "--format", "json"], expect.any(Object),
+      );
+    }
+    if (evicts) {
+      expect(remove).toHaveBeenCalledExactlyOnceWith("daily");
+    } else {
+      expect(remove).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reports a successful delete when the cache target lookup fails", async () => {
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "Completed in 2ms", stderr: "" })
+      .mockRejectedValue(new Error("daemon disconnected"));
+
+    expect(await handleDelete("daily", "active-id")).toEqual({
+      text: "Snapshot daily deleted (Completed in 2ms)",
+      isError: false,
+    });
+    expect(promisifiedMock).toHaveBeenNthCalledWith(
+      2, "ws-ckpt", ["status", "--workspace", "active-id", "--format", "json"], expect.any(Object),
+    );
+    expect(pluginState.manager!.getStore().remove).not.toHaveBeenCalled();
+  });
+
+  it("leaves the active cache alone when the workspace switches during lookup", async () => {
+    const manager = pluginState.manager!;
+    const remove = manager.getStore().remove;
+    const report = { stdout: '{"workspaces":[{"ws_id":"active-id"}]}', stderr: "" };
+    promisifiedMock
+      .mockResolvedValueOnce({ stdout: "deleted", stderr: "" })
+      .mockImplementationOnce(async () => {
+        vi.mocked(manager.getWorkspacePath).mockReturnValue("/other-ws");
+        return report;
+      })
+      .mockResolvedValueOnce(report);
+
+    expect((await handleDelete("daily", "active-id")).isError).toBe(false);
+    expect(remove).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -594,11 +720,14 @@ describe("handleConfig", () => {
     persistSpy.mockRestore();
   });
 
-  it("update workspace warns when setup of the new workspace fails", async () => {
+  it.each(["returns false", "throws"])("saves the workspace and allows a retry when setup %s", async (failure) => {
     const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
     const persistSpy = vi.spyOn(await import("../persist.js"), "persistConfig").mockReturnValue("");
     const origManager = pluginState.manager;
-    pluginState.manager = { ensureWorkspace: vi.fn().mockResolvedValue(false) } as any;
+    const ensureWorkspace = vi.fn().mockResolvedValue(true);
+    if (failure === "throws") ensureWorkspace.mockRejectedValueOnce(new Error("daemon unavailable"));
+    else ensureWorkspace.mockResolvedValueOnce(false);
+    pluginState.manager = { ensureWorkspace } as unknown as BtrfsManager;
     try {
       const r = await handleConfig("update", "workspace", "/new/path");
       expect(r.isError).toBe(false);
@@ -606,6 +735,14 @@ describe("handleConfig", () => {
       expect(r.text).toContain("WARNING");
       expect(r.text).toContain("setup failed");
       expect(pluginState.resolvedConfig!.workspace).toBe("/new/path");
+      expect(persistSpy).toHaveBeenCalledWith({ workspace: "/new/path" });
+      if (failure === "throws") expect(r.text).toContain("daemon unavailable");
+
+      const retry = await handleConfig("update", "workspace", "/new/path");
+      expect(retry.isError).toBe(false);
+      expect(retry.text).not.toContain("WARNING");
+      expect(ensureWorkspace.mock.calls).toEqual([["/new/path"], ["/new/path"]]);
+      expect(migrateSpy).toHaveBeenLastCalledWith("/new/path", "/new/path", []);
     } finally {
       pluginState.manager = origManager;
       migrateSpy.mockRestore();

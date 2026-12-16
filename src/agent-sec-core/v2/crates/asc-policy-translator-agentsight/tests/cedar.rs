@@ -10,7 +10,7 @@ fn binding(text: &str) -> PreparedBinding {
     ))
     .unwrap();
     binding.policy.template = serde_json::from_value(json!({"language":"cedar","content":{
-        "schema":{"schemaId":"seccore.system","revision":1},"text":text
+        "schema":{"schemaId":"seccore.system","revision":3},"text":text
     }}))
     .unwrap();
     binding
@@ -71,6 +71,11 @@ fn mixed_fixture_projects_file_only_with_the_same_binding_identity() {
 fn projected_pst_preserves_source_translation_results_and_binding_metadata() {
     for text in [
         read_rule(r#"resource.path == "/secret""#),
+        format!(
+            r#"@id("read-guard") {}"#,
+            read_rule(r#"resource.path == "/secret""#)
+                .replace("forbid(principal,", "forbid(principal is SecCore::Subject,")
+        ),
         read_rule(r#"resource.path == "/secret" && context.input.program == "/bin/cat""#),
         read_rule(r#"resource.path == "/secret""#).replace("forbid(", "permit("),
     ] {
@@ -246,11 +251,22 @@ fn unsupported_conditions_reject_the_whole_policy_including_later_statements() {
     let supported = rule(
         r#"context.input.operation == SecCore::WriteOperation::"delete" && resource.path == "/safe""#,
     );
-    for condition in [
-        r#"context.input.operation == SecCore::WriteOperation::"delete" && context.input.program == "/usr/bin/rm" && resource.path == "/a""#,
+    for disjoint in [
         r#"context.input.operation == SecCore::WriteOperation::"rename" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"create" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"setattr" && context.input has mode && context.input.mode == 0 && resource.path == "/a""#,
+    ] {
+        assert!(matches!(
+            AgentSightTranslator.translate(&binding(&rule(disjoint))).unwrap(),
+            TranslationOutcome::Rejected(error) if error.code == "CEDAR_RULE_0_UNSUPPORTED_OPERATION"
+        ));
+        assert_eq!(
+            translate(&format!("{supported}{}", rule(disjoint))),
+            translate(&supported)
+        );
+    }
+    for condition in [
+        r#"context.input.operation == SecCore::WriteOperation::"delete" && context.input.program == "/usr/bin/rm" && resource.path == "/a""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path like "/workspace/*""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path like "/workspace/*.log""#,
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "relative""#,
@@ -278,23 +294,51 @@ fn unsupported_conditions_reject_the_whole_policy_including_later_statements() {
 }
 
 #[test]
+fn subject_header_and_id_lower_to_the_same_plan_as_bare_principal() {
+    let bare = rule(
+        r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/config""#,
+    );
+    let typed = bare.replace("forbid(principal,", "forbid(principal is SecCore::Subject,");
+    let expected = translate(&bare);
+    for text in [
+        format!(r#"@id("8") {bare}"#),
+        format!(r#"@id("8") {typed}"#),
+        typed,
+    ] {
+        assert_eq!(translate(&text), expected);
+    }
+}
+
+#[test]
 fn runtime_only_rules_reject_the_whole_agentsight_binding() {
     let base = rule(
         r#"context.input.operation == SecCore::WriteOperation::"write" && resource.path == "/config""#,
     );
     for runtime_rule in [
-        base.replace("forbid(principal,", r#"forbid(principal == SecCore::Subject::"worker","#),
-        base.replace("when {", r#"when { principal == SecCore::Subject::"worker" &&"#),
-        format!(r#"@id("protected") {base}"#),
-        r#"@advice("{\"verdict\":\"escalate\"}") permit(principal, action == SecCore::Action::"process.spawn", resource);"#.into(),
+        base.replace(
+            "forbid(principal,",
+            r#"forbid(principal == SecCore::Subject::"worker","#,
+        ),
+        base.replace(
+            "when {",
+            r#"when { principal == SecCore::Subject::"worker" &&"#,
+        ),
+        format!(r#"@modify("credential") {base}"#),
     ] {
         let combined = format!("{base}\n{runtime_rule}");
         let input = binding(&combined);
-        let asc_policy_types::authoring::PolicySource::Cedar(source) = &input.policy.template else {
+        let asc_policy_types::authoring::PolicySource::Cedar(source) = &input.policy.template
+        else {
             unreachable!()
         };
         asc_policy_cedar::validate(source).unwrap();
-        assert!(matches!(AgentSightTranslator.translate(&input).unwrap(), TranslationOutcome::Rejected(_)), "{runtime_rule}");
+        assert!(
+            matches!(
+                AgentSightTranslator.translate(&input).unwrap(),
+                TranslationOutcome::Rejected(_)
+            ),
+            "{runtime_rule}"
+        );
     }
 }
 
@@ -426,4 +470,45 @@ fn boolean_lowering_matches_cedar_for_supported_request_conditions() {
             assert_eq!(blocked, denied, "{operation} {path}");
         }
     }
+}
+
+#[test]
+fn mixed_permit_preserves_plan_and_records_source_statement() {
+    let forbid = read_rule(r#"resource.path == "/secret""#);
+    let permit = r#"@advice("{\"verdict\":\"escalate\"}") permit(principal, action == SecCore::Action::"process.spawn", resource);"#;
+    let file_permit = forbid.replace("forbid(", "permit(");
+    let unsupported =
+        read_rule(r#"resource.path == "/secret" && context.input.program == "/bin/cat""#);
+    for (source, code) in [
+        (file_permit.clone(), "CEDAR_EMPTY_EFFECTIVE_POLICY"),
+        (
+            format!("{file_permit}{forbid}{unsupported}"),
+            "CEDAR_RULE_2_UNSUPPORTED_CONDITION",
+        ),
+    ] {
+        assert!(
+            matches!(AgentSightTranslator.translate(&binding(&source)).unwrap(),
+            TranslationOutcome::Rejected(reason) if reason.code == code)
+        );
+    }
+    let TranslationOutcome::Translated(expected) =
+        AgentSightTranslator.translate(&binding(&forbid)).unwrap()
+    else {
+        panic!("expected file plan")
+    };
+    assert_eq!(
+        AgentSightTranslator
+            .translate(&binding(&format!("{permit}{forbid}")))
+            .unwrap(),
+        TranslationOutcome::Translated(expected.clone())
+    );
+    let TranslationOutcome::Partial(plan, skipped) = AgentSightTranslator
+        .translate(&binding(&format!("{file_permit}{forbid}")))
+        .unwrap()
+    else {
+        panic!("expected partial translation")
+    };
+    assert_eq!(plan, expected);
+    assert_eq!(skipped[0].statement_id, "policy0");
+    assert_eq!(skipped[0].code, "UNSUPPORTED_EFFECT");
 }

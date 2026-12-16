@@ -7,7 +7,8 @@
  */
 import { Scope } from "../../../crates/aw-adapter/native/shared/scope.mjs";
 import { Admission } from "./admission.mjs";
-import { AwError } from "./transport.mjs";
+import { checkedReplacement } from "./source-helpers.mjs";
+import { AwError, parseExactJson } from "./transport.mjs";
 
 const STDERR_LIMIT = 64 * 1024;
 
@@ -22,15 +23,18 @@ export class TaskScope extends Scope {
   async reserve() {}
   async release() {}
 
-  async open(cwd, environment) {
+  async open(cwd, environment, { attached = false } = {}) {
     this.admission = new Admission(this.instance, {
       events: Object.keys(this.instance.options.capabilities.events),
       timeoutMs: this.timeoutMs,
+      toolPolicy: this.instance.options.toolPolicy,
       cwd,
       environment,
       deferAcknowledgement: true,
     });
-    await this.admission.prepare();
+    if (attached) {
+      if (!await this.admission.prepareAttached()) throw new AwError("attachment_unavailable");
+    } else await this.admission.prepare();
     this.task = this.admission.task;
     this.handle = this.task.binding;
     this.check();
@@ -51,6 +55,28 @@ export class TaskScope extends Scope {
     const { invocations_per_binding } = await this.call("enable_invocations");
     this.invocationLimit = invocations_per_binding;
     await this.watch(await this.call("watch_scope", { pid: this.pid }));
+  }
+
+  /** Keep the Service wire projection tied to the exact text the native caller checked. */
+  approvalInput(raw, input) {
+    if (typeof raw !== "string") throw new AwError("approval_input_missing");
+    checkedReplacement(raw, input, false);
+    return parseExactJson(raw);
+  }
+
+  async invoke(hook, payload, signal, verify) {
+    if (!verify) return super.invoke(hook, payload, signal);
+    await this.validate();
+    verify();
+    const response = await this.task.invokeSemantic(hook, payload, signal, verify);
+    return this.#callbackResponse(response);
+  }
+
+  #callbackResponse(response) {
+    if (response.stderr.length > STDERR_LIMIT)
+      throw new AwError("callback_stderr_limit");
+    if (response.stderr.length) process.stderr.write(response.stderr);
+    return response;
   }
 
   async emit(event, payload, signal) {
@@ -93,16 +119,13 @@ export class TaskScope extends Scope {
         break;
       }
       case "invoke": {
-        const payload = JSON.parse(value.native_input);
+        const payload = parseExactJson(value.native_input);
         if (hook.close_event) {
           await this.task.closeEvent(hook, payload);
           break;
         }
         const response = await this.task.invokeStep(hook, payload, signal);
-        if (response.stderr.length > STDERR_LIMIT)
-          throw new AwError("callback_stderr_limit");
-        if (response.stderr.length) process.stderr.write(response.stderr);
-        return response;
+        return this.#callbackResponse(response);
       }
       default:
         throw new AwError("unsupported_scope_operation");

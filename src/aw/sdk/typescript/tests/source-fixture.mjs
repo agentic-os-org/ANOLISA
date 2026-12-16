@@ -13,6 +13,10 @@ export function fakeSource(handler, { events, availability = "required", fallbac
     const task = {
       fallback,
       closed: false,
+      binding: { instance_id: `task-${tasks.length}` },
+      _activeScope() {
+        return !this.fallback && !this.closed;
+      },
       routes: { events: {}, hooks: Object.keys(source.instance.options.capabilities.events).map((event) => ({ event })) },
       events: [],
       async emit(event, payload, signal) {

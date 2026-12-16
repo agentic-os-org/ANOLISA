@@ -10,11 +10,13 @@ from hashlib import sha256
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import signal
 import sys
 import tempfile
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 import claude_agent_sdk
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, HookMatcher, PermissionResultDeny
@@ -52,6 +54,8 @@ class Bridge:
         if launch_bound:
             self._validate_launch()
         self.set_routes(self.config.get("hooks"))
+        self.native_matchers: tuple[str, ...] = ()
+        self.settings_query = None
         self.turn_id: str | None = None
         self._stop_turn: str | None = None
         self._stop_replies: dict[str, tuple[bytes, asyncio.Future[dict[str, Any]]]] = {}
@@ -66,18 +70,92 @@ class Bridge:
         for key in ("executable", "binding", "ready_path", "ready_token"):
             if not isinstance(self.config.get(key), str) or not self.config[key]:
                 raise ValueError(f"AW configuration requires {key}")
+
+    def guards_input(self, name: str, *, explicit: bool = False) -> bool:
+        if not explicit and self.final is not None and self.final.enforcing:
+            return True
+        normalized = {"Bash": "bash", "Read": "file_read", "Write": "file_write",
+                      "Edit": "file_write"}.get(name, name)
+        selectors = {"*", normalized, "native:claude-sdk:*", f"native:claude-sdk:{name}"}
+        return any(
+            hook["event"] == "tool.before" and hook.get("assurance") != "best_effort"
+            and (not explicit or (hook.get("assurance") == "enforce" and not hook.get("shadow", {}).get("only")))
+            and (not hook.get("assurance") or all(
+                selectors.intersection(hook.get(field, ["*"])) for field in ("event_tools", "step_tools")
+            ))
+            for hook in self.config["hooks"]
+        )
+
+    def enforced_before(self) -> bool:
+        return any(h["event"] == "tool.before" and h.get("assurance") == "enforce"
+                   for h in self.config["hooks"])
+
+    @staticmethod
+    def settings_matchers(reply: dict[str, Any]) -> tuple[str, ...]:
+        settings = reply["effective"]
+        if settings.get("disableAllHooks") or settings.get("allowManagedHooksOnly"):
+            # The CLI can retain managed hooks even when ordinary settings hooks are disabled.
+            sources = [row["settings"] for row in reply["sources"] if row["source"] not in
+                       {"userSettings", "projectSettings", "localSettings", "flagSettings"}]
+        else:
+            sources = [settings]
+        return tuple(row.get("matcher", "") for source in sources
+                     for row in source.get("hooks", {}).get("PreToolUse", []) if row.get("hooks"))
+
+    def bind_settings(self, reply: dict[str, Any], query: Any = None) -> None:
+        """Retain startup matchers alongside the live native settings control."""
+        if not self.enforced_before():
+            return
+        self.native_matchers = self.settings_matchers(reply)
+        self.settings_query = query
+
+    async def read_matchers(self, query: Any) -> tuple[str, ...]:
+        try:
+            async with asyncio.timeout(2):
+                reply = await query._send_control_request({"subtype": "get_settings"})
+            return self.settings_matchers(reply)
+        except Exception:
+            return ("*",)
+
+    async def settings_conflict(self, name: str) -> bool:
+        if not self.guards_input(name, explicit=True):
+            return False
+        patterns = self.native_matchers
+        if self.settings_query is not None:
+            patterns += await self.read_matchers(self.settings_query)
+        for pattern in patterns:
+            if not isinstance(pattern, str) or pattern in ("", "*"):
+                return True
+            if re.fullmatch(r"[A-Za-z0-9_|]+", pattern):
+                if name in pattern.split("|"):
+                    return True
+            # Common native regular expressions have the same semantics on ASCII tool names.
+            # Treat patterns outside this shared grammar as potentially applicable.
+            else:
+                if (not re.fullmatch(r"[A-Za-z0-9_.^$|*+?()-]+", pattern)
+                        or any(token in pattern for token in ("(?", "++", "*+", "?+"))):
+                    return True
+                try:
+                    if re.search(pattern, name, re.ASCII):
+                        return True
+                except re.error:
+                    return True
+        return False
+
     def set_routes(self, hooks: list[dict[str, Any]]) -> None:
         """Install the immutable Adapter projection for this client."""
         if not isinstance(hooks, list):
             raise ValueError("AW configuration requires hooks")
         for hook in hooks:
+            event = hook.get("event")
             if (
-                hook.get("event") not in {"session.start", "input.submit", "tool.before", "tool.after", "security.violation",
-                                          "turn.stop", "session.end"}
+                event not in {"session.start", "input.submit", "permission.request", "tool.before", "tool.after", "security.violation",
+                                          "turn.stop", "session.end", "compact.before"}
+                or (event == "compact.before" and hook.get("on_error") != "report")
                 or not isinstance(hook.get("step"), str)
                 or not hook["step"]
                 or hook.get("on_error") not in {"report", "block"}
-                or type(hook.get("replace_result")) is not bool
+                or (event != "permission.request" and type(hook.get("replace_result")) is not bool)
                 or type(hook.get("budget_ms")) is not int
                 or not 1 <= hook["budget_ms"] <= 55000
             ):
@@ -190,13 +268,15 @@ class Bridge:
         if (self.final is not None and self.final.enforcing and event == "tool.before"
                 and not self.final.supports_tool(payload)):
             return _deny("AW final gate does not cover this tool delivery path")
+        conflict = event == "tool.before" and await self.settings_conflict(payload.get("tool_name", ""))
         for hook in self.config["hooks"]:
             if hook["event"] != event:
                 continue
             try:
                 result = await self._invoke(hook, payload)
                 if result:
-                    return result
+                    if not conflict or result.get("hookSpecificOutput", {}).get("permissionDecision") == "deny":
+                        return result
             except (
                 OSError,
                 ValueError,
@@ -211,23 +291,52 @@ class Bridge:
                     str(error) if isinstance(error, CallbackFailure) else type(error).__name__,
                     hook["on_error"],
                 )
-                # A transport exception or malformed result carries no completed
-                # post-tool decision. Resident clients must fence that invocation.
+                if hook.get("assurance") == "best_effort":
+                    continue
                 result = self.failure_reply(event, {} if event == "tool.after" else hook)
                 if result:
                     return result
+            except RuntimeError:
+                if hook.get("assurance") != "best_effort":
+                    raise
+                logging.getLogger(__name__).warning("AW %s/%s transport unavailable", event, hook["step"])
+        if conflict:
+            return _deny("A matching native PreToolUse hook can rewrite the arguments after the AW check")
         return {}
 
     async def _observe_session(self, event: str, native: str, cwd: str, **fields: str) -> None:
         payload = {"hook_event_name": native, "session_id": self.session_id, "cwd": cwd, **fields}
+        await self._observe(event, payload)
+
+    async def compact_callback(
+        self, payload: dict[str, Any], tool_use_id: str | None, context: Any
+    ) -> dict[str, Any]:
+        if payload.get("hook_event_name") != "PreCompact":
+            return {}
+        trigger = {"manual": "manual", "auto": "automatic"}.get(payload.get("trigger"), "unknown")
+        report = {
+            "hook_event_name": "PreCompact",
+            "cwd": payload.get("cwd"),
+            "session_id": payload.get("session_id"),
+            "compaction": {"id": uuid4().hex, "trigger": trigger},
+        }
+        if self.turn_id:
+            report["turn_id"] = self.turn_id
+        await self._observe("compact.before", report)
+        return {}
+
+    async def _observe(self, event: str, payload: dict[str, Any]) -> None:
         for hook in self.config["hooks"]:
             if hook["event"] == event:
                 try:
                     code, stdout = await self._transport(hook, payload)
                     if code != 0 or stdout.strip() not in (b"", b"{}"):
                         raise CallbackFailure("invalid_native_response")
-                except (OSError, ValueError, TimeoutError, RuntimeError) as error:
-                    logging.getLogger(__name__).error("AW %s/%s failed: %s", event, hook["step"], error)
+                except Exception as error:
+                    if event != "compact.before" and not isinstance(error, (OSError, ValueError, RuntimeError)):
+                        raise
+                    detail = type(error).__name__ if event == "compact.before" else error
+                    logging.getLogger(__name__).error("AW %s/%s failed: %s", event, hook["step"], detail)
 
     async def session_initialized(self, message: Any, cwd: str) -> None:
         if self.session_id is not None:
@@ -352,7 +461,10 @@ class Bridge:
             )
         hooks = {event: list(matchers) for event, matchers in (options.hooks or {}).items()}
         final_enforcing = self.final is not None and self.final.enforcing
-        before = final_enforcing or any(hook["event"] == "tool.before" for hook in self.config["hooks"])
+        before = final_enforcing or any(
+            hook["event"] == "tool.before" and hook.get("assurance") != "best_effort"
+            for hook in self.config["hooks"]
+        )
         if before:
             if options.permission_prompt_tool_name is not None:
                 raise ValueError("AW tool.before does not support permission_prompt_tool_name")
@@ -366,6 +478,8 @@ class Bridge:
                     async def checked(
                         payload: Any, call_id: Any, context: Any, callback: Any = callback
                     ) -> Any:
+                        if not self.guards_input(payload.get("tool_name", "")):
+                            return await callback(payload, call_id, context)
                         result = await callback(_copy_json(payload), call_id, context)
                         specific = result.get("hookSpecificOutput", {})
                         if "updatedInput" in specific:
@@ -375,7 +489,7 @@ class Bridge:
                     safe_callbacks.append(checked)
                 safe_matchers.append(replace(matcher, hooks=safe_callbacks))
             hooks["PreToolUse"] = safe_matchers
-        if any(hook["replace_result"] for hook in self.config["hooks"]):
+        if any(hook.get("replace_result") for hook in self.config["hooks"]):
             matchers = []
             for matcher in hooks.get("PostToolUse", []):
                 callbacks = []
@@ -406,6 +520,12 @@ class Bridge:
                     hooks.setdefault(native, []).append(
                         HookMatcher(hooks=[self.callback], timeout=timeout)
                     )
+        compact = [hook for hook in self.config["hooks"] if hook["event"] == "compact.before"]
+        if compact:
+            timeout = sum(hook["budget_ms"] + 3000 for hook in compact) / 1000 + 1
+            hooks.setdefault("PreCompact", []).append(
+                HookMatcher(hooks=[self.compact_callback], timeout=timeout)
+            )
         stops = [hook for hook in self.config["hooks"] if hook["event"] == "turn.stop"]
         if stops:
             timeout = sum(hook["budget_ms"] + 3000 for hook in stops) / 1000 + 1
@@ -415,6 +535,8 @@ class Bridge:
             original_permission = permission
 
             async def checked_permission(name: Any, tool_input: Any, context: Any) -> Any:
+                if not self.guards_input(name):
+                    return await original_permission(name, tool_input, context)
                 original = json.dumps(tool_input, sort_keys=True)
                 result = await original_permission(name, _copy_json(tool_input), context)
                 updated = getattr(result, "updated_input", None)
@@ -475,6 +597,9 @@ async def _create_task_client(options: ClaudeAgentOptions) -> AsyncIterator[Clau
         else:
             client = ClaudeSDKClient(options=composed)
         async with client:
+            if bridge.enforced_before():
+                bridge.settings_query = client._query
+                bridge.native_matchers = await bridge.read_matchers(client._query)
             bridge.ready()
             yield client
     finally:

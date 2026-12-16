@@ -17,7 +17,7 @@ class ConfigurationTests(unittest.TestCase):
     profile = {"adapter": "fixture", "version": "v1", "entrypoint": "worker"}
     projection = {
         "target": "app",
-        "daemon": {"endpoint": "auto", "state_dir": "/service"},
+        "endpoint": "/service/io.sock",
         "input_enabled": False,
         "target_requires_service": False,
     }
@@ -49,12 +49,21 @@ class ConfigurationTests(unittest.TestCase):
                         ]
                         self.assertEqual(popen.call_args.args[0], expected)
                         self.assertEqual(wiring["target"], target or "app")
-                        self.assertEqual(wiring["endpoint"], "/service/aw.sock")
+                        self.assertEqual(wiring["endpoint"], "/service/io.sock")
                         self.assertFalse(wiring["input_enabled"])
                         self.assertEqual(
                             wiring["availability"],
                             "required" if requires_service or required else "native_fallback",
                         )
+
+    def test_projection_requires_an_absolute_endpoint(self) -> None:
+        for invalid in (None, "auto", "service/io.sock", 1):
+            with patch(
+                "aw_sdk.configuration._configuration_output",
+                return_value=json.dumps({**self.projection, "endpoint": invalid}),
+            ):
+                with self.assertRaisesRegex(AwError, "sdk_explicit_service_path_required"):
+                    load_configuration("/config", self.profile, None, "aw")
 
     def test_explicit_target_is_preserved_without_splitting_or_fallback(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aw-config-selection-") as directory:

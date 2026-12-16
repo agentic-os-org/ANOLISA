@@ -64,26 +64,53 @@ def message_length(message: object) -> int:
 
 
 def strip_system_context(text: str) -> str:
-    """Strip IDE/CLI-injected tag blocks, mirroring `strip_system_context`."""
-    result = text
-    for open_tag, close_tag in SYSTEM_TAG_PAIRS:
-        while True:
-            start = result.find(open_tag)
-            if start == -1:
-                break
-            end_rel = result[start:].find(close_tag)
-            if end_rel == -1:
-                result = result[:start]
-                break
-            end = start + end_rel + len(close_tag)
-            result = result[:start] + result[end:]
+    """Strip IDE/CLI-injected tag blocks left-to-right, mirroring `strip_system_context`."""
+    out = []
+    cursor = 0
+    while cursor < len(text):
+        best_pos = -1
+        best_open = ""
+        best_close = ""
+        for open_tag, close_tag in SYSTEM_TAG_PAIRS:
+            pos = text.find(open_tag, cursor)
+            if pos != -1 and (best_pos == -1 or pos < best_pos):
+                best_pos = pos
+                best_open = open_tag
+                best_close = close_tag
+        if best_pos == -1:
+            out.append(text[cursor:])
+            break
+        out.append(text[cursor:best_pos])
+        after_open = best_pos + len(best_open)
+        close_pos = text.find(best_close, after_open)
+        if close_pos == -1:
+            break
+        cursor = close_pos + len(best_close)
+    result = "".join(out)
     while "\n\n\n" in result:
         result = result.replace("\n\n\n", "\n\n")
     return result.strip()
 
 
+def _is_typed_content_parts(value: object) -> bool:
+    """Return whether `value` is an ATIF v1.6+ Array<ContentPart>."""
+    return isinstance(value, list) and all(
+        isinstance(part, dict) and isinstance(part.get("type"), str)
+        for part in value
+    )
+
+
 def has_user_authored_text(message: object) -> bool:
-    """Return whether a user step keeps non-empty text after stripping tags."""
+    """Return whether a user step keeps user-authored content after stripping tags."""
+    if _is_typed_content_parts(message):
+        for part in message:
+            if part.get("type") == "text":
+                raw = part.get("text")
+                if isinstance(raw, str) and strip_system_context(raw):
+                    return True
+            else:
+                return True
+        return False
     text = _message_text(message)
     if not any(open_tag in text for open_tag, _ in SYSTEM_TAG_PAIRS):
         return bool(text.strip())

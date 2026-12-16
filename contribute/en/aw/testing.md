@@ -24,6 +24,21 @@ that commit.
 OpenClaw automation covers the official loader/Hook runner; validate complete Gateway model flow separately.
 Qoder SDK hosted MCP still requires manual container evidence. Report the actual boundary recorded in the manifest.
 
+## Check a tool policy against two deployments
+
+On Linux with the AW development prerequisites, run this from `src/aw`.
+The test uses local Python and Node applications and a synthetic Provider.
+
+```bash
+cargo test -p aw-cli --test profile_launcher profile_launch_uses_explicit_short_policy_binding
+```
+
+For each explicit binding, the test checks the `tool.before` owner and effects
+in `aw plan`, then launches the application with the same short policy.
+It checks the returned value, denial before execution and one Provider call per
+attempt. A Python binding with an observe-only profile must fail admission.
+Static coverage alone leaves live readiness unknown.
+
 ## Qoder execution-asset coverage
 
 The `qoder-sdk` manifest target includes these required suites:
@@ -140,6 +155,40 @@ For input-submission cancellation, add `--fault cancel` to either runner command
 The test pauses the real daemon, observes the active scanner process, closes the
 native Query or stops the App turn, and verifies a cancelled service record,
 scanner exit and zero model requests. The nightly matrix requires both reports.
+
+## Python tool callback latency
+
+On Linux with Python 3.11+ and the AW build dependencies, run this optional
+comparison from the repository root with Cargo's default target directory.
+
+```bash
+cd src/aw
+cargo build --locked --release -p aw-cli --bin aw
+AW_TEST_BINARY="$PWD/target/release/aw" PYTHONPATH=sdk/python/src \
+  python3 -B sdk/python/tests/tool_latency.py --warmup 5 --samples 50
+```
+
+Keep `--warmup` plus `--samples` at or below 64 rounds. During observation,
+the two SDK paths each emit a before and an after callback per round.
+At 64 rounds the shared Scope reaches its limit of 256 recorded callbacks.
+Run the command again for more samples so every round includes audit work.
+
+Each round rotates the order of the same async tool called directly, through
+`SourceSession.wrap_tool` and through `ProfileSource`. The two SDK paths use
+one prepared session and a local Service. The tool is an in-memory test fixture.
+The timer covers invocation through result delivery, including the SDK event
+counter, local RPC and audit work. Startup, activation and log verification
+are outside the timer.
+
+The JSON output separates observation without Providers (`observe`) from
+`mutation`, which also runs three Python stdio operations per allowed call.
+The check verifies each tool execution, both callbacks, the effective input
+and the delivered result. It checks one denied call per SDK path under
+`mutation`. Counts include warm-ups. `rounds_ns` excludes warm-ups.
+`summary` reports nearest-rank p50 and p95 in nanoseconds for elapsed time
+and each SDK path's same-round difference from the direct call. Compare
+like configurations on the same machine. These results cover the fixture
+only and include the cost of its selected policy.
 
 ## Application-owned SDK package
 

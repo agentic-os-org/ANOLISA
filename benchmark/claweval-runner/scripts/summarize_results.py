@@ -50,6 +50,8 @@ from report_formatting import (
     render_table as render_table,
 )
 
+from report_paths import find_latest_batch_dir
+
 try:
     import yaml
 except ImportError:
@@ -61,14 +63,8 @@ DEFAULT_BASE_DIR = REPO_DIR
 
 
 def find_latest_trace_dir(base: Path) -> Path | None:
-    """Find the most recently modified directory under base/traces/."""
-    traces = base / "claw-eval" / "traces"
-    if not traces.is_dir():
-        return None
-    dirs = [d for d in traces.iterdir() if d.is_dir()]
-    if not dirs:
-        return None
-    return max(dirs, key=lambda d: d.stat().st_mtime)
+    """Find the most recently modified batch under base/claw-eval/traces/."""
+    return find_latest_batch_dir(base / "claw-eval" / "traces")
 
 
 def resolve_input(args) -> Path:
@@ -76,7 +72,7 @@ def resolve_input(args) -> Path:
     if args.input:
         return Path(args.input)
 
-    base = DEFAULT_BASE_DIR
+    traces = DEFAULT_BASE_DIR / "claw-eval" / "traces"
     if args.config:
         config_path = Path(args.config)
         if yaml is None:
@@ -85,22 +81,13 @@ def resolve_input(args) -> Path:
         with open(config_path) as f:
             cfg = yaml.safe_load(f) or {}
         defaults = cfg.get("defaults", {})
-        trace_dir_name = defaults.get("trace_dir", "traces")
-        # config file is under claw-eval/, so trace_dir is relative to its parent
-        base = config_path.parent.parent
-        traces = base / trace_dir_name
-        if traces.is_dir():
-            dirs = [d for d in traces.iterdir() if d.is_dir()]
-            if dirs:
-                latest = max(dirs, key=lambda d: d.stat().st_mtime)
-                return latest / "batch_results.json"
+        traces = config_path.parent / defaults.get("trace_dir", "traces")
 
-    # Fallback: find latest trace dir under repo
-    latest = find_latest_trace_dir(base)
+    latest = find_latest_batch_dir(traces)
     if latest:
         return latest / "batch_results.json"
 
-    print("Error: no input file specified and no trace directories found.", file=sys.stderr)
+    print(f"Error: no batch result directories found in {traces}.", file=sys.stderr)
     print("  Use --input to specify batch_results.json path.", file=sys.stderr)
     sys.exit(1)
 
@@ -126,6 +113,8 @@ def load_reports(report_dir: str | None) -> dict:
         try:
             with open(rp) as f:
                 report = json.load(f)
+            if not isinstance(report, dict):
+                continue
             trace_file = report.get("trace_file", "")
             if trace_file:
                 reports[trace_file] = report
@@ -139,7 +128,7 @@ def main():
     parser.add_argument("--input", "-i", default=None,
                         help="Path to batch_results.json (default: latest trace dir)")
     parser.add_argument("--config", "-c", default=None,
-                        help="Path to claw-eval config YAML (resolves trace_dir/tasks_dir)")
+                        help="Config YAML; relative trace_dir paths start at the config directory")
     parser.add_argument("--report-dir", "-r", default=None,
                         help="Directory containing per-trial JSON reports (from generate_trial_reports.py)")
     parser.add_argument("-f", "--format", choices=["table", "csv"], default="table",

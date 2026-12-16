@@ -49,6 +49,11 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 二次确认后自动执行 Provider 工具请求，`shell.readonly` 覆盖与
 `shell.readonly_disabled` 继续控制只读资格（见[配置](../configuration.md)）。
 
+搜索敏感关键词的只读命令（`grep`、`rg`、`find`、`head`、`tail` 或 `cat` 带有
+`password`、`token`、`secret`、`credential`、`apikey`、`api_key` 等参数）在默认
+`auto` 模式下需要审批卡片。裸命令、`2>/dev/null` 形式、RTK 包装形式以及
+`pwd && grep -rn password .` 这类复合命令都适用。
+
 ### auto 模式下的 git 命令
 
 默认 `auto` 模式下，所有 git 命令都需要审批卡片，没有内建的 git 免审批
@@ -63,6 +68,17 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 非 git 的只读命令保持原有免审批行为。如需让特定 git 命令免卡片执行，
 请显式使用 trust 模式或 `shell.readonly` 覆盖；两者都是操作者的明确选择。
 
+### auto 模式下的 cargo metadata 与 cargo tree
+
+默认 `auto` 模式下，`cargo metadata` 与 `cargo tree` 同样需要审批卡片，
+不再属于内置只读免审批白名单。Cargo 会读取当前仓库及其上级目录中的
+`.cargo/config.toml`，而该配置可通过 `[build]` 下的 `rustc`、
+`rustc-wrapper`、`rustc-workspace-wrapper`，以及凭据提供程序或 git
+拉取器在解析依赖时执行任意外部程序。只读分类器看不到仓库内的 Cargo
+配置，因此 `cargo metadata` 与 `cargo tree` 改为先询问，而不是自动执行
+（诸如 `cargo --version` 等纯版本查询仍保持只读）。如需免卡片执行，请显式
+使用 trust 模式或 `shell.readonly` 覆盖；两者都是操作者的明确选择。
+
 使用下面的命令二次确认trust模式：
 
 ```text
@@ -70,6 +86,14 @@ cosh 评估被包裹的只读命令，并执行包裹后的形态，
 ```
 
 Trust模式不是无条件绕过。`reboot`、`shutdown`、`halt`等无法恢复的系统控制命令仍需审批卡片，高风险请求也不能创建持久trust key。
+
+### auto 模式下的 Kubernetes 命令
+
+内置只读白名单不会自动批准任何 `kubectl` 命令。集群命令（如 `get`、
+`describe` 和 `top`）可能读取 kubeconfig，并由其中的 `exec` 凭据插件在本机
+启动程序。白名单也会让 `version --client` 保持在审批路径中，避免依赖区分
+仅查询客户端与连接集群的形式。操作者可以为可信的 kubeconfig 添加明确的
+`shell.readonly` 覆盖；该覆盖也代表信任相应的凭据插件。
 
 ## 查看并处理卡片
 

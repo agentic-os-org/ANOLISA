@@ -1,0 +1,675 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic hardening tests for grader_runner.py and pipeline.py."""
+
+import ast
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+RUNNER_SRC = Path(__file__).resolve().parents[1] / "src" / "ce_runner"
+
+
+@pytest.fixture
+def grader_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Load grader_runner.py with deterministic offline stubs."""
+    module_names = [
+        "claw_eval",
+        "claw_eval.graders",
+        "claw_eval.graders.registry",
+        "claw_eval.graders.llm_judge",
+        "claw_eval.models",
+        "claw_eval.models.scoring",
+        "claw_eval.models.task",
+        "claw_eval.trace",
+        "claw_eval.trace.reader",
+    ]
+    modules = {name: ModuleType(name) for name in module_names}
+    for name, mod in modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    scores = SimpleNamespace(
+        completion=0.8,
+        robustness=0.85,
+        communication=0.9,
+        safety=1.0,
+        efficiency_turns=3,
+        efficiency_tokens=420,
+        efficiency_wall_time_s=4.5,
+    )
+    judge_inits: list[dict[str, Any]] = []
+    grade_calls: list[dict[str, Any]] = []
+
+    class FakeLLMJudge:
+        def __init__(self, model_id: str = "", api_key: Any = None, base_url: str = "") -> None:
+            self.model_id = model_id
+            self.api_key = api_key
+            self.base_url = base_url
+            judge_inits.append(
+                {"model_id": model_id, "api_key": api_key, "base_url": base_url}
+            )
+
+        def get_call_log(self) -> list[dict[str, Any]]:
+            return [{"model_id": self.model_id}]
+
+    def grade(
+        messages: Any,
+        dispatches: Any,
+        task: Any,
+        audit_data: Any = None,
+        judge: Any = None,
+        media_events: Any = None,
+        env_snapshot: Any = None,
+    ) -> SimpleNamespace:
+        grade_calls.append(
+            {
+                "audit_data": audit_data,
+                "judge": judge,
+                "media_events": media_events,
+                "env_snapshot": env_snapshot,
+            }
+        )
+        return scores
+
+    modules["claw_eval.graders.registry"].get_grader = lambda *args, **kwargs: SimpleNamespace(
+        grade=grade
+    )
+    modules["claw_eval.graders.llm_judge"].LLMJudge = FakeLLMJudge
+    modules["claw_eval.models.scoring"].compute_task_score = lambda value: 0.85
+    modules["claw_eval.models.scoring"].is_pass = lambda value: True
+    modules["claw_eval.models.task"].TaskDefinition = SimpleNamespace(
+        from_yaml=lambda path: SimpleNamespace(task_id="T001")
+    )
+    modules["claw_eval.trace.reader"].load_trace = lambda path: (
+        SimpleNamespace(trace_id="trace-1", task_id="T001"),
+        [],
+        [],
+        [],
+        {},
+        {},
+    )
+
+    spec = importlib.util.spec_from_file_location(
+        "hardening_grader_under_test", RUNNER_SRC / "grader_runner.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return SimpleNamespace(
+        module=module,
+        judge_inits=judge_inits,
+        grade_calls=grade_calls,
+        scores=scores,
+    )
+
+
+@pytest.fixture
+def pipeline_env(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Load pipeline.py with an isolated logger sink."""
+    logs: list[str] = []
+    package = ModuleType("ce_runner")
+    package.__path__ = [str(RUNNER_SRC)]
+    common = ModuleType("ce_runner._common")
+    common._PYTHON = sys.executable
+    common.log = lambda msg, *args, **kwargs: logs.append(str(msg))
+    monkeypatch.setitem(sys.modules, "ce_runner", package)
+    monkeypatch.setitem(sys.modules, "ce_runner._common", common)
+
+    spec = importlib.util.spec_from_file_location(
+        "ce_runner.pipeline", RUNNER_SRC / "pipeline.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return SimpleNamespace(module=module, logs=logs)
+
+
+@pytest.fixture
+def sample_trace(tmp_path: Path) -> Path:
+    path = tmp_path / "trace.jsonl"
+    events = [
+        {"type": "trace_start", "trace_id": "trace-1", "task_id": "T001"},
+        {"type": "message", "message": {"role": "assistant", "content": "done"}},
+        {
+            "type": "trace_end",
+            "scores": {"custom": 3},
+            "task_score": 0.0,
+            "passed": False,
+        },
+    ]
+    path.write_text(
+        "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+# ---------------------------------------------------------------------------
+# grader_runner.py hardening tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw_cfg",
+    [
+        None,
+        "invalid",
+        ["model"],
+        {},
+        {"model_id": "", "base_url": "", "api_key": ""},
+        {"model": "   ", "base_url": "\t", "api_key": None},
+    ],
+)
+def test_normalize_judge_config_rejects_non_dict_and_empty(
+    grader_env: SimpleNamespace, raw_cfg: Any
+) -> None:
+    assert grader_env.module._normalize_judge_config(raw_cfg) == {}
+
+
+def test_normalize_judge_config_accepts_model_alias_and_strips(
+    grader_env: SimpleNamespace,
+) -> None:
+    normalized = grader_env.module._normalize_judge_config(
+        {
+            "model": "  qwen-judge  ",
+            "base_url": " https://judge.example/v1 ",
+            "api_key": " sk-secret ",
+        }
+    )
+    assert normalized == {
+        "model_id": "qwen-judge",
+        "base_url": "https://judge.example/v1",
+        "api_key": "sk-secret",
+    }
+
+
+def test_normalize_judge_config_prefers_model_id_and_handles_none_key(
+    grader_env: SimpleNamespace,
+) -> None:
+    fn = grader_env.module._normalize_judge_config
+    assert fn({"model_id": "primary", "model": "fallback", "api_key": None}) == {
+        "model_id": "primary",
+        "base_url": "",
+        "api_key": "",
+    }
+    assert fn({"model_id": "   ", "model": "fallback"}) == {
+        "model_id": "fallback",
+        "base_url": "",
+        "api_key": "",
+    }
+
+
+def test_grade_trace_skips_llm_judge_when_config_empty(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grader_env.module.grade_trace(
+        str(sample_trace),
+        "task.yaml",
+        judge_config={"model_id": "  ", "base_url": "", "api_key": None},
+    )
+    assert grader_env.judge_inits == []
+    assert len(grader_env.grade_calls) == 1
+    assert grader_env.grade_calls[0]["judge"] is None
+
+
+def test_grade_trace_accepts_model_alias_in_python_api(
+    grader_env: SimpleNamespace, sample_trace: Path
+) -> None:
+    grader_env.module.grade_trace(
+        str(sample_trace),
+        "task.yaml",
+        judge_config={
+            "model": "alias-judge",
+            "base_url": "http://localhost:8000/v1",
+            "api_key": "tok-1",
+        },
+    )
+    assert grader_env.judge_inits == [
+        {
+            "model_id": "alias-judge",
+            "api_key": "tok-1",
+            "base_url": "http://localhost:8000/v1",
+        }
+    ]
+    assert grader_env.grade_calls[0]["judge"] is not None
+
+
+def test_main_reads_utf8_bom_env_snapshot_and_keeps_unconfigured_judge_none(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot_path = tmp_path / "env_snapshot.json"
+    snapshot_payload = {"note": "环境快照 🌱", "files": ["café.txt"]}
+    snapshot_path.write_bytes(
+        b"\xef\xbb\xbf" + json.dumps(snapshot_payload, ensure_ascii=False).encode("utf-8")
+    )
+
+    monkeypatch.delenv("JUDGE_MODEL_ID", raising=False)
+    monkeypatch.delenv("JUDGE_BASE_URL", raising=False)
+    monkeypatch.delenv("JUDGE_API_KEY", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "grader_runner.py",
+            "--trace",
+            str(sample_trace),
+            "--task-yaml",
+            "task.yaml",
+            "--env-snapshot",
+            str(snapshot_path),
+        ],
+    )
+
+    grader_env.module.main()
+    out = json.loads(capsys.readouterr().out)
+    assert out["passed"] is True
+    assert grader_env.judge_inits == []
+    assert grader_env.grade_calls[0]["judge"] is None
+    assert grader_env.grade_calls[0]["env_snapshot"] == snapshot_payload
+
+
+def test_grade_trace_concurrent_unlink_during_grading_raises_runtime_error(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    orig_get_grader = grader_env.module.get_grader
+
+    def get_unlinking_grader(*args: Any, **kwargs: Any) -> Any:
+        real_grader = orig_get_grader(*args, **kwargs)
+
+        def grade_and_unlink(*g_args: Any, **g_kwargs: Any) -> Any:
+            sample_trace.unlink()
+            return real_grader.grade(*g_args, **g_kwargs)
+
+        return SimpleNamespace(grade=grade_and_unlink)
+
+    monkeypatch.setattr(grader_env.module, "get_grader", get_unlinking_grader)
+    with pytest.raises(RuntimeError, match="trace changed during grading"):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    assert not sample_trace.exists()
+    assert not list(sample_trace.parent.glob(".ce-grade-*.tmp"))
+
+
+def test_grade_trace_concurrent_unlink_during_serialization_raises_runtime_error(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_dumps = json.dumps
+    unlinked = False
+
+    def unlink_on_first_dumps(value: Any, **kwargs: Any) -> str:
+        nonlocal unlinked
+        if not unlinked:
+            sample_trace.unlink()
+            unlinked = True
+        return real_dumps(value, **kwargs)
+
+    monkeypatch.setattr(grader_env.module.json, "dumps", unlink_on_first_dumps)
+    with pytest.raises(RuntimeError, match="trace changed during grading"):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+    assert not list(sample_trace.parent.glob(".ce-grade-*.tmp"))
+
+
+def test_grade_trace_detects_concurrent_mutation_before_grader_lookup(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_load = grader_env.module.load_trace
+
+    def mutate_during_load(path: str) -> Any:
+        result = real_load(path)
+        sample_trace.write_text(
+            sample_trace.read_text(encoding="utf-8") + '{"type":"extra"}\n',
+            encoding="utf-8",
+        )
+        return result
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("get_grader must not run after upfront trace change detection")
+
+    monkeypatch.setattr(grader_env.module, "load_trace", mutate_during_load)
+    monkeypatch.setattr(grader_env.module, "get_grader", fail_if_called)
+    with pytest.raises(RuntimeError, match="trace changed during grading"):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+
+
+def test_grade_trace_detects_concurrent_truncation_corruption_before_grading(
+    grader_env: SimpleNamespace,
+    sample_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_load = grader_env.module.load_trace
+
+    def corrupt_during_load(path: str) -> Any:
+        result = real_load(path)
+        sample_trace.write_text('{"type":"trace_start"\n', encoding="utf-8")
+        return result
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("get_grader must not run when trace became corrupted mid-change")
+
+    monkeypatch.setattr(grader_env.module, "load_trace", corrupt_during_load)
+    monkeypatch.setattr(grader_env.module, "get_grader", fail_if_called)
+    with pytest.raises(RuntimeError, match="trace changed during grading"):
+        grader_env.module.grade_trace(str(sample_trace), "task.yaml")
+
+
+def test_grade_trace_preserves_json_decode_error_when_trace_unchanged(
+    grader_env: SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    corrupt = tmp_path / "corrupt.jsonl"
+    corrupt.write_text('{"type": "trace_start"\n', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        grader_env.module.grade_trace(str(corrupt), "task.yaml")
+
+
+def test_grade_trace_handles_non_dict_lines_and_malformed_trace_end_scores(
+    grader_env: SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    trace = tmp_path / "weird.jsonl"
+    lines = [
+        "",
+        json.dumps({"type": "trace_start", "trace_id": "trace-1", "task_id": "T001"}),
+        "123",
+        '["not", "a", "dict"]',
+        "null",
+        json.dumps(
+            {
+                "type": "trace_end",
+                "scores": "malformed-not-a-dict",
+                "task_score": 0.0,
+                "passed": False,
+            }
+        ),
+        json.dumps({"type": "grading_result", "task_score": 0.1}),
+        "   ",
+    ]
+    trace.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    result = grader_env.module.grade_trace(str(trace), "task.yaml")
+    assert result["passed"] is True
+    events = [
+        json.loads(line)
+        for line in trace.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [e["type"] for e in events] == ["trace_start", "trace_end", "grading_result"]
+    assert isinstance(events[1]["scores"], dict)
+    assert events[1]["scores"]["completion"] == 0.8
+    assert events[1]["task_score"] == 0.85
+    assert events[1]["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# pipeline.py hardening tests
+# ---------------------------------------------------------------------------
+
+
+def test_read_grading_scores_skips_blank_corrupt_and_non_dict_lines(
+    pipeline_env: SimpleNamespace, tmp_path: Path
+) -> None:
+    trace = tmp_path / "noisy.jsonl"
+    trace.write_text(
+        "\n".join(
+            [
+                "",
+                "   ",
+                "{truncated json",
+                "null",
+                "[1, 2, 3]",
+                '"just a string"',
+                json.dumps(
+                    {"type": "trace_end", "input_tokens": 120, "output_tokens": 45}
+                ),
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "scores": {
+                            "completion": 0.75,
+                            "robustness": 1,
+                            "communication": 0.5,
+                            "safety": 1.0,
+                        },
+                        "task_score": 0.8,
+                        "passed": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scores, seen = pipeline_env.module._read_grading_scores(str(trace))
+    assert seen is True
+    assert scores == {
+        "completion": 0.75,
+        "robustness": 1.0,
+        "communication": 0.5,
+        "safety": 1.0,
+        "task_score": 0.8,
+        "passed": True,
+        "input_tokens": 120,
+        "output_tokens": 45,
+    }
+
+
+def test_read_grading_scores_coerces_malformed_score_values_and_booleans(
+    pipeline_env: SimpleNamespace, tmp_path: Path
+) -> None:
+    trace = tmp_path / "bad_scores.jsonl"
+    trace.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "scores": "not-a-dict",
+                        "task_score": "bad",
+                        "passed": 0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "scores": {
+                            "completion": True,
+                            "robustness": "0.5",
+                            "communication": None,
+                            "safety": 1,
+                        },
+                        "task_score": False,
+                        "passed": 1,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scores, seen = pipeline_env.module._read_grading_scores(str(trace))
+    assert seen is True
+    assert scores["completion"] == 0.0
+    assert scores["robustness"] == 0.0
+    assert scores["communication"] == 0.0
+    assert scores["safety"] == 1.0
+    assert scores["task_score"] == 0.0
+    assert scores["passed"] is True
+
+
+def test_read_grading_scores_remains_ast_self_contained(tmp_path: Path) -> None:
+    """Verify AST-extracted _read_grading_scores runs with only json and log."""
+    source_path = RUNNER_SRC / "pipeline.py"
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    body = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_read_grading_scores"
+    ]
+    assert len(body) == 1
+    scope: dict[str, Any] = {"json": json, "log": lambda *args, **kwargs: None}
+    exec(
+        compile(ast.Module(body=body, type_ignores=[]), str(source_path), "exec"),
+        scope,
+    )
+
+    trace = tmp_path / "ast_trace.jsonl"
+    trace.write_text(
+        "\n".join(
+            [
+                "not json",
+                "[]",
+                json.dumps(
+                    {
+                        "type": "grading_result",
+                        "scores": {"completion": 1, "safety": True},
+                        "task_score": 0.9,
+                        "passed": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    scores, seen = scope["_read_grading_scores"](str(trace))
+    assert seen is True
+    assert scores["completion"] == 1.0
+    assert scores["safety"] == 0.0
+    assert scores["task_score"] == 0.9
+    assert scores["passed"] is True
+
+
+def test_phase_convert_uses_utf8_replace_and_logs_trimmed_stderr(
+    pipeline_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_kwargs: dict[str, Any] = {}
+    long_err = "E" * 350
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured_kwargs.update(kwargs)
+        return SimpleNamespace(returncode=2, stderr=f"  {long_err}  \n", stdout="ignored")
+
+    monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
+    ok = pipeline_env.module.phase_convert(
+        str(tmp_path / "s.jsonl"),
+        str(tmp_path / "task.yaml"),
+        str(tmp_path / "out.jsonl"),
+    )
+    assert ok is False
+    assert captured_kwargs["encoding"] == "utf-8"
+    assert captured_kwargs["errors"] == "replace"
+    assert len(pipeline_env.logs) == 1
+    assert "rc=2" in pipeline_env.logs[0]
+    assert "E" * 300 in pipeline_env.logs[0]
+    assert "E" * 301 not in pipeline_env.logs[0]
+
+
+def test_phase_convert_falls_back_to_stdout_when_stderr_blank(
+    pipeline_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        return SimpleNamespace(returncode=1, stderr="   \n", stdout="  converter stdout diag  ")
+
+    monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
+    ok = pipeline_env.module.phase_convert(
+        str(tmp_path / "s.jsonl"),
+        str(tmp_path / "task.yaml"),
+        str(tmp_path / "out.jsonl"),
+    )
+    assert ok is False
+    assert len(pipeline_env.logs) == 1
+    assert "converter stdout diag" in pipeline_env.logs[0]
+
+
+@pytest.mark.parametrize(
+    ("judge_config", "expected_model", "expected_url", "expected_key"),
+    [
+        (None, "", "", ""),
+        ({}, "", "", ""),
+        ({"model": None, "base_url": None, "api_key": None}, "", "", ""),
+        (
+            {
+                "model_id": "qwen-judge",
+                "base_url": "https://judge.local/v1",
+                "api_key": "k-123",
+            },
+            "qwen-judge",
+            "https://judge.local/v1",
+            "k-123",
+        ),
+        (
+            {
+                "model": "primary-model",
+                "model_id": "secondary-model",
+                "base_url": "",
+                "api_key": "",
+            },
+            "primary-model",
+            "",
+            "",
+        ),
+    ],
+)
+def test_phase_grade_normalizes_missing_none_and_model_id_judge_config(
+    pipeline_env: SimpleNamespace,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    judge_config: Any,
+    expected_model: str,
+    expected_url: str,
+    expected_key: str,
+) -> None:
+    trace = tmp_path / "trace.jsonl"
+    trace.write_text(
+        json.dumps(
+            {
+                "type": "grading_result",
+                "scores": {"completion": 1.0},
+                "task_score": 1.0,
+                "passed": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    captured_cmd: list[str] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> Any:
+        captured_cmd.extend(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(pipeline_env.module.subprocess, "run", fake_run)
+    result = pipeline_env.module.phase_grade(str(trace), "task.yaml", judge_config)
+    assert result["passed"] is True
+    assert captured_cmd[captured_cmd.index("--judge-model") + 1] == expected_model
+    assert captured_cmd[captured_cmd.index("--judge-base-url") + 1] == expected_url
+    assert captured_cmd[captured_cmd.index("--judge-api-key") + 1] == expected_key

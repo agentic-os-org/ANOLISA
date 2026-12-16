@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 from all_shell_host import run_all_shell_host
+from aw_shell import check_socket_stdio
 from cosh_host import run_host
 from runner_permissions import (
     make_fixture_executable,
@@ -95,7 +96,7 @@ def policy_source(requirement: str, excluded: Path | None = None) -> dict:
     return {
         "language": "cedar",
         "content": {
-            "schema": {"schemaId": "seccore.system", "revision": 1},
+            "schema": {"schemaId": "seccore.system", "revision": 3},
             "text": text,
         },
     }
@@ -308,7 +309,10 @@ def exercise(daemon: Path, example: Path, helper: Path, root: Path) -> None:
                 "policy.templates.get",
                 {"id": policy_id, "revision": current["revision"]},
             )
-            assert persisted.get("result") == current, persisted
+            assert "result" in persisted, persisted
+            saved_policy = persisted["result"].copy()
+            saved_policy.pop("automaticDiagnostics", None)
+            assert saved_policy == current, persisted
 
             def publish(requirement: str, excluded: Path | None = None) -> dict:
                 nonlocal current
@@ -838,6 +842,7 @@ def exercise(daemon: Path, example: Path, helper: Path, root: Path) -> None:
                 )
 
             publish("allow")
+            check_socket_stdio(daemon.with_name("agent-sec-cli"), endpoint, work)
             deleted = rpc(
                 endpoint,
                 "policy.templates.delete",

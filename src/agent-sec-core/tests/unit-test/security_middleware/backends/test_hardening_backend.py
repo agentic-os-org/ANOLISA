@@ -1,8 +1,10 @@
 """Unit tests for security_middleware.backends.hardening."""
 
+import os
 import subprocess
+import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from agent_sec_cli.security_middleware.backends.hardening import (
     _MISSING_LOONGSHIELD_ERROR,
@@ -161,6 +163,8 @@ class TestHardeningExecute(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertTrue(result.success)
         self.assertEqual(result.data["tool_path"], "/usr/sbin/loongshield")
@@ -187,6 +191,8 @@ class TestHardeningExecute(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertTrue(result.success)
         self.assertEqual(result.data["mode"], "scan")
@@ -216,6 +222,8 @@ class TestHardeningExecute(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertFalse(result.success)
         self.assertEqual(result.exit_code, 1)
@@ -287,6 +295,8 @@ class TestHardeningExecute(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(result.data["mode"], "reinforce")
         self.assertEqual(result.data["config"], "agentos_baseline")
@@ -477,6 +487,33 @@ class TestHardeningExecute(unittest.TestCase):
         self.assertEqual(record.data["exit_code"], 1)
         self.assertIsNotNone(record.exc_info)
         self.assertIs(record.exc_info[0], OSError)
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX shell script as the fake binary")
+    @patch("agent_sec_cli.security_middleware.backends.hardening.shutil.which")
+    def test_non_utf8_output_is_decoded_leniently(self, mock_which: MagicMock) -> None:
+        """A byte that is not valid UTF-8 must not abort the whole harden run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = os.path.join(tmp, "loongshield")
+            with open(fake, "wb") as fh:
+                fh.write(
+                    b"#!/bin/sh\n"
+                    b"printf '[fs.legacy_conf] FAIL: Ensure /srv/\\377\\376.conf is root-owned\\n'\n"
+                    b"printf 'SEHarden Finished. 0 passed, 0 fixed, 1 failed, 0 manual, "
+                    b"0 dry-run-pending / 1 total.\\n'\n"
+                    b"exit 1\n"
+                )
+            os.chmod(fake, 0o755)
+            mock_which.return_value = fake
+
+            result = self.backend.execute(self.ctx, args=["--scan"])
+
+        self.assertFalse(result.success)
+        self.assertEqual(result.exit_code, 1)
+        self.assertEqual(result.data["returncode"], 1)
+        self.assertIn("\ufffd", result.stdout)
+        self.assertEqual(
+            [entry["rule_id"] for entry in result.data["failures"]], ["fs.legacy_conf"]
+        )
 
     def test_unknown_legacy_kwargs_are_rejected(self):
         with self.assertRaises(TypeError):

@@ -1,5 +1,6 @@
-/** Operator-reviewed native hashes from one installation of the three AW command Hooks. */
-export type CodexHookPins = Record<"user_prompt_submit" | "pre_tool_use" | "post_tool_use", string>;
+/** Operator-reviewed native hashes from one installation of the installed AW command Hooks. */
+export type CodexHookPins = Record<"user_prompt_submit" | "pre_tool_use" | "post_tool_use", string>
+  & Partial<Record<"session_start" | "stop", string>>;
 
 /**
  * Render native trust entries for the same definitions at group zero in a fresh home.
@@ -14,9 +15,14 @@ export function gatewayArgs(
   options: { provider: string; name: string; envKey: string },
 ): string[];
 
-/** Forward only requests with supported result shapes and completed credential checks. */
+/**
+ * Scan each string result and input_text block once. changed counts modified
+ * strings. Inline images require allowImageOutput: true, pass through with
+ * their original bytes and do not affect counts.
+ */
 export function forwardCodexResponses<T>(
   request: Record<string, unknown>,
   redactText: (text: string) => string,
   forward: (request: Record<string, unknown>, counts: { scanned: number; changed: number }) => T,
+  options?: { allowImageOutput?: boolean },
 ): T;

@@ -45,15 +45,71 @@ fn canonical_validation_reports_success_and_scope_without_runtime_work() {
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["command"], "config validate");
         assert_eq!(report["status"], "succeeded");
-        assert_eq!(
-            report["result"],
-            json!({"kind":"configuration_checked", "policy_update_scope":against})
-        );
+        assert_eq!(report["result"]["kind"], "configuration_checked");
+        assert_eq!(report["result"]["policy_update_scope"], against);
+        assert!(report["result"].get("projected_out_steps").is_none());
         assert!(report.get("mutation").is_none());
     }
     assert_eq!(fs::read(&f.config).unwrap(), bytes);
     assert_eq!(fs::metadata(&f.config).unwrap().ino(), inode);
     assert!(!f.state.exists());
+}
+
+#[test]
+fn validation_revisions_match_service_resolution_for_original_bytes() {
+    let f = Fixture::new();
+    let baseline = include_bytes!("../../../aw-config/examples/aw.minimal.yaml");
+    let mut candidate = baseline.to_vec();
+    candidate.push(b'\n');
+    let baseline_path = f.config.with_file_name("baseline.yaml");
+    fs::write(&baseline_path, baseline).unwrap();
+    fs::write(&f.config, &candidate).unwrap();
+
+    let revision = |bytes| {
+        aw_service::launch_service::resolve(bytes, None)
+            .unwrap()
+            .config_revision
+    };
+    let baseline_revision = revision(baseline);
+    let candidate_revision = revision(&candidate);
+    assert_ne!(candidate_revision, baseline_revision);
+
+    for (path, expected) in [
+        (&f.config, &candidate_revision),
+        (&baseline_path, &baseline_revision),
+    ] {
+        let output = invoke(
+            f.command()
+                .args(["config", "validate", "--json", "--config"])
+                .arg(path),
+        );
+        assert!(output.status.success() && output.stderr.is_empty());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["result"]["config_revision"].as_str(),
+            Some(expected.as_str())
+        );
+        assert!(report["result"].get("baseline_config_revision").is_none());
+        assert!(report["result"].get("candidate_config_revision").is_none());
+    }
+
+    let output = invoke(
+        validate(&f)
+            .args(["--json", "--against"])
+            .arg(&baseline_path),
+    );
+    assert!(output.status.success() && output.stderr.is_empty());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["result"],
+        json!({
+            "kind": "configuration_checked",
+            "policy_update_scope": true,
+            "config_revision": candidate_revision,
+            "candidate_config_revision": candidate_revision,
+            "baseline_config_revision": baseline_revision
+        })
+    );
 }
 
 #[test]
@@ -65,7 +121,7 @@ fn validation_reports_target_projection_without_private_values_or_runtime_work()
         "app":{"adapter":"qwenpaw", "argv":["/agent-private-argument"]}
     });
     config["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio", "location":"agent", "argv":["/provider-private-argument"]},
         "timeout_ms":1000, "max_output_bytes":4096, "config":{"token":"private-api-key"}
     });
@@ -123,18 +179,17 @@ fn validation_reports_target_projection_without_private_values_or_runtime_work()
         assert!(output.status.success() && output.stderr.is_empty());
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["status"], "succeeded");
+        assert_eq!(report["result"]["kind"], "configuration_checked");
+        assert_eq!(report["result"]["policy_update_scope"], against);
         assert_eq!(
-            report["result"],
-            json!({
-                "kind":"configuration_checked", "policy_update_scope":against,
-                "projected_out_steps":[
-                    {"target":"app", "event":"tool.after", "step_id":"sdk-observe"},
-                    {"target":"app", "event":"tool.after", "step_id":"sdk-unknown-alias"},
-                    {"target":"app", "event":"tool.after", "step_id":"sdk-only"},
-                    {"target":"sdk", "event":"tool.after", "step_id":"app-result"},
-                    {"target":"sdk", "event":"tool.before", "step_id":"sdk-observe"}
-                ]
-            })
+            report["result"]["projected_out_steps"],
+            json!([
+                {"target":"app", "event":"tool.after", "step_id":"sdk-observe"},
+                {"target":"app", "event":"tool.after", "step_id":"sdk-unknown-alias"},
+                {"target":"app", "event":"tool.after", "step_id":"sdk-only"},
+                {"target":"sdk", "event":"tool.after", "step_id":"app-result"},
+                {"target":"sdk", "event":"tool.before", "step_id":"sdk-observe"}
+            ])
         );
     }
     let output = invoke(validate(&f).arg("--quiet"));
@@ -271,7 +326,7 @@ fn validation_and_descriptors_apply_the_step_limit_per_named_target() {
     config["spec"]["agents"] = json!({"qoder":agent, "other":agent});
     config["spec"]["daemon"]["state_dir"] = json!(f.state);
     config["spec"]["providers"]["policy"] = json!({
-        "protocol":"aw-provider/v1alpha1", "config":{},
+        "protocol":"aw-provider/v1alpha2", "config":{},
         "transport":{"type":"stdio", "location":"agent", "argv":["/must-not-execute-provider"]},
         "timeout_ms":1000, "max_output_bytes":4096
     });

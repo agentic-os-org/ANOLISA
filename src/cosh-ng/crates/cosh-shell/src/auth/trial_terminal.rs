@@ -142,7 +142,22 @@ pub(super) fn redraw<W: Write>(state: &mut InlineState, output: &mut W) -> io::R
     };
     let budget = rows.saturating_sub(2) as usize;
     let lines = if texts.is_empty() {
-        render_trial_waiting(cols, rows, 2, state.language).lines
+        if flow.progress.code.as_deref() == Some("Sysom.Identity.SysomNotActivated") {
+            let status = if zh {
+                "等待开通，完成后自动继续回答 · Esc 取消"
+            } else {
+                "Waiting for activation; answers resume automatically · Esc cancel"
+            };
+            format!(
+                "{}\n{status}",
+                crate::ui::trial_layout::activation_wait_guidance(state.language)
+            )
+            .lines()
+            .flat_map(|line| wrap_plain_line(line, usize::from(cols.max(2))))
+            .collect()
+        } else {
+            render_trial_waiting(cols, rows, 2, state.language).lines
+        }
     } else {
         texts
             .iter()

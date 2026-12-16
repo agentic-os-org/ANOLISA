@@ -24,6 +24,35 @@ import {
 
 const execute = promisify(execFile);
 
+test("binds the installed release to exactly one target digest", async (t) => {
+  const functions = { "1.30.0": () => 1, "2.3.0": () => 2 };
+  const pins = Object.fromEntries(Object.entries(functions).map(([version, fn]) =>
+    [version, functionCodeSha256(fn)]));
+  for (const [installed, actual] of [
+    ["1.30.0", "1.30.0"], ["2.3.0", "2.3.0"], ["2.3.0", "1.30.0"],
+    ["1.30.0", "2.3.0"], ["1.30.1", "1.30.0"],
+  ]) {
+    const { root, entry, packageRoot } = appFixture(t, { "main.cjs": `exports.f = ${functions[actual]};` });
+    writeFileSync(join(packageRoot, "package.json"), JSON.stringify({
+      name: "profile-fixture", version: installed, exports: "./main.cjs",
+    }));
+    createRequire(entry)("profile-fixture");
+    const doc = profile([target("f", { code_sha256: pins })], {
+      origin: "custom", package: { name: "profile-fixture", versions: ">=1,<=3" },
+    });
+    if (installed === actual) {
+      const source = await installProfile(t, doc, { resolveFrom: root });
+      assert.deepEqual(source.profile.targets[0].code_sha256, pins);
+      assert.equal(createRequire(entry)("profile-fixture").f(), functions[actual]());
+    } else {
+      const code = Object.hasOwn(pins, installed)
+        ? "source_probe_fingerprint_mismatch" : "source_probe_package_mismatch";
+      await assert.rejects(ProfileSource.probe(doc, { resolveFrom: root }), { code });
+    }
+  }
+});
+
+
 test("probes package installation and verifies fingerprints without loading CJS", async (t) => {
   const sourceText = "function f(x) {\r\n  return x + 1;\r\n}";
   const { root, entry } = appFixture(t, {

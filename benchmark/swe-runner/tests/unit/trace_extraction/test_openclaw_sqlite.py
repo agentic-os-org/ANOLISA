@@ -220,6 +220,26 @@ def test_read_profiles_usage_fails_when_a_profile_holds_several_stores(tmp_path:
         read_profiles_usage(tmp_path)
 
 
+@pytest.mark.parametrize("requested", ["run%20A", "run#A"])
+def test_build_usage_report_reads_the_literal_profile_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for root, input_tokens in [(Path(requested), 100), (Path("run A"), 9000)]:
+        usage = {"input": input_tokens, "output": 1, "cacheRead": 0}
+        _write_store(
+            _profile_store(root, "case"),
+            session_id=root.name,
+            turns=[usage],
+            aggregate=usage,
+        )
+
+    report = build_usage_report(arm="a", profiles_root=Path(requested))
+    assert report["instances"]["case"]["session_id"] == requested
+    assert report["totals"]["input_tokens"] == 100
+    assert report["instances"]["case"]["aggregate_agrees"] is True
+
+
 def test_build_usage_report_ships_the_metric_definition_with_the_totals(tmp_path: Path) -> None:
     """Prompt volume alone supports opposite readings; requests must ride along."""
     _write_store(

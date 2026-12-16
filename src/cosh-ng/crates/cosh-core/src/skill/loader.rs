@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use sha2::{Digest, Sha256};
+
 use super::types::{SkillConfig, SkillLevel};
 use super::SKILL_MANIFEST;
 
@@ -12,11 +14,17 @@ use super::SKILL_MANIFEST;
 /// scanned as separate skills. Collections tolerate mixed layouts, with
 /// directory-format taking precedence over a flat file with the same name.
 pub fn load_skills_from_dir(base_dir: &Path, level: SkillLevel) -> Vec<SkillConfig> {
+    load_skills_from_dir_using(base_dir, level, parse_skill_file)
+}
+
+pub(super) fn load_skills_from_dir_using(
+    base_dir: &Path,
+    level: SkillLevel,
+    parse: impl Fn(&Path, SkillLevel, &Path) -> Option<SkillConfig>,
+) -> Vec<SkillConfig> {
     let manifest = base_dir.join(SKILL_MANIFEST);
     if manifest.exists() {
-        return parse_skill_file(&manifest, level, base_dir)
-            .into_iter()
-            .collect();
+        return parse(&manifest, level, base_dir).into_iter().collect();
     }
 
     let entries = match std::fs::read_dir(base_dir) {
@@ -32,7 +40,7 @@ pub fn load_skills_from_dir(base_dir: &Path, level: SkillLevel) -> Vec<SkillConf
         if path.is_dir() {
             let manifest = path.join(SKILL_MANIFEST);
             if manifest.exists() {
-                if let Some(skill) = parse_skill_file(&manifest, level, &path) {
+                if let Some(skill) = parse(&manifest, level, &path) {
                     skills.push(skill);
                 }
             }
@@ -47,7 +55,7 @@ pub fn load_skills_from_dir(base_dir: &Path, level: SkillLevel) -> Vec<SkillConf
 
     for path in flat_files {
         let skill_base = path.parent().unwrap_or(base_dir).to_path_buf();
-        if let Some(skill) = parse_skill_file(&path, level, &skill_base) {
+        if let Some(skill) = parse(&path, level, &skill_base) {
             if !skills.iter().any(|s| s.name == skill.name) {
                 skills.push(skill);
             }
@@ -128,6 +136,7 @@ pub fn parse_skill_content(
         level,
         file_path: file_path.to_path_buf(),
         base_dir: base_dir.to_path_buf(),
+        content_sha256: hex::encode(Sha256::digest(content.as_bytes())),
     })
 }
 
@@ -193,6 +202,24 @@ mod tests {
         assert!(skill.body.contains("You are a test skill"));
         assert_eq!(skill.level, SkillLevel::User);
         assert_eq!(skill.base_dir, skill_dir);
+    }
+
+    #[test]
+    fn content_hash_uses_exact_bytes_before_normalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        let normalized = "---\nname: demo\n---\n\nBody.\n";
+        let raw = "\u{feff}---\r\nname: demo\r\n---\r\n\r\nBody.\r\n";
+        let skill = parse_skill_content(raw, &path, SkillLevel::Project, dir.path()).unwrap();
+        assert_eq!(
+            skill.content_sha256,
+            hex::encode(Sha256::digest(raw.as_bytes()))
+        );
+        assert_ne!(
+            skill.content_sha256,
+            hex::encode(Sha256::digest(normalized.as_bytes()))
+        );
+        assert_eq!(skill.body, "Body.\n");
     }
 
     #[test]

@@ -115,8 +115,10 @@ test("authorized text replacement calls native callbacks once and preserves over
   await f.agent.beforeToolCall(f.context);
   const result = await f.agent.afterToolCall(f.context);
   assert.equal(result.content[0].text, "compact");
-  assert.strictEqual(result.details, f.original.details);
-  assert.strictEqual(result.usage, f.original.usage);
+  assert.deepEqual(result.details, f.original.details);
+  assert.deepEqual(result.usage, f.original.usage);
+  assert.notStrictEqual(result.details, f.original.details);
+  assert.notStrictEqual(result.usage, f.original.usage);
   assert.equal(result.isError, true);
   assert.equal(result.terminate, false);
   assert.deepEqual(f.counts(), { beforeCalls: 1, afterCalls: 1 });
@@ -184,16 +186,38 @@ test("report-mode text replacement drops native structured output", async (t) =>
   assert.equal(Object.hasOwn(override, "structuredContent"), false);
 });
 
+test("a replacement that changes only one of two matching fields is rejected", async (t) => {
+  const f = fixture(t);
+  f.original.isError = false;
+  f.original.structuredContent = { output: f.original.content[0].text };
+  await f.agent.beforeToolCall(f.context);
+  await assert.rejects(f.agent.afterToolCall(f.context), /withheld by policy/);
+  assert.equal(f.original.structuredContent.output, "native");
+});
+
+test("strict subscribers see the inspected JSON representation of native metadata", async (t) => {
+  const f = fixture(t, { strict: true, mode: "clean" });
+  f.original.details = { source: { format: "plain" }, lookup: new Map([["key", "private"]]) };
+  await f.agent.beforeToolCall(f.context);
+  const override = await f.agent.afterToolCall(f.context);
+  const delivered = { ...f.context.result, ...override, details: f.original.details };
+  await f.agent.processEvents({ type: "tool_execution_end", toolCallId: f.context.toolCall.id,
+    result: delivered });
+  assert.deepEqual(f.events[0].result.details, { source: { format: "plain" }, lookup: {} });
+  assert.equal(f.original.details.lookup.get("key"), "private");
+});
+
 test("strict snapshot errors do not expose the uncloneable value", async (t) => {
   const f = fixture(t, { strict: true, mode: "clean" });
   f.original.details = { callback: function PRIVATE_OUTPUT_SECRET() {} };
   await f.agent.beforeToolCall(f.context);
   await assert.rejects(f.agent.afterToolCall(f.context), {
-    message: "AW could not snapshot tool result; result withheld by policy",
+    message: "AW post-tool check failed; result withheld by policy",
   });
 });
 for (const [name, options] of [
-  ["unauthorized replacement", { authorized: false }],
+  ["invalid response", { mode: "invalid" }],
+  ["callback exit", { mode: "exit" }],
   ["changed native metadata", { mode: "metadata" }],
   ["empty text", { mode: "empty" }],
   ["non-string text", { mode: "number" }],
@@ -211,11 +235,10 @@ for (const [name, options] of [
     { content: [{ type: "image", mimeType: "image/png", data: "fixture" }] },
   ],
 ])
-  test(`${name} reports failure and preserves original result`, async (t) => {
+  test(`${name} withholds a failed replacement`, async (t) => {
     const f = fixture(t, options);
     await f.agent.beforeToolCall(f.context);
-    const result = await f.agent.afterToolCall(f.context);
-    assert.strictEqual(result, f.original);
+    await assert.rejects(f.agent.afterToolCall(f.context), /withheld by policy/);
     assert.deepEqual(f.counts(), { beforeCalls: 1, afterCalls: 1 });
   });
 
@@ -297,15 +320,15 @@ for (const mode of ["invalid", "exit", "metadata"])
     await assert.rejects(f.agent.afterToolCall(f.context), /result withheld by policy/);
   });
 
-test("report-only streams and final replacements retain native semantics", async (t) => {
-  const f = fixture(t);
+test("report-only observers preserve native streams", async (t) => {
+  const f = fixture(t, { authorized: false });
   const event = { type: "tool_execution_update", partialResult: "native" };
   await f.agent.processEvents(event);
   assert.strictEqual(f.events[0], event);
 });
 
-test("non-strict callbacks cannot consume an audited withholding marker", async (t) => {
-  const f = fixture(t, { mode: "withhold" });
+for (const mode of ["withhold", "replace"]) test(`observers cannot adopt ${mode}`, async (t) => {
+  const f = fixture(t, { authorized: false, mode });
   await f.agent.beforeToolCall(f.context);
   assert.strictEqual(await f.agent.afterToolCall(f.context), f.original);
 });
@@ -424,4 +447,231 @@ const { appendFileSync } = require("node:fs");
   assert.equal(read.args.path, "docs/README.md");
   assert.deepEqual(JSON.parse(readFileSync(calls, "utf8").trim().split("\n").at(-1)),
     ["sandbox", { path: "docs/README.md" }]);
+});
+
+test("a post-only replacement isolates native callback faults and unrelated tools", async (t) => {
+  const hook = { event: "tool.after", step: "mask", replace_result: true, on_error: "report",
+    budget_ms: 1000, event_tools: ["native:pi:*"], step_tools: ["bash"] };
+  const policy = { hooks: [hook], replacement_step: "mask" };
+  const scope = new Scope(policy);
+  scope.handle = {};
+  scope.invocationLimit = 8;
+  const actions = [];
+  scope.command = async action => { actions.push(action); return { code: 0 }; };
+  let fail = "before";
+  scope.invoke = async () => {
+    if (fail === "provider") throw Error("fixture callback failed");
+    return { code: 0, stdout: Buffer.from("{}") };
+  };
+  const updates = [];
+  const agent = {
+    abort: () => assert.fail("a single tool failure must not abort the session"),
+    subscribe: () => () => {},
+    processEvents: event => updates.push(event.toolName),
+    beforeToolCall({ args }) {
+      if (fail === "before") throw Error("native pre-tool error");
+      args.staged = true;
+    },
+    afterToolCall() { if (fail === "after") throw Error("native post-tool error"); },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, policy);
+  t.after(() => bridge.dispose());
+  const prepare = async (name, args = {}) => {
+    const stream = await bridge.model(() => ({ result: () => ({ stopReason: "toolUse",
+      content: [{ type: "toolCall", name, arguments: args }] }) }))();
+    const [toolCall] = (await stream.result()).content;
+    const context = { toolCall, args, result: { content: [{ type: "text", text: "fixture" }] } };
+    const decision = await agent.beforeToolCall(context);
+    return { context, decision };
+  };
+  scope.begin();
+  assert.equal((await prepare("write")).decision.block, true);
+  fail = null;
+  const large = "x".repeat(1024 * 1024);
+  const write = await prepare("write", { text: large });
+  assert.equal(write.decision, undefined);
+  assert.equal(write.context.args.staged, true);
+  await agent.processEvents({ type: "tool_execution_update", toolName: "write" });
+  await agent.afterToolCall(write.context);
+  const oversized = await prepare("bash", { text: large });
+  assert.equal(oversized.decision, undefined);
+  await assert.rejects(agent.afterToolCall(oversized.context), /withheld by policy/);
+  assert.deepEqual(actions, []);
+  for (fail of ["after", "provider", "snapshot"]) {
+    const { context } = await prepare("bash");
+    if (fail === "snapshot") Object.defineProperty(context.result, "details", {
+      enumerable: true, get() { throw Error("fixture snapshot failed"); },
+    });
+    await agent.processEvents({ type: "tool_execution_update", toolName: "bash" });
+    await assert.rejects(agent.afterToolCall(context), /withheld by policy/);
+    assert.equal(scope.invocations.size, 0);
+  }
+  assert.deepEqual(updates, ["write"]);
+  fail = null;
+  await agent.afterToolCall((await prepare("bash")).context);
+  await bridge.drain();
+  scope.begin();
+  await agent.afterToolCall((await prepare("bash")).context);
+  await bridge.drain();
+  assert.deepEqual(actions, Array(5).fill(["register", "finish"]).flat());
+  assert.equal(scope.failed, false);
+});
+
+test("a shadow trigger cannot extend a before denial to oversized arguments", async t => {
+  const agent = { subscribe: () => () => {} };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), null, {
+    executable: "/bin/false", binding: "fixture", ready_path: "unused", ready_token: "unused",
+    hooks: [{ event: "tool.before", step: "guard", on_error: "block", budget_ms: 1000,
+      step_tools: ["bash"], shadow: { event_tools: ["*"], step_tools: ["read"], only: false } }],
+  });
+  t.after(() => bridge.dispose());
+  const text = "x".repeat(1024 * 1024);
+  for (const name of ["read", "bash"]) {
+    const context = { toolCall: { id: name, name }, args: { text } };
+    const decision = await agent.beforeToolCall(context);
+    assert.equal(!!decision?.block, name === "bash");
+    if (!decision) await agent.afterToolCall(context);
+  }
+  const cancelled = { toolCall: { id: "cancelled", name: "read" }, args: { text } };
+  await assert.rejects(agent.beforeToolCall(cancelled, AbortSignal.abort()), { name: "AbortError" });
+});
+
+test("only a locally oversized registration can reuse its sequence", async t => {
+  const policy = { replacement_step: "mask", hooks: [
+    { event: "tool.before", step: "guard", on_error: "block", budget_ms: 1000, step_tools: ["write"] },
+    { event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000, step_tools: ["bash"] },
+  ] };
+  const scope = new Scope(policy);
+  scope.handle = { padding: "s".repeat(256) };
+  scope.invocationLimit = 8;
+  const agent = { subscribe: () => () => {}, abort() {} };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, policy);
+  t.after(() => bridge.dispose());
+  scope.begin();
+  const prepare = async name => {
+    const args = { text: "x".repeat(1024 * 1024 - 128) };
+    const stream = await bridge.model(() => ({ result: () => ({ stopReason: "toolUse",
+      content: [{ type: "toolCall", name, arguments: args }] }) }))();
+    const [toolCall] = (await stream.result()).content;
+    const context = { toolCall, args, result: { content: [] } };
+    return { context, decision: await agent.beforeToolCall(context) };
+  };
+  assert.equal((await prepare("write")).decision.block, true);
+  const post = await prepare("bash");
+  assert.equal(post.decision, undefined);
+  await assert.rejects(agent.afterToolCall(post.context), /withheld by policy/);
+  assert.equal(scope.sequence, 0);
+  assert.equal(scope.invocations.size, 0);
+  assert.equal(scope.failed, false);
+
+  // A transport error with the same text cannot prove that the child never ran.
+  scope.command = async () => { throw Error("native_input_limit"); };
+  await assert.rejects(prepare("bash"), /native_input_limit/);
+  assert.equal(scope.sequence, 1);
+  assert.equal(scope.failed, true);
+});
+
+test("native and SDK selectors follow the shared tool cases", async () => {
+  const pi = await import("../../../../aw-adapter/native/pi/bridge.mjs");
+  const deepseek = await import("../../../../aw-adapter/native/deepseek-harness/hooks.mjs");
+  const { matchesTool } = await import("../../../../../sdk/typescript/src/source-helpers.mjs");
+  const cases = readFileSync(new URL("../../../../../tests/fixtures/tool-selectors.json", import.meta.url), "utf8");
+  for (const [adapter, select] of [["pi", pi.selected], ["deepseek-harness", deepseek.selected],
+    ["codex", (hook, name) => [hook.event_tools, hook.step_tools].every(tools => matchesTool(tools, name, name, "codex"))]]) {
+    for (const hook of JSON.parse(cases.replaceAll("ADAPTER", adapter)))
+      assert.equal(select(hook, hook.name), hook.selected, JSON.stringify(hook));
+  }
+});
+
+test("Pi diagnoses the failed callback without publishing tool data", async t => {
+  const log = t.mock.method(process.stderr, "write", () => true);
+  const f = fixture(t, { mode: "exit", content: [{ type: "text", text: "private-fixture" }] });
+  await f.agent.beforeToolCall(f.context);
+  await assert.rejects(f.agent.afterToolCall(f.context), {
+    message: "AW post-tool check failed; result withheld by policy",
+  });
+  const stderr = log.mock.calls.map(call => call.arguments[0]).join("");
+  assert.match(stderr, /cause=child_exit/);
+  assert.doesNotMatch(stderr, /private-fixture/);
+});
+
+test("loss during native permission denies that protected call but keeps unrelated tools available", async t => {
+  const scope = new Scope({});
+  scope.handle = {};
+  scope.invocationLimit = 8;
+  scope.attached = true;
+  const nativeFailure = Error("native permission failed");
+  const agent = {
+    abort: () => assert.fail("the attachment cannot cancel the native prompt"),
+    subscribe: () => () => {},
+    processEvents() {},
+    async beforeToolCall({ toolCall }) {
+      if (toolCall.name === "read") throw nativeFailure;
+      scope.attached = false;
+    },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, {
+    hooks: [
+      { event: "tool.before", step: "audit", on_error: "report", budget_ms: 1000, step_tools: ["write"] },
+      { event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000, step_tools: ["bash"] },
+    ],
+    replacement_step: "mask",
+  });
+  t.after(() => bridge.dispose());
+  scope.begin();
+  const failure = Error("native model failure");
+  const rejected = await bridge.model(() => ({ result: async () => { throw failure; } }))();
+  await assert.rejects(rejected.result(), error => error === failure);
+  await bridge.drain();
+  scope.begin();
+  const stream = await bridge.model(() => ({ result: () => ({
+    stopReason: "toolUse",
+    content: ["bash", "read", "write"].map(name => ({
+      type: "toolCall", name,
+      arguments: name === "read" ? { toJSON() { throw Error("unrelated arguments copied"); } } : {},
+    })),
+  }) }))();
+  const [bash, read, write] = (await stream.result()).content;
+  assert.equal((await agent.beforeToolCall({ toolCall: bash, args: {} })).block, true);
+  await assert.rejects(agent.beforeToolCall({ toolCall: read, args: {} }), error => error === nativeFailure);
+  const other = { toolCall: write, args: {} };
+  assert.equal(await agent.beforeToolCall(other), undefined);
+  await agent.afterToolCall(other);
+  await bridge.drain();
+  assert.equal(scope.failed, false);
+});
+
+test("an attached result policy binds the effective Pi arguments after native preparation", async t => {
+  const scope = new Scope({});
+  scope.handle = {};
+  scope.attached = true;
+  scope.invocationLimit = 8;
+  const seen = [];
+  scope.register = async (_id, name, args) => seen.push([name, args]);
+  scope.validate = scope.finish = async () => {};
+  scope.invoke = async (_hook, payload) => {
+    seen.push([payload.tool_call.name, payload.tool_call.input]);
+    return { code: 0, stdout: Buffer.from("{}") };
+  };
+  const agent = {
+    subscribe: () => () => {},
+    processEvents() {},
+    beforeToolCall({ args }) { args.path = "staged"; },
+  };
+  const bridge = installSessionBridge(sessionFor(agent), process.cwd(), scope, {
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000 }],
+    replacement_step: "mask",
+  });
+  t.after(() => bridge.dispose());
+  scope.begin();
+  const stream = await bridge.model(() => ({ result: () => ({
+    stopReason: "toolUse", content: [{ type: "toolCall", name: "bash", arguments: { path: "original" } }],
+  }) }))();
+  const [toolCall] = (await stream.result()).content;
+  toolCall.arguments.path = "normalized";
+  const context = { toolCall, args: toolCall.arguments, result: { content: [] } };
+  assert.equal(await agent.beforeToolCall(context), undefined);
+  await agent.afterToolCall(context);
+  assert.deepEqual(seen, [["bash", { path: "staged" }], ["bash", { path: "staged" }]]);
+  await bridge.drain();
 });

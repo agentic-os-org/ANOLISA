@@ -299,7 +299,7 @@ impl TaskCoordinator {
             && !current.active_run_can_be_cancelled(&request.run_id)
         {
             return Err(GatewayDaemonError::Protocol(
-                "suspended Task Run has unresolved or uncertain execution state".to_owned(),
+                "suspended Task Run has unresolved planned executions".to_owned(),
             ));
         }
         let committed_at_ms = now_ms()?;

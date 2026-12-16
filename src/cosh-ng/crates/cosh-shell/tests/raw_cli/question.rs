@@ -460,6 +460,31 @@ fn raw_cli_agent_question_accepts_custom_card_answer() {
 }
 
 #[test]
+fn raw_cli_agent_question_bracketed_paste_controls_preserve_free_text() {
+    let output = run_raw_cli_with_args_env_current_dir_and_marker_input(
+        "fake",
+        &[],
+        &[],
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &[
+            ("cosh-osc$ ", b"?? ask question\n"),
+            ("Left/Right move", b"\t\t\tab"),
+            (
+                "Answer: ab",
+                b"\x1b[200~\x01\x03\x05\x08\x15\x7f\t\x1bZC\x1b[201~",
+            ),
+            ("Answer: abZC", b"\n"),
+            ("Got your answer: abZC", b""),
+            ("cosh-osc$ ", b"exit\n"),
+        ],
+    );
+
+    assert!(output.contains("> [4] Answer: abZC"), "{output}");
+    assert!(output.contains("Got your answer: abZC"), "{output}");
+    assert!(!output.contains("bash:"), "{output}");
+}
+
+#[test]
 fn raw_cli_agent_question_accepts_free_text_only_answer() {
     let output = run_raw_cli_with_args_env_current_dir_and_marker_input(
         "fake",

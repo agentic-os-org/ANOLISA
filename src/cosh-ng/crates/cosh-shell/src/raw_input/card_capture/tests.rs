@@ -1226,6 +1226,220 @@ fn draft_pasted_tab_is_inserted_as_data() {
     assert_eq!(changed, "第一行A\tB", "pasted tab must survive: {changed}");
 }
 
+#[test]
+fn draft_pasted_del_is_data_not_backspace() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x7fB\x1b[201~");
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(
+        changed, "第一行AB",
+        "pasted DEL must not run backspace: {changed}"
+    );
+}
+
+#[test]
+fn draft_pasted_ctrl_u_is_data_not_line_kill() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x15B\x1b[201~");
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(
+        changed, "第一行AB",
+        "pasted Ctrl+U must not kill the line: {changed}"
+    );
+}
+
+#[test]
+fn draft_pasted_bs_ctrl_a_and_ctrl_e_are_data() {
+    for (byte, before, expected) in [
+        (0x08, &b""[..], "第一行AB"),
+        (0x01, &b""[..], "第一行AB"),
+        (0x05, &b"\x01"[..], "AB第一行"),
+    ] {
+        let capture = draft_capture();
+        let mut state = CardInputState::default();
+        state.apply_capture(&capture);
+        let _ = state.consume(&capture, before);
+
+        let (events, _) = state.consume_split(
+            &capture,
+            &[b"\x1b[200~A".as_slice(), &[byte], b"B\x1b[201~"].concat(),
+        );
+        let changed = events
+            .iter()
+            .filter_map(|event| match event {
+                RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .next_back()
+            .expect("paste must report a draft change");
+        assert_eq!(changed, expected, "pasted byte {byte:#04x} ran an edit");
+    }
+}
+
+#[test]
+fn draft_pasted_ctrl_c_is_data_not_cancel() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x03B\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::PromptDraftCancel { .. })),
+        "pasted Ctrl+C must not discard the draft: {events:?}"
+    );
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(changed, "第一行AB");
+}
+
+#[test]
+fn draft_pasted_esc_is_data_not_cancel() {
+    let capture = draft_capture();
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, _) = state.consume_split(&capture, b"\x1b[200~A\x1bZB\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::PromptDraftCancel { .. })),
+        "pasted ESC must not discard the draft: {events:?}"
+    );
+    let changed = events
+        .iter()
+        .filter_map(|event| match event {
+            RawInputEvent::PromptDraftChanged { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .next_back()
+        .expect("paste must report a draft change");
+    assert_eq!(changed, "第一行AZB");
+}
+
+#[test]
+fn text_question_pasted_del_keeps_typed_text() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: "ab".to_string(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let _ = state.consume(&capture, b"\x1b[200~\x7f\x1b[201~");
+    let events = state.consume(&capture, b"c\n");
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("abc".to_string())),
+        "pasted DEL must not pop typed answer text: {events:?}"
+    );
+}
+
+#[test]
+fn text_question_pasted_ctrl_c_keeps_typed_text() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: "ab".to_string(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let mut events = state.consume(&capture, b"\x1b[200~\x03\x1b[201~");
+    events.extend(state.consume(&capture, b"c\n"));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::QuestionAbort(_))),
+        "pasted Ctrl+C must not abort the question: {events:?}"
+    );
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("abc".to_string()))
+    );
+}
+
+#[test]
+fn text_question_pasted_trailing_esc_waits_for_closer() {
+    let capture = RawInputCapture::TextQuestion {
+        id: "auth@field-0-0".to_string(),
+        initial_text: String::new(),
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let (events, remainder) = state.consume_split(&capture, b"\x1b[200~A\x1b");
+    assert_eq!(
+        events,
+        vec![RawInputEvent::CardInput(
+            "auth@field-0-0".to_string(),
+            "A".to_string()
+        )]
+    );
+    assert!(remainder.is_empty());
+    let events = state.consume(&capture, b"[201~B\n");
+    assert_eq!(
+        events.last(),
+        Some(&RawInputEvent::CardAnswer("AB".to_string())),
+        "split paste closer must not cancel the question: {events:?}"
+    );
+}
+
+#[test]
+fn question_pasted_tab_does_not_move_focus() {
+    let capture = RawInputCapture::Question {
+        id: "q-1".to_string(),
+        option_count: 3,
+        selected: 0,
+        allow_free_text: true,
+        multiple: false,
+        secret: false,
+    };
+    let mut state = CardInputState::default();
+    state.apply_capture(&capture);
+
+    let events = state.consume(&capture, b"\x1b[200~\t\x1b[201~");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RawInputEvent::CardFocus(_, _))),
+        "pasted Tab must not move question focus: {events:?}"
+    );
+    assert_eq!(
+        state.consume(&capture, b"answer\n").last(),
+        Some(&RawInputEvent::CardAnswer("answer".to_string()))
+    );
+}
+
 // CSI-u Backspace (#2150) edits the draft like 0x7f: one character per
 // sequence, numeric modifier variants included.
 #[test]

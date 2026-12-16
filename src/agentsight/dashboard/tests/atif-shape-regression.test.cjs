@@ -305,7 +305,7 @@ test('embedded document identities survive validation and render in the actual g
   assert.equal(data.subagent_trajectories[0].trajectory_id, 'child/id');
 });
 
-const { buildTrajectoryTree, findNodeByRef, layoutTree, NODE_H } = require(process.env.AGENTSIGHT_TRAJECTORY_TREE_BUILD);
+const { buildTrajectoryTree, decodeNodePath, encodeNodePath, findNodeByPath, findNodeByRef, layoutTree, NODE_H } = require(process.env.AGENTSIGHT_TRAJECTORY_TREE_BUILD);
 
 test('an explicit subagent trajectory wins over a shared run session', () => {
   const data = document({
@@ -422,4 +422,67 @@ test('external subagent ref with explicit trajectory_id resolves via findNodeByR
     null,
     'unreferenced trajectory_id must not falsely match an external node',
   );
+});
+
+test('sibling embedded subagents sharing a run session_id keep distinct keys, edges, and paths', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'shared-run',
+    subagent_trajectories: [
+      document({ session_id: 'shared-run', agent: { name: 'researcher', version: '1' } }),
+      document({ session_id: 'shared-run', agent: { name: 'reviewer', version: '1' } }),
+      document({ trajectory_id: '#3', session_id: 'explicit-hash' }),
+      document({ trajectory_id: '', session_id: '' }),
+    ],
+  }));
+
+  const layout = layoutTree(tree);
+  const keys = layout.nodes.map((n) => n.node.key);
+  assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
+
+  const centres = new Map(layout.nodes.map((n) => [n.node.key, n.y + NODE_H / 2]));
+  for (const edge of layout.edges) {
+    assert.equal(
+      edge.y2,
+      centres.get(edge.toKey),
+      `edge ${JSON.stringify(edge.fromKey)}->${JSON.stringify(edge.toKey)} leaves the target row`,
+    );
+  }
+
+  // Every sibling must survive URL encode/decode round-trip and resolve back to itself.
+  for (const child of tree.children) {
+    const roundTripped = decodeNodePath(encodeNodePath(child.path));
+    assert.equal(findNodeByPath(tree, roundTripped), child, `child ${child.label} must be uniquely selectable`);
+  }
+});
+
+test('external subagent nodes whose fallback refId collides with a sibling still get unique keys', () => {
+  const tree = buildTrajectoryTree(document({
+    trajectory_id: 'parent',
+    session_id: 'parent-run',
+    subagent_trajectories: [
+      document({ trajectory_id: 'ext-a', session_id: 'embedded-1' }),
+      document({ trajectory_id: 'ext-b', session_id: 'embedded-2' }),
+    ],
+    steps: [{
+      step_id: 1,
+      source: 'agent',
+      message: 'spawned external refs with colliding fallback ids',
+      observation: {
+        results: [{
+          subagent_trajectory_ref: [
+            { trajectory_id: 'shared-ext-traj', session_id: 'ext-a' },
+            { trajectory_id: 'shared-ext-traj', session_id: 'ext-b' },
+          ],
+        }],
+      },
+    }],
+  }));
+
+  const layout = layoutTree(tree);
+  const keys = layout.nodes.map((n) => n.node.key);
+  assert.equal(new Set(keys).size, keys.length, `duplicate node keys: ${JSON.stringify(keys)}`);
+  for (const child of tree.children) {
+    assert.equal(findNodeByPath(tree, decodeNodePath(encodeNodePath(child.path))), child);
+  }
 });

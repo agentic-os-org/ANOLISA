@@ -86,7 +86,7 @@ def collect(
     return runnable
 
 
-def check_inventory(root: Path, metadata: dict, run: Callable) -> None:
+def check_inventory(root: Path, metadata: dict, run: Callable) -> set[str]:
     """Bind every required matrix case to a non-ignored, compiled test."""
     from check_matrix import validate
 
@@ -101,6 +101,7 @@ def check_inventory(root: Path, metadata: dict, run: Callable) -> None:
         for provider in metadata.get("provider_workspaces", [])
     ]
     targets = set()
+    aw_targets = set()
     runnable = {}
     for directory, workspace in workspaces:
         names = {
@@ -109,6 +110,8 @@ def check_inventory(root: Path, metadata: dict, run: Callable) -> None:
         }
         selected = frozenset(key for key in opt_in if key.split("/")[0] in names)
         inventory = collect(directory, workspace, run, selected)
+        if directory == root:
+            aw_targets.update(inventory)
         if runnable.keys() & inventory.keys():
             raise ValueError("test target belongs to multiple workspaces")
         runnable.update(inventory)
@@ -116,3 +119,4 @@ def check_inventory(root: Path, metadata: dict, run: Callable) -> None:
     if targets != opt_in.keys():
         raise ValueError(f"unknown opt-in test targets: {sorted(opt_in.keys() - targets)}")
     validate(matrix, runnable, root)
+    return aw_targets

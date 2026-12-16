@@ -190,8 +190,12 @@ class MessageStream:
                 raise CallbackFailure("AW model block was already completed")
             entry, partial, initial = self.blocks.pop(value["index"])
             if entry is not None:
+                # Only streamed deltas expose the original JSON text. An initial
+                # object (including a non-streaming response) has already been decoded.
                 partial_bytes = len(partial)
                 encoded = partial.decode(errors="surrogatepass")
+                if self.invocations.capture_approval_input and initial == {} and partial:
+                    entry.raw_input_json = encoded
                 self.details.update(stage="tool_input_json", partial_bytes=partial_bytes)
                 try:
                     if encoded.strip(" \t\r\n"):

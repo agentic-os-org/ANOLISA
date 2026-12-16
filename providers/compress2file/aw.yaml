@@ -1,0 +1,4 @@
+apiVersion: aw/v1alpha2
+providers:
+  compress2file:
+    save_context: best_effort

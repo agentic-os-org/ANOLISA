@@ -1,4 +1,6 @@
 //! Client initialization is attempt-local and uses the normal retry bookkeeping.
+#[path = "support/stage.rs"]
+mod stage;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,6 +151,13 @@ fn initialization_failure_retries_apply_update_and_delete_without_losing_target_
         ));
         if status == BindingStatus::PendingDelete {
             expected.deployments[0].presence = Presence::Unknown;
+        } else {
+            expected.binding.status.deployments = vec![stage::stage(
+                "test",
+                Some(asc_policy_types::binding::DeployStatus::Failed {
+                    error: expected.binding.status.error.clone().unwrap(),
+                }),
+            )];
         }
         assert_eq!(repo.get_binding_state(&id).unwrap(), Some(expected));
         assert_eq!(
@@ -173,7 +182,10 @@ fn initialization_failure_retries_apply_update_and_delete_without_losing_target_
                     spec: spec.clone(),
                     status: (BindingStatus::Ready).into(),
                 };
-                binding.status.error = None;
+                binding.status.deployments = vec![stage::stage(
+                    "test",
+                    Some(asc_policy_types::binding::DeployStatus::Succeeded),
+                )];
                 binding
             },
 
@@ -186,4 +198,91 @@ fn initialization_failure_retries_apply_update_and_delete_without_losing_target_
         });
         assert_eq!(repo.get_binding_state(&id).unwrap(), expected);
     }
+}
+
+#[test]
+fn failed_file_translation_retries_old_target_cleanup_and_records_its_withdrawal() {
+    use asc_policy_types::identifiers::Revision;
+    use asc_policy_types::policy::{DeploymentBackend, DeploymentSelection};
+    use asc_policy_types::target::TranslationRejection;
+
+    let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/reconciliation/mixed-file-network.json"
+    ))
+    .unwrap();
+    let mut spec: PreparedBinding = serde_json::from_value(fixture["binding"].take()).unwrap();
+    spec.policy.deployment = Some(DeploymentSelection {
+        backend: DeploymentBackend::ActPlane,
+        statement_ids: ["policy1".into()].into(),
+        fragments: BTreeMap::new(),
+        skipped: Vec::new(),
+    });
+    let id = spec.binding_id.clone();
+    let repo = Arc::new(
+        SqlitePolicyRepository::with_binding_states(vec![ReconcileRecord {
+            status_version: 1,
+            binding: BindingView {
+                spec,
+                status: BindingStatus::PendingApply.into(),
+            },
+            deployments: vec![Deployment {
+                target: target("old"),
+                revision: Revision::new(6).unwrap(),
+                presence: Presence::Present,
+                last_confirmed: Some(Presence::Present),
+            }],
+        }])
+        .unwrap(),
+    );
+    let opens = Arc::new(AtomicU64::new(0));
+    let sessions = opens.clone();
+    let factory: Arc<dyn TargetDeploymentClientFactory> = Arc::new(move || {
+        if sessions.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(Failure::new(FailureKind::Retryable, "CLIENT_UNAVAILABLE"));
+        }
+        Ok(Arc::new(Session(2)) as Arc<dyn TargetDeploymentClient>)
+    });
+    let clock = Arc::new(TestClock::default());
+    let core = BindingReconciler::new(
+        repo.clone(),
+        Arc::new(|_: &PreparedBinding| {
+            Ok(TranslationOutcome::Rejected(TranslationRejection {
+                code: "UNSUPPORTED_ACTION".into(),
+            }))
+        }),
+        BTreeMap::from([("test".into(), factory)]),
+        "test".into(),
+        clock.clone(),
+        RetryPolicy {
+            max_attempts: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 200,
+        },
+    )
+    .unwrap();
+    let mut schedule = AttemptSchedule::default();
+    assert_eq!(
+        core.reconcile(&id, &mut schedule).unwrap(),
+        Disposition::RetryAt { at: 100 }
+    );
+    assert_eq!(
+        repo.get_binding_state(&id)
+            .unwrap()
+            .unwrap()
+            .deployments
+            .len(),
+        1
+    );
+    clock.0.store(100, Ordering::SeqCst);
+    assert!(matches!(
+        core.reconcile(&id, &mut schedule).unwrap(),
+        Disposition::Failed { .. }
+    ));
+    let record = repo.get_binding_state(&id).unwrap().unwrap();
+    assert!(record.deployments.is_empty());
+    assert_eq!(
+        record.binding.status.error.unwrap().code,
+        "UNSUPPORTED_ACTION"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
 }

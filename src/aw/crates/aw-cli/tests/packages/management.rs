@@ -65,7 +65,7 @@ fn generic(f: &Fixture, id: &str, dependencies: Value) -> PathBuf {
     fs::write(bundle.join("package.json"), serde_json::to_vec(&json!({
         "schema_version":1,"package_id":id,"version":"1.2.3","os":"linux",
         "arch":std::env::consts::ARCH,"files":{name:{"sha256":aw_package::digest(&path).unwrap(),"mode":493}},
-        "dependencies":dependencies,"provider":{"protocol":"aw-provider/v1alpha1"}
+        "dependencies":dependencies,"provider":{"protocol":"aw-provider/v1alpha2"}
     })).unwrap()).unwrap();
     bundle
 }

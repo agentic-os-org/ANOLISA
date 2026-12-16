@@ -2,6 +2,7 @@
 
 use crate::{
     audit::{self, Audit},
+    launch_service::config_revision,
     rejected, Capabilities, EventHandle, Identity, Result,
 };
 use aw_core::admission::{AdmissionEngine, AdmissionError};
@@ -20,6 +21,7 @@ use std::{
     time::Instant,
 };
 
+mod approval;
 mod binding;
 mod dispatch;
 mod event_loop;
@@ -45,6 +47,7 @@ use crate::MAX_STEPS_PER_BINDING as MAX_STEPS;
 
 struct Instance {
     run: Option<crate::RunOutcome>,
+    managed_process: Option<process::Process>,
     native_facts: Arc<Mutex<facts::NativeFacts>>,
     bytes: Vec<u8>,
     context: ProcessContext,
@@ -60,6 +63,11 @@ struct Instance {
     observation: Option<Arc<evidence::Observation>>,
 }
 
+enum EventInput<'a> {
+    Reported(Option<crate::ResultStatus>),
+    Native(Vec<u8>, Option<&'a process::Process>),
+}
+
 struct EventEntry {
     instance_id: String,
     sender: SyncSender<Job>,
@@ -68,6 +76,13 @@ struct EventEntry {
 }
 
 enum Job {
+    Wake,
+    Resume {
+        request_id: String,
+        raw: String,
+        cwd: Value,
+        reply: SyncSender<Result<Value>>,
+    },
     Completion {
         value: Value,
         input: Vec<u8>,
@@ -84,6 +99,7 @@ enum Job {
 }
 
 pub(crate) struct Runtime {
+    approvals: approval::Broker,
     pub(crate) identity: Identity,
     bytes: Vec<u8>,
     admission: AdmissionEngine,
@@ -124,7 +140,7 @@ impl Runtime {
         let generation = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
-        let revision = format!("{:x}", Sha256::digest(&bytes));
+        let revision = config_revision(&bytes);
         let admission = AdmissionEngine::new().map_err(|error| match error {
             AdmissionError::Configuration(error) => error.into(),
             AdmissionError::Rejected(_) => rejected("binding_preflight"),
@@ -132,6 +148,7 @@ impl Runtime {
         let contexts = evidence::Contexts::new(configuration)?;
         let limits = limits::Limits::from_configuration(configuration)?;
         Ok(Arc::new(Self {
+            approvals: approval::Broker::default(),
             contexts,
             limits,
             resources: limits::Resources::default(),
@@ -215,13 +232,25 @@ impl Runtime {
                 });
             match host {
                 Ok(host) => {
-                    self.audit.append(key, json!({"phase": "closed", "status": "ok", "calls": host.preparation().iter().map(audit::call).collect::<Vec<_>>()}))?;
+                    let mut result = json!({"phase": "closed", "status": "ok", "calls": host.preparation().iter().map(audit::call).collect::<Vec<_>>()});
+                    if !host.degraded_preparation().is_empty() {
+                        result["status"] = json!("degraded");
+                        result["degraded"] = host.degraded_preparation().iter().map(|failed|
+                            json!({"status":"error", "failure_action":"report", "failure":audit::failure_kind(&failed.failure), "call":audit::call(&failed.record)})
+                        ).collect();
+                    }
+                    self.audit.append(key, result)?;
                     Ok(host)
                 }
                 Err(error) => {
                     self.audit.append(key, json!({"phase": "closed", "status": "error", "calls": audit::preparation(&error)}))?;
                     Err(crate::Error::Attempt {
-                        code: "preparation_failed".into(),
+                        code: if error.provider_version_mismatch() {
+                            "provider_protocol_version_mismatch"
+                        } else {
+                            "preparation_failed"
+                        }
+                        .into(),
                         audit_key: key.into(),
                     })
                 }
@@ -235,8 +264,7 @@ impl Runtime {
         self: &Arc<Self>,
         instance_id: String,
         value: Value,
-        native_input: Option<Vec<u8>>,
-        declared_status: Option<crate::ResultStatus>,
+        input: EventInput,
         deadline: Instant,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Value> {
@@ -249,6 +277,14 @@ impl Runtime {
             .and_then(Option::as_ref)
             .filter(|instance| !instance.closing)
             .ok_or_else(|| rejected("unknown_or_draining_instance"))?;
+        provider_binding::reject_callback_identity(&value["native"], &instance_id)?;
+        if value.get("identity").is_some() {
+            return Err(rejected("event_identity_conflict"));
+        }
+        let (native_input, declared_status, peer) = match input {
+            EventInput::Reported(status) => (None, status, None),
+            EventInput::Native(bytes, peer) => (Some(bytes), None, peer),
+        };
         let result_status = if native_input.is_none() {
             facts::reported_result_status(
                 &instance.host.capabilities().adapter,
@@ -258,10 +294,11 @@ impl Runtime {
         } else {
             None
         };
-        let execution = self.event_execution(instance, &instance_id, &value)?;
+        let execution = self.event_execution(instance, &instance_id, &value, peer)?;
+        let provider_identity = self.provider_identity(&instance_id, &instances)?;
         let lifecycle = value["name"]
             .as_str()
-            .is_some_and(aw_adapter::callback::lifecycle);
+            .is_some_and(aw_adapter::callback::uses_receipt);
         let mut invocation_protocol = if native_input.is_none() {
             if lifecycle {
                 return Err(rejected("native_lifecycle_callback_required"));
@@ -277,6 +314,15 @@ impl Runtime {
         } else {
             None
         };
+        let prompt_selected = value["name"] == "permission.request"
+            && instance
+                .routes
+                .as_ref()
+                .is_some_and(|r| r.matches_permission_prompt(&value));
+        let approval_timeout = value["name"]
+            .as_str()
+            .and_then(|name| instance.routes.as_ref()?.event(name)?.approval_timeout_ms())
+            .map(std::time::Duration::from_millis);
         let host = Arc::clone(&instance.host);
         if value["agent"]["instance_id"] != instance_id {
             return Err(rejected("event_instance_mismatch"));
@@ -337,7 +383,7 @@ impl Runtime {
                 key.clone(),
                 EventEntry {
                     instance_id: instance_id.clone(),
-                    sender,
+                    sender: sender.clone(),
                     cancelled: Arc::clone(&cancelled),
                     context: Arc::clone(&context),
                 },
@@ -347,22 +393,26 @@ impl Runtime {
                 state.legacy_used = true;
             }
         }
+        let session_worker = execution
+            .as_ref()
+            .and_then(|claim| claim.session_worker(instance));
         drop(invocation_protocol);
         drop(instances);
         let runtime = Arc::clone(self);
         let thread_key = key.clone();
         let worker = thread::Builder::new().name("aw-event".into()).spawn(move || {
+            let _session_worker = session_worker;
             let automatic = native_input.is_some();
             let association = evidence::association(&host.capabilities().adapter, &value, native_input.as_deref());
             let candidate = value.clone();
-            let ordered = automatic && ((value["name"] == "tool.before" && host.steps().iter().any(|step| step.event == "tool.before" && step.execution.replaces_input())) || aw_adapter::completion::ordered_after(&host.capabilities().adapter, &value,
+            let ordered = approval_timeout.is_some() || automatic && ((value["name"] == "tool.before" && host.steps().iter().any(|step| step.event == "tool.before" && step.execution.replaces_input())) || aw_adapter::completion::ordered_after(&host.capabilities().adapter, &value,
                 host.steps().iter().any(|step| step.event == "tool.after" && step.execution.replaces_result())));
             let binding_active = || runtime.check_provider_admission(&instance_id, execution.as_ref()).is_ok();
             let obligation_audit = |update: aw_host::ObligationUpdate<'_>| runtime.audit.obligation(&thread_key, update).is_ok();
             let event = match native_input {
                 Some(input) => host.hook_event(value, input, deadline, &cancelled),
                 None => host.event(value, deadline, &cancelled),
-            }.map_err(|_| rejected("event_invalid")).and_then(|event| {
+            }.and_then(|event| event.with_identity(provider_identity)).map_err(|_| rejected("event_invalid")).and_then(|event| {
                 match runtime.provider_binding(&host, &instance_id, &candidate, &association, execution.as_ref())? {
                     Some(binding) => event.with_binding(binding, &binding_active).map_err(|_| rejected("event_invalid")),
                     None => Ok(event),
@@ -370,7 +420,9 @@ impl Runtime {
             });
             match event {
                 Ok(event) => {
-                    let event = event.with_obligation_audit(&obligation_audit);
+                    let event = event
+                        .with_incomplete_result(aw_adapter::projection::incomplete_result(&candidate))
+                        .with_obligation_audit(&obligation_audit);
                     let seed = runtime.contexts.seed(json!({
                         "generation":runtime.identity.generation,"config_revision":host.revision(),
                         "binding_id":host.target(),"instance_id":instance_id,"event_id":thread_key,
@@ -385,7 +437,10 @@ impl Runtime {
                             return;
                         }
                     };
-                    let handle = EventHandle { event_id: thread_key.clone(), instance_id: instance_id.clone(), steps: event.callback_steps().into_iter().map(|step| step.step_id.clone()).collect(), candidate_revision };
+                    let mut handle = EventHandle { event_id: thread_key.clone(), instance_id: instance_id.clone(), steps: event.callback_steps().into_iter().map(|step| step.step_id.clone()).collect(), candidate_revision };
+                    if approval_timeout.is_some() && candidate["name"] == "permission.request" {
+                        handle.steps.push(aw_core::routes::PERMISSION_STEP.into());
+                    }
                     let public_event = if lifecycle {
                         Ok(None)
                     } else if result_status.is_some() {
@@ -414,7 +469,7 @@ impl Runtime {
                             } else {
                                 let _ = ready.send(Ok(json!(handle)));
                             }
-                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), receiver, automatic, ordered);
+                            runtime.event_loop((&thread_key, &instance_id, &candidate), &event, (&cancelled, &context, execution.as_ref()), (sender, receiver), automatic, ordered, approval_timeout, prompt_selected);
                         }
                         Err(error) => { let _ = ready.send(Err(error)); }
                     }
@@ -454,7 +509,7 @@ impl Runtime {
                 entry.cancelled.store(true, Ordering::Release);
             }
             self.cancel_shadow(|_| true)?;
-            // Dropping registry senders wakes idle event workers; in-flight handlers are bounded.
+            // Each worker keeps a sender and checks cancellation after at most 20 ms of idle wait.
             events.clear();
             self.expired
                 .lock()

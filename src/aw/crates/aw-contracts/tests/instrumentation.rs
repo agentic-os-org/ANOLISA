@@ -120,6 +120,7 @@ fn valid_python_and_js_profiles_round_trip_canonically() {
         Some(&FieldBinding::From {
             from: "arg.0".into(),
             codec: Codec::Text,
+            optional: false,
         })
     );
     assert_eq!(SCHEMA_NAME, "instrumentation-profile-v1alpha1");
@@ -646,3 +647,6 @@ fn js_module_package_prefix_214_215_boundary_matches_between_schema_and_rust() {
         );
     }
 }
+
+#[path = "instrumentation/releases.rs"]
+mod releases;

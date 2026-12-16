@@ -1,4 +1,6 @@
 //! Panic injection across claim, target I/O and completion transaction boundaries.
+#[path = "../tests/support/stage.rs"]
+mod stage;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,6 +171,9 @@ impl BindingStateRepository for Rig {
         {
             return Err(StoreError::Unavailable);
         }
+        if phase == "stage" {
+            return Ok(result);
+        }
         self.point(match phase {
             "claim" => "after_claim",
             "register" => "register",
@@ -208,6 +213,10 @@ fn expected_failure(mut record: ReconcileRecord, registered: bool) -> ReconcileR
         "RECONCILE_WORKER_PANICKED",
     ));
     if registered {
+        record.binding.status.deployments = vec![stage::stage(
+            &prepared().target.route,
+            Some(asc_policy_types::binding::DeployStatus::Unknown { error: None }),
+        )];
         record.deployments = vec![Deployment {
             target: prepared().target,
             revision: record.binding.spec.binding_revision,
@@ -227,10 +236,12 @@ fn panics_fail_claimed_apply_without_losing_cleanup() {
         let rig = rig(input.clone(), point, false, false);
         let core = rig.core();
         assert!(catch_unwind(AssertUnwindSafe(|| core.reconcile(&id, &mut schedule))).is_err());
-        assert_eq!(
-            rig.read(&id).unwrap().unwrap(),
-            expected_failure(input, matches!(point, "register" | "create"))
-        );
+        let mut expected = expected_failure(input, matches!(point, "register" | "create"));
+        if point == "prepare" {
+            expected.binding.status.deployments =
+                vec![stage::stage(&prepared().target.route, None)];
+        }
+        assert_eq!(rig.read(&id).unwrap().unwrap(), expected);
         assert_eq!(
             core.reconcile(&id, &mut schedule).unwrap(),
             Disposition::Skipped
@@ -335,6 +346,8 @@ fn panic_during_completion_preserves_success_and_never_repeats_create() {
             .is_err()
         );
         let mut expected = expected_failure(input, true);
+        expected.binding.status.deployments[0].deploy =
+            Some(asc_policy_types::binding::DeployStatus::Succeeded);
         expected.binding.status.phase = BindingStatus::Ready;
         expected.binding.status.error = None;
         expected.deployments[0].presence = Presence::Present;

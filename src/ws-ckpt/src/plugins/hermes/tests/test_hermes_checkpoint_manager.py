@@ -181,6 +181,15 @@ class TestCheckpointManager:
         assert args == ["ws-ckpt", "init", "--workspace", "/my/workspace"]
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_init_workspace_explicit_path_override(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        mgr = self._make("ws-default")
+        mgr.init_workspace(workspace="/resolved/ws")
+        args = mock_run.call_args[0][0]
+        assert args == ["ws-ckpt", "init", "--workspace", "/resolved/ws"]
+        assert mgr.config.workspace == "ws-default"
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_success(self, mock_run):
         mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
         mgr = self._make("/ws")
@@ -209,6 +218,14 @@ class TestCheckpointManager:
         mgr.create_checkpoint(snapshot_id="s1", message="m", metadata={"turn": 1})
         args = mock_run.call_args[0][0]
         assert "--metadata" in args
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_checkpoint_keeps_bullets_in_one_message_argument(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        message = "- first item\n- second item"
+        self._make("/ws").create_checkpoint("s1", message, {"turn": 1})
+        args = mock_run.call_args[0][0]
+        assert args[-3:] == [f"--message={message}", "--metadata", '{"turn": 1}']
 
     @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_failure(self, mock_run):

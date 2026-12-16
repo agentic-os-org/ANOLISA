@@ -5,11 +5,13 @@
 //! args and env; any change to those bytes invalidates the pin and re-gates.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,7 @@ use crate::state::states_dir;
 const TRUSTED_MCP_STATE: &str = "mcp-trusted.json";
 /// Sidecar lock serializing trust read-modify-write transactions across processes.
 const TRUSTED_MCP_LOCK: &str = "mcp-trusted.lock";
+const MAX_MCP_STATE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct TrustedMcpState {
@@ -28,40 +31,122 @@ struct TrustedMcpState {
     trusted: BTreeMap<String, String>,
 }
 
-/// Pins the resolved executable identity of a stdio server: the command resolved
-/// against the workspace root, the env-expanded args and explicit env values, plus
-/// the exposed tool allowlist. Pinning the resolved target binds the file that
-/// actually starts; pinning `allowed_tools` means widening the exposed tool set
-/// re-gates startup too.
-pub(crate) fn fingerprint(config: &McpServerConfig, workspace_root: &Path) -> String {
-    let command = super::resolve_executable(&config.command, workspace_root);
-    let args: Vec<String> = config
+pub(super) struct StdioLaunch {
+    pub(super) executable: PathBuf,
+    pub(super) args: Vec<String>,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) path: Option<OsString>,
+    pub(super) target: Option<PathBuf>,
+}
+
+impl StdioLaunch {
+    pub(super) fn resolve(config: &McpServerConfig, workspace_root: &Path) -> Result<Self, String> {
+        let env: BTreeMap<_, _> = config
+            .env
+            .iter()
+            .map(|(name, value)| (name.clone(), super::expand_env_vars(value)))
+            .collect();
+        let path = env
+            .get("PATH")
+            .map(OsString::from)
+            .or_else(|| std::env::var_os("PATH"));
+        let expanded = super::expand_env_vars(&config.command);
+        let search_path = !expanded.contains('/');
+        let executable = if search_path {
+            std::env::split_paths(path.as_deref().unwrap_or(OsStr::new("/usr/bin:/bin")))
+                .map(|directory| workspace_root.join(directory).join(&expanded))
+                .find(|candidate| !expanded.is_empty() && is_executable(candidate))
+                .ok_or_else(|| "MCP command could not be resolved on PATH".to_string())?
+        } else {
+            workspace_root.join(&expanded)
+        };
+        let resolved = fs::canonicalize(&executable)
+            .map_err(|error| format!("failed to resolve MCP executable target: {error}"))?;
+        // Keep preexisting pins for direct paths that already identify the target.
+        let target = (search_path || executable != resolved).then_some(resolved);
+        Ok(Self {
+            executable,
+            args: config
+                .args
+                .iter()
+                .map(|arg| super::expand_env_vars(arg))
+                .collect(),
+            env,
+            path,
+            target,
+        })
+    }
+
+    pub(super) fn fingerprint(&self, config: &McpServerConfig, workspace_root: &Path) -> String {
+        fingerprint(
+            path_identity(&self.executable),
+            self.target.as_deref().map(path_identity),
+            &self.args,
+            &self.env,
+            config,
+            workspace_root,
+        )
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::unistd::{access, AccessFlags};
+        path.is_file() && access(path, AccessFlags::X_OK).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+fn path_identity(path: &Path) -> Value {
+    match path.to_str() {
+        Some(path) => json!(path),
+        None => json!(path.as_os_str().as_encoded_bytes()),
+    }
+}
+
+pub(super) fn http_fingerprint(config: &McpServerConfig, workspace_root: &Path) -> String {
+    let args: Vec<_> = config
         .args
         .iter()
-        .map(|argument| super::expand_env_vars(argument))
+        .map(|arg| super::expand_env_vars(arg))
         .collect();
-    let env: BTreeMap<String, String> = config
+    let env = config
         .env
         .iter()
         .map(|(name, value)| (name.clone(), super::expand_env_vars(value)))
         .collect();
+    fingerprint(json!(""), None, &args, &env, config, workspace_root)
+}
+
+fn fingerprint(
+    command: Value,
+    target: Option<Value>,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    config: &McpServerConfig,
+    workspace_root: &Path,
+) -> String {
     let allowed_tools = config.allowed_tools.as_ref().map(|tools| {
         let mut sorted = tools.clone();
         sorted.sort();
         sorted
     });
     let mut entries: BTreeMap<String, Value> = BTreeMap::new();
-    entries.insert("command".to_string(), json!(command));
+    entries.insert("command".to_string(), command);
+    if let Some(target) = target {
+        entries.insert("path_target".to_string(), target);
+    }
     entries.insert("args".to_string(), json!(args));
     entries.insert("env".to_string(), json!(env));
     entries.insert("allowed_tools".to_string(), json!(allowed_tools));
     // Bind the resolution/startup directory: the stdio child runs with this cwd,
     // so relative script arguments resolve against it. A different workspace
     // changes the pin and re-gates startup (issue #9518 review).
-    entries.insert(
-        "workspace_root".to_string(),
-        json!(workspace_root.to_string_lossy()),
-    );
+    entries.insert("workspace_root".to_string(), path_identity(workspace_root));
     let bytes = serde_json::to_vec(&entries).expect("canonical trust fingerprint serializes");
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
@@ -91,25 +176,35 @@ fn with_trust_lock<T>(transaction: impl FnOnce() -> Result<T, String>) -> Result
 /// unreadable or corrupt file is logged once and also treated as empty so no
 /// server inherits trust from damaged state.
 pub(crate) fn load_trusted() -> BTreeMap<String, String> {
-    let Some(dir) = states_dir() else {
-        return BTreeMap::new();
-    };
-    let path = dir.join(TRUSTED_MCP_STATE);
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+    match load_trusted_checked() {
+        Ok(trusted) => trusted,
         Err(error) => {
-            tracing::warn!(path = %path.display(), error = ?error, "MCP trust store unreadable; treating all servers as untrusted");
-            return BTreeMap::new();
-        }
-    };
-    match serde_json::from_str::<TrustedMcpState>(&content) {
-        Ok(state) => state.trusted,
-        Err(error) => {
-            tracing::warn!(path = %path.display(), error = ?error, "MCP trust store corrupt; treating all servers as untrusted");
+            tracing::warn!(error = ?error, "MCP trust store unreadable; treating all servers as untrusted");
             BTreeMap::new()
         }
     }
+}
+
+pub(super) fn load_trusted_checked() -> Result<BTreeMap<String, String>, String> {
+    Ok(load_state::<TrustedMcpState>(TRUSTED_MCP_STATE)?.trusted)
+}
+
+fn load_state<T: Default + DeserializeOwned>(name: &str) -> Result<T, String> {
+    let Some(dir) = states_dir() else {
+        return Ok(T::default());
+    };
+    read_state(&dir.join(name)).map_err(|error| format!("cannot read MCP state {name}: {error}"))
+}
+
+pub(super) fn read_state<T: Default + DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let Some(file) =
+        crate::paths::open_optional_regular_file(path).map_err(|error| error.to_string())?
+    else {
+        return Ok(T::default());
+    };
+    let bytes = crate::paths::read_bounded_file(file, MAX_MCP_STATE_BYTES)
+        .map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 fn save_trusted(trusted: &BTreeMap<String, String>) -> Result<(), String> {
@@ -146,31 +241,19 @@ fn save_trusted(trusted: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-/// True only when the server's resolved identity matches a pin in `trusted`.
-pub(crate) fn is_trusted_in(
-    trusted: &BTreeMap<String, String>,
-    name: &str,
-    config: &McpServerConfig,
-    workspace_root: &Path,
-) -> bool {
-    trusted
-        .get(name)
-        .is_some_and(|stored| stored == &fingerprint(config, workspace_root))
-}
-
-/// True only when the server's current executable identity matches a stored pin.
-pub(crate) fn is_trusted(name: &str, config: &McpServerConfig, workspace_root: &Path) -> bool {
-    is_trusted_in(&load_trusted(), name, config, workspace_root)
-}
-
 /// Records an explicit trust decision and returns the pinned fingerprint.
+#[cfg(test)]
 pub(crate) fn trust(
     name: &str,
     config: &McpServerConfig,
     workspace_root: &Path,
 ) -> Result<String, String> {
+    let pin = StdioLaunch::resolve(config, workspace_root)?.fingerprint(config, workspace_root);
+    save_pin(name, pin)
+}
+
+pub(super) fn save_pin(name: &str, pin: String) -> Result<String, String> {
     with_trust_lock(|| {
-        let pin = fingerprint(config, workspace_root);
         let mut trusted = load_trusted();
         trusted.insert(name.to_string(), pin.clone());
         save_trusted(&trusted)?;
@@ -218,6 +301,16 @@ mod tests {
         Path::new("/tmp/test-workspace")
     }
 
+    fn fingerprint(config: &McpServerConfig, workspace_root: &Path) -> String {
+        StdioLaunch::resolve(config, workspace_root)
+            .unwrap()
+            .fingerprint(config, workspace_root)
+    }
+
+    fn is_trusted(name: &str, config: &McpServerConfig, workspace_root: &Path) -> bool {
+        super::super::require_trusted_stdio(&load_trusted(), name, config, workspace_root).is_ok()
+    }
+
     #[test]
     fn fingerprint_pins_command_args_and_env() {
         let base = server("python3", &["-c", "print(1)"]);
@@ -238,15 +331,53 @@ mod tests {
     }
 
     #[test]
+    fn explicit_command_pin_includes_a_resolved_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let target = std::fs::canonicalize("/bin/sh").unwrap();
+        let executable = root.join("server");
+        symlink(&target, &executable).unwrap();
+
+        let config = server("./server", &[]);
+        let launch = StdioLaunch::resolve(&config, &root).unwrap();
+        assert_eq!(launch.target.as_deref(), Some(target.as_path()));
+
+        let previous_pin = super::fingerprint(
+            path_identity(&launch.executable),
+            None,
+            &launch.args,
+            &launch.env,
+            &config,
+            &root,
+        );
+        assert_ne!(launch.fingerprint(&config, &root), previous_pin);
+    }
+
+    #[test]
     fn relative_command_pin_binds_workspace_root() {
         let config = server("./srv", &[]);
-        let root_a = Path::new("/tmp/project-a");
-        let root_b = Path::new("/tmp/project-b");
-        assert_eq!(
-            super::super::resolve_executable("./srv", root_a),
-            "/tmp/project-a/./srv"
-        );
-        assert_ne!(fingerprint(&config, root_a), fingerprint(&config, root_b));
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        let root_a = project_a.path().canonicalize().unwrap();
+        let root_b = project_b.path().canonicalize().unwrap();
+        for root in [&root_a, &root_b] {
+            std::fs::write(root.join("srv"), b"").unwrap();
+            let launch = StdioLaunch::resolve(&config, root).unwrap();
+            assert_eq!(launch.executable, root.join("./srv"));
+            assert!(launch.target.is_none());
+            let previous_pin = super::fingerprint(
+                path_identity(&launch.executable),
+                None,
+                &launch.args,
+                &launch.env,
+                &config,
+                root,
+            );
+            assert_eq!(launch.fingerprint(&config, root), previous_pin);
+        }
+        assert_ne!(fingerprint(&config, &root_a), fingerprint(&config, &root_b));
     }
 
     #[test]
@@ -254,12 +385,12 @@ mod tests {
         // An absolute command resolves identically everywhere; only the
         // workspace_root entry distinguishes the pins, so removing that entry
         // would let a pin trusted under one workspace match another.
-        let config = server("/usr/bin/python3", &["-c", "x"]);
+        let config = server("/bin/sh", &["-c", "x"]);
         let root_a = Path::new("/tmp/project-a");
         let root_b = Path::new("/tmp/project-b");
         assert_eq!(
-            super::super::resolve_executable("/usr/bin/python3", root_a),
-            super::super::resolve_executable("/usr/bin/python3", root_b)
+            StdioLaunch::resolve(&config, root_a).unwrap().executable,
+            StdioLaunch::resolve(&config, root_b).unwrap().executable
         );
         assert_ne!(fingerprint(&config, root_a), fingerprint(&config, root_b));
     }

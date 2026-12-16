@@ -49,7 +49,7 @@ impl Fixture {
             .canonicalize()
             .unwrap();
         config["spec"]["providers"]["tokenless"] = json!({
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[python,
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit_provider.py"), root.path()]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}});
@@ -265,7 +265,12 @@ fn codex_posttool_projection_agrees_with_manual_completion() {
         "tool_input":shell["tool"]["input"],"tool_response":"tool output"});
     assert_eq!(aw_adapter::completion::result_status("codex", &shell), None);
     let (key, _) = fixture.finish(shell.clone(), None);
-    assert_eq!(fixture.read(&key)["error"], "projection_unavailable");
+    let page = fixture.read(&key);
+    assert!(page["error"].is_null(), "{page}");
+    assert_eq!(
+        page["result"]["event"]["data"]["details"]["resultStatus"],
+        "unknown"
+    );
     for declared in [ResultStatus::Error, ResultStatus::Success] {
         let (key, _) = fixture.finish(shell.clone(), Some(declared));
         let page = fixture.read(&key);
@@ -583,6 +588,42 @@ fn provider_failure_and_missing_tool_status_remain_distinct() {
         .find(|record| record["data"]["kind"] == "provider.completed")
         .unwrap();
     assert_eq!(completed["data"]["details"]["status"], "failed");
+}
+
+#[test]
+fn after_only_provider_failures_export_with_native_metadata() {
+    for (adapter, native, status) in [
+        (
+            "codex",
+            json!({"hook_event_name":"PostToolUse","tool_name":"bash","tool_response":"private result"}),
+            "unknown",
+        ),
+        (
+            "hermes",
+            json!({"hook_event_name":"transform_tool_result","extra":{"status":"ok","result":"private result"}}),
+            "success",
+        ),
+    ] {
+        let fixture = Fixture::new(adapter);
+        fs::write(fixture.root.path().join("fail-provider"), "").unwrap();
+        let mut event = fixture.event("tool.after", "completed-call", json!("private result"));
+        event["native"] = native;
+        let (key, _) = fixture.finish(event, None);
+        let page = fixture.read(&key);
+        assert!(page["error"].is_null(), "{page}");
+        assert_eq!(
+            page["result"]["event"]["data"]["details"]["resultStatus"],
+            status
+        );
+        let records = page["result"]["records"].as_array().unwrap();
+        let completed = records
+            .iter()
+            .find(|r| r["data"]["kind"] == "provider.completed")
+            .unwrap();
+        assert_eq!(completed["data"]["details"]["status"], "failed");
+        assert_eq!(completed["data"]["details"]["failureAction"], "report");
+        assert!(!page.to_string().contains("private result"));
+    }
 }
 
 #[test]

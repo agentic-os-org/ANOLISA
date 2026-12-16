@@ -40,7 +40,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("name: aw-release-${{ github.sha }}", publish)
         self.assertIn("sha256sum --strict -c SHA256SUMS", publish)
 
-    def test_package_only_integration_requires_success_and_an_archive(self) -> None:
+    def test_package_only_integration_requires_successful_btrfs_and_an_archive(self) -> None:
         workflow = (WORKFLOWS / "aw-integration.yml").read_text()
         triggers = workflow.split("\n  workflow_call:\n", 1)
         self.assertNotIn("packages_only", triggers[0])
@@ -51,18 +51,33 @@ class ReleaseWorkflowTests(unittest.TestCase):
         step = step.split("      - uses:", 1)[0]
         self.assertIn("if: inputs.packages_only", step)
         self.assertIn("ARCHIVE_ID: ${{ needs.packages.outputs.archive_id }}", step)
+        self.assertIn("WS_CKPT_BTRFS_RESULT: ${{ needs.ws-ckpt-btrfs.result }}", step)
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        for outcome, archive, passes in (
-            ("success", "17", True), ("success", "", False),
-            ("failure", "17", False), ("cancelled", "17", False), ("skipped", "", False),
+        for package, btrfs, archive, passes in (
+            ("success", "success", "17", True),
+            ("success", "success", "", False),
+            ("failure", "success", "17", False),
+            ("cancelled", "success", "17", False),
+            ("skipped", "success", "17", False),
+            ("success", "failure", "17", False),
+            ("success", "cancelled", "17", False),
+            ("success", "skipped", "17", False),
+            ("success", "", "17", False),
         ):
-            with self.subTest(outcome=outcome, archive=archive):
+            with self.subTest(package=package, btrfs=btrfs, archive=archive):
                 result = subprocess.run(
                     ["bash", "-eu", "-c", script],
-                    env={**os.environ, "PACKAGE_RESULT": outcome, "ARCHIVE_ID": archive},
-                    timeout=5,
+                    env={
+                        **os.environ,
+                        "PACKAGE_RESULT": package,
+                        "WS_CKPT_BTRFS_RESULT": btrfs,
+                        "ARCHIVE_ID": archive,
+                    },
+                    capture_output=True, text=True, timeout=5,
                 )
-                self.assertEqual(result.returncode == 0, passes)
+                self.assertEqual(result.returncode == 0, passes, result.stderr)
+                if package == "success" and archive and btrfs != "success":
+                    self.assertIn(f"Btrfs acceptance did not succeed ({btrfs or 'missing'})", result.stdout)
 
 
 class ReleaseReceiptsTests(unittest.TestCase):
@@ -72,7 +87,7 @@ class ReleaseReceiptsTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.sha = "a" * 40
         self.version = "0.2.1"
-        for name in ("aw-core", "aw-provider-sec-core", "aw-provider-tokenless"):
+        for name in ("aw-core", "aw-provider-sec-core", "aw-provider-tokenless", "aw-provider-ws-ckpt"):
             archive = f"{name}-{self.version}-linux-x86_64"
             receipt = "share/doc/aw/source.json" if name == "aw-core" else "package.json"
             data = json.dumps({"package_id": name, "version": self.version, "source_commit": self.sha}).encode()
@@ -82,7 +97,7 @@ class ReleaseReceiptsTests(unittest.TestCase):
                 file.addfile(info, io.BytesIO(data))
         records = []
         for kind, components, suffix in [
-            ("npm", ("core", "qoder", "pi", "deepseek-harness"), ".tgz"), ("wheel", ("core", "claude", "qwenpaw"), ".whl"),
+            ("npm", ("core", "qoder", "pi", "deepseek-harness", "openclaw"), ".tgz"), ("wheel", ("core", "claude", "qwenpaw"), ".whl"),
         ]:
             for component in components:
                 name = f"{component}{suffix}"
@@ -92,7 +107,7 @@ class ReleaseReceiptsTests(unittest.TestCase):
                     "sha256": hashlib.sha256(b"SDK").hexdigest(),
                 })
         (self.root / "sdk-candidate.json").write_text(json.dumps({
-            "schema": "aw-sdk-candidate/v3", "commit": self.sha, "artifacts": records,
+            "schema": "aw-sdk-candidate/v4", "commit": self.sha, "artifacts": records,
         }))
         self.write_checksums()
 

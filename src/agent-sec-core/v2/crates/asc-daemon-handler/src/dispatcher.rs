@@ -6,7 +6,9 @@ use asc_daemon_core::{
 };
 use asc_daemon_protocol::method::{self, AccessPolicy, MethodId};
 use asc_daemon_protocol::{DaemonRequest, DaemonResponse, RequestId, error_code};
-use asc_daemon_service::{DispatchError, DispatchRequest, RequestDispatcher, ResponseDisposition};
+use asc_daemon_service::{
+    DispatchError, DispatchRequest, PeerPidfd, RequestDispatcher, ResponseDisposition,
+};
 
 use crate::action::CodeScanHandler;
 use crate::gateway::GatewayHandler;
@@ -32,7 +34,7 @@ pub struct DaemonDispatcher {
     principal_policy: Arc<dyn PrincipalPolicy>,
     observability: Option<asc_daemon_core::ObservabilityService>,
     intent: Option<Arc<asc_daemon_core::intent::IntentService>>,
-    authorization: Option<asc_daemon_core::AuthorizationService>,
+    authorization: Option<Arc<asc_daemon_core::AuthorizationService>>,
 }
 
 impl DaemonDispatcher {
@@ -66,8 +68,11 @@ impl DaemonDispatcher {
 
     /// Installs the trusted policy evaluator and checked receipt sink.
     #[must_use]
-    pub fn with_authorization(mut self, service: asc_daemon_core::AuthorizationService) -> Self {
-        self.authorization = Some(service);
+    pub fn with_authorization(
+        mut self,
+        service: impl Into<Arc<asc_daemon_core::AuthorizationService>>,
+    ) -> Self {
+        self.authorization = Some(service.into());
         self
     }
 
@@ -121,6 +126,12 @@ impl DaemonDispatcher {
     }
 
     /// Handles one request with its transport-owned control state.
+    ///
+    /// This is the in-process convenience entry point: it carries no
+    /// transport peer identity evidence, so shell claims use the documented
+    /// unsupported fallback. Wire adapters must call
+    /// [`Self::handle_with_control_and_peer_pidfd`] with the `peer_pidfd`
+    /// captured from their connected socket.
     pub fn handle_with_control(
         &self,
         request_id: RequestId,
@@ -128,10 +139,28 @@ impl DaemonDispatcher {
         control: &asc_daemon_service::DispatchControl,
         request: DaemonRequest,
     ) -> DaemonResponse {
+        self.handle_with_control_and_peer_pidfd(
+            request_id,
+            peer,
+            &PeerPidfd::Unsupported,
+            control,
+            request,
+        )
+    }
+
+    /// Handles one request while preserving the transport peer pidfd evidence.
+    pub(crate) fn handle_with_control_and_peer_pidfd(
+        &self,
+        request_id: RequestId,
+        peer: PeerCredentials,
+        peer_pidfd: &PeerPidfd,
+        control: &asc_daemon_service::DispatchControl,
+        request: DaemonRequest,
+    ) -> DaemonResponse {
         let parent = request_parent(&request);
         let method = request.method.clone();
         request_scope(parent, &method, || {
-            let result = self.handle_inner(request_id, peer, control, request);
+            let result = self.handle_inner(request_id, peer, peer_pidfd, control, request);
             record_result(&result);
             result
         })
@@ -141,6 +170,7 @@ impl DaemonDispatcher {
         &self,
         request_id: RequestId,
         peer: PeerCredentials,
+        peer_pidfd: &PeerPidfd,
         control: &asc_daemon_service::DispatchControl,
         request: DaemonRequest,
     ) -> DaemonResponse {
@@ -162,14 +192,20 @@ impl DaemonDispatcher {
             );
         }
         match method_id {
-            MethodId::IntentPropose | MethodId::IntentProposeCommand => {
+            MethodId::IntentPropose
+            | MethodId::IntentProposeCommand
+            | MethodId::IntentDrift
+            | MethodId::IntentDriftObserve
+            | MethodId::IntentDriftObservations
+            | MethodId::IntentTrajectory => {
                 crate::intent::handle(request_id, peer, control, self.intent.as_deref(), request)
             }
             MethodId::Authorization(method) => crate::authorization::handle(
                 request_id,
                 peer,
+                peer_pidfd,
                 control,
-                self.authorization.as_ref(),
+                self.authorization.as_deref(),
                 method,
                 request.params,
             ),
@@ -259,10 +295,7 @@ impl RequestDispatcher for DaemonDispatcher {
                 .map(std::time::Duration::from_millis);
         }
         let request: DaemonRequest = serde_json::from_slice(payload).ok()?;
-        if matches!(
-            request.method.as_str(),
-            method::INTENT_PROPOSE | method::INTENT_PROPOSE_COMMAND
-        ) {
+        if method::is_intent_method(&request.method) {
             return Some(std::time::Duration::from_secs(35));
         }
         if method::GATEWAY_METHODS.contains(&request.method.as_str()) {
@@ -355,7 +388,13 @@ impl RequestDispatcher for DaemonDispatcher {
         let parent = request_parent(&decoded);
         let method = decoded.method.clone();
         request_scope(parent, &method, || {
-            let result = self.handle_inner(request_id, peer, &request.control, decoded);
+            let result = self.handle_inner(
+                request_id,
+                peer,
+                &request.peer_pidfd,
+                &request.control,
+                decoded,
+            );
             record_result(&result);
             if request.control.is_cancelled() {
                 tracing::Span::current().record("cancel_requested", true);
@@ -385,11 +424,9 @@ pub(crate) fn new_request_id() -> RequestId {
 
 /// Intent's own byte budget, counted exactly as the transport budget counts the stripped LF.
 fn exceeds_intent_budget(payload: &[u8], method_name: &str) -> bool {
-    matches!(
-        method_name,
-        method::INTENT_PROPOSE | method::INTENT_PROPOSE_COMMAND
-    ) && payload.len() + usize::from(payload.last() != Some(&b'\n'))
-        > asc_daemon_protocol::intent::INTENT_REQUEST_BYTES
+    method::is_intent_method(method_name)
+        && payload.len() + usize::from(payload.last() != Some(&b'\n'))
+            > asc_daemon_protocol::intent::INTENT_REQUEST_BYTES
 }
 
 pub(crate) fn write_response<T: serde::Serialize>(
@@ -498,5 +535,400 @@ mod tests {
         over.pop();
         over.push(b'\n');
         assert!(!exceeds_intent_budget(&over, method::INTENT_PROPOSE));
+    }
+
+    #[cfg(target_os = "linux")]
+    mod peer_pidfd_tests {
+        use super::*;
+
+        // ---- Transport peer pidfd evidence through both wire dialects ----
+
+        use asc_daemon_core::{
+            AuthorizationError, AuthorizationEvaluator, AuthorizationReceiptSink,
+            AuthorizationService, Denial,
+        };
+        use asc_daemon_protocol::authorization::{
+            BackendSelection, ClaimPhase, Decision, DecisionClaim, DecisionVerdict, ExecutionPlan,
+            OsAuthorizationRequest,
+        };
+        use asc_daemon_service::{
+            DispatchControl, DispatchRequest, PeerCredentials as TransportPeer,
+        };
+        use asc_security_events::SecurityEvent;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Dialect {
+            V2,
+            V1,
+        }
+
+        struct AllowEvaluator {
+            calls: AtomicUsize,
+        }
+
+        impl AuthorizationEvaluator for AllowEvaluator {
+            fn evaluate(
+                &self,
+                request: &OsAuthorizationRequest,
+                now: u64,
+            ) -> Result<(Decision, Option<Denial>), AuthorizationError> {
+                let index = self.calls.fetch_add(1, Ordering::SeqCst);
+                let decision = Decision {
+                    decision_id: format!("decision-{index}"),
+                    request_id: request.request_id.clone(),
+                    execution_id: request.context.execution_id.clone(),
+                    request_digest: request.digest().unwrap(),
+                    policy_version: "publication-1".into(),
+                    expires_at: now + 60,
+                    principal: request.context.agent.clone(),
+                    launch: request.context.launch.clone(),
+                    verdict: DecisionVerdict::Allow,
+                    effective_permissions: Some(request.context.requested_permissions.clone()),
+                    reason: "test".into(),
+                    approval_requirements: vec![],
+                    warnings: vec![],
+                    require_files: vec![],
+                };
+                Ok((decision, None))
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingSink {
+            events: Mutex<Vec<SecurityEvent>>,
+        }
+
+        impl AuthorizationReceiptSink for RecordingSink {
+            fn record(&self, event: &SecurityEvent) -> Result<(), AuthorizationError> {
+                self.events.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+
+        fn shell_request() -> OsAuthorizationRequest {
+            let mut request = OsAuthorizationRequest::new(
+            "request-1".into(),
+            serde_json::from_value(serde_json::json!({
+                "execution_id": "execution-1",
+                "agent": {"agentType": "codex"},
+                "launch": {"program": "python3", "resolved_program": "/usr/bin/python3",
+                    "args": ["agent.py"], "cwd": "/work"},
+                "requested_permissions": {"version": 1, "filesystem": {"default": "deny", "rules": []},
+                    "execution": {"deny_paths": []}, "network": {"mode": "off"}}
+            }))
+            .unwrap(),
+        );
+            request.context.shell_handoff = true;
+            request
+        }
+
+        fn shell_execution(decision: &Decision) -> ExecutionPlan {
+            let mut launch = serde_json::to_value(&decision.launch).unwrap();
+            launch["env"] = serde_json::json!({"BOUND": "original"});
+            ExecutionPlan {
+                backend: BackendSelection::LinuxSandbox(
+                    asc_daemon_protocol::authorization::LinuxSandboxOptions::default(),
+                ),
+                spec: asc_daemon_protocol::authorization::ExecutionSpec {
+                    version: 1,
+                    launch: serde_json::from_value(launch).unwrap(),
+                    permissions: decision.effective_permissions.clone().unwrap(),
+                    path_facts: vec![],
+                    mount_aliases: vec![],
+                },
+            }
+        }
+
+        fn authorized_dispatcher(service: Arc<AuthorizationService>) -> DaemonDispatcher {
+            use asc_action_runtime::{ActionRuntime, testing::discarding_finalizer};
+            use asc_action_types::ActionId;
+            use asc_capability_prompt_scan::{
+                CachingScannerProvider, PromptScanAuditProjector, PromptScanExecutor,
+                PromptScanWarmup,
+            };
+            let actions = asc_daemon_core::ActionService::new(
+                ActionRuntime::new(
+                    ActionId::CodeScan,
+                    asc_capability_code_scan::CodeScanExecutor::default(),
+                    asc_capability_code_scan::CodeScanAuditProjector,
+                    discarding_finalizer(),
+                ),
+                ActionRuntime::new(
+                    ActionId::PiiScan,
+                    asc_capability_pii_scan::PiiScanExecutor::new(Arc::new(
+                        asc_capability_pii_scan::PiiRuleSet::builtin().unwrap(),
+                    )),
+                    asc_capability_pii_scan::PiiAuditProjector,
+                    discarding_finalizer(),
+                ),
+                ActionRuntime::new(
+                    ActionId::PromptScan,
+                    PromptScanExecutor::default(),
+                    PromptScanAuditProjector,
+                    discarding_finalizer(),
+                ),
+                PromptScanWarmup::new(Arc::new(CachingScannerProvider::default())),
+            );
+            DaemonDispatcher::new(
+                asc_pap::PapService::new(Arc::new(
+                    asc_policy_repository_sqlite::SqlitePolicyRepository::temporary().unwrap(),
+                )),
+                Arc::new(asc_daemon_core::RootManagedPrincipalPolicy::with_admin_uids([0])),
+                Arc::new(actions),
+            )
+            .with_authorization(service)
+        }
+
+        fn dispatch_claim(
+            dispatcher: &DaemonDispatcher,
+            dialect: Dialect,
+            peer_uid: u32,
+            proc_id: u32,
+            peer_pidfd: PeerPidfd,
+            claim: &DecisionClaim,
+        ) -> serde_json::Value {
+            let params = serde_json::to_value(claim).unwrap();
+            let payload = match dialect {
+                Dialect::V2 => serde_json::json!({
+                    "method": "authorization.claim",
+                    "params": params
+                }),
+                Dialect::V1 => serde_json::json!({
+                    "caller": "agentsight",
+                    "method": "authorization.claim",
+                    "params": params
+                }),
+            };
+            let request = DispatchRequest {
+                peer: TransportPeer::for_test(peer_uid, peer_uid, proc_id),
+                peer_pidfd,
+                payload: serde_json::to_vec(&payload).unwrap(),
+                control: DispatchControl::new(Instant::now() + Duration::from_secs(5)),
+            };
+            let mut output = Vec::new();
+            dispatcher
+                .dispatch(request, &mut output)
+                .expect("dispatcher answers a framed claim");
+            serde_json::from_slice(&output).expect("claim response is JSON")
+        }
+
+        fn accept_shell_claim(
+            dispatcher: &DaemonDispatcher,
+            dialect: Dialect,
+            peer_uid: u32,
+            proc_id: u32,
+            decision: &Decision,
+        ) {
+            let mut plan = shell_execution(decision);
+            plan.spec.launch.env.clear();
+            let accept = DecisionClaim {
+                decision_id: decision.decision_id.clone(),
+                phase: ClaimPhase::AcceptShell,
+                run_id: None,
+                execution: Some(plan),
+            };
+            let response = dispatch_claim(
+                dispatcher,
+                dialect,
+                peer_uid,
+                proc_id,
+                PeerPidfd::Unsupported,
+                &accept,
+            );
+            assert!(
+                response.get("error").is_none(),
+                "{dialect:?} accept failed: {response}"
+            );
+        }
+
+        fn spawn_sleeper() -> std::process::Child {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn helper sleeper")
+        }
+
+        fn stop(child: &mut std::process::Child) {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        fn pidfd_for(child: &std::process::Child) -> Arc<std::os::fd::OwnedFd> {
+            use rustix::process::{Pid, PidfdFlags, pidfd_open};
+            Arc::new(
+                pidfd_open(Pid::from_child(child), PidfdFlags::empty())
+                    .expect("pidfd_open for live child"),
+            )
+        }
+
+        fn now_secs() -> u64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        }
+
+        #[test]
+        fn both_wire_dialects_refuse_unavailable_shell_claims_without_consuming_the_handoff() {
+            for dialect in [Dialect::V2, Dialect::V1] {
+                let service = Arc::new(AuthorizationService::new(
+                    Arc::new(AllowEvaluator {
+                        calls: AtomicUsize::new(0),
+                    }),
+                    Arc::new(RecordingSink::default()),
+                ));
+                let dispatcher = authorized_dispatcher(Arc::clone(&service));
+                let mut child = spawn_sleeper();
+                let pid = child.id();
+                let peer = PeerCredentials::new(2000, 2000, pid);
+                let decision = service
+                    .evaluate(peer, &shell_request(), now_secs())
+                    .unwrap();
+                accept_shell_claim(&dispatcher, dialect, 2000, pid, &decision);
+
+                let execute = DecisionClaim {
+                    decision_id: decision.decision_id.clone(),
+                    phase: ClaimPhase::ExecuteShell,
+                    run_id: None,
+                    execution: None,
+                };
+                // Unavailable must refuse without touching the accepted handoff; the
+                // legacy dialect previously rewrote it to Unsupported and fell back
+                // to the weaker procfs observer.
+                let refused = dispatch_claim(
+                    &dispatcher,
+                    dialect,
+                    2000,
+                    pid,
+                    PeerPidfd::Unavailable,
+                    &execute,
+                );
+                assert_eq!(
+                    refused
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_str),
+                    Some(error_code::UNAVAILABLE),
+                    "{dialect:?} did not refuse Unavailable: {refused}"
+                );
+
+                // The pending handoff is still unclaimed, so a later Open claim succeeds.
+                let accepted = dispatch_claim(
+                    &dispatcher,
+                    dialect,
+                    2000,
+                    pid,
+                    PeerPidfd::Open(pidfd_for(&child)),
+                    &execute,
+                );
+                assert!(
+                    accepted.get("error").is_none(),
+                    "{dialect:?} lost the pending handoff: {accepted}"
+                );
+                stop(&mut child);
+            }
+        }
+
+        #[test]
+        fn both_wire_dialects_use_open_peer_pidfd_instead_of_procfs_fallback() {
+            for dialect in [Dialect::V2, Dialect::V1] {
+                let service = Arc::new(AuthorizationService::new(
+                    Arc::new(AllowEvaluator {
+                        calls: AtomicUsize::new(0),
+                    }),
+                    Arc::new(RecordingSink::default()),
+                ));
+                let dispatcher = authorized_dispatcher(Arc::clone(&service));
+                let mut child = spawn_sleeper();
+                // A PID with no /proc entry makes the procfs fallback fail; only a
+                // retained pidfd descriptor can satisfy this claim.
+                let peer = PeerCredentials::new(2001, 2001, 4_000_001);
+                let decision = service
+                    .evaluate(peer, &shell_request(), now_secs())
+                    .unwrap();
+                accept_shell_claim(&dispatcher, dialect, 2001, 4_000_001, &decision);
+
+                let execute = DecisionClaim {
+                    decision_id: decision.decision_id.clone(),
+                    phase: ClaimPhase::ExecuteShell,
+                    run_id: None,
+                    execution: None,
+                };
+                let accepted = dispatch_claim(
+                    &dispatcher,
+                    dialect,
+                    2001,
+                    4_000_001,
+                    PeerPidfd::Open(pidfd_for(&child)),
+                    &execute,
+                );
+                assert!(
+                    accepted.get("error").is_none(),
+                    "{dialect:?} dropped the Open peer pidfd: {accepted}"
+                );
+                stop(&mut child);
+            }
+        }
+
+        #[test]
+        fn refused_unavailable_claim_keeps_quota_until_expiry_releases_it() {
+            for dialect in [Dialect::V2, Dialect::V1] {
+                let service = Arc::new(AuthorizationService::new(
+                    Arc::new(AllowEvaluator {
+                        calls: AtomicUsize::new(0),
+                    }),
+                    Arc::new(RecordingSink::default()),
+                ));
+                let dispatcher = authorized_dispatcher(Arc::clone(&service));
+                let mut child = spawn_sleeper();
+                let pid = child.id();
+                let peer = PeerCredentials::new(2002, 2002, pid);
+                let now = now_secs();
+                let decision = service.evaluate(peer, &shell_request(), now).unwrap();
+                accept_shell_claim(&dispatcher, dialect, 2002, pid, &decision);
+                let refused = dispatch_claim(
+                    &dispatcher,
+                    dialect,
+                    2002,
+                    pid,
+                    PeerPidfd::Unavailable,
+                    &DecisionClaim {
+                        decision_id: decision.decision_id.clone(),
+                        phase: ClaimPhase::ExecuteShell,
+                        run_id: None,
+                        execution: None,
+                    },
+                );
+                assert_eq!(
+                    refused
+                        .pointer("/error/code")
+                        .and_then(serde_json::Value::as_str),
+                    Some(error_code::UNAVAILABLE),
+                    "{dialect:?}: {refused}"
+                );
+
+                // Fill the per-UID decision capacity with unclaimed shell handoffs.
+                for _ in 1..128 {
+                    service.evaluate(peer, &shell_request(), now).unwrap();
+                }
+                assert!(matches!(
+                    service.evaluate(peer, &shell_request(), now),
+                    Err(AuthorizationError::ResourceExhausted)
+                ));
+
+                // Once every unclaimed handoff has expired, capacity is fully released.
+                service.reap_shell_receipts(decision.expires_at).unwrap();
+                for _ in 0..128 {
+                    service
+                        .evaluate(peer, &shell_request(), decision.expires_at)
+                        .unwrap_or_else(|error| {
+                            panic!("{dialect:?} leaked an unclaimed slot: {error}")
+                        });
+                }
+                stop(&mut child);
+            }
+        }
     }
 }

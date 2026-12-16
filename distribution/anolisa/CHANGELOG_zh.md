@@ -9,6 +9,55 @@
 
 ## [未发布]
 
+## [0.5.1] - 2026-12-09
+
+### 变更
+
+- 将组件目录更新到 AgentSight `0.18.0`、cosh-ng `0.31.0`、OS Skills `0.9.0`
+  和 SkillFS `0.6.1`。OS Skills `0.9.0` 同时为 OpenClaw 和 Hermes 适配器注册
+  `docker-admin`、`mysql-admin`、`redis-admin`、`install-tokenless` 和 `ktuner`
+  Skill ([#11667](https://github.com/agentic-os-org/ANOLISA/pull/11667))。
+
+### 修复
+
+- `anolisa list --installed` 现在保留已安装但版本或架构与保存记录不一致
+  （`drifted`）的 RPM 组件，不再静默省略
+  ([#11952](https://github.com/agentic-os-org/ANOLISA/pull/11952))。
+- 系统模式下，`anolisa doctor <component>` 将 ANOLISA 状态之外安装的 RPM 报告为
+  `observed` 且健康，与 `anolisa status` 的结果一致：不再提示 `install`，退出码为 0。
+  同名记录被隔离时保留 observed 生命周期，并改为报告 `component_quarantined` 错误、
+  给出 `repair` 和 `forget` 指引，退出码为 2
+  ([#11923](https://github.com/agentic-os-org/ANOLISA/pull/11923))。
+- 按名称处理被隔离的旧版记录：`anolisa forget <name>` 删除该名称下的所有记录；
+  `anolisa repair <name>` 对不再管理的记录类型指向 `forget`，而不是报告未安装；
+  `anolisa status <name>` 只提示该记录类型实际支持的退出方式
+  ([#11912](https://github.com/agentic-os-org/ANOLISA/pull/11912))。
+
+## [0.5.0] - 2026-12-06
+
+### 变更
+
+- 将组件目录更新到 Agent Memory `0.2.17`、AgentSight `0.17.1`、
+  cosh-ng `0.30.3`、OS Skills `0.8.1`、agent-sec-core `1.4.0`、
+  SkillFS `0.6.0`、Tokenless `0.9.8` 和 ws-ckpt `0.7.5`。
+
+### 移除
+
+- **破坏性变更：** 移除 `anolisa osbase` 和 `anolisa system` 命令及其子命令、
+  特权 helper 和内置 OS-base 清单。请更新调用这些命令的脚本。
+  包含旧版 `osbase` 记录的安装状态仍可读取。升级不会自动移除已安装的 helper 服务。
+  对于曾运行 `anolisa system setup` 的 Linux 主机，请按
+  [升级指南](../../docs/user-guide/zh/getting-started/installation.md#清理旧版-anolisa-system-helper)
+  清理旧版 helper 服务和可执行文件
+  ([#10677](https://github.com/agentic-os-org/ANOLISA/pull/10677))。
+
+### 修复
+
+- `anolisa telemetry upload` 在 ops 日志包含损坏行时继续处理后续记录。
+  跳过非 JSON 对象的记录，将上传偏移量推进到已丢弃记录之后，并重试未能读取的轮转文件。
+  诊断信息会报告丢弃的行数。仍构成有效 JSON 对象的记录中，无效 UTF-8 会被替换为 Unicode 替换字符
+  ([#10992](https://github.com/agentic-os-org/ANOLISA/pull/10992))。
+
 ## [0.4.3] - 2026-11-25
 
 ### 新增

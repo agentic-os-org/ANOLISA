@@ -3,10 +3,35 @@ import { addAbortListener } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { AwError } from "./transport.mjs";
 
+function checkReadiness(instance) {
+  if (instance.closed) throw new AwError("instance_closed");
+  const error = instance.lastError;
+  if (error && !(error instanceof AwError && error.unavailable)) throw error;
+}
+
+/** Report one attachment fault by code only; payloads and credentials stay private. */
+export function reportAttachmentFault(instance, error) {
+  const code = /^[A-Za-z0-9_.:-]{1,128}$/.test(error?.code ?? "") ? error.code : "attachment_failed";
+  if (instance.reportedFault === code) return;
+  instance.reportedFault = code;
+  process.stderr.write(`AW attachment degraded; cause=${code}\n`);
+}
+
+/**
+ * A side attachment keeps native work running on an AW fault; the caller then
+ * applies its unknown-policy restrictions. Only cancellation and closure
+ * propagate. Managed launches and installers use strict prepare() instead.
+ */
+export function degradesAttachment(instance, error) {
+  if (error?.name === "AbortError" || instance.closed) return false;
+  reportAttachmentFault(instance, error);
+  return true;
+}
+
 export class Admission {
   constructor(
     instance,
-    { events, timeoutMs = 5000, cwd, environment, deferAcknowledgement },
+    { events, timeoutMs = 5000, cwd, environment, deferAcknowledgement, toolPolicy },
   ) {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60000)
       throw new AwError("invalid_attach_timeout");
@@ -27,16 +52,69 @@ export class Admission {
     };
     this.controller = new AbortController();
     // Native Sources install these callbacks before the Task routes are available.
+    if (toolPolicy) {
+      const hooks = Object.entries(toolPolicy).flatMap(([event, modes]) =>
+        Object.entries(modes).map(([assurance, step_tools]) => ({
+          event, assurance, step_tools, step: assurance, budget_ms: 55000,
+          on_error: assurance === "best_effort" ? "report" :
+            event === "tool.after" ? "withhold_result" : "block",
+        })));
+      this.startupRoutes = { events: {}, hooks, explicit_hooks: true, nativeFallback: instance.options.availability === "native_fallback" };
+    }
     this.initial = {
       events: {},
-      hooks: this.options.events.map((event) => ({
+      hooks: [...(this.startupRoutes?.hooks ?? []), ...this.options.events.filter(
+        event => !this.startupRoutes || !event.startsWith("tool."),
+      ).map((event) => ({
         event,
         budget_ms: 55000 + timeoutMs,
-      })),
+      }))],
     };
   }
   get fallback() {
     return this.task?.fallback ?? false;
+  }
+  /** Only the current, acknowledged Task can authorize new attached work. */
+  get attached() {
+    return !this.controller.signal.aborted && Boolean(this.task?._activeScope());
+  }
+  /** An absent snapshot must be handled at the native protection boundary. */
+  async prepareAttached(signal) {
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    try {
+      // After the first bounded wait, let the controller recover in the
+      // background. Never change the snapshot of an already started Task.
+      if (!this.preparing && !this.skippedAttachment && this.instance.attachmentUnavailable &&
+          this.instance.state !== "ready" && !this.instance.confirming) {
+        checkReadiness(this.instance);
+        this.skippedAttachment = true;
+      }
+      if (this.skippedAttachment) return undefined;
+      await this.prepare(signal);
+    } catch (error) {
+      signal?.throwIfAborted();
+      this.controller.signal.throwIfAborted();
+      if (error instanceof AwError && error.unavailable ||
+          this.readinessTimeout && error === this.readinessTimeout) {
+        this.instance.attachmentUnavailable = true;
+        process.stderr.write("AW attachment unavailable for this task\n");
+        return undefined;
+      }
+      // Deployment errors stay distinct from transport loss: they keep
+      // lastError and stop reconnects, but do not refuse native work.
+      if (!degradesAttachment(this.instance, error)) throw error;
+      this.diagnostic = error;
+      return undefined;
+    }
+    signal?.throwIfAborted();
+    this.controller.signal.throwIfAborted();
+    const task = this.task;
+    if (this.attached || (task.acknowledgementDeferred && !task.fallback && !task.connectionError))
+      this.attachedRoutes = task.routes;
+    // Optional input admission can time out into a detached Task without throwing.
+    if (task.fallback) this.instance.attachmentUnavailable = true;
+    return this.attachedRoutes;
   }
   get routes() {
     return this.task?.routes ?? this.initial;
@@ -62,26 +140,22 @@ export class Admission {
   }
   async open() {
     const required = this.instance.options.availability === "required";
-    if (required || this.options.events.includes("input.submit")) {
+    if (required || (!this.startupRoutes && this.options.events.includes("input.submit"))) {
       const deadline = AbortSignal.timeout(this.options.timeoutMs);
       const bounded = AbortSignal.any([this.controller.signal, deadline]);
-      try {
-        while (this.instance.state !== "ready") {
-          if (this.instance.closed) throw new AwError("instance_closed");
-          const error = this.instance.lastError;
-          if (error && !error.unavailable) throw error;
+      while (this.instance.state !== "ready") {
+        checkReadiness(this.instance);
+        try {
           await delay(10, undefined, { signal: bounded });
-        }
-      } catch (error) {
-        // Optional input checks still wait for preparation; only their deadline
-        // may fall back. Explicit errors and cancellation retain precedence.
-        if (
-          required ||
-          error.name !== "AbortError" ||
-          !deadline.aborted ||
-          this.controller.signal.aborted
-        )
+        } catch (error) {
+          this.controller.signal.throwIfAborted();
+          if (!deadline.aborted || error.cause !== deadline.reason) throw error;
+          checkReadiness(this.instance);
+          if (!required) break;
+          // Preserve prepare()'s AbortError while identifying our own deadline.
+          this.readinessTimeout = error;
           throw error;
+        }
       }
     }
     this.controller.signal.throwIfAborted();
@@ -104,6 +178,11 @@ export class Admission {
   }
   cancel() {
     this.controller.abort();
+  }
+  /** Native work has its own outcome, including its own cancellation. */
+  async closeAttached() {
+    try { await this.close(); }
+    catch { process.stderr.write("AW attached task release failed\n"); }
   }
   close() {
     this.closing ??= (async () => {

@@ -1,6 +1,6 @@
 //! Offline SDK deployment compilation using existing Hook capability admission.
 
-use crate::admission::{AdapterCapabilities, AdmissionEngine, AdmissionError};
+use crate::admission::{AdapterCapabilities, AdmissionEngine, AdmissionError, PolicyCandidate};
 use aw_contracts::deployment::VERSION;
 pub use aw_contracts::deployment::{Availability, DeploymentDescriptor};
 use serde_json::json;
@@ -59,6 +59,20 @@ pub fn compile(
     )
 }
 
+/// Select offline deployment availability from the target's projected requirements.
+pub fn availability(
+    requirements: &[aw_config::requirements::HookRequirement<'_>],
+    requires_service: bool,
+) -> Availability {
+    let optional_only =
+        !requirements.is_empty() && requirements.iter().all(|event| event.best_effort_only());
+    if requirements.iter().any(|event| event.required) || (requires_service && !optional_only) {
+        Availability::Required
+    } else {
+        Availability::NativeFallback
+    }
+}
+
 /// Compiles deployment hints with explicit profile-declared [`CompileOptions`].
 ///
 /// # Errors
@@ -72,6 +86,40 @@ pub fn compile_with_options(
     options: CompileOptions,
 ) -> Result<DeploymentDescriptor, DescriptorError> {
     let candidate = AdmissionEngine::new()?.preflight(bytes, target, capabilities)?;
+    from_candidate(&candidate, availability, options, None)
+}
+
+/// Compiles configured SDK profiles for the endpoint already resolved by the launcher.
+///
+/// # Errors
+/// Returns compilation errors for invalid configuration, capability or endpoint.
+pub fn compile_for_endpoint(
+    bytes: &[u8],
+    target: &str,
+    capabilities: AdapterCapabilities,
+    availability: Availability,
+    endpoint: &Path,
+) -> Result<DeploymentDescriptor, DescriptorError> {
+    let candidate = AdmissionEngine::new()?.preflight(bytes, target, capabilities)?;
+    from_candidate(
+        &candidate,
+        availability,
+        CompileOptions::default(),
+        Some(endpoint),
+    )
+}
+
+/// Derive deployment hints from the same admission that supplies the SDK payload.
+///
+/// # Errors
+/// Rejects unavailable endpoints, conflicting availability or invalid hints.
+pub fn from_candidate(
+    candidate: &PolicyCandidate,
+    availability: Availability,
+    options: CompileOptions,
+    resolved_endpoint: Option<&Path>,
+) -> Result<DeploymentDescriptor, DescriptorError> {
+    let target = candidate.target();
     let config = candidate.configuration();
     let spec = &config.as_value()["spec"];
     let requirements =
@@ -88,8 +136,12 @@ pub fn compile_with_options(
     let endpoint = daemon["endpoint"]
         .as_str()
         .ok_or(DescriptorError::Endpoint)?;
-    let (_, endpoint) = aw_config::service_paths::resolve(Path::new(state), Path::new(endpoint))
-        .map_err(|_| DescriptorError::Endpoint)?;
+    let endpoint = aw_config::service_paths::resolve_semantic(
+        Path::new(state),
+        Path::new(endpoint),
+        resolved_endpoint,
+    )
+    .map_err(|_| DescriptorError::Endpoint)?;
     let profile = candidate.capabilities();
     let mut value = json!({
         "version": VERSION,
@@ -104,8 +156,16 @@ pub fn compile_with_options(
         "wait_for_input_submit": requirements.iter().any(|event| event.event == "input.submit"),
         "availability": availability,
     });
+    if let Some(policy) =
+        aw_config::requirements::startup_tool_policy(config.as_value(), &requirements)
+    {
+        value["tool_policy"] = policy;
+    }
     if aw_config::direct_model_transport(&spec["agents"][target]) {
         value["model_transport"] = serde_json::json!("direct");
+    }
+    if let Some(binding) = candidate.profiles().binding() {
+        value["instrumentation_profiles"] = json!(binding);
     }
     let hosts = aw_config::plaintext_http_hosts(&spec["agents"][target]);
     if !hosts.is_empty() {

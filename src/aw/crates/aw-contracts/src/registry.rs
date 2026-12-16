@@ -11,6 +11,14 @@ pub const SCHEMAS: &[(&str, &str)] = &[
         include_str!("../schemas/deployment-descriptor-v1alpha1.schema.json"),
     ),
     (
+        "approval-request-v1alpha1",
+        include_str!("../schemas/approval-request-v1alpha1.schema.json"),
+    ),
+    (
+        "approval-response-v1alpha1",
+        include_str!("../schemas/approval-response-v1alpha1.schema.json"),
+    ),
+    (
         "source-capability-v1alpha1",
         include_str!("../schemas/source-capability-v1alpha1.schema.json"),
     ),
@@ -212,14 +220,19 @@ impl Registry {
     /// Rejects unknown schema names, invalid metadata or a shape mismatch.
     /// Cross-record invariants require the methods in `validation` as well.
     pub fn validate(&self, name: &str, value: &Value) -> Result<(), Error> {
-        canonical::bytes(value)?;
+        self.validated_bytes(name, value).map(drop)
+    }
+
+    pub(crate) fn validated_bytes(&self, name: &str, value: &Value) -> Result<Vec<u8>, Error> {
+        let bytes = canonical::bytes(value)?;
         let validator = self
             .validators
             .get(name)
             .ok_or_else(|| Error::UnsupportedSchema(name.into()))?;
         validator
             .validate(value)
-            .map_err(|_| Error::SchemaMismatch(name.into()))
+            .map_err(|_| Error::SchemaMismatch(name.into()))?;
+        Ok(bytes)
     }
 
     /// Checks an acknowledgement against the existing common/v1 evidence shape.

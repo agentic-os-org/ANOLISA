@@ -12,6 +12,11 @@ fn trial_error_message(code: &str, zh: bool) -> Option<&'static str> {
         } else {
             "Available quota is insufficient. Your question is retained. Check OS Console or use /auth to switch model services.\nhttps://console.aliyun.com/alinux"
         }),
+        "Sysom.EntitlementUnavailable" => Some(if zh {
+            "账号资格暂时无法确认，已保留登录。请稍后主动重试，或用 /auth 切换模型服务；本次不要求重新登录。"
+        } else {
+            "Account eligibility cannot be confirmed; the login is retained. Retry later or use /auth to switch model services; this error does not require a new login."
+        }),
         "trial_cancelled" => Some(if zh {
             "已取消，问题已保留。"
         } else {

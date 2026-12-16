@@ -72,7 +72,7 @@ def main():
                 'execution': {'guarantee': 'native_hook', 'default_event_budget_ms': 8000},
                 'audit': {'enabled': True, 'payload': 'metadata_only'},
                 'agents': {'pi': {'adapter': 'pi', 'argv': [shutil.which('node'), str(root / 'skill-native.mjs')]}},
-                'providers': {'security': {'protocol': 'aw-provider/v1alpha1',
+                'providers': {'security': {'protocol': 'aw-provider/v1alpha2',
                     'transport': {'type': 'stdio', 'location': 'agent', 'argv': [str(args.sec_core_provider.resolve()),
                         '--cli', str(root / 'skill-scanner.py'), '--socket', str(root / 'scanner.sock')]},
                     'timeout_ms': 5000, 'max_output_bytes': 65536, 'config': {'version': 1, 'mode': 'block', 'skill': True,

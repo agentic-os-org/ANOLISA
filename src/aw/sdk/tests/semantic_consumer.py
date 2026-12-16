@@ -3,7 +3,9 @@
 import asyncio
 import os
 import sys
+from urllib.request import urlopen
 from aw_sdk import AwError, Instance
+from aw_sdk.sources import LanguageSource
 
 
 async def main() -> None:
@@ -12,6 +14,8 @@ async def main() -> None:
         "version": "aw-hook-source/v1",
         "entrypoint": "application",
         "events": {
+            "model.before_request": ["observe", "block"],
+            "compact.before": ["observe"],
             "session.start": ["observe"],
             "turn.stop": ["observe", "block"],
             "session.end": ["observe"],
@@ -40,6 +44,34 @@ async def main() -> None:
                         event, {**payload, **({"result": "done"} if event == "tool.after" else {})}
                     ) == {"decision": "continue", "coverage": "checked"}
             return
+        source = LanguageSource(instance)
+        async with source.session("restored") as session:
+            for epoch in ("first-open", "resumed"):
+                await session.session_start(session_epoch=epoch)
+                await session.compact_before(
+                    "manual", operation_id=epoch,
+                    context={"scope": "history", "messages": [{"text": "private-" + epoch}]},
+                )
+                await session.session_end("owner_closed", session_epoch=epoch)
+                try:
+                    await session.session_end("owner_closed", session_epoch=epoch)
+                except AwError as error:
+                    assert error.code in {"native_event_closed", "step_unknown_or_claimed"}, error
+                else:
+                    raise AssertionError("expected a terminal receipt for the repeated close")
+        async with source.session("model") as session:
+            for attempt, model in enumerate(("allowed", "fault", "denied", "allowed"), 1):
+                body = ('{"model": "' + model + '", "input": "测试"}').encode()
+                result = await session.before_model_request(
+                    request_id="logical", attempt=attempt, api="responses", model=model, body=body
+                )
+                assert result["coverage"] == "checked"
+                if result["decision"] == "continue":
+                    with urlopen(sys.argv[2], data=body, timeout=3) as response:
+                        assert response.status == 204
+                else:
+                    assert result["decision"] == "block"
+        await source.close()
         async with await instance.task() as task:
             assert await task.emit("session.start", {"session_id": "session"}) == {
                 "decision": "continue", "coverage": "checked",

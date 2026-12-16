@@ -143,7 +143,7 @@ fn verify_metadata(metadata: &fs::Metadata, path: &Path) -> Result<(), String> {
 }
 
 /// Reads the current document without treating an unreadable file as empty.
-pub(super) fn read_existing(path: &Path) -> Result<String, String> {
+pub(crate) fn read_existing(path: &Path) -> Result<String, String> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -195,6 +195,7 @@ pub(crate) fn replace(dir: &Path, path: &Path, content: &str, guard: bool) -> Re
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
 
@@ -271,4 +272,5 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
     }
+}
 }

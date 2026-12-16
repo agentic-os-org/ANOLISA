@@ -438,25 +438,25 @@ fn relay_native_passthrough(
         PromptLineSoftNewline::Stripped(stripped) => stripped.as_slice(),
         _ => bytes,
     };
+    let at_prompt = relay.main_prompt_gate.is_at_prompt();
+    let classifier = relay.input_classifier;
     let private_history = history_private_submission(
-        relay
-            .input_classifier
-            .bash_readline_history_privacy_enabled(),
+        classifier.bash_readline_history_privacy_enabled(),
         relay.native_line_state,
         relay.line_submits,
-        relay.main_prompt_gate.is_at_prompt(),
+        at_prompt,
         bytes,
     );
     let guard_submission = bash_submission_needs_guard(
-        relay.input_classifier.bash_pressure_guard_enabled(),
-        relay.main_prompt_gate.is_at_prompt(),
-        relay.input_classifier,
+        classifier.bash_pressure_guard_enabled(),
+        at_prompt,
+        classifier,
         relay.native_line_state,
         relay.line_submits,
         bytes,
     ) || bash_submission_has_leading_whitespace(
-        relay.input_classifier.bash_slash_submission_guard_enabled(),
-        relay.main_prompt_gate.is_at_prompt(),
+        classifier.bash_slash_submission_guard_enabled(),
+        at_prompt,
         relay.native_line_state,
         relay.line_submits,
         bytes,
@@ -477,7 +477,7 @@ fn relay_native_passthrough(
         private_history
             .as_ref()
             .is_some_and(|submission| submission.recoverable),
-        relay.input_classifier,
+        classifier,
         relay.line_submits,
         pty_bytes,
     );
@@ -551,7 +551,6 @@ fn flush_candidate_line_to_shell(
         ShellBatchOwnership::ReadlineSafe,
     )
 }
-
 #[derive(Clone, Copy)]
 pub(super) enum ShellBatchOwnership {
     Opaque,
@@ -574,9 +573,10 @@ fn submit_line_bytes_to_shell(
     bytes.extend_from_slice(&remainder);
     let _ = relay.input_events.send(RawInputEvent::CandidateClearLine);
     let readline_safe = matches!(ownership, ShellBatchOwnership::ReadlineSafe);
+    let at_prompt = relay.main_prompt_gate.is_at_prompt();
     let guard_submission = bash_submission_needs_guard(
         relay.input_classifier.bash_pressure_guard_enabled(),
-        relay.main_prompt_gate.is_at_prompt(),
+        at_prompt,
         relay.input_classifier,
         relay.native_line_state,
         relay.line_submits,
@@ -584,7 +584,7 @@ fn submit_line_bytes_to_shell(
     ) || readline_safe
         && bash_submission_has_leading_whitespace(
             relay.input_classifier.bash_slash_submission_guard_enabled(),
-            relay.main_prompt_gate.is_at_prompt(),
+            at_prompt,
             relay.native_line_state,
             relay.line_submits,
             &bytes,

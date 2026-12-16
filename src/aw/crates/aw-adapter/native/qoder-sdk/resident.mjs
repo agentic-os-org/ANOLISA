@@ -22,7 +22,7 @@ const stopped = () => ({ continue: false, stopReason: "AW required Hook failed" 
 export function validateHooks(config) {
   if (!Array.isArray(config.hooks)) throw new Error("Missing AW hooks");
   for (const hook of config.hooks)
-    if (!hook || typeof hook !== "object" || !["session.start", "input.submit", "tool.before", "tool.after", "security.violation", "session.end"].includes(hook.event) ||
+    if (!hook || typeof hook !== "object" || !["compact.before", "session.start", "input.submit", "tool.before", "tool.after", "security.violation", "session.end"].includes(hook.event) ||
         typeof hook.step !== "string" || !hook.step ||
         !(["block", "report"].includes(hook.on_error) ||
           (config.resident && hook.event === "tool.after" && hook.on_error === "withhold_result")) ||
@@ -216,7 +216,8 @@ export class Resident {
       }
       // The Worker authorizes the logical input before this callback. Publishing
       // a wrapper in PreTool would hide command-specific native deny rules.
-      const result = await options.canUseTool(args[0], structuredClone(ticket.entry.input), args[2]);
+      const logical = structuredClone(ticket.entry.input);
+      const result = await options.canUseTool(args[0], logical, args[2]);
       checkExecutionCleanup();
       await this.scope.validate();
       this.identities.check(ticket.entry, true);
@@ -225,8 +226,15 @@ export class Resident {
         await this.nativeCommands?.denied(ticket.entry);
         return result;
       }
-      if (this.nativeCommands && ticket.entry.name === "Bash" && result.behavior === "allow")
+      if (this.nativeCommands && ticket.entry.name === "Bash" && result.behavior === "allow") {
+        if (!isDeepStrictEqual(logical, ticket.entry.input) ||
+            !isDeepStrictEqual(args[1], ticket.entry.input) ||
+            (result.updatedInput !== undefined && !isDeepStrictEqual(result.updatedInput, ticket.entry.input))) {
+          await this.nativeCommands.denied(ticket.entry);
+          return { behavior: "deny", message: "AW native permission arguments changed" };
+        }
         return { ...result, updatedInput: await this.nativeCommands.approved(ticket.entry, args[2].signal) };
+      }
       return ticket.entry.nativeInput && result.behavior === "allow" ?
         { ...result, updatedInput: structuredClone(nativeInput) } : result;
     }, this.identities.dispatch.getStore()?.entry).catch(error => {

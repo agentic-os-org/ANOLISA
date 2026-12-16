@@ -39,6 +39,7 @@ enum CoreAuditSink {
     CaptureExcept {
         events: Vec<AuditEventV1>,
         failing: KnownAuditEventType,
+        successful_matches: usize,
     },
 }
 
@@ -93,6 +94,14 @@ impl CoreAuditRecorder {
                 (settings, true)
             }
         };
+        Self::initialize_recorder(session_id, settings, config_failed)
+    }
+
+    pub(crate) fn initialize_with_settings(session_id: &str, settings: AuditSettings) -> Self {
+        Self::initialize_recorder(session_id, settings, false)
+    }
+
+    fn initialize_recorder(session_id: &str, settings: AuditSettings, config_failed: bool) -> Self {
         let state = AuditOperationalState::new(settings.clone());
         let (root, sink) = if config_failed {
             (None, CoreAuditSink::Unavailable)
@@ -400,8 +409,12 @@ impl CoreAuditRecorder {
                 false,
             ),
             #[cfg(test)]
-            CoreAuditSink::CaptureExcept { events, failing } => {
-                if event_type == *failing {
+            CoreAuditSink::CaptureExcept {
+                events,
+                failing,
+                successful_matches,
+            } => {
+                if event_type == *failing && *successful_matches == 0 {
                     (
                         Err(cosh_types::error::CoshError::new(
                             cosh_types::error::ErrorCode::AuditUnavailable,
@@ -411,6 +424,9 @@ impl CoreAuditRecorder {
                         false,
                     )
                 } else {
+                    if event_type == *failing {
+                        *successful_matches -= 1;
+                    }
                     events.push(event);
                     (Ok(()), true)
                 }
@@ -600,6 +616,16 @@ impl CoreAuditRecorder {
     /// record cannot be persisted — without aborting the run at an earlier one.
     #[cfg(test)]
     pub(crate) fn test_capture_except(session_id: &str, failing: KnownAuditEventType) -> Self {
+        Self::test_capture_except_after(session_id, failing, 0)
+    }
+
+    /// Fail a selected boundary after earlier occurrences reached storage.
+    #[cfg(test)]
+    pub(crate) fn test_capture_except_after(
+        session_id: &str,
+        failing: KnownAuditEventType,
+        successful_matches: usize,
+    ) -> Self {
         let settings = AuditSettings {
             mode: AuditMode::Required,
             ..AuditSettings::default()
@@ -608,6 +634,7 @@ impl CoreAuditRecorder {
             sink: CoreAuditSink::CaptureExcept {
                 events: Vec::new(),
                 failing,
+                successful_matches,
             },
             state: AuditOperationalState::new(settings.clone()),
             settings,

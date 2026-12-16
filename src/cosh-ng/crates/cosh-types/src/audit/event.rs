@@ -21,6 +21,9 @@ pub const MAX_AUDIT_RECORD_BYTES: usize = 64 * 1024;
 /// Maximum bytes retained for an unknown event payload.
 pub const MAX_UNKNOWN_DATA_BYTES: usize = 4096;
 
+pub(super) const MAX_EVENT_TYPE_BYTES: usize = 96;
+pub(super) const MAX_COMPONENT_NAME_BYTES: usize = 64;
+
 // =====================================================================
 // Action — structured input to the PDP.
 // =====================================================================
@@ -322,7 +325,7 @@ impl AuditComponentName {
             "cosh-core" => Ok(Self::CoshCore),
             "cosh-shell" => Ok(Self::CoshShell),
             other => {
-                validate_token("component.name", other, 64)?;
+                validate_token("component.name", other, MAX_COMPONENT_NAME_BYTES)?;
                 Ok(Self::Other(other.to_string()))
             }
         }
@@ -628,7 +631,7 @@ impl AuditEventType {
         if let Some(known) = KnownAuditEventType::parse(value) {
             return Ok(Self::Known(known));
         }
-        validate_token("event_type", value, 96)?;
+        validate_token("event_type", value, MAX_EVENT_TYPE_BYTES)?;
         Ok(Self::Unknown(value.to_string()))
     }
 

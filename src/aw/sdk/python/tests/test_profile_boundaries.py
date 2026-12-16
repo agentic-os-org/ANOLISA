@@ -5,9 +5,10 @@ import gc
 import threading
 import weakref
 from contextvars import ContextVar
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from aw_sdk import AwError
+from aw_sdk._profile_process import _AsyncScopeStream, _SyncScopeStream
 from aw_sdk.profile_source import ProfileSource
 from test_profile_eval import capability, document
 from test_profile_source import CONTINUE, ProfileFixture, tool_target
@@ -301,10 +302,21 @@ class ProfileBoundaryTests(ProfileFixture):
             [spec, tool_target("cleanup", call="sync")],
             AsyncMock(return_value=CONTINUE),
         )
-        async with profile.request() as session:
-            chunks = self.module.stream()
-            self.assertEqual(await asyncio.to_thread(next, chunks), "item")
-            await asyncio.get_running_loop().shutdown_default_executor()
+        # The worker could release the lock before the waiting caller wakes up.
+        locked_at_drain = []
+        check_drained = profile._check_drained
+
+        def observe_drain(request):
+            if request.ended and not request.sync_streams:
+                locked_at_drain.append(chunks.owner.lock.locked())
+            check_drained(request)
+
+        with patch.object(profile, "_check_drained", observe_drain):
+            async with profile.request() as session:
+                chunks = self.module.stream()
+                self.assertEqual(await asyncio.to_thread(next, chunks), "item")
+                await asyncio.get_running_loop().shutdown_default_executor()
+        self.assertEqual(locked_at_drain, [False])
         chunks.close()
         self.assertEqual(closed, [False])
         self.assertTrue(session.task.closed)
@@ -676,3 +688,12 @@ class ProfileBoundaryTests(ProfileFixture):
             with self.assertRaisesRegex(AwError, "source_target_call_shape_mismatch"):
                 await asyncio.to_thread(self.module.run, {})
         self.assertEqual(closed, [True])
+
+    async def test_close_unopened_cooperative_streams(self) -> None:
+        source, call = Mock(stopping=True), Mock(side_effect=AssertionError)
+        sync_stream = _SyncScopeStream(source, call, (), {})
+        async_stream = _AsyncScopeStream(source, call, (), {})
+        sync_stream.close()
+        await async_stream.aclose()
+        self.assertIsNone(next(sync_stream, None))
+        self.assertIsNone(await async_stream.athrow(RuntimeError("closed")))

@@ -87,7 +87,7 @@ pub fn pick_strategy(kind: MountStrategyKind) -> Result<PickedStrategy> {
             ))),
         },
 
-        MountStrategyKind::Auto => match linux_userns::LinuxUserNsMount::enter() {
+        MountStrategyKind::Auto => match linux_userns::LinuxUserNsMount::enter_auto() {
             Ok(s) => Ok(PickedStrategy {
                 strategy: Box::new(s),
                 entered_userns: true,

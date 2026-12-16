@@ -17,14 +17,79 @@ pub(super) fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<HookOutp
         &["--adapter", "--binding", "--event", "--step", "--on-error"],
         false,
     )?;
-    let binding = bridge::binding(args.required("--binding")?)?;
+    let event = args.required("--event")?;
+    let path = args.required("--binding")?;
+    let binding = if event == "compact.before" {
+        HookBinding::read(path)?
+    } else {
+        bridge::binding(path)?
+    };
     if binding.adapter != args.required("--adapter")? {
         return Err("stable callback adapter mismatch".into());
     }
-    let event = args.required("--event")?;
+    if event == "compact.before" {
+        let deadline = super::hook::deadline(args, &binding)?;
+        observe_compaction(adapter, binding, deadline)?;
+        return Ok(adapter.reply(false));
+    }
     let transport_deadline = Instant::now() + Duration::from_secs(59);
-    let input = super::hook::read_input(transport_deadline)?;
+    let input = if binding.adapter == "hermes" && event == "tool.after" {
+        super::hook::read_limited_input(transport_deadline, 4 * aw_provider::MAX_MESSAGE_BYTES)?
+    } else {
+        super::hook::read_input(transport_deadline)?
+    };
     invoke_bound(adapter, binding, event, input, transport_deadline)
+}
+
+fn observe_compaction(
+    adapter: &dyn Adapter,
+    binding: HookBinding,
+    deadline: Instant,
+) -> Result<()> {
+    let input = super::hook::read_input(deadline)?;
+    let native = aw_adapter::callback::pre_compact(&input)?;
+    let normalized = adapter.normalize(&binding.native_context(), "compact.before", &native)?;
+    let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
+    let handle: EventHandle = serde_json::from_value(client.call(
+        Operation::OpenHookEvent {
+            instance_id: binding.binding.instance_id,
+            event: normalized,
+            native_input: serde_json::to_vec(&native)?,
+        },
+        deadline,
+    )?)?;
+    // The admitted order and deadline cover the whole native callback.
+    // Observation never adopts Provider output into native compaction.
+    for step in handle.steps {
+        match client.call(
+            Operation::InvokeStep {
+                event_id: handle.event_id.clone(),
+                instance_id: handle.instance_id.clone(),
+                step_id: step,
+                native_environment: None,
+            },
+            deadline,
+        ) {
+            Ok(output) => {
+                if output["status"] == "error" {
+                    eprintln!("AW compaction observer failed. See the instance audit.");
+                }
+            }
+            Err(error) => {
+                if let Err(close) = client.call(
+                    Operation::CloseEvent {
+                        event_id: handle.event_id,
+                        instance_id: handle.instance_id,
+                    },
+                    Instant::now() + super::hook::TRANSPORT_ALLOWANCE,
+                ) {
+                    eprintln!("AW compaction observation cleanup failed: {close}");
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn invoke_bound(
@@ -39,7 +104,14 @@ pub(super) fn invoke_bound(
     let normalized = adapter.normalize(&context, event, &raw)?;
     let client = Client::from_identity(&binding.socket, binding.binding.identity.clone());
     let id = &binding.binding.instance_id;
-    let key = if event == "input.submit" {
+    let session_hook =
+        binding.adapter == "qoder" && matches!(event, "session.start" | "session.end");
+    let key = if session_hook {
+        aw_adapter::reload::session_hook_key(
+            event,
+            normalized["session_id"].as_str().ok_or("missing session")?,
+        )?
+    } else if event == "input.submit" {
         normalized["session_id"]
             .as_str()
             .ok_or("missing session")?
@@ -67,7 +139,19 @@ pub(super) fn invoke_bound(
         )?;
         Ok(())
     };
-    if binding.adapter == "qoder" && event == "tool.before" {
+    let session_lease = |finish| {
+        client.call(
+            Operation::SessionHook {
+                instance_id: id.clone(),
+                key: key.clone(),
+                finish,
+            },
+            transport_deadline,
+        )
+    };
+    if session_hook {
+        session_lease(false)?;
+    } else if binding.adapter == "qoder" && event == "tool.before" {
         lifecycle(LifecyclePhase::ToolStart)?;
     }
     let result = (|| {
@@ -79,6 +163,26 @@ pub(super) fn invoke_bound(
             transport_deadline,
         )?;
         let plan: Plan = serde_json::from_value(route["plan"].clone())?;
+        let selected = |step: &Step| {
+            step.result_policy.as_ref().is_none_or(|policy| {
+                policy.selects(
+                    &binding.adapter,
+                    raw["tool_name"].as_str().unwrap_or_default(),
+                )
+            })
+        };
+        if event == "tool.after"
+            && !plan.observe
+            && input.len() > aw_provider::MAX_MESSAGE_BYTES
+            && !plan.groups.is_empty()
+            && !plan.groups.iter().flatten().any(selected)
+        {
+            return Ok(adapter.reply(false));
+        }
+        // The startup owner delivers each boundary once and releases on SessionEnd.
+        if session_hook && plan.groups.is_empty() {
+            return Ok(adapter.reply(false));
+        }
         let deadline =
             transport_deadline.min(Instant::now() + Duration::from_millis(plan.budget_ms + 2000));
         let (normalized, native, input) = aw_adapter::callback::normalize(
@@ -135,6 +239,7 @@ pub(super) fn invoke_bound(
             }
             return native_reply(&binding.adapter, event, output, plan.skill_check.as_deref());
         }
+        let has_projection = normalized["tool"].get("result_projection").is_some();
         let handle: EventHandle = serde_json::from_value(client.call(
             Operation::OpenHookEvent {
                 instance_id: id.clone(),
@@ -159,6 +264,7 @@ pub(super) fn invoke_bound(
                                 &handle,
                                 event,
                                 step,
+                                has_projection,
                                 &native,
                                 deadline,
                             );
@@ -170,7 +276,14 @@ pub(super) fn invoke_bound(
                                     let mut output = adapter.reply(block);
                                     if binding.adapter == "hermes"
                                         && event == "tool.after"
-                                        && step.on_error == "withhold_result"
+                                        && selected(step)
+                                        && (step.on_error == "withhold_result"
+                                            || step
+                                                .result_policy
+                                                .as_ref()
+                                                .map_or(plan.replacement, |p| {
+                                                    p.replaces_result && !p.best_effort
+                                                }))
                                     {
                                         output.stdout = br#"{"aw_withheld":true}"#.to_vec();
                                     }
@@ -255,6 +368,13 @@ pub(super) fn invoke_bound(
             Instant::now() + Duration::from_secs(2),
         )?;
     }
+    if session_hook {
+        session_lease(true)?;
+        return Ok(result.unwrap_or_else(|error| {
+            eprintln!("AW session observation failed: {error}");
+            adapter.reply(false)
+        }));
+    }
     let denied = result.as_ref().is_ok_and(aw_adapter::reload::denied);
     if binding.adapter == "qoder"
         && (event == "tool.after" || (event == "tool.before" && (denied || result.is_err())))
@@ -272,6 +392,7 @@ fn step_output(
     handle: &EventHandle,
     event: &str,
     step: &Step,
+    has_projection: bool,
     native: &Value,
     deadline: Instant,
 ) -> Result<HookOutput> {
@@ -284,15 +405,38 @@ fn step_output(
         },
         deadline,
     )?;
-    let output = aw_adapter::callback::response(
+    let replaces = step
+        .result_policy
+        .as_ref()
+        .is_some_and(|p| p.replaces_result);
+    let checked = value["kind"] == "provider"
+        && (value["status"] == "ok"
+            || (value["assurance"] == "best_effort" && value["failure_action"] == "report"))
+        && has_projection;
+    let mut output = aw_adapter::callback::StepDelivery {
+        on_error: &step.on_error,
+        replaces_result: replaces,
+        has_projection,
+        report_observer: false,
+    }
+    .reply(
         adapter,
-        event,
-        &step.on_error,
-        value,
         adapter_id,
+        event,
         native,
+        value,
         &mut std::io::stderr(),
     )?;
+    if adapter_id == "qwenpaw" && event == "tool.after" {
+        // Only the replacement Provider can release a held result. A successful
+        // no-op must be distinguishable from a skipped or unavailable callback.
+        if !replaces {
+            output.stdout.clear();
+        } else if checked && output.stdout.is_empty() {
+            output.stdout =
+                serde_json::to_vec(&serde_json::json!({"aw_replacement":native["tool_response"]}))?;
+        }
+    }
     Ok(aw_adapter::reload::adopt_step(
         adapter_id,
         event,

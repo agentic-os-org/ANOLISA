@@ -59,6 +59,7 @@ class ResidentBridge(Bridge):
         self.scope = Scope(self.config) if scope is None else scope
         self.scope.on_failure = self.scope_failed
         self.failure: str | None = None
+        self.approvals = None
         self.mcp_names: set[str] = set()
         self.mcp_servers: set[str] = set()
         self.invocations = Invocations(self)
@@ -72,12 +73,18 @@ class ResidentBridge(Bridge):
             self.request_stop()
 
     async def _transport(self, hook: dict[str, Any], payload: dict[str, Any]) -> tuple[int, bytes]:
+        if self.approvals and hook["event"] == "tool.before" and not self.approvals.current_directory():
+            return 2, b'"The Bash working directory changed"'
         return await self.scope.invoke(hook, payload)
 
     def failure_reply(self, event: str, hook: dict[str, Any]) -> dict[str, Any]:
-        if event == "tool.before" and hook and not self.failure and not self.scope.failed:
-            # An unconfirmed decision cannot authorize a side effect.
-            return _deny("AW could not confirm this tool check")
+        if event == "tool.before" and hook:
+            # Attached SDK scopes already return verified denials through _invoke.
+            # Propagate an unconfirmed reply to callback's stop path before retirement.
+            if not isinstance(self.scope, Scope):
+                raise CallbackFailure("unconfirmed_native_response")
+            if not self.failure and not self.scope.failed:
+                return _deny("AW could not confirm this tool check")
         if event == "tool.after" and hook.get("on_error") == "report" and not self.failure and not self.scope.failed:
             return {}
         self.failure = "AW managed task stopped after a callback failure"
@@ -112,7 +119,14 @@ class ResidentBridge(Bridge):
             entry = self.invocations.claim(
                 tool_use_id, payload["tool_name"], payload["tool_input"], phase
             )
+            if phase == "before" and self.approvals:
+                if not self.approvals.bind(entry, payload):
+                    await self.invocations.finish(entry)
+                    return _deny("AW could not bind the Bash arguments and current directory")
+                payload = {**payload, "raw_input_json": entry.raw_input_json}
             reply = await super().callback(payload, tool_use_id, context)
+            if phase == "before" and self.approvals and not self.approvals.current_directory():
+                reply = _deny("The approved Bash directory changed")
             denied = reply.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
             if phase == "after" or denied:
                 await self.invocations.finish(entry)
@@ -152,6 +166,30 @@ class ResidentBridge(Bridge):
             raise
 
 
+class DetachedClient(ClaudeSDKClient):
+    """Run a native conversation for an optional policy until this client disconnects."""
+
+    def __init__(self, options: ClaudeAgentOptions, check_open: Callable[[], None]) -> None:
+        from .aw_mcp import native_servers
+
+        servers = native_servers(options.mcp_servers)
+        super().__init__(options=options if servers is options.mcp_servers else replace(options, mcp_servers=servers))
+        self._aw_check_open = check_open
+        self._aw_opening = False
+
+    @property
+    def _aw_live(self) -> bool:
+        return self._aw_opening or self._query is not None
+
+    async def connect(self, prompt: str | AsyncIterable[dict[str, Any]] | None = None) -> None:
+        self._aw_check_open()
+        self._aw_opening = True
+        try:
+            await super().connect(prompt)
+        finally:
+            self._aw_opening = False
+
+
 class ManagedClient(ClaudeSDKClient):
     """A public SDK client retains its conversation across drained executions."""
 
@@ -188,6 +226,12 @@ class ManagedClient(ClaudeSDKClient):
         self._aw_bridge.invocations.direct = mode == "direct"
         self._aw_bridge.stop = self._aw_stop_native
         self._aw_cwd = str(Path(options.cwd or os.getcwd()).resolve())
+        if self._aw_cooperative and getattr(self._aw_bridge.scope, "interactive", False):
+            from .aw_approvals import BashApprovals
+
+            if mode != "relay":
+                raise ValueError("Claude approvals require the resident Messages relay")
+            self._aw_bridge.approvals = BashApprovals(self._aw_bridge, self._aw_cwd)
         self._aw_environment = {**os.environ, **options.env}
         self._aw_state = "new"
         self._aw_task_started = False
@@ -217,6 +261,10 @@ class ManagedClient(ClaudeSDKClient):
         ):
             raise ValueError("AW resident policy handoff is malformed")
         self._aw_bridge.set_routes(snapshot["hooks"])
+        if approvals := self._aw_bridge.approvals:
+            before = [hook for hook in snapshot["hooks"] if hook["event"] == "tool.before"]
+            timeout_ms = snapshot["events"].get("tool.before", {}).get("approval_timeout_ms", 0)
+            approvals.wait_seconds = len(before) * (timeout_ms / 1000 + 3)
         self._aw_compose(self._aw_options)
         return True
 
@@ -229,7 +277,13 @@ class ManagedClient(ClaudeSDKClient):
         self._aw_observe_sessions = any(
             hook["event"] in {"session.start", "session.end"} for hook in self._aw_bridge.config["hooks"]
         )
+        approvals = self._aw_bridge.approvals
+        if approvals:
+            approvals.validate_options(options)
         composed = self._aw_bridge.options(options)
+        if approvals:
+            composed.env = {**composed.env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+            composed.can_use_tool = approvals.compose(composed.can_use_tool)
         # Track caller hooks as well as AW hooks: SDK cancellation removes its
         # in-flight index before a callback's asynchronous finally has drained.
         for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
@@ -268,7 +322,9 @@ class ManagedClient(ClaudeSDKClient):
 
         composed.hooks = {
             event: [
-                replace(matcher, hooks=[tracked(callback, event) for callback in matcher.hooks])
+                replace(matcher, hooks=[tracked(callback, event) for callback in matcher.hooks],
+                        timeout=(matcher.timeout or 60) + approvals.wait_seconds
+                        if approvals and event == "PreToolUse" else matcher.timeout)
                 for matcher in matchers
             ]
             for event, matchers in composed.hooks.items()

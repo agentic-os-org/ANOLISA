@@ -356,6 +356,53 @@ fn unrecognized_result_preserves_gap_and_no_success_fact() {
 }
 
 #[test]
+fn oversized_observation_preserves_identity_checks_and_later_facts() {
+    let fixture = Fixture::new("qoder-sdk");
+    let (mut event, _) = fixture.callback(false, "large");
+    let input = json!({"command":"x".repeat(600_000)});
+    event["tool"]["input"] = input.clone();
+    event["native"]["tool_input"] = input;
+    let native = serde_json::to_vec(&event["native"]).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            fixture
+                .runtime
+                .observe_hook(&fixture.id, event.clone(), native.clone(), deadline())
+                .unwrap(),
+            json!({"observed":false,"reason":"observation_input_limit"})
+        );
+    }
+    let audit = fs::read_dir(fixture.root.path().join("audit"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert_eq!(audit.matches("aw.observation_input_limit").count(), 1);
+    assert!(!audit.contains(&"x".repeat(100)));
+    event["tool"]["call_id"] = json!("different");
+    assert!(matches!(
+        fixture.runtime.observe_hook(&fixture.id, event, native, deadline()),
+        Err(crate::Error::Rejected(code)) if code == "native_identity_unverified"
+    ));
+    assert!(fixture.records().is_empty());
+    let (event, native) = fixture.callback(false, "next");
+    assert_eq!(
+        fixture
+            .runtime
+            .observe_hook(&fixture.id, event, native, deadline())
+            .unwrap()["observed"],
+        true
+    );
+    assert_eq!(
+        fixture
+            .records()
+            .iter()
+            .filter(|r| r["kind"] == "ExecutionEvent")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn unmanaged_callback_limit_records_one_gap_without_growing_claims() {
     let fixture = Fixture::new("qwenpaw");
     for sequence in 0..256 {
@@ -367,8 +414,12 @@ fn unmanaged_callback_limit_records_one_gap_without_growing_claims() {
     }
     for call in ["over-one", "over-two"] {
         let (event, native) = fixture.callback(false, call);
-        assert!(
-            matches!(fixture.runtime.observe_hook(&fixture.id,event,native,deadline()),Err(crate::Error::Rejected(code)) if code=="observation_callback_limit")
+        assert_eq!(
+            fixture
+                .runtime
+                .observe_hook(&fixture.id, event, native, deadline())
+                .unwrap(),
+            json!({"observed":false,"reason":"observation_callback_limit"})
         );
     }
     let text = fs::read_dir(fixture.root.path().join("audit"))

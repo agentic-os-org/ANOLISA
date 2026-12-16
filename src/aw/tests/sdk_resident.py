@@ -180,7 +180,7 @@ def main():
         if not args.scenario.startswith("recovery-"):
             document["spec"]["agents"]["claude"]["argv"][-1] = str(fixture / ("long_claude.py" if args.scenario == "long" else "mcp.py"))
         document["spec"]["providers"]["tokenless"] = {
-            "protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+            "protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
             "argv": [str(args.tokenless_provider.resolve()), "--cli", str(args.tokenless.resolve()) if args.scenario != "mcp-failure" else "/bin/false", "--data-dir", str(state_parent / "tokenless")]},
             "timeout_ms": 2000, "max_output_bytes": 1048576, "config": {"version": 1}}
         for event, operation, effects in (("tool.before", "pre_tool", ["block"]), ("tool.after", "post_tool", ["replace_result"])):
@@ -193,7 +193,7 @@ def main():
             "effects": ["replace_result"], "on_error": "report",
         }])
         document["spec"]["providers"]["tokenless"] = {
-            "protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+            "protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                 "argv": [sys.executable, str(fixture / "report_provider.py"),
                          str(args.tokenless_provider.resolve()), str(args.tokenless.resolve()),
                          str(state_parent / "tokenless")]},

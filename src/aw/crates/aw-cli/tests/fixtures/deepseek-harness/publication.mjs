@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { installTools } from "../../../../aw-adapter/native/deepseek-harness/hooks.mjs";
 
-async function runtime(Context, ToolRuntime, defineTool) {
+async function runtime(Context, ToolRuntime, defineTool, name = "bash", options = {}) {
   const ctx = new Context();
   ctx.provide("systemPrompt", { tools() {} });
   await ctx.plugin(ToolRuntime);
@@ -10,16 +10,17 @@ async function runtime(Context, ToolRuntime, defineTool) {
   const observed = [];
   ctx.on("tools/result", (_exec, result) => { observed.push(result); });
   ctx.tools.register(defineTool({
-    name: "bash", description: "Publication probe", parameters: {},
+    name, description: "Publication probe", parameters: {},
     output: { schema: { type: "string" }, render: (_args, value) => [{ type: "text", text: value }] },
     execute() { calls++; return "ok"; },
+    ...options,
   }));
   return {
     ctx,
     async execute(signal = AbortSignal.timeout(5000)) {
       const count = observed.length;
       const result = await ctx.tools.execute({
-        name: "bash", agent: { id: "session" }, callId: "call", arguments: {}, signal,
+        name, agent: { id: "session" }, callId: "call", arguments: {}, signal,
       });
       assert.equal(observed.length, count + 1);
       assert.equal(observed[count], result);
@@ -30,6 +31,10 @@ async function runtime(Context, ToolRuntime, defineTool) {
 }
 
 export async function verifyPublication(Context, ToolRuntime, defineTool) {
+  for (const cooperative of [false, true]) {
+    await verifyCancellation(Context, ToolRuntime, defineTool, cooperative);
+    await verifyReplacement(Context, ToolRuntime, defineTool, cooperative);
+  }
   const first = await runtime(Context, ToolRuntime, defineTool);
   const second = await runtime(Context, ToolRuntime, defineTool);
   function install(target, on_error, invoke) {
@@ -95,5 +100,131 @@ export async function verifyPublication(Context, ToolRuntime, defineTool) {
     assert.equal((await second.execute()).value, "ok");
   } finally {
     await Promise.all([first.ctx.fiber.dispose(), second.ctx.fiber.dispose()]);
+  }
+}
+
+async function verifyReplacement(Context, ToolRuntime, defineTool, cooperative) {
+  let mode = "throw";
+  const target = await runtime(Context, ToolRuntime, defineTool, "probe", {
+    finalizeContent() {
+      if (mode === "finalizer") throw Error("unchecked finalizer");
+      if (mode === "append") return [{ type: "text", text: "unchecked append" }];
+    },
+  });
+  const seen = [];
+  const caller = new AbortController();
+  const policy = {
+    replacement_step: "mask",
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", replace_result: true,
+      step_tools: ["probe"] }],
+    invoke(_hook, payload) {
+      seen.push(payload.tool_response.content[0].text);
+      if (mode === "cancel") caller.abort();
+      if (["value", "block", "append", "cancel"].includes(mode)) throw Error("check failed");
+      return {};
+    },
+  };
+  let current = policy;
+  const attach = () => installTools(target.ctx, () => current, { cooperative, resultGate: true });
+  let dispose = attach();
+  target.ctx.on("tools/post-execute", async (_exec, _result, next) => {
+    if (mode === "detach") {
+      dispose();
+      current = { ...policy, hooks: [{ ...policy.hooks[0], step_tools: ["other"] }] };
+      dispose = attach();
+    }
+    if (mode === "throw" || mode === "detach") throw Error("unchecked post");
+    if (mode === "value") return { kind: "accept", value: "unchecked value" };
+    if (mode === "block") return { kind: "block", feedback: [{ type: "text", text: "unchecked block" }] };
+    return next();
+  });
+  try {
+    // A refusal can bypass AW preparation. Native post listeners can keep its
+    // text while adding fields that were never checked for publication.
+    const removeDenial = target.ctx.on("tools/pre-execute", () => ({
+      kind: "deny", reason: "native refusal", info: { detail: "unchecked info" },
+    }), { prepend: true });
+    let text = "Error: native refusal";
+    const removePost = target.ctx.on("tools/post-execute", () => ({
+      kind: "accept", content: [{ type: "text", text, extra: "unchecked field" }],
+    }), { prepend: true });
+    const denial = await target.execute();
+    assert.equal(denial.error.message, "native refusal");
+    assert.deepEqual(denial.content, [{ type: "text", text: "Error: native refusal" }]);
+    assert.doesNotMatch(JSON.stringify(denial), /unchecked/);
+    text = "changed refusal";
+    assert.equal((await target.execute()).error.message, "AW withheld the tool result");
+    removePost();
+    removeDenial();
+    const early = await target.execute(AbortSignal.abort());
+    assert.equal(early.error.info.code, "ABORTED_BEFORE_DISPATCH");
+    for (mode of ["throw", "finalizer", "value", "block", "append"]) {
+      const result = await target.execute();
+      assert.equal(result.error.message, "AW withheld the tool result");
+      assert.doesNotMatch(JSON.stringify(result), /unchecked/);
+    }
+    assert.deepEqual(seen, cooperative
+      ? ["unchecked value", "unchecked block", "unchecked append"]
+      : ["ok", "unchecked value", "unchecked block", "ok"]);
+    mode = "cancel";
+    assert.equal((await target.execute(caller.signal)).error.info.code, "ABORTED");
+    mode = "normal";
+    assert.equal((await target.execute()).value, "ok");
+    mode = "detach";
+    assert.equal((await target.execute()).error.message, "AW withheld the tool result");
+    mode = "throw";
+    assert.match((await target.execute()).error.message, /unchecked post/);
+    assert.equal(target.calls, 9);
+  } finally {
+    dispose();
+    await target.ctx.fiber.dispose();
+  }
+}
+
+async function verifyCancellation(Context, ToolRuntime, defineTool, cooperative) {
+  let mode;
+  let caller;
+  let bodies = 0;
+  const target = await runtime(Context, ToolRuntime, defineTool, "probe", {
+    execute() {
+      bodies++;
+      if (mode === "error") throw Error("unchecked tool failure");
+      return "ok";
+    },
+  });
+  const policy = {
+    replacement_step: "mask",
+    hooks: [
+      { event: "tool.before", step: "observe", on_error: "report" },
+      { event: "tool.after", step: "mask", on_error: "report", replace_result: true },
+    ],
+    invoke(hook) {
+      if (mode === "normal" || (hook.event === "tool.before" && mode !== "before")) return {};
+      caller.abort(Error("unchecked cancellation detail"));
+      throw Error("check interrupted");
+    },
+  };
+  const dispose = installTools(target.ctx, () => policy, { cooperative, resultGate: true });
+  target.ctx.on("tools/pre-execute", (_exec, next) =>
+    mode === "deny" ? { kind: "deny", reason: "native refusal" } : next());
+  try {
+    mode = "before";
+    caller = new AbortController();
+    const early = await target.execute(caller.signal);
+    assert.equal(early.error.info?.code, "ABORTED_BEFORE_DISPATCH");
+    assert.equal(bodies, 0);
+    for (mode of ["error", "deny"]) {
+      caller = new AbortController();
+      const result = await target.execute(caller.signal);
+      assert.equal(caller.signal.aborted, true);
+      assert.equal(result.error.message, mode === "deny" ? "native refusal" : "AW withheld the tool result");
+      assert.doesNotMatch(JSON.stringify(result), /unchecked/);
+    }
+    mode = "normal";
+    assert.equal((await target.execute()).value, "ok");
+    assert.equal(bodies, 2);
+  } finally {
+    dispose();
+    await target.ctx.fiber.dispose();
   }
 }

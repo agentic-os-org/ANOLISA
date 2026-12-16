@@ -21,13 +21,22 @@ if [ ! -f "$PLUGIN_SOURCE" ]; then
     exit 2
 fi
 
-VERSION="$($OPENCODE_BIN --version 2>/dev/null || true)"
+# Quote the executable so a path containing spaces stays one shell word;
+# an unquoted expansion would split it and report no version at all.
+VERSION="$("$OPENCODE_BIN" --version 2>/dev/null || true)"
 if [ -z "$VERSION" ]; then
     echo "[${COMPONENT}] ${AGENT}: opencode CLI did not report a version" >&2
     exit 2
 fi
 
-CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
+HOME_DIR="${HOME:-}"
+CONFIG_ROOT="${XDG_CONFIG_HOME:-${HOME_DIR:+$HOME_DIR/.config}}"
+CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${CONFIG_ROOT:+$CONFIG_ROOT/opencode}}}"
+if [ -z "$CONFIG_HOME" ]; then
+    echo "[${COMPONENT}] ${AGENT}: detected (${VERSION}), plugin not installed (HOME is unset)."
+    echo "[${COMPONENT}] Set XDG_CONFIG_HOME, OPENCODE_CONFIG_DIR, or TOKENLESS_OPENCODE_CONFIG_DIR."
+    exit 1
+fi
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
 if [ -L "$PLUGIN_LINK" ] && [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ]; then
     echo "[${COMPONENT}] ${AGENT}: ready (${VERSION})"

@@ -16,6 +16,65 @@ fn raw_cli_approval_recording_preview_truncation_real_40x16() {
     record_preview("long", "preview_redacted");
 }
 
+#[test]
+fn raw_cli_skill_approval_recording_real_80x24() {
+    let core = r#"#!/bin/sh
+set -eu
+read -r initialize
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{"subtype":"initialize","capabilities":{"can_handle_can_use_tool":true,"can_handle_host_executed_shell_tool_result":true}}}}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"skill-approval-fixture","model":"synthetic-control-protocol"}'
+read -r user_message
+printf '%s\n' '{"type":"control_request","request_id":"skill-first-use","request":{"subtype":"can_use_tool","tool_name":"skill","input":{"action":"invoke","name":"demo","_skill_approval":{"preview":"Skill: demo\nSource: /workspace/.copilot-shell/skills/demo/SKILL.md\nLevel: project\nSHA-256: abc123\nContent preview: Review the diff."}},"tool_use_id":"skill-tool-use"}}'
+while IFS= read -r response; do
+  case "$response" in
+    *'"behavior":"allow"'*) break ;;
+  esac
+done
+printf '%s\n' '{"type":"assistant","session_id":"skill-approval-fixture","message":{"content":[{"type":"text","text":"SKILL_APPROVAL_CONFIRMED"}]}}'
+printf '%s\n' '{"type":"result","subtype":"success","session_id":"skill-approval-fixture","is_error":false,"result":"done"}'
+"#;
+    let mut session = TerminalSession::spawn_for_shell_with_recording(
+        "bash",
+        "enhanced",
+        80,
+        &[
+            (
+                ".copilot-shell/config.toml",
+                "[shell]\nadapter_default = 'cosh-core'\n",
+            ),
+            ("bin/cosh-core", core),
+        ],
+        &[
+            ("COSH_SHELL_LANG", "en"),
+            ("COSH_SHELL_WIDTH", "80"),
+            ("PATH", "$HOME/bin:/usr/bin:/bin"),
+            ("COSH_SHELL_ADAPTER", "cosh-core"),
+            ("COSH_CORE_PATH", "$HOME/bin/cosh-core"),
+        ],
+        "skill-first-use-80x24",
+    );
+    session.resize_to(24, 80);
+    session.send(b"?? load demo\n");
+    session.wait_screen("skill identity and source", |screen| {
+        let text = screen.contents();
+        text.contains("Approval req-1")
+            && text.contains("Skill: demo")
+            && text.contains("Source: /workspace/.copilot-shell/skills/demo/SKILL.md")
+    });
+    session.send(b"d\n");
+    session.wait_screen("skill digest and content details", |screen| {
+        let text = screen.contents();
+        text.contains("Approval details")
+            && text.contains("SHA-256: abc123")
+            && text.contains("Content preview: Review the diff.")
+    });
+    session.send(b"\x1b[D\x1b[D\x1b[D\n");
+    session.wait_screen("approved skill request completes", |screen| {
+        screen.contents().contains("SKILL_APPROVAL_CONFIRMED")
+    });
+    session.finish();
+}
+
 fn record_preview(scenario: &str, expected_status: &str) {
     let provider = r#"#!/bin/sh
 set -eu

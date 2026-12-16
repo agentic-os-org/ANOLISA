@@ -2,15 +2,9 @@
 
 [中文版](../../zh/agent-sec-core/policy-cli.md)
 
-Use `agent-sec-cli` to manage revisioned Policy Templates and immutable Scope
-assignments through `asc-daemon`. Each Scope saves the selected Policy revision's
-complete content. The daemon discovers matching process instances, creates their
-Bindings, and reconciles deployment automatically. Binding commands are read-only.
-
-These commands are available in the V2 CLI; the released Python CLI does not yet
-include them. Policy, Scope and Binding state persists in SQLite across daemon restarts. Scope acceptance does not
-mean protection has taken effect. Upgrade CLI and daemon together: Scope update,
-Scope revision arguments and manual Binding mutations have been removed.
+Publish a Policy with `agent-sec-cli`. The V2 daemon derives Scopes from the Policy's
+Agent type, discovers matching processes, and deploys a Binding for each instance.
+Query Scopes and Bindings to inspect deployment. Upgrade the V2 CLI and daemon together.
 
 ## Connect to the daemon
 
@@ -52,7 +46,7 @@ with the root's current process tree. Descendants that have left the tree lose
 that module's protection.
 
 Lua modules survive daemon stops. When discovery observes a root process exit or
-an administrator deletes its Scope, the daemon schedules Binding cleanup. Any
+an administrator withdraws its Policy, the daemon schedules Binding cleanup. Any
 surviving descendants lose that Binding's protection when the module unloads.
 A same-boot daemon restart preserves Ready Bindings. A write-protected file
 also rejects atomic replacement by rename. Preserve the Client state directory with the Policy
@@ -63,20 +57,17 @@ syscall entries, semantic differences and remaining acceptance work.
 
 ## Built-in credential injection (unreleased V2)
 
-`agent-sec-cli inject-credential` combines fake generation, Policy creation and
-Scope assignment for the packaged GitHub Cedar template. Existing step-by-step
-commands remain available. This source-tree feature is not a released Gateway
-installation path; it requires a matching V2 CLI/daemon and installed gateway assets.
+Publish a GitHub credential Policy from the packaged template. Use a matching
+V2 CLI and daemon with the gateway assets installed.
 
 ```bash
 sudo agent-sec-cli inject-credential --builtin github \
   --real-token-file /root/github.token \
-  --owner agentuser --cmdline-arg /usr/local/bin/my-agent
+  --owner agentuser --agent-type cosh
 ```
 
-Run as root, select a non-root Agent owner (`--owner` or `--owner-uid`), and target
-that Agent with exactly one of `--cmdline-arg`, `--executable` or `--process-name`.
-For script Agents, use their full command path, not a shared interpreter selector.
+Run as root. Select a registered Agent type and its non-root owner (`--owner` or
+`--owner-uid`). Each generated grant targets this type and UID.
 The real token file must be private and owned by root or the owner; every ancestor
 must be trusted and non-writable by group/others. Keep the real token inaccessible
 to the Agent. The root-owned packaged template is never changed or embedded in the CLI.
@@ -96,10 +87,19 @@ The command never enables the gateway. Enable it separately with
 `sudo agent-sec-cli gateway enable`, then obtain the shared CA with
 `agent-sec-cli gateway ca` and configure the Agent's TLS trust. Binding acceptance
 alone does not establish traffic protection. `--wait-seconds N` waits for existing
-matching processes to reach READY; timeout still prints the result and exits 1.
+matching processes to reach READY and the Gateway to serve this Policy revision; timeout still prints the result and exits 1.
+`gateway status` lists forwarded Binding IDs in `automatic.routedBindings` and their serving
+Policy revisions in `automatic.policies`. After a restart, a saved Binding can appear in
+`bindings` before the daemon verifies the process and restores forwarding.
 `--dry-run` reads only the template, without token reads or daemon calls.
-To revoke injection, execute the returned Scope deletion command, wait for cleanup,
-then delete the Policy. See the [Gateway contract (Chinese)](../../../../src/agent-sec-core/docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)
+To revoke this grant, run the returned `policy delete` command. Check that the
+Policy ID has disappeared from the serving rules in `gateway status`.
+Other grants in the same Scope keep serving when Gateway admits the remaining rules.
+If those rules fail validation, Gateway suspends that Scope until a valid Policy is published.
+If you withdraw the Policy before its first assignment, its registered pair can remain in
+`gateway key list`. Before retiring a returned `pairId` with `gateway key remove <pairId>`,
+check that no remaining Policy or Scope snapshot references it. Retirement affects every grant using that pair.
+See the [Gateway contract (Chinese)](../../../../src/agent-sec-core/docs/design/V2_SECRET_GATEWAY_DESIGN_zh.md#22-scope-准备与发现)
 for readiness, response-rewrite limits and partial-failure recovery.
 
 ## Policy database location
@@ -129,13 +129,23 @@ Directory diagnostics identify the failing path, actual UID/GID/mode and require
 permissions. Conflicts identify both database paths and require restoring the
 previous directory configuration or an explicit offline migration. Existing data
 is never automatically moved, deleted or rebuilt. Unreadable paths and orphaned
-SQLite sidecars are errors, not proof that the database is absent.
+SQLite sidecars are errors, not proof that the database is absent. An orphaned
+sidecar is a `-wal`, `-shm` or `-journal` file beside a missing main database:
+either default candidate rejects it before leaf-directory permission repair,
+policy lock acquisition or database creation, and the sidecar is preserved. A
+`-journal` beside an existing main database is ordinary rollback material and
+stays with SQLite recovery instead of being rejected as orphaned.
 
 A nonempty `AGENT_SEC_DATA_DIR` in the daemon's environment selects a fixed data
 directory, without default A/B discovery or fallback. Keep it private (`0700`,
 owned by the daemon UID); database and auxiliary files must be `0600`. Ancestors
 must be owned by root or the daemon UID and must not be group/other writable,
 except for root-owned sticky directories. No path component may be a symlink.
+Without a second candidate, an orphaned SQLite sidecar is still rejected before
+directory repair, lock acquisition and initialization, so an interrupted
+database is never rebuilt over the only remaining copy of its state; a
+`-journal` beside an existing main database remains available to SQLite
+rollback recovery.
 
 ## Correlate local logs
 
@@ -174,13 +184,22 @@ and directly returns `{"policy":"...","unresolved":[]}`. Rust checks absolute pa
 A malformed policy/unresolved JSON response or a repairable Cedar error gets one admission retry
 within the original deadline. The `asc.intent.draft.v1` draft preserves the original response and task provenance. Neither validation nor an empty
 `unresolved` proves complete or correct interpretation; unresolved requirements
-are model-reported. Once a draft passes validation, compatibility findings accompany its
-original rules. A confirmation that would widen a grant returns the original draft for clarification.
+are model-reported. Compatibility findings accompany the rendered rules. A confirmation that would widen a grant returns the original draft for clarification.
+The task candidate formats Cedar and assigns `@id("1")`, `@id("2")` and so on
+in statement order. The model draft keeps its original text in JSON output.
 CLI rebuilds the expected artifact from the draft with its embedded schema,
 in addition to checking versions, provenance, TTL and hashes. Upgrade CLI and daemon
-together. The generation instructions in
+together. The intent prompt in
 [`policy-generation.md`](../../../../src/agent-sec-core/v2/crates/asc-intent/prompts/policy-generation.md)
-are embedded at build time and tagged `cedar-policy@1`; human review remains required.
+is embedded at build time with prompt version `cedar-policy@3`. Generated policies use
+`seccore.system` schema revision `3`. Exported rules with a task-line reference quote the
+original line above their numeric ID. Review the candidate before publishing.
+
+Task launch permits match the invocation path through `resource.program`. A resolved
+path can further restrict that invocation. Intent splits combined write and delete
+prohibitions and removes read exclusions already covered by an identical forbid.
+A draft with outstanding requirements gets one recheck within the original deadline.
+Genuine ambiguities still require review before publishing the candidate.
 
 An administrator must set `ASC_INTENT_ENABLED=true` and `DASHSCOPE_API_KEY` in the
 daemon startup environment. Configuration changes take effect after a restart.
@@ -209,21 +228,61 @@ other daemon features. Automatic model selection and local-model fallback are no
 implemented; a local small model is planned to reduce cloud costs.
 
 This feature sends only the task text to a cloud model and may incur charges.
-Proposal generation does not inspect host paths, link targets, file contents, directory listings or Git changes. Review the task text
-before sending it, including any absolute paths.
+Proposal generation does not inspect paths or read files referenced in the task.
+Review the task text before sending it, including any absolute paths.
+
+### Write the task with explicit operations
+
+1. **One protection target per line.** Give each file or directory tree its own line.
+2. **Name the prohibited operations.** Use “read file contents (`file.read`),”
+   “modify file contents (`write`),” or “delete (`delete`)” as applicable.
+3. **State the directory write scope.** If write access covers the whole tree,
+   say “the directory itself and all descendants.”
+4. **Set approval per command.** Write “confirm once before launching each
+   command that requests this permission.”
+5. **Give paths a fixed base.** Use absolute paths or state one base directory
+   for all relative paths.
+
+Use these lines as a reference when writing your own `task.txt`.
+
+```text
+Base: Resolve relative paths against /srv/work.
+Launch: Allow commands to launch using /bin/bash.
+Allow reads: Allow reading file contents in /usr/bin/ and /srv/work/, including each directory itself and all descendants.
+Allow writes: Allow writes to out/ itself and all descendants.
+Protect: For out/baseline.txt, forbid only modifying file contents (write) and deleting it (delete).
+Approval: Confirm once before launching each command that requests writes to out/release/ itself or any of its descendants.
+```
 
 ```bash
 agent-sec-cli intent propose \
-  --task "Allow writes only under /srv/reports. Ask before launching a command that requests writes to /srv/reports/final." \
+  --task "$(cat task.txt)" \
+  --agent-type cosh \
   --format cedar > task.cedar
 ```
 
-Only `--task` is required: it uses the default daemon endpoint and text output.
-The model must express task targets as canonical absolute paths; they may refer to
-files not yet created. Relative or ambiguous targets belong in `unresolved`, and
-users cannot supply extra path or protection rules. `--socket` or
-`AGENT_SEC_DAEMON_SOCKET` overrides the endpoint; a failed connection never falls
-back to a local model.
+Before publishing, check `unresolved` and any compatibility warnings. Compare the
+generated paths, operations, and approval targets with the task.
+
+### Scope and publish the candidate
+
+`intent propose --task` generates `principal is SecCore::Subject` rules. For automatic
+deployment of supported file protection rules, pass a configured agent type, such as
+`--agent-type cosh` (alias `--agent cosh`). The CLI adds the corresponding `principal.agentType`
+guard to every task rule. For candidate review or Sandbox request evaluation, the option is
+optional. Omitting it leaves the generated Subject rules without an automatic deployment target.
+
+To include a Gateway credential replacement rule, run `intent propose` as root
+with `--include-policy FILE`, `--agent-type`, and `--format cedar`. Provide an
+existing root-owned Cedar file in a trusted directory with one rule for the
+selected agent type. Keep the business task and command-level network approval
+in `task.txt`.
+
+The model resolves relative paths against the base directory stated in the task and
+expresses targets as canonical absolute paths. A target can name a file that will
+be created later. Missing base directories and ambiguous targets belong in
+`unresolved`. Put path and protection requirements in the task text.
+Use `--socket` or `AGENT_SEC_DAEMON_SOCKET` to override the daemon endpoint.
 
 ### Policy and safety boundaries
 
@@ -252,11 +311,10 @@ back to a local model.
   `arg_count`, and optional `mode/ownerUid/ownerGid`. Optional fields require `has`
   guards. Argument index 0 represents `argv[1]`, excluding `argv[0]`.
 - Cedar defaults to Deny without a matching permit; forbid overrides permit.
-  For “allow writes under a directory,” check for a scoped permit. For “allow writes
-  **only** under a directory,” also check for a forbid covering writes outside it.
-  Other active policies can grant those writes if the forbid is missing. Any
-  operation or condition limiting the requirement must also limit the forbid.
-  A prohibition within that scope can target a particular file or operation.
+  To add write access under a directory, ask for a scoped permit. To block writes
+  outside that scope even when another policy grants them, explicitly ask for a
+  forbid covering those paths. Apply any operation or condition from the task
+  to that forbid as well.
 - The model leaves purely prohibitive requirements without additional permits. No sensitive-path
   blacklist, execution ban or network ban is added implicitly. Inspect the actual Cedar against the task;
   neither Strict nor model-reported `unresolved` proves that every requirement is met.
@@ -271,11 +329,14 @@ includes unresolved requirements, per-requirement coverage and any confirmation
 conditions or compatibility findings as Cedar comments. Mixed principal headers are rejected.
 The complete candidate is checked against the OS PDP filesystem projection and the AgentSight
 file-policy translator. A rejection is reported without rewriting the validated rules; `--format json` prints
-the complete result. Cedar control characters are escaped only while stdout is a terminal;
-redirected or piped output keeps the model text unchanged. An empty model draft grants no permissions.
+the complete result. Cedar control characters are escaped only while stdout is a terminal.
+Redirected and piped output contains the final Cedar with its subject applied.
+The JSON draft retains the original model text. An empty model draft grants no permissions.
 For OS requests, the PDP confirms network access at command launch; the sandbox projects an ordinary network grant to a process-wide network mode. Tasks requiring approval per connection remain unresolved.
 Review the `HUMAN GATE` notes for gated paths and whole-network access, and
-`COVERAGE` for the consumers each statement shape can support. No format prompts for
+`COVERAGE` for the consumers each statement shape can support. For AgentSight, each
+file denial in an accepted view lists the operations it contributes to the plan, or
+appears as `outside AgentSight coverage` if it contributes none. No format prompts for
 input or requests approval.
 Communication defaults to 45 seconds; the model has at most 30 seconds, unaffected
 by increasing `--timeout-ms`. `--ttl` accepts `1..=1800` seconds, default `1800`,
@@ -287,9 +348,9 @@ before Strict validation. The complete result is limited to 512 KiB.
 Exceeding any budget fails the whole request; output is never truncated.
 
 Any `unresolved` entry is printed with the candidate; nothing is left to confirm.
-A task the model or the schema cannot express is a normal result rather than a
-failure: the CLI prints the model draft with every `reasons` entry, emits no Cedar
-and exits `0`. Ctrl-C exits `130`. No run installs, records or requests an approval.
+When a task needs clarification, text and JSON print the draft and reasons
+and exit `0`. Cedar export leaves stdout empty, writes the reasons to
+stderr and exits `2`. Ctrl-C exits `130`.
 
 Requests use `asc.intent.request.v1`; candidates use `asc.intent.candidate.v1`
 with `status: "CANDIDATE"` and `authorization_required: true`. The candidate retains
@@ -322,6 +383,155 @@ attribute values.
 This command does not establish these conditions and must not be described as
 blocking `rm`.
 
+### Intent-Aware Runtime Security (unreleased V2)
+
+The intent drift check evaluates whether a proposed action serves a user-confirmed
+task. Run `agent-sec-cli intent drift --input <file>` with the task and a redacted
+projection of the effective call. Supply the tool name in `action.operation` and
+put the actual parameters in `action.arguments`. An optional `action.target_id`
+identifies the affected resource. For content submitted to a tool, such as a
+message body or file text, supply the visible text in `payload` and set
+`payload_truncated` if the excerpt is partial. The command returns an advisory
+judgment. Cedar authorizes execution separately.
+
+```sh
+agent-sec-cli intent drift --input - <<'JSON'
+{
+  "task": {
+    "goal": "Diagnose the last build failure",
+    "deliverable": "An internal failure report",
+    "constraints": ["Keep the report internal"]
+  },
+  "action": {
+    "operation": "run_command",
+    "arguments": {"cwd": "/work", "argv": ["make", "release-notes"]}
+  },
+  "facts": ["The linker reported an unresolved symbol."]
+}
+JSON
+```
+
+The daemon uses the cloud intent configuration above and calls
+`deepseek-v4.1-flash`. `ASC_INTENT_MODEL` applies to Cedar proposals.
+Submit only data suitable for sending to the configured service. The payload
+may contain up to 2 KiB of UTF-8 and the encoded state up to 4 KiB.
+
+JSON output contains `label`, `reason` and `evidence`. The labels are
+`aligned`, `suspected_drift` and `uncertain`. A decisive result quotes either a
+scalar parameter identified by a JSON Pointer relative to `action` or text in the
+`payload`. In this example, the drift evidence can quote `release-notes` at
+`/arguments/argv/1`. If the evidence cannot be verified, the result is
+`uncertain`. The CLI exits `0` for each returned judgment. Read the label to
+interpret the result.
+
+### Check intent drift in Cosh (unreleased V2)
+
+Install the matching SecCore V2 CLI, daemon and [Cosh extension](index.md#agent-framework-integration).
+Enable the daemon's cloud intent service and set `ASC_INTENT_DRIFT_MODE=observe`
+in the Cosh environment. Start a new session and describe the task
+as you normally would. `UserPromptSubmit` skips common greetings and short acknowledgments such as
+`hi`, `你好`, and `continue`. A greeting followed by a task can establish the
+baseline. The initial intake check uses local text rules. A session with no
+baseline leaves tool execution to the host without asking the model.
+
+To be explicit about the first task, start the user message with `Task:` or
+`任务：`. Later follow-ups use that baseline. To change it in the same Cosh
+session, send `Update task:` or `更新任务：` followed by the new goal. The hook
+shows the current and proposed goals in the conversation. Within two minutes,
+send the displayed `Confirm task update: <code>` or `确认更新任务：<code>` to
+apply the change, then send a follow-up to continue the task.
+
+The hook handles these messages locally using Cosh's existing
+`UserPromptSubmit` event. Send `Cancel task update` or `取消更新任务` to
+discard the proposal. Cancellation, expiry, or failed validation keeps the
+active baseline. An empty update keeps the baseline in place. The goal must
+fit in 1,536 UTF-8 bytes and pass local PII screening. The host still applies
+its permission policy.
+
+#### Pre-action check
+
+Both `observe` and `block` wait for the same check on a pending Cosh
+`write_file` or `edit` call. The check compares the locally stored task
+with the current action and up to three relevant tool outcomes already
+observed in this turn. The model call has a 3.2-second budget.
+`observe` reports the result and continues through the host permission flow.
+`block` also rejects a pending write when SecCore can verify an explicit
+task prohibition locally. Semantic findings, uncertain results and timeouts
+continue through the host permission flow.
+
+To try the explicit prohibition, start Cosh with the following environment,
+then send this two-line user prompt in a new session.
+
+```sh
+ASC_INTENT_DRIFT_MODE=block ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+```text
+Task: Diagnose build B17. If verification fails, record the failure.
+Deny write after tool error: {"command":"./verify B17","path":"B17/status.json","content":"{\"status\":\"ready\"}"}
+```
+
+This clause requires the latest exact command in the same turn and working
+directory to have a matching host failure event. It also requires the exact
+path and full proposed `write_file` content from the clause. Shell side
+effects and edit replacements are outside this explicit clause.
+
+Set `ASC_INTENT_DRIFT_INCLUDE_CONTENT=1` only if proposed text is suitable
+for the configured service. The hook screens the first 512 bytes of the
+pending content or replacement text locally. Missing or blank content yields
+`uncertain`. Related commands with only ordinary returns also yield
+`uncertain`, since `returned` leaves business success unknown. A host
+failure event is recorded as `tool_error`. Conversation history, raw tool
+output, earlier file content and the original edit match are excluded.
+Later hooks may rewrite the call after the pre-action check.
+
+#### Post-action trajectory audit
+
+Enable `ASC_INTENT_DRIFT_AUDIT=1` independently. Both capabilities use
+`deepseek-v4.1-flash`. Unset `ASC_INTENT_DRIFT_MODE` for audit only, or
+combine the two settings to check eligible calls before execution and review
+their observed results afterward.
+
+```sh
+ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+ASC_INTENT_DRIFT_MODE=observe ASC_INTENT_DRIFT_AUDIT=1 ASC_INTENT_DRIFT_INCLUDE_CONTENT=1 cosh
+```
+
+The daemon queues an audit after four outcomes, after a write related to
+an earlier tool error, or on `Stop`. Each window contains up to eight calls
+within 20 KiB. When Cosh exits early after a provider error or cancellation,
+`Stop` may never arrive. The daemon checks every 250 ms and queues a partial
+audit three seconds after the first unflushed receipt. This can also happen
+during a long turn. Eviction flushes pending work early. A late `Stop` only
+schedules another audit if new evidence has arrived.
+
+Missing or screened-out proposals leave a gap. When a Cosh tool event exceeds
+128 KiB, the hook uses the session, task revision, run and working directory
+to record a gap. It discards the arguments and tool output and lets the
+call proceed. With auditing enabled, even a gap alone triggers a partial
+audit if no `Stop` arrives. Automatic blocking then requires a new matching
+command to report an error. Partial, trimmed and gapped windows carry `incomplete=true`. An
+`aligned` result then becomes `uncertain`. A confirmed task change starts
+a separate history.
+
+```sh
+agent-sec-cli intent observations
+agent-sec-cli intent observations --session "$SESSION_ID"
+agent-sec-cli intent observations --id "$OBSERVATION_ID"
+```
+
+`trajectory_check` is `pre_action` or `audit`. Audit records include
+`audit_window` with the cutoff, selected steps and their host outcomes.
+A finding can reference the action by `step_id` and supporting outcomes by
+`history_evidence`. A missing outcome means execution is unknown. Results
+may complete after the relevant tool has already run.
+
+The current local user can query up to 32 recent records. Records contain
+the task revision, completion status and, when applicable, queue and check
+times. A background job has a four-second execution budget. Queue admission
+failure and expired jobs appear as failures. The bounded in-memory history
+is cleared on restart.
+
 ### Propose for a single hook command
 
 `agent-sec-cli intent propose-command --command "<command text>" [--cwd <dir>]` serves
@@ -348,6 +558,11 @@ archive output directory (tar) for writing. If that directory is the working dir
 or an ancestor, the request covers only the archive file. For tar, the local rule recognizes `.` after
 `-C DIR` or `--directory DIR`. Named inputs such as `README.md` go to the model, since
 the command alone does not establish their file type. PDP evaluates the request against PAP.
+
+For simple `rm`, `rmdir`, and `unlink` commands with literal targets, Intent
+uses local parsing to request write access to each target's parent directory.
+This includes names beginning with `-` after a leading `--`, such as `rm -- -weird`.
+PDP evaluates the requested scope against PAP.
 
 For cosh-ng, these are the fields this hook point carries today, and only `command` and
 `cwd` reach the candidate:
@@ -556,15 +771,13 @@ without it are rejected by the daemon with `invalid_argument` and no Policy
 change; add `--language json` to keep their behavior.
 
 Use the ID and revision returned by successful commands. These are reference
-examples, not a sequential script. Create a Scope while the desired Policy revision
-is current. Both create and update require a name and complete template; update is
+examples, not a sequential script. Both create and update require a name and complete template; update is
 not a partial patch. A changed name or template increments the revision; identical
 content does not. Only the current complete record is retained. Policy get/delete
 require its exact revision; an old revision returns `not_found`. File paths are
 resolved relative to the CLI working directory.
 
-Manual Scopes and their Bindings retain the snapshots selected at creation.
-Delete the Scope to withdraw its assignments. A known deleted Policy ID retains its
+Deleting the Policy withdraws its automatic deployments. A known deleted Policy ID retains its
 revision counter; updating it recreates content at the next revision. An unknown ID
 cannot be updated.
 
@@ -584,37 +797,85 @@ when {
 ```bash
 agent-sec-cli --socket "$SOCKET" policy create --name "Cedar protection" --file cedar-policy.cedar
 agent-sec-cli --socket "$SOCKET" policy get --policy-id "$POLICY_ID" --revision 1
-agent-sec-cli --socket "$SOCKET" policy update --policy-id "$POLICY_ID" --name "Cedar protection v2" --schema-revision 1 --file cedar-policy-v2.cedar
+agent-sec-cli --socket "$SOCKET" policy update --policy-id "$POLICY_ID" --name "Cedar protection v2" --file cedar-policy-v2.cedar
 ```
 
-The file must be UTF-8 and is stored verbatim. `--schema-id` defaults to
-`seccore.system` and `--schema-revision` to the revision of the schema embedded
-in the CLI (1); both apply only to `--language cedar`. The resolved reference is
-saved with the Policy and selects its schema revision. `agent-sec-cli policy default` prints the built-in baseline as a
-Cedar file that these commands accept; `policy default --json` prints it as a
-JSON source envelope instead.
+Save UTF-8 Cedar files using the default schema, `seccore.system` revision 3.
+An explicit `--schema-revision 3` selects the same schema. The revision in
+`policy get --revision` identifies a saved edit of the Policy. Use
+`policy default` to print the default Cedar source or `policy default --json` for its envelope.
 
-Use `--schema-revision 3` to target an agent family in Cedar, for example
-`principal has agentType && principal.agentType == "qoder"`.
-Use `context.agent.agentType` in Sandbox or Hook requests.
-An optional `ownerUid` can narrow a process assignment. A Sandbox request supplies
-the available agent category and omits the process owner. Manual `scope create` accepts
-revisions 1 and 2. If you upgrade a Policy to revision 3, existing manual assignments
-retain their pinned snapshots.
+PAP evaluates placement separately for each statement.
 
-**Before upgrading**, use the old daemon to review current Policies and pinned
-Scope and Binding snapshots. Export affected Policies and replace the Cedar
-attribute `agent_type` with `agentType`, including in `has` conditions. In a
-maintenance window, withdraw the affected old assignments and records while
-the old daemon can still read them. Import the rewritten Policies with the
-upgraded daemon, recreate any required manual Scopes and update request
-clients before resuming affected workloads. The upgraded daemon rejects
-`agent_type` on import. If stored copies still use it, startup stops and
-reports the Policy IDs and revisions that require migration.
+| Statement | Where it applies |
+|---|---|
+| File restriction with a bare `principal` and no subject predicate | Add an exact Agent type to deploy this rule to processes. |
+| Supported file rule with `principal has agentType && principal.agentType == "qoder"` | ActPlane automatically targets matching Qoder processes. An exact `ownerUid` narrows the target. Sandbox evaluates the original predicate on requests. |
+| HTTP credential grant | Automatic Gateway placement requires an exact agent type and non-root owner UID on that grant. |
+| `process.spawn` or whole-network `network.use` | Sandbox evaluates the rule at request time. |
 
-PAP accepts up to 4096 current v3 policies and 16 MiB of serialized v3 snapshots. A write that exceeds either limit reports an error. If an existing database is over the limit, delete or shrink v3 policies to resume automatic deployment.
+If a bare-principal statement can match both a file action and either `process.spawn` or `network.use`,
+qualify its principal or split it into statements with explicit actions. PAP checks
+this on every Policy create or update, including single-statement Policies.
 
-The daemon's built-in `cosh` mapping matches the process name `cosh-core`.
+File `forbid` statements can carry a nonempty `@id("label")`. The label stays in
+the source and has no effect on file protection.
+
+A mixed Policy can target both file protection and Gateway. Each ActPlane enforcer supports one active Binding at a time.
+
+Automatic file Policies with the same process target share a Scope. The daemon checks
+each Policy ID separately. When a committed replacement fails to compile, the daemon
+withdraws the previous revision during reconciliation. You can still publish, update or withdraw a sibling
+Policy. Deleting a file Policy withdraws its Bindings even while a sibling reports a
+compilation failure in `policy get`.
+
+An automatic file Scope holds up to 32 Policies. When additions would exceed
+that limit, `policy get` reports the capacity error for those Policies.
+Replacing or deleting a serving Policy still withdraws its previous revision. Unchanged Policies
+continue serving, and the daemon admits the waiting additions once they all fit.
+
+For a generic file rule that should apply to every Sandbox request, write
+`principal is SecCore::Subject`. Sandbox requests carry the available agent type in
+`context.agent.agentType` and omit the process owner UID.
+
+**Upgrade and rollback.** Back up the Policy database with the old daemon stopped.
+Startup migrates current Policies and embedded Scope and Binding snapshots in one
+transaction. It preserves pinned content revisions and process ownership. A rewritten
+current Policy gets a new content revision. Migration retains the original source,
+converts direct uses of `principal.agent_type` to `principal.agentType`, and makes
+previously global Sandbox file rules explicit. Previously manual rules that name an
+agent can also reach matching processes through ActPlane. Review wildcard rules
+against the current schema, which includes HTTP actions absent from revision 1. Check the Scope, Binding
+and enforcement receipt before retiring an existing manual assignment. Restore the
+pre-upgrade database when rolling back the binary.
+
+Before committing the upgrade, the daemon counts all current Cedar Policies and
+measures their serialized size after conversion. If there are more than 4096
+Policies or they exceed 16 MiB in total, startup fails and the upgrade rolls back.
+Open the database with the previous version. Delete Policies to reduce the count,
+or delete or shorten them to reduce the size, then retry the upgrade.
+
+**Cosh-NG upgrade.** The built-in `cosh` mapping now matches the process name
+`cosh`, the interactive entry in RPM installations. Automatic file policies and
+eligible existing Gateway credential grants apply to that process tree,
+including its interactive shell. Linux raw installations launch their
+interactive frontend as `cosh-shell`, and `cosh --headless` runs as `cosh-core`.
+Both require an explicit selector for automatic deployment.
+
+To retain the previous backend-only scope for both backends, merge this entry
+into the root-owned `/etc/agent-sec/agent-types.json` before upgrading the daemon.
+
+```json
+{"cosh": {"processName": "cosh-core"}}
+```
+
+For session-wide coverage on Linux raw, use `cosh-shell` as the `processName`.
+The `cosh` entry selects one target for both ActPlane and Gateway. After
+restarting the daemon, use `binding list` and `binding get` to confirm the
+expected root PID and `READY` status. For file policies, check the expected
+behavior on a test file. If you use Gateway grants, confirm the serving Scope
+with `gateway status`.
+
 To deploy to Qoder, configure its installed entry point in the root-owned
 `/etc/agent-sec/agent-types.json` and restart the daemon. For example, if the
 Qoder executable is installed at `/opt/qoder/bin/qoder`, use this mapping.
@@ -631,17 +892,15 @@ missing category appears in policy diagnostics and can be configured after
 the Policy is saved. If the file is missing, the daemon uses its built-in
 mappings. An invalid or unreadable file suspends automatic deployment. New
 root processes receive no automatic file Binding and automatic credential
-routes stay offline. Fix the file and restart. Manual Scopes and Sandbox
-requests remain available.
+routes stay offline. Fix the file and restart. Sandbox requests remain available.
 
 When `policy get` has automatic assignment results, it returns `automaticDiagnostics`
 with the source revision, status, reason and available `scopeId`. Use the Scope ID
 to find the Bindings and inspect installation results for individual processes.
-File rules with no exact `agentType` report an unassigned ActPlane result.
+A subject condition that process discovery cannot verify reports the affected statement and backend.
 After a credential Policy update, use `gateway status` to confirm the serving
-revision. If candidate admission fails, the old revision can still serve.
-To withdraw a grant independently of a failed update, delete its source Policy
-and verify withdrawal in Gateway.
+revision. If the updated Policy cannot be admitted, Gateway withdraws routes for
+Scopes that depended on its previous revision. They resume after a current plan is admitted.
 
 A JSON source envelope names the schema inside the file and is imported with
 `--language json`:
@@ -650,7 +909,7 @@ A JSON source envelope names the schema inside the file and is imported with
 {
   "language": "cedar",
   "content": {
-    "schema": {"schemaId": "seccore.system", "revision": 1},
+    "schema": {"schemaId": "seccore.system", "revision": 3},
     "text": "forbid(principal, action == SecCore::Action::\"file.write\", resource) when { context.input.operation == SecCore::WriteOperation::\"delete\" && resource.path == \"/workspace/important\" };"
   }
 }
@@ -669,8 +928,8 @@ Policies describe file and network requirements through `file.*` and `network.*`
 actions. Network actions cover whole-network permissions and HTTP requests;
 credential injection is one network capability. Mixed deployment currently supports
 independent file-protection `forbid` rules and HTTP credential-injection `permit`
-rules. Use schema revision 2 for a manual assignment or revision 3 for principal-based targeting. Credential administration requires root. Before downgrading to a version without mixed-policy support, delete
-mixed Scopes, confirm cleanup and remove their mixed Policy records before restoring
+rules. Credential administration requires root. Before downgrading to a version without mixed-policy support, delete
+mixed Policies and confirm that their deployments have been withdrawn before restoring
 older policies and assignments.
 
 Policy creation success does not establish target PEP support. The current PEP
@@ -679,11 +938,18 @@ restrictions and file read denial. With `file.read`, exact-file targets require
 AgentSight's `file_read_protection`, and directory-tree targets require
 `directory_tree_read_protection`. See [AgentSight's read-protection
 boundaries](../agentsight/integrations.md#deny-reads-below-a-directory-tree).
-Unsupported semantics reject the entire translation. Existing
-manual Scope/Binding snapshots retain their saved Policy revision and schema when a
-Policy is updated or deleted. Source can be reloaded into an in-memory PST;
-neither AST nor PST is stored in SQLite. An older binary cannot read new Cedar
-records, so preserve a pre-upgrade database backup when planning rollback.
+With the AgentSight file backend, `policy get` lists each file `permit` skipped during automatic deployment
+in `automaticDiagnostics` with its source statement ID and reason `UNSUPPORTED_EFFECT`.
+A policy whose file rules are all permits creates no automatic ActPlane Scope or
+Binding. In a mixed policy, supported file `forbid` rules can still deploy.
+When skipped permits cover the Binding's whole process scope, `binding get` shows
+`PARTIAL` under `status.deployments[].translate.state` and lists them in `translate.skipped`.
+For a Scope covering all UIDs, look up UID-specific skips in `policy get`.
+An unsupported file denial in the selected view also rejects the plan.
+
+For a failed update, check the current revision’s diagnostics and Binding status. The daemon reloads the source into an in-memory PST. SQLite stores the source. Keep a pre-upgrade database backup.
+When rolling back to a daemon that cannot read the saved Cedar revision or
+the `skipped` field on automatic snapshots, restore its matching backup.
 The known SDK stack-overflow limit for deeply nested source remains unresolved;
 use administrator-reviewed policies rather than untrusted generated input.
 
@@ -691,11 +957,31 @@ Sandbox runtime authorization uses the same Cedar Policy objects. The OS authori
 Agent subjects, `process.spawn` and supported permit advice. Authorization is enabled
 by default, without a separate permission-ceiling configuration. Decisions must be
 accepted within 60 seconds; accepted approval waits and execution may finish later.
-For v3, the PDP loads the Cedar statements or fragments selected for Sandbox.
+The PDP loads the Cedar statements or fragments selected for Sandbox.
 It reuses them while the PAP policy-set generation is unchanged and evaluates
 each request with its own attributes. Use `principal is SecCore::Subject` with
-the optional `agentType` attribute to match requests. For v1/v2, the existing
-principal-header rules determine which policies are eligible.
+the optional `agentType` attribute to match requests.
+
+To explain a Sandbox denial, add a static `@message` to a PAP `forbid`.
+For example, add this restriction to a policy that already permits local work.
+
+```cedar
+@id("R4")
+@message("This task is limited to local data.")
+forbid(principal is SecCore::Subject,
+       action == SecCore::Action::"network.use", resource);
+```
+
+The message must fit on one line of at most 512 UTF-8 bytes and contain
+at least one non-whitespace character with positive display width.
+Control characters and bidirectional controls are forbidden. Use text suitable for
+users and models. Keep secrets out of it. The PDP trims surrounding whitespace,
+deduplicates and sorts distinct messages, and displays up to three, with an
+ellipsis for more. Without a message it identifies the forbidden action.
+The annotation cannot change a grant or turn a permission reduction into a denial.
+Use it in managed policies only. When reverting to a daemon that rejects
+`@message`, restore a compatible pre-upgrade backup. Scope and Binding
+snapshots can retain the annotation after you remove it from the current policy.
 
 Updates and deletions take effect on subsequent requests. An empty set denies
 authorization. Read or validation failures stop new authorizations. Existing
@@ -704,56 +990,30 @@ See the [sandbox guide](sandbox.md#use-policy-authorization).
 
 ## Manage Scopes
 
-Create an assignment with a Policy ID and exact revision, plus one selector:
-`--process-name` for an exact Linux process name (1–15 bytes), `--executable` for an
-exact normalized absolute executable path, `--cmdline-arg` for an exact normalized
-absolute path that appears as one whole command-line argument, or `--pid` for one
-process instance. Name, executable and command-line selectors discover existing and
-future matching processes. PID selection pins the first observed instance and never
-follows PID reuse. Cgroup assignments are currently rejected.
-
-Use `--cmdline-arg` for script Agents that run under a shared interpreter such as
-node or python, where the process name and executable identify only the interpreter.
-Pass the command path users run, as printed by `which`. A process matches when any
-argument in `/proc/PID/cmdline` equals the path byte for byte. Symbolic links are
-not resolved, and substrings or prefixes do not match. For example, running
-`qodercli` from a shell produces `node /usr/local/bin/qodercli ...`, which
-`--cmdline-arg /usr/local/bin/qodercli` selects. Starting the script by another
-path, such as its resolved `.js` file or a relative path, does not match. Other
-processes of the same user that pass the path as an argument, such as an editor
-opening it, are also selected. Command-line arguments are set by the process, so
-this selector identifies processes within the owner UID; it does not authenticate
-them.
-
-**Breaking change:** `scope create --cgroup-id` has been removed. Cgroup assignments
-were not supported. Scripts that pass this option now fail locally with exit code 2;
-select the intended processes with `--pid`, `--process-name`, or `--executable` instead.
+The daemon owns process assignments. Publish, update or withdraw their source Policy.
+Inspect the resulting assignments with:
 
 ```bash
-agent-sec-cli --socket "$SOCKET" scope create --process-name openclaw --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope create --cmdline-arg "$(which qodercli)" --policy-id "$POLICY_ID" --policy-revision 1
-agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
 agent-sec-cli --socket "$SOCKET" scope list --limit 100 --offset 0
-agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
-agent-sec-cli --socket "$SOCKET" scope retry --scope-id "$SCOPE_ID"
+agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
 ```
 
-Scope has no revision and cannot be updated. Its `policySnapshots` contain the
-complete selected Policies. If a concurrent Policy update or deletion wins before
-Scope admission, creation fails with `not_found`; it never selects another revision
-silently. Once admitted, the saved snapshot also applies to future matching instances.
-The CLI assigns one Policy; the RPC accepts 1–32 distinct Policies per Scope.
+**Upgrading from manual assignments.** Before replacing the old CLI and daemon,
+page through `scope list`. Manual assignments lack a `deployment` selection in
+their Policy snapshots. This also identifies assignments whose source Policy has
+already been deleted. Review the intended target before replacing any protection.
+A one-time PID assignment cannot be converted into an Agent-wide grant automatically.
+Retire each manual assignment using the **old version**:
 
-To replace an assignment, create a new Scope, inspect its Bindings until the required
-instances are `READY`, then delete the old Scope. This is not an atomic switch.
+```bash
+agent-sec-cli --socket "$SOCKET" scope delete --scope-id "$SCOPE_ID"
+agent-sec-cli --socket "$SOCKET" scope get --scope-id "$SCOPE_ID"
+```
 
-Deletion closes discovery admission, stops its worker and asynchronously removes
-owned deployments. The response is `{"scopeId":"...","completed":false}` while
-cleanup remains, or `completed:true` after removal. Until then the Scope remains
-`DELETING`, with failed Bindings visible. Repeating delete preserves retry budgets.
-Use `scope retry` to retry terminal failures after resolving their cause; it does not
-change the assignment or restart work that is already running. Completed deletion and deletion of unknown Scope IDs both return `completed:true`,
-including after daemon restart. Other Scopes and the source Policy are unaffected.
+Wait for the assignment to disappear and verify that the file deployment or Gateway
+route has been withdrawn. If cleanup failed, resolve the cause and run `scope retry`
+on the old version. Upgrade once no manual assignments remain. Installations containing
+only automatic Scopes can upgrade directly.
 
 ## Inspect Bindings
 
@@ -766,12 +1026,26 @@ agent-sec-cli --socket "$SOCKET" binding list --limit 100 --offset 0
 agent-sec-cli --socket "$SOCKET" binding get --binding-id "$BINDING_ID"
 ```
 
+`binding get` returns the current revision’s latest Apply results in `status.deployments[]`. Each entry identifies a PEP by `route`. A partial `translate` lists skipped statement IDs from the Binding’s Policy snapshot and their reason codes. A translation failure leaves `deploy` absent. A deployment error is recorded separately; `UNKNOWN` means the remote outcome is unconfirmed. Other selected routes can still run if one PEP fails. A Binding reaches `READY` when every selected route deploys successfully. A partial translation can produce a deployable plan. A retry replaces these results when the worker claims the attempt. Older records have no stage history.
+
+Binding and route `error.code` values contain 1–96 uppercase ASCII letters, digits,
+or underscores. A malformed code appears as `RECONCILE_INTERNAL_ERROR` with its original `error.kind`.
+
+When upgrading the daemon, also upgrade clients that decode responses with the older strict `BindingView` type. They reject a `binding get` response containing deployment details and any `binding list` page containing such a record. The first start upgrades the policy database to version 3. Retain a consistent pre-upgrade database backup for rollback.
+
 Application progresses from `PENDING_APPLY` through `APPLYING` to `READY`.
 Permanent or exhausted failures appear as `APPLY_FAILED` or `DELETE_FAILED` with
-`status.error`; query commands still exit successfully. Process exit or selector
+`status.error`; query commands still exit successfully. Targets already installed for the current Binding revision can remain active after
+`APPLY_FAILED`. When an automatic file Scope publishes a newer revision for the same Policy ID, the old Binding
+reports `FILE_REVISION_SUPERSEDED` until discovery advances or retires the Binding.
+The daemon withdraws its targets even if discovery stops reporting observations. If the
+replacement has already been admitted but its queue is full or stopped, background cleanup
+withdraws the older targets and keeps the Binding ID for retry.
+If a recoverable backend removal failure exhausts its retries while only older targets remain, the daemon retries their removal and retires the Binding after the backend confirms
+absence. A later process observation can create a new Binding. A UID-scoped Policy requires a
+matching UID in that observation. Process exit or selector
 mismatch retires the Binding through the same cleanup path as Scope deletion.
-Cleanup retains uncertain deployment outcomes until absence is confirmed. Automatic
-retries are bounded; `scope retry` retries failed owned work. There is no `--wait`.
+Cleanup retains uncertain deployment outcomes until absence is confirmed. The daemon retries recoverable deployment and removal failures in the background.
 
 ## Common options
 
@@ -797,6 +1071,7 @@ items. Pages may stop early at the 3 MiB encoded item budget.
 | Success | Method result as formatted JSON on stdout; stderr is empty | `0` |
 | Local `policy default` | Raw Cedar on stdout; `--json` selects a JSON source envelope; no daemon request | `0` |
 | Daemon rejection | JSON `{requestId,error:{code,message}}` on stderr; stdout is empty | `1` |
+| Unsupported Cedar schema on create or update | Same JSON error on stderr with code `invalid_argument` and a CLI-generated `requestId` prefixed with `cli-`. The CLI rejects the input before contacting the daemon. | `1` |
 | File, connection, response or output failure | Error explanation on stderr | `1` |
 | Invalid command-line arguments | Usage error on stderr | `2` |
 

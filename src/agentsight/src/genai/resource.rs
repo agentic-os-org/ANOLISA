@@ -17,7 +17,9 @@ impl GenAIBuilder {
             _ => None,
         })?;
         let http = &context.http;
-        if !crate::parser::llm::is_llm_api_path(&http.path) {
+        if crate::parser::llm::is_non_inference_operation(&http.method, &http.path)
+            || !crate::parser::llm::is_llm_api_path(&http.path)
+        {
             return None;
         }
         let request = LLMRequest {

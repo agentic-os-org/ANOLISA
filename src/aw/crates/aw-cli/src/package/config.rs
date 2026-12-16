@@ -40,6 +40,14 @@ pub(crate) fn execute(action: &str, flags: &BTreeMap<String, String>) -> Result<
     if matches!(action, "remove-hook" | "remove-native-source") {
         required("--id")?;
     }
+    if action == "show" {
+        let bytes = aw_package::config_edit::read_configuration_bytes(path)?;
+        let value =
+            aw_config::parse_value(&bytes).map_err(|error| Error::Invalid(error.to_string()))?;
+        if flags.contains_key("--agent") || value["apiVersion"] == "aw/v1alpha2" {
+            return show_effective(path, bytes, flags);
+        }
+    }
     let mut editor = ConfigurationEditor::open(path)?;
     match action {
         "native-sources" => {
@@ -95,6 +103,83 @@ pub(crate) fn execute(action: &str, flags: &BTreeMap<String, String>) -> Result<
     Ok(Some(Outcome::ConfigurationEdited {
         changed: editor.save()?,
     }))
+}
+
+fn show_effective(
+    path: &Path,
+    bytes: Vec<u8>,
+    flags: &BTreeMap<String, String>,
+) -> Result<Option<Outcome>> {
+    let loaded =
+        crate::configuration::from_bytes(path, bytes, flags.get("--binding").map(Path::new))
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+    let value =
+        aw_config::parse_value(&loaded.bytes).map_err(|error| Error::Invalid(error.to_string()))?;
+    if let Some(target) = flags.get("--agent") {
+        let configuration = aw_config::Validator::new()
+            .and_then(|validator| validator.parse(&loaded.bytes))
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let requirements = aw_config::requirements::project(&configuration, target)
+            .map_err(|error| Error::Invalid(error.to_string()))?;
+        let adapter = configuration.as_value()["spec"]["agents"][target]["adapter"]
+            .as_str()
+            .ok_or_else(|| Error::Invalid("target Adapter is missing".into()))?;
+        let hooks = requirements
+            .iter()
+            .map(|hook| {
+                serde_json::json!({
+                    "event":hook.event,
+                    "required":hook.required,
+                    "budget_ms":hook.budget_ms,
+                    "tools":hook.event_tools,
+                    "steps":hook.steps.iter().map(|step| serde_json::json!({
+                        "id":step.step_id,
+                        "provider":step.provider,
+                        "effects":step.effects,
+                        "on_error":step.on_error,
+                        "effective_tools":step.step_tools.iter().filter(|tool| {
+                            aw_config::requirements::selectors_overlap(
+                                &hook.event_tools,
+                                std::slice::from_ref(*tool),
+                                adapter,
+                            )
+                        }).collect::<Vec<_>>(),
+                        "configuration":step.configuration(),
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut view = serde_json::json!({
+            "target":target,
+            "effective_revision":aw_service::launch_service::config_revision(&loaded.bytes),
+            "provider_versions":loaded.provider_versions,
+            "hooks":hooks,
+        });
+        if let Some(source) = loaded.source_sha256 {
+            view["policy_source_sha256"] = source.into();
+        }
+        if let Some(mapping) = loaded.mapping_sha256 {
+            view["policy_mapping_sha256"] = mapping.into();
+        }
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        return Ok(None);
+    }
+    let selected = if let Some(name) = flags.get("--provider") {
+        value["spec"]["providers"].get(name)
+    } else if let Some(event) = flags.get("--event") {
+        if let Some(id) = flags.get("--id") {
+            value["spec"]["events"][event]["steps"]
+                .as_array()
+                .and_then(|steps| steps.iter().find(|step| step["id"] == id.as_str()))
+        } else {
+            value["spec"]["events"].get(event)
+        }
+    } else {
+        Some(&value)
+    }
+    .ok_or_else(|| Error::Invalid("selected Provider, event or Hook is absent".into()))?;
+    println!("{}", serde_json::to_string_pretty(selected)?);
+    Ok(None)
 }
 
 pub(super) fn definition(path: &str) -> Result<serde_json::Value> {

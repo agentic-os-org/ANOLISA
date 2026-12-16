@@ -53,14 +53,14 @@ class ManagedMcpTool(MCPTool):
                 or self._session is not expected[5] or self._client_gen is not expected[6]):
             raise ResidentFailure("AW MCP descriptor or connection changed after binding")
 
-    def aw_bind_invocation(self, invocation: Any) -> None:
+    def aw_bind_invocation(self, invocation: Any, sequence: int) -> None:
         """Capture the actual tool selected by Toolkit before AW authorization."""
         self._check_identity()
         if invocation.call.name != self.name or getattr(invocation, "mcp_dispatch", None) is not None:
             raise ResidentFailure("AW MCP invocation binding is invalid")
         invocation.mcp_dispatch = McpDispatch(
             self, self.mcp_name, self._tool.name, self.name, invocation.arguments,
-            invocation.call.id, invocation.sequence,
+            invocation.call.id, sequence,
         )
         invocation.mcp_entered = False
 
@@ -103,10 +103,10 @@ class ManagedMcpTool(MCPTool):
             raise
 
 
-def bind_mcp_invocation(tool: Any, invocation: Any) -> None:
+def bind_mcp_invocation(tool: Any, invocation: Any, sequence: int) -> None:
     """Bind only tools produced by this module, before resident authorization."""
     if type(tool) is ManagedMcpTool:
-        ManagedMcpTool.aw_bind_invocation(tool, invocation)
+        ManagedMcpTool.aw_bind_invocation(tool, invocation, sequence)
 
 
 async def managed_mcp_tools(client: Any) -> list[ManagedMcpTool]:

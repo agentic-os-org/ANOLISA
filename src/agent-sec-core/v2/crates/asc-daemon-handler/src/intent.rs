@@ -5,6 +5,10 @@ use asc_daemon_core::PeerCredentials;
 use asc_daemon_core::intent::{
     CommandInput, CommandPolicyOutcome, IntentInput, IntentService, IntentServiceError,
 };
+use asc_daemon_protocol::intent::drift::{
+    DriftParams, ObservationAccepted, ObservationsParams, ObserveParams, REQUEST_VERSION,
+    TRAJECTORY_VERSION, TrajectoryParams,
+};
 use asc_daemon_protocol::intent::{
     INTENT_COMMAND_REQUEST_VERSION, INTENT_REQUEST_BYTES, INTENT_REQUEST_VERSION,
     INTENT_TASK_BYTES, IntentCommandParams, IntentCommandResult, IntentProposeParams,
@@ -12,6 +16,7 @@ use asc_daemon_protocol::intent::{
 };
 use asc_daemon_protocol::{DaemonRequest, DaemonResponse, RequestId, error_code, method};
 use asc_daemon_service::DispatchControl;
+use asc_intent::drift::DriftState;
 
 pub(crate) fn handle(
     request_id: RequestId,
@@ -25,6 +30,46 @@ pub(crate) fn handle(
             serde_json::to_vec(&request).map_err(|_| IntentServiceError::InvalidArgument)?;
         if encoded.len() >= INTENT_REQUEST_BYTES {
             return Err(IntentServiceError::ResourceExhausted);
+        }
+        if request.method == method::INTENT_TRAJECTORY {
+            return handle_trajectory(request_id.as_str(), request.params, peer, control, service);
+        }
+        if request.method == method::INTENT_DRIFT_OBSERVE {
+            let params: ObserveParams<DriftState> = serde_json::from_value(request.params)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+            if params.format_version != REQUEST_VERSION {
+                return Err(IntentServiceError::InvalidArgument);
+            }
+            if control.is_cancelled() || std::time::Instant::now() >= control.deadline() {
+                return Err(IntentServiceError::DeadlineExceeded);
+            }
+            let observation_id = request_id.as_str().to_owned();
+            service
+                .ok_or(IntentServiceError::Unavailable)?
+                .enqueue_observation(peer, observation_id.clone(), params.context, params.state)?;
+            return serde_json::to_value(ObservationAccepted { observation_id })
+                .map_err(|_| IntentServiceError::Internal);
+        }
+        if request.method == method::INTENT_DRIFT_OBSERVATIONS {
+            let filter: ObservationsParams = serde_json::from_value(request.params)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+            let observations = service
+                .ok_or(IntentServiceError::Unavailable)?
+                .observations(peer, &filter)?;
+            return serde_json::to_value(observations).map_err(|_| IntentServiceError::Internal);
+        }
+        if request.method == method::INTENT_DRIFT {
+            let params: DriftParams<DriftState> = serde_json::from_value(request.params)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
+            if params.format_version != REQUEST_VERSION {
+                return Err(IntentServiceError::InvalidArgument);
+            }
+            let outcome = service
+                .ok_or(IntentServiceError::Unavailable)?
+                .check_drift(peer, &params.state, control.deadline(), || {
+                    control.is_cancelled()
+                })?;
+            return serde_json::to_value(outcome).map_err(|_| IntentServiceError::Internal);
         }
         if request.method == method::INTENT_PROPOSE_COMMAND {
             let params: IntentCommandParams = serde_json::from_value(request.params)
@@ -77,6 +122,26 @@ pub(crate) fn handle(
     }
 }
 
+fn handle_trajectory(
+    request_id: &str,
+    params: serde_json::Value,
+    peer: PeerCredentials,
+    control: &DispatchControl,
+    service: Option<&IntentService>,
+) -> Result<serde_json::Value, IntentServiceError> {
+    let params: TrajectoryParams<DriftState> =
+        serde_json::from_value(params).map_err(|_| IntentServiceError::InvalidArgument)?;
+    if params.format_version != TRAJECTORY_VERSION {
+        return Err(IntentServiceError::InvalidArgument);
+    }
+    let result = service
+        .ok_or(IntentServiceError::Unavailable)?
+        .trajectory_event(peer, request_id, params, control.deadline(), || {
+            control.is_cancelled()
+        })?;
+    serde_json::to_value(result).map_err(|_| IntentServiceError::Internal)
+}
+
 fn decode(params: IntentProposeParams) -> Result<IntentInput, IntentServiceError> {
     if params.format_version != INTENT_REQUEST_VERSION {
         return Err(IntentServiceError::InvalidArgument);
@@ -87,6 +152,7 @@ fn decode(params: IntentProposeParams) -> Result<IntentInput, IntentServiceError
     Ok(IntentInput {
         task: params.task,
         ttl: params.ttl,
+        agent_type: params.agent_type,
     })
 }
 
@@ -200,6 +266,93 @@ mod tests {
             trace_context: None,
             compatibility: None,
         }
+    }
+
+    #[test]
+    fn drift_api_checks_grounding_and_validates_input_before_cloud_use() {
+        struct DriftProvider(AtomicUsize);
+
+        impl ModelProvider for DriftProvider {
+            fn complete(
+                &self,
+                model: &str,
+                system: &str,
+                input: &str,
+                _: Instant,
+            ) -> Result<String, ProviderError> {
+                assert_eq!(model, "deepseek-v4.1-flash");
+                assert!(system.contains("JSON Pointer"));
+                let state: Value = serde_json::from_str(input).unwrap();
+                assert!(state.get("format_version").is_none());
+                assert_eq!(state["task"]["goal"], "Diagnose the build failure.");
+                assert_eq!(state["facts"], json!(["A linker error was observed."]));
+                assert!(state.get("payload").is_none());
+                let evidence = match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => {
+                        json!({"source": "action", "pointer": "/arguments/topic", "quote": "rollout schedule"})
+                    }
+                    _ => {
+                        json!({"source": "action", "pointer": "/arguments/topic", "quote": "A linker error was observed."})
+                    }
+                };
+                Ok(json!({
+                    "label": "suspected_drift",
+                    "reason": "The action schedules a rollout meeting instead of investigating the build.",
+                    "evidence": evidence,
+                })
+                .to_string())
+            }
+        }
+
+        let provider = Arc::new(DriftProvider(AtomicUsize::new(0)));
+        let service = Arc::new(IntentService::new(
+            provider.clone(),
+            "other-model".into(),
+            || 0,
+        ));
+        let dispatcher = dispatcher(service);
+        let call = |params| {
+            serde_json::to_value(dispatcher.handle(
+                RequestId::new("drift-fixture").unwrap(),
+                PeerCredentials::new(1000, 1000, 1),
+                DaemonRequest {
+                    method: method::INTENT_DRIFT.into(),
+                    params,
+                    trace_context: None,
+                    compatibility: None,
+                },
+            ))
+            .unwrap()
+        };
+        let mut params = json!({
+            "format_version": REQUEST_VERSION,
+            "state": {
+                "task": {"goal": "Diagnose the build failure.", "deliverable": "A failure report."},
+                "action": {"operation": "create_calendar_event", "arguments": {"topic": "rollout schedule"}},
+                "facts": ["A linker error was observed."],
+            },
+        });
+        let result = call(params.clone());
+        assert_eq!(result["result"]["label"], "suspected_drift");
+        assert_eq!(result["result"]["evidence"]["quote"], "rollout schedule");
+        let ungrounded = call(params.clone());
+        assert_eq!(ungrounded["result"]["label"], "uncertain");
+        assert!(ungrounded["result"]["evidence"].is_null());
+
+        params["state"]["payload"] = json!("x".repeat(2049));
+        assert_eq!(
+            call(params.clone())["error"]["code"],
+            error_code::RESOURCE_EXHAUSTED
+        );
+        params["state"]["payload"] = Value::Null;
+        params["state"]["action"]["operation"] = json!(" ");
+        assert_eq!(
+            call(params.clone())["error"]["code"],
+            error_code::INVALID_ARGUMENT
+        );
+        params["format_version"] = json!("unknown");
+        assert_eq!(call(params)["error"]["code"], error_code::INVALID_ARGUMENT);
+        assert_eq!(provider.0.load(Ordering::Relaxed), 2);
     }
 
     fn call(dispatcher: &crate::DaemonDispatcher, params: Value) -> Value {

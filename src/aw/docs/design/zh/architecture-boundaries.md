@@ -5,6 +5,54 @@
 AW 内部接入库随 AW 编译，具体 Provider 通过进程协议接入。AW 负责运行接入与
 Provider 配置；组件 owner 构建自己的后端，distribution 选择并封装这些交付件。
 
+## 生命周期归属
+
+启动 Agent 的一方拥有其生命周期。`aw run` 可按启动合同管理自己创建的子进程。
+SDK、插件和 `--sdk-pid` 侧边挂载只管理自身注册、回调和资源。
+`tool.before` 阻断只授权拒绝本次派发，`tool.after` 脱敏只授权处理本次结果。
+两者均不授予终止 Run、关闭会话或封锁 worker 的权限。
+
+原生 `aw run` 路径先完成所选 Provider 的发现、配置校验和步骤准入。启动器取得
+活跃子进程后，由 Service 核验并绑定到受管实例，再放行子进程执行 Agent。启动器
+负责终端交接、信号传递和进程组清理。原生 Hook 的就绪状态和必需效果仍分别在
+框架启动及实际执行点核验。
+
+`--sdk-pid` 由应用进程启动协作监听。CLI 通过管理端点请求挂载，SDK 在语义端点
+核验 PID 与启动时间，确认已安装的路由，再在实例下建立任务 Scope。启动、调度和
+退出由应用控制。两种模式共用 Host、Provider 执行和审计链。
+
+参见[服务端点](runtime/local-service.md#端点)及
+[Provider 身份合同](../../../../../docs/developer-guide/zh/aw/providers/protocol.md#身份)。
+
+所有侧边挂载必须遵守五条约束。
+
+1. **保障原生服务启动。** 配置或安装失败应通知挂载方。只有回调确实可用才能报告 Ready。
+2. **将故障限制在对应操作。** 观察失败可跳过，必需检查无法完成时在执行前拒绝本次操作。
+   已执行工具的受保护结果无法核验时，隐藏原文并向模型返回安全提示，让当前 Run 继续。禁止自动重放工具。
+3. **保障后续请求独立准入。** 隔离异常的 AW 绑定。仍在运行的任务和凭据由原所有者持有，
+   直到确认收尾。AW 释放失败不得导致 worker 停止服务。
+4. **保留原生取消、异常、回复和退出语义。** 清理诊断不得覆盖原生执行结果。
+5. **按宿主能力恢复挂载。** 限制发现和清理的等待时间，避免每个请求重复等待。
+   支持重新挂载的 SDK worker 复用后台连接机制，在下一次安全的任务边界采用新注册，无需重启。
+   独立的 [Hermes Gateway 插件](adapters/hermes-adapter.md) 缺少重新挂载接口。
+   注册回执丢失时，先隔离归属未确认的绑定，核对注册和子进程归属，再重启对应 Gateway 完成挂载。
+
+适配器负责映射原生工具名和交付决策。事件与步骤的选择器同时命中才触发对应检查，
+带框架限定的选择器按原生名称匹配。影子观察也可以触发事件。事件一旦开始，适配器须保留完整
+回调顺序，由 Service 执行策略并完成收尾。只有命中的强制检查可以限制派发或结果交付。
+仅为后置 Hook 记录调用时，框架仍可在执行前整理参数。
+
+当前任务依据已准入的策略快照识别无关工具。策略可能更新，上一任务的选择器不能授权新任务交付原文。
+已配置保护且当前策略未知时，局部拒绝无法核验的操作。没有输入检查时，文本回复可继续。
+显式输入检查仍可拒绝本次提交。
+
+适配器须核查流式事件、持久化结果和错误通道。框架无法隐藏原文或表达局部拒绝时，应在安装或派发前
+拒绝不支持的保护组合，并在适配合同中说明实际限制。显式允许无保护降级时，须说明原文可能直接交付。
+
+验收需覆盖挂载前、执行中及释放时失联，核对工具副作用、流式事件、模型上下文、同轮下一工具、
+独立请求和原生取消。支持重新挂载的 SDK worker 需验证进程内恢复，独立 Gateway 需验证
+隔离、归属核对和重启恢复。测试使用合成数据，故障日志只记录阶段和错误类别。
+
 ## 目录与责任
 
 ```text
@@ -27,6 +75,7 @@ ANOLISA/
 │   ├── tests/                     # 回归矩阵、原生验收清单与共享检查
 │   └── scripts/                   # 统一检查入口
 ├── providers/                     # 具体 Provider 的独立协作目录
+│   ├── ask/                       # Shell 审批
 │   ├── agent-sec-core/            # 独立 workspace、锁文件、源码与测试
 │   └── tokenless/                 # 独立 workspace、锁文件、源码与测试
 ├── src/agent-sec-core/            # 安全引擎及公开产品接口
@@ -36,15 +85,19 @@ ANOLISA/
 ```
 
 `providers/` 接受第一方和社区实现，也允许 Provider 在外部仓库维护、使用其他语言。
-两个收录的 Rust 实现保留 `aw-provider-sec-core`、`aw-provider-tokenless` 包名和二进制名。
+收录的 Rust 实现使用 `aw-provider-ask`、`aw-provider-sec-core`、`aw-provider-tokenless` 包名和二进制名。
 AW workspace 的普通依赖和测试依赖均不引用它们。
+
+短策略解析与确定性展开归 `aw-config`，原生 Shell／结果声明归 `aw-adapter`，
+`aw-cli` 将二者与生成的部署绑定组合。具体 Provider 版本、程序和 backend 位置
+仍由发行或部署提供，框架 crate 不依赖具体 Provider 实现。
 
 ## Adapter 与服务之间传什么
 
 `aw-cli` 提供统一 `aw` 命令；独立 `aw-package` 可执行文件已删除，Rust crate 保留。
 CLI 通过 `aw-package` 完成本地 Provider 管理与离线编辑；文件校验与事务保留在其
 私有 `store` 模块，运行时读锁归 `aw-exec`。产品安装仍归发行方或原生管理器负责。`make -C src/aw build` 构建 AW CLI，
-`make -C distribution aw-packages VERSION=0.2.2 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 调用 `distribution/packaging/aw/`
+`make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless' OUTPUT="$PWD/target/aw-packages"` 调用 `distribution/packaging/aw/`
 中的普通构建/打包脚本；具体后端打包和配置默认值由 distribution 管理。
 `aw-service` 以库形式提供客户端与服务；底层库不依赖 `aw-cli`。
 启动器和服务共同使用 `aw-adapter`；Adapter 不依赖 service、Host 或 CLI 内部类型。
@@ -113,7 +166,7 @@ core 与后端安装不属于 AW 的 Provider 管理 API。
 
 ## 回归边界
 
-从仓库根运行 `python3 src/aw/scripts/check.py`。入口分别检查三个 workspace 的
+从仓库根运行 `python3 src/aw/scripts/check.py`。入口分别检查框架与各个 Provider workspace 的
 格式、Clippy、locked 测试和 rustdoc，再核对合并后的可运行用例、能力矩阵和
 Python/JavaScript 摘要向量。缺失 Provider workspace、反向依赖、漏掉矩阵用例、
 被忽略的必跑测试或越界源码都必须失败。

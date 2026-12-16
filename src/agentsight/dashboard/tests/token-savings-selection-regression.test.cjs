@@ -73,6 +73,17 @@ function createHooksDriver() {
       }
       return due.length;
     },
+    unmount() {
+      for (let index = 0; index < effectCleanups.length; index += 1) {
+        if (typeof effectCleanups[index] === 'function') {
+          effectCleanups[index]();
+          effectCleanups[index] = undefined;
+        }
+      }
+    },
+    resetEffectDeps() {
+      effectDeps.length = 0;
+    },
     useState(initial) {
       const slot = slots[driver._cursor] ?? {
         value: typeof initial === 'function' ? initial() : initial,
@@ -657,4 +668,313 @@ test('agent dropdown reloads on range changes, ignores stale replies, and keeps 
     ['', 'pinned-agent', 'gemini'],
     'superseded historical fetchAgentNames response must not overwrite newer range options',
   );
+});
+
+test('out-of-order fetchTokenSavings responses drop stale data and abort superseded requests', async () => {
+  const harness = makeHarness();
+  try {
+    commit(harness);
+
+    const first = harness.handleQuery();
+    const second = harness.handleQuery();
+
+    assert.equal(harness.calls.fetchTokenSavings.length, 2);
+    const firstOptions = harness.calls.fetchTokenSavings[0].args[3];
+    const secondOptions = harness.calls.fetchTokenSavings[1].args[3];
+    assert.ok(firstOptions && firstOptions.signal instanceof AbortSignal);
+    assert.ok(secondOptions && secondOptions.signal instanceof AbortSignal);
+    assert.equal(firstOptions.signal.aborted, true, 'starting a newer query must abort the prior signal');
+    assert.equal(secondOptions.signal.aborted, false, 'the active query signal must stay active');
+
+    let tree = await resolveQuery(harness, 1, rangeWithSessions(sessionOf('sess-new', 'agent-new')));
+    await second;
+    assert.ok(findSessionRow(tree, 'sess-new'), 'newer query results must render');
+
+    tree = await resolveQuery(harness, 0, rangeWithSessions(sessionOf('sess-stale', 'agent-stale')));
+    await first;
+    assert.ok(findSessionRow(tree, 'sess-new'), 'newer query snapshot must stay on screen');
+    assert.ok(!findSessionRow(tree, 'sess-stale'), 'stale query response must be dropped');
+  } finally {
+    harness.driver.unmount();
+  }
+});
+
+test('stale query failures neither clear newer loading state nor overwrite newer data with an error', async () => {
+  const harness = makeHarness();
+  try {
+    commit(harness);
+
+    // Case 1: stale query rejects while the newer query is still in flight.
+    const first = harness.handleQuery();
+    const second = harness.handleQuery();
+
+    let tree = await rejectQuery(harness, 0, 'stale timeout');
+    await first;
+    assert.ok(!textOf(tree).includes('stale timeout'), 'stale failure must not surface an error banner');
+    assert.ok(findButtonByText(tree, 'common.querying'), 'stale failure must not clear newer loading state');
+    assert.equal(findButtonByText(tree, 'common.querying').props.disabled, true);
+    assert.ok(!findButtonByText(tree, 'ts.exportCsv'), 'results stay hidden while the newer query is loading');
+
+    tree = await resolveQuery(harness, 1, rangeWithSessions(sessionOf('sess-fresh', 'agent-fresh')));
+    await second;
+    assert.ok(findSessionRow(tree, 'sess-fresh'), 'newer query must complete cleanly after stale failure');
+    assert.ok(findButtonByText(tree, 'common.query'), 'loading must settle once the newer query completes');
+    assert.ok(!textOf(tree).includes('stale timeout'));
+
+    // Case 2: stale query rejects after the newer query has already succeeded.
+    const third = harness.handleQuery();
+    const fourth = harness.handleQuery();
+
+    tree = await resolveQuery(harness, 3, rangeWithSessions(sessionOf('sess-latest', 'agent-latest')));
+    await fourth;
+    assert.ok(findSessionRow(tree, 'sess-latest'));
+
+    tree = await rejectQuery(harness, 2, 'late stale failure');
+    await third;
+    assert.ok(findSessionRow(tree, 'sess-latest'), 'newer snapshot must remain intact after late stale error');
+    assert.ok(!textOf(tree).includes('late stale failure'), 'late stale error must not render an error banner');
+    assert.notEqual(
+      findButtonByText(tree, 'ts.exportCsv').props.disabled,
+      true,
+      'export must remain enabled when only a superseded query failed',
+    );
+  } finally {
+    harness.driver.unmount();
+  }
+});
+
+test('unmounting aborts an in-flight query and ignores its late settlement', async () => {
+  const resolveHarness = makeHarness();
+  commit(resolveHarness);
+  const pendingResolve = resolveHarness.handleQuery();
+  const resolveSignal = resolveHarness.calls.fetchTokenSavings[0].args[3].signal;
+  assert.equal(resolveSignal.aborted, false);
+
+  resolveHarness.driver.unmount();
+  assert.equal(resolveSignal.aborted, true, 'unmount must abort the active query signal');
+
+  resolveHarness.calls.fetchTokenSavings[0].resolve(
+    rangeWithSessions(sessionOf('sess-late', 'agent-late')),
+  );
+  await pendingResolve;
+  await settle();
+  const resolveTree = resolveHarness.render();
+  assert.ok(!findSessionRow(resolveTree, 'sess-late'), 'late response after unmount must not write sessions');
+  assert.ok(
+    findButtonByText(resolveTree, 'common.querying'),
+    'late response after unmount must not call setLoading(false)',
+  );
+
+  const rejectHarness = makeHarness();
+  commit(rejectHarness);
+  const pendingReject = rejectHarness.handleQuery();
+  const rejectSignal = rejectHarness.calls.fetchTokenSavings[0].args[3].signal;
+  assert.equal(rejectSignal.aborted, false);
+
+  rejectHarness.driver.unmount();
+  assert.equal(rejectSignal.aborted, true, 'unmount must abort the active query signal');
+
+  rejectHarness.calls.fetchTokenSavings[0].reject(new Error('post-unmount failure'));
+  await pendingReject;
+  await settle();
+  const rejectTree = rejectHarness.render();
+  assert.ok(!textOf(rejectTree).includes('post-unmount failure'), 'late rejection after unmount must not set error');
+  assert.ok(
+    findButtonByText(rejectTree, 'common.querying'),
+    'late rejection after unmount must not call setLoading(false)',
+  );
+});
+
+test('StrictMode mount cleanup remount cleanly re-issues the deep-link auto-query', async () => {
+  const harness = makeHarness('session_id=sess-deep');
+  try {
+    commit(harness);
+    assert.equal(harness.calls.fetchTokenSavings.length, 1, 'initial mount must issue auto-query');
+    const firstSignal = harness.calls.fetchTokenSavings[0].args[3].signal;
+    assert.equal(firstSignal.aborted, false);
+
+    harness.driver.unmount();
+    assert.equal(firstSignal.aborted, true, 'StrictMode cleanup must abort the first mount query');
+    harness.driver.resetEffectDeps();
+    commit(harness);
+
+    assert.equal(
+      harness.calls.fetchTokenSavings.length,
+      2,
+      'StrictMode remount must re-issue the deep-link auto-query',
+    );
+    const secondSignal = harness.calls.fetchTokenSavings[1].args[3].signal;
+    assert.equal(secondSignal.aborted, false);
+
+    let tree = await resolveQuery(harness, 0, rangeWithSessions(sessionOf('sess-stale', 'agent-old')));
+    assert.ok(!findSessionRow(tree, 'sess-stale'));
+    assert.ok(findButtonByText(tree, 'common.querying'));
+
+    tree = await resolveQuery(harness, 1, rangeWithSessions(sessionOf('sess-deep', 'agent-new')));
+    assert.ok(findSessionRow(tree, 'sess-deep'), 'remount auto-query must populate the deep-linked session');
+    assert.ok(!findSessionRow(tree, 'sess-stale'));
+  } finally {
+    harness.driver.unmount();
+  }
+});
+
+test('unknown backend optimization categories render safely in breakdown and detail rows', async () => {
+  const harness = makeHarness();
+  const makeItem = (id, category) => ({
+    id,
+    category,
+    title: `Title for ${category}`,
+    strategy: 'compress-response',
+    strategy_label: 'Response Compression',
+    before_tokens: 1000,
+    after_tokens: 400,
+    saved_tokens: 600,
+    compounded_saved: 1200,
+    compounding_turns: 2,
+    compression_ratio: 60,
+    explanation: 'Compressed payload',
+    before_summary: '',
+    after_summary: '',
+    optimization_reason: '',
+    before_text: null,
+    after_text: null,
+    diff_lines: [],
+  });
+
+  try {
+    const first = harness.handleQuery();
+    const tree = await resolveQuery(harness, 0, rangeWithSessions({
+      ...sessionOf('sess-unknown-cat', 'agent-A'),
+      optimization_items: [
+        makeItem('opt-1', 'context_prune'),
+        makeItem('opt-2', 'toString'),
+      ],
+    }));
+    await first;
+
+    const breakdownEl = findAll(
+      tree,
+      (el) => typeof el.type === 'function' && el.type.name === 'SavingsBreakdownPanel',
+    )[0];
+    assert.ok(breakdownEl, 'SavingsBreakdownPanel must render');
+    const breakdownDriver = createHooksDriver();
+    harness.currentDriver = breakdownDriver;
+    const breakdownTree = breakdownDriver.render(breakdownEl.type, breakdownEl.props).element;
+    harness.currentDriver = harness.driver;
+    assert.ok(textOf(breakdownTree).includes('context_prune'));
+    assert.ok(textOf(breakdownTree).includes('toString'));
+
+    let row = renderSessionRow(harness, tree, 'sess-unknown-cat');
+    const clickableRow = findAll(
+      row.tree,
+      (el) => el.type === 'tr' && el.props && typeof el.props.onClick === 'function',
+    )[0];
+    clickableRow.props.onClick();
+    row.rowDriver.flushEffects();
+    row = renderSessionRow(harness, tree, 'sess-unknown-cat');
+
+    const optRows = findAll(
+      row.tree,
+      (el) => typeof el.type === 'function' && el.type.name === 'OptimizationTableRow',
+    );
+    assert.equal(optRows.length, 2, 'both unknown-category optimization rows must render');
+
+    for (const [idx, expectedCategory] of ['context_prune', 'toString'].entries()) {
+      const optDriver = createHooksDriver();
+      harness.currentDriver = optDriver;
+      const optTree = optDriver.render(optRows[idx].type, optRows[idx].props).element;
+      harness.currentDriver = harness.driver;
+
+      const badge = findAll(
+        optTree,
+        (el) => el.type === 'span' && textOf(el) === expectedCategory,
+      )[0];
+      assert.ok(badge, `OptimizationTableRow must render fallback label for ${expectedCategory}`);
+      assert.ok(badge.props.className.includes('bg-gray-100'));
+      assert.ok(badge.props.className.includes('text-gray-700'));
+    }
+  } finally {
+    harness.driver.unmount();
+  }
+});
+
+test('non-finite, negative, zero, overflowing, and inverted URL start/end params fall back safely', () => {
+  const before = Date.now();
+  for (const query of [
+    'start=Infinity&end=-Infinity',
+    'start=-1000&end=0',
+    'start=NaN&end=1e309',
+    'start=1e305&end=1e20',
+    'start=9223372036855&end=0.5',
+    'start=1700086400000&end=1700000000000',
+    'start=NaN&end=1000',
+  ]) {
+    const harness = makeHarness(query);
+    try {
+      const tree = commit(harness);
+      const after = Date.now();
+
+      const pickers = findAll(
+        tree,
+        (el) => typeof el.type === 'function' && el.type.name === 'DateTimePicker',
+      );
+      const startPicker = pickers.find((p) => p.props.label === 'common.startTime');
+      const endPicker = pickers.find((p) => p.props.label === 'common.endTime');
+      assert.ok(startPicker && endPicker, `DateTimePickers must render for ${query}`);
+
+      const startVal = startPicker.props.value;
+      const endVal = endPicker.props.value;
+      assert.ok(Number.isFinite(startVal) && startVal > 0, `startMs must be finite positive for ${query}`);
+      assert.ok(Number.isFinite(endVal) && endVal > 0, `endMs must be finite positive for ${query}`);
+      assert.ok(startVal <= endVal, `startMs must not exceed endMs for ${query}`);
+      assert.equal(endVal - startVal, 24 * 3600 * 1000, `fallback range must be 24h for ${query}`);
+      assert.ok(endVal >= before && endVal <= after, `endMs must default to now for ${query}`);
+
+      void harness.handleQuery();
+      const [startNs, endNs] = harness.calls.fetchTokenSavings[0].args;
+      assert.equal(startNs, startVal * 1_000_000);
+      assert.equal(endNs, endVal * 1_000_000);
+      assert.ok(Number.isFinite(startNs) && startNs > 0);
+      assert.ok(Number.isFinite(endNs) && endNs > 0);
+    } finally {
+      harness.driver.unmount();
+    }
+  }
+
+  // Valid start with invalid end keeps the valid start and defaults only end to now.
+  const mixedBefore = Date.now();
+  const mixedStart = 1_700_000_000_000;
+  const mixed = makeHarness(`start=${mixedStart}&end=Infinity`);
+  try {
+    const tree = commit(mixed);
+    const mixedAfter = Date.now();
+    const pickers = findAll(
+      tree,
+      (el) => typeof el.type === 'function' && el.type.name === 'DateTimePicker',
+    );
+    const startPicker = pickers.find((p) => p.props.label === 'common.startTime');
+    const endPicker = pickers.find((p) => p.props.label === 'common.endTime');
+    assert.equal(startPicker.props.value, mixedStart);
+    assert.ok(endPicker.props.value >= mixedBefore && endPicker.props.value <= mixedAfter);
+  } finally {
+    mixed.driver.unmount();
+  }
+
+  // Invalid start with a valid historical end anchors a 24h window ending at that timestamp.
+  const pastEnd = 1_700_086_400_000;
+  const pastOnlyEnd = makeHarness(`start=NaN&end=${pastEnd}`);
+  try {
+    const tree = commit(pastOnlyEnd);
+    const pickers = findAll(
+      tree,
+      (el) => typeof el.type === 'function' && el.type.name === 'DateTimePicker',
+    );
+    const startPicker = pickers.find((p) => p.props.label === 'common.startTime');
+    const endPicker = pickers.find((p) => p.props.label === 'common.endTime');
+    assert.equal(endPicker.props.value, pastEnd);
+    assert.equal(startPicker.props.value, pastEnd - 24 * 3600 * 1000);
+    assert.ok(startPicker.props.value > 0 && startPicker.props.value <= endPicker.props.value);
+  } finally {
+    pastOnlyEnd.driver.unmount();
+  }
 });

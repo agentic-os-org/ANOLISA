@@ -23,6 +23,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let agents = spec["agents"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, agent) in agents {
         crate::http_hosts::validate(name, agent)?;
+        crate::instrumentation::profiles(name, agent)?;
         adapters.insert(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?);
         require(
             agent.get("qoder_sdk").is_none() || agent["adapter"] == "qoder-sdk",
@@ -38,6 +39,12 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let providers = spec["providers"].as_object().ok_or(Error::InvalidSchema)?;
     let events = spec["events"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, provider) in providers {
+        require(
+            provider.get("include_compaction_context").is_none()
+                || provider["protocol"] == crate::PROVIDER_PROTOCOL,
+            &format!("/spec/providers/{name}/include_compaction_context"),
+            "compaction context requires a structured Provider",
+        )?;
         if let Some(view) = provider.get("view") {
             require(
                 view["transport"]["argv"][0]
@@ -66,8 +73,15 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             &format!("{path}/required"),
             "a disabled event cannot be required",
         )?;
-        let runtime_non_tool =
-            matches!(name.as_str(), "session.start" | "turn.stop" | "session.end");
+        let runtime_non_tool = matches!(
+            name.as_str(),
+            "session.start"
+                | "turn.stop"
+                | "session.end"
+                | "model.before_request"
+                | "compact.before"
+                | "compact.after"
+        );
         validate_match(
             event,
             &path,
@@ -109,7 +123,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "step shape must match the referenced Provider protocol",
             )?;
             require(
-                protocol != "aw-provider/v1alpha1" || step.get("operation").is_some(),
+                protocol != crate::PROVIDER_PROTOCOL || step.get("operation").is_some(),
                 &format!("{path}/operation"),
                 "structured Providers require an explicit operation",
             )?;
@@ -126,6 +140,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "configured reason codes belong only to boolean hooks",
             )?;
             validate_step_mode(name, step, protocol, providers, &path)?;
+            if step["assurance"] == "best_effort" {
+                require(
+                    step["on_error"] == "report"
+                        && !step["effects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e == "block" || e == "ask" || e == "replace_input"),
+                    &path,
+                    "best-effort steps require report and non-blocking effects",
+                )?;
+            }
             require(
                 !native || matches!(name.as_str(), "tool.before" | "tool.after"),
                 &path,
@@ -149,27 +175,20 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     "tool.before" => {
                         matches!(effect, "observe" | "block" | "replace_input" | "ask")
                     }
+                    "permission.request" => matches!(effect, "observe" | "block" | "ask"),
                     "tool.after" => matches!(effect, "observe" | "replace_result"),
-                    "input.submit" | "turn.stop" | "security.violation" => {
+                    name if decision_event(name) => {
                         matches!(effect, "observe" | "block")
                     }
                     _ => effect == "observe",
                 };
                 require(allowed, &path, "effect is not defined for this event")?;
-                require(
-                    !(active && effect == "ask"),
-                    &path,
-                    "ask is reserved; active approval steps are not supported in this revision",
-                )?;
             }
             let on_error = step["on_error"].as_str().ok_or(Error::InvalidSchema)?;
             require(
                 match on_error {
                     "report" => true,
-                    "block" => matches!(
-                        name.as_str(),
-                        "input.submit" | "tool.before" | "turn.stop" | "security.violation"
-                    ),
+                    "block" => name == "tool.before" || decision_event(name),
                     "withhold_result" => name == "tool.after",
                     _ => false,
                 },
@@ -194,6 +213,18 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) fn decision_event(name: &str) -> bool {
+    matches!(
+        name,
+        "input.submit"
+            | "permission.request"
+            | "turn.stop"
+            | "security.violation"
+            | "model.before_request"
+            | "compact.before"
+    )
+}
+
 fn validate_step_mode(
     event: &str,
     step: &Value,
@@ -204,7 +235,7 @@ fn validate_step_mode(
     let shadow = step["mode"] == "shadow";
     let decision = step["decision"] == true;
     require(
-        !(shadow || decision) || protocol == "aw-provider/v1alpha1",
+        !(shadow || decision) || protocol == crate::PROVIDER_PROTOCOL,
         path,
         "shadow and decisions require a structured Provider",
     )?;
@@ -215,14 +246,12 @@ fn validate_step_mode(
     )?;
     if decision {
         require(
-            matches!(
-                event,
-                "tool.before" | "input.submit" | "turn.stop" | "security.violation"
-            ) && step["effects"].as_array().is_some_and(|effects| {
-                effects
-                    .iter()
-                    .all(|effect| effect == "observe" || effect == "block")
-            }),
+            (event == "tool.before" || decision_event(event))
+                && step["effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
+                }),
             path,
             "Provider decisions require a blocking gate and observe or block effects",
         )?;
@@ -244,7 +273,7 @@ fn validate_step_mode(
                 step["provider"] != provider
                     && providers
                         .get(provider)
-                        .is_some_and(|value| value["protocol"] == "aw-provider/v1alpha1"),
+                        .is_some_and(|value| value["protocol"] == crate::PROVIDER_PROTOCOL),
                 &format!("{path}/obligations/{kind}/provider"),
                 "an obligation must route to a different configured structured Provider",
             )?;

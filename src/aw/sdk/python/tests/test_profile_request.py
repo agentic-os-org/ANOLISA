@@ -165,6 +165,35 @@ class ProfileRequestTests(ProfileFixture):
                 finally:
                     await profile.teardown()
 
+    async def test_async_method_forwards_self_keyword(self) -> None:
+        class Agent:
+            async def run(agent, /, **kwargs: dict) -> tuple["Agent", dict]:
+                return agent, kwargs["self"]
+
+        self.module.Agent = Agent
+        spec = target(
+            MODULE,
+            "Agent.run",
+            call="async",
+            hooks={"tool.before": capability()},
+            fields={
+                "tool_name": {"const": "run"},
+                "input": field("kwarg.self", "json"),
+            },
+        )
+        profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
+        agent = Agent()
+        payload = {"items": ["checked"]}
+        async with profile.request():
+            receiver, data = await agent.run(self=payload)
+        self.assertIs(receiver, agent)
+        self.assertEqual(data, payload)
+        self.assertIsNot(data, payload)
+        self.assertEqual(len(self.tasks[0].events), 1)
+        event, request = self.tasks[0].events[0]
+        self.assertEqual(event, "tool.before")
+        self.assertEqual(request["input"], payload)
+
     async def test_checked_argument_isolated_through_native_execution(self) -> None:
         entered, resume = asyncio.Event(), asyncio.Event()
         marker = object()
@@ -185,6 +214,25 @@ class ProfileRequestTests(ProfileFixture):
                     AwError, "source_probe_receiver_input_unsupported"
                 ):
                     ProfileSource.probe(document(spec))
+        perm_spec = tool_target("Agent.run")
+        perm_spec["hooks"] = {
+            "permission.request": capability(
+                "block", "ask", actions=("report",), mode="control"
+            )
+        }
+        del perm_spec["fields"]["result"]
+        for receiver_input in ("receiver.payload", "kwarg.self.payload"):
+            with self.subTest(
+                event="permission.request", receiver_input=receiver_input
+            ):
+                perm_spec["fields"]["input"] = field(receiver_input, "json")
+                with self.assertRaisesRegex(
+                    AwError, "source_probe_receiver_input_unsupported"
+                ):
+                    ProfileSource.probe(
+                        document(perm_spec),
+                        on_approval_requested=lambda *_: "allow_once",
+                    )
         spec["fields"]["input"] = field("arg.0.payload", "json")
         profile = await self.activate([spec], AsyncMock(return_value=CONTINUE))
         agent = Agent()

@@ -1,6 +1,9 @@
 //! Profile launcher contracts without an installed framework or model credentials.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
+#[path = "regression/tool_scope.rs"]
+mod scope;
+#[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;
 
@@ -40,7 +43,7 @@ fn setup(f: &Fixture, mode: &str) -> Value {
     let mut document = f.document();
     document["spec"]["agents"] = json!({"dsh":{"adapter":"deepseek-harness",
         "argv":[executable, "--profile", "headless", "task"]}});
-    document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1",
+    document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2",
         "config":{}, "timeout_ms":1000, "max_output_bytes":65536,
         "transport":{"type":"stdio", "location":"agent", "argv":[f.python, fixture.join("policy.py"), f.root, mode]}}});
     document["spec"]["events"] = json!({
@@ -61,6 +64,25 @@ fn launch(f: &Fixture, mode: &str) -> Command {
         .args(["--agent", "dsh"])
         .env("DSH_TEST_MODE", mode);
     command
+}
+
+#[test]
+fn pre_compact_observers_share_the_start_marker_and_drain_after_failure() {
+    let f = Fixture::new();
+    let mut document = setup(&f, "allow");
+    f.compact_observers(&mut document);
+    let service = Service::start(&f, &document);
+    assert_eq!(f.successful(launch(&f, "compact"))["executed"], true);
+    let events = f.compact_events();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], events[1]);
+    assert_eq!(events[0]["turn_id"], "0");
+    assert_eq!(
+        events[0]["compaction"],
+        json!({"id":"native-operation","trigger":"automatic"})
+    );
+    assert_eq!(events[0]["native"], json!({}));
+    service.released(&f);
 }
 
 #[test]
@@ -200,10 +222,16 @@ fn invalid_release_or_profile_fails_before_service_start() {
 
 #[test]
 fn cordis_bridge_attaches_by_pid_and_adopts_each_task_result() {
-    for mode in ["replace", "error-after"] {
+    for (mode, action) in [
+        ("replace", "withhold_result"),
+        ("error-after", "withhold_result"),
+        ("error-after", "report"),
+    ] {
         let f = Fixture::new();
         let mut document = setup(&f, mode);
-        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!("withhold_result");
+        document["spec"]["events"]["session.start"] = json!({"enabled":true, "steps":[
+            {"id":"start","provider":"policy","operation":"start","effects":["observe"],"on_error":"report"}]});
+        document["spec"]["events"]["tool.after"]["steps"][0]["on_error"] = json!(action);
         let service = Service::start(&f, &document);
         fs::set_permissions(f.root.join("aw.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let mut descriptor = f.command();
@@ -240,5 +268,36 @@ fn cordis_bridge_attaches_by_pid_and_adopts_each_task_result() {
             String::from_utf8_lossy(&output.stderr)
         );
         service.released(&f);
+    }
+}
+
+#[test]
+fn shadow_match_opens_event_without_replacing_result() {
+    let f = Fixture::new();
+    let report = scope::mixed_shadow(
+        &f,
+        &mut setup(&f, "allow"),
+        launch(&f, "allow"),
+        "bash",
+        "file_read",
+    );
+    assert_eq!(report["executed"], true);
+    assert_eq!(report["result"]["content"][0]["text"], "original");
+}
+
+#[test]
+fn oversized_shadow_failure_only_denies_a_matching_guard() {
+    for (guard, allowed) in [("file_read", true), ("bash", false)] {
+        let f = Fixture::new();
+        assert_eq!(
+            scope::oversized_before(
+                &f,
+                &mut setup(&f, "allow"),
+                launch(&f, "allow"),
+                "bash",
+                guard
+            ),
+            allowed
+        );
     }
 }

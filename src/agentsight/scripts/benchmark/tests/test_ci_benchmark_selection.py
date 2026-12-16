@@ -14,7 +14,10 @@ WORKFLOW = Path(__file__).resolve().parents[5] / ".github/workflows/ci.yaml"
 
 
 def run_block(name: str, event: str = "pull_request") -> str:
-    source = WORKFLOW.read_text(encoding="utf-8")
+    workflow = WORKFLOW
+    if name == "Decide whether the benchmark Python suite applies":
+        workflow = workflow.with_name("ci-agentsight.yaml")
+    source = workflow.read_text(encoding="utf-8")
     section = source.split(f"      - name: {name}\n", 1)[1].split("\n      - ", 1)[0]
     match = re.search(r"        run: \|\n((?:          [^\n]*(?:\n|$)|\n)+)", section)
     assert match is not None, f"missing run block: {name}"
@@ -74,6 +77,7 @@ def selected(
         env=dict(
             os.environ,
             BASE_REF=base,
+            EVENT_NAME=event,
             GITHUB_OUTPUT=str(output),
             GITHUB_STEP_SUMMARY=str(repo / "github-summary"),
         ),
@@ -94,7 +98,7 @@ def selected(
         ("src/agentsight/scripts/benchmark/single_run/load/agents.py", True, True),
         ("src/agentsight/src/ffi.rs", True, True),
         ("src/agentsight/Cargo.lock", True, True),
-        (".github/workflows/ci.yaml", True, True),
+        (".github/workflows/ci.yaml", False, False),
         ("src/agentsight/src/server/cache.rs", True, False),
         ("src/agentsight/dashboard/src/App.tsx", True, False),
         ("README.md", False, False),
@@ -109,6 +113,7 @@ def test_changed_path_selects_both_layers(repo: Path, path: str, outer: bool, in
     benchmark = selected(repo, "Decide whether the benchmark Python suite applies")
     assert component["agentsight"] == str(outer).lower()
     assert benchmark["run"] == str(inner).lower()
+    assert component["run_resources"] == str(path.startswith("src/agentsight/")).lower()
 
 
 @pytest.mark.parametrize("destination", ["src/agentsight/src/abi.rs", "moved/abi.rs"])
@@ -123,7 +128,8 @@ def test_moved_ffi_keeps_original_path_in_both_layers(repo: Path, destination: s
     paths = git(repo, "diff", "--name-only", "--find-renames", "origin/main...HEAD").splitlines()
     assert "src/agentsight/src/ffi.rs" not in paths
     assert destination in paths
-    assert selected(repo, "Check which components changed")["agentsight"] == "true"
+    component = selected(repo, "Check which components changed")
+    assert component["agentsight"] == component["run_resources"] == "true"
     assert selected(repo, "Decide whether the benchmark Python suite applies")["run"] == "true"
 
 
@@ -136,3 +142,62 @@ def test_push_and_manual_keep_full_benchmark_scope(repo: Path, event: str) -> No
 def test_unreadable_diff_does_not_skip_benchmark(repo: Path) -> None:
     result = selected(repo, "Decide whether the benchmark Python suite applies", base="missing")
     assert result["run"] == "true"
+
+
+@pytest.mark.parametrize(
+    "path, selected_keys, resource_expected",
+    [
+        (".github/workflows/ci-sec-core.yaml", {"agent_sec_core"}, "false"),
+        (".github/workflows/ci-agentsight.yaml", {"agentsight"}, "true"),
+        (".github/workflows/agentsight-runner-test.yml", {"agentsight"}, "true"),
+        (".cargo/config.toml", {"agentsight"}, "true"),
+    ],
+)
+def test_component_workflow_routing(repo: Path, path, selected_keys, resource_expected) -> None:
+    target = repo / path
+    target.parent.mkdir(parents=True)
+    target.write_text("changed fixture\n")
+    commit(repo)
+    flags = selected(repo, "Check which components changed")
+    assert flags.pop("run_resources") == resource_expected
+    assert {key for key, value in flags.items() if value == "true"} == selected_keys
+
+
+def test_push_includes_earlier_component_changes(repo: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PUSH_BASE", git(repo, "rev-parse", "HEAD").strip())
+    target = repo / ".github/workflows/ci-sec-core.yaml"
+    target.parent.mkdir(parents=True)
+    target.write_text("changed fixture\n")
+    commit(repo)
+    (repo / "README.md").write_text("docs only in the last commit\n")
+    commit(repo)
+    flags = selected(repo, "Check which components changed", event="push")
+    assert flags["agent_sec_core"] == "true"
+    assert flags["run_resources"] == "false"
+
+
+@pytest.mark.parametrize(
+    "pr_workflow, base_workflow, expected",
+    [
+        ("ci-sec-core.yaml", "ci-agentsight.yaml", {"agent_sec_core"}),
+        ("ci-agentsight.yaml", "ci-sec-core.yaml", {"agentsight", "run_resources"}),
+    ],
+)
+def test_pr_update_uses_merge_parent(repo: Path, monkeypatch, pr_workflow, base_workflow, expected) -> None:
+    workflows = repo / ".github/workflows"
+    git(repo, "checkout", "-qb", "feature")
+    workflows.mkdir(parents=True)
+    (workflows / pr_workflow).write_text("PR change\n")
+    commit(repo)
+    monkeypatch.setenv("PUSH_BASE", git(repo, "rev-parse", "HEAD").strip())
+    (repo / "README.md").write_text("PR follow-up\n")
+    commit(repo)
+
+    git(repo, "checkout", "-q", "--detach", "origin/main")
+    workflows.mkdir(parents=True, exist_ok=True)
+    (workflows / base_workflow).write_text("upstream change\n")
+    commit(repo)
+    git(repo, "merge", "--no-ff", "--no-edit", "feature")
+
+    flags = selected(repo, "Check which components changed")
+    assert {key for key, value in flags.items() if value == "true"} == expected

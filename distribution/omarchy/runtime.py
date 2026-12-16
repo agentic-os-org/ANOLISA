@@ -137,7 +137,7 @@ def aw_document(paths: dict[str, Path], qoder: Path | None = None) -> dict[str, 
             },
             "providers": {
                 "security": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": security_argv},
                     "timeout_ms": 2000,
                     "max_output_bytes": 4096,
@@ -149,7 +149,7 @@ def aw_document(paths: dict[str, Path], qoder: Path | None = None) -> dict[str, 
                     },
                 },
                 "tokenless": {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "transport": {"type": "stdio", "location": "agent", "argv": token_argv},
                     "timeout_ms": 2000,
                     "max_output_bytes": 1048576,

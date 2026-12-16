@@ -25,19 +25,12 @@ pub(super) fn callback(args: &Arguments) -> Exit {
         Ok(exit) => exit,
         Err(error) => {
             eprintln!("aw hook failed: {error}");
-            if (args
-                .flags
-                .get("--adapter")
-                .is_some_and(|v| matches!(v.as_str(), "claude-sdk" | "hermes"))
-                && args
-                    .flags
-                    .get("--event")
-                    .is_some_and(|v| v == "input.submit"))
-                || (args
-                    .flags
-                    .get("--adapter")
-                    .is_some_and(|v| v == "claude-sdk")
-                    && args.flags.get("--event").is_some_and(|v| v == "turn.stop"))
+            let event = args.flags.get("--event").map_or("", String::as_str);
+            let dialect = args.flags.get("--adapter").map_or("", String::as_str);
+            // Only the native bridge knows which tool selectors matched when
+            // transport fails. A synthetic decision could deny an unrelated tool
+            // or release an unchecked result.
+            if aw_adapter::callback::propagate_failure(dialect, event)
                 || args.flags.contains_key("--close-event")
                 || args.flags.contains_key("--event-receipt")
                 || args
@@ -47,12 +40,8 @@ pub(super) fn callback(args: &Arguments) -> Exit {
             {
                 return Exit::Code(1);
             }
-            let blocked = args.flags.get("--event").is_some_and(|v| {
-                matches!(
-                    v.as_str(),
-                    "input.submit" | "tool.before" | "security.violation"
-                )
-            }) && args.flags.get("--on-error").is_some_and(|v| v == "block");
+            let blocked = matches!(event, "input.submit" | "tool.before" | "security.violation")
+                && args.flags.get("--on-error").is_some_and(|v| v == "block");
             match emit(adapter.reply(blocked)) {
                 Ok(exit) => exit,
                 Err(error) => {
@@ -65,10 +54,11 @@ pub(super) fn callback(args: &Arguments) -> Exit {
 }
 
 fn invoke(args: &Arguments, adapter: &dyn Adapter) -> Result<Exit> {
-    if args
-        .flags
-        .get("--step")
-        .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
+    if !args.flags.contains_key("--close-event")
+        && args
+            .flags
+            .get("--step")
+            .is_some_and(|step| step == aw_adapter::reload::DISPATCH)
     {
         return emit(super::dispatch::invoke(args, adapter)?);
     }
@@ -211,6 +201,7 @@ pub(super) fn invoke_bound(
         }
         return emit(output);
     }
+    let has_projection = normalized["tool"].get("result_projection").is_some();
     let handle: EventHandle = serde_json::from_value(client.call(
         Operation::OpenHookEvent {
             instance_id: binding.binding.instance_id.clone(),
@@ -234,13 +225,18 @@ pub(super) fn invoke_bound(
     let mut complete =
         invoked.is_ok() && (replayed || handle.steps.last().map(String::as_str) == Some(step));
     let result: Result<HookOutput> = invoked.map_err(Into::into).and_then(|output| {
-        aw_adapter::callback::response(
-            adapter,
-            event,
+        aw_adapter::callback::StepDelivery {
             on_error,
-            output,
+            replaces_result: route.replacement_step.as_deref() == Some(step),
+            has_projection,
+            report_observer: false,
+        }
+        .reply(
+            adapter,
             &binding.adapter,
+            event,
             &value,
+            output,
             &mut std::io::stderr(),
         )
         .map_err(Into::into)
@@ -297,6 +293,10 @@ pub(super) fn emit(output: HookOutput) -> Result<Exit> {
 }
 
 pub(super) fn read_input(deadline: Instant) -> Result<Vec<u8>> {
+    read_limited_input(deadline, aw_provider::MAX_MESSAGE_BYTES)
+}
+
+pub(super) fn read_limited_input(deadline: Instant, limit: usize) -> Result<Vec<u8>> {
     let mut input = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -333,8 +333,8 @@ pub(super) fn read_input(deadline: Instant) -> Result<Vec<u8>> {
             return Ok(input);
         }
         input.extend_from_slice(&buffer[..count as usize]);
-        if input.len() > 1024 * 1024 {
-            return Err("native hook stdin exceeds one MiB".into());
+        if input.len() > limit {
+            return Err("native hook stdin exceeds size limit".into());
         }
     }
 }

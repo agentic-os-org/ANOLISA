@@ -2,6 +2,80 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn claude_pretool_recovery_requires_a_completed_provider_execution() {
+    let fault = json!({"kind":"provider","status":"error","effects":[],"failure_action":"block",
+        "failure":"transport","failure_detail":"deadline_exceeded","execution_failed":true});
+    let classified = |value| {
+        matches!(
+            response(
+                adapter::select("claude-sdk").unwrap(),
+                "tool.before",
+                "block",
+                value,
+                "claude-sdk",
+                &json!({}),
+                &mut Vec::new()
+            ),
+            Err(crate::Error::ProviderCheckFailed)
+        )
+    };
+    assert!(classified(fault.clone()));
+    for (key, value) in [
+        ("execution_failed", Value::Null),
+        ("failure_detail", json!("cancelled")),
+        ("failure_detail", json!("cleanup")),
+        ("failure_action", json!("report")),
+        ("kind", json!("native")),
+    ] {
+        let mut other = fault.clone();
+        other[key] = value;
+        assert!(!classified(other), "{key}");
+    }
+}
+
+#[test]
+fn claude_native_deny_validates_optional_pretool_fields() {
+    let specific = json!({"hookEventName":"PreToolUse","permissionDecision":"deny"});
+    let reply = |specific: Value| {
+        let stdout = serde_json::to_vec(&json!({"hookSpecificOutput":specific})).unwrap();
+        response(
+            adapter::select("claude-sdk").unwrap(),
+            "tool.before",
+            "block",
+            json!({"kind":"native","status":"ok","native":{"exit_code":0,"stdout":stdout,"stderr":[]}}),
+            "claude-sdk",
+            &json!({}),
+            &mut Vec::new(),
+        )
+    };
+    for reason in [None, Some(""), Some("policy veto")] {
+        let mut valid = specific.clone();
+        valid["additionalContext"] = json!("context");
+        valid["updatedInput"] = json!({"path":"example"});
+        if let Some(reason) = reason {
+            valid["permissionDecisionReason"] = json!(reason);
+        }
+        let result = reply(valid).unwrap();
+        assert!(matches!(result.exit, Exit::Code(2)));
+        if reason == Some("policy veto") {
+            assert_eq!(result.stdout, br#""policy veto""#);
+        } else {
+            assert!(result.stdout.is_empty());
+        }
+    }
+    for (field, value) in [
+        ("permissionDecisionReason", json!(7)),
+        ("permissionDecisionReason", Value::Null),
+        ("additionalContext", json!(false)),
+        ("updatedInput", json!([])),
+    ] {
+        let mut invalid = specific.clone();
+        invalid[field] = value;
+        assert!(reply(invalid).is_err(), "{field}");
+    }
+}
+
+#[test]
 fn pi_withholding_requires_an_audited_provider_fault() {
     let adapter = adapter::select("pi").unwrap();
     let fault = json!({"kind":"provider", "status":"error", "effects":[],
@@ -256,5 +330,34 @@ fn hermes_strict_step_withholds_an_unresolved_connector_batch() {
             serde_json::from_slice::<Value>(&reply.stdout).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn replacement_recovery_requires_a_matching_report_provider_fault() {
+    let native = json!({"hook_event_name": "PostToolUse"});
+    for adapter in [
+        "qoder-sdk",
+        "qwenpaw",
+        "pi",
+        "deepseek-harness",
+        "hermes",
+        "codex",
+    ] {
+        let recover = |selected, action, kind: &str, recorded: &str| {
+            let fault = json!({"kind":kind, "status":"error", "failure":"provider",
+                "failure_action":recorded, "effects":[]});
+            replacement_failure(adapter, &native, selected, action, &fault).is_some()
+        };
+        assert!(recover(true, "report", "provider", "report"), "{adapter}");
+        assert!(!recover(false, "report", "provider", "report"));
+        assert!(!recover(true, "report", "native", "report"));
+        assert!(!recover(true, "report", "provider", "withhold_result"));
+        assert!(!recover(
+            true,
+            "withhold_result",
+            "provider",
+            "withhold_result"
+        ));
     }
 }

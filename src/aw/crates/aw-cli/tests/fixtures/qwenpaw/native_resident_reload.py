@@ -212,6 +212,21 @@ class ReloadResidentTests(NativeFixture):
         self.assertFalse(mw.request_released)
         self.assertTrue(aw_resident.cleanup_failed)
 
+    async def test_failed_scope_release_keeps_reservation_and_fences_worker(self):
+        async def tool(tool_call):
+            yield response()
+
+        mw, agent, _ = self.setup_agent(tool)
+        mw.scope.release = AsyncMock(side_effect=RuntimeError("release unavailable"))
+        with self.assertLogs(aw_resident.__name__, level="ERROR") as logs:
+            with self.assertRaisesRegex(RuntimeError, "release unavailable"):
+                await self.request(mw, agent, [])
+        self.assertIn("stage=scope_release error=RuntimeError", logs.output[0])
+        self.assertTrue(mw.scope.reserved)
+        self.assertFalse(mw.request_released)
+        with self.assertRaisesRegex(ResidentFailure, "restart"):
+            aw_resident.check_cleanup()
+
     async def test_concurrent_reply_does_not_replace_original_owner(self):
         entered, finish = asyncio.Event(), asyncio.Event()
         async def tool(tool_call):

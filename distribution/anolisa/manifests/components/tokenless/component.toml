@@ -1,6 +1,6 @@
 [component]
 name = "tokenless"
-version = "0.9.8"
+version = "0.9.9"
 layer = "runtime"
 domain = "optimization"
 display_name = "Tokenless"

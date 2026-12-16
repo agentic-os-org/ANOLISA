@@ -2,6 +2,7 @@
 import asyncio
 import json
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -44,6 +45,7 @@ for name, members in {
     "agentscope": {}, "agentscope.agent": {"Agent": Agent},
     "agentscope.message": {"Msg": Msg, "TextBlock": TextBlock},
     "agentscope.middleware": {"MiddlewareBase": object},
+    "agentscope.tool": {"ToolChunk": object, "ToolResponse": object},
     "agentscope.event": {name: type(name, (), {}) for name in [
         "ExternalExecutionResultEvent", "UserConfirmResultEvent", "UserInterruptEvent"]},
 }.items():
@@ -124,6 +126,59 @@ class Tests(unittest.IsolatedAsyncioTestCase):
 
     def user(self, text="hello"):
         return Msg("user", [TextBlock(text)])
+
+    async def test_start_is_shared_by_restored_agents_and_bound_to_the_worker(self):
+        self.config["binding"] = "start-fixture"
+        self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]
+        await asyncio.gather(*(self.make(session).reply(self.user()) for session in ["one", "two", "one"]))
+        await self.make("one").reply(self.user())
+        events = [payload for scope in self.scopes for _, payload, _ in scope.calls]
+        self.assertCountEqual(events, [
+            {"event": "session.start", "seam": "on_reply", "session_id": session} for session in ["one", "two"]
+        ])
+        self.config["binding"] = "another-binding"
+        await self.make("one").reply(self.user())
+        self.assertEqual(len(self.scopes[-1].calls), 1)
+
+    async def test_start_observers_share_one_subprocess_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            helper = Path(directory) / "helper"
+            starts = Path(directory) / "starts"
+            helper.write_text(f"#!{sys.executable}\n"
+                              "import os, sys, time\n"
+                              "from pathlib import Path\n"
+                              f"with Path({str(starts)!r}).open('a') as log:\n"
+                              "    print(os.getpid(), sys.argv[sys.argv.index('--step')+1], file=log)\n"
+                              "time.sleep(30)\n")
+            helper.chmod(0o700)
+            scope = AwTaskScope({"executable": str(helper), "binding": "shared-deadline"})
+            scope.handle = {"id": "scope"}
+            hooks = [{"event": "session.start", "step": name, "on_error": "report", "budget_ms": 100}
+                     for name in ["first", "second"]]
+            await bridge._observe(scope, hooks, {"event": "session.start", "session_id": "same"})
+            pid, step = starts.read_text().split()
+            self.assertEqual(step, "first")
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+
+    async def test_another_agent_waits_for_the_same_pending_start(self):
+        self.config["binding"] = "pending-start-fixture"
+        self.hooks[:] = [{"event": "session.start", "step": "start", "on_error": "report", "budget_ms": 200}]
+        self.mode = "cancel"
+        first = asyncio.create_task(self.agent.reply(self.user()))
+        while not self.scopes:
+            await asyncio.sleep(0)
+        await self.scopes[0].entered.wait()
+        other = self.make("session")
+        waiting = asyncio.create_task(other.reply(self.user()))
+        while len(self.scopes) < 2:
+            await asyncio.sleep(0)
+        self.assertEqual(other.model_calls, 0)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        await asyncio.wait_for(waiting, 1)
+        self.assertEqual(other.model_calls, 1)
+        self.assertEqual(self.scopes[1].calls, [])
 
     async def test_steps_share_identity_and_budget_turns_recover(self):
         await self.agent.reply(self.user())

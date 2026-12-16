@@ -67,6 +67,14 @@ pub fn write_phase(expected: &BindingStateSnapshot, write: &BindingStateWrite) -
     let Some(next) = &write.next else {
         return "finish";
     };
+    if next.deployments.is_none()
+        && next.status.as_ref().is_some_and(|s| {
+            s.phase == expected.binding.status.phase
+                && s.deployments != expected.binding.status.deployments
+        })
+    {
+        return "stage";
+    }
     if !expected.binding.status.phase.is_reconciling()
         && next
             .status

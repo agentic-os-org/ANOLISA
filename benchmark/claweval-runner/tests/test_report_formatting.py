@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -21,6 +23,50 @@ from types import ModuleType
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+@pytest.mark.parametrize("setting", ["relative", "absolute", "default", "empty", "missing", "explicit"])
+def test_summary_cli_uses_only_configured_trace_root(tmp_path: Path, setting: str) -> None:
+    config_dir = tmp_path / "claw-eval"
+    config_dir.mkdir()
+    trace_name = "traces" if setting == "default" else "evidence"
+    intended = config_dir / trace_name
+    config = config_dir / "config.yaml"
+    value = intended.as_posix() if setting == "absolute" else trace_name
+    config.write_text(
+        "defaults: {}\n" if setting == "default" else f"defaults:\n  trace_dir: {json.dumps(value)}\n"
+    )
+
+    def write_batch(root: Path, task_id: str) -> Path:
+        run = root / "run"
+        run.mkdir(parents=True)
+        path = run / "batch_results.json"
+        task = {"task_id": task_id, "task_name": "example", "difficulty": "easy", "trials": [{}]}
+        path.write_text(json.dumps([task]))
+        return path
+
+    write_batch(tmp_path / trace_name, "unrelated")
+    if setting == "empty":
+        intended.mkdir()
+    elif setting != "missing":
+        write_batch(intended, "selected")
+    command = [
+        sys.executable, str(SCRIPTS / "summarize_results.py"),
+        "--config", str(config), "--format", "csv",
+    ]
+    if setting in {"empty", "missing"}:
+        write_batch(config_dir / "traces", "fallback")
+    if setting == "explicit":
+        command.extend(["--input", str(write_batch(tmp_path / "overrides", "explicit"))])
+    result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True)
+    if setting in {"empty", "missing"}:
+        assert result.returncode != 0
+        assert str(intended) in result.stderr
+        assert not result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        expected = "explicit" if setting == "explicit" else "selected"
+        assert list(csv.reader(result.stdout.splitlines()))[1][0] == expected
 
 
 @pytest.fixture(params=["analyze", "summarize_results"])
@@ -132,7 +178,7 @@ def test_trial_rows_keep_order_and_summary_cells(
         ],
     ]
     if with_reports:
-        expected[0].append("tool_error | 一;二；三")
+        expected[0].append("tool_error | 一,二，三")
         expected[1].append("N/A")
     assert rows[1:] == expected
     assert len(rows[0]) == 22 if with_reports else len(rows[0]) == 21
@@ -239,3 +285,17 @@ def test_offline_report_cli_uses_shared_formats(
         entrypoint.main()
     assert "邮件整理" in csv_path.read_text(encoding="utf-8")
     assert "abc123" in csv_path.read_text(encoding="utf-8")
+
+
+def test_load_reports_skips_non_object_json(
+    entrypoint: ModuleType, tmp_path: Path
+) -> None:
+    (tmp_path / "batch_results.json").write_text("[]\n", encoding="utf-8")
+    (tmp_path / "T001_abc.json").write_text(
+        json.dumps({"trace_file": "T001_abc.jsonl", "score": 1.0}),
+        encoding="utf-8",
+    )
+
+    reports = entrypoint.load_reports(str(tmp_path))
+
+    assert reports == {"T001_abc.jsonl": {"trace_file": "T001_abc.jsonl", "score": 1.0}}

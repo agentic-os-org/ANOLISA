@@ -109,7 +109,7 @@ fn base_document() -> Value {
     }
     let stdio = |argv: &str| json!({"type": "stdio", "argv": [argv], "location": "agent"});
     doc["spec"]["providers"]["policy"] = json!({
-        "protocol": "aw-provider/v1alpha1", "transport": stdio("/does-not-exist/policy"),
+        "protocol": "aw-provider/v1alpha2", "transport": stdio("/does-not-exist/policy"),
         "timeout_ms": 250, "max_output_bytes": 4096, "config": {"threshold": 0.75}
     });
     doc["spec"]["providers"]["boolean"] = json!({

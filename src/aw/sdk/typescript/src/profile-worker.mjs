@@ -1,14 +1,44 @@
 /** The synchronous JS surface blocks the application thread while AW RPC runs here. */
-import { parentPort, workerData } from "node:worker_threads";
+import { once } from "node:events";
+import { admittedTaskId } from "./execution-context.mjs";
+import { MessageChannel, parentPort, workerData } from "node:worker_threads";
 import {
   openProfileConnection,
   packProfileError,
+  profileStatus,
+  unpackProfileError,
 } from "./profile-connection.mjs";
 
 const startup = new AbortController();
-const opening = openProfileConnection(workerData, startup.signal);
+const { options, checks, wake } = workerData;
+function notify() {
+  Atomics.add(wake, 0, 1);
+  Atomics.notify(wake, 0);
+}
+
+async function checkInstalled() {
+  const { port1, port2 } = new MessageChannel();
+  try {
+    checks.postMessage(port2, [port2]);
+    notify();
+    const [error] = await once(port1, "message", {
+      signal: AbortSignal.timeout(options.session.timeoutMs),
+    });
+    if (error) throw unpackProfileError(error);
+  } finally {
+    port1.close();
+  }
+}
+
+const opening = openProfileConnection(options, startup.signal, checkInstalled);
 opening.catch(() => {});
+const requests = new Map();
 parentPort.on("message", async ({ operation, args, port, wait }) => {
+  let active;
+  function respond(reply) {
+    if (active && !admittedTaskId(active.task)) reply.fallback = active.fallback;
+    port.postMessage(reply);
+  }
   const cancel = new AbortController();
   port.on("message", () => cancel.abort());
   try {
@@ -20,26 +50,28 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
       });
       await binding?.source.close(...args);
     } else {
-      const { session } = await opening;
+      const { session, acquire } = await opening;
       if (operation === "prepare") {
-        value = {
-          sessionId: session.sessionId,
-          routes: session.task?.routes,
-          fallback: session.fallback,
-        };
+        value = profileStatus(session);
+      } else if (operation === "acquire") {
+        const active = await acquire(cancel.signal);
+        requests.set(args[0], active);
+        value = profileStatus(active);
+      } else if (operation === "release") {
+        const active = requests.get(args[0]);
+        requests.delete(args[0]);
+        await active?.close();
       } else {
+        active = session ?? requests.get(args.shift());
         const options = { ...args.at(-1), signal: cancel.signal };
-        value = await session[operation](...args.slice(0, -1), options);
+        value = await active[operation](...args.slice(0, -1), options);
       }
     }
-    port.postMessage({ value });
+    respond({ value });
   } catch (error) {
-    port.postMessage({ error: packProfileError(error) });
+    respond({ error: packProfileError(error) });
   } finally {
-    if (wait) {
-      Atomics.store(wait, 0, 1);
-      Atomics.notify(wait, 0);
-    }
+    if (wait) notify();
     port.close();
   }
 });

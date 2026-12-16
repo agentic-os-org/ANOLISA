@@ -1,4 +1,4 @@
-use asc_policy_cedar::{CedarError, pst, validate};
+use asc_policy_cedar::{CedarError, file_protection, pst, validate};
 use asc_policy_types::cedar::{CedarPolicySource, CedarSchemaReference};
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use cedar_policy::PolicySet;
@@ -7,7 +7,7 @@ fn source(text: &str) -> CedarPolicySource {
     CedarPolicySource {
         schema: CedarSchemaReference {
             schema_id: ResourceId::new("seccore.system").unwrap(),
-            revision: Revision::new(1).unwrap(),
+            revision: Revision::new(3).unwrap(),
         },
         text: text.into(),
     }
@@ -31,6 +31,69 @@ when { principal has agentType && principal.agentType == "codex" && resource.pro
             .unwrap()
             .contains("approval_required")
     );
+}
+
+#[test]
+fn forbid_message_round_trips_at_the_utf8_byte_limit_without_changing_file_protection() {
+    let rule = r#"@id("private") forbid(principal, action == SecCore::Action::"file.read", resource)
+        when { resource.path == "/private" };"#;
+    let message = "\u{e9}".repeat(256);
+    let annotated = source(&format!(r#"@message("{message}") {rule}"#));
+    let policies = PolicySet::from_pst(pst(&annotated).unwrap()).unwrap();
+    let policy = policies.policies().next().unwrap();
+    assert_eq!(policy.annotation("message"), Some(message.as_str()));
+
+    let plan = |input| {
+        file_protection::translate(input, |rule| rule.target(rule.range.as_ref().unwrap())).unwrap()
+    };
+    assert_eq!(plan(&annotated), plan(&source(rule)));
+}
+
+#[test]
+fn messages_reject_permits_blank_multiline_control_and_oversize_values() {
+    let oversized = format!("{}x", "\u{e9}".repeat(256));
+    for (effect, value) in [
+        ("permit", "denied"),
+        ("forbid", ""),
+        ("forbid", "   "),
+        ("forbid", "\u{200b}"),
+        ("forbid", " \u{200c}\u{200d}\u{2060}\u{feff}\u{3000}"),
+        ("forbid", "\u{0301}\u{fe0f}"),
+        ("forbid", r"first\nsecond"),
+        ("forbid", r"tab\there"),
+        ("forbid", "first\u{2028}second"),
+        ("forbid", "first\u{2029}second"),
+        ("forbid", "first\u{061c}second"),
+        ("forbid", "first\u{200f}second"),
+        ("forbid", "first\u{202e}second"),
+        ("forbid", "first\u{2066}second"),
+        ("forbid", oversized.as_str()),
+    ] {
+        let text = format!(r#"@message("{value}") {effect}(principal, action, resource);"#);
+        assert!(
+            matches!(
+                validate(&source(&text)),
+                Err(CedarError::Unsupported { .. })
+            ),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn visible_messages_preserve_joiners_and_word_boundaries() {
+    for message in [
+        "local\u{200b}only",
+        "\u{1f469}\u{200d}\u{1f4bb}",
+        "e\u{301}",
+    ] {
+        let text = format!(r#"@message("{message}") forbid(principal, action, resource);"#);
+        let policies = PolicySet::from_pst(pst(&source(&text)).unwrap()).unwrap();
+        assert_eq!(
+            policies.policies().next().unwrap().annotation("message"),
+            Some(message)
+        );
+    }
 }
 
 #[test]

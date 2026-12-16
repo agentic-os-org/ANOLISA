@@ -117,6 +117,76 @@ class Factory(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.gate.ready()
 
+    def test_failed_addition_revokes_and_cleans_up_both_descriptors(self):
+        stable = {"stable": {"tool_input": {"command": "true"}}}
+        self.gate._publish(stable)
+        old = self.gate.snapshot
+        temporary = self.root / "claude-final-records.tmp"
+        pending = None
+
+        def fail_rename(path, destination):
+            nonlocal pending
+            self.assertFalse(old.closed)
+            pending = json.loads(path.read_text())["fd"]
+            raise OSError("rename failed")
+
+        with patch.object(Path, "replace", fail_rename), self.assertRaisesRegex(OSError, "rename failed"):
+            self.gate._publish({**stable, "other": {}})
+        self.assertTrue(old.closed)
+        with self.assertRaises(OSError):
+            os.fstat(pending)
+        self.assertIsNone(self.gate.snapshot)
+        self.assertFalse(temporary.exists())
+
+        self.gate._publish(stable)
+        old = self.gate.snapshot
+        temporary.mkdir()
+        with self.assertRaises(IsADirectoryError):
+            self.gate._publish({**stable, "other": {}})
+        self.assertTrue(old.closed)
+        self.assertIsNone(self.gate.snapshot)
+        temporary.rmdir()
+        self.gate._publish({**stable, "other": {}})
+        self.assertFalse(self.gate.snapshot.closed)
+
+    def test_flush_failure_revokes_before_closing_the_temporary_stream(self):
+        stable = {"stable": {}}
+        self.gate._publish(stable)
+        old = self.gate.snapshot
+        old_fd = Path(f"/proc/{os.getpid()}/fd/{old.fileno()}")
+        self.assertTrue(old_fd.exists())
+        temporary = self.root / "claude-final-records.tmp"
+        failure = OSError("flush failed")
+        close_states = []
+        revoke = self.gate._revoke_snapshot
+
+        def fail_revoke():
+            revoke()
+            raise OSError("revoke cleanup failed")
+
+        with temporary.open("w", encoding="utf-8") as stream:
+            class FlushFailure:
+                write = stream.write
+                fileno = stream.fileno
+
+                def flush(self):
+                    raise failure
+
+                def close(self):
+                    close_states.append((old.closed, old_fd.exists()))
+                    stream.close()
+                    raise OSError("close failed")
+
+            with (
+                patch.object(Path, "open", return_value=FlushFailure()),
+                patch.object(self.gate, "_revoke_snapshot", side_effect=fail_revoke),
+                self.assertRaises(OSError) as raised,
+            ):
+                self.gate._publish({**stable, "other": {}})
+        self.assertEqual(close_states, [(True, False)])
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(temporary.exists())
+
 
 class BridgeCallbacks(unittest.IsolatedAsyncioTestCase):
     async def test_final_mode_preserves_native_callbacks_and_ordinary_routes(self):

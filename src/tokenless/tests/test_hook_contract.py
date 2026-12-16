@@ -439,5 +439,61 @@ class HookTimeoutOverrideTest(unittest.TestCase):
                     self.assertEqual(hook_utils._effective_compress_timeout(8), expected)
 
 
+
+class ResultUtilsReturnCodeAliasTest(unittest.TestCase):
+    def test_nonzero_returncode_aliases_mark_status_error(self):
+        import result_utils
+
+        for key in ("returncode", "return_code", "exit_code", "exitCode"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    result_utils.result_status("success", False, {key: 7}), "error"
+                )
+                self.assertEqual(
+                    result_utils.result_status("success", False, {key: 0}), "success"
+                )
+                self.assertEqual(
+                    result_utils.result_status("success", False, {"process": {key: 7}}),
+                    "error",
+                )
+        self.assertEqual(
+            result_utils.result_status("success", False, {"returncode": True}),
+            "success",
+        )
+        self.assertEqual(
+            result_utils.result_status("interrupted", False, {"returncode": 7}),
+            "interrupted",
+        )
+        self.assertEqual(
+            result_utils.result_status("denied", False, {"returncode": 7}),
+            "denied",
+        )
+
+    def test_qwenwork_shell_response_matches_forwarded_exit_code(self):
+        import importlib.util
+        import result_utils
+
+        adapter_path = os.path.join(
+            os.path.dirname(os.path.dirname(corpus.HOOKS_DIR)),
+            "qwenwork",
+            "hook_adapter.py",
+        )
+        spec = importlib.util.spec_from_file_location(
+            "qwenwork_hook_adapter_test", adapter_path
+        )
+        assert spec is not None and spec.loader is not None
+        adapter_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter_mod)
+
+        resp = adapter_mod.response(
+            {
+                "tool_name": "Shell",
+                "tool_response": {"stderr": "failed", "returncode": 7},
+            }
+        )
+        _, code, _ = result_utils.post_tool_payload_fields(resp)
+        self.assertEqual((resp.status, code), ("error", 7))
+
+
 if __name__ == "__main__":
     unittest.main()

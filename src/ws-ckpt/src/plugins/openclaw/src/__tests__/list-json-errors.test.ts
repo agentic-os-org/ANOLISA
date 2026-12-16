@@ -9,7 +9,8 @@ let manager: BtrfsManager;
 let executor: { init: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn>; rollback: ReturnType<typeof vi.fn> };
 
 beforeEach(async () => {
-  manager = new BtrfsManager({ workspace: "/ws", autoCheckpoint: false });
+  const config = { workspace: "/ws", autoCheckpoint: false };
+  manager = new BtrfsManager(config);
   executor = {
     init: vi.fn().mockResolvedValue(ok("")),
     list: vi.fn().mockResolvedValue(ok(JSON.stringify(good))),
@@ -19,11 +20,13 @@ beforeEach(async () => {
   await manager.initialize("/ws");
   pluginState.manager = manager;
   pluginState.environmentReady = true;
+  pluginState.resolvedConfig = config;
 });
 
 afterEach(() => {
   pluginState.manager = null;
   pluginState.environmentReady = false;
+  pluginState.resolvedConfig = null;
 });
 
 it.each(["{truncated", "", "null", "{}", '"not a list"', "[null]", "[{}]"])(

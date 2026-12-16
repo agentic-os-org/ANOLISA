@@ -1,6 +1,6 @@
 [package]
 name = "asc-intent"
-description = "Direct task-to-Cedar candidate generation with schema, path and Strict validation"
+description = "Intent drift checks and validated Cedar candidate generation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,7 +13,10 @@ asc-model-client = { workspace = true }
 asc-pdp-runtime = { workspace = true }
 asc-policy-cedar = { workspace = true }
 asc-policy-translator-agentsight = { workspace = true }
+asc-policy-types = { workspace = true }
 cedar-policy = { workspace = true }
+cedar-policy-core = { workspace = true }
+cedar-policy-formatter = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

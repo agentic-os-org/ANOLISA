@@ -9,10 +9,17 @@ records, then the read methods (``list_sessions`` / ``list_runs`` /
 import json
 import sqlite3
 import threading
+from collections.abc import Callable, Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import Select
+from sqlalchemy.exc import SQLAlchemyError
+
+# isort: split
+from agent_sec_cli.observability.correlation import ZERO_RUN_ID
 from agent_sec_cli.observability.models import (
     OBSERVABILITY_SQLITE_SCHEMA_VERSION,
     ORM_MODELS,
@@ -23,9 +30,13 @@ from agent_sec_cli.observability.repositories import (
     SessionSummary,
 )
 from agent_sec_cli.observability.schema import validate_observability_record
+from agent_sec_cli.observability.session_report import build_session_report
+from agent_sec_cli.observability.sqlite_reader import ObservabilityReader
 from agent_sec_cli.observability.sqlite_writer import ObservabilitySqliteWriter
 from agent_sec_cli.security_events.orm_store import SqliteStore
-from sqlalchemy.exc import SQLAlchemyError
+
+# Wire value emitted by the independently deployed Hermes plugin.
+HERMES_RUN_ID = "00000000-0000-0000-0000-000000000000"
 
 
 def _payload(
@@ -79,21 +90,21 @@ def _open_repository(db_path: str) -> tuple[SqliteStore, ObservabilityEventRepos
 
 
 class _FakeResult:
-    def all(self):
+    def all(self) -> list[Any]:
         return []
 
 
 class _FakeSession:
     def __init__(self) -> None:
-        self.statements = []
+        self.statements: list[Select[Any]] = []
 
-    def __enter__(self):
+    def __enter__(self) -> "_FakeSession":
         return self
 
-    def __exit__(self, exc_type, exc, tb):
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
         return False
 
-    def execute(self, statement):
+    def execute(self, statement: Select[Any]) -> _FakeResult:
         self.statements.append(statement)
         return _FakeResult()
 
@@ -102,14 +113,14 @@ class _FakeStore:
     def __init__(self) -> None:
         self.session = _FakeSession()
 
-    def session_factory(self):
+    def session_factory(self) -> Callable[[], _FakeSession]:
         return lambda: self.session
 
     def dispose(self) -> None:
         pass
 
 
-def _compiled_sql(statement) -> str:
+def _compiled_sql(statement: Select[Any]) -> str:
     return str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
 
 
@@ -183,6 +194,89 @@ def test_list_sessions_orders_by_last_seen_desc(
     old = sessions[1]
     assert old.turn_count == 1
     assert old.event_count == 1
+
+
+@pytest.fixture()
+def hermes_reader(
+    writer: ObservabilitySqliteWriter, db_path: str
+) -> Iterator[ObservabilityReader]:
+    for turn in range(4):
+        minute = f"2026-05-16T12:{turn:02d}"
+        _seed(writer, run_id=HERMES_RUN_ID, observed_at=f"{minute}:00Z")
+        _seed(
+            writer,
+            run_id=HERMES_RUN_ID,
+            hook="after_llm_call",
+            observed_at=f"{minute}:01Z",
+            metrics={"latency_ms": 10},
+        )
+        _seed(
+            writer,
+            run_id=HERMES_RUN_ID,
+            hook="before_tool_call",
+            observed_at=f"{minute}:02Z",
+            metadata_extra={"toolCallId": f"tool-{turn}"},
+            metrics={"tool_name": "search"},
+        )
+    writer.close()
+    reader = ObservabilityReader(db_path)
+    try:
+        yield reader
+    finally:
+        reader.close()
+
+
+def test_list_sessions_counts_hermes_turns(hermes_reader: ObservabilityReader) -> None:
+    assert HERMES_RUN_ID == ZERO_RUN_ID
+    (summary,) = hermes_reader.list_sessions()
+    assert (summary.turn_count, summary.event_count) == (4, 12)
+
+
+def test_session_report_counts_hermes_turns(hermes_reader: ObservabilityReader) -> None:
+    report = build_session_report("session-A", hermes_reader)
+    assert report is not None
+    assert report.turn_count == 4
+    assert report.llm_calls == 4
+    assert report.tool_breakdown == {"search": 4}
+
+
+def test_list_sessions_counts_hermes_turns_in_window(
+    hermes_reader: ObservabilityReader,
+) -> None:
+    start = datetime(2026, 5, 16, 12, 1, tzinfo=timezone.utc).timestamp()
+    (summary,) = hermes_reader.list_sessions(start_epoch=start, end_epoch=start + 120)
+    assert (summary.turn_count, summary.event_count) == (2, 6)
+
+
+@pytest.mark.parametrize(
+    ("starts", "children", "turns"),
+    [
+        (["run-1", "run-1"], ["run-2"], 2),
+        (["run-1", "run-1", HERMES_RUN_ID, HERMES_RUN_ID], ["run-2", HERMES_RUN_ID], 4),
+        ([], [HERMES_RUN_ID, HERMES_RUN_ID], 1),
+    ],
+    ids=["distinct-real-runs", "mixed-runs", "placeholder-children-only"],
+)
+def test_list_sessions_counts_real_and_placeholder_turns(
+    writer: ObservabilitySqliteWriter,
+    db_path: str,
+    starts: list[str],
+    children: list[str],
+    turns: int,
+) -> None:
+    for run_id in starts:
+        _seed(writer, run_id=run_id)
+    for run_id in children:
+        _seed(writer, run_id=run_id, hook="before_llm_call")
+    writer.close()
+
+    store, repo = _open_repository(db_path)
+    try:
+        (summary,) = repo.list_sessions()
+    finally:
+        store.close()
+    assert summary.turn_count == turns
+    assert summary.event_count == len(starts) + len(children)
 
 
 # ---------------------------------------------------------------------------

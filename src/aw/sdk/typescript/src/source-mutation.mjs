@@ -1,4 +1,5 @@
 /** Errors, input/result rewrites and strict stream helpers for sources.mjs. */
+import { admittedTaskId, runToolExecution } from "./execution-context.mjs";
 import {
   UNCLONEABLE,
   cloneStrictPlainJson,
@@ -6,6 +7,7 @@ import {
   isAsyncGeneratorFunction,
   isPlainObject,
   jsonEqual,
+  nativeAwaitable,
   normalizeJson,
   readStream,
   snapshotInputArg,
@@ -37,7 +39,8 @@ export function routeHasStrictAfter(routes) {
     (hook) =>
       hook &&
       hook.event === "tool.after" &&
-      (Boolean(hook.replace_result) || hook.on_error === "withhold_result"),
+      (hook.on_error === "withhold_result" ||
+        (hook.replace_result && hook.assurance !== "best_effort")),
   );
 }
 
@@ -252,6 +255,7 @@ async function deliverBufferedSync(
   result,
   {
     session,
+    runNative,
     observeResult,
     callId,
     snapshot,
@@ -264,12 +268,14 @@ async function deliverBufferedSync(
   },
 ) {
   const customExtract = Boolean(extractResult);
-  const checkedItems = bufferSyncIterable(result, {
-    maxStreamItems,
-    maxStreamBytes,
-    snapshotResult,
-    customExtract,
-  });
+  const checkedItems = runNative(() =>
+    bufferSyncIterable(result, {
+      maxStreamItems,
+      maxStreamBytes,
+      snapshotResult,
+      customExtract,
+    }),
+  );
   const decision = await observeResult(
     checkedItems,
     callId,
@@ -324,6 +330,7 @@ export async function deliverStrictToolResult(
   result,
   {
     session,
+    runNative,
     observeResult,
     callId,
     snapshot,
@@ -343,11 +350,16 @@ export async function deliverStrictToolResult(
         typeof result[Symbol.asyncIterator] === "function" ||
         !bufferStream
       ) {
-        closeLazyResult(result);
+        try {
+          await runNative(() => nativeAwaitable(result.return?.()));
+        } catch {
+          // Preserve the required rejection even if native cleanup fails.
+        }
         throw new AwError("source_stream_withhold_requires_buffering");
       }
       return await deliverBufferedSync(result, {
         session,
+        runNative,
         observeResult,
         callId,
         snapshot,
@@ -436,6 +448,7 @@ export async function* runToolStream({
   callId,
   signal,
   requireCheckedInput,
+  runNative,
   observeResult,
   extractResult,
   applyResult,
@@ -481,12 +494,13 @@ export async function* runToolStream({
     () => {
       requireCheckedInput(callArgs, snapshot);
       dispatched = true;
-      return fn.apply(receiver, callArgs);
+      return runNative(() => nativeAwaitable(fn.apply(receiver, callArgs)));
     },
     session.signal,
     signal,
     session._activeStreams,
     items ? finish : undefined,
+    runNative,
   );
   try {
     for await (const item of stream) {
@@ -536,6 +550,7 @@ export function buildToolWrapper(
   if (typeof fn !== "function") throw new AwError("source_callable_required");
   validateStreamLimits(maxStreamItems, maxStreamBytes);
   const toolName = validateIdentity(name ?? fn.name);
+  const { sessionId } = session;
   const inputOf = extractInput ?? defaultExtractInput;
   const streaming = asStream === true || isAsyncGeneratorFunction(fn);
   const syncGen = isSyncGeneratorFunction(fn);
@@ -555,7 +570,7 @@ export function buildToolWrapper(
       callId: resolvedCall,
       input: snapshot,
       decision,
-    } = await session.beforeTool(toolName, rawInput, { callId, signal });
+    } = await session.beforeTool(toolName, rawInput, { callId, sessionId, signal });
     session._requireOpen();
     signal?.throwIfAborted();
     requireCheckedInput(callArgs, originalSnapshot);
@@ -568,7 +583,14 @@ export function buildToolWrapper(
       if (!jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
         throw new AwError("source_input_replace_mismatch");
     }
-    return { resolvedCall, snapshot, signal, callArgs };
+    const identity = {
+      taskId: admittedTaskId(session.task),
+      sessionId,
+      callId: resolvedCall,
+      toolName,
+    };
+    const runNative = (action) => runToolExecution(identity, action);
+    return { resolvedCall, snapshot, signal, callArgs, runNative };
   }
 
   async function observeResult(
@@ -586,6 +608,7 @@ export function buildToolWrapper(
         isStream,
       });
       return await session._afterAdmittedTool(toolName, snapshot, projected, {
+        sessionId,
         callId,
         signal,
         normalized: true,
@@ -597,7 +620,7 @@ export function buildToolWrapper(
 
   if (streaming) {
     async function* wrappedStream(...args) {
-      const { resolvedCall, snapshot, signal, callArgs } =
+      const { resolvedCall, snapshot, signal, callArgs, runNative } =
         await admitCall(args);
       yield* runToolStream({
         session,
@@ -608,6 +631,7 @@ export function buildToolWrapper(
         callId: resolvedCall,
         signal,
         requireCheckedInput,
+        runNative,
         observeResult,
         extractResult,
         applyResult,
@@ -621,15 +645,16 @@ export function buildToolWrapper(
     return wrappedStream;
   }
   async function wrapped(...args) {
-    const { resolvedCall, snapshot, signal, callArgs } = await admitCall(args);
+    const { resolvedCall, snapshot, signal, callArgs, runNative } = await admitCall(args);
     session._requireOpen();
     signal?.throwIfAborted();
     requireCheckedInput(callArgs, snapshot);
     if (syncGen && session._strictAfter() && !bufferStream)
       throw new AwError("source_stream_withhold_requires_buffering");
     return session._runAdmittedCall(async () => {
-      const result = await fn.apply(this, callArgs);
+      const result = await runNative(() => nativeAwaitable(fn.apply(this, callArgs)));
       return deliverToolResult(session, result, {
+        runNative,
         observeResult,
         callId: resolvedCall,
         snapshot,

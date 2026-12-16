@@ -22,14 +22,16 @@
 
 use std::path::Path;
 
-use asc_daemon_core::Principal;
+use asc_daemon_core::{Principal, PrincipalRole};
 use asc_daemon_protocol::{
     DaemonResponse, MAX_DAEMON_ERROR_MESSAGE_BYTES, RequestId, SecQueryParams, error_code, method,
 };
 use asc_security_events::query::{
     EventFilters, GroupCounts, QueryError, QueryScope, SecurityEventQueries, VALID_GROUP_FIELDS,
 };
-use asc_security_events::timestamp::{NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch};
+use asc_security_events::timestamp::{
+    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
+};
 use asc_security_events::{SecurityEvent, extract_verdict};
 use serde_json::{Map, Value, json};
 
@@ -97,8 +99,12 @@ impl QueryHandler {
         let scope = resolve_scope(principal);
         match query {
             method::QueryMethod::Summary => Self::summary(source, request_id, &params, scope),
-            method::QueryMethod::EventsList => Self::list(source, request_id, &params, scope),
-            method::QueryMethod::EventsGet => Self::get(source, request_id, &params, scope),
+            method::QueryMethod::EventsList => {
+                Self::list(source, request_id, &params, scope, principal.role())
+            }
+            method::QueryMethod::EventsGet => {
+                Self::get(source, request_id, &params, scope, principal.role())
+            }
             method::QueryMethod::EventsCountBy => {
                 Self::count_by(source, request_id, &params, scope)
             }
@@ -130,7 +136,7 @@ impl QueryHandler {
                 "latest_events": summary
                     .latest_events
                     .iter()
-                    .map(|event| event_payload(event, false))
+                    .map(|event| event_payload(event, None))
                     .collect::<Vec<_>>(),
             }),
         )
@@ -141,6 +147,7 @@ impl QueryHandler {
         request_id: RequestId,
         params: &SecQueryParams,
         scope: QueryScope,
+        role: PrincipalRole,
     ) -> DaemonResponse {
         let Ok((filters, limit, offset, include_details)) = list_filters(params) else {
             return invalid_parameters(request_id);
@@ -162,7 +169,7 @@ impl QueryHandler {
             json!({
                 "items": items
                     .iter()
-                    .map(|event| event_payload(event, include_details))
+                    .map(|event| event_payload(event, include_details.then_some(role)))
                     .collect::<Vec<_>>(),
                 "total": total,
                 "limit": limit,
@@ -177,6 +184,7 @@ impl QueryHandler {
         request_id: RequestId,
         params: &SecQueryParams,
         scope: QueryScope,
+        role: PrincipalRole,
     ) -> DaemonResponse {
         let Some(event_id) = non_empty(params.event_id.as_deref()) else {
             return invalid_parameters(request_id);
@@ -191,7 +199,7 @@ impl QueryHandler {
             request_id,
             json!({
                 "found": event.is_some(),
-                "event": event.as_ref().map(|event| event_payload(event, true)),
+                "event": event.as_ref().map(|event| event_payload(event, Some(role))),
             }),
         )
     }
@@ -287,7 +295,7 @@ fn event_filters(params: &SecQueryParams) -> Result<EventFilters, ()> {
     if non_empty(params.result.as_deref()).is_some_and(|result| !EVENT_RESULTS.contains(&result)) {
         return Err(());
     }
-    let (since_epoch, until_epoch) = time_bounds(params)?;
+    let (since, until) = time_bounds(params)?;
     Ok(EventFilters {
         event_type: non_empty(params.event_type.as_deref()).map(str::to_owned),
         category: non_empty(params.category.as_deref()).map(str::to_owned),
@@ -298,32 +306,46 @@ fn event_filters(params: &SecQueryParams) -> Result<EventFilters, ()> {
         call_id: non_empty(params.call_id.as_deref()).map(str::to_owned),
         tool_call_id: non_empty(params.tool_call_id.as_deref()).map(str::to_owned),
         verdict: non_empty(params.verdict.as_deref()).map(str::to_owned),
-        since_epoch,
-        until_epoch,
+        since_epoch: since.map(|(epoch, _)| epoch),
+        since_rank: since.map(|(_, rank)| rank),
+        until_epoch: until.map(|(epoch, _)| epoch),
+        until_rank: until.map(|(_, rank)| rank),
     })
 }
 
-/// Resolves the v1 time-range parameters to epochs.
+/// A bound's coarse index epoch paired with its within-bucket rank.
+type TimeBound = (f64, i64);
+
+/// Resolves the v1 time-range parameters to index points.
 ///
 /// `since`/`until` accept v1's ISO-8601 spellings, including naive local
 /// timestamps, which are normalized to UTC at this boundary exactly as v1's
 /// handlers did. `start_ns`/`end_ns` are absolute epoch nanoseconds and are
-/// mutually exclusive with their ISO counterparts.
-fn time_bounds(params: &SecQueryParams) -> Result<(Option<f64>, Option<f64>), ()> {
+/// mutually exclusive with their ISO counterparts. Both forms return the same
+/// `(epoch, rank)` pair the writer stores, so a bound can never split the
+/// shared leap-second bucket incorrectly.
+fn time_bounds(params: &SecQueryParams) -> Result<(Option<TimeBound>, Option<TimeBound>), ()> {
     if params.since.is_some() && params.start_ns.is_some() {
         return Err(());
     }
     if params.until.is_some() && params.end_ns.is_some() {
         return Err(());
     }
+    // A sub-microsecond remainder keeps its ordering by rounding up the rank,
+    // so an inverted pair is still rejected on the raw nanoseconds.
+    if let (Some(start), Some(end)) = (params.start_ns, params.end_ns)
+        && start > end
+    {
+        return Err(());
+    }
     let since = match (&params.since, params.start_ns) {
-        (Some(raw), _) => Some(iso_to_epoch(raw, "since")?),
-        (None, Some(nanos)) => Some(epoch_of_nanos(nanos)),
+        (Some(raw), _) => Some(iso_to_index(raw, "since")?),
+        (None, Some(nanos)) => Some(index_of_nanos(nanos)),
         (None, None) => None,
     };
     let until = match (&params.until, params.end_ns) {
-        (Some(raw), _) => Some(iso_to_epoch(raw, "until")?),
-        (None, Some(nanos)) => Some(epoch_of_nanos(nanos)),
+        (Some(raw), _) => Some(iso_to_index(raw, "until")?),
+        (None, Some(nanos)) => Some(index_of_nanos(nanos)),
         (None, None) => None,
     };
     if let (Some(since), Some(until)) = (since, until)
@@ -334,25 +356,39 @@ fn time_bounds(params: &SecQueryParams) -> Result<(Option<f64>, Option<f64>), ()
     Ok((since, until))
 }
 
-/// Converts epoch nanoseconds to epoch seconds.
+/// Converts epoch nanoseconds to an index point.
 ///
 /// The split keeps both casts exact for every `u64` input: the seconds part
-/// is at most `u64::MAX / 1e9 < 2^34` and the remainder is below `1e9`, both
-/// far inside `f64`'s 53-bit mantissa.
-#[allow(clippy::cast_precision_loss)]
-fn epoch_of_nanos(nanos: u64) -> f64 {
+/// is at most `u64::MAX / 1e9 < 2^34`, and the microsecond remainder is below
+/// `1e6`. The rank rounds a sub-microsecond remainder up while the epoch keeps
+/// the floored microsecond: with an inclusive lower (`>=`) and an exclusive
+/// upper (`<`), that excludes a stored `.123456` from `...123456900` at the
+/// start and keeps it at the end — the absolute boundary's precision, not a
+/// silent floor.
+fn index_of_nanos(nanos: u64) -> (f64, i64) {
     let seconds = nanos / 1_000_000_000;
     let remainder = nanos % 1_000_000_000;
-    seconds as f64 + remainder as f64 / 1e9
+    let micros = remainder / 1_000;
+    let rank = if remainder.is_multiple_of(1_000) {
+        micros
+    } else {
+        micros + 1
+    };
+    #[allow(clippy::cast_precision_loss)] // Both operands are below 2^53.
+    let epoch = seconds as f64 + micros as f64 / 1e6;
+    (
+        epoch,
+        i64::try_from(rank).expect("remainder is at most one second"),
+    )
 }
 
-/// Normalizes one ISO-8601 bound to an epoch, v1 semantics.
+/// Normalizes one ISO-8601 bound to an index point, v1 semantics.
 ///
 /// Both failure shapes — an unparsable value and a missing timezone — are the
 /// caller's fault and land as the same `invalid_argument` rejection.
-fn iso_to_epoch(raw: &str, field: &str) -> Result<f64, ()> {
+fn iso_to_index(raw: &str, field: &str) -> Result<(f64, i64), ()> {
     let normalized = normalize_iso_to_utc_iso(raw, field, NaivePolicy::Local).map_err(|_| ())?;
-    utc_iso_to_epoch(&normalized, field).map_err(|_| ())
+    utc_iso_to_epoch_and_rank(&normalized, field).map_err(|_| ())
 }
 
 /// Validates one optional positive-integer parameter against v1's bounds.
@@ -381,10 +417,9 @@ fn next_offset(offset: i64, limit: u64, returned: u64, total: u64) -> Option<u64
 
 /// Renders one event as the v1 dashboard payload.
 ///
-/// The base object is the event's own serialization, which reproduces v1
-/// `to_dict()` field for field; the dashboard adds the derived `verdict` and
-/// the `skill_ledger` projection, and drops `details` unless asked to keep it.
-fn event_payload(event: &SecurityEvent, include_details: bool) -> Value {
+/// The caller's UID limits rows. Its server-assigned role limits the fields
+/// returned when details are requested.
+fn event_payload(event: &SecurityEvent, details_for: Option<PrincipalRole>) -> Value {
     let mut payload = serde_json::to_value(event).expect("the event serializes");
     let Some(object) = payload.as_object_mut() else {
         return payload;
@@ -395,8 +430,24 @@ fn event_payload(event: &SecurityEvent, include_details: bool) -> Value {
     if event.category == "skill_ledger" {
         add_skill_ledger_fields(object, &event.details);
     }
-    if !include_details {
+    if details_for.is_none() {
         object.remove("details");
+    } else if details_for != Some(PrincipalRole::PolicyAdministrator)
+        && event.event_type == "authorization_receipt"
+        && let Some(Value::Object(details)) = object.get_mut("details")
+    {
+        // New audit fields must stay private until explicitly approved for display.
+        if let Some(Value::Object(denial)) = details.get_mut("denial") {
+            denial.retain(|key, value| match key.as_str() {
+                "reason_code" | "message" => value.is_string(),
+                "actions" => value
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().all(Value::is_string)),
+                _ => false,
+            });
+        } else {
+            details.remove("denial");
+        }
     }
     payload
 }
@@ -512,7 +563,7 @@ fn bounded_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use asc_daemon_core::{PeerCredentials, PrincipalRole};
+    use asc_daemon_core::PeerCredentials;
     use asc_persistence_sqlite::security_events::SqliteEventQuerySource;
     use asc_persistence_sqlite::security_events::writer::SqliteEventWriter;
     use serde_json::json;
@@ -791,6 +842,94 @@ mod tests {
         assert_eq!(success_data(response)["total"], 0);
         let response = handler.handle(request_id(), &admin, query, json!({"owner_uid": 1000}));
         assert_eq!(error_code_of(response), "invalid_request");
+    }
+
+    #[test]
+    fn receipt_queries_reserve_denial_evidence_for_authorized_administrators() {
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().join("events.db");
+        let writer = SqliteEventWriter::new(&path).expect("writer");
+        let rule = json!({
+            "action": "network.use", "policy_id": "private-policy", "revision": 7,
+            "statement_id": "policy0", "rule_id": "private-label",
+        });
+        let mut event = SecurityEvent::new("authorization_receipt", "sandbox", Map::new());
+        event.uid = 1000;
+        let denial = json!({
+            "reason_code": "explicit_forbid", "message": "Local data only.",
+            "matched_rules": [rule], "omitted_rules": 3, "future_field": "private",
+        });
+        event.details.insert("denial".into(), denial.clone());
+        event.details.insert("verdict".into(), json!("deny"));
+        writer.write(&event);
+        writer.close_at(1000.0);
+        let handler = QueryHandler::default()
+            .with_security_queries(SqliteEventQuerySource::new(&path).expect("source"));
+        let list = |caller: &Principal, include_details: bool| {
+            success_data(handler.handle(
+                request_id(),
+                caller,
+                method::QueryMethod::EventsList,
+                json!({"include_details": include_details}),
+            ))
+        };
+        let get = |caller: &Principal| {
+            success_data(handler.handle(
+                request_id(),
+                caller,
+                method::QueryMethod::EventsGet,
+                json!({"event_id": event.event_id}),
+            ))
+        };
+        let admin = |uid| {
+            Principal::from_authenticated_peer(
+                PeerCredentials::new(uid, 100, 7),
+                PrincipalRole::PolicyAdministrator,
+            )
+        };
+        let user = principal(1000);
+        let public = json!({"reason_code": "explicit_forbid", "message": "Local data only."});
+        assert_eq!(list(&user, true)["items"][0]["details"]["denial"], public);
+        assert_eq!(get(&user)["event"]["details"]["denial"], public);
+        assert_eq!(get(&user)["event"]["details"]["verdict"], "deny");
+        for caller in [admin(1000), admin(0)] {
+            assert_eq!(list(&caller, true)["items"][0]["details"]["denial"], denial);
+            assert_eq!(get(&caller)["event"]["details"]["denial"], denial);
+            assert!(list(&caller, false)["items"][0].get("details").is_none());
+        }
+        for caller in [principal(2000), admin(2000)] {
+            assert_eq!(list(&caller, true)["total"], 0);
+            assert_eq!(get(&caller), json!({"found": false, "event": null}));
+        }
+    }
+
+    #[test]
+    fn local_receipt_details_only_expose_display_fields_of_the_expected_shape() {
+        let mut event = SecurityEvent::new("authorization_receipt", "sandbox", Map::new());
+        let mut project = |denial: Value| {
+            event.details.insert("denial".into(), denial);
+            event_payload(&event, Some(PrincipalRole::LocalUser))
+        };
+        let missing = json!({
+            "reason_code": "missing_permission", "message": "Permission required.",
+            "actions": ["process.spawn", "file.exec"],
+        });
+        assert_eq!(project(missing.clone())["details"]["denial"], missing);
+        let failed = json!({
+            "reason_code": "evaluation_error", "message": "Evaluation failed.",
+            "failed_rules": [{"policy_id": "private"}], "omitted_rules": 1,
+        });
+        assert_eq!(
+            project(failed)["details"]["denial"],
+            json!({"reason_code": "evaluation_error", "message": "Evaluation failed."})
+        );
+        let malformed = json!({"actions": [{"rule_id": "private"}], "message": {}});
+        assert_eq!(project(malformed)["details"]["denial"], json!({}));
+        assert!(
+            project(json!(["private"]))["details"]
+                .get("denial")
+                .is_none()
+        );
     }
 
     #[test]
@@ -1148,6 +1287,56 @@ mod tests {
             json!({"start_ns": start_ns}),
         ));
         assert_eq!(data["total"], json!(2));
+    }
+
+    #[test]
+    fn a_leap_second_bound_lands_on_the_shared_bucket_and_rejects_ordinary_dates() {
+        let last_micro =
+            iso_to_index("2016-12-31T23:59:59.999999Z", "since").expect("last microsecond");
+        let leap = iso_to_index("2016-12-31T23:59:60Z", "since").expect("leap bound");
+        let midnight = iso_to_index("2017-01-01T00:00:00Z", "until").expect("midnight bound");
+        assert_eq!(
+            leap.0.to_bits(),
+            last_micro.0.to_bits(),
+            "the API boundary must reuse the writer's shared bucket"
+        );
+        assert!(last_micro < leap, "the last microsecond precedes the leap");
+        assert_eq!(leap.1, 1_000_000);
+        assert!(leap < midnight, "the leap must bound below midnight");
+        let offset = iso_to_index("2017-01-01T07:59:60+08:00", "since").expect("offset leap");
+        assert_eq!(
+            offset.0.to_bits(),
+            leap.0.to_bits(),
+            "an equivalent explicit offset must normalize to the same bound"
+        );
+        assert_eq!(offset.1, leap.1);
+        assert!(
+            iso_to_index("2016-06-30T23:59:60Z", "since").is_err(),
+            "an ordinary date ending in :60 is not a leap second"
+        );
+    }
+
+    #[test]
+    fn a_sub_microsecond_bound_preserves_absolute_inclusion() {
+        // 2030-01-01T00:00:00.123456900Z. A stored `.123456` is strictly below
+        // it, so the bound must not floor to the stored microsecond.
+        let (epoch, rank) = index_of_nanos(1_893_456_000_123_456_900);
+        let (stored_epoch, stored_rank) = index_of_nanos(1_893_456_000_123_456_000);
+        assert_eq!(
+            epoch.to_bits(),
+            stored_epoch.to_bits(),
+            "the epoch keeps the floored microsecond"
+        );
+        assert_eq!(stored_rank, 123_456);
+        assert_eq!(rank, 123_457, "the rank rounds the remainder up");
+        assert!(
+            (epoch, rank) > (stored_epoch, stored_rank),
+            "an inclusive start excludes the earlier stored microsecond"
+        );
+        assert!(
+            (stored_epoch, stored_rank) < (epoch, rank),
+            "an exclusive end keeps the earlier stored microsecond"
+        );
     }
 
     #[test]

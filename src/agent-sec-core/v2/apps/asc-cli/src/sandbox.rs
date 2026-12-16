@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 
 use asc_daemon_protocol::authorization::{
-    BackendEvidence, LandlockMode, LandlockStatus, LaunchSpec, LinuxSandboxOptions,
+    BackendEvidence, DecisionVerdict, LandlockMode, LandlockStatus, LaunchSpec, LinuxSandboxOptions,
 };
 use asc_os_permission_types::OsPermissionSet;
 use asc_pep_runtime::PermissionInput;
@@ -13,6 +13,7 @@ use asc_sandbox_docker::{DockerBackend, DockerConfig};
 use clap::{Args, Subcommand, ValueEnum};
 
 pub mod hook;
+mod shell;
 
 const MAX_PERMISSION_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -24,6 +25,13 @@ pub enum SandboxCommand {
     /// Internal Cosh authorization and execution handoff.
     #[command(subcommand, hide = true)]
     Hook(hook::HookCommand),
+    /// Prepare one non-interactive Bash invocation from a JSON request on stdin.
+    PrepareShell,
+    /// Consume a shell invocation prepared by an external pre-tool integration.
+    ExecuteShell {
+        /// Opaque, single-use identifier from prepare-shell.
+        decision_id: String,
+    },
 }
 
 /// Enforcement backend for direct sandbox execution.
@@ -73,7 +81,7 @@ pub struct SandboxRun {
 impl SandboxCommand {
     /// Only the explicit host integration uses the daemon.
     pub const fn requires_daemon(&self) -> bool {
-        matches!(self, Self::Hook(_))
+        !matches!(self, Self::Run(_))
     }
     /// Installs the supplied restrictions and returns the target's exit status.
     ///
@@ -93,6 +101,10 @@ impl SandboxCommand {
                     })?,
                     timeout,
                 );
+            }
+            Self::PrepareShell => return shell::prepare(&shell_client(socket, timeout)?),
+            Self::ExecuteShell { decision_id } => {
+                return hook::execute_accepted(&shell_client(socket, timeout)?, decision_id, None);
             }
         };
         let (program, args) = options
@@ -126,6 +138,18 @@ impl SandboxCommand {
         };
         exit_status(result)
     }
+}
+
+fn shell_client(
+    socket: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<asc_pep_runtime::DaemonAuthorizationClient, SandboxError> {
+    Ok(asc_pep_runtime::DaemonAuthorizationClient {
+        socket: socket
+            .ok_or_else(|| SandboxError::Execution("authorization socket missing".into()))?
+            .to_owned(),
+        timeout,
+    })
 }
 
 /// Runs the target inside one container; the program path is image-relative
@@ -264,6 +288,16 @@ pub enum SandboxError {
     /// The docker backend rejected the placement or its configuration.
     #[error(transparent)]
     Docker(#[from] asc_sandbox_docker::DockerError),
+    /// A blocked prepare-shell invocation could not confirm its receipt.
+    #[error(
+        "shell authorization blocked execution ({verdict:?}), but reporting its receipt failed: {error}"
+    )]
+    ShellDenialReceipt {
+        /// PDP verdict for the blocked invocation.
+        verdict: DecisionVerdict,
+        /// Failure returned by the receipt client.
+        error: String,
+    },
     /// The backend reported a failed installation or launch.
     #[error("sandbox execution failed: {0}")]
     Execution(String),

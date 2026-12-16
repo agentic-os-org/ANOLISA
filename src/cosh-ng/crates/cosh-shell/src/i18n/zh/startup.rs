@@ -23,6 +23,7 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "\u{1f4e6} 发现 cosh-ng 更新：{current} → {latest}，运行 `{command}` 升级，完成后重新登录"
         }
         MessageId::StartupUpgradeNoticeTitle => "cosh-ng 有可用更新",
+        MessageId::StartupLegacyBashNotice => "Bash 4.2/4.3 不提供精确命令边界，普通命令记录和自动失败分析不可用。/help 可以使用。请在启用 Readline 并清除 DEBUG trap 的 Bash 提示符下输入自然语言问题。",
         _ => return None,
     })
 }

@@ -108,9 +108,18 @@ async def _invoke_handler(
     request: DaemonRequest,
     runtime: DaemonRuntime,
 ) -> HandlerResult:
-    handler_result = spec.handler(request, runtime)
-    if inspect.isawaitable(handler_result):
-        handler_result = await handler_result
+    if inspect.iscoroutinefunction(spec.handler):
+        handler_result = await spec.handler(request, runtime)
+    else:
+        # Registered handlers may be plain sync functions doing blocking
+        # SQLite/filesystem work. Running them inline on the event-loop thread
+        # makes asyncio.wait_for unable to preempt them: an over-budget handler
+        # returns success long after its advertised timeout and stalls every
+        # concurrent connection. Offload to a worker thread so wait_for can
+        # actually enforce timeout_ms. Async handlers keep the direct await.
+        handler_result = await asyncio.to_thread(spec.handler, request, runtime)
+        if inspect.isawaitable(handler_result):
+            handler_result = await handler_result
 
     if isinstance(handler_result, HandlerResult):
         return handler_result

@@ -67,7 +67,18 @@ pub(super) fn lock_until<'a, T>(
 pub(super) fn callback_id(event: &Value) -> Result<String> {
     let identity = match event["name"].as_str() {
         Some("session.start" | "session.end") => &event["session_id"],
+        Some("compact.before") => &event["compaction"]["id"],
         Some("input.submit" | "turn.stop") => &event["turn_id"],
+        Some("model.before_request") => {
+            let request = &event["model_request"];
+            let id = request["request_id"]
+                .as_str()
+                .ok_or_else(|| rejected("native_correlation_missing"))?;
+            let attempt = request["attempt"]
+                .as_u64()
+                .ok_or_else(|| rejected("native_correlation_missing"))?;
+            return correlation("model.before_request", id, &attempt.to_string());
+        }
         _ => &event["tool"]["call_id"],
     }
     .as_str()
@@ -159,11 +170,15 @@ impl Runtime {
         call: &str,
         deadline: Instant,
     ) -> Result<Value> {
-        let lifecycle = aw_adapter::callback::lifecycle(event);
+        let lifecycle = aw_adapter::callback::uses_receipt(event);
         if !(lifecycle
             || matches!(
                 event,
-                "input.submit" | "tool.before" | "tool.after" | "security.violation"
+                "permission.request"
+                    | "input.submit"
+                    | "tool.before"
+                    | "tool.after"
+                    | "security.violation"
             ))
             || session.is_empty()
             || call.is_empty()
@@ -377,14 +392,19 @@ impl Runtime {
 
     pub(super) fn open_hook(
         self: &Arc<Self>,
+        peer: Option<&super::process::Process>,
         instance_id: String,
         mut value: Value,
         native_input: Vec<u8>,
         deadline: Instant,
     ) -> Result<Value> {
+        if value.get("identity").is_some() {
+            return Err(rejected("event_identity_conflict"));
+        }
+        super::provider_binding::reject_callback_identity(&value["native"], &instance_id)?;
         let lifecycle = value["name"]
             .as_str()
-            .is_some_and(aw_adapter::callback::lifecycle);
+            .is_some_and(aw_adapter::callback::uses_receipt);
         if !lifecycle {
             event_metadata(&value)?;
         }
@@ -405,7 +425,7 @@ impl Runtime {
                 .and_then(Option::as_ref)
                 .filter(|instance| !instance.closing)
                 .ok_or_else(|| rejected("unknown_instance"))?;
-            self.event_execution(instance, &instance_id, &value)?;
+            self.event_execution(instance, &instance_id, &value, peer)?;
             if lifecycle {
                 super::lifecycle::verify(instance, &instance_id, &value, &native_input)?;
             }
@@ -556,8 +576,7 @@ impl Runtime {
         let handle = self.open(
             instance_id,
             value,
-            Some(native_input),
-            None,
+            super::EventInput::Native(native_input, peer),
             deadline,
             cancelled,
         )?;

@@ -11,7 +11,7 @@ if behavior == "native-error":
         output.write(json.dumps({"label": label, "event": request}) + "\n")
     raise SystemExit(7)
 
-reply = {"api_version": "aw-provider/v1alpha1", "request_id": request["request_id"],
+reply = {"api_version": "aw-provider/v1alpha2", "request_id": request["request_id"],
          "status": "ok"}
 if request["method"] == "describe":
     reply["operations"] = [

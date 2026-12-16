@@ -77,7 +77,9 @@ impl BindingStateRepository for FaultBoundary {
             match &write.next {
                 None => gate("delete_result_saved"),
                 Some(patch) => {
-                    if let Some(status) = &patch.status {
+                    if let Some(status) = &patch.status
+                        && status.phase != expected.binding.status.phase
+                    {
                         match status.phase {
                             BindingStatus::Applying => gate("claim_saved"),
                             BindingStatus::Ready => gate("result_saved"),
@@ -458,6 +460,9 @@ fn sigkill_at_confirmed_windows_recovers_and_cleans_external_ledger() {
                 .get_binding_state(&records.items[0].spec.binding_id)
                 .unwrap()
                 .unwrap();
+            assert!(
+                matches!(saved.binding.status.deployments.as_slice(), [route] if matches!(route.deploy, Some(asc_policy_types::binding::DeployStatus::Unknown {error:None})))
+            );
             assert_eq!(saved.binding.status.phase, BindingStatus::Applying);
             assert_eq!(saved.deployments[0].presence, Presence::Unknown);
         }
@@ -476,6 +481,13 @@ fn sigkill_at_confirmed_windows_recovers_and_cleans_external_ledger() {
             );
             assert_eq!(recovered.items[0].spec.policy, fixture().policy, "{stage}");
             if let Some(original) = records.items.first() {
+                assert_eq!(
+                    recovered.items[0].spec.binding_revision,
+                    original.spec.binding_revision
+                );
+                assert!(
+                    matches!(recovered.items[0].status.deployments.as_slice(), [route] if matches!(route.deploy, Some(asc_policy_types::binding::DeployStatus::Succeeded)))
+                );
                 assert_eq!(
                     recovered.items[0].spec.binding_id, original.spec.binding_id,
                     "{stage}"

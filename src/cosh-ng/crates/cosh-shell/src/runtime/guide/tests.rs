@@ -1566,6 +1566,36 @@ fn an_unconfirmed_management_result_blocks_that_kind_for_the_rest_of_the_wizard(
     assert!(session.blocked_writes.contains(&ActionKind::Delete));
 }
 
+#[test]
+fn oauth_unknown_commit_reference_survives_guide_management_reopening() {
+    let (_guard, _temp, paths) = isolated_fixture();
+    let mut session = Session::new(paths, I18n::new(Language::EnUs));
+    let plan = serde_json::from_value(serde_json::json!({
+        "writer_pid":1,
+        "generation":1,
+        "slot":format!("candidate-{}", uuid::Uuid::new_v4()),
+        "starting_sha256":"a".repeat(64),
+        "candidate_sha256":"b".repeat(64),
+    }))
+    .unwrap();
+    let mut outcome = super::result::TaskOutcome::default();
+    outcome.oauth_pending_commit = crate::auth::oauth_task::PendingCommit::Unknown(Some(plan));
+    session.finish_ai_task(outcome);
+    let mut state = crate::runtime::state::InlineState::default();
+    state.auth.outcome.oauth_pending_commit = session.oauth_pending_commit.clone();
+    assert!(state.auth.outcome.oauth_pending_commit.is_pending());
+    assert!(state.auth.outcome.unconfirmed_any());
+    assert!(matches!(
+        state.auth.outcome.oauth_pending_commit,
+        crate::auth::oauth_task::PendingCommit::Unknown(Some(_))
+    ));
+    session.finish_ai_task(state.auth.outcome);
+    assert!(matches!(
+        session.oauth_pending_commit,
+        crate::auth::oauth_task::PendingCommit::Unknown(Some(_))
+    ));
+}
+
 fn rendered(session: &Session, width: u16, height: u16) -> String {
     use ratatui::{backend::TestBackend, Terminal};
     let view = session.view();

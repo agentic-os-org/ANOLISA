@@ -45,7 +45,7 @@ impl Fixture {
 
 fn provider(native: bool) -> Value {
     json!({
-        "protocol":if native { "native-hook/v1alpha1" } else { "aw-provider/v1alpha1" },
+        "protocol":if native { "native-hook/v1alpha1" } else { "aw-provider/v1alpha2" },
         "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/hook"]},
         "timeout_ms":1000,"max_output_bytes":4096,
         "config":if native { json!({}) } else { json!({"未知字段":{"ratio":0.125,"list":[false,null,7]},"password":"private-value"}) }

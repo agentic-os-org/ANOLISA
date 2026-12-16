@@ -10,12 +10,18 @@ use super::runtime::{AuthPhase, RuntimeAuthState};
 
 pub(super) fn auth_capture_id(auth: &RuntimeAuthState) -> String {
     let scope = match &auth.phase {
+        AuthPhase::ManagingProviders if auth.field_capture_revision != 0 => {
+            format!("manage-{}", auth.field_capture_revision)
+        }
         AuthPhase::ManagingProviders => "manage".to_string(),
         AuthPhase::ProviderAction { provider_idx } if auth.field_capture_revision != 0 => {
             format!("action-{provider_idx}-{}", auth.field_capture_revision)
         }
         AuthPhase::ProviderAction { provider_idx } => format!("action-{provider_idx}"),
         AuthPhase::ConfirmDelete { provider_idx } => format!("delete-{provider_idx}"),
+        AuthPhase::SelectingProvider if auth.field_capture_revision != 0 => {
+            format!("select-{}", auth.field_capture_revision)
+        }
         AuthPhase::SelectingProvider => "select".to_string(),
         AuthPhase::FillingField => format!(
             "field-{}-{}",
@@ -35,6 +41,9 @@ pub(super) fn matches_auth_capture(auth: &RuntimeAuthState, capture_id: &str) ->
 }
 
 pub(crate) fn pending_auth_capture(state: &InlineState) -> Option<RawInputCapture> {
+    if let Some(task) = state.auth.oauth_task.as_ref() {
+        return Some(task.capture());
+    }
     let auth = state.auth.state.as_ref()?;
     match &auth.phase {
         AuthPhase::ManagingProviders => Some(RawInputCapture::Question {

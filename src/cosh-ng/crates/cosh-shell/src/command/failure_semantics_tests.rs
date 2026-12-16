@@ -364,3 +364,31 @@ fn auto_eligibility_preserves_only_legacy_concrete_inputs() {
         );
     }
 }
+
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+library_tests! {
+    #[test]
+    fn ansi_colored_output_does_not_collapse_tail_window() {
+        let mut output = String::new();
+        for index in 0..600 {
+            output.push_str(&format!("\x1b[32mtest case_{index} ... ok\x1b[0m\n"));
+        }
+        output.push_str("test result: FAILED. 600 passed; 1 failed\n");
+        output.push_str("note: run with --nocapture for details\n");
+
+        let bounded = BoundedOutput::new(&output);
+        assert_eq!(bounded.lines.len(), CLASSIFIER_MAX_LINES);
+        let text = bounded.text();
+        assert!(
+            text.contains("test result: failed."),
+            "tail window lost terminal failure summary"
+        );
+
+        let result = classify_failure(&block(101, "cargo test"), &[], Some(&output));
+        assert_eq!(result.class, FailureClass::BuildOrTestFailure);
+        assert_eq!(
+            result.auto_eligibility,
+            FailureAutoEligibility::LegacyAllowlisted
+        );
+    }
+}

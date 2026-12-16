@@ -113,7 +113,7 @@ def main(args):
                         "agents": {"hermes": {"adapter": "hermes", "argv": [str(args.hermes), "chat", "--oneshot",
                             "--max-turns", "3", "--run-budget", "60", "--provider", "custom", "--model", "fixture",
                             "--accept-hooks", "--ignore-rules", "--toolsets", "skills", "--quiet", "--query", "Load the requested Skill once."]}},
-                        "providers": {"security": {"protocol": "aw-provider/v1alpha1", "transport": {"type": "stdio", "location": "agent",
+                        "providers": {"security": {"protocol": "aw-provider/v1alpha2", "transport": {"type": "stdio", "location": "agent",
                             "argv": [str(args.provider), "--cli", str(Path(__file__).resolve()), "--socket", str(root / "ledger.sock")]},
                             "timeout_ms": 800, "max_output_bytes": 4096, "config": {"version": 1, "mode": "block", "skill": True}}},
                         "events": {"tool.before": {"enabled": True, "required": True, "steps": [{"id": "trust", "provider": "security",
@@ -121,7 +121,7 @@ def main(args):
                     if combined:
                         scanner = Path(__file__).resolve().parent.parent / "pi" / "submission-scanner.py"
                         config["spec"]["providers"]["input"] = {
-                            "protocol": "aw-provider/v1alpha1",
+                            "protocol": "aw-provider/v1alpha2",
                             "transport": {"type": "stdio", "location": "agent", "argv": [
                                 str(args.provider), "--cli", str(scanner), "--socket", str(root / "scanner.sock")]},
                             "timeout_ms": 2000, "max_output_bytes": 4096,

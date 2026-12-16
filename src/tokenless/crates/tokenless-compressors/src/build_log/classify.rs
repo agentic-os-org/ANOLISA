@@ -44,6 +44,7 @@ pub(crate) enum RoutineFamily {
     NpmSpinner,
     PnpmProgress,
     JestPass,
+    VitestPass,
     GoDownload,
     GoPass,
     MakeCompile,
@@ -63,6 +64,7 @@ impl RoutineFamily {
             Self::NpmSpinner => "spinner progress",
             Self::PnpmProgress => "package progress",
             Self::JestPass => "passing test suite",
+            Self::VitestPass => "passing test",
             Self::GoDownload => "dependency download",
             Self::GoPass => "passing package",
             Self::MakeCompile => "compiler invocation",
@@ -116,8 +118,10 @@ pub(crate) fn format_evidence(format: BuildLogFormat, line: &str) -> Evidence {
             starts_any(trimmed, &["Test Suites:", "Snapshots:"])
                 || (trimmed.starts_with("Tests:")
                     && (lower.contains("passed") || lower.contains("failed"))),
-            starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
-                || (trimmed.starts_with('✓') || trimmed.starts_with('✕')),
+            !super::vitest::is_vitest_spec_line(trimmed)
+                && (starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
+                    || trimmed.starts_with('✓')
+                    || trimmed.starts_with('✕')),
         ),
         BuildLogFormat::Go => (
             starts_any(trimmed, &["=== RUN", "--- PASS:", "--- FAIL:"])

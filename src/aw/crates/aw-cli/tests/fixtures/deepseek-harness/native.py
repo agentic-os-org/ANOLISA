@@ -1,6 +1,7 @@
 """Pinned real dsh headless CLI, Providers and Tokenless with deterministic model/scanner/RTK."""
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 CASES = [
@@ -16,6 +18,8 @@ CASES = [
     "security-deny",
     "security-error",
     "native-deny",
+    "input-approval-allow",
+    "input-approval-reject",
     "native-bypass",
     "native-override",
     "compress",
@@ -47,7 +51,51 @@ SECRET = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP"
 
 
 def rows(path: Path) -> list:
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if not path.exists():
+        return []
+    with path.open("rb") as stream:
+        return [json.loads(line) for line in stream]
+
+
+def provider_audit(state: Path) -> Iterator[dict]:
+    """Keep only Provider timing and outcome metadata from the service journal."""
+    for path in sorted((state / "state/journal").glob("*.jsonl")):
+        with path.open("rb") as stream:
+            for number, line in enumerate(stream, 1):
+                # FileJournal terminates each record with LF. A partial write can split UTF-8.
+                if not line.endswith(b"\n"):
+                    print(
+                        f"WARNING: {path.name}:{number}: incomplete journal record",
+                        file=sys.stderr,
+                    )
+                    break
+                record = json.loads(line)["record"]
+                if (
+                    record.get("kind") != "provider"
+                    or record.get("phase") != "completed"
+                ):
+                    continue
+                call = record["call"]
+                yield {
+                    "step_id": call["step_id"],
+                    "provider": call["provider"],
+                    "method": call["method"],
+                    "elapsed_ms": call["elapsed_ms"],
+                    "status": record["status"],
+                    "failure": record["failure"],
+                    "failure_detail": record["failure_detail"],
+                    "failure_action": record["failure_action"],
+                    "policy_block": record["policy_block"],
+                }
+
+
+def archive_evidence(state: Path, evidence: Path) -> None:
+    for path in state.iterdir():
+        if path.is_file():
+            shutil.copyfile(path, evidence / path.name)
+    with (evidence / "provider-audit.jsonl").open("w") as output:
+        for call in provider_audit(state):
+            print(json.dumps(call), file=output)
 
 
 def call(argv: list[str], cwd: Path, env: dict, *, cancel: bool = False) -> tuple[int, str, str]:
@@ -95,6 +143,19 @@ def call(argv: list[str], cwd: Path, env: dict, *, cancel: bool = False) -> tupl
     return child.returncode, stdout, stderr
 
 
+@functools.cache
+def scanner_binary() -> bytes:
+    """Compile once per suite. A masked result can require over 70 CLI calls."""
+    with tempfile.TemporaryDirectory(prefix="awdsh-scanner-") as directory:
+        binary = Path(directory) / "scanner"
+        subprocess.run(
+            ["cc", "-Wall", "-Werror", f"-DSECRET={json.dumps(SECRET)}",
+             str(Path(__file__).with_name("scanner.c")), "-o", str(binary)],
+            check=True, timeout=30,
+        )
+        return binary.read_bytes()
+
+
 def configuration(state: Path, args: argparse.Namespace, case: str, model: Path) -> dict:
     python = sys.executable
     bin_dir = state / "bin"
@@ -105,51 +166,24 @@ def configuration(state: Path, args: argparse.Namespace, case: str, model: Path)
     )
     rtk.chmod(0o700)
     scanner = state / "scanner"
-    scanner.write_text(
-        f"""#!{python}
-import json,sys,pathlib,os
-mode=os.environ['AW_DSH_TEST_CASE']
-if 'scan-prompt' in sys.argv:
- text=sys.stdin.read()
- with (pathlib.Path(__file__).parent/'prompt-scanned.jsonl').open('a') as output:
-  output.write(json.dumps(text)+'\\n')
- if mode=='submit-error': sys.exit(7)
- denied=mode=='submit-deny'
- print(json.dumps({{'schema_version':'1.0','ok':not denied,
-  'verdict':'deny' if denied else 'pass','input_truncated':False,
-  'input_bytes_scanned':len(text.strip().encode()),'degraded':False,
-  'layers_failed':[],'layer_results':[{{'layer':'rule_engine'}}]}}))
- sys.exit(0)
-if 'scan-pii' in sys.argv:
- with (pathlib.Path(__file__).parent/'scanner-node-options.jsonl').open('a') as output:
-  output.write(json.dumps(os.environ.get('NODE_OPTIONS'))+'\\n')
- text=sys.stdin.read()
- source=sys.argv[sys.argv.index('--source')+1]
- with (pathlib.Path(__file__).parent/'pii-scanned.jsonl').open('a') as output:
-  output.write(json.dumps({{'source':source,'text':text}})+'\\n')
- if mode in ('pii-backend-error','final-pii-error') and source=='tool_output': sys.exit(7)
- risk={SECRET!r} in text
- report={{'ok':True,'verdict':'deny' if risk else 'pass',
-  'summary':{{'source':source,'truncated':False,'bytes_scanned':len(text.encode()),'ruleset_id':'fixture'}}}}
- if '--redact-output' in sys.argv and risk: report['redacted_text']=text.replace({SECRET!r},'[MASKED]')
- print(json.dumps(report))
- sys.exit(0)
-command=sys.argv[sys.argv.index('--code')+1]
-with (pathlib.Path(__file__).parent/'scanned.jsonl').open('a') as output: output.write(json.dumps(command)+'\\n')
-if mode=='security-error': sys.exit(7)
-denied=command=='forbidden' or mode=='native-override' or (mode=='retry-denied' and 'TOKENLESS_AGENT_ID=' in command)
-print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
-"""
-    )
+    scanner.write_bytes(scanner_binary())
     scanner.chmod(0o700)
     wrapper = state / "tokenless-cli"
     wrapper.write_text(
         f"""#!{python}
-import json,pathlib,subprocess,sys
+import json,pathlib,subprocess,sys,os
 raw=sys.stdin.buffer.read()
+request=json.loads(raw)
+mode=os.environ['AW_DSH_TEST_CASE']
+if mode=='compression_recoverable_failure':
+ with (pathlib.Path(__file__).parent/'tokenless.jsonl').open('a') as output:
+  output.write(json.dumps({{'request':request,'code':7}})+'\\n')
+ sys.exit(7)
 result=subprocess.run([{str(args.bin / 'tokenless')!r},*sys.argv[1:]],input=raw,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+try: response=json.loads(result.stdout)
+except ValueError: response=None
 with (pathlib.Path(__file__).parent/'tokenless.jsonl').open('a') as output:
- output.write(json.dumps({{'request':json.loads(raw),'response':json.loads(result.stdout),'code':result.returncode}})+'\\n')
+ output.write(json.dumps({{'request':request,'response':response,'stdout':result.stdout.decode(),'stderr':result.stderr.decode(),'code':result.returncode}})+'\\n')
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
 raise SystemExit(result.returncode)
@@ -169,7 +203,7 @@ raise SystemExit(result.returncode)
 
     def provider(argv: list[str], config: dict) -> dict:
         return {
-            "protocol": "aw-provider/v1alpha1",
+            "protocol": "aw-provider/v1alpha2",
             "config": config,
             "transport": {"type": "stdio", "location": "agent", "argv": argv},
             "timeout_ms": 4000,
@@ -230,7 +264,7 @@ raise SystemExit(result.returncode)
             "id": "prompt", "provider": "security", "operation": "scan_prompt",
             "effects": ["observe", "block"], "on_error": "block",
         }]}
-    return {
+    document = {
         "apiVersion": "aw/v1alpha1",
         "kind": "AWConfiguration",
         "metadata": {"name": "deepseek-native"},
@@ -286,12 +320,45 @@ raise SystemExit(result.returncode)
         },
     }
 
+    if case == "compress":
+        del document["spec"]["providers"]["security"]
+        del events["tool.before"]
+        events["tool.after"]["required"] = True
+    return document
+
+
+def verify_native_bash_compression(state: Path, results: list, tokenless: list) -> None:
+    assert (state / "bash-executed").read_bytes() == b"x"
+    assert len(results) == len(tokenless) == 1
+    result = results[0]
+    assert result["name"] == "bash" and result["id"] == "call-0"
+    assert not result["nested"] and not result["result"]["isError"]
+    request, response = tokenless[0]["request"], tokenless[0]["response"]["result"]
+    raw = (state / "sample.json").read_text()
+    assert tokenless[0]["code"] == 0 and request["operation"] == "post_tool"
+    assert request["input"]["tool_name"] == "bash" and request["input"]["content"] == raw
+    text = response["output"]
+    assert response["disposition"] == "applied" and len(text) < len(raw)
+    assert json.loads(text) == json.loads(raw)
+    assert result["result"]["content"] == [{"type": "text", "text": text}]
+    assert result["result"]["value"]["stdout"]["text"] == text
+    models = rows(state / "model.jsonl")
+    assert len(models) == 2
+    calls = [block for msg in models[1] if msg["role"] == "assistant"
+             for block in msg["content"] if block["type"] == "tool-call"]
+    assert [(call["id"], call["name"]) for call in calls] == [("call-0", "bash")]
+    assert json.loads(calls[0]["arguments"]) == result["args"]
+    delivered = [msg for msg in models[1] if msg["role"] == "tool"]
+    assert len(delivered) == 1 and delivered[0]["toolCallId"] == "call-0"
+    assert not delivered[0]["isError"] and delivered[0]["content"] == result["result"]["content"]
+
 
 def verify(state: Path, case: str, stdout: str) -> None:
     results = rows(state / "results.jsonl")
     executed = rows(state / "executed.jsonl")
     scanned = rows(state / "scanned.jsonl")
-    requests = [entry["request"] for entry in rows(state / "tokenless.jsonl")]
+    tokenless = rows(state / "tokenless.jsonl")
+    requests = [entry["request"] for entry in tokenless]
     if case.startswith("submit-"):
         assert rows(state / "prompt-scanned.jsonl") == ["AW native acceptance"]
         if case in {"submit-deny", "submit-error"}:
@@ -327,6 +394,33 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert (state / "disposed").exists(), "cancelled plugin did not dispose"
         return
     assert "AW_NATIVE_DONE" in stdout and results, (case, stdout)
+    if case == "compress":
+        verify_native_bash_compression(state, results, tokenless)
+        assert (state / "disposed").exists()
+        return
+    if case.startswith("input-approval-"):
+        args = {"command": "printf json"}
+        assert scanned == [args["command"]]
+        sent = json.dumps(args, separators=(",", ":"))
+        expected = [
+            {"stage": "delta", "id": "call-0", "args": part}
+            for part in (sent[:10], sent[10:])
+        ] + [
+            {"stage": stage, "id": "call-0", "args": args}
+            for stage in ("stream", "assistant", "call")
+        ]
+        expected.extend([
+            {"stage": "pre", "id": "call-0", "args": {**args, "frozen": True}},
+            {"stage": "approval", "id": "call-0", "args": None},
+        ])
+        observed = rows(state / "call-input.jsonl")
+        assert observed == expected, observed
+        assert executed == (
+            [{"id": "call-0", **args}] if case.endswith("allow") else []
+        )
+        assert results[0]["result"]["isError"] == case.endswith("reject")
+        assert (state / "disposed").exists()
+        return
     denied = case in {
         "security-deny",
         "security-error",
@@ -339,14 +433,34 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert (state / "bash-executed").is_file(), results
         result = results[0]["result"]
         models = rows(state / "model.jsonl")
+        withheld = "AW withheld the tool result"
+        withheld_content = [{"type": "text", "text": withheld}]
         if case == "pii-bash-mask":
             expected = "platform: left [MASKED] right"
-            assert result["content"][0]["text"] == result["value"]["stdout"]["text"] == expected
+            if "value" not in result:
+                reason = (
+                    withheld
+                    if result.get("content") == withheld_content
+                    else "missing value"
+                )
+                audit = [
+                    row
+                    for row in provider_audit(state)
+                    if row["step_id"] == "pii-output"
+                ]
+                raise AssertionError(
+                    f"{case}: {reason}, pii-output audit: {json.dumps(audit)}"
+                )
+            assert (
+                result["content"][0]["text"]
+                == result["value"]["stdout"]["text"]
+                == expected
+            )
             assert expected in json.dumps(models)
         else:
             assert result["isError"] and "value" not in result and "meta" not in result
-            assert result["content"] == [{"type": "text", "text": "AW withheld the tool result"}]
-            assert "AW withheld the tool result" in json.dumps(models)
+            assert result["content"] == withheld_content
+            assert withheld in json.dumps(models)
         assert SECRET not in json.dumps(results) + json.dumps(models) + stdout
         assert (state / "disposed").exists()
         return
@@ -398,9 +512,8 @@ def verify(state: Path, case: str, stdout: str) -> None:
         assert results[0]["result"]["content"] == [
             {"type": "text", "text": "native canonical value"}
         ]
-        assert not (
-            state / "tokenless.jsonl"
-        ).exists(), "unmaterialized native value reached compression"
+        assert len(requests) == 1
+        assert requests[0]["input"]["content"] == "native canonical value"
     elif case == "post-block":
         assert results[0]["result"]["isError"]
         assert results[0]["result"]["content"] == [{"type": "text", "text": "native post denial"}]
@@ -427,6 +540,20 @@ def verify(state: Path, case: str, stdout: str) -> None:
         if case == "nested-deny":
             assert any(row["nested"] and row["result"]["isError"] for row in results)
     assert (state / "disposed").exists(), "native plugin teardown did not run"
+
+
+def verify_input_rewrite_admission(binary: Path, config: Path, state: Path, env: dict) -> None:
+    document = json.loads(config.read_text())
+    document["spec"]["events"] = {"tool.before": {"enabled": True, "required": True, "steps": [{
+        "id": "rewrite", "provider": "tokenless", "operation": "pre_tool",
+        "effects": ["replace_input"], "on_error": "block",
+    }]}}
+    policy = state / "rewrite.json"
+    policy.write_text(json.dumps(document))
+    policy.chmod(0o600)
+    for args in (["run"], ["config", "descriptor", "--profile", "deepseek-cordis-hooks"]):
+        code, _, err = call([str(binary), *args, "--config", str(policy), "--agent", "dsh"], state, env)
+        assert code != 0 and "requested effect is not supported by the implementation and Adapter" in err, (args, code, err)
 
 
 def main() -> None:
@@ -486,6 +613,8 @@ def main() -> None:
                     assert code in expected_codes, (case, code, err, out)
                     if case != "pii-cordis-sdk":
                         verify(state, case, out)
+                    if case == "input-approval-allow":
+                        verify_input_rewrite_admission(args.bin / "aw", config, state, env)
                     code, out, err = call(
                         [str(args.bin / "aw"), "service", "status", "--config", str(config)], state, env
                     )
@@ -506,9 +635,7 @@ def main() -> None:
                         assert not (state / "state/aw.sock").exists()
                     evidence = args.output / case
                     evidence.mkdir()
-                    for file in state.iterdir():
-                        if file.is_file():
-                            shutil.copyfile(file, evidence / file.name)
+                    archive_evidence(state, evidence)
             print(f"{case}: passed", flush=True)
     finally:
         model.unlink(missing_ok=True)

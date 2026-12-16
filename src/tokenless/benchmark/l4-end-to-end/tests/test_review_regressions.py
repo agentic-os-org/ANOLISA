@@ -1,13 +1,16 @@
 # Copyright 2026 Alibaba Cloud
 # Licensed under the Apache License, Version 2.0.
 
+import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 
@@ -254,9 +257,11 @@ exit "${STUB_EVAL_RC:-0}"
     spec.loader.exec_module(solve)
     assert len(solve.load_reports(str(work / "eval"))) == 1
     preds.write_text('{"revision":3}')
-    assert solve.load_reports(str(work / "eval")) == []
+    pending, = solve.load_reports(str(work / "eval"))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["resolved"] == [] and pending["unscored"] == ["fixture"]
     assert evaluate("1").returncode != 0
-    assert solve.load_reports(str(work / "eval")) == []
+    assert solve.load_reports(str(work / "eval")) == [pending]
     assert evaluate().returncode == 0
     assert len(solve.load_reports(str(work / "eval"))) == 1
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
@@ -649,6 +654,7 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
             "tool_calls": [
                 {"id": "call_keep", "function": {"name": "exec"}},
                 {"id": "call_same", "function": {"name": "read"}},
+                {"id": {"invalid": True}, "function": {"name": "read"}},
             ],
         },
         {
@@ -734,6 +740,98 @@ def test_proxy_capture_pairs_tool_results_by_call_id(tmp_path: Path) -> None:
     assert rows[0]["transforms_applied"] == ["smart_crusher"]
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "expected", "unpaired"),
+    [
+        (
+            [("shared", "same"), ("shared", "another"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same")],
+            [("full", "short")],
+            2,
+        ),
+        (
+            [("shared", "same"), ("unique", "full")],
+            [("unique", "short"), ("shared", "same"), ("shared", "another")],
+            [("full", "short")],
+            1,
+        ),
+        (
+            [("shared", "first"), ("unique", "full"), ("shared", "second")],
+            [("unique", "short"), ("shared", "first"), ("shared", "second")],
+            [("full", "short")],
+            2,
+        ),
+        ([("unique", "full")], [(None, "short")], [], 1),
+        ([(None, "full")], [("unique", "short")], [], 1),
+        ([(None, "full")], [(None, "short")], [("full", "short")], 0),
+        ([({"invalid": True}, "full")], [(None, "short")], [], 1),
+        (
+            [(None, "ambiguous"), ("unique", "full")],
+            [(["invalid"], "unrelated"), ("unique", "short")],
+            [("full", "short")],
+            1,
+        ),
+        ([(None, "first"), (None, "second")], [(None, "short")], [], 2),
+    ],
+    ids=[
+        "duplicate-in-request",
+        "duplicate-in-compressed",
+        "duplicate-in-both",
+        "request-id-only",
+        "compressed-id-only",
+        "positional-without-ids",
+        "malformed-request-id",
+        "malformed-compressed-id-with-valid-pair",
+        "unequal-lengths-without-ids",
+    ],
+)
+def test_proxy_capture_requires_unambiguous_tool_result_pairs(
+    tmp_path: Path,
+    before: list[tuple[object, str]],
+    after: list[tuple[object, str]],
+    expected: list[tuple[str, str]],
+    unpaired: int,
+) -> None:
+    def messages(entries: list[tuple[object, str]]) -> list[dict]:
+        return [
+            {"role": "tool", "tool_call_id": call_id, "content": text}
+            for call_id, text in entries
+        ]
+
+    log = tmp_path / "proxy.jsonl"
+    log.write_text(
+        json.dumps(
+            {
+                "timestamp": "2027-01-15T08:01:00Z",
+                "request_messages": messages(before),
+                "compressed_messages": messages(after),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "tool-results.json"
+    result = run_capture(
+        "--arm",
+        "c",
+        "--since",
+        "2027-01-15T08:00:00Z",
+        "--output",
+        str(output),
+        "--proxy-log",
+        str(log),
+        "--min-chars",
+        "0",
+    )
+    assert result.returncode == 0, result.stderr
+    captured = json.loads(output.read_text(encoding="utf-8"))
+    pairs = [(row["original"], row["compressed"]) for row in captured["rows"]]
+    assert pairs == expected
+    assert captured["changed_results"] == len(expected)
+    assert captured["unpaired_tool_results"] == unpaired
+    assert f"{unpaired} original tool results unpaired" in result.stdout
+
+
 def test_capture_reports_a_missing_source_instead_of_an_empty_sample(
     tmp_path: Path,
 ) -> None:
@@ -766,6 +864,77 @@ def write_agent_store(profile: Path, turns: list[tuple[int, int, int]]) -> None:
             (seq, json.dumps({"message": {"role": "assistant", "usage": usage}})),
         )
     connection.commit()
+
+
+@pytest.mark.parametrize(
+    "disputed", [set(), {"second"}, {"first", "second"}], ids=["clean", "partial", "all-excluded"]
+)
+@pytest.mark.parametrize("shared_host", [False, True], ids=["two-hosts", "one-host"])
+def test_absolute_arm_usage_excludes_disagreeing_transcripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disputed: set[str], shared_host: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(SWE_RUNNER_SRC))
+    from swe_runner.trace_extraction.openclaw_sqlite import build_usage_report
+
+    runs = tmp_path / "runs"
+    measurements = {"first": (10, 30, 4), "second": (800, 0, 20)}
+    for index, (case, (fresh, cached, output)) in enumerate(measurements.items(), 1):
+        repeat = runs / f"host{1 if shared_host else index}" / "out/repeat-1"
+        arm = repeat / "arm-a"
+        profile = arm / "run/openclaw-profiles" / case
+        write_agent_store(profile, [(fresh, cached, output)])
+        store = profile / "agents/main/agent/openclaw-agent.sqlite"
+        if case in disputed or case == "second":
+            usage = {
+                "input": fresh + int(case in disputed),
+                "cacheRead": cached,
+                "output": output,
+            }
+            with sqlite3.connect(store) as connection:
+                connection.execute(
+                    "INSERT INTO trajectory_runtime_events VALUES (?)",
+                    (json.dumps({"type": "model.completed", "data": {"usage": usage}}),),
+                )
+        results = arm / "run/results"
+        results.mkdir(exist_ok=True)
+        (results / f"{case}.json").write_text(
+            json.dumps({"instance_id": case, "duration_seconds": 12}), encoding="utf-8"
+        )
+
+    for arm in runs.glob("*/out/repeat-1/arm-a"):
+        raw = build_usage_report(arm="a", profiles_root=arm / "run/openclaw-profiles")
+        cases = set(raw["instances"])
+        assert raw["totals"]["prompt_tokens"] == sum(sum(measurements[case][:2]) for case in cases)
+        assert raw["totals"]["instances_with_disagreeing_aggregate"] == sorted(cases & disputed)
+        (arm / "report.json").write_text(json.dumps(raw), encoding="utf-8")
+        (arm.parent / "sweep-summary.txt").write_text(
+            f"[sweep] sweep repeat=1 arms=a instances={len(cases)}\n"
+            "[sweep] all arms produced evidence-backed results\n",
+            encoding="utf-8",
+        )
+
+    destination = tmp_path / "analysis.json"
+    subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "analyze_runs.py"),
+            "--runs", str(runs), "--out", str(destination),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    measured = json.loads(destination.read_text(encoding="utf-8"))["totals_by_arm"]["a"]
+    valid = [values for case, values in measurements.items() if case not in disputed]
+    fresh = sum(values[0] for values in valid)
+    cached = sum(values[1] for values in valid)
+    assert measured["prompt_tokens"] == fresh + cached
+    assert measured["requests"] == measured["instances"] == len(valid)
+    assert measured["input_tokens"] == fresh
+    assert measured["cache_read_tokens"] == cached
+    assert measured["output_tokens"] == sum(values[2] for values in valid)
+    assert measured.get("excluded_billing_instances", 0) == len(disputed)
+    assert measured["cache_read_share"] == (round(cached / (fresh + cached), 4) if valid else None)
+    assert measured["median_duration_seconds"] == 12
 
 
 @pytest.mark.parametrize("cap,expected_rc", [("100", 0), ("6.4", 3)])
@@ -1072,8 +1241,8 @@ def test_interrupted_sweep_revokes_previous_clean_verdict(
 @pytest.mark.parametrize(
     ("root_name", "host", "arm", "decoy_root"),
     [
-        ("runs[ab]", "hostX-1", "a", "runsa"),
-        ("runs", "host[Y]-1", "b[z]", None),
+        ("runs[ab]", "host1-X", "a", "runsa"),
+        ("runs", "host1-[Y]", "b[z]", None),
     ],
 )
 def test_reproducibility_reads_literal_run_paths(
@@ -1104,7 +1273,7 @@ def test_reproducibility_reads_literal_run_paths(
     runs = tmp_path / root_name
     write_runs(runs, host, arm, 100)
     if decoy_root is not None:
-        write_runs(tmp_path / decoy_root, "hostDECOY-1", "decoy", 999)
+        write_runs(tmp_path / decoy_root, "host2-DECOY", "decoy", 999)
 
     output = tmp_path / "output" / "reproducibility.json"
     result = subprocess.run(
@@ -1371,6 +1540,17 @@ def test_capture_maximum_one_never_divides_by_zero() -> None:
     assert capture.thin(rows, 1, 0) == rows[:1]
 
 
+def test_capture_thin_keeps_nul_distinct_tool_result_pairs() -> None:
+    capture = load_analysis("extract_tool_results")
+    prefix = "path/" * 50
+    pairs = [(prefix, "a\0b"), (prefix + "\0a", "b"), (prefix, "a\0b")]
+    rows = [
+        {"original": original, "compressed": compressed, "call_id": index}
+        for index, (original, compressed) in enumerate(pairs)
+    ]
+    assert [row["call_id"] for row in capture.thin(rows, 400, 200)] == [0, 1]
+
+
 @pytest.mark.parametrize("dry", ["0", "1"])
 def test_dry_run_never_creates_an_experiment_success_verdict(dry: str) -> None:
     source = (SCRIPTS / "remote_run.sh").read_text()
@@ -1407,6 +1587,49 @@ def test_report_shared_config_matches_the_snapshot_and_rejects_drift(
         analysis.shared_configuration(str(tmp_path))
 
 
+@pytest.mark.parametrize(
+    ("gap_seconds", "displayed_gaps", "contiguous"),
+    [
+        pytest.param(-2700, [-2700], False, id="overlap"),
+        pytest.param(-0.1, [0], False, id="subsecond-overlap"),
+        pytest.param(0, [0], True, id="touching"),
+        pytest.param(1800, [1800], True, id="thirty-minute-gap"),
+        pytest.param(1800.25, [1800], True, id="rounded-thirty-minute-gap"),
+        pytest.param(1801, [1801], False, id="long-gap"),
+        pytest.param(None, [], None, id="single-arm"),
+    ],
+)
+def test_run_integrity_contiguity(
+    tmp_path: Path,
+    gap_seconds: float | None,
+    displayed_gaps: list[int],
+    contiguous: bool | None,
+) -> None:
+    analysis = load_analysis()
+    first_start = datetime.fromisoformat("2026-11-15T09:00:00+00:00")
+    duration = timedelta(hours=1)
+    starts = {"a": first_start}
+    if gap_seconds is not None:
+        starts["b"] = first_start + duration + timedelta(seconds=gap_seconds)
+
+    for arm, started_at in starts.items():
+        run_dir = tmp_path / "host1" / "out" / "repeat-1" / f"arm-{arm}" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run_metadata.json").write_text(
+            json.dumps(
+                {
+                    "started_at": started_at.isoformat(),
+                    "ended_at": (started_at + duration).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    host = analysis.run_integrity(str(tmp_path), {"host1": "host1"})["by_host"]["host1"]
+    assert host["inter_arm_gap_seconds"] == displayed_gaps
+    assert host["contiguous"] is contiguous
+
+
 def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -> None:
     analysis = load_analysis()
     summary = tmp_path / "host1" / "out" / "repeat-1" / "sweep-summary.txt"
@@ -1422,12 +1645,77 @@ def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -
     ]
 
 
+@pytest.mark.parametrize("directory", ("runs", "configs", "host"))
+def test_run_report_treats_input_directories_as_literal_paths(
+    tmp_path: Path, directory: str
+) -> None:
+    runs = tmp_path / "runs"
+    repeat = runs / "host1" / "out" / "repeat-1"
+    repeat.mkdir(parents=True)
+    (repeat / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n",
+        encoding="utf-8",
+    )
+    for arm, tokens in (("a", 100), ("b", 50)):
+        run = repeat / f"arm-{arm}" / "run"
+        (run / "results").mkdir(parents=True)
+        (run.parent / "report.json").write_text(
+            json.dumps({"instances": {"case": {"prompt_tokens": tokens, "requests": 1}}}),
+            encoding="utf-8",
+        )
+        (run / "results" / "case.json").write_text(
+            '{"instance_id":"case","success":true,"patch_produced":true}',
+            encoding="utf-8",
+        )
+        (run / "run_metadata.json").write_text(
+            '{"started_at":"2025-01-01T23:59:00Z","ended_at":"2025-01-02T00:00:00Z"}',
+            encoding="utf-8",
+        )
+    evidence = repeat / "arm-b" / "run" / "openclaw-tokenless-evidence"
+    evidence.mkdir()
+    (evidence / "case.json").write_text('{"strong":true}', encoding="utf-8")
+    configs = shutil.copytree(SCRIPTS.parent / "configs", tmp_path / "configs")
+
+    def report(run_dir: Path, config_dir: Path) -> dict:
+        out = tmp_path / "report.json"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS / "analyze_runs.py"),
+                "--runs",
+                str(run_dir),
+                "--configs-dir",
+                str(config_dir),
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(out.read_text(encoding="utf-8"))
+
+    plain = report(runs, configs)
+    assert plain["arms_analysed"] == ["a", "b"]
+    assert plain["date"] == "2025-01-02"
+    assert plain["tokenless_activation_by_host"]["host1"] == {"instances": 1, "strong": 1}
+    assert plain["paired_prompt_tokens"]["guard_clean_pool"]["b"]["n"] == 1
+    if directory == "runs":
+        runs = runs.rename(tmp_path / "runs[copy]")
+    elif directory == "configs":
+        configs = configs.rename(tmp_path / "configs[copy]")
+    else:
+        (runs / "host1").rename(runs / "host1-[copy]")
+    assert report(runs, configs) == plain
+
+
 def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -> None:
     solve = load_analysis("analyze_solve_rate")
     host = tmp_path / "host1"
     preds = host / "out" / "repeat-1" / "arm-a" / "run" / "preds.json"
     preds.parent.mkdir(parents=True)
-    preds.write_text("fixture predictions")
+    preds.write_text('{"case":{"model_patch":"old"}}')
     import hashlib
 
     digest = hashlib.sha256(preds.read_bytes()).hexdigest()
@@ -1439,8 +1727,10 @@ def test_collected_evaluation_keeps_completion_and_predictions(tmp_path: Path) -
         '{"submitted_instances":1,"resolved_ids":["case"]}'
     )
     assert len(solve.load_reports(str(tmp_path), str(tmp_path))) == 1
-    preds.write_text("new predictions")
-    assert solve.load_reports(str(tmp_path), str(tmp_path)) == []
+    preds.write_text('{"case":{"model_patch":"new"}}')
+    pending, = solve.load_reports(str(tmp_path), str(tmp_path))
+    assert pending["evaluation_status"] == "unscored"
+    assert pending["unscored"] == ["case"] and pending["resolved"] == []
     source = (SCRIPTS / "remote_fleet.sh").read_text()
     assert "$L4_REMOTE_WORK/eval/" in source and '"$dest/eval/"' in source
 
@@ -1502,9 +1792,45 @@ def test_repeat_cleanup_refuses_dirty_containers_without_opt_in(tmp_path: Path) 
 
 def test_l4_regressions_have_an_explicit_ci_entry() -> None:
     makefile = (TOKENLESS / "Makefile").read_text()
-    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci.yaml").read_text()
+    workflow = (TOKENLESS.parents[1] / ".github" / "workflows" / "ci-tokenless.yaml").read_text()
     assert "test-benchmark-l4:" in makefile
     assert "make -C src/tokenless test-benchmark-l4" in workflow
+
+
+@pytest.mark.parametrize("explicit_runs", (False, True))
+def test_solve_rate_retains_collected_host_identity(tmp_path: Path, explicit_runs: bool) -> None:
+    solve = load_analysis("analyze_solve_rate")
+    # The collection's parent name may contain text that looks like a host ID.
+    collected = tmp_path / "archive-host7"
+    for host_id in (1, 10):
+        host = collected / f"host{host_id}-192.0.2.{host_id}"
+        repeat = host / "out" / "repeat-1"
+        run = repeat / "arm-a" / "run"
+        run.mkdir(parents=True)
+        (run.parent / "selection.json").write_text('{"instance_ids":["case"]}', encoding="utf-8")
+        predictions = b"{}"
+        (run / "preds.json").write_bytes(predictions)
+        evaluation = host / "eval" / "repeat-1-arm-a"
+        (evaluation / "evaluate").mkdir(parents=True)
+        (evaluation / ".eval-complete").write_text(
+            f"{hashlib.sha256(predictions).hexdigest()} run-1\n", encoding="utf-8"
+        )
+        (evaluation / "evaluate" / "model.run-1.json").write_text(
+            '{"submitted_instances":1,"resolved_ids":["case"]}', encoding="utf-8"
+        )
+        unfinished = repeat / "arm-b"
+        unfinished.mkdir()
+        (unfinished / "selection.json").write_text(
+            '{"instance_ids":["waiting"]}', encoding="utf-8"
+        )
+
+    reports = solve.load_reports(str(collected), str(collected) if explicit_runs else None)
+    assert sorted((row["host"], row["evaluation_status"]) for row in reports) == [
+        ("host1", "scored"),
+        ("host1", "unscored"),
+        ("host10", "scored"),
+        ("host10", "unscored"),
+    ]
 
 
 def test_solve_rate_counts_selected_tasks_without_predictions(

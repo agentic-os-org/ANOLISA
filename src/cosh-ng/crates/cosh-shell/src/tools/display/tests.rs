@@ -23,6 +23,21 @@ fn bash_aliases_use_canonical_display() {
     }
 }
 
+library_tests! {
+#[test]
+fn skill_approval_preview_shows_identity_hash_and_content() {
+    let presentation = presentation_for_tool(
+        "skill",
+        r#"{"action":"invoke","name":"demo","_skill_approval":{"preview":"Skill: demo\nSource: /workspace/.copilot-shell/skills/demo/SKILL.md\nLevel: project\nSHA-256: abc123\nContent preview: Review the diff."}}"#,
+    );
+    assert_eq!(presentation.target.as_deref(), Some("demo"));
+    assert!(presentation.preview.contains("Skill: demo"));
+    assert!(presentation.preview.contains("Source: /workspace/"));
+    assert!(presentation.preview.contains("SHA-256: abc123"));
+    assert!(presentation.preview.contains("Review the diff."));
+}
+}
+
 #[test]
 fn bash_dangerous_sudo() {
     let info = display_for_tool("Bash", r#"{"command":"sudo apt install foo"}"#);

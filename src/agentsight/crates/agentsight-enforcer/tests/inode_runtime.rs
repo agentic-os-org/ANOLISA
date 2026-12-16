@@ -2113,3 +2113,6 @@ fn structured_policy_classifier_on_live_kernel() {
     structured_policy_classifier();
     structured_write_only_policy_allows_deep_deletes();
 }
+
+#[path = "inode_runtime/namespace_coverage.rs"]
+mod namespace_coverage;

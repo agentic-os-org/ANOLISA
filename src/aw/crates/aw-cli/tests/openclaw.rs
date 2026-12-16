@@ -61,7 +61,7 @@ fn step(
     behavior: &str,
     structured: bool,
 ) {
-    document["spec"]["providers"][label] = json!({"protocol":if structured {"aw-provider/v1alpha1"} else {"native-hook/v1alpha1"},
+    document["spec"]["providers"][label] = json!({"protocol":if structured {"aw-provider/v1alpha2"} else {"native-hook/v1alpha1"},
         "transport":{"type":"stdio","location":"agent","argv":["/usr/bin/python3",source("action.py"),"--root",fixture.root,"--label",label,"--behavior",behavior]},
         "timeout_ms":4500,"max_output_bytes":65536,"config":{}});
     if document["spec"]["events"][event].is_null() {
@@ -363,7 +363,9 @@ fn plugin_node_contract_tests_pass() {
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/openclaw.mjs"))
         .arg(source("startup.mjs"))
         .arg(source("reload.mjs"));
-    let output = fixture.run(command);
+    // Three Node suites, including real child timeouts, share this outer deadline.
+    let output = support::Process::spawn(&fixture, command)
+        .finish_with_timeout(std::time::Duration::from_secs(45));
     assert!(
         output.status.success(),
         "{}\n{}",

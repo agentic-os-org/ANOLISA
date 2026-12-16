@@ -5,7 +5,9 @@ _json/_ok/_err, check_ws_ckpt_available, map helpers) and handler dispatch
 with subprocess mocked out.
 """
 
+import errno
 import json
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -532,6 +534,16 @@ class TestRejectIfCwdInsideWorkspace:
         result = _reject_if_cwd_inside_workspace("/ws")
         assert result is None
 
+    @pytest.mark.parametrize("exc", [ValueError("embedded null"), OSError("EACCES"), RuntimeError("loop")])
+    def test_resolution_error_refuses(self, exc):
+        with patch("hermes.tools.cwd_inside_workspace", side_effect=exc):
+            result = _reject_if_cwd_inside_workspace("/ws")
+        assert result is not None
+        parsed = json.loads(result)
+        assert parsed["success"] is False
+        assert parsed["retryable"] is False
+        assert "Refused" in parsed["error"]
+
 
 # ---------------------------------------------------------------------------
 # handle_ws_ckpt_config
@@ -564,6 +576,40 @@ class TestHandleWsCkptConfig:
     def test_view_no_workspace(self, _):
         result = json.loads(handle_ws_ckpt_config({"action": "view"}))
         assert result["success"] is False
+
+    @pytest.mark.parametrize(
+        ("configured", "effective", "workspace"),
+        [(True, False, "/ws"), (False, False, "/ws"), (True, False, "")],
+    )
+    def test_view_reports_runtime_auto_checkpoint_without_daemon(
+        self, configured, effective, workspace
+    ):
+        from hermes.checkpoint_manager import CheckpointManager
+        from hermes.config import HermesPluginConfig
+
+        saved = HermesPluginConfig(workspace=workspace, auto_checkpoint=configured)
+        manager = CheckpointManager(
+            HermesPluginConfig(workspace=workspace, auto_checkpoint=configured)
+        )
+        manager.set_auto_checkpoint(effective)
+        with (
+            patch("hermes.tools.load_config", return_value=saved),
+            patch("hermes.tools.get_manager", return_value=manager),
+            patch("hermes.tools._run_ws_ckpt_cmd", return_value=(False, "daemon down")) as cmd,
+        ):
+            result = json.loads(handle_ws_ckpt_config({"action": "view"}))
+
+        assert result["success"] is bool(workspace)
+        output = result["output"]
+        assert f"autoCheckpoint: {configured}" in output
+        assert f"autoCheckpointRuntime: {effective}" in output
+        assert ("disabled at runtime" in output) is (configured and not effective)
+        if workspace:
+            assert "daemon down" in output
+            cmd.assert_called_once()
+        else:
+            assert "No workspace configured" in result["error"]
+            cmd.assert_not_called()
 
     # --- unknown action ---
     def test_unknown_action(self):
@@ -735,6 +781,68 @@ class TestHandleWsCkptConfig:
         mock_migrate.assert_not_called()
         _persist.assert_not_called()
 
+    @pytest.mark.parametrize("ws_val", ["   ", "\t\n ", ""])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_whitespace_only_rejected(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "requires a path value" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @pytest.mark.parametrize("ws_val", [True, False, 123, ["/a"], {"path": "/a"}, None])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_non_string_rejected_no_side_effects(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "requires" in result["error"] or "string" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @pytest.mark.parametrize("ws_val", ["/tmp/a\x00b", "\x00", "/tmp/a\x07b", "/tmp/a\x7fb"])
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_nul_and_control_chars_rejected_no_side_effects(self, mock_mgr, _persist, mock_migrate, ws_val):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": ws_val}))
+        assert result["success"] is False
+        assert "control" in result["error"] or "NUL" in result["error"]
+        _persist.assert_not_called()
+        mgr.set_workspace.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    @patch("hermes.cron.CrontabManager.migrate", return_value=[])
+    @patch("hermes.tools._persist_plugin_yaml", return_value="")
+    @patch("hermes.tools.get_manager")
+    def test_workspace_valid_path_migrates_once(self, mock_mgr, _persist, mock_migrate):
+        mgr = MagicMock()
+        mgr.config.workspace = "/old"
+        mgr.config.cron_schedules = ["0 * * * *"]
+        mock_mgr.return_value = mgr
+        result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "workspace", "value": "  /new  "}))
+        assert result["success"] is True
+        _persist.assert_called_once_with(workspace="/new", cronSchedules=["0 * * * *"])
+        mgr.set_workspace.assert_called_once_with("/new")
+        mock_migrate.assert_called_once_with("/old", "/new", ["0 * * * *"])
+
     # --- cronSchedules ---
     def test_cronSchedules_no_value(self):
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "cronSchedules"}))
@@ -793,6 +901,142 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}))
         assert result["success"] is True
         assert "WARNING" in result["output"]
+        assert "after 3 attempts" in result["output"]
+
+    def test_cronSchedules_lock_timeout_surfaces_lockdir_and_recovery_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab due to cron lock failure" in output
+        assert lock_dir in output
+        assert "Timed out acquiring cron lock directory" in output
+        assert "Confirm no live holder process is running" in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "after 3 attempts" not in output
+        assert "manual retry" not in output
+        assert os.path.isdir(lock_dir)
+
+    def test_cronSchedules_lock_os_error_surfaces_detail_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch(
+                "hermes.cron.os.mkdir",
+                side_effect=OSError(errno.EROFS, "Read-only file system"),
+            ),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab due to cron lock failure" in output
+        assert lock_dir in output
+        assert "EROFS" in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "after 3 attempts" not in output
+
+    def test_cronSchedules_crontab_command_failure_remains_distinct_from_lock_failure(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron.shutil.which", return_value="/usr/bin/ws-ckpt"),
+            patch("hermes.cron._read_crontab", return_value=None),
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab after 3 attempts" in output
+        assert lock_dir not in output
+        assert "rmdir" not in output
+
+    def test_workspace_update_surfaces_migrate_lock_timeout_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/old"
+        mock_mgr.config.cron_schedules = ["0 * * * *"]
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "/new"}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert lock_dir in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "crontab -e" not in output
+        assert "manual retry" not in output
 
     @patch("hermes.tools._persist_plugin_yaml", return_value="save error")
     @patch("hermes.tools.get_manager")
@@ -950,6 +1194,12 @@ class TestHandlerFailurePaths:
         result = json.loads(handle_ws_ckpt_rollback({"target": "snap1"}))
         assert result["success"] is False
 
+    @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
+    @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
+    def test_manual_checkpoint_preserves_option_like_message(self, _cwd, cmd):
+        handle_ws_ckpt_checkpoint({"id": "s1", "workspace": "/ws", "message": "--help"})
+        assert cmd.call_args[0][0][-1] == "--message=--help"
+
     # explicit workspace in checkpoint
     @patch("hermes.tools._run_ws_ckpt_cmd", return_value=(True, "created"))
     @patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None)
@@ -1013,3 +1263,280 @@ class TestWorkspaceLineBreakGuard:
         assert "single-line" in result["error"]
         mgr.set_workspace.assert_not_called()
         _migrate.assert_not_called()
+
+
+def test_rollback_schema_describes_num_ancestors_like_the_cli():
+    # `ws-ckpt rollback -n 1` selects HEAD itself (see SnapshotIndex::ancestor),
+    # and the handler passes num_ancestors through unchanged. With
+    # autoCheckpoint on, HEAD is the snapshot taken when the previous turn
+    # finished, so `1` does not undo that turn. The schema the LLM reads must
+    # not promise "1 = undo last turn".
+    from hermes.tools import WS_CKPT_ROLLBACK_SCHEMA
+
+    description = WS_CKPT_ROLLBACK_SCHEMA["parameters"]["properties"][
+        "num_ancestors"
+    ]["description"]
+    assert "undo last turn" not in description
+    assert "1 = the latest checkpoint (HEAD)" in description
+    assert "N+1" in description
+    # A manual checkpoint inside a turn adds a link to the chain, so N+1 only
+    # holds with one end-of-turn checkpoint per turn; keep that qualification.
+    assert "including manual ones" in description
+    assert "only when" in description
+    assert "verified target" in description
+
+
+class TestBareWorkspaceIdCwdGuard:
+    """Bare workspace IDs must resolve through the daemon before checking cwd."""
+
+    @staticmethod
+    def _setup_daemon_env(tmp_path, monkeypatch, *, status_fail=False, status_payload=None):
+        import subprocess
+        from hermes import checkpoint_manager
+        from hermes.checkpoint_manager import CheckpointManager
+        from hermes.config import HermesPluginConfig
+
+        ws_dir = tmp_path / "registered-ws"
+        sub_dir = ws_dir / "nested"
+        outside_dir = tmp_path / "outside"
+        sub_dir.mkdir(parents=True)
+        outside_dir.mkdir()
+
+        mgr = CheckpointManager(HermesPluginConfig(workspace="ws-default", auto_checkpoint=False))
+        monkeypatch.setattr(checkpoint_manager, "_manager", mgr)
+
+        calls = []
+
+        def fake_run(argv, **_kwargs):
+            calls.append(list(argv))
+            if len(argv) >= 2 and argv[1] == "status" and "json" in argv:
+                if status_fail:
+                    return subprocess.CompletedProcess(argv, 1, "", "workspace not found")
+                payload = status_payload
+                if payload is None:
+                    payload = json.dumps(
+                        {"workspaces": [{"ws_id": "ws-default", "path": str(ws_dir)}]}
+                    )
+                return subprocess.CompletedProcess(argv, 0, payload, "")
+            return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        return mgr, ws_dir, sub_dir, outside_dir, calls
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    @pytest.mark.parametrize("in_subdir", [False, True])
+    def test_checkpoint_refuses_bare_id_when_cwd_inside_registered_workspace(
+        self, tmp_path, monkeypatch, explicit, in_subdir
+    ):
+        mgr, ws_dir, sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        if explicit:
+            mgr.set_workspace(str(outside_dir))
+        cwd_target = sub_dir if in_subdir else ws_dir
+        # Even if a local sibling directory shares the bare selector name,
+        # daemon resolution must still govern the cwd guard.
+        (cwd_target / "ws-default").mkdir()
+        monkeypatch.chdir(cwd_target)
+
+        args = {"id": "snap1"}
+        if explicit:
+            args["workspace"] = "ws-default"
+        result = json.loads(handle_ws_ckpt_checkpoint(args))
+
+        assert result["success"] is False
+        assert result["retryable"] is False
+        assert "Refused" in result["error"]
+        assert str(ws_dir.resolve()) in result["error"]
+        assert not any(argv[1] == "checkpoint" for argv in calls)
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_checkpoint_allows_bare_id_when_cwd_outside_and_preserves_selector(
+        self, tmp_path, monkeypatch, explicit
+    ):
+        mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        if explicit:
+            mgr.set_workspace("/unrelated")
+        monkeypatch.chdir(outside_dir)
+
+        args = {"id": "snap1"}
+        if explicit:
+            args["workspace"] = "ws-default"
+        result = json.loads(handle_ws_ckpt_checkpoint(args))
+
+        assert result["success"] is True
+        ckpt_calls = [argv for argv in calls if argv[1] == "checkpoint"]
+        assert len(ckpt_calls) == 1
+        assert ckpt_calls[0][2:4] == ["-w", "ws-default"]
+
+    @pytest.mark.parametrize(
+        ("status_fail", "payload"),
+        [
+            (True, None),
+            (False, "not json"),
+            (False, '{"workspaces":[]}'),
+            (False, '{"workspaces":[{"path":"/a"},{"path":"/b"}]}'),
+            (False, '{"workspaces":[{"path":"relative"}]}'),
+        ],
+    )
+    def test_checkpoint_fails_closed_when_bare_id_cannot_resolve(
+        self, tmp_path, monkeypatch, status_fail, payload
+    ):
+        _mgr, _ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(
+            tmp_path, monkeypatch, status_fail=status_fail, status_payload=payload
+        )
+        monkeypatch.chdir(outside_dir)
+
+        result = json.loads(handle_ws_ckpt_checkpoint({"id": "snap1"}))
+
+        assert result["success"] is False
+        assert "Cannot resolve workspace" in result["error"]
+        assert not any(argv[1] == "checkpoint" for argv in calls)
+
+    def test_config_auto_checkpoint_refuses_bare_id_when_cwd_inside(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, sub_dir, _outside_dir, _calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        monkeypatch.chdir(sub_dir)
+
+        with patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist:
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "autoCheckpoint", "value": "true"}
+                )
+            )
+
+        assert result["success"] is False
+        assert result["retryable"] is False
+        assert "Refused" in result["error"]
+        assert mgr.config.auto_checkpoint is False
+        mock_persist.assert_not_called()
+
+    def test_config_auto_checkpoint_fails_closed_when_bare_id_unresolvable(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(
+            tmp_path, monkeypatch, status_fail=True
+        )
+        monkeypatch.chdir(outside_dir)
+
+        with patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist:
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "autoCheckpoint", "value": "true"}
+                )
+            )
+
+        assert result["success"] is False
+        assert "Cannot resolve workspace" in result["error"]
+        assert mgr.config.auto_checkpoint is False
+        mock_persist.assert_not_called()
+
+    def test_config_auto_checkpoint_allows_bare_id_when_cwd_outside(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        monkeypatch.chdir(outside_dir)
+
+        with patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist:
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "autoCheckpoint", "value": "true"}
+                )
+            )
+
+        assert result["success"] is True
+        assert mgr.config.auto_checkpoint is True
+        mock_persist.assert_called_once_with(autoCheckpoint=True)
+
+    def test_config_workspace_refuses_bare_id_when_cwd_inside(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, sub_dir, outside_dir, _calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        mgr.set_workspace(str(outside_dir))
+        monkeypatch.chdir(sub_dir)
+
+        with (
+            patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist,
+            patch("hermes.cron.CrontabManager.migrate", return_value=[]) as mock_migrate,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "ws-default"}
+                )
+            )
+
+        assert result["success"] is False
+        assert result["retryable"] is False
+        assert "Refused" in result["error"]
+        assert mgr.config.workspace == str(outside_dir)
+        mock_persist.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    def test_config_workspace_fails_closed_when_bare_id_unresolvable(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(
+            tmp_path, monkeypatch, status_fail=True
+        )
+        mgr.set_workspace(str(outside_dir))
+        monkeypatch.chdir(outside_dir)
+
+        with (
+            patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist,
+            patch("hermes.cron.CrontabManager.migrate", return_value=[]) as mock_migrate,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "ws-unknown"}
+                )
+            )
+
+        assert result["success"] is False
+        assert "Cannot resolve workspace" in result["error"]
+        assert mgr.config.workspace == str(outside_dir)
+        mock_persist.assert_not_called()
+        mock_migrate.assert_not_called()
+
+    def test_config_workspace_allows_bare_id_when_cwd_outside_and_preserves_selector(
+        self, tmp_path, monkeypatch
+    ):
+        mgr, _ws_dir, _sub_dir, outside_dir, _calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        mgr.set_workspace(str(outside_dir))
+        monkeypatch.chdir(outside_dir)
+
+        with (
+            patch("hermes.tools._persist_plugin_yaml", return_value="") as mock_persist,
+            patch("hermes.cron.CrontabManager.migrate", return_value=[]) as mock_migrate,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "ws-default"}
+                )
+            )
+
+        assert result["success"] is True
+        assert mgr.config.workspace == "ws-default"
+        mock_persist.assert_called_once_with(workspace="ws-default", cronSchedules=[])
+        mock_migrate.assert_called_once_with(str(outside_dir), "ws-default", [])
+
+    def test_path_selectors_add_no_status_lookup(self, tmp_path, monkeypatch):
+        mgr, ws_dir, _sub_dir, outside_dir, calls = self._setup_daemon_env(tmp_path, monkeypatch)
+        mgr.set_workspace(str(ws_dir))
+        monkeypatch.chdir(outside_dir)
+
+        with (
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron.CrontabManager.migrate", return_value=[]),
+        ):
+            assert json.loads(handle_ws_ckpt_checkpoint({"id": "s1"}))["success"] is True
+            assert json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "autoCheckpoint", "value": "true"}
+                )
+            )["success"] is True
+            assert json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": str(ws_dir)}
+                )
+            )["success"] is True
+
+        assert not any(argv[1] == "status" for argv in calls)

@@ -65,9 +65,9 @@ test('agent-sessions: the range loader and its 10 s poll drop stale responses', 
     source,
     'loadRequestIdRef',
     [
-      'const [ebpf, logs] = await Promise.all',
+      'const [ebpf, logs] = await Promise.allSettled',
       'if (requestId !== loadRequestIdRef.current) return;',
-      'setMerged(mergeSessions(ebpf, logs));',
+      'setMerged(mergeSessions(',
     ],
     'AgentSessionsPage.loadData',
   );
@@ -313,6 +313,18 @@ test('reuse-labels: a refetch after a long action honours the active filter', ()
   );
 });
 
+test('reuse-labels: unmount aborts actions, runAction guards double-click, onRejudge keeps filters', () => {
+  const source = readSource('src/pages/ReuseLabelsPage.tsx');
+  assert.match(source, /const busyRef = useRef\(false\);/);
+  assert.match(source, /if \(busyRef\.current \|\| !mountedRef\.current\) return;\s*busyRef\.current = true;/);
+  assert.match(source, /activeActionControllerRef\.current\?\.abort\(\);/);
+  assert.match(
+    source,
+    /const onRejudge = [\s\S]*?const requestedLabel = labelFilterRef\.current;\s*const requestedState = stateFilterRef\.current;[\s\S]*?fetchReuseSessions\(\s*\{\s*label: requestedLabel \|\| undefined,\s*confirmState: requestedState \|\| undefined,\s*limit: PAGE_LIMIT,\s*\},\s*\{ signal \},/,
+    'ReuseLabelsPage.onRejudge: must snapshot and pass active label/state filters and abort signal',
+  );
+});
+
 test('reuse-labels: toggling a criterion compares the selected rows', () => {
   const source = readSource('src/pages/ReuseLabelsPage.tsx');
   assert.match(source, /import \{ sameMembers \} from '\.\.\/utils\/setSelection';/);
@@ -356,4 +368,47 @@ test('agent-sessions: a failed semantic search is not an empty result', () => {
     /: semanticError && search\s*\?\s*t\('as\.semanticSearchFailed'\)/,
     'AgentSessionsPage: the empty state must report the failure before claiming no matches',
   );
+});
+
+test('token-savings: the query loader drops stale responses and cleans up on unmount', () => {
+  const source = readSource('src/pages/TokenSavingsPage.tsx');
+  assert.match(source, /const queryRequestIdRef = useRef\(0\);/);
+  assert.match(source, /const queryControllerRef = useRef<AbortController \| null>\(null\);/);
+
+  const unmountCleanup = source.search(
+    /useEffect\(\(\) => \(\) => \{[\s\S]{0,200}\+\+queryRequestIdRef\.current;[\s\S]{0,200}queryControllerRef\.current\?\.abort\(\);/,
+  );
+  const autoQueryEffect = source.indexOf('if (targetSessionId && !hasAutoQueriedRef.current)');
+  assert.ok(unmountCleanup >= 0, 'TokenSavingsPage: unmount cleanup effect must invalidate and abort active queries');
+  assert.ok(autoQueryEffect >= 0, 'TokenSavingsPage: auto-query effect must exist');
+  assert.ok(
+    unmountCleanup < autoQueryEffect,
+    'TokenSavingsPage: unmount cleanup effect must be declared before the auto-query effect for StrictMode remounts',
+  );
+  assert.match(
+    source.slice(unmountCleanup, autoQueryEffect),
+    /hasAutoQueriedRef\.current = false;/,
+    'TokenSavingsPage: unmount cleanup must reset hasAutoQueriedRef for StrictMode remounts',
+  );
+
+  const takesId = source.indexOf('const requestId = ++queryRequestIdRef.current;');
+  const startsFetch = source.indexOf('const resp = await fetchTokenSavings(');
+  assert.ok(
+    takesId >= 0 && takesId < startsFetch,
+    'TokenSavingsPage.handleQuery: must capture requestId before issuing fetchTokenSavings',
+  );
+
+  assertGuardOrdering(
+    source,
+    'queryRequestIdRef',
+    [
+      'const resp = await fetchTokenSavings(',
+      'if (requestId !== queryRequestIdRef.current || controller?.signal.aborted) return;',
+      'setSessions(resp.sessions);',
+    ],
+    'TokenSavingsPage.handleQuery',
+  );
+
+  const gated = source.match(/requestId === queryRequestIdRef\.current && !controller\?\.signal\.aborted/g) ?? [];
+  assert.ok(gated.length >= 2, 'TokenSavingsPage: catch and finally must both be gated on requestId and abort state');
 });

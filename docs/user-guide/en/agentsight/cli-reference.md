@@ -780,11 +780,16 @@ unchanged.
 
 ## Export batch ATIF locally
 
-From `src/agentsight` in a source checkout:
+From `src/agentsight` in a source checkout, try the synthetic example before using
+your own session. The recorded `lookup_tile` call is sample data, not a tool you need to install:
 
 ```bash
-python3 scripts/batch-analyze.py --file session.jsonl --export-atif ./atif-export --min-steps 1
+python3 scripts/batch-analyze.py --file examples/batch-export/session.jsonl --export-atif ./atif-export --min-steps 1
 ```
+
+Open the `_atif_file` path printed on stdout. In its `steps`, the tool call and
+its `blue` result belong together, followed by the final assistant reply. Replace
+the example path with your own JSONL file to inspect another conversation.
 
 `--export-atif DIRECTORY` writes the converted document without launching an analyzer
 or making model requests. It is mutually exclusive with `--dim`, and rejects `--binary`.
@@ -801,6 +806,12 @@ same path again atomically replaces its previous artifact. Moving the source cha
 its artifact name. Existing unrelated destination files and source files are preserved.
 The directory is created on demand. Stdout emits one JSON record per exported file with
 `_atif_file`, `_source_file`, `_session_id`, and `_steps`.
+
+For Claude transcripts, export and cost analysis group usage by message ID and
+request ID. Each counter keeps its latest measured value within that pair, so
+an output-only update retains earlier input and cache counts. Two requests
+that reuse a message ID contribute separately. If an older export combined
+their usage, rerun the export against the original JSONL before analyzing cost.
 
 Exports use UTF-8 and the existing converter's filtering and truncation rules; they are
 not a lossless backup of raw logs. They contain conversation content, so keep them in a

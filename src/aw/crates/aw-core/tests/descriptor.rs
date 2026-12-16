@@ -64,7 +64,7 @@ fn compilation_binds_exact_bytes_target_profile_and_resolved_endpoint() {
     );
     assert_eq!(descriptor.target(), "qoder");
     assert_eq!(descriptor.profile().version, "fixture/v1");
-    assert_eq!(descriptor.endpoint(), "/run/aw/aw.sock");
+    assert_eq!(descriptor.endpoint(), "/run/aw/io.sock");
     assert!(!descriptor.wait_for_input_submit());
     assert_eq!(descriptor.availability(), Availability::NativeFallback);
     verify(
@@ -175,7 +175,7 @@ fn required_availability_follows_applicable_target_requirements() {
 fn compilation_preserves_failure_action_admission_and_omits_private_configuration() {
     let mut value = document();
     value["spec"]["providers"]["check"] = json!({
-        "protocol":"aw-provider/v1alpha1", "transport":{"type":"stdio","location":"agent","argv":["/missing/provider"]},
+        "protocol":"aw-provider/v1alpha2", "transport":{"type":"stdio","location":"agent","argv":["/missing/provider"]},
         "timeout_ms":10,"max_output_bytes":32,"config":{"credential":"private-value"}
     });
     value["spec"]["events"]["tool.after"]["steps"] = json!([
@@ -213,11 +213,11 @@ fn service_path_rules_apply_without_environment_resolution_or_io() {
         ("auto", "/run/../aw", None),
         ("auto", "/run/aw\0", None),
         ("/run/aw\0/aw.sock", "auto", None),
-        ("/run/aw/aw.sock", "auto", Some("/run/aw/aw.sock")),
-        ("/run/aw/aw.sock", "/run/aw", Some("/run/aw/aw.sock")),
-        ("auto", "/run/aw", Some("/run/aw/aw.sock")),
+        ("/run/aw/aw.sock", "auto", Some("/run/aw/io.sock")),
+        ("/run/aw/aw.sock", "/run/aw", Some("/run/aw/io.sock")),
+        ("auto", "/run/aw", Some("/run/aw/io.sock")),
         // Service preserves Path's normalization of internal current components.
-        ("/run/./aw/aw.sock", "/run/aw", Some("/run/aw/aw.sock")),
+        ("/run/./aw/aw.sock", "/run/aw", Some("/run/aw/io.sock")),
     ] {
         let mut value = document();
         value["spec"]["daemon"]["endpoint"] = json!(endpoint);

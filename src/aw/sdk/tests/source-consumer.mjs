@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import { LanguageSource, SourceDenied } from "@anolisa/aw-sdk/sources";
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+import { LanguageSource, SourceDenied, currentExecutionContext } from "@anolisa/aw-sdk/sources";
 
 class BrandNewJsAgent {
   constructor() {
@@ -41,7 +42,26 @@ async function checkToolSnapshots(session) {
     async function* readTool(value) {
       entered.resolve();
       await release.promise;
-      yield value.command;
+      const identity = currentExecutionContext();
+      assert.equal(identity.taskId, session.task.binding.instance_id);
+      assert.equal(identity.sessionId, session.sessionId);
+      assert.equal(identity.toolName, "readTool");
+      assert.ok(identity.callId);
+      const marks = [];
+      const carrier = new SessionCarrier((marker) => {
+        marks.push(marker);
+        return true;
+      });
+      const result = carrier.runToolSync(session.task, identity.sessionId, "first", () => {
+        assert.deepEqual(marks, [{
+          instanceId: session.task.connection.handle.binding.instance_id,
+          sessionId: session.sessionId,
+          sessionEpoch: "first",
+        }]);
+        return value.command;
+      });
+      assert.equal(marks.at(-1), null);
+      yield result;
     }
     const options = { extractInput: (value) => ({ command: value.command }) };
     if (request instanceof Request) {
@@ -56,6 +76,7 @@ async function checkToolSnapshots(session) {
     request.command = "revised";
     release.resolve();
     assert.deepEqual(await first, { done: false, value: "draft" });
+    assert.equal(currentExecutionContext(), undefined);
     assert.equal((await stream.next()).done, true);
   }
 }

@@ -2,14 +2,15 @@
 
 use crate::{
     adapter::{
-        self, Adapter, HookEvent, HookOutput, LaunchContext, LaunchInput, LaunchPlan,
-        NativeContext, PreparedLaunch, Readiness,
+        self, Adapter, HookOutput, LaunchContext, LaunchInput, LaunchPlan, NativeContext,
+        PreparedLaunch, Readiness,
     },
     Exit, Result,
 };
 use aw_core::admission::{AdapterCapabilities as Capabilities, AdmittedStep};
+use aw_core::routes::PreparedRoutes;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, ffi::OsStr, fs, time::Duration};
+use std::{ffi::OsStr, fs, time::Duration};
 
 pub(crate) struct DeepSeek;
 
@@ -50,6 +51,13 @@ struct Prepared {
 }
 
 impl Adapter for DeepSeek {
+    fn validate_approval_scope(
+        &self,
+        requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        crate::deployment::require_approval_tool("deepseek-harness", "bash", requirements)
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -141,20 +149,26 @@ impl Adapter for DeepSeek {
     }
 
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-        if matches!(event, "session.start" | "turn.stop") && native["event"] == event {
-            let seam = if event == "session.start" {
-                "agent/created"
-            } else {
-                "turn/end"
-            };
-            if native["seam"] != seam {
+        if matches!(event, "session.start" | "turn.stop" | "compact.before")
+            && native["event"] == event
+        {
+            if !matches!(
+                (event, native["seam"].as_str()),
+                ("compact.before", Some("compaction/start"))
+                    | ("session.start", Some("agent/created" | "bridge/runTask"))
+                    | ("turn.stop", Some("turn/end"))
+            ) {
                 return Err("DeepSeek lifecycle event comes from a different native seam".into());
             }
             return super::lifecycle::normalize(binding, "deepseek-harness", event, native);
         }
         if !matches!(
             event,
-            "input.submit" | "tool.before" | "tool.after" | "security.violation"
+            "input.submit"
+                | "tool.before"
+                | "permission.request"
+                | "tool.after"
+                | "security.violation"
         ) || native["event"] != event
         {
             return Err("DeepSeek event does not match binding".into());
@@ -182,14 +196,24 @@ impl Adapter for DeepSeek {
         {
             return Err("DeepSeek requires object arguments and a typed result".into());
         }
-        Ok(json!({"name":event,
+        let mut normalized = json!({"name":event,
             "agent":{"adapter":"deepseek-harness", "binding_id":binding.target,
                 "instance_id":binding.instance_id},
             "session_id":native["session_id"],
             "tool":{"name":native["tool_call"]["name"], "native_name":native["tool_call"]["name"],
                 "call_id":native["invocation_id"], "input":native["tool_call"]["input"],
                 "result":native.get("tool_response").cloned().unwrap_or(Value::Null)},
-            "native":native}))
+            "native":native});
+        if let Some(raw) = native.get("raw_input_json") {
+            normalized["tool"]["raw_input_json"] = raw.clone();
+            normalized["tool"]["call_id"] = native["tool_call"]["id"].clone();
+            for field in ["cwd", "reason"] {
+                if let Some(value) = native.get(field) {
+                    normalized["tool"][field] = value.clone();
+                }
+            }
+        }
+        Ok(normalized)
     }
 
     fn reply(&self, blocked: bool) -> HookOutput {
@@ -211,6 +235,8 @@ impl PreparedLaunch for Prepared {
         if self.version == RESULT_GATE_RELEASE {
             caps.failure_actions
                 .insert("tool.after".into(), vec!["withhold_result".into()]);
+        } else {
+            caps.events.remove("compact.before");
         }
         caps
     }
@@ -218,7 +244,8 @@ impl PreparedLaunch for Prepared {
         routes(&self.input.document, &self.input.target, steps).map(|_| ())
     }
     fn configure(&mut self, context: &LaunchContext<'_>) -> Result<LaunchPlan> {
-        let (events, hooks) = routes(&self.input.document, &self.input.target, context.steps)?;
+        let prepared = routes(&self.input.document, &self.input.target, context.steps)?;
+        let (events, hooks) = super::sdk_tools::convert_routes(&prepared);
         let token = fs::read_to_string("/proc/sys/kernel/random/uuid")?
             .trim()
             .to_owned();
@@ -227,6 +254,7 @@ impl PreparedLaunch for Prepared {
             self.version == RESULT_GATE_RELEASE && steps_need_result_gate(context.steps);
         let config = context.files.write("deepseek-hooks.json", &serde_json::to_vec(&json!({
             "executable":context.executable, "binding":context.binding_path,
+            "explicit_hooks":prepared.explicit_hooks(),
             "result_gate":result_gate, "ready_path":ready, "ready_token":token, "hooks":hooks,
             "replacement_step":events.get("tool.after").and_then(|route| route.replacement_step.as_ref())
         }))?)?;
@@ -241,6 +269,10 @@ impl PreparedLaunch for Prepared {
         context.files.write(
             "callback.mjs",
             include_bytes!("../../native/deepseek-harness/callback.mjs"),
+        )?;
+        context.files.write(
+            "tool-hooks.mjs",
+            include_bytes!("../../native/shared/tool-hooks.mjs"),
         )?;
         let preload = if result_gate || events.contains_key("security.violation") {
             fs::create_dir(context.files.directory().join("deepseek-harness"))?;
@@ -318,6 +350,7 @@ impl PreparedLaunch for Prepared {
 pub(crate) fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
     aw_core::routes::RouteOptions {
         events: &[
+            "compact.before",
             "session.start",
             "input.submit",
             "tool.before",
@@ -329,11 +362,47 @@ pub(crate) fn route_options(_: &str) -> aw_core::routes::RouteOptions<'static> {
         event_filter: aw_core::routes::EventFilter::All,
         max_budget_ms: aw_core::routes::DEFAULT_MAX_BUDGET_MS,
         reverse_on_result_replacement: false,
-        include_replace_result: false,
+        include_replace_result: true,
         include_replace_input: false,
-        include_tool_selectors: false,
+        include_tool_selectors: true,
         skill_check: aw_core::routes::SkillCheck::Unsupported,
     }
+}
+
+pub(super) fn cordis_routes(adapter: &str) -> aw_core::routes::RouteOptions<'static> {
+    aw_core::routes::RouteOptions {
+        events: &[
+            "session.start",
+            "input.submit",
+            "tool.before",
+            "permission.request",
+            "tool.after",
+        ],
+        ..route_options(adapter)
+    }
+}
+
+pub(super) fn validate_cordis(caps: &Capabilities) -> Result<()> {
+    let expected =
+        crate::deployment::deepseek_cordis(caps.version == RESULT_GATE_RELEASE).capabilities;
+    if caps.post_permission
+        || caps.events.iter().any(|(event, effects)| {
+            expected
+                .events
+                .get(event)
+                .is_none_or(|allowed| effects.iter().any(|effect| !allowed.contains(effect)))
+        })
+        || caps.failure_actions.iter().any(|(event, actions)| {
+            !caps.events.contains_key(event)
+                || expected
+                    .failure_actions
+                    .get(event)
+                    .is_none_or(|allowed| actions.iter().any(|action| !allowed.contains(action)))
+        })
+    {
+        return Err("unsupported DeepSeek Cordis profile".into());
+    }
+    Ok(())
 }
 
 fn steps_need_result_gate(steps: &[AdmittedStep]) -> bool {
@@ -343,11 +412,7 @@ fn steps_need_result_gate(steps: &[AdmittedStep]) -> bool {
     })
 }
 
-fn routes(
-    document: &Value,
-    target: &str,
-    steps: &[AdmittedStep],
-) -> Result<(BTreeMap<String, HookEvent>, Vec<Value>)> {
+fn routes(document: &Value, target: &str, steps: &[AdmittedStep]) -> Result<PreparedRoutes> {
     if !steps.iter().any(|step| step.event == "security.violation")
         && aw_config::requirements::project_document(document, target)
             .map_err(|_| "could not project native Hook requirements")?
@@ -357,19 +422,17 @@ fn routes(
         return Err("DeepSeek final security gate requires a Provider step".into());
     }
     let options = route_options("");
-    let prepared =
-        aw_core::routes::compile(document, steps, &options).map_err(|error| match error {
-            aw_core::routes::RouteError::UnsupportedSkillCheck => {
-                "DeepSeek cannot check a resolved Skill object".into()
-            }
-            other => super::sdk_tools::format_route_error(
-                other,
-                "invalid DeepSeek event budget",
-                "DeepSeek event budget must be 1..55000 ms",
-                "DeepSeek event budget must be integer milliseconds in 1..55000 ms",
-            ),
-        })?;
-    Ok(super::sdk_tools::convert_routes(&prepared))
+    aw_core::routes::compile(document, steps, &options).map_err(|error| match error {
+        aw_core::routes::RouteError::UnsupportedSkillCheck => {
+            "DeepSeek cannot check a resolved Skill object".into()
+        }
+        other => super::sdk_tools::format_route_error(
+            other,
+            "invalid DeepSeek event budget",
+            "DeepSeek event budget must be 1..55000 ms",
+            "DeepSeek event budget must be integer milliseconds in 1..55000 ms",
+        ),
+    })
 }
 
 #[cfg(test)]
@@ -379,12 +442,48 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn single_use_approval_requires_the_pinned_cordis_profile() {
+        let interactive = crate::deployment::profile("deepseek-cordis-approvals", false).unwrap();
+        assert!(interactive.requires_service);
+        let mut caps = interactive.capabilities;
+        assert!(validate_cordis(&caps).is_ok());
+        assert_eq!(caps.events["tool.before"], ["observe", "block", "ask"]);
+        assert_eq!(
+            caps.events["permission.request"],
+            ["observe", "block", "ask"]
+        );
+        assert!(!caps.post_permission);
+        caps.version = "unverified".into();
+        assert!(validate_cordis(&caps).is_err());
+        for caps in [
+            crate::deployment::deepseek_cordis(false).capabilities,
+            adapter::catalog::DEEPSEEK.capabilities(RESULT_GATE_RELEASE, "headless"),
+            adapter::catalog::DEEPSEEK.capabilities(RESULT_GATE_RELEASE, "acp"),
+        ] {
+            assert!(!caps.post_permission);
+            assert_eq!(caps.events["tool.before"], ["observe", "block"]);
+            assert!(!caps.events.contains_key("permission.request"));
+        }
+    }
+
+    #[test]
     fn lifecycle_preserves_the_committed_turn_reason() {
         let binding = NativeContext {
             target: "dsh".into(),
             instance_id: "instance".into(),
             cwd: "/work".into(),
         };
+        let mut compact = json!({"event":"compact.before","seam":"compaction/start",
+            "session_id":"session","compaction":{"id":"operation","trigger":"manual"}});
+        let event = DeepSeek
+            .normalize(&binding, "compact.before", &compact)
+            .unwrap();
+        assert_eq!(event["compaction"], compact["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        compact["seam"] = json!("compaction/end");
+        assert!(DeepSeek
+            .normalize(&binding, "compact.before", &compact)
+            .is_err());
         for (event, seam, reason) in [
             ("session.start", "agent/created", Value::Null),
             ("turn.stop", "turn/end", json!("aborted")),
@@ -466,14 +565,15 @@ mod tests {
                 .unwrap();
             for target in ["dsh-final", "dsh-plain"] {
                 let steps = aw_core::admission::preflight(&config, target, &capabilities).unwrap();
-                let (events, hooks) = routes(config.as_value(), target, &steps).unwrap();
+                let prepared = routes(config.as_value(), target, &steps).unwrap();
+                let hooks = prepared.hooks();
                 if target == "dsh-final" {
-                    assert_eq!(events.len(), 1);
+                    assert_eq!(prepared.events().count(), 1);
                     assert_eq!(hooks.len(), 1);
-                    assert_eq!(hooks[0]["event"], "security.violation");
-                    assert_eq!(hooks[0]["step"], "check");
+                    assert_eq!(hooks[0].event(), "security.violation");
+                    assert_eq!(hooks[0].step(), "check");
                 } else {
-                    assert!(events.is_empty() && hooks.is_empty());
+                    assert!(prepared.events().next().is_none() && hooks.is_empty());
                 }
             }
         }
@@ -509,6 +609,7 @@ mod tests {
             "events":{"tool.before":{"enabled":true,"steps":[]}}}});
         for on_error in ["block", "report"] {
             let step = AdmittedStep {
+                assurance: None,
                 post_permission: false,
                 event: "tool.before".into(),
                 step_id: "skill".into(),

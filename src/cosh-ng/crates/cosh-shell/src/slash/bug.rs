@@ -137,8 +137,7 @@ fn push_fact(lines: &mut Vec<String>, label: &str, value: Option<&str>) {
 fn collect_platform_facts() -> PlatformFacts {
     PlatformFacts {
         kernel: kernel_release(),
-        distro: fs::read_to_string("/etc/os-release")
-            .ok()
+        distro: crate::diagnostics::health::read_os_release()
             .and_then(|content| crate::diagnostics::health::parse_os_release_pretty_name(&content)),
         install: crate::upgrade::check::current_executable_rpm_package(),
     }

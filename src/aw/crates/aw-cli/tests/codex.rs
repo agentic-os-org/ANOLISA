@@ -5,11 +5,13 @@
 mod app_server;
 #[path = "codex/audit.rs"]
 mod audit;
+#[path = "codex/compaction.rs"]
+mod compaction;
 #[allow(dead_code)]
 #[path = "launcher/support.rs"]
 mod support;
 
-use audit::{assert_after_audit, assert_after_audit_unavailable};
+use audit::assert_after_audit;
 
 use serde_json::{json, Value};
 use std::{
@@ -31,7 +33,7 @@ fn setup(f: &Fixture) -> Value {
     let mut doc = f.document();
     doc["spec"]["agents"] = json!({"codex":{"adapter":"codex","argv":[cli]}});
     doc["spec"]["providers"] = json!({"policy":{
-        "protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
+        "protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,source.join("policy.py")]},
         "config":{},"timeout_ms":2000,"max_output_bytes":4096}});
     doc["spec"]["events"] = json!({
         "input.submit":{"enabled":true,"steps":[
@@ -146,6 +148,28 @@ fn native_launch_preserves_config_serializes_steps_and_cleans_instances() {
 }
 
 #[test]
+fn unavailable_cooperative_socket_preserves_native_denial_and_withholding() {
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = format!("unix:{}/missing.sock", root.path().display());
+    for event in ["input.submit", "tool.before", "tool.after"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aw"))
+            .args(["codex-hook", "--event", event])
+            .env("AW_CODEX_CONFIG", &endpoint)
+            .output()
+            .unwrap();
+        if event == "tool.after" {
+            assert!(output.status.success());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"continue":false,"reason":"AW result withheld"})
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(2));
+        }
+    }
+}
+
+#[test]
 fn submission_denial_prevents_tool_execution_and_releases_event() {
     let f = Fixture::new();
     let doc = setup(&f);
@@ -215,8 +239,18 @@ fn native_replacement_returns_feedback_to_codex() {
             json!({"continue":false,"reason":"AW_REDACTED_RESULT"}),
             None,
         ),
-        ("report", "replace-mcp-failure", json!({}), Some("report")),
-        ("report", "replace-failure", json!({}), Some("report")),
+        (
+            "report",
+            "replace-mcp-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
+        (
+            "report",
+            "replace-failure",
+            json!({"continue":false,"reason":"AW result withheld"}),
+            Some("report"),
+        ),
         ("report", "replace-media", json!({}), None),
     ] {
         let f = Fixture::new();
@@ -250,7 +284,7 @@ fn native_replacement_returns_feedback_to_codex() {
             assert_after_audit(&f, &result["response"], "success", failure_action);
         } else {
             assert_eq!(result["response"], "original output");
-            assert_after_audit_unavailable(&f);
+            assert_after_audit(&f, &result["response"], "unknown", failure_action);
         }
     }
 }
@@ -545,11 +579,12 @@ fn connect_installs_lifecycle_hooks_only_for_the_selected_target() {
             "id":"record","provider":"policy","operation":"record","effects":["observe"],
             "on_error":"report","match":{"agents":[owner]}
         }]});
+        doc["spec"]["events"]["session.end"] = doc["spec"]["events"]["turn.stop"].clone();
         f.save(&doc);
         install(&f);
         let installed: Value =
             serde_json::from_slice(&fs::read(f.root.join("home/hooks.json")).unwrap()).unwrap();
-        for event in ["SessionStart", "Stop"] {
+        for event in ["SessionStart", "Stop", "SessionEnd"] {
             assert_eq!(
                 installed["hooks"].get(event).is_some(),
                 owner == "codex",
@@ -610,7 +645,8 @@ fn app_server_legacy_capacity_blocks_and_recovers_on_relaunch() {
         serde_json::from_slice(&fs::read(fs::read_to_string(marker).unwrap()).unwrap()).unwrap();
     let binding: Value =
         serde_json::from_slice(&fs::read(chain["binding"].as_str().unwrap()).unwrap()).unwrap();
-    let client = Client::connect(Path::new(binding["socket"].as_str().unwrap()), deadline).unwrap();
+    let endpoint = Path::new(binding["socket"].as_str().unwrap());
+    let client = Client::connect(endpoint.with_file_name("aw.sock"), deadline).unwrap();
     let close = |index| Operation::CloseHookEvent {
         instance_id: binding["binding"]["instance_id"].as_str().unwrap().into(),
         event: if index % 2 == 0 {

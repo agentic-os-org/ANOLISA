@@ -1,38 +1,39 @@
-use std::collections::VecDeque;
+use serde_json::Value;
 
-const MAX_HISTORY: usize = 10;
-const FINGERPRINT_PREFIX_LEN: usize = 200;
 const LOOP_THRESHOLD: usize = 3;
 
+#[derive(Default)]
 pub struct LoopDetector {
-    history: VecDeque<String>,
+    last_action: Option<(String, Value)>,
+    consecutive: usize,
 }
 
 impl LoopDetector {
     pub fn new() -> Self {
-        Self {
-            history: VecDeque::new(),
-        }
+        Self::default()
     }
 
-    pub fn record_action(&mut self, tool_name: &str, tool_input: &str) -> bool {
-        let fingerprint = format!(
-            "{}:{}",
-            tool_name,
-            utf8_prefix(tool_input, FINGERPRINT_PREFIX_LEN)
-        );
-
-        self.history.push_back(fingerprint.clone());
-        if self.history.len() > MAX_HISTORY {
-            self.history.pop_front();
-        }
-
-        if self.history.len() < LOOP_THRESHOLD {
+    pub fn record_action(&mut self, tool_name: &str, arguments: &Value) -> bool {
+        if !self
+            .last_action
+            .as_ref()
+            .is_some_and(|(name, input)| name == tool_name && input == arguments)
+        {
+            self.last_action = Some((tool_name.to_owned(), arguments.clone()));
+            self.consecutive = 1;
             return false;
         }
 
-        let recent: Vec<&String> = self.history.iter().rev().take(LOOP_THRESHOLD).collect();
-        recent.iter().all(|f| *f == &fingerprint)
+        if self.consecutive == LOOP_THRESHOLD {
+            return false;
+        }
+
+        self.consecutive += 1;
+        self.consecutive == LOOP_THRESHOLD
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
     }
 
     pub fn loop_warning() -> &'static str {
@@ -40,68 +41,67 @@ impl LoopDetector {
     }
 }
 
-fn utf8_prefix(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-
-    let mut end = 0;
-    for (idx, ch) in input.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &input[..end]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn record(detector: &mut LoopDetector, tool_name: &str, arguments: &str) -> bool {
+        detector.record_action(tool_name, &serde_json::from_str(arguments).unwrap())
+    }
+
     #[test]
     fn no_loop_on_different_actions() {
-        let mut d = LoopDetector::new();
-        assert!(!d.record_action("shell", "echo 1"));
-        assert!(!d.record_action("shell", "echo 2"));
-        assert!(!d.record_action("shell", "echo 3"));
+        let mut detector = LoopDetector::new();
+        assert!(!record(&mut detector, "shell", r#"{"command":"echo 1"}"#));
+        assert!(!record(&mut detector, "shell", r#"{"command":"echo 2"}"#));
+        assert!(!record(&mut detector, "shell", r#"{"command":"echo 3"}"#));
     }
 
     #[test]
-    fn detects_loop_on_repeated_action() {
-        let mut d = LoopDetector::new();
-        assert!(!d.record_action("shell", "echo hello"));
-        assert!(!d.record_action("shell", "echo hello"));
-        assert!(d.record_action("shell", "echo hello"));
+    fn warns_once_per_consecutive_streak() {
+        let mut detector = LoopDetector::new();
+        let arguments = r#"{"command":"echo hello"}"#;
+        assert!(!record(&mut detector, "shell", arguments));
+        assert!(!record(&mut detector, "shell", arguments));
+        assert!(record(&mut detector, "shell", arguments));
+        assert!(!record(&mut detector, "shell", arguments));
+
+        assert!(!record(&mut detector, "other_tool", arguments));
+        assert!(!record(&mut detector, "shell", arguments));
+        assert!(!record(&mut detector, "shell", arguments));
+        assert!(record(&mut detector, "shell", arguments));
     }
 
     #[test]
-    fn resets_after_different_action() {
-        let mut d = LoopDetector::new();
-        assert!(!d.record_action("shell", "echo hello"));
-        assert!(!d.record_action("shell", "echo hello"));
-        assert!(!d.record_action("read_file", "/tmp/file.txt"));
-        assert!(!d.record_action("shell", "echo hello"));
+    fn compares_arguments_beyond_the_first_200_bytes() {
+        let mut detector = LoopDetector::new();
+        let prefix = "最近一次 OOM 事件 ".repeat(50);
+        let first = serde_json::json!({"command": format!("{prefix}first")});
+        let second = serde_json::json!({"command": format!("{prefix}second")});
+        assert!(!detector.record_action("shell", &first));
+        assert!(!detector.record_action("shell", &second));
+        assert!(!detector.record_action("shell", &first));
+        assert!(!detector.record_action("shell", &first));
+        assert!(detector.record_action("shell", &first));
     }
 
     #[test]
-    fn fingerprint_uses_prefix_only() {
-        let mut d = LoopDetector::new();
-        let long_input = "x".repeat(500);
-        let slightly_different = format!("{}y", "x".repeat(499));
-        assert!(!d.record_action("shell", &long_input));
-        assert!(!d.record_action("shell", &slightly_different));
-        assert!(d.record_action("shell", &long_input));
+    fn ignores_object_key_order_and_whitespace() {
+        let mut detector = LoopDetector::new();
+        let ordered = r#"{"query":"hello","options":[{"a":1,"b":2}]}"#;
+        let reordered = r#"{ "options": [{ "b": 2, "a": 1 }], "query": "hello" }"#;
+        assert!(!record(&mut detector, "search", ordered));
+        assert!(!record(&mut detector, "search", reordered));
+        assert!(record(&mut detector, "search", ordered));
     }
 
     #[test]
-    fn fingerprint_does_not_split_utf8() {
-        let mut d = LoopDetector::new();
-        let long_input = "最近一次 OOM 事件 ".repeat(50);
-
-        assert!(!d.record_action("shell", &long_input));
-        assert!(!d.record_action("shell", &long_input));
-        assert!(d.record_action("shell", &long_input));
+    fn preserves_array_order() {
+        let mut detector = LoopDetector::new();
+        let ordered = r#"{"args":["first","second"]}"#;
+        let reversed = r#"{"args":["second","first"]}"#;
+        assert!(!record(&mut detector, "search", ordered));
+        assert!(!record(&mut detector, "search", reversed));
+        assert!(!record(&mut detector, "search", ordered));
     }
 }

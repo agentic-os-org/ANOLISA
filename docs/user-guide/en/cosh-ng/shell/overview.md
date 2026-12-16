@@ -136,7 +136,7 @@ The variable's representation and child environment have these limits:
   but Bash does not export array values. A previously exported scalar
   `PROMPT_COMMAND` therefore no longer reaches child processes, including
   when its original value was an empty string.
-- Bash 4.3–5.0 use a combined scalar without the export attribute. This keeps
+- Bash 4.2–5.0 use a combined scalar without the export attribute. This keeps
   Cosh's internal hook text out of child processes; the original user scalar
   is not exported either.
 
@@ -151,6 +151,13 @@ or `shell.integration = "native"`. Omit `--resume` when Native behavior is requi
 
 These limits apply to Bash `PROMPT_COMMAND`, not ordinary environment variables
 or the interactive continuation prompt `PS2`.
+
+Bash 4.2 and 4.3 support `/help`. The Cosh command ledger and automatic failure
+analysis are unavailable with these versions. In Assisted mode, natural-language
+routing requires active Readline editing and no `DEBUG` trap. When Readline
+editing is disabled or a `DEBUG` trap is set, Bash handles ordinary input directly.
+Wait for the next Bash prompt before asking a question. Bash handles lines
+submitted while a foreground command is still running.
 
 ## Sessions and proactive help
 

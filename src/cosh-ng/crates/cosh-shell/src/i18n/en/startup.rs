@@ -23,6 +23,7 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "\u{1f4e6} Update available: cosh-ng {current} → {latest} — run `{command}` to upgrade, then log in again"
         }
         MessageId::StartupUpgradeNoticeTitle => "cosh-ng update available",
+        MessageId::StartupLegacyBashNotice => "Bash 4.2/4.3 command observation is unavailable. The Cosh command ledger and automatic failure analysis are disabled. /help remains available. Natural-language questions require an active Readline prompt with no DEBUG trap.",
         _ => return None,
     })
 }

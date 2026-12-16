@@ -93,3 +93,43 @@ def test_missing_trace_remains_a_discrepancy(tmp_path: Path) -> None:
     result = invoke(tmp_path, "--run", "run")
     assert result.returncode == 0, result.stderr
     assert "missing_trace: 1" in result.stdout
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_run_includes_graded_trace_when_archive_is_missing(tmp_path, paired):
+    import csv
+
+    run = tmp_path / "daily"
+    if paired:
+        write_pair(tmp_path, "daily")
+    else:
+        run.mkdir()
+    records = [
+        {"type": "trace_start", "task_id": "calendar"},
+        {
+            "type": "message",
+            "message": {"role": "assistant"},
+            "usage": {"input_tokens": 11, "output_tokens": 4},
+        },
+        {"type": "trace_end", "model_input_tokens": 11, "model_output_tokens": 4},
+    ]
+    (run / "calendar_ab12.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    (run / "events.jsonl").write_text('{"type":"log"}\n', encoding="utf-8")
+    csv_path = tmp_path / "audit.csv"
+    result = invoke(tmp_path, "--run", "daily", "--detail", "--csv", str(csv_path))
+    assert result.returncode == 0, result.stderr
+    assert f"total_pairs: {1 + int(paired)}" in result.stdout
+    assert f"matched: {int(paired)}" in result.stdout
+    assert "missing_session: 1" in result.stdout
+
+    with csv_path.open(newline="") as stream:
+        rows = {row["trial"]: row for row in csv.DictReader(stream)}
+    orphan = rows["calendar_ab12"]
+    assert orphan["status"] == "missing_session"
+    assert orphan["session_input"] == ""
+    assert (orphan["trace_input"], orphan["trace_output"]) == ("11", "4")
+    assert "events" not in rows
+    if paired:
+        assert rows["trial"]["status"] == "ok"

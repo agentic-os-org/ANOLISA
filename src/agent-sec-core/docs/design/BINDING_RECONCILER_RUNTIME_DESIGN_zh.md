@@ -337,8 +337,13 @@ create/update 的选择也根据最新目标集合及具体 Client 契约重新�
 可重试的 Client 失败先提交观察和 Pending/error，再返回 RetryAt；重试次数与 deadline 保留在调用方的内存进度；worker 释放执行资源，
 到期后重新调用整个流程。dirty 只保证当前调用退出后再次排队，不承担缓存失效语义。
 
-若写入失败，保留原 write_id、原 expected_version/条件、patch 和实际 outcome。
+Binding 整轮已有最终结果时，提交失败会保留原 write_id、原 expected_version/条件、patch 和实际 outcome。
 下一次调度先检查存储并重放原写入确认回执，不创建替代 write_id，不改用最新版本强行完成旧操作。
+
+多 PEP Apply 保存某个 PEP 的中间回执时遇到存储故障，本轮可能在后续 PEP 执行前中断。
+恢复时先核实待确认的写入。自动重试预算按 Binding 计算，只要本轮已发出远端调用，就计一次尝试。
+预算允许时从头重试，已经下发的目标可以幂等重放。预算耗尽时 Binding 进入 `APPLY_FAILED`，
+后续 PEP 可能尚未执行。此前已登记的目标仍由 Binding 负责，进入 Delete 后清理至确认不存在。
 
 - BUSY、FULL、只读或 I/O 故障暂停新的目标修改；退避释放 worker，保留 Binding 逻辑所有权。
 - 存储重试不消耗远端或自动重试预算；已发出的远端尝试仍计数。
@@ -535,12 +540,12 @@ Client 初始化边界由 `asc-pcp/tests/client_initialization.rs` 和
 | RRT-015 | 远端成功但观察未提交保留 UNKNOWN，重新准备及身份变化按 Client 恢复契约处理 | 不作 Runtime 集成阶段系统性注入门禁 | 提交窗口注入、PID/boot/route 变化及 Client 恢复契约 |
 | RRT-016 | 取消/停机及异常保留 ownership 至真实退出，health 正确 | 正常取消、drain/join、生命周期组件测试 | worker panic、存储故障、强制退出等注入 |
 | RRT-017 | dirty/新通知及自动重试触发的新远端尝试从头执行；存储续写先确认原写入；读取新 spec 时 Client 只收到新请求；Delete 不调用 Adapter | Queue/核心/Runtime 组件与竞争测试 | — |
-| RRT-018 | 结果提交失败保留原 write/outcome；先核实原回执，不覆盖新 Delete、不消耗存储等待预算、不重复已确认完成的远端调用 | 恢复交接契约与按新语义更新的相关回归 | 模糊提交、dirty 竞争及 UNKNOWN 安全重放注入 |
+| RRT-018 | Binding 整轮结果提交失败时保留原 write/outcome，先核实回执。补交期间保护新 Delete 意图，沿用原预算，无需重发远端调用。多 PEP 中途回执按 §7.3 恢复 | 恢复交接契约与按新语义更新的相关回归 | 模糊提交、dirty 竞争及 UNKNOWN 安全重放注入 |
 
 Queue 竞争使用 barrier/虚拟时间，不用真实 sleep 猜时序。组件测试可用 scripted
 Client 返回 RetryAt 所需结果，不引入完整进程链路的系统性 error injection 框架。
-已有核心/Client 错误分支继续回归。每次新远端尝试重新准备；同进程结果提交失败先确认
-原写入，真正进程崩溃才依赖持久责任安全重放。接口同步完整 fixtures 和直接消费者。
+已有核心/Client 错误分支继续回归。每次新远端尝试重新准备。同进程存储恢复先确认待提交的写入。
+进程崩溃后依据持久化的目标责任恢复。接口同步完整 fixtures 和直接消费者。
 
 存储测试比较完整 spec、目标记录、retry 控制与未发生的写入。后续跨重启测试必须丢弃
 上次调用的全部临时数据，不能把旧 prepared 或结果对象带过去。mock HTTP 只证明本地协议组合，

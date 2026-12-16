@@ -121,7 +121,7 @@ class ResidentPolicyTests:
             provider["transport"]["argv"][0], "-c",
             "import json,sys\nr=json.load(sys.stdin)\n"
             "if r['method']=='invoke': sys.exit(1)\n"
-            "out={'api_version':'aw-provider/v1alpha1','request_id':r['request_id'],'status':'ok'}\n"
+            "out={'api_version':'aw-provider/v1alpha2','request_id':r['request_id'],'status':'ok'}\n"
             "if r['method']=='describe': out['operations']=[{'name':'record','events':['tool.after'],'effects':['observe']}]\n"
             "print(json.dumps(out))",
         ]

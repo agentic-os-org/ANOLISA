@@ -31,7 +31,11 @@ for (const [directory, files] of [
       "entrypoint.mjs",
       "resident.mjs",
       "bridge.mjs",
+      "routes.mjs",
+      "compaction.mjs",
+      "tool-hooks.mjs",
       "producer.mjs",
+      "responses.mjs",
       "scope.mjs",
       "skills.mjs",
       "submission.mjs",
@@ -40,7 +44,8 @@ for (const [directory, files] of [
       "capabilities.json",
     ],
   ],
-  ["shared", ["scope.mjs", "transport.mjs"]],
+  ["shared/js-runtime", ["module-patch.mjs"]],
+  ["shared", ["tool-hooks.mjs", "scope.mjs", "transport.mjs"]],
 ]) {
   await mkdir(new URL(`native/${directory}/`, output), { recursive: true });
   for (const file of files)

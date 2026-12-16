@@ -1,6 +1,44 @@
 use crate::evidence::redact_sensitive_text;
 
 #[test]
+fn redacts_suffixed_secret_key_assignments() {
+    let input = concat!(
+        "SECRET_KEY_BASE=django-insecure-suffix-secret ",
+        "API_KEY_V2=versioned-api-secret ",
+        "TOKEN_VALUE=token-suffix-secret ",
+        "AWS_SECRET_ACCESS_KEY_BACKUP=aws-suffix-secret ",
+        "\"GITHUB_TOKEN_FILE\": \"file-token-secret\" ",
+        "SECRET-KEY-BASE=dash-suffix-secret ",
+        "token_type=ordinary_value secret_name=ordinary_name ",
+        "api_key_id_shape=ordinary_value password_hint=ordinary_hint ",
+        "next=ok",
+    );
+
+    let (redacted, changed) = redact_sensitive_text(input);
+
+    assert!(changed);
+    for secret in [
+        "django-insecure-suffix-secret",
+        "versioned-api-secret",
+        "token-suffix-secret",
+        "aws-suffix-secret",
+        "file-token-secret",
+        "dash-suffix-secret",
+    ] {
+        assert!(!redacted.contains(secret), "{redacted}");
+    }
+    for ordinary in [
+        "token_type=ordinary_value",
+        "secret_name=ordinary_name",
+        "api_key_id_shape=ordinary_value",
+        "password_hint=ordinary_hint",
+        "next=ok",
+    ] {
+        assert!(redacted.contains(ordinary), "{redacted}");
+    }
+}
+
+#[test]
 fn redacts_sensitive_patterns_adjacent_to_cjk_text() {
     for secret in [
         "ghp_abcdefghijklmnopqrstuvwxyz123456",

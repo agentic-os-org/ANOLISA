@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod drift;
+
 /// Full request budget (including newlines).
 pub const INTENT_REQUEST_BYTES: usize = 256 * 1024;
 /// Full result budget.
@@ -25,6 +27,9 @@ pub struct IntentProposeParams {
     pub task: String,
     /// Candidate TTL, 1..=1800 seconds.
     pub ttl: u32,
+    /// Optional agent category to embed in the generated policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
 }
 
 /// Direct Cedar candidate result; passing validation means neither task completeness nor an

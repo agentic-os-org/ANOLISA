@@ -30,7 +30,7 @@ temporary.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
 temporary.replace(directory / f"{request['request_id']}.json")
 
 reply = {
-    "api_version": "aw-provider/v1alpha1",
+    "api_version": "aw-provider/v1alpha2",
     "request_id": request["request_id"],
     "status": "ok",
 }
@@ -42,7 +42,7 @@ if preparation_mode == "slow-preparation":
 
 if method == "describe" and preparation_mode == "arbiter":
     reply["operations"] = [
-        {"name": "evaluate", "events": ["tool.before"], "effects": ["observe", "block"],
+        {"name": "evaluate", "events": ["tool.before"], "effects": ["observe", "block", "ask"],
          "decision": True, "binding": True}
     ]
 elif method == "describe" and preparation_mode == "executor":
@@ -121,6 +121,8 @@ elif method == "invoke":
             time.sleep(4)
         reply["decision"] = scenario if scenario in ("allow", "block", "ask", "abstain") else "allow"
         reply["effects"] = []
+        if scenario == "ask":
+            reply.update(reason_code="approval_required", reason="Review tool", requested_permissions={"paths":["/tmp"]})
         if scenario == "direct-block":
             reply["effects"] = [{"type": "block"}]
         if scenario == "route-unknown":
@@ -142,7 +144,7 @@ elif scenario == "extra-effects":
     reply["effects"] = [{"type": "ask"}]
 elif scenario == "provider-error":
     reply = {
-        "api_version": "aw-provider/v1alpha1",
+        "api_version": "aw-provider/v1alpha2",
         "request_id": request["request_id"],
         "status": "error",
         "error_code": "fixture.private_failure",

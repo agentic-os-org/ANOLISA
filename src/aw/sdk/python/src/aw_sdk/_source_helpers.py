@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from collections.abc import AsyncIterator as AsyncIteratorABC
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import copy_context
 from copy import deepcopy
+from decimal import Decimal
+import hashlib
+import inspect
+import json
 import math
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable, Iterator, Mapping
+from typing import Any, AsyncGenerator, Callable, Iterable, Iterator, Mapping
+from uuid import uuid4
 
 from aw_sdk.transport import AwError
 
@@ -19,6 +25,94 @@ def validate_identity(value: Any) -> str:
     if not isinstance(value, str) or not value.strip() or len(value.encode("utf-8")) > 512:
         raise AwError("source_invalid_identity")
     return value
+
+
+def compaction_fields(
+    trigger: str, operation_id: str | None, context_revision: str | None, turn_id: str | None
+) -> dict[str, Any]:
+    if trigger not in ("manual", "automatic", "unknown"):
+        raise AwError("invalid_compaction_trigger")
+    compaction = {
+        "id": str(uuid4()) if operation_id is None else validate_identity(operation_id),
+        "trigger": trigger,
+    }
+    if context_revision is not None:
+        compaction["context_revision"] = validate_identity(context_revision)
+    fields: dict[str, Any] = {"compaction": compaction}
+    if turn_id is not None:
+        fields["turn_id"] = validate_identity(turn_id)
+    return fields
+
+
+def matches_tool(selectors: list[str], name: str, native_name: str | None = None) -> bool:
+    if native_name is None:
+        native_name = name
+    return any(
+        (
+            selector in ("native:sdk:*", f"native:sdk:{native_name}")
+            if selector.startswith("native:")
+            else selector in ("*", name)
+        )
+        for selector in selectors
+    )
+
+
+def model_request_fields(
+    request_id: str, attempt: int, model: str, api: str, body: bytes, turn_id: str | None,
+) -> dict[str, Any]:
+    """Keep the immutable HTTP body local to the sender."""
+    if (
+        type(attempt) is not int or not 1 <= attempt <= 2**53 - 1
+        or api not in ("responses", "chat-completions", "anthropic-messages")
+        or not isinstance(body, bytes)
+    ):
+        raise AwError("invalid_model_request")
+    fields: dict[str, Any] = {"model_request": {
+        "request_id": validate_identity(request_id),
+        "attempt": attempt,
+        "model": validate_identity(model),
+        "api": api,
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+    }}
+    if turn_id is not None:
+        fields["turn_id"] = validate_identity(turn_id)
+    return fields
+
+
+def reply_directive(result: dict) -> Any:
+    directive = result.get("directive")
+    if "replacement_json" in result:
+        if not isinstance(directive, dict) or directive.get("type") != "replace_input":
+            raise AwError("invalid_callback_response")
+        return {**directive, "input_json": result["replacement_json"]}
+    return directive
+
+
+def parse_sdk_directive(event: str, directive: Any, string_binding: bool) -> tuple[str, Any]:
+    if directive is None:
+        return ("none", None)
+    if not isinstance(directive, dict):
+        raise AwError("invalid_callback_response")
+    kind = directive.get("type")
+    if event == "tool.before" and kind == "replace_input" and set(directive) in ({"type", "input"}, {"type", "input", "input_json"}):
+        updated = directive["input"]
+        if not isinstance(updated, dict):
+            raise AwError("invalid_callback_response")
+        if "input_json" in directive:
+            raw = directive["input_json"]
+            if not isinstance(raw, str) or json.loads(raw) != updated:
+                raise AwError("source_input_replace_mismatch")
+            if not string_binding and json.loads(raw, parse_float=Decimal) != json.loads(
+                json.dumps(updated), parse_float=Decimal
+            ):
+                raise AwError("source_input_not_lossless")
+        return ("replace_input", updated)
+    if event == "tool.after":
+        if kind == "withhold_result" and set(directive) == {"type"}:
+            return ("withhold", None)
+        if kind == "replace_result" and set(directive) == {"type", "result"}:
+            return ("replace_result", directive["result"])
+    raise AwError("invalid_callback_response")
 
 
 def normalize_json(value: Any, *, depth: int = 0, seen: set[int] | None = None) -> Any:
@@ -60,18 +154,20 @@ def normalize_json(value: Any, *, depth: int = 0, seen: set[int] | None = None) 
     return str(value)
 
 
-def is_plain_json(value: Any, *, depth: int = 0) -> bool:
+def is_plain_json(value: Any, *, depth: int = 0, wire_integers: bool = False) -> bool:
     if depth > _MAX_DEPTH:
         return False
-    if value is None or type(value) in (bool, int, str):
+    if type(value) is int:
+        return not wire_integers or -(2**63) <= value < 2**64
+    if value is None or type(value) in (bool, str):
         return True
     if type(value) is float:
         return math.isfinite(value)
     if type(value) is list:
-        return all(is_plain_json(item, depth=depth + 1) for item in value)
+        return all(is_plain_json(item, depth=depth + 1, wire_integers=wire_integers) for item in value)
     if type(value) is dict:
         return all(
-            type(k) is str and is_plain_json(v, depth=depth + 1) for k, v in value.items()
+            type(k) is str and is_plain_json(v, depth=depth + 1, wire_integers=wire_integers) for k, v in value.items()
         )
     return False
 
@@ -146,6 +242,27 @@ def find_class_descriptor(target: Any, attr: str) -> Any:
 
 def is_slot_descriptor(descriptor: Any) -> bool:
     return type(descriptor).__name__ == "member_descriptor"
+
+
+def instrumentation_specs(
+    input_methods: Iterable[str] | Mapping[str, Mapping[str, Any]],
+    tool_methods: Iterable[str] | Mapping[str, str | Mapping[str, Any]],
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, dict[str, Any]]]:
+    input_spec = (
+        dict(input_methods)
+        if isinstance(input_methods, Mapping)
+        else {name: {} for name in input_methods}
+    )
+    tool_spec: dict[str, dict[str, Any]] = {}
+    if isinstance(tool_methods, Mapping):
+        for attr, spec in tool_methods.items():
+            tool_spec[attr] = {"name": spec} if isinstance(spec, str) else dict(spec)
+    else:
+        for attr in tool_methods:
+            tool_spec[attr] = {}
+    if set(input_spec) & set(tool_spec):
+        raise AwError("source_method_conflict")
+    return input_spec, tool_spec
 
 
 class Instrumentation:
@@ -243,19 +360,60 @@ def tool_executed() -> Iterator[None]:
         raise
 
 
+def is_lazy_result(value: Any) -> bool:
+    """Return True when value is a lazy iterator, generator or async iterator."""
+    return (
+        inspect.isgenerator(value)
+        or inspect.isasyncgen(value)
+        or isinstance(value, (Iterator, AsyncIteratorABC))
+    )
+
+
+def close_lazy_result(value: Any) -> None:
+    """Best-effort close of a synchronous generator or iterator."""
+    closer = getattr(value, "close", None)
+    if callable(closer):
+        try:
+            closer()
+        except BaseException:
+            pass
+
+
+async def aclose_lazy_result(value: Any) -> None:
+    """Best-effort close of a sync or async lazy result."""
+    acloser = getattr(value, "aclose", None)
+    if callable(acloser):
+        try:
+            await acloser()
+            return
+        except BaseException:
+            return
+    close_lazy_result(value)
+
+
 class ActiveStream:
     """Own the native generator and cancel its read before closing it."""
 
-    def __init__(self, stream: AsyncGenerator[Any, None]) -> None:
+    def __init__(
+        self,
+        stream: AsyncGenerator[Any, None],
+        native_step: Callable[[], AbstractContextManager] = nullcontext,
+    ) -> None:
+        self.native_step = native_step
         self.stream = stream
         self.context = copy_context()
         self.pending: asyncio.Task | None = None
         self.closing: asyncio.Task | None = None
 
+    async def _step(self, action: Callable[[], Any]) -> Any:
+        # A consumer can resume the stream from a different task at each yield.
+        with self.native_step():
+            return await action()
+
     async def read(self) -> Any:
         if self.closing is not None:
             raise AwError("source_session_closed")
-        self.pending = asyncio.create_task(anext(self.stream), context=self.context)
+        self.pending = asyncio.create_task(self._step(self.stream.__anext__), context=self.context)
         try:
             result = await asyncio.shield(self.pending)
         except asyncio.CancelledError:
@@ -278,7 +436,7 @@ class ActiveStream:
         if pending is not None:
             cancelled = pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
-        await asyncio.create_task(self.stream.aclose(), context=self.context)
+        await asyncio.create_task(self._step(self.stream.aclose), context=self.context)
         if pending is not None and (cancelled or self.pending is pending):
             self.pending = None
             if not pending.cancelled():

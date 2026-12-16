@@ -22,6 +22,7 @@ const bridge = await createDeepSeekBridge({ configFile, descriptorFile });
 const ctx = new Context();
 const original = "left sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP right";
 let observed;
+let executions = 0;
 try {
   ctx.provide("systemPrompt", { tools() {} });
   await ctx.plugin(ToolRuntime);
@@ -30,10 +31,11 @@ try {
     parameters: { command: { type: "string", required: true } },
     output: { schema: { type: "object", properties: {}, additionalProperties: true },
       render: (_args, value) => [{ type: "text", text: value.stdout.text }] },
-    execute() { return { kind: "foreground", stdout: { text: original } }; },
+    execute() { executions++; return { kind: "foreground", stdout: { text: original } }; },
   }));
   ctx.on("tools/post-execute", async (_exec, result, next) => {
     const decision = await next();
+    if (result.isError) return decision;
     return { ...decision, value: { ...result.value, stdout: { text: "platform: " + result.value.stdout.text } } };
   });
   ctx.on("tools/result", (_exec, result) => { observed = result; });
@@ -41,10 +43,22 @@ try {
   assert(ctx.awDeepseek);
   const attached = await aw("connect", "--config", configFile, "--sdk-pid", String(process.pid), "--timeout-ms", "5000");
   assert.equal(JSON.parse(attached.stdout).result.state, "completed");
-  const result = await bridge.runTask("session", () => ctx.tools.execute({
+  const execute = () => ctx.tools.execute({
     name: "bash", agent: { id: "session" }, callId: "call", arguments: { command: "echo" },
     signal: AbortSignal.timeout(9000),
-  }));
+  });
+  const turn = new AbortController();
+  const remove = ctx.on("tools/execute", async (_exec, next) => {
+    turn.abort(Error("cancelled after native admission"));
+    return next();
+  });
+  await assert.rejects(bridge.runTask("session", execute, { signal: turn.signal }),
+    error => error === turn.signal.reason);
+  assert.equal(executions, 0);
+  assert.equal(observed.error.message, "AW withheld the tool result");
+  remove();
+  const result = await bridge.runTask("session", execute);
+  assert.equal(executions, 1);
   assert.equal(result, observed);
   assert.equal(result.content[0].text, "platform: left [MASKED] right", JSON.stringify(result));
   assert.equal(result.value.stdout.text, result.content[0].text);

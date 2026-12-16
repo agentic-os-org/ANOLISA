@@ -36,10 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shlex
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +70,81 @@ def normalize_timestamp(ts: str) -> str:
     return ts
 
 
-import re
+def _session_timestamp(event: dict) -> str:
+    ts = event.get("timestamp")
+    if not ts and isinstance(event.get("message"), dict):
+        ts = event["message"].get("timestamp")
+    return ts if isinstance(ts, str) else ""
+
+
+_ISO_TIME_AND_TZ_RE = re.compile(
+    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
+)
+_ZERO_FRACTION = Decimal(0)
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
+    """Return a full-precision UTC ordering key for an ISO timestamp.
+
+    Offset-free timestamps are interpreted as UTC, independent of the host.
+    Retains arbitrary fractional-second digits beyond datetime's microsecond
+    truncation so sub-microsecond instants never collapse into ties.
+    """
+    if not ts:
+        return None
+    normalized = normalize_timestamp(ts)
+    try:
+        instant = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+    frac = _ZERO_FRACTION
+    match = _ISO_TIME_AND_TZ_RE.match(normalized)
+    if match is not None:
+        time_part = match.group(1)
+        sep_idx = time_part.find(".")
+        if sep_idx == -1:
+            sep_idx = time_part.find(",")
+        if sep_idx != -1:
+            frac = Decimal("0." + time_part[sep_idx + 1 :])
+    elif instant.microsecond:
+        frac = Decimal(instant.microsecond) / Decimal(1_000_000)
+
+    try:
+        if instant.tzinfo is not None:
+            offset = instant.utcoffset() or timedelta(0)
+            whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
+            if offset.microseconds:
+                frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
+                if frac < 0:
+                    utc_whole -= timedelta(seconds=1)
+                    frac += Decimal(1)
+        else:
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
+    except OverflowError:
+        return None
+    return utc_whole, frac
+
+
+def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
+    """Order timed events by full-precision UTC instant, untimed events last."""
+    instant = _event_time(event["timestamp"])
+    if instant is None:
+        return (1, _MIN_UTC, _ZERO_FRACTION)
+    return (0, instant[0], instant[1])
+
+
+def _elapsed_seconds(
+    start: tuple[datetime, Decimal],
+    end: tuple[datetime, Decimal],
+) -> float:
+    """Return elapsed seconds between two full-precision UTC keys."""
+    whole_delta = end[0] - start[0]
+    whole_seconds = whole_delta.days * 86400 + whole_delta.seconds
+    return float(Decimal(whole_seconds) + end[1] - start[1])
+
 
 _TIMESTAMP_PREFIX_RE = re.compile(
     r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[+-]\d+\]\s*"
@@ -90,6 +167,21 @@ def load_task_yaml(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
+    """Derive a service's audit endpoint URL from its reset_endpoint."""
+    reset_ep = svc.get("reset_endpoint")
+    if not isinstance(reset_ep, str) or not reset_ep:
+        return ""
+    audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
+    if port_offset:
+        audit_url = re.sub(
+            r"localhost:(\d+)",
+            lambda m: f"localhost:{int(m.group(1)) + port_offset}",
+            audit_url,
+        )
+    return audit_url
+
+
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     """Fetch audit data from all mock services declared in task.yaml.
 
@@ -98,25 +190,19 @@ def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
     the converter hits the correct audit endpoint.
     """
     audit_data = {}
-    services = task.get("services", [])
+    services = task.get("services") or []
 
     for svc in services:
-        reset_ep = svc.get("reset_endpoint")
-        if not reset_ep:
+        if not isinstance(svc, dict):
             continue
-        # Derive audit URL: replace /reset with /audit
-        audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
-        # Apply port offset for batch mode (port 9100 → 9100 + offset)
-        if port_offset:
-            audit_url = re.sub(
-                r"localhost:(\d+)",
-                lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-                audit_url,
-            )
+        svc_name = svc.get("name")
+        audit_url = _service_audit_url(svc, port_offset=port_offset)
+        if not svc_name or not audit_url:
+            continue
         try:
             resp = httpx.get(audit_url, timeout=10)
             resp.raise_for_status()
-            audit_data[svc["name"]] = resp.json()
+            audit_data[svc_name] = resp.json()
         except Exception as e:
             print(f"[converter] WARN: Failed to fetch audit from {audit_url}: {e}", file=sys.stderr)
 
@@ -184,6 +270,67 @@ def derive_response_status(response_body: Any, is_error: bool) -> int:
     return 500 if is_error else 200
 
 
+def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[str, str]] | None:
+    """Recognize supported mcporter calls and retain shell argument boundaries."""
+    if not isinstance(command, str):
+        return None
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+
+    separators = {";", "&&", "||", "|", "&", "(", ")", ">", ">>", "<"}
+    command_boundaries = {";", "&&", "||", "|", "&", "("}
+    arguments: list[str] = []
+    for index, token in enumerate(tokens[:-1]):
+        if (
+            token.rsplit("/", 1)[-1] == "mcporter"
+            and tokens[index + 1] == "call"
+            and (index == 0 or tokens[index - 1] in command_boundaries)
+        ):
+            for argument in tokens[index + 2:]:
+                if argument in separators:
+                    break
+                arguments.append(argument)
+            break
+    if arguments[:1] == ["--config"]:
+        arguments = arguments[2:]
+    if not arguments:
+        return None
+
+    first_arg, *parameters = arguments
+    if first_arg in task_tools:
+        tool_name = first_arg
+    elif first_arg.startswith("claw-eval-") and "." in first_arg:
+        tool_name = first_arg.split(".", 1)[1]
+    elif first_arg.startswith("claw-eval-") and parameters:
+        tool_name, *parameters = parameters
+    else:
+        return None
+    if tool_name not in task_tools:
+        return None
+
+    input_params = dict(part.split(":", 1) for part in parameters if ":" in part)
+    return tool_name, input_params
+
+
+def _usage_count(usage: dict, field: str) -> int:
+    """Keep the audit's integral counts usable by the integer-only grading reader."""
+    value = usage.get(field, 0)
+    if isinstance(value, str) or (isinstance(value, float) and value.is_integer()):
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+    # A JSON boolean is an int subclass but never a token measurement.
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Expected a non-negative integer for assistant usage.{field}")
+    return value
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
@@ -211,17 +358,29 @@ def convert_session_to_trace(
             line = line.strip()
             if line:
                 try:
-                    session_events.append(json.loads(line))
+                    event = json.loads(line)
                 except json.JSONDecodeError:
-                    pass
+                    continue
+                # Normalize once for message conversion and final_text extraction.
+                message = event.get("message")
+                if isinstance(message, dict) and isinstance(message.get("content"), str):
+                    text = message["content"]
+                    message["content"] = [{"type": "text", "text": text}] if text else []
+                session_events.append(event)
 
-    # 1. trace_start — use first session event's timestamp as the real start time
+    # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
+    first = latest = None
     for event in session_events:
-        ts = event.get("timestamp", "") or event.get("message", {}).get("timestamp", "")
-        if ts:
+        ts = _session_timestamp(event)
+        instant = _event_time(ts)
+        if instant is None:
+            continue
+        if first is None or instant < first:
+            first = instant
             first_ts = normalize_timestamp(ts)
-            break
+        if latest is None or instant > latest:
+            latest = instant
 
     # 2. Convert messages — collect into body_events, sort by timestamp later
     # Track tool calls for tool_dispatch events
@@ -235,7 +394,7 @@ def convert_session_to_trace(
 
     body_events = []      # messages + tool_dispatches — will be sorted by timestamp
 
-    task_tools = {tool.get("name") for tool in task.get("tools", [])}
+    task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
         endpoint_urls.setdefault(endpoint.get("tool_name"), endpoint.get("url", ""))
@@ -246,54 +405,13 @@ def convert_session_to_trace(
     ) -> dict | None:
         """If an exec call uses mcporter, return a virtual tool_dispatch for the actual tool."""
         cmd = tc_info.get("input", {}).get("command", "")
-        # Match: mcporter call --config <config> <server_or_tool> [args...]
-        import re
-        m = re.search(r"mcporter\s+call\s+(?:--config\s+\S+\s+)?(\S+)", cmd)
-        if not m:
+        parsed = _parse_mcporter_call(cmd, task_tools)
+        if parsed is None:
             return None
-        first_arg = m.group(1)
-        # Check if first arg looks like an MCP server name (contains '-' or 'mock')
-        # In mcporter, the pattern is: mcporter call --config <cfg> <server> <tool> <args>
-        # or: mcporter call --config <cfg> <tool> <args> (when server name is omitted)
-        if first_arg in task_tools:
-            tool_name = first_arg
-        elif "." in first_arg and first_arg.startswith("claw-eval-"):
-            # Dot syntax: mcporter call --config <cfg> server.tool args...
-            parts = first_arg.split(".", 1)
-            if parts[1] in task_tools:
-                tool_name = parts[1]
-            else:
-                return None
-        elif first_arg.startswith("claw-eval-"):
-            # Server name — extract tool from remaining args
-            rest = cmd[m.end():].strip().split()
-            if rest and rest[0] in task_tools:
-                tool_name = rest[0]
-            else:
-                return None
-        else:
-            return None
+        tool_name, input_params = parsed
 
         # Build virtual tool_dispatch
         endpoint_url = endpoint_urls.get(tool_name, "")
-
-        # Extract input params from remaining command args
-        input_params = {}
-        rest_args = cmd[m.end():].strip()
-        if first_arg in task_tools:
-            rest_args = rest_args  # already after tool name
-        elif "." in first_arg and first_arg.startswith("claw-eval-"):
-            # Dot syntax: rest is already all tool args
-            pass
-        elif first_arg.startswith("claw-eval-"):
-            # Space syntax: skip the server name, take tool args
-            rest_args = cmd[m.end():].strip().split(None, 1)
-            rest_args = rest_args[1] if len(rest_args) > 1 else ""
-
-        for part in rest_args.split():
-            if ":" in part:
-                k, v = part.split(":", 1)
-                input_params[k] = v
 
         result_body = tc_info.get("result", "")
         is_error = tc_info.get("is_error", False)
@@ -346,6 +464,16 @@ def convert_session_to_trace(
             "timestamp": tc_info.get("timestamp", now_iso()),
         }
 
+    def _append_tool_dispatch(tool_id: str, tc_info: dict[str, Any]) -> None:
+        nonlocal tool_dispatches
+        body_events.append(_make_tool_dispatch(tool_id, tc_info))
+        tool_dispatches += 1
+        if tc_info.get("name") == "exec":
+            virtual = _try_extract_mcporter_dispatch(tool_id, tc_info, trace_id)
+            if virtual:
+                body_events.append(virtual)
+                tool_dispatches += 1
+
     for event in session_events:
         etype = event.get("type", "")
 
@@ -355,7 +483,7 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(event.get("timestamp", now_iso()))
+        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
 
         if role == "user":
             # Convert user message
@@ -390,8 +518,10 @@ def convert_session_to_trace(
         elif role == "assistant":
             stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
-            input_tok = usage.get("input", 0)
-            output_tok = usage.get("output", 0)
+            if not isinstance(usage, dict):
+                raise ValueError("Expected assistant usage to be an object")
+            input_tok = _usage_count(usage, "input")
+            output_tok = _usage_count(usage, "output")
             total_input_tokens += input_tok
             total_output_tokens += output_tok
 
@@ -400,7 +530,6 @@ def convert_session_to_trace(
             wall_end = time.time()
 
             ce_content = []
-            has_tool_call = False
 
             for block in content:
                 btype = block.get("type", "")
@@ -410,7 +539,6 @@ def convert_session_to_trace(
 
                 elif btype == "toolCall":
                     # Convert to claw-eval tool_use block
-                    has_tool_call = True
                     tool_name = block.get("name", "")
                     tool_id = block.get("id", str(uuid.uuid4()))
                     tool_input = parse_openclaw_arguments(block.get("arguments", {}))
@@ -452,8 +580,8 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            if has_tool_call:
-                total_turns += 1
+            # ClawEval counts each assistant response as one model turn.
+            total_turns += 1
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
@@ -501,23 +629,15 @@ def convert_session_to_trace(
             # not tool_result timestamp. Will be sorted into correct position.
             if tool_call_id in tool_call_map:
                 tc_info = dict(tool_call_map[tool_call_id])
-                body_events.append(_make_tool_dispatch(tool_call_id, tc_info))
-                tool_dispatches += 1
-
-                # If this was an exec call with mcporter, also emit a virtual
-                # tool_dispatch for the actual tool name so graders can detect it
-                if tc_info.get("name") == "exec":
-                    virtual = _try_extract_mcporter_dispatch(
-                        tool_call_id, tc_info, trace_id,
-                    )
-                    if virtual:
-                        body_events.append(virtual)
-                        tool_dispatches += 1
-
+                _append_tool_dispatch(tool_call_id, tc_info)
                 del tool_call_map[tool_call_id]
 
+    for tool_call_id, tc_info in tool_call_map.items():
+        _append_tool_dispatch(tool_call_id, tc_info)
+
     # Sort body events by timestamp (stable sort preserves original order for ties)
-    body_events.sort(key=lambda e: e["timestamp"])
+    # Keep unparseable events in source order after the timed events.
+    body_events.sort(key=_event_sort_key)
 
     # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
     output_events: list[dict] = [
@@ -541,10 +661,9 @@ def convert_session_to_trace(
         if msg.get("role") != "assistant":
             continue
         content = msg.get("content", [])
-        for block in content:
-            if block.get("type") == "text" and block.get("text", "").strip():
-                final_text = block["text"].strip()
-                break
+        final_text = "\n".join(
+            block.get("text", "") for block in content if block.get("type") == "text"
+        ).strip()
         if final_text:
             break
 
@@ -553,43 +672,29 @@ def convert_session_to_trace(
         audit_data = preloaded_audit_data
     else:
         audit_data = fetch_audit_data(task, port_offset=mock_port_offset)
+    service_audit_urls: dict[str, str] = {}
+    for svc in task.get("services") or []:
+        if not isinstance(svc, dict):
+            continue
+        svc_name = svc.get("name")
+        if svc_name and not service_audit_urls.get(svc_name):
+            service_audit_urls[svc_name] = _service_audit_url(
+                svc, port_offset=mock_port_offset
+            )
     for svc_name, svc_audit in audit_data.items():
-        audit_url = ""
-        for svc in task.get("services", []):
-            reset_ep = svc.get("reset_endpoint", "")
-            if reset_ep:
-                audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
-                if svc["name"] == svc_name:
-                    break
-
         output_events.append({
             "type": "audit_snapshot",
             "trace_id": trace_id,
             "service_name": svc_name,
-            "audit_url": audit_url,
+            "audit_url": service_audit_urls.get(svc_name, ""),
             "audit_data": svc_audit,
             "timestamp": now_iso(),
         })
 
     # 5. trace_end — compute wall_time from session timestamps when available
     _session_wall = 0.0
-    if session_events:
-        _first_ts = None
-        _last_ts = None
-        for _ev in session_events:
-            _ts = _ev.get("timestamp", "")
-            if _ts:
-                try:
-                    _dt_val = datetime.fromisoformat(normalize_timestamp(_ts))
-                    _epoch = _dt_val.timestamp()
-                except (ValueError, OSError):
-                    continue
-                if _first_ts is None or _epoch < _first_ts:
-                    _first_ts = _epoch
-                if _last_ts is None or _epoch > _last_ts:
-                    _last_ts = _epoch
-        if _first_ts and _last_ts:
-            _session_wall = _last_ts - _first_ts
+    if first is not None and latest is not None:
+        _session_wall = _elapsed_seconds(first, latest)
     wall_time = _session_wall if _session_wall > 0 else (
         (wall_end - wall_start) if wall_start and wall_end else 0.0
     )

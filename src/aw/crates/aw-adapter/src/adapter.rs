@@ -2,7 +2,7 @@
 
 pub(crate) mod catalog;
 mod python;
-pub use catalog::coverage_cells;
+pub use catalog::{coverage_cells, policies};
 pub(crate) use python::{isolate_python_environment, PYTHON_PROBE_TIMEOUT};
 
 #[cfg(test)]
@@ -208,6 +208,14 @@ pub fn block_reason(adapter: &str, reply: &mut HookOutput, text: &str) -> Result
 
 /// Native dialect implementation; no service state or RPC ownership crosses this port.
 pub trait Adapter: Sync {
+    /// Checks profile-specific prompt constraints on already projected requirements.
+    fn validate_approval_scope(
+        &self,
+        _requirements: &[aw_config::requirements::HookRequirement<'_>],
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this entrypoint adopts execution arguments after native permission checks.
     fn post_permission(&self, _entrypoint: &str) -> bool {
         false
@@ -235,9 +243,7 @@ pub trait Adapter: Sync {
 
 /// Select a compiled native integration by its configured name.
 pub fn select(name: &str) -> Result<&'static dyn Adapter> {
-    catalog::PROFILES
-        .iter()
-        .find(|profile| profile.name == name)
+    catalog::profile(name)
         .map(|profile| profile.adapter)
         .ok_or_else(|| format!("unsupported launcher adapter: {name}").into())
 }
@@ -312,7 +318,7 @@ pub(super) fn native_steps(
             replaces_result: step.execution.replaces_result(),
         })
         .collect();
-    if selected.is_empty() && observe {
+    if selected.is_empty() && observe && !aw_config::requirements::explicit_hooks(document) {
         selected.push(NativeStep {
             step_id: OBSERVE_STEP.into(),
             on_error: "report".into(),

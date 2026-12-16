@@ -106,6 +106,9 @@ class Coordinator:
         finally:
             self._entries.pop(tool_call.id, None)
 
+    def get(self, tool_call_id):
+        return self._entries.get(tool_call_id)
+
     async def _run_tool_with_hooks(self, next_handler, tool_call, entry):
         async for value in next_handler(tool_call=tool_call):
             if isinstance(value, Chunk):

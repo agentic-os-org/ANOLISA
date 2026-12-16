@@ -89,6 +89,13 @@ On Alibaba Cloud Linux 4, the RPM is also available directly:
 sudo yum install cosh-ng
 ```
 
+The [portable RPM build](../../contribute/en/cosh-ng/getting-started.md#build-the-portable-rpm)
+produces `cosh-ng-portable` for legacy RPM systems. Its payload supports
+interactive Cosh, headless Cosh, and `cosh-cli`. The standard `cosh-ng` package
+provides the Gateway service and managed login integration. The portable RPM
+conflicts with `cosh-ng` and `copilot-shell`. Before erasing it, restore the
+previous login shell for accounts assigned to a packaged Cosh path.
+
 The published Linux raw contract is not currently portable across all routed
 distributions, so it is not the recommended Linux installation path. The raw
 package supports macOS 11+ (arm64 / x86_64), where Linux-only package and service operations

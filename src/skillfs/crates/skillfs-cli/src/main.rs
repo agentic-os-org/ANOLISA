@@ -1,6 +1,7 @@
 //! SkillFS CLI — AI agent skill management via virtual filesystem.
 
 use std::ffi::OsString;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,8 +51,13 @@ use tracing::{debug, error, info, warn};
 mod explain;
 mod help_text;
 mod managed;
+mod mount_args;
 mod mount_file;
+mod package_validate;
 mod sls_ops;
+mod tools;
+
+use mount_args::Mount;
 
 #[derive(Clone, Debug)]
 struct SourceRoots {
@@ -183,236 +189,31 @@ struct Cli {
     log_file: Option<PathBuf>,
 }
 
+/// Log filter for the process logger.
+///
+/// `--verbose` selects `debug`. Otherwise `RUST_LOG` is honored, as the
+/// container entrypoint and Kubernetes manifest document; when it is unset
+/// or cannot be parsed the level stays `info`. An empty value, or one that
+/// parses to zero directives (e.g. `RUST_LOG=,`), keeps ERROR logs instead
+/// of silencing the logger entirely, so failures stay visible.
+fn log_filter(verbose: bool) -> tracing_subscriber::EnvFilter {
+    use tracing_subscriber::EnvFilter;
+    if verbose {
+        return EnvFilter::new("debug");
+    }
+    EnvFilter::builder()
+        .with_default_directive(tracing_subscriber::filter::LevelFilter::ERROR.into())
+        .try_from_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Mount the SkillFS virtual filesystem
     #[command(long_about = help_text::MOUNT_LONG_ABOUT)]
     #[command(after_help = help_text::MOUNT_AFTER_HELP)]
-    Mount {
-        /// Directory that stores skill folders, SKILL.md, and skillfs-views.toml.
-        #[arg(value_name = "SOURCE", required_unless_present = "config", requires = "mountpoint", help_heading = help_text::HEADING_MOUNT)]
-        source: Option<PathBuf>,
-
-        /// Directory where SkillFS exposes the virtual /skills view.
-        #[arg(value_name = "MOUNTPOINT", required_unless_present = "config", requires = "source", help_heading = help_text::HEADING_MOUNT)]
-        mountpoint: Option<PathBuf>,
-
-        /// Allow users other than the mounter to access the FUSE mount.
-        #[arg(long, help_heading = help_text::HEADING_MOUNT)]
-        allow_other: bool,
-
-        /// Reject writes through the FUSE mount, including propagated submounts.
-        ///
-        /// The separate physical source remains writable by its owner.
-        #[arg(long, help_heading = help_text::HEADING_MOUNT)]
-        read_only: bool,
-
-        /// Root visible to readers for paths advertised by skill-discover.
-        ///
-        /// Set this to the mounted skills directory when readers cannot access
-        /// the physical source path, such as a separate workload container.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_MOUNT)]
-        skill_discover_root: Option<PathBuf>,
-
-        /// Keep SkillFS in the foreground; useful for tests and systemd.
-        #[arg(long, help_heading = help_text::HEADING_PROCESS)]
-        foreground: bool,
-
-        /// Opt in to managed mode: keep the mount alive across gateway
-        /// restarts.
-        ///
-        /// Starts a detached supervisor (in its own session) that holds the
-        /// desired state as "mounted" and remounts the FUSE worker if it
-        /// exits unexpectedly. The command returns once the mount is ready.
-        /// Clear the desired state with `skillfs stop <MOUNTPOINT>`.
-        #[arg(long, help_heading = help_text::HEADING_PROCESS)]
-        managed: bool,
-
-        /// Write the SkillFS process PID after the mount starts.
-        ///
-        /// Use `kill -TERM $(cat <file>)` to stop the foreground daemon and
-        /// unmount cleanly.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_PROCESS)]
-        pid_file: Option<PathBuf>,
-
-        /// Append best-effort filesystem audit events as JSONL.
-        ///
-        /// Records policy decisions, link/xattr attempts, selected reads and
-        /// writes, and source drift observations. If the path cannot be opened,
-        /// startup fails before mounting.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_OBSERVABILITY)]
-        audit_log: Option<PathBuf>,
-
-        /// Queue size for the audit writer thread.
-        ///
-        /// `0` uses the built-in default. Only applies with `--audit-log`.
-        #[arg(
-            long,
-            value_name = "N",
-            default_value_t = 0,
-            help_heading = help_text::HEADING_OBSERVABILITY
-        )]
-        audit_queue_capacity: usize,
-
-        /// Require in-place mounting: SOURCE and MOUNTPOINT must be the same.
-        ///
-        /// Use this when security policy or audit must cover normal source-path
-        /// access. Without it, non-in-place mounts remain allowed but direct
-        /// writes to SOURCE bypass SkillFS.
-        #[arg(long, help_heading = help_text::HEADING_SECURITY)]
-        security_mode: bool,
-
-        /// External command used by the legacy scan/resolve security flow.
-        ///
-        /// SkillFS appends `scan <skill_dir> --json` and
-        /// `resolve <skill_dir> --json`. Mutually exclusive with
-        /// `--activation-mode file`.
-        #[arg(long, value_name = "COMMAND", help_heading = help_text::HEADING_SECURITY)]
-        decision_command: Option<String>,
-
-        /// Enable the security pipeline.
-        ///
-        /// Requires either `--decision-command` or `--activation-mode file`.
-        /// Without this flag, mounted skills use the default passthrough view.
-        #[arg(long, help_heading = help_text::HEADING_SECURITY)]
-        security: bool,
-
-        /// Write security decision events as JSONL for the legacy flow.
-        ///
-        /// Only applies with `--security` and `--decision-command`.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_OBSERVABILITY)]
-        events_log: Option<PathBuf>,
-
-        /// [DEPRECATED / compatibility] Trusted writer process-name
-        /// gate. Matches the FUSE caller's process `comm` via
-        /// `/proc/<tgid>/comm`. Process `comm` can be spoofed via
-        /// `prctl(PR_SET_NAME)` or by exec'ing a same-basename
-        /// binary; NOT production-strength. Use
-        /// `--trusted-writer-exe` instead.
-        #[arg(long, value_name = "NAME", help_heading = help_text::HEADING_TRUSTED_WRITERS)]
-        trusted_writer: Option<String>,
-
-        /// [RECOMMENDED] Trusted writer executable identity gate.
-        /// Matches the FUSE caller's `/proc/<tgid>/exe` readlink
-        /// against the configured canonical path and on-disk file
-        /// identity `(dev, ino)`. Resistant to process-name spoofing.
-        /// Requires Linux. The path must exist and be a regular file.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_TRUSTED_WRITERS)]
-        trusted_writer_exe: Option<PathBuf>,
-
-        /// TOML mount configuration (sources and mountpoint), or legacy security configuration.
-        ///
-        /// Mount configuration replaces positional paths; security configuration keeps CLI overrides.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_CONFIG)]
-        config: Option<PathBuf>,
-
-        /// Activation source: `off` or `file`.
-        ///
-        /// `file` reads `<skill_dir>/.skill-meta/activation.json` to decide
-        /// whether each skill is current, served from snapshot, or hidden.
-        /// Requires `--security` and is mutually exclusive with
-        /// `--decision-command`.
-        #[arg(long, value_name = "MODE", help_heading = help_text::HEADING_LEDGER)]
-        activation_mode: Option<String>,
-
-        /// Notify a ledger daemon after debounced FUSE mutations.
-        ///
-        /// SkillFS sends change notifications over this Unix socket. The
-        /// daemon owns scan, reconcile, and activation refresh. Requires
-        /// `--security --activation-mode file` and is mutually exclusive
-        /// with `--decision-command`.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_LEDGER)]
-        notify_socket: Option<PathBuf>,
-
-        /// Shared-key file used to authenticate the SkillFS notify client.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_LEDGER)]
-        notify_auth_key_file: Option<PathBuf>,
-
-        /// Write daemon protocol events as JSONL.
-        ///
-        /// Records debounced FUSE mutations that should be reconciled by an
-        /// external ledger daemon. Write failures warn but do not affect FUSE.
-        /// Requires `--security --activation-mode file` and is mutually
-        /// exclusive with `--decision-command`.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_OBSERVABILITY)]
-        activation_events_log: Option<PathBuf>,
-
-        /// Activation reload mode: `off` or `poll`.
-        ///
-        /// `poll` re-reads activation.json / xattr after debounced notify
-        /// events and updates active skill mapping without a remount. Requires
-        /// `--security --activation-mode file`.
-        #[arg(long, value_name = "MODE", help_heading = help_text::HEADING_LEDGER)]
-        activation_reload_mode: Option<String>,
-
-        /// Private source-side work path for the ledger daemon.
-        ///
-        /// Use this with in-place security mounts so the daemon can inspect
-        /// the live source tree while agents see the FUSE over-mount. SkillFS
-        /// validates the path and fails closed if ownership, permissions, or
-        /// mount layout are unsafe. Requires `--security --activation-mode
-        /// file` and is mutually exclusive with `--decision-command`.
-        ///
-        /// Recommended location: `/run/user/$UID/skillfs-ledger/...` or
-        /// `/run/skillfs-ledger/...`. Do NOT use `/tmp` or `/var/tmp`:
-        /// agent-sec-core.service runs with PrivateTmp=true, so a daemon-facing
-        /// path there is invisible to the daemon and startup is rejected.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_LEDGER)]
-        ledger_backing_root: Option<PathBuf>,
-
-        /// Unix domain socket path for the trusted peer control
-        /// channel. Overrides the default per-user endpoint
-        /// `/run/user/<uid>/skillfs/control.sock`. SkillFS creates a
-        /// control socket at this path and accepts connections from
-        /// trusted peers. Requires exactly one of `--trusted-peer-exe` or
-        /// `--trusted-peer-key-file`. Linux only.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_TRUSTED_PEER)]
-        control_socket: Option<PathBuf>,
-
-        /// Trusted peer executable path for control socket
-        /// authentication. The peer's `/proc/<pid>/exe` must match this
-        /// canonical path and its on-disk `(dev, ino)` file identity.
-        /// The path must exist and be a regular file. Enables the control
-        /// plane; with no `--control-socket` it binds the default per-user
-        /// endpoint `/run/user/<uid>/skillfs/control.sock`.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_TRUSTED_PEER)]
-        trusted_peer_exe: Option<PathBuf>,
-
-        /// Shared-key file for container-safe control socket authentication.
-        /// Mutually exclusive with `--trusted-peer-exe`.
-        #[arg(long, value_name = "PATH", help_heading = help_text::HEADING_TRUSTED_PEER)]
-        trusted_peer_key_file: Option<PathBuf>,
-
-        /// Optional trusted peer UID constraint for control
-        /// socket authentication. When set, the peer's UID (from
-        /// `SO_PEERCRED`) must match this value.
-        #[arg(long, value_name = "UID", help_heading = help_text::HEADING_TRUSTED_PEER)]
-        trusted_peer_uid: Option<u32>,
-
-        /// Optional trusted peer GID constraint for control
-        /// socket authentication. When set, the peer's GID (from
-        /// `SO_PEERCRED`) must match this value.
-        #[arg(long, value_name = "GID", help_heading = help_text::HEADING_TRUSTED_PEER)]
-        trusted_peer_gid: Option<u32>,
-
-        /// Skill directory layout mode.
-        ///
-        /// `auto` (default): detect Hermes from source-root markers
-        /// (`.bundled_manifest` or `.hub/`), otherwise flat. `flat`: each
-        /// top-level directory under SOURCE is a skill containing
-        /// SKILL.md. `hermes`: SOURCE is a Hermes hub workspace —
-        /// management paths (.hub, .bundled_manifest, .no-bundled-skills)
-        /// are passthrough; skills live at category/skill/SKILL.md (and
-        /// top-level skill/SKILL.md).
-        ///
-        /// Hermes mode supports --security --activation-mode file
-        /// for nested skill activation and notify, and the read-only
-        /// `skill.resolveLiveSource` control socket query. Incompatible
-        /// with --decision-command.
-        #[arg(long, value_name = "MODE", help_heading = help_text::HEADING_MOUNT)]
-        skill_layout: Option<String>,
-    },
+    Mount(Mount),
 
     /// Explain source selection and default visibility in a configuration or running mount
     #[command(long_about = help_text::EXPLAIN_LONG_ABOUT)]
@@ -464,13 +265,38 @@ enum Commands {
     /// Validate skill files
     Validate {
         /// Source directory containing skills
-        #[arg(value_name = "SOURCE")]
-        source: PathBuf,
+        #[arg(value_name = "SOURCE", required_unless_present = "package")]
+        source: Option<PathBuf>,
+
+        #[arg(
+            long,
+            value_name = "PACKAGE_ROOT",
+            conflicts_with = "source",
+            help = "Validate an Agent Plugins package [experimental]"
+        )]
+        package: Option<PathBuf>,
 
         /// Output format
         #[arg(short, long, value_enum, default_value = "text")]
         format: OutputFormat,
     },
+
+    /// Expose one trusted plugin's stdio server via mcpfs-fusefs [experimental, Linux]
+    #[command(
+        after_help = "Run in the foreground. Inspect MOUNTPOINT/tools after startup.
+Stop with 'fusermount3 -u -- MOUNTPOINT' from another terminal."
+    )]
+    Tools {
+        #[command(flatten)]
+        server: tools::Server,
+
+        /// Existing empty directory for the separate read-only tool mount
+        mountpoint: PathBuf,
+    },
+
+    /// Launched by mcpfs on its stdio pipes, with a private server environment.
+    #[command(hide = true)]
+    ToolsStdio(tools::Server),
 
     /// List all skills
     List {
@@ -525,18 +351,15 @@ async fn main() {
     // stderr pipe that closes before the first write still yields exactly one
     // ops record via Drop. Explain is read-only; Stop / Supervise are internal.
     let sls_guard = match &cli.command {
-        Commands::Mount { .. } => Some(SlsOpsGuard::new("mount")),
+        Commands::Mount(_) => Some(SlsOpsGuard::new("mount")),
         Commands::Classify { .. } => Some(SlsOpsGuard::new("classify")),
         Commands::Validate { .. } => Some(SlsOpsGuard::new("validate")),
         Commands::List { .. } => Some(SlsOpsGuard::new("list")),
+        Commands::Tools { .. } | Commands::ToolsStdio(_) => None,
         Commands::Explain { .. } | Commands::Stop { .. } | Commands::Supervise { .. } => None,
     };
 
-    let max_level = if cli.verbose {
-        tracing::Level::DEBUG
-    } else {
-        tracing::Level::INFO
-    };
+    let verbose = cli.verbose;
 
     // Initialize logging — to a file if --log-file was given, otherwise stderr.
     if let Some(ref log_path_template) = cli.log_file {
@@ -549,11 +372,12 @@ async fn main() {
         match std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&log_path)
         {
             Ok(file) => {
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_ansi(false) // no ANSI colour codes in log files
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::sync::Mutex::new(file))
@@ -565,7 +389,7 @@ async fn main() {
             Err(e) => {
                 // Fall back to stderr and warn.
                 let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(max_level)
+                    .with_env_filter(log_filter(verbose))
                     .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
                     .with_writer(std::io::stderr)
                     .finish();
@@ -579,7 +403,7 @@ async fn main() {
         }
     } else {
         let subscriber = tracing_subscriber::fmt()
-            .with_max_level(max_level)
+            .with_env_filter(log_filter(verbose))
             .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
             .with_writer(std::io::stderr)
             .finish();
@@ -600,39 +424,10 @@ async fn run(
     guard: Option<SlsOpsGuard>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Mount {
-            source,
-            mountpoint,
-            allow_other,
-            read_only,
-            skill_discover_root,
-            foreground,
-            managed,
-            pid_file,
-            audit_log,
-            audit_queue_capacity,
-            security_mode,
-            decision_command,
-            security,
-            events_log,
-            trusted_writer,
-            trusted_writer_exe,
-            config,
-            activation_mode,
-            notify_socket,
-            notify_auth_key_file,
-            activation_events_log,
-            activation_reload_mode,
-            ledger_backing_root,
-            control_socket,
-            trusted_peer_exe,
-            trusted_peer_key_file,
-            trusted_peer_uid,
-            trusted_peer_gid,
-            skill_layout,
-        } => {
+        Commands::Mount(mut options) => {
             let inputs = (|| -> Result<_, Box<dyn std::error::Error>> {
-                let mount_file = config
+                let mount_file = options
+                    .config
                     .as_deref()
                     .map(mount_file::load)
                     .transpose()?
@@ -646,42 +441,44 @@ async fn run(
                 }
                 let inputs = if let Some(file) = mount_file {
                     let file = file.validate()?;
-                    (
-                        file.sources[0].clone(),
-                        file.mountpoint,
-                        Some(file.sources),
-                        None,
-                    )
+                    options.config = None;
+                    // Package-only mounts use the first package for managed
+                    // identity only. It never becomes a legacy source.
+                    let source = file
+                        .sources
+                        .first()
+                        .or_else(|| file.packages.first().map(|p| &p.root))
+                        .ok_or("missing mount inputs")?
+                        .clone();
+                    (source, file.mountpoint.clone(), Some(file))
                 } else {
                     (
-                        source.ok_or("SOURCE is required with a security configuration")?,
-                        mountpoint.ok_or("MOUNTPOINT is required with a security configuration")?,
+                        options
+                            .source
+                            .take()
+                            .ok_or("SOURCE is required with a security configuration")?,
+                        options
+                            .mountpoint
+                            .take()
+                            .ok_or("MOUNTPOINT is required with a security configuration")?,
                         None,
-                        config,
                     )
                 };
                 Ok(inputs)
             })();
-            let (source, mountpoint, sources, config) = match inputs {
+            let (source, mountpoint, mount_file) = match inputs {
                 Ok(inputs) => inputs,
                 Err(error) => {
                     finish_sls(guard, Some(error.to_string()));
                     return Err(error);
                 }
             };
-            let multi_source = sources.as_ref().is_some_and(|roots| roots.len() > 1);
-            let read_only = read_only || multi_source;
-            let skill_discover_root = if sources.is_some() {
-                Some(mountpoint.join("skills"))
-            } else {
-                skill_discover_root
-            };
-            let skill_layout = if sources.is_some() {
-                Some("flat".to_string())
-            } else {
-                skill_layout
-            };
-            if let Some(root) = &skill_discover_root {
+            if let Some(file) = &mount_file {
+                options.read_only |= file.sources.len() != 1;
+                options.skill_discover_root = Some(mountpoint.join("skills"));
+                options.skill_layout = Some("flat".to_owned());
+            }
+            if let Some(root) = &options.skill_discover_root {
                 if !root.is_absolute() {
                     let result = Err(format!(
                         "--skill-discover-root must be absolute, got '{}'",
@@ -692,19 +489,26 @@ async fn run(
                     return result;
                 }
             }
-            if managed {
+            if options.managed {
                 // Managed mode: spawn a detached supervisor and return once
                 // the mount is ready. The supervisor re-invokes this binary
                 // as a foreground worker, freezing resolved config inputs.
                 // Log this public mount invocation too — the detached worker's
                 // own mount record is separate.
-                let mount_config = sources.map(|sources| managed::ManagedMountConfig {
-                    sources,
-                    allow_other,
-                    read_only,
+                let mount_config = mount_file.map(|file| managed::ManagedMountConfig {
+                    sources: file.sources,
+                    packages: file.packages,
+                    allow_other: options.allow_other,
+                    read_only: options.read_only,
                 });
                 let result = utf8_args(&raw_args).and_then(|args| {
-                    managed::run_client(&args, &source, &mountpoint, mount_config)
+                    managed::run_client(
+                        &args,
+                        &source,
+                        &mountpoint,
+                        mount_config,
+                        options.config.as_deref(),
+                    )
                 });
                 finish_sls(guard, err_reason(&result));
                 return result;
@@ -712,38 +516,7 @@ async fn run(
             // Log the mount startup attempt as a best-effort ops record. The
             // mount may be long-running, so this captures startup success or
             // failure; the mount-session summary writer remains untouched.
-            let result = cmd_mount(
-                source,
-                sources,
-                mountpoint,
-                allow_other,
-                read_only,
-                skill_discover_root,
-                foreground,
-                pid_file,
-                audit_log,
-                audit_queue_capacity,
-                security_mode,
-                decision_command,
-                security,
-                events_log,
-                trusted_writer,
-                trusted_writer_exe,
-                config,
-                activation_mode,
-                notify_socket,
-                notify_auth_key_file,
-                activation_events_log,
-                activation_reload_mode,
-                ledger_backing_root,
-                control_socket,
-                trusted_peer_exe,
-                trusted_peer_key_file,
-                trusted_peer_uid,
-                trusted_peer_gid,
-                skill_layout,
-            )
-            .await;
+            let result = cmd_mount(source, mount_file, mountpoint, options).await;
             finish_sls(guard, err_reason(&result));
             result
         }
@@ -774,8 +547,16 @@ async fn run(
             finish_sls(guard, err_reason(&result));
             result
         }
-        Commands::Validate { source, format } => {
-            let (result, validation_failed) = cmd_validate(source, format).await;
+        Commands::Validate {
+            source,
+            package,
+            format,
+        } => {
+            let (result, validation_failed) = match (source, package) {
+                (Some(source), None) => cmd_validate(source, format).await,
+                (None, Some(package)) => package_validate::run(&package, format),
+                _ => return Err("validate requires SOURCE or --package".into()),
+            };
             // A validation failure exits non-zero but is not a command error;
             // record it with a concise err_reason before exiting.
             let reason = match err_reason(&result) {
@@ -791,6 +572,8 @@ async fn run(
             }
             result
         }
+        Commands::Tools { server, mountpoint } => server.mount(&mountpoint),
+        Commands::ToolsStdio(server) => server.exec_stdio(),
         Commands::List {
             source,
             enabled_only,
@@ -1031,43 +814,17 @@ fn daemon_facing_arg_under_private_tmp(path: &Path) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn cmd_mount(
     source: PathBuf,
-    sources: Option<Vec<PathBuf>>,
+    mount_file: Option<mount_file::MountFile>,
     mountpoint: PathBuf,
-    allow_other: bool,
-    read_only: bool,
-    skill_discover_root: Option<PathBuf>,
-    foreground: bool,
-    pid_file: Option<PathBuf>,
-    audit_log: Option<PathBuf>,
-    audit_queue_capacity: usize,
-    security_mode: bool,
-    decision_command: Option<String>,
-    security: bool,
-    events_log: Option<PathBuf>,
-    trusted_writer: Option<String>,
-    trusted_writer_exe: Option<PathBuf>,
-    config_path: Option<PathBuf>,
-    activation_mode_raw: Option<String>,
-    notify_socket: Option<PathBuf>,
-    notify_auth_key_file: Option<PathBuf>,
-    activation_events_log: Option<PathBuf>,
-    activation_reload_mode_raw: Option<String>,
-    ledger_backing_root: Option<PathBuf>,
-    control_socket: Option<PathBuf>,
-    trusted_peer_exe: Option<PathBuf>,
-    trusted_peer_key_file: Option<PathBuf>,
-    trusted_peer_uid: Option<u32>,
-    trusted_peer_gid: Option<u32>,
-    skill_layout_raw: Option<String>,
+    mut options: Mount,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    info!(source = %source.display(), mountpoint = %mountpoint.display(), security_mode, "mounting SkillFS");
+    info!(source = %source.display(), mountpoint = %mountpoint.display(), security_mode = options.security_mode, "mounting SkillFS");
 
     // Load TOML config if --config is set. CLI flags override config values.
-    let file_config = match config_path {
-        Some(ref p) => {
+    let file_config = match &options.config {
+        Some(p) => {
             let cfg = SecurityConfig::load(p)
                 .map_err(|e| format!("failed to load config '{}': {e}", p.display()))?;
             info!(path = %p.display(), "loaded security config");
@@ -1075,6 +832,36 @@ async fn cmd_mount(
         }
         None => None,
     };
+
+    options.apply_config(file_config.as_ref().unwrap_or(&SecurityConfig::default()));
+    let Mount {
+        allow_other,
+        read_only,
+        skill_discover_root,
+        foreground,
+        pid_file,
+        audit_log,
+        audit_queue_capacity,
+        security_mode,
+        decision_command,
+        security,
+        events_log,
+        trusted_writer,
+        trusted_writer_exe,
+        activation_mode: activation_mode_raw,
+        notify_socket,
+        notify_auth_key_file,
+        activation_events_log,
+        activation_reload_mode: activation_reload_mode_raw,
+        ledger_backing_root,
+        control_socket,
+        trusted_peer_exe,
+        trusted_peer_key_file,
+        trusted_peer_uid,
+        trusted_peer_gid,
+        skill_layout: skill_layout_raw,
+        ..
+    } = options;
 
     // Build the opt-in OS adapter transform stage from
     // `[transforms.os_adapter]`. Loading, YAML/schema validation, and (for
@@ -1096,20 +883,14 @@ async fn cmd_mount(
     let activation_mode = match activation_mode_raw.as_deref() {
         Some(raw) => ActivationMode::parse(raw)
             .ok_or_else(|| format!("invalid --activation-mode '{raw}'; allowed: off, file"))?,
-        None => file_config
-            .as_ref()
-            .map(|c| c.activation_mode())
-            .unwrap_or_default(),
+        None => ActivationMode::default(),
     };
 
     // Parse skill layout: CLI flag overrides config file; the default is
     // `auto`, which conservatively detects Hermes from source-root markers
     // (`.bundled_manifest` / `.hub/`) and otherwise falls back to flat.
     // Explicit `flat` / `hermes` always win over detection.
-    let layout_intent = skill_layout_raw
-        .as_deref()
-        .or_else(|| file_config.as_ref().and_then(|c| c.skills_layout()));
-    let skill_layout = match layout_intent {
+    let skill_layout = match skill_layout_raw.as_deref() {
         Some("flat") => Some(skillfs_fuse::SkillLayout::Flat),
         Some("hermes") => Some(skillfs_fuse::SkillLayout::Hermes),
         Some("auto") | None => Some(skillfs_fuse::detect_skill_layout(&source)),
@@ -1125,10 +906,7 @@ async fn cmd_mount(
         Some(raw) => ReloadMode::parse(raw).ok_or_else(|| {
             format!("invalid --activation-reload-mode '{raw}'; allowed: off, poll")
         })?,
-        None => file_config
-            .as_ref()
-            .map(|c| c.reload_mode())
-            .unwrap_or_default(),
+        None => ReloadMode::default(),
     };
     let reload_interval_ms = file_config
         .as_ref()
@@ -1142,36 +920,6 @@ async fn cmd_mount(
         .as_ref()
         .and_then(|c| c.watcher_interval_ms())
         .unwrap_or(skillfs_fuse::security::DEFAULT_WATCHER_INTERVAL_MS);
-
-    // Merge: CLI flag overrides config file value.
-    let decision_command = decision_command.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.decision_command().map(String::from))
-    });
-    let events_log = events_log.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.events_log_path().map(PathBuf::from))
-    });
-    let trusted_writer = trusted_writer.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.trusted_writer_name().map(String::from))
-    });
-    let audit_log = audit_log.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.audit_log_path().map(PathBuf::from))
-    });
-    let audit_queue_capacity = if audit_queue_capacity != 0 {
-        audit_queue_capacity
-    } else {
-        file_config
-            .as_ref()
-            .and_then(|c| c.audit_queue_capacity())
-            .unwrap_or(0)
-    };
 
     let parsed_decision_command: Option<DecisionCommand> = match decision_command.as_deref() {
         Some(raw) => {
@@ -1211,49 +959,6 @@ async fn cmd_mount(
                 .into(),
         );
     }
-
-    // ── Trusted peer control socket: merge CLI over config ──────────
-    //
-    // Merge CLI flags with the config file (CLI overrides config) here,
-    // BEFORE any control-plane validation, so the mutual-requirement,
-    // semantic, endpoint-classification, and backing-root checks all see a
-    // single merged view. This is the only place `control_socket` /
-    // `trusted_peer_exe` are resolved; there is no second merge later.
-    let control_socket = control_socket.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.control_socket_path().map(PathBuf::from))
-    });
-    let config_peer_exe = || {
-        file_config
-            .as_ref()
-            .and_then(|c| c.control_socket_trusted_peer_exe().map(PathBuf::from))
-    };
-    let config_peer_key = || {
-        file_config
-            .as_ref()
-            .and_then(|c| c.control_socket_trusted_peer_key_file().map(PathBuf::from))
-    };
-    // An authentication selector supplied on the CLI overrides the selector
-    // in the config as one unit; otherwise a CLI key plus config exe would
-    // accidentally enable two modes instead of applying normal precedence.
-    let (trusted_peer_exe, trusted_peer_key_file) = match (trusted_peer_exe, trusted_peer_key_file)
-    {
-        (Some(exe), None) => (Some(exe), None),
-        (None, Some(key)) => (None, Some(key)),
-        (Some(exe), Some(key)) => (Some(exe), Some(key)),
-        (None, None) => (config_peer_exe(), config_peer_key()),
-    };
-    let trusted_peer_uid = trusted_peer_uid.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.control_socket_trusted_peer_uid())
-    });
-    let trusted_peer_gid = trusted_peer_gid.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.control_socket_trusted_peer_gid())
-    });
 
     // Control socket gates — mutual requirement first, then semantic
     // gates. Must fire before the generic security source check so the
@@ -1319,17 +1024,6 @@ async fn cmd_mount(
         }
     }
 
-    // Merge notify socket: CLI flag overrides config file.
-    let notify_socket = notify_socket.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.notify_socket_path().map(PathBuf::from))
-    });
-    let notify_auth_key_file = notify_auth_key_file.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.notify_auth_key_file().map(PathBuf::from))
-    });
     let notify_timeout_ms = file_config
         .as_ref()
         .and_then(|c| c.notify_timeout_ms())
@@ -1369,13 +1063,6 @@ async fn cmd_mount(
                 .into(),
         );
     }
-
-    // Merge activation-events-log: CLI flag overrides config file.
-    let activation_events_log = activation_events_log.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.activation_events_log_path().map(PathBuf::from))
-    });
 
     // --activation-events-log startup validation.
     if let Some(ref p) = activation_events_log {
@@ -1445,13 +1132,6 @@ async fn cmd_mount(
              mutation notifications cannot be delivered)"
             .into());
     }
-
-    // A6/B1: Merge ledger backing root: CLI flag overrides config file.
-    let ledger_backing_root = ledger_backing_root.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.ledger_backing_root().map(PathBuf::from))
-    });
 
     // A6/B1: --ledger-backing-root startup validation.
     if let Some(ref p) = ledger_backing_root {
@@ -1768,7 +1448,7 @@ async fn cmd_mount(
     // the backing root path; socket notify v2 keeps canonical source identity.
     // Fail-closed: unsafe backing root rejects startup.
     let backing_root: Option<LedgerBackingRoot> = if let Some(ref br_path) = ledger_backing_root {
-        let br = LedgerBackingRoot::setup(
+        let br = managed::setup_backing(
             source_roots.physical_source_root(),
             br_path,
             &mountpoint.canonicalize()?,
@@ -1824,9 +1504,11 @@ async fn cmd_mount(
     info!("loading skills from source directory");
     let mut store = SkillStore::new();
     let mut listing_observer = None;
+    let mut packages = Default::default();
     let config = ParseConfig::default();
-    let errors = if let Some(roots) = &sources {
-        (store, listing_observer) = managed::live::load_sources(&mountpoint, roots, &config)?;
+    let errors = if let Some(file) = &mount_file {
+        (store, packages, listing_observer) =
+            managed::live::load_sources(&mountpoint, file, &config)?;
         Vec::new()
     } else {
         store.load_from_directory(runtime_roots.physical_source_root(), &config)
@@ -1845,6 +1527,24 @@ async fn cmd_mount(
     // loaded views snapshot here would overwrite concurrent operator edits.
 
     let shared_store: SharedSkillStore = Arc::new(parking_lot::RwLock::new(store));
+
+    if in_place
+        && security
+        && parsed_decision_command.is_some()
+        && shared_store.read().iter().any(|(_, entry)| {
+            entry.source_path.parent().is_some_and(|dir| {
+                dir.strip_prefix(runtime_roots.physical_source_root())
+                    .is_ok_and(|relative| relative.components().count() > 1)
+            })
+        })
+    {
+        return Err(
+            "--in-place with --decision-command is unsupported on categorized skill sources: \
+             the flat FUSE view hides <source>/<category>/<skill> from post-mount refresh \
+             subprocesses. Use a separate mountpoint or --activation-mode file --ledger-backing-root"
+                .into(),
+        );
+    }
 
     // D1.3.1 active-mapping bootstrap (read-only).
     //
@@ -1876,17 +1576,22 @@ async fn cmd_mount(
         // `<skill_dir>/.skill-meta/activation.json` for every loaded
         // skill at startup and populates the resolver. Invalid or
         // missing activation files map to hidden (fail-safe).
-        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root().to_path_buf());
-        let skill_names: Vec<String> = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
-            skillfs_fuse::security::enumerate_hermes_skill_ids(&daemon_root)
+        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root())
+            .with_target_root(daemon_root.clone());
+        let (resolver, skill_names) = if skill_layout == Some(skillfs_fuse::SkillLayout::Hermes) {
+            (
+                resolver,
+                skillfs_fuse::security::enumerate_hermes_skill_ids(&daemon_root),
+            )
         } else {
-            shared_store
+            let names = shared_store
                 .read()
                 .list()
                 .iter()
                 .filter(|n| **n != "skill-discover")
                 .map(|s| s.to_string())
-                .collect()
+                .collect();
+            (resolver.with_store(shared_store.clone()), names)
         };
         info!(
             count = skill_names.len(),
@@ -1921,7 +1626,8 @@ async fn cmd_mount(
             .expect("decision_command presence checked above")
             .clone();
         let adapter: Arc<dyn LedgerAdapter> = Arc::new(CliLedgerAdapter::new(cmd.clone()));
-        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root().to_path_buf());
+        let resolver = ActiveSkillResolver::new(runtime_roots.physical_source_root())
+            .with_store(shared_store.clone());
         let skill_names: Vec<String> = shared_store
             .read()
             .list()
@@ -1935,7 +1641,7 @@ async fn cmd_mount(
             "security: resolving active skill mapping via scan -> resolve"
         );
         for name in &skill_names {
-            let skill_dir = runtime_roots.physical_source_root().join(name);
+            let skill_dir = resolver.skill_dir(name);
             if let Err(e) = adapter.scan(&skill_dir) {
                 warn!(
                     skill = %name,
@@ -1945,20 +1651,22 @@ async fn cmd_mount(
                 continue;
             }
             match adapter.resolve(&skill_dir) {
-                Ok(result) => match resolver.set_from_resolve_for_expected(name, &result) {
-                    Ok(target) => {
-                        info!(
+                Ok(result) => {
+                    match resolver.set_from_resolve_for_skill_dir(name, skill_dir, &result) {
+                        Ok(target) => {
+                            info!(
+                                skill = %name,
+                                target = %target.as_label(),
+                                "decision-command resolve installed"
+                            );
+                        }
+                        Err(e) => warn!(
                             skill = %name,
-                            target = %target.as_label(),
-                            "decision-command resolve installed"
-                        );
+                            error = %e,
+                            "could not install resolve target; skill will be hidden (no activation)"
+                        ),
                     }
-                    Err(e) => warn!(
-                        skill = %name,
-                        error = %e,
-                        "could not install resolve target; skill will be hidden (no activation)"
-                    ),
-                },
+                }
                 Err(e) => warn!(
                     skill = %name,
                     error = %e,
@@ -2128,13 +1836,6 @@ async fn cmd_mount(
     } else {
         None
     };
-
-    // Merge trusted-writer-exe: CLI flag overrides config file.
-    let trusted_writer_exe = trusted_writer_exe.or_else(|| {
-        file_config
-            .as_ref()
-            .and_then(|c| c.trusted_writer_exe().map(PathBuf::from))
-    });
 
     // Trusted writer gate construction.
     let trusted_writer_config: Option<TrustedWriterConfig> =
@@ -2314,6 +2015,7 @@ async fn cmd_mount(
 
     // Mount options
     let options = MountOptions {
+        packages: Arc::new(packages),
         allow_other,
         read_only,
         foreground,
@@ -2354,6 +2056,14 @@ async fn cmd_mount(
             }
         }
         eprintln!();
+    } else if options.packages.iter().next().is_some() {
+        eprintln!(
+            "Experimental read-only plugin view: {:?}",
+            mountpoint.join("plugins")
+        );
+        eprintln!(
+            "SkillFS does not start MCP servers. Direct host edits remain outside the mount."
+        );
     } else {
         // Non-in-place / "compatibility" mount. SkillFS still serves the
         // virtual skill view at '{mountpoint}/skills/...', but the physical
@@ -2407,7 +2117,6 @@ async fn cmd_mount(
 
     // Capture the mountpoint for signal-triggered cleanup.
     let mountpoint_for_signal = mountpoint.clone();
-    let pid_file_for_signal = pid_file.clone();
 
     // Package W1 source drift observer wiring. Best-effort and visibility-only.
     //
@@ -2611,7 +2320,11 @@ async fn cmd_mount(
             resolver: active_resolver.clone(),
             protocol_event_writer: Some(protocol_event_writer.clone()),
         };
-        let handle = match server.with_context(ctx).start() {
+        let handle = match server
+            .with_context(ctx)
+            .with_packages(options.packages.clone())
+            .start()
+        {
             Ok(handle) => handle,
             Err(e) => {
                 return Err(abort_after_pid_file(
@@ -2646,7 +2359,14 @@ async fn cmd_mount(
         // Load ViewsConfig once; derive all metrics from a single canonical set.
         let store_guard = shared_store.read();
         let total_skills = store_guard.len() as u64;
-        let views_config = ViewsConfig::load(runtime_roots.physical_source_root());
+        let views_config = if mount_file
+            .as_ref()
+            .is_some_and(|file| file.sources.is_empty())
+        {
+            None
+        } else {
+            ViewsConfig::load(runtime_roots.physical_source_root())
+        };
 
         // Build the canonical "real existing default-view skills" set.
         // Deduplicates and filters out stale/typo names not in the store.
@@ -2757,6 +2477,7 @@ async fn cmd_mount(
             options,
             in_place,
             MountConfig {
+                managed_fsname: managed::worker_fsname(),
                 event_sink: audit_sink,
                 policy: None,
                 active_resolver,
@@ -2867,6 +2588,9 @@ async fn cmd_mount(
     /// mount would stay live, and the blocking FUSE task would keep the
     /// process from exiting after the handler returns.
     fn trigger_unmount(mountpoint: &std::path::Path) {
+        if !managed::worker_may_unmount(mountpoint) {
+            return;
+        }
         let output = std::process::Command::new("fusermount3")
             .arg("-u")
             .arg(mountpoint.as_os_str())
@@ -2876,54 +2600,22 @@ async fn cmd_mount(
         }
     }
 
-    let result = tokio::select! {
-        res = &mut mount_task => {
-            match res {
-                Ok(inner) => inner,
-                Err(e) => Err(FuseErr::MountFailed(e.to_string())),
-            }
-        }
-        _ = signal::ctrl_c() => {
-            info!("received Ctrl+C, unmounting");
-            trigger_unmount(&mountpoint_for_signal);
-            // Clean exit: stop heartbeats and emit the final runtime metric.
-            heartbeat_handle.abort();
-            runtime_metrics.emit_mount_end();
-            // Flush session stats before exit.
-            flush_session_stats(&stats_for_flush, &session_id_for_flush, &agent_name_for_flush);
-            if let Some(h) = drift_handle {
-                h.shutdown().await;
-            }
-            if let Some(h) = control_socket_handle {
-                h.shutdown();
-            }
-            cleanup_pid_file(&pid_file_for_signal);
-            mount_task.await??;
-            return Ok(());
-        }
+    let joined = tokio::select! {
+        res = &mut mount_task => res,
         _ = async {
             let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())
                 .expect("failed to register SIGTERM handler");
-            term.recv().await
+            tokio::select! {
+                _ = signal::ctrl_c() => info!("received Ctrl+C, unmounting"),
+                _ = term.recv() => info!("received SIGTERM, unmounting"),
+            }
         } => {
-            info!("received SIGTERM, unmounting");
             trigger_unmount(&mountpoint_for_signal);
-            // Clean exit: stop heartbeats and emit the final runtime metric.
-            heartbeat_handle.abort();
-            runtime_metrics.emit_mount_end();
-            // Flush session stats before exit.
-            flush_session_stats(&stats_for_flush, &session_id_for_flush, &agent_name_for_flush);
-            if let Some(h) = drift_handle {
-                h.shutdown().await;
-            }
-            if let Some(h) = control_socket_handle {
-                h.shutdown();
-            }
-            cleanup_pid_file(&pid_file_for_signal);
-            mount_task.await??;
-            return Ok(());
+            // A busy mount still serves requests and needs its control plane.
+            mount_task.await
         }
     };
+    let result = joined.unwrap_or_else(|error| Err(FuseErr::MountFailed(error.to_string())));
 
     // Mount exited on its own (FUSE event loop returned). Stop heartbeats.
     heartbeat_handle.abort();
@@ -2941,6 +2633,7 @@ async fn cmd_mount(
     }
 
     cleanup_pid_file(&pid_file);
+    managed::release_worker_backing(backing_root.as_ref()).await;
 
     match result {
         Ok(()) => {
@@ -3112,10 +2805,33 @@ async fn cmd_classify(
         .into());
     }
 
-    // Generate a fresh config: first N skills in "major" (default), rest in "other".
-    let n = primary_count.min(all_names.len());
-    let primary: Vec<String> = all_names[..n].to_vec();
-    let secondary: Vec<String> = all_names[n..].to_vec();
+    // Assign parse errors explicitly to "other": mounts include unassigned
+    // skills in the effective default view.
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    let mut parse_errors = Vec::new();
+    for name in all_names {
+        if store
+            .get(&name)
+            .is_some_and(|skill| skill.parse_status.is_error())
+        {
+            parse_errors.push(escape_ctl_stderr(&name));
+            secondary.push(name);
+        } else if primary.len() < primary_count {
+            primary.push(name);
+        } else {
+            secondary.push(name);
+        }
+    }
+    if !parse_errors.is_empty() {
+        eprintln!(
+            "warning: {} skill(s) with parse errors classified into secondary view 'other':",
+            parse_errors.len()
+        );
+        for name in parse_errors {
+            eprintln!("  - {name}");
+        }
+    }
 
     let cfg = ViewsConfig {
         views: vec![
@@ -3373,6 +3089,8 @@ async fn cmd_validate(
             }
         }
     }
+
+    debug!(total, success, degraded, failed, "validation finished");
 
     (Ok(()), failed > 0)
 }
@@ -3833,32 +3551,15 @@ mod tests {
             source,
             None,
             base.join("mountpoint"),
-            false,
-            false,
-            None,
-            false,
-            Some(pid_file),
-            None,
-            1024,
-            false,
-            None,
-            true,
-            None,
-            None,
-            None,
-            None,
-            Some("file".into()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(socket_path),
-            Some(std::env::current_exe().expect("test binary")),
-            None,
-            None,
-            None,
-            None,
+            Mount {
+                pid_file: Some(pid_file),
+                audit_queue_capacity: 1024,
+                security: true,
+                activation_mode: Some("file".into()),
+                control_socket: Some(socket_path),
+                trusted_peer_exe: Some(std::env::current_exe().expect("test binary")),
+                ..Mount::default()
+            },
         )
         .await
     }

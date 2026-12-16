@@ -35,6 +35,17 @@ class Query:
 class Contracts(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.transport = object.__new__(ManagedTransport)
+        self.transport.bridge = SimpleNamespace(approvals=None)
+
+    async def test_approvals_require_the_installed_sdk_hooks(self):
+        self.transport.bridge.approvals = object()
+        for settings in ({"disableAllHooks": True}, {"allowManagedHooksOnly": True},
+                         {"hooks": {"PreToolUse": ["native hook"]}}):
+            with self.subTest(settings=settings), self.assertRaisesRegex(
+                RuntimeError, "approvals require the installed SDK hooks"
+            ):
+                await self.transport.model_environment(Query([{"effective": settings}]))
+        self.assertEqual(await self.transport.model_environment(Query([{"effective": {}}])), {})
 
     async def test_effective_native_environment_is_snapshotted(self):
         environment = {"ANTHROPIC_BASE_URL": "https://fixture.invalid", "BUSINESS": "retained"}

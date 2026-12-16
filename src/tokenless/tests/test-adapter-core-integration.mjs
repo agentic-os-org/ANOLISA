@@ -14,6 +14,7 @@ symlinkSync(resolve("target/debug/tokenless"), join(sandbox, "bin/tokenless"));
 process.env.PATH = `${join(sandbox, "bin")}:${process.env.PATH}`;
 process.env.TOKENLESS_DATA_DIR = join(sandbox, "state");
 process.env.TOKENLESS_COMPRESSION_ENABLED = "1";
+process.env.TOKENLESS_EXCLUDE_COMMANDS = "[]";
 process.env.TOKENLESS_HTML_EXTRACTION_ENABLED = "1";
 delete process.env.TOKENLESS_DIFF_COMPRESSION_ENABLED;
 process.env.TOKENLESS_STATS_ENABLED = "0";
@@ -220,4 +221,122 @@ test("DSH executes the actual RTK suggestion without modifying audited arguments
     retry, { content: [{ type: "text", text: output }], value: { exit_code: 0 } },
     async () => accepted,
   ), accepted, "RTK output must bypass repeated compression");
+});
+
+const FAILING_CARGO_BUILD_LOG = "$ cargo build\n"
+  + Array.from(
+    { length: 30 },
+    (_, idx) => `   Compiling package-${String(idx).padStart(3, "0")} v0.1.${idx} (/workspace/crates/pkg-${String(idx).padStart(3, "0")})\n`,
+  ).join("")
+  + "error[E0308]: mismatched types\n"
+  + "error: could not compile `pkg-029` (lib) due to 1 previous error\n";
+
+test("OpenClaw compresses failing build logs and restores exact output", async () => {
+  const context = { sessionId: "fail-build-conversation", sessionKey: "agent:fail-build" };
+  const retrieve = factory(context);
+  const details = { exitCode: 1 };
+  const compressed = middleware({
+    toolName: "exec",
+    toolCallId: "fail-build-call",
+    args: { command: "cargo build" },
+    isError: true,
+    result: { content: [{ type: "text", text: FAILING_CARGO_BUILD_LOG }], details },
+  }, context);
+  assert.ok(compressed, "failing cargo build with exitCode 1 should compress");
+  assert.equal(compressed.result.content.length, 1);
+  assert.deepEqual(compressed.result.details, details);
+  const view = compressed.result.content[0].text;
+  assert.ok(view.length < FAILING_CARGO_BUILD_LOG.length);
+  assert.ok(view.includes("error[E0308]: mismatched types"));
+  assert.ok(view.includes("could not compile"));
+  const hash = view.match(/hash_or_marker=([a-f0-9]{24})/)?.[1];
+  assert.ok(hash, "Core should emit a static-tool recovery hash for the failing build log");
+  const recovered = (await retrieve.execute("restore-fail-build", { hash_or_marker: hash })).content[0].text;
+  assert.ok(recovered.includes("Compiling package-010"));
+  assert.equal(
+    view.replace(/^\d+ compilation progress lines omitted\.[^\n]*\n/m, () => recovered),
+    FAILING_CARGO_BUILD_LOG,
+  );
+
+  // Reuse the same compressible log with exitCode 127 so this specifically
+  // exercises the hard-exit passthrough guard rather than plain-text passthrough.
+  assert.equal(middleware({
+    toolName: "exec",
+    toolCallId: "hard-exit-call",
+    args: { command: "cargo build" },
+    isError: true,
+    result: {
+      content: [{ type: "text", text: FAILING_CARGO_BUILD_LOG }],
+      details: { exitCode: 127 },
+    },
+  }, context), undefined);
+});
+
+test("DSH compresses replaceable failing build logs and restores exact output", async () => {
+  const { apply } = await import("../adapters/tokenless/dsh/dist/index.js");
+  const handlers = new Map();
+  apply({
+    shellEnv: { register() {} },
+    on(name, callback) { handlers.set(name, callback); },
+  });
+  const postExecute = handlers.get("tools/post-execute");
+  const workspace = join(sandbox, "dsh-fail-workspace");
+  mkdirSync(workspace);
+  const exec = {
+    name: "bash",
+    callId: "dsh-fail-build",
+    agent: { id: "dsh-fail-session", session: { header: { cwd: workspace } } },
+    arguments: { command: "cargo build" },
+  };
+  const accepted = { kind: "accept" };
+  const compressed = await postExecute(
+    exec,
+    {
+      isError: false,
+      content: [{ type: "text", text: FAILING_CARGO_BUILD_LOG }],
+      value: {
+        kind: "foreground",
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        stdout: { text: FAILING_CARGO_BUILD_LOG, truncated: false },
+        stderr: { text: "", truncated: false },
+      },
+    },
+    async () => accepted,
+  );
+  assert.equal(compressed.kind, "accept");
+  assert.equal(compressed.additionalContexts, undefined);
+  assert.equal(compressed.content.length, 1);
+  const view = compressed.content[0].text;
+  assert.ok(view.length < FAILING_CARGO_BUILD_LOG.length);
+  assert.ok(view.includes("error[E0308]: mismatched types"));
+  assert.ok(view.includes("could not compile"));
+  const hash = view.match(/tokenless retrieve ([a-f0-9]{24})/)?.[1];
+  assert.ok(hash, "Core should emit a shell recovery command for the failing build log");
+  const recovered = execFileSync("tokenless", ["retrieve", hash], { encoding: "utf8" });
+  assert.ok(recovered.includes("Compiling package-010"));
+  assert.equal(
+    view.replace(/^\d+ compilation progress lines omitted\.[^\n]*\n/m, () => recovered),
+    FAILING_CARGO_BUILD_LOG,
+  );
+
+  // Reuse the same compressible log with exitCode 127 to verify the hard-exit guard.
+  const passthrough = await postExecute(
+    { ...exec, callId: "dsh-hard-exit", arguments: { command: "cargo build" } },
+    {
+      isError: false,
+      content: [{ type: "text", text: FAILING_CARGO_BUILD_LOG }],
+      value: {
+        kind: "foreground",
+        exitCode: 127,
+        signal: null,
+        timedOut: false,
+        stdout: { text: FAILING_CARGO_BUILD_LOG, truncated: false },
+        stderr: { text: "", truncated: false },
+      },
+    },
+    async () => accepted,
+  );
+  assert.strictEqual(passthrough, accepted);
 });

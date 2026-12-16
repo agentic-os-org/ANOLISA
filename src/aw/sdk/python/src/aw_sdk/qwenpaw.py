@@ -4,7 +4,7 @@ from importlib import import_module
 from types import ModuleType
 from typing import Any
 
-__all__ = ["AfterOnlyPlugin", "QwenPawPlugin", "prepare_runtime"]
+__all__ = ["AfterOnlyPlugin", "QwenPawApprovalPlugin", "QwenPawPlugin", "prepare_runtime"]
 
 
 def _load_optional() -> ModuleType:
@@ -27,6 +27,6 @@ def prepare_runtime() -> bool:
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("AfterOnlyPlugin", "QwenPawPlugin"):
+    if name in ("AfterOnlyPlugin", "QwenPawApprovalPlugin", "QwenPawPlugin"):
         return getattr(_load_optional(), name)
     raise AttributeError(name)

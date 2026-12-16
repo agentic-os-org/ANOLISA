@@ -20,6 +20,11 @@ class AgentName(StrEnum):
     QWENCODE = "qwencode"
 
 
+# Qwen Code hooks self-report the product name with a hyphen; telemetry uses
+# the canonical allowlist value. Alias only this known product name.
+_AGENT_NAME_ALIASES = {"qwen-code": AgentName.QWENCODE}
+
+
 def now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format."""
     return datetime.now(timezone.utc).isoformat()
@@ -72,8 +77,10 @@ def agent_name_value(value: Any) -> str:
     """Return an approved agent product name or an empty string."""
     if not isinstance(value, str):
         return ""
+    normalized = value.strip()
+    normalized = _AGENT_NAME_ALIASES.get(normalized, normalized)
     try:
-        return AgentName(value.strip()).value
+        return AgentName(normalized).value
     except ValueError:
         return ""
 

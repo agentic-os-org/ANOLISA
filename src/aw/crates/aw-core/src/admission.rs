@@ -1,4 +1,4 @@
-//! Pure Hook policy admission over one exact configuration snapshot.
+//! Hook policy admission over one configuration and its pinned profile files.
 //!
 //! This module owns the event, effect, selector and failure-action admission
 //! rules, and binds their output to the parsed configuration, target, Adapter
@@ -87,6 +87,8 @@ impl AdapterCapabilities {
 /// binding, budgets, process ownership and adoption remain Host concerns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedStep {
+    /// Explicit lifecycle assurance, absent on legacy steps.
+    pub assurance: Option<String>,
     /// Whether this step adopts execution arguments after native permission checks.
     pub post_permission: bool,
     /// The event that selects this step.
@@ -132,7 +134,7 @@ pub enum StepExecution {
         /// Optional configured explanation for a match.
         reason_code: Option<String>,
     },
-    /// Validate requests and candidate effects with aw-provider/v1alpha1.
+    /// Validate requests and candidate effects with aw-provider/v1alpha2.
     Provider {
         /// Operation declared by the Provider.
         operation: String,
@@ -198,14 +200,20 @@ impl AdmissionEngine {
         target: &str,
         capabilities: AdapterCapabilities,
     ) -> Result<PolicyCandidate, AdmissionError> {
+        self.load(bytes, target)?.preflight(capabilities)
+    }
+
+    /// Freeze the inputs before selecting Adapter evidence from the configured profiles.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, targets or profile assets.
+    pub fn load(&self, bytes: &[u8], target: &str) -> Result<AdmissionInput, AdmissionError> {
         let config = self.validator.parse(bytes)?;
-        let requirements = preflight(&config, target, &capabilities)?;
-        Ok(PolicyCandidate {
+        Ok(AdmissionInput {
+            profiles: crate::instrumentation::Profiles::load(&config, target)?,
             config,
             revision: format!("{:x}", Sha256::digest(bytes)),
             target: target.to_owned(),
-            capabilities,
-            requirements,
         })
     }
 
@@ -223,47 +231,92 @@ impl AdmissionEngine {
         providers: &BTreeMap<String, ProviderEvidence>,
     ) -> Result<AdmittedPolicy, AdmissionError> {
         let PolicyCandidate {
-            config,
-            revision,
-            target,
+            input,
             capabilities,
             requirements,
         } = candidate;
-        rules::admit_requirements(&config, &requirements, &capabilities.adapter, providers)?;
+        let AdmissionInput {
+            config,
+            revision,
+            target,
+            ..
+        } = input;
+        let steps =
+            rules::admit_requirements(&config, requirements, &capabilities.adapter, providers)?;
         Ok(AdmittedPolicy {
             config,
             revision,
             target,
             capabilities,
             providers: providers.clone(),
-            steps: requirements,
+            steps,
+        })
+    }
+}
+
+/// A configuration and its target's pinned files, scoped to one admission.
+pub struct AdmissionInput {
+    profiles: crate::instrumentation::Profiles,
+    config: Configuration,
+    revision: String,
+    target: String,
+}
+
+impl AdmissionInput {
+    /// The configuration used to select the target.
+    pub fn configuration(&self) -> &Configuration {
+        &self.config
+    }
+
+    /// The exact files used to derive the capability ceiling.
+    pub fn profiles(&self) -> &crate::instrumentation::Profiles {
+        &self.profiles
+    }
+
+    /// Check Adapter evidence against this snapshot without reopening its files.
+    ///
+    /// # Errors
+    /// Rejects unsupported policy or incompatible Adapter evidence.
+    pub fn preflight(
+        self,
+        capabilities: AdapterCapabilities,
+    ) -> Result<PolicyCandidate, AdmissionError> {
+        let requirements =
+            rules::preflight_profiles(&self.config, &self.target, &capabilities, &self.profiles)?;
+        Ok(PolicyCandidate {
+            input: self,
+            capabilities,
+            requirements,
         })
     }
 }
 
 /// Statically checked policy awaiting Provider evidence for one configuration snapshot.
 pub struct PolicyCandidate {
-    config: Configuration,
-    revision: String,
-    target: String,
+    input: AdmissionInput,
     capabilities: AdapterCapabilities,
     requirements: Vec<AdmittedStep>,
 }
 
 impl PolicyCandidate {
+    /// Verified documents for the SDK bootstrap matching this candidate.
+    pub fn profiles(&self) -> &crate::instrumentation::Profiles {
+        self.input.profiles()
+    }
+
     /// The validated configuration parsed from the revision bytes.
     pub fn configuration(&self) -> &Configuration {
-        &self.config
+        self.input.configuration()
     }
 
     /// Lowercase hexadecimal SHA-256 of the exact configuration bytes.
     pub fn revision(&self) -> &str {
-        &self.revision
+        &self.input.revision
     }
 
     /// The configured Agent target that was checked.
     pub fn target(&self) -> &str {
-        &self.target
+        &self.input.target
     }
 
     /// Trusted Adapter evidence supplied by the caller.
@@ -326,8 +379,8 @@ impl fmt::Debug for PolicyCandidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Configuration may contain Provider-private values; omit it.
         f.debug_struct("PolicyCandidate")
-            .field("revision", &self.revision)
-            .field("target", &self.target)
+            .field("revision", &self.revision())
+            .field("target", &self.target())
             .field("capabilities", &self.capabilities)
             .field("requirements", &self.requirements)
             .finish_non_exhaustive()

@@ -84,32 +84,104 @@ impl GenAISqliteStore {
             .conn
             .lock()
             .map_err(|error| format!("GenAI cache diagnosis mutex poisoned: {error}"))?;
-        let mut stmt = conn.prepare(concat!(
-            "SELECT id, call_id, trace_id, session_id, conversation_id,
+        // Read-only callers (`agentsight cache`) open `genai.db` without running
+        // DDL migrations. Probe `genai_events` once per window so pre-v6/v9/v10
+        // databases (lacking `call_kind`, `first_output_timestamp_ns`, or
+        // `input_tokens_includes_cache`) still query cleanly, while modern
+        // databases exclude auxiliary calls (`recap`, `analyzer`, `web_search`).
+        let cols: std::collections::HashSet<String> = {
+            let mut pragma = conn.prepare("PRAGMA table_info(genai_events)")?;
+            pragma
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect()
+        };
+        let has_col = |name: &str| cols.contains(name);
+        let trace_id_expr = if has_col("trace_id") {
+            "trace_id"
+        } else {
+            "NULL"
+        };
+        let conversation_id_expr = if has_col("conversation_id") {
+            "conversation_id"
+        } else {
+            "NULL"
+        };
+        let start_ts_expr = if has_col("start_timestamp_ns") {
+            "start_timestamp_ns"
+        } else {
+            "timestamp_ns"
+        };
+        let end_ts_expr = if has_col("end_timestamp_ns") {
+            "end_timestamp_ns".to_string()
+        } else if has_col("duration_ns") {
+            format!("CASE WHEN duration_ns IS NOT NULL THEN {start_ts_expr} + duration_ns END")
+        } else {
+            "NULL".to_string()
+        };
+        let first_output_expr = if has_col("first_output_timestamp_ns") {
+            "first_output_timestamp_ns"
+        } else {
+            "NULL"
+        };
+        let cache_read_expr = if has_col("cache_read_tokens") {
+            "cache_read_tokens"
+        } else {
+            "NULL"
+        };
+        let cache_creation_expr = if has_col("cache_creation_tokens") {
+            "cache_creation_tokens"
+        } else {
+            "NULL"
+        };
+        let billed_input_expr = if has_col("input_tokens_includes_cache") {
+            billed_input_col!()
+        } else if has_col("cache_read_tokens") && has_col("cache_creation_tokens") {
+            "COALESCE(input_tokens, 0) + CASE WHEN lower(COALESCE(provider, '')) = 'anthropic' \
+             THEN COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0) ELSE 0 END"
+        } else {
+            "COALESCE(input_tokens, 0)"
+        };
+        let failed_expr = if has_col("interruption_type") {
+            "COALESCE(status_code, 0) >= 400 OR interruption_type IS NOT NULL"
+        } else {
+            "COALESCE(status_code, 0) >= 400"
+        };
+        let status_filter = if has_col("status") {
+            " AND status = 'complete'"
+        } else {
+            ""
+        };
+        let call_kind_filter = if has_col("call_kind") {
+            " AND (call_kind = 'main' OR call_kind IS NULL)"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id, call_id, {trace_id_expr}, session_id, {conversation_id_expr},
                     COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')),
-                    provider, model, start_timestamp_ns, end_timestamp_ns,
-                    first_output_timestamp_ns,
-                    CASE WHEN (",
-            billed_input_col!(),
-            ") > 0 THEN (",
-            billed_input_col!(),
-            ") END,
-                    cache_read_tokens, cache_creation_tokens, output_tokens,
-                    COALESCE(status_code, 0) >= 400 OR interruption_type IS NOT NULL,
+                    provider, model, {start_ts_expr}, {end_ts_expr},
+                    {first_output_expr},
+                    CASE WHEN ({billed_input_expr}) > 0 THEN ({billed_input_expr}) END,
+                    {cache_read_expr}, {cache_creation_expr}, output_tokens,
+                    {failed_expr},
                     system_instructions,
                     CASE WHEN json_valid(event_json)
                          THEN json_extract(event_json, '$.LLMCall.request.tools') END,
                     CASE WHEN json_valid(event_json)
                          THEN json_array_length(event_json, '$.LLMCall.request.messages') END
              FROM genai_events
-             WHERE event_type = 'llm_call' AND status = 'complete'
-               AND start_timestamp_ns BETWEEN ?1 AND ?2
+             WHERE event_type = 'llm_call'{status_filter}{call_kind_filter}
+               AND {start_ts_expr} BETWEEN ?1 AND ?2
                AND (?3 IS NULL
                     OR COALESCE(NULLIF(TRIM(agent_name), ''), NULLIF(TRIM(process_name), '')) COLLATE NOCASE = ?3 COLLATE NOCASE)
                AND (?4 IS NULL OR session_id = ?4)
-             ORDER BY start_timestamp_ns DESC, id DESC
+             ORDER BY {start_ts_expr} DESC, id DESC
              LIMIT ?5"
-        ))?;
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let limit = i64::try_from(CACHE_DIAGNOSIS_MAX_ROWS)?.saturating_add(1);
         let rows = stmt.query_map(
             params![start_ns, end_ns, agent_name, session_id, limit],

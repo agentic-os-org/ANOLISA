@@ -4,7 +4,8 @@
 use asc_daemon_protocol::intent::{INTENT_RESULT_BYTES, IntentProposeResult};
 use asc_intent::{
     Artifact, CANDIDATE_VERSION, COVERAGE_NOTE, DRAFT_VERSION, HUMAN_GATE_NOTE, LAUNCH_VIEW_NOTE,
-    PROMPT_VERSION, RUNTIME_VIEW_NOTE, prepare_task_policy, validate_policy_response,
+    PROMPT_VERSION, RUNTIME_VIEW_NOTE, prepare_task_candidate_with_source,
+    validate_policy_response,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -13,7 +14,12 @@ use std::io::{self, IsTerminal as _, Write as _};
 
 use super::{Format, IntentFailure};
 
-pub(super) fn validate(value: &Value, task: &str, ttl: u32) -> Result<(), IntentFailure> {
+pub(super) fn validate(
+    value: &Value,
+    task: &str,
+    ttl: u32,
+    agent_type: Option<&str>,
+) -> Result<(), IntentFailure> {
     let bad = || IntentFailure::Response;
     if serde_json::to_vec(value).map_err(|_| bad())?.len() > INTENT_RESULT_BYTES
         || value["format_version"] != CANDIDATE_VERSION
@@ -63,7 +69,9 @@ pub(super) fn validate(value: &Value, task: &str, ttl: u32) -> Result<(), Intent
         serde_json::from_value(value["artifact"].clone()).map_err(|_| bad())?;
     // A digest is not a signature; only rebuilding the artifact reveals model output that was
     // swapped after its hash was recomputed.
-    let expected = prepare_task_policy(string(&value["draft"], "policy")?).map_err(|_| bad())?;
+    let expected =
+        prepare_task_candidate_with_source(string(&value["draft"], "policy")?, agent_type, task)
+            .map_err(|_| bad())?;
     if artifact.language != expected.language
         || artifact.text != expected.text
         || artifact.schema_sha256 != expected.schema_sha256
@@ -82,7 +90,7 @@ fn fields_exact(value: &Value, names: &[&str]) -> bool {
     })
 }
 
-fn cedar_text(candidate: &Value) -> Result<&str, IntentFailure> {
+pub(super) fn cedar_text(candidate: &Value) -> Result<&str, IntentFailure> {
     if candidate["artifact"]["language"] != "cedar" {
         return Err(IntentFailure::Response);
     }
@@ -103,6 +111,7 @@ pub(super) fn render(
     result: &IntentProposeResult,
     task: &str,
     format: Format,
+    combined_cedar: Option<&str>,
 ) -> Result<(), IntentFailure> {
     let mut out = io::stdout().lock();
     match (format, result) {
@@ -116,6 +125,16 @@ pub(super) fn render(
                 "// CANDIDATE: not approved; not effective.\n// unresolved: {}",
                 terminal_json(&candidate["draft"]["unresolved"])?
             )?;
+            let policy = combined_cedar.unwrap_or(cedar_text(candidate)?);
+            if !policy.is_empty() {
+                // Cedar comments may carry terminal control sequences. Files keep the artifact
+                // byte-for-byte, and a terminal receives the escaped display.
+                write!(out, "\n{}", display(policy, out.is_terminal()))?;
+                if !policy.ends_with('\n') {
+                    writeln!(out)?;
+                }
+                writeln!(out)?;
+            }
             // The export is fed to `policy create` as is, so a revision that would authorize no
             // launch says so in the file instead of only in the JSON notes, and so does who can
             // carry each requirement.
@@ -136,14 +155,6 @@ pub(super) fn render(
                     write_note(&mut out, "// ", note)?;
                 }
             }
-            // Cedar comments may carry ESC/OSC sequences that the parser ignores but a terminal
-            // executes, including clipboard writes. Only a display surface is escaped; pipes and
-            // files keep the export byte-for-byte.
-            writeln!(
-                out,
-                "{}",
-                display(cedar_text(candidate)?, out.is_terminal())
-            )?;
         }
         (Format::Cedar, _) => writeln!(
             io::stderr(),
@@ -399,15 +410,18 @@ mod tests {
 
     #[test]
     fn tampered_artifact_hash_and_versions_are_rejected() {
-        let policy = "permit(principal, action == SecCore::Action::\"file.read\", resource is SecCore::File) when { resource.path == \"/work/report.csv\" };";
-        let artifact = prepare_task_policy(policy).unwrap();
+        let policy = "@id(\"L1\") permit(principal, action == SecCore::Action::\"file.read\", resource is SecCore::File) when { resource.path == \"/work/report.csv\" };";
+        let artifact = prepare_task_candidate_with_source(policy, Some("cosh"), "task").unwrap();
+        assert!(artifact.text.contains("// Task line 1: task\n@id(\"1\")"));
         let mut candidate = json!({"format_version":CANDIDATE_VERSION, "status":"CANDIDATE", "authorization_required":true,
             "draft":{"format_version":DRAFT_VERSION, "status":"DRAFT", "prompt_version":PROMPT_VERSION,
                 "source":{"source_id":"source", "kind":"task_text", "sha256":digest(b"task"), "byte_length":4},
                 "policy":policy, "unresolved":[]},
             "created_at":1, "expires_at":31, "task_id":"task", "artifact":artifact, "notes":["pending"]});
         candidate["candidate_hash"] = json!(hash(&candidate).unwrap());
-        assert!(validate(&candidate, "task", 30).is_ok());
+        assert!(validate(&candidate, "task", 30, Some("cosh")).is_ok());
+        assert!(validate(&candidate, "task", 30, None).is_err());
+        assert!(validate(&candidate, "task", 30, Some("other")).is_err());
         for (field, value) in [
             ("format_version", json!("asc.intent.candidate.v2")),
             ("notes", json!([])),
@@ -421,13 +435,13 @@ mod tests {
             bad[field] = value;
             bad.as_object_mut().unwrap().remove("candidate_hash");
             bad["candidate_hash"] = json!(hash(&bad).unwrap());
-            assert!(validate(&bad, "task", 30).is_err(), "{field}");
+            assert!(validate(&bad, "task", 30, Some("cosh")).is_err(), "{field}");
         }
         // Recomputing the hash does not help: the client rebuilds the artifact from draft.policy.
         let mut swapped = candidate.clone();
         swapped["artifact"]["text"] = json!("tampered");
         swapped.as_object_mut().unwrap().remove("candidate_hash");
         swapped["candidate_hash"] = json!(hash(&swapped).unwrap());
-        assert!(validate(&swapped, "task", 30).is_err());
+        assert!(validate(&swapped, "task", 30, Some("cosh")).is_err());
     }
 }

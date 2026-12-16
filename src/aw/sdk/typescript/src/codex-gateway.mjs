@@ -11,7 +11,8 @@ const reviewedEvents = ["user_prompt_submit", "pre_tool_use", "post_tool_use"];
  */
 export function reviewedHookTrust(home, pins) {
   if (!isAbsolute(home)) throw new Error("Codex home must be absolute");
-  return reviewedEvents.map(event => {
+  const lifecycle = ["session_start", "stop"].filter(event => Object.hasOwn(pins, event));
+  return [...reviewedEvents, ...lifecycle].map(event => {
     const pin = pins[event];
     if (typeof pin !== "string" || !/^sha256:[a-f0-9]{64}$/.test(pin))
       throw new Error(`Missing reviewed Codex Hook hash for ${event}`);
@@ -51,34 +52,71 @@ export function gatewayArgs(port, options) {
 
 const nonResults = new Set(["message", "reasoning", "function_call", "custom_tool_call"]);
 
+// Codex normalizes MCP images to inline PNG, JPEG or WebP before model egress.
+function isInlineImage(url) {
+  if (typeof url !== "string") return false;
+  const prefix = /^data:image\/(png|jpeg|webp);base64,/.exec(url);
+  if (!prefix) return false;
+  const data = url.slice(prefix[0].length);
+  const bytes = Buffer.from(data, "base64");
+  // Node's decoder also accepts whitespace, missing padding and non-base64 input.
+  if (bytes.toString("base64") !== data) return false;
+  switch (prefix[1]) {
+    case "png": return bytes.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
+    case "jpeg": return bytes.subarray(0, 3).toString("hex") === "ffd8ff";
+    case "webp": return bytes.toString("latin1", 0, 4) === "RIFF"
+      && bytes.toString("latin1", 8, 12) === "WEBP";
+  }
+}
+
 /**
- * Call the gateway's downstream sender only after every ordinary tool result in
- * this request passed the application's live credential scrubber. Both protocol
- * conversion and retries must consume the supplied payload. Counts are safe to log.
+ * Forward only after checking all tool results. Each string result and each
+ * input_text block counts as one scan. Inline images require explicit opt-in.
+ * Protocol conversion and retries must consume the supplied payload.
  */
-export function forwardCodexResponses(request, redactText, forward) {
+export function forwardCodexResponses(request, redactText, forward, { allowImageOutput = false } = {}) {
   if (!Array.isArray(request?.input) || request.previous_response_id != null
       || request.conversation != null || typeof redactText !== "function")
     throw new Error("Codex credential gate requires explicit Responses input");
 
   let scanned = 0;
   let changed = 0;
-  const input = request.input.map(item => {
-    if (nonResults.has(item?.type)) return item;
-    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type)
-        || typeof item.output !== "string"
-        || Object.keys(item).some(key => !["type", "id", "call_id", "output", "status"].includes(key)))
-      throw new Error("Unsupported Codex tool result at credential gate");
+  function scrub(text) {
     let output;
     try {
-      output = redactText(item.output);
+      output = redactText(text);
     } catch {
       throw new Error("Codex credential scrubber unavailable");
     }
     if (typeof output !== "string") throw new Error("Invalid Codex credential scrubber reply");
     scanned++;
-    if (output !== item.output) changed++;
-    return { ...item, output };
+    if (output !== text) changed++;
+    return output;
+  }
+
+  function checkPart(part) {
+    if (part?.type === "input_text" && typeof part.text === "string"
+        && Object.keys(part).every(key => ["type", "text"].includes(key)))
+      return { type: part.type, text: scrub(part.text) };
+    if (part?.type === "input_image" && allowImageOutput === true
+        && Object.keys(part).every(key => ["type", "image_url", "detail"].includes(key))
+        && (!Object.hasOwn(part, "detail") || ["auto", "low", "high", "original"].includes(part.detail))
+        && isInlineImage(part.image_url))
+      return { ...part };
+    throw new Error("Unsupported Codex tool result at credential gate");
+  }
+
+  const input = Array.from(request.input, item => {
+    if (nonResults.has(item?.type)) return item;
+    if (!["function_call_output", "custom_tool_call_output"].includes(item?.type)
+        || Object.keys(item).some(key => !["type", "id", "call_id", "output", "status"].includes(key))
+        || ["id", "call_id"].some(key => Object.hasOwn(item, key) && typeof item[key] !== "string")
+        || (Object.hasOwn(item, "status") && !["in_progress", "completed", "incomplete"].includes(item.status)))
+      throw new Error("Unsupported Codex tool result at credential gate");
+    if (typeof item.output === "string") return { ...item, output: scrub(item.output) };
+    if (Array.isArray(item.output) && item.output.length)
+      return { ...item, output: Array.from(item.output, checkPart) };
+    throw new Error("Unsupported Codex tool result at credential gate");
   });
   return forward({ ...request, input }, { scanned, changed });
 }

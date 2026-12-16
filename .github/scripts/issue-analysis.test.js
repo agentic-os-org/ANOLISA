@@ -36,7 +36,7 @@ test('selects exactly one public component label and rejects ambiguous scopes', 
   assert.equal(analysis.componentForIssue({ labels: ['component:osbase'] }).reason, 'unsupported_component');
 });
 
-test('stages a non-Rust component without requiring SecCore or Cargo entrypoints', (t) => {
+test('stages a non-Rust component from a source snapshot larger than 128 MiB', (t) => {
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'issue-analysis-'));
   t.after(() => fs.rmSync(temporary, { recursive: true, force: true }));
   const checkout = path.join(temporary, 'checkout');
@@ -44,6 +44,13 @@ test('stages a non-Rust component without requiring SecCore or Cargo entrypoints
   const entry = profiles.cosh.entrypoints[0];
   fs.mkdirSync(path.dirname(path.join(checkout, entry)), { recursive: true });
   fs.writeFileSync(path.join(checkout, entry), '{"name":"fixture"}\n');
+  const shared = path.join(checkout, 'docs');
+  fs.mkdirSync(shared);
+  const largeFile = path.join(shared, '0.txt');
+  fs.writeFileSync(largeFile, Buffer.alloc(1024 * 1024, 'a'));
+  for (let index = 1; index < 129; index++) {
+    fs.linkSync(largeFile, path.join(shared, `${index}.txt`));
+  }
   const git = (...args) => execFileSync('git', ['-C', checkout, ...args], { encoding: 'utf8', stdio: 'pipe' }).trim();
   git('init', '--quiet');
   git('add', '.');
@@ -55,6 +62,8 @@ test('stages a non-Rust component without requiring SecCore or Cargo entrypoints
   }));
   analysis.stageSource(checkout, root);
   assert.equal(fs.readFileSync(path.join(root, 'source', entry), 'utf8'), '{"name":"fixture"}\n');
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'input/source-manifest.json'), 'utf8'));
+  assert.equal(Object.keys(manifest.files).length, 130);
   fs.rmSync(path.join(root, 'source'), { recursive: true });
   fs.writeFileSync(path.join(root, 'input/snapshot.json'), JSON.stringify({
     target: { source_commit_sha: git('rev-parse', 'HEAD') }, scope: profiles['sec-core'],

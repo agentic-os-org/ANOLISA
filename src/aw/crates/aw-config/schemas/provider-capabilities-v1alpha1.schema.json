@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://agentic-os.sh/schemas/aw/provider-capabilities/v1alpha1",
+  "title": "AW Provider capability manifest v1alpha1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "aw-provider-capabilities/v1alpha1"
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "config": {
+      "type": "object"
+    },
+    "capabilities": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "modes": {
+            "type": "array",
+            "items": {
+              "enum": [
+                "enforce",
+                "best_effort"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 2
+          },
+          "tool_class": {
+            "enum": [
+              "shell",
+              "all"
+            ]
+          },
+          "bindings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                },
+                "event": {
+                  "enum": [
+                    "session.start",
+                    "input.submit",
+                    "tool.before",
+                    "tool.after",
+                    "permission.request",
+                    "compact.before",
+                    "compact.after",
+                    "subagent.start",
+                    "subagent.stop",
+                    "turn.stop",
+                    "session.end",
+                    "model.before_request",
+                    "runtime.observed",
+                    "runtime.exited",
+                    "security.violation",
+                    "coverage.changed"
+                  ]
+                },
+                "optional_tool_input": {"const": true},
+                "operation": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                },
+                "effects": {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "observe",
+                      "block",
+                      "replace_result",
+                      "replace_input",
+                      "ask"
+                    ]
+                  },
+                  "minItems": 1,
+                  "maxItems": 5,
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "id",
+                "event",
+                "operation",
+                "effects"
+              ]
+            },
+            "minItems": 1,
+            "maxItems": 16
+          },
+          "config": {
+            "type": "object"
+          },
+          "mode_config": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enforce": {
+                "type": "object"
+              },
+              "best_effort": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "required": [
+          "modes",
+          "tool_class",
+          "bindings"
+        ]
+      }
+    }
+  },
+  "required": [
+    "apiVersion",
+    "version",
+    "capabilities"
+  ]
+}

@@ -17,15 +17,15 @@ use tokenless_runtime::{
     record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
-use tokenless_stats::config::parse_retention_env_override;
+use tokenless_stats::config::{parse_env_bool, parse_retention_env_override};
 use tokenless_stats::{
     CompressionMode, DiffSort, OperationType, PruneReport, ReclaimReport, RetentionPolicy,
     StatsRecord, StatsRecorder, TokenlessConfig, estimate_tokens,
 };
 use tokenless_stats::{
     ensure_state_dir, format_compare, format_compare_json, format_diff_report, format_list,
-    format_show, format_summary, record_report, resolve_data_dir, session_report, tool_use_report,
-    validate_database_path,
+    format_show, format_summary_window, record_report, resolve_data_dir, session_report,
+    tool_use_report, validate_database_path,
 };
 
 #[derive(Parser)]
@@ -316,7 +316,10 @@ enum StatsCommands {
         /// Disable ANSI colors even when stdout is a terminal
         #[arg(long)]
         no_color: bool,
-        /// Output machine-readable JSON with structured diff hunks
+        /// Output machine-readable JSON for the selected report
+        ///
+        /// Session overviews omit the `diff` object. Record and tool-use reports can
+        /// include hunks when source content is available.
         #[arg(long)]
         json: bool,
     },
@@ -354,18 +357,13 @@ enum StatsCommands {
     Disable,
 }
 
-/// Boolean switch from the environment: `1`, `true`, or `yes` (case-insensitive)
-/// enable it; any other non-empty value disables it; unset or empty keeps
-/// `default`.
-// Empty counts as unset so that the recording toggles in `tokenless-stats`
-// and these switches follow one rule.
+/// Read a boolean environment override, treating blank values as unset.
+fn env_bool_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().as_deref().and_then(parse_env_bool)
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or(default, |value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
+    env_bool_override(name).unwrap_or(default)
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -742,9 +740,8 @@ fn open_stash_store_or_err_with(
         .map(|s| Arc::new(s) as Arc<dyn StashStore>)
 }
 
-/// Open a stash store, failing open to `None` on any error. Compression
-/// proceeds without stash (lossy truncation) when no valid data directory is
-/// available, the parent cannot be created, or the database cannot be opened.
+/// Open the stash store or warn and return `None` so the caller can
+/// fall back to lossless output.
 fn open_stash_store_with(
     paths: &DatabasePathResolver,
     override_path: Option<&str>,
@@ -890,6 +887,8 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         true,
                     ),
                     diff_compression_enabled: env_flag("TOKENLESS_DIFF_COMPRESSION_ENABLED", true),
+                    vcs_status_enabled: env_flag("TOKENLESS_VCS_STATUS_ENABLED", true),
+                    vcs_log_enabled: env_flag("TOKENLESS_VCS_LOG_ENABLED", true),
                     html_extraction_enabled: env_flag("TOKENLESS_HTML_EXTRACTION_ENABLED", true),
                     browser_snapshot_enabled: env_flag("TOKENLESS_BROWSER_SNAPSHOT_ENABLED", true),
                     mixed_content_enabled: env_flag("TOKENLESS_MIXED_CONTENT_ENABLED", false),
@@ -941,26 +940,35 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let config = TokenlessConfig::load();
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
-            let stash = if no_stash || !compression_on {
-                None
-            } else {
-                open_stash_store_with(&database_paths, stash_db.as_deref())
-            };
+            let expect_stash = compression_on && !no_stash;
+            let stash = expect_stash
+                .then(|| open_stash_store_with(&database_paths, stash_db.as_deref()))
+                .flatten();
             let mut compressor = SchemaCompressor::new();
             if let Some(ref store) = stash {
                 compressor = compressor.with_stash_store(store.clone());
             }
 
-            let after_compact = if batch || value.is_array() {
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| ("Expected a JSON array for --batch mode".to_string(), 1))?;
-                let results: Vec<serde_json::Value> =
-                    arr.iter().map(|item| compressor.compress(item)).collect();
-                serde_json::to_string(&results).unwrap_or_default()
+            if batch && !value.is_array() {
+                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
+            }
+            let after_compact = if expect_stash && stash.is_none() {
+                compact_schema_json(&input)
             } else {
-                let result = compressor.compress(&value);
-                serde_json::to_string(&result).unwrap_or_default()
+                let result = match &value {
+                    serde_json::Value::Array(items) => serde_json::Value::Array(
+                        items.iter().map(|item| compressor.compress(item)).collect(),
+                    ),
+                    _ => compressor.compress(&value),
+                };
+                if expect_stash && compressor.stash_errors() > 0 {
+                    // The batch leaves stdout together. Discard every tentative
+                    // schema and remove the stash keys this invocation owns.
+                    compressor.rollback_stash_writes();
+                    compact_schema_json(&input)
+                } else {
+                    serde_json::to_string(&result).unwrap_or_default()
+                }
             };
 
             let before_tokens = estimate_tokens(&input);
@@ -983,7 +991,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let stash_size = stash.as_ref().map(|s| s.len());
             if matches!(stash_errors, Some(e) if e > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     stash_errors.expect("checked Some above")
                 ));
             }
@@ -1057,10 +1065,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     array_tail_preserve,
                     max_depth,
                     stash_enabled: !no_stash,
-                    // Preserve the existing CLI contract: stash failure is
-                    // visible but does not block lossy compression. Embedded
-                    // frontends can require reversible output instead.
-                    require_reversible: false,
+                    require_reversible: !no_stash,
                 },
                 compression_on,
                 stash.as_ref(),
@@ -1080,11 +1085,11 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             // Surface persistent stash backend failures (disk full, locked DB,
             // I/O, rollback delete) so they aren't invisible. `stash_errors`
             // counts both compress-time stash writes and no-savings rollback
-            // deletes; a non-zero count means the stash path is broken and
-            // retrievals will miss.
+            // deletes. Keep the diagnostic when reversibility rejects the
+            // truncated candidate.
             if matches!(result.stash_errors, Some(errors) if errors > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     result.stash_errors.expect("checked Some above")
                 ));
             }
@@ -1195,24 +1200,19 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         }
                         return Ok(());
                     }
-                    let records = recorder
-                        .all_records(limit)
+                    let window = recorder
+                        .summary_window(limit)
                         .map_err(|e| (format!("Failed to query records: {e}"), 1))?;
-                    let retrieve = recorder
-                        .retrieve_totals()
+                    window
+                        .retrieve_totals
+                        .as_ref()
                         .map_err(|e| (format!("Failed to query retrieve events: {e}"), 1))?;
                     if json {
-                        write_stdout(&tokenless_stats::format_summary_json(
-                            &records,
-                            None,
-                            Some(&retrieve),
-                        ))?;
+                        write_stdout(&tokenless_stats::format_summary_window_json(&window))?;
                     } else {
-                        write_stdout(&format_summary(
-                            &records,
+                        write_stdout(&format_summary_window(
+                            &window,
                             Some("Tokenless Statistics Summary"),
-                            None,
-                            Some(&retrieve),
                         ))?;
                     }
                 }
@@ -1380,12 +1380,8 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     write_stdout("Statistics cleared.")?;
                 }
                 StatsCommands::Status => {
-                    let stats_env_set = std::env::var("TOKENLESS_STATS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
-                    let sls_env_set = std::env::var("TOKENLESS_SLS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
+                    let stats_env_set = env_bool_override("TOKENLESS_STATS_ENABLED");
+                    let sls_env_set = env_bool_override("TOKENLESS_SLS_ENABLED");
                     let retention_env_raw = std::env::var("TOKENLESS_STATS_RETENTION_DAYS").ok();
                     let text_retention_env_raw =
                         std::env::var("TOKENLESS_STATS_TEXT_RETENTION_DAYS").ok();
@@ -1394,22 +1390,15 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     let text_retention_env_set =
                         parse_retention_env_override(text_retention_env_raw.as_deref());
                     let config = TokenlessConfig::load();
-                    let file_exists = TokenlessConfig::config_file_exists();
-                    let (file_has_retention, file_has_text_retention) =
-                        TokenlessConfig::file_retention_keys_present();
+                    let file_keys = TokenlessConfig::file_status_keys_present();
 
                     let stats_state = if config.is_stats_enabled() {
                         "ENABLED"
                     } else {
                         "DISABLED"
                     };
-                    let stats_source = if stats_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let stats_source =
+                        config_source(stats_env_set.is_some(), file_keys.has_stats_enabled);
                     write_stdout(&format!(
                         "Stats recording: {stats_state} (via {stats_source})"
                     ))?;
@@ -1419,27 +1408,26 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     } else {
                         "DISABLED"
                     };
-                    let sls_source = if sls_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let sls_source =
+                        config_source(sls_env_set.is_some(), file_keys.has_sls_enabled);
                     write_stdout(&format!("SLS recording:   {sls_state} (via {sls_source})"))?;
 
                     let stats_retention_state =
                         format_retention_days(config.stats_retention_days());
-                    let stats_retention_source =
-                        retention_source(retention_env_set, file_has_retention);
+                    let stats_retention_source = config_source(
+                        retention_env_set.is_some(),
+                        file_keys.has_stats_retention_days,
+                    );
                     write_stdout(&format!(
                         "Stats retention: {stats_retention_state} (via {stats_retention_source})"
                     ))?;
 
                     let text_retention_state =
                         format_retention_days(config.stats_text_retention_days());
-                    let text_retention_source =
-                        retention_source(text_retention_env_set, file_has_text_retention);
+                    let text_retention_source = config_source(
+                        text_retention_env_set.is_some(),
+                        file_keys.has_stats_text_retention_days,
+                    );
                     write_stdout(&format!(
                         "Text retention:  {text_retention_state} (via {text_retention_source})"
                     ))?;
@@ -1568,6 +1556,31 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
     Ok(())
 }
 
+/// Strip formatting whitespace from an already validated schema without
+/// reserializing its strings or rounding number literals.
+fn compact_schema_json(input: &str) -> String {
+    let mut compact = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in input.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if matches!(character, ' ' | '\t' | '\r' | '\n') {
+            continue;
+        }
+        compact.push(character);
+    }
+    compact
+}
+
 /// Text recorded as the statistics "after" side for one compression result.
 ///
 /// Only `Applied` and `DryRun` measure the candidate. Every other
@@ -1675,8 +1688,8 @@ fn format_retention_days(days: Option<u32>) -> String {
     }
 }
 
-fn retention_source(env_override: Option<Option<u32>>, in_file: bool) -> &'static str {
-    if env_override.is_some() {
+fn config_source(in_env: bool, in_file: bool) -> &'static str {
+    if in_env {
         "env override"
     } else if in_file {
         "config file"

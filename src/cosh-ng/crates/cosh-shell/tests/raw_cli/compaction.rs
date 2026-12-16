@@ -15,11 +15,13 @@ struct CompactionFixture {
     workspace: std::path::PathBuf,
     core: std::path::PathBuf,
     compact_args: std::path::PathBuf,
+    compact_env: std::path::PathBuf,
+    inherited_ecs_auto_permission: &'static str,
     compact_pid: std::path::PathBuf,
 }
 
 impl CompactionFixture {
-    fn new(label: &str, mode: &str) -> Self {
+    fn new(label: &str, mode: &str, inherited_ecs_auto_permission: &'static str) -> Self {
         let home = temp_shell_home(&format!("compaction-{label}"));
         let workspace = home.join("workspace");
         let bin = home.join("bin");
@@ -27,10 +29,12 @@ impl CompactionFixture {
         fs::create_dir_all(&bin).expect("create bin");
         let core = bin.join("cosh-core");
         let compact_args = home.join("compact-args.log");
+        let compact_env = home.join("compact-env.log");
         let compact_pid = home.join("compact.pid");
         let script = COMPACTION_CORE_SCRIPT
             .replace("__WORKSPACE__", &workspace.to_string_lossy())
             .replace("__COMPACT_ARGS__", &compact_args.to_string_lossy())
+            .replace("__COMPACT_ENV__", &compact_env.to_string_lossy())
             .replace("__COMPACT_PID__", &compact_pid.to_string_lossy())
             .replace("__COMPACT_MODE__", mode);
         write_executable(&core, &script);
@@ -39,6 +43,8 @@ impl CompactionFixture {
             workspace,
             core,
             compact_args,
+            compact_env,
+            inherited_ecs_auto_permission,
             compact_pid,
         }
     }
@@ -79,6 +85,10 @@ impl CompactionFixture {
             &[
                 ("HOME", &home),
                 ("COSH_CORE_PATH", &core),
+                (
+                    "COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION",
+                    self.inherited_ecs_auto_permission,
+                ),
                 // Deterministic English panel text regardless of host locale.
                 ("LANG", "C.UTF-8"),
                 ("LC_ALL", "C.UTF-8"),
@@ -96,7 +106,7 @@ impl CompactionFixture {
 /// once.
 #[test]
 fn raw_cli_manual_compaction_keeps_shell_usable_and_resumes_agent() {
-    let fixture = CompactionFixture::new("manual", "ok");
+    let fixture = CompactionFixture::new("manual", "ok", "1");
     let resume = format!("/session resume {SESSION_ID}\n");
     let output = fixture.run(vec![
         (resume.into_bytes(), Duration::ZERO),
@@ -133,6 +143,7 @@ fn raw_cli_manual_compaction_keeps_shell_usable_and_resumes_agent() {
     let args = fs::read_to_string(&fixture.compact_args).expect("compact args recorded");
     assert!(args.contains("--compact"), "{args}");
     assert!(!args.contains("--auto-compact"), "{args}");
+    assert_eq!(fs::read_to_string(&fixture.compact_env).unwrap(), "unset\n");
     assert!(args.contains(SESSION_ID), "{args}");
     // Shell command output precedes the completion notice: the compaction
     // never blocked the foreground shell.
@@ -158,7 +169,7 @@ fn raw_cli_manual_compaction_keeps_shell_usable_and_resumes_agent() {
 /// the background commit.
 #[test]
 fn raw_cli_automatic_compaction_chain_binds_revision_and_resumes_once() {
-    let fixture = CompactionFixture::new("auto", "ok");
+    let fixture = CompactionFixture::new("auto", "ok", "0");
     let resume = format!("/session resume {SESSION_ID}\n");
     let output = fixture.run(vec![
         (resume.into_bytes(), Duration::ZERO),
@@ -181,6 +192,7 @@ fn raw_cli_automatic_compaction_chain_binds_revision_and_resumes_once() {
     // recommending process itself committed nothing.
     let args = fs::read_to_string(&fixture.compact_args).expect("compact args recorded");
     assert!(args.contains("--auto-compact"), "{args}");
+    assert_eq!(fs::read_to_string(&fixture.compact_env).unwrap(), "1\n");
     assert!(args.contains("--expect-generation 1"), "{args}");
     assert!(args.contains("--expect-revision 0"), "{args}");
     assert!(args.contains(SESSION_ID), "{args}");
@@ -206,7 +218,7 @@ fn raw_cli_automatic_compaction_chain_binds_revision_and_resumes_once() {
 /// completion, and the shell stays usable.
 #[test]
 fn raw_cli_cancel_escalates_to_sigkill_for_term_ignoring_compactor() {
-    let fixture = CompactionFixture::new("cancel", "hang");
+    let fixture = CompactionFixture::new("cancel", "hang", "0");
     let resume = format!("/session resume {SESSION_ID}\n");
     let mut chunks = vec![
         (resume.into_bytes(), Duration::ZERO),
@@ -248,7 +260,7 @@ fn raw_cli_cancel_escalates_to_sigkill_for_term_ignoring_compactor() {
 /// and no zombie is left behind.
 #[test]
 fn raw_cli_cancel_sigterm_stops_term_honoring_compactor() {
-    let fixture = CompactionFixture::new("cancel-term", "slow");
+    let fixture = CompactionFixture::new("cancel-term", "slow", "0");
     let resume = format!("/session resume {SESSION_ID}\n");
     let output = fixture.run(vec![
         (resume.into_bytes(), Duration::ZERO),
@@ -285,7 +297,7 @@ fn raw_cli_cancel_sigterm_stops_term_honoring_compactor() {
 /// outlives the shell.
 #[test]
 fn raw_cli_shell_exit_terminates_running_compactor() {
-    let fixture = CompactionFixture::new("exit", "slow");
+    let fixture = CompactionFixture::new("exit", "slow", "0");
     let resume = format!("/session resume {SESSION_ID}\n");
     let output = fixture.run(vec![
         (resume.into_bytes(), Duration::ZERO),
@@ -327,6 +339,7 @@ fi
 case " $* " in
   *" --compact"*)
     printf '%s\n' "$*" >> "__COMPACT_ARGS__"
+    printf '%s\n' "${COSH_INTERNAL_ALLOW_ECS_AUTO_COMPACTION-unset}" >> "__COMPACT_ENV__"
     printf '%s\n' "$$" > "__COMPACT_PID__"
     if [ "__COMPACT_MODE__" = "hang" ]; then
       trap '' TERM

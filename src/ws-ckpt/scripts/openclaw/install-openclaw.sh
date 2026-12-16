@@ -40,7 +40,17 @@ if PLUGIN_SRC=$(find_plugin_src openclaw); then
         echo "DRY-RUN: write the merged active allowlist via '$OPENCLAW_BIN config set <path> <merged-json>' (conditional on >=$OPENCLAW_CONDITIONAL_CONFIG_VERSION; plain JSON only without \$include on older supported versions)"
         echo "DRY-RUN: env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins install $PLUGIN_SRC --force [--accept-capabilities when supported]"
         echo "DRY-RUN: env -u OPENCLAW_HOME OPENCLAW_STATE_DIR=$OPENCLAW_STATE_DIR $OPENCLAW_BIN plugins enable ws-ckpt"
+        echo "DRY-RUN: require OpenClaw >=$OPENCLAW_CONVERSATION_ACCESS_VERSION for turn-end auto-checkpoints before installing the plugin"
+        echo "DRY-RUN: read and set plugins.entries.ws-ckpt.hooks.allowConversationAccess=true via the official config CLI"
+        echo "DRY-RUN: verify the selected gateway service uses $OPENCLAW_CONFIG via '$OPENCLAW_BIN gateway status --json --no-probe' before restarting with the same state dir and config; otherwise require a manual restart of the corresponding instance"
+        echo "DRY-RUN: skip restart if status confirms no running gateway; saved authorization applies at the next start and offline --local is ready"
+        echo "DRY-RUN: gateway restart interrupts active Agent turns; install or update while idle"
         exit 0
+    fi
+
+    if ! openclaw_version_ge_release "$OPENCLAW_VERSION" "$OPENCLAW_CONVERSATION_ACCESS_VERSION"; then
+        echo "ERROR: turn-end auto-checkpoints are unavailable on OpenClaw $OPENCLAW_VERSION. Upgrade to $OPENCLAW_CONVERSATION_ACCESS_VERSION or later, then reinstall the plugin. No plugin or config changes were made." >&2
+        exit 1
     fi
 
     install_args=(plugins install "$PLUGIN_SRC" --force)
@@ -137,7 +147,56 @@ try {
 
     env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
         "$OPENCLAW_BIN" "${install_args[@]}"
-    env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" plugins enable ws-ckpt 2>/dev/null || true
+    if ! env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
+        "$OPENCLAW_BIN" plugins enable ws-ckpt; then
+        echo "ERROR: could not enable ws-ckpt; plugin installation is incomplete" >&2
+        exit 1
+    fi
+
+    access_key="plugins.entries.ws-ckpt.hooks.allowConversationAccess"
+    access_value="$(env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
+        "$OPENCLAW_BIN" config get "$access_key" --json 2>&1)" && access_rc=0 || access_rc=$?
+    if [ "$access_rc" = "0" ]; then
+        access_state="value"
+    elif is_unset_config_path "$access_value"; then
+        access_state="absent"
+        access_value="null"
+    else
+        echo "ERROR: could not read $access_key via 'openclaw config get'; conversation hooks are not ready" >&2
+        printf '%s\n' "$access_value" >&2
+        exit 1
+    fi
+    if ! prepare_openclaw_config_set \
+        "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "$OPENCLAW_CONFIG" \
+        "$access_key" true "$access_state" "$access_value"; then
+        echo "ERROR: $OPENCLAW_CONFIG_WRITE_ERROR; could not grant ws-ckpt conversation access" >&2
+        exit 1
+    fi
+    if ! env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
+        "$OPENCLAW_BIN" "${OPENCLAW_CONFIG_SET_ARGS[@]}"; then
+        echo "ERROR: could not set $access_key=true; turn-end auto-checkpoints require this permission. Plugin installation is incomplete." >&2
+        exit 1
+    fi
+    if ! verify_openclaw_gateway_config "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "$OPENCLAW_CONFIG"; then
+        echo "ERROR: ws-ckpt conversation access was saved in $OPENCLAW_CONFIG, but $OPENCLAW_GATEWAY_CONFIG_ERROR. Automatic restart was skipped. When idle, restart the gateway instance that uses this config with its own service manager, then rerun plugin installation with the same state dir and config. Gateway auto-checkpoints are not ready." >&2
+        exit 1
+    fi
+    if [ "$OPENCLAW_GATEWAY_RESTART_NEEDED" = "1" ]; then
+        echo "Restarting OpenClaw gateway to load ws-ckpt conversation access. This interrupts active Agent turns; install or update while idle."
+        if ! env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" \
+            OPENCLAW_CONFIG_PATH="$OPENCLAW_CONFIG" \
+            "$OPENCLAW_BIN" gateway restart; then
+            # The service may have stopped or been removed since the first probe.
+            if ! verify_openclaw_gateway_config "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR" "$OPENCLAW_CONFIG" \
+                || [ "$OPENCLAW_GATEWAY_RESTART_NEEDED" != "0" ]; then
+                echo "ERROR: ws-ckpt conversation access was saved, but gateway restart failed. Gateway auto-checkpoints are not ready. Restore the gateway service, then rerun plugin installation when idle with the same state dir and config ($OPENCLAW_CONFIG); the saved permission will be reused and restart retried. ${OPENCLAW_GATEWAY_CONFIG_ERROR:-The selected gateway still requires a successful reload.}" >&2
+                exit 1
+            fi
+        fi
+    fi
+    if [ "$OPENCLAW_GATEWAY_RESTART_NEEDED" = "0" ]; then
+        echo "No running OpenClaw gateway needs reloading. Conversation access is saved in $OPENCLAW_CONFIG and takes effect at the next start using this config; offline --local auto-checkpoints are ready. Gateway restart was skipped or is no longer needed."
+    fi
     echo "openclaw ws-ckpt plugin installed and enabled successfully (from $PLUGIN_SRC)"
     exit 0
 fi

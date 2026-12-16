@@ -4,7 +4,7 @@
 //! the "is this path one of SkillFS's protected metadata locations?" decision
 //! so FUSE callbacks and policy implementations agree on the answer.
 
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// Reserved metadata directory name under each skill.
 pub const SKILL_META_DIR: &str = ".skill-meta";
@@ -31,6 +31,22 @@ pub fn is_skill_meta_path(relative_path: &Path) -> bool {
         Some(Component::Normal(name)) => name == SKILL_META_DIR,
         _ => false,
     }
+}
+
+/// Returns the `.skill-meta`-rooted suffix when **any** normal component of
+/// `path` equals `SKILL_META_DIR` (`.skill-meta`), or `None` otherwise.
+///
+/// Used by FUSE-layer security gates where a single virtual path can span a
+/// category or wrapper directory above a real skill's `.skill-meta` directory
+/// (for example `/.skillfs-inbox/<category>/<skill>/.skill-meta/activation.json`
+/// or a depth-shifted directory).
+pub fn skill_meta_subpath(path: &Path) -> Option<PathBuf> {
+    let components: Vec<_> = path.components().collect();
+    let idx = components
+        .iter()
+        .position(|c| matches!(c, Component::Normal(name) if *name == SKILL_META_DIR))?;
+    let suffix: PathBuf = components[idx..].iter().map(|c| c.as_os_str()).collect();
+    Some(suffix)
 }
 
 #[cfg(test)]
@@ -68,5 +84,30 @@ mod tests {
     #[test]
     fn rejects_empty_relative_path() {
         assert!(!is_skill_meta_path(Path::new("")));
+    }
+
+    #[test]
+    fn skill_meta_subpath_matches_any_component_depth() {
+        assert_eq!(
+            skill_meta_subpath(Path::new(".skill-meta")),
+            Some(PathBuf::from(".skill-meta"))
+        );
+        assert_eq!(
+            skill_meta_subpath(Path::new(".skill-meta/activation.json")),
+            Some(PathBuf::from(".skill-meta/activation.json"))
+        );
+        assert_eq!(
+            skill_meta_subpath(Path::new("apple-notes/.skill-meta/activation.json")),
+            Some(PathBuf::from(".skill-meta/activation.json"))
+        );
+        assert_eq!(
+            skill_meta_subpath(Path::new(
+                "wrapper/target/.skill-meta/versions/v1.snapshot/SKILL.md"
+            )),
+            Some(PathBuf::from(".skill-meta/versions/v1.snapshot/SKILL.md"))
+        );
+        assert_eq!(skill_meta_subpath(Path::new(".skill-meta2/x")), None);
+        assert_eq!(skill_meta_subpath(Path::new("docs/readme.md")), None);
+        assert_eq!(skill_meta_subpath(Path::new("")), None);
     }
 }

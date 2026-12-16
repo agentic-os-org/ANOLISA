@@ -26,6 +26,24 @@ fn public_headless_never_falls_through_to_the_inner_shell() {
 }
 
 #[test]
+fn aliyun_cli_credentials_claim_only_the_exact_cosh_entry() {
+    let flag = "--__aliyun-cli-credentials-v1";
+    let piped = (false, false, false);
+    assert_eq!(
+        classify("cosh", &[flag], piped),
+        Invocation::AliyunCliCredentials
+    );
+    assert!(matches!(
+        classify("cosh", &[flag, "extra"], piped),
+        Invocation::UsageError(_)
+    ));
+    assert!(matches!(
+        classify("cosh-shell", &[flag], piped),
+        Invocation::ExecShell(_)
+    ));
+}
+
+#[test]
 fn private_compatibility_worker_is_an_exact_early_dispatch_leaf() {
     assert!(matches!(
         classify(
@@ -79,6 +97,7 @@ fn exec_args(invocation: Invocation) -> Vec<OsString> {
         Invocation::LoginLifecycle(args) => panic!("unexpected lifecycle: {args:?}"),
         Invocation::Health(args) => panic!("unexpected health command: {args:?}"),
         Invocation::PublicHeadless(plan) => panic!("unexpected public headless: {plan:?}"),
+        Invocation::AliyunCliCredentials => panic!("unexpected credential process"),
         Invocation::Login(args) => panic!("unexpected login command: {args:?}"),
         Invocation::ShellIntegration(operation) => {
             panic!("unexpected shell integration: {operation}")

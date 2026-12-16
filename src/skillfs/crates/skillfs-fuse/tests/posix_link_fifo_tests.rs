@@ -1284,3 +1284,52 @@ fn test_hermes_nested_ops_refused_after_hidden_flip() {
         "flistxattr must answer ENOENT, got {err}"
     );
 }
+
+#[test]
+fn test_created_fifo_symlink_and_dir_support_caller_metadata_ops() {
+    skip_if_no_fuse!();
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = MountFixture::normal(|src| {
+        create_skill_dir(src, "alpha");
+    });
+    let skill = fx.skill_path("alpha");
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+
+    // 1. FIFO created through mknod_impl must remain owned by caller and accept chmod.
+    let fifo = skill.join("pipe.fifo");
+    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("CString");
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) };
+    assert_eq!(rc, 0, "mkfifo must succeed");
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600))
+        .expect("caller must be able to chmod own FIFO");
+    let fifo_meta = std::fs::symlink_metadata(&fifo).expect("lstat fifo");
+    assert_eq!(fifo_meta.uid(), uid);
+    assert_eq!(fifo_meta.mode() & 0o777, 0o600);
+
+    // 2. Symlink created through symlink_impl must remain owned by caller and accept self-lchown.
+    write_passthrough(&fx, "alpha", "target.txt", b"ok");
+    let link = skill.join("target.lnk");
+    std::os::unix::fs::symlink("target.txt", &link).expect("symlink must succeed");
+    let c_link = CString::new(link.as_os_str().as_bytes()).expect("CString");
+    let rc = unsafe { libc::lchown(c_link.as_ptr(), uid, gid) };
+    assert_eq!(
+        rc,
+        0,
+        "caller must be able to self-lchown own symlink: {}",
+        std::io::Error::last_os_error()
+    );
+    let link_meta = std::fs::symlink_metadata(&link).expect("lstat link");
+    assert_eq!(link_meta.uid(), uid);
+
+    // 3. Directory created through mkdir_impl must report caller ownership and accept chmod.
+    let dir = skill.join("owned-dir");
+    std::fs::create_dir(&dir).expect("mkdir must succeed");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        .expect("caller must be able to chmod own directory");
+    let dir_meta = std::fs::symlink_metadata(&dir).expect("lstat dir");
+    assert_eq!(dir_meta.uid(), uid);
+    assert_eq!(dir_meta.mode() & 0o777, 0o700);
+}

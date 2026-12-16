@@ -33,6 +33,7 @@ from pathlib import Path
 SKILLS = Path(__file__).resolve().parents[1]
 
 CORRUPT = b'{"mcpServers": {"x": "\xff"}}'
+VALID_UPDATE = '{"mcpServers": {"new-server": {"command": "uvx"}}}'
 
 
 def _load(relative: str, name: str):
@@ -58,7 +59,7 @@ class ValidateMcpDecodeTest(unittest.TestCase):
         before = self.config.read_bytes()
         stderr = io.StringIO()
         with redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
-            self.module.merge('{"mcpServers": {"server": {}}}', str(self.config))
+            self.module.merge(VALID_UPDATE, str(self.config))
 
         message = stderr.getvalue()
         self.assertIn("Cannot decode", message)
@@ -73,7 +74,7 @@ class ValidateMcpDecodeTest(unittest.TestCase):
         self.config.write_bytes(original)
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            self.module.merge('{"mcpServers": {"new-server": {}}}', str(self.config))
+            self.module.merge(VALID_UPDATE, str(self.config))
 
         self.assertIn("WARNING: Could not parse", stderr.getvalue())
         backup = self.config.with_name(self.config.name + ".bak")
@@ -152,7 +153,7 @@ class ValidateMcpDecodeTest(unittest.TestCase):
             encoding="utf-8",
         )
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.module.merge('{"mcpServers": {"new-server": {"command": "uvx"}}}', str(self.config))
+            self.module.merge(VALID_UPDATE, str(self.config))
 
         merged = json.loads(self.config.read_text(encoding="utf-8"))
         self.assertEqual(merged["theme"], "dark")
@@ -170,8 +171,10 @@ class ValidateMcpDecodeTest(unittest.TestCase):
                 self.config.write_text('{"theme": "dark"}', encoding="utf-8")
                 self.config.chmod(mode)
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-                    self.module.merge('{"mcpServers": {"s": {}}}', str(self.config))
+                    self.module.merge(VALID_UPDATE, str(self.config))
                 self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), mode)
+                merged = json.loads(self.config.read_text(encoding="utf-8"))
+                self.assertEqual(merged["mcpServers"]["new-server"], {"command": "uvx"})
 
     def test_merge_writes_through_a_symlink(self) -> None:
         # Renaming onto the link would replace it with a regular file and
@@ -181,10 +184,12 @@ class ValidateMcpDecodeTest(unittest.TestCase):
         link = self.config.parent / "settings.json"
         link.symlink_to(real)
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
-            self.module.merge('{"mcpServers": {"s": {}}}', str(link))
+            self.module.merge(VALID_UPDATE, str(link))
 
         self.assertTrue(link.is_symlink(), "the symlink must survive the merge")
-        self.assertEqual(json.loads(real.read_text(encoding="utf-8"))["theme"], "dark")
+        merged = json.loads(real.read_text(encoding="utf-8"))
+        self.assertEqual(merged["theme"], "dark")
+        self.assertEqual(merged["mcpServers"]["new-server"], {"command": "uvx"})
 
     def test_check_reports_invalid_json(self) -> None:
         stderr = io.StringIO()

@@ -5,17 +5,16 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs, io,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 pub const PRIVATE_MARKER: &str = "private-input-config-output-must-not-be-audited";
 
@@ -23,15 +22,13 @@ pub struct Fixture(pub PathBuf);
 
 impl Fixture {
     pub fn new() -> Self {
-        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/service-tests");
-        fs::create_dir_all(&parent).unwrap();
-        let path = parent.join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
-        Self(fs::canonicalize(path).unwrap())
+        // The checkout can be longer than a Unix socket path.
+        let directory = tempfile::Builder::new()
+            .prefix("aw-cli-service-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        Self(directory.keep())
     }
 
     pub fn state(&self) -> PathBuf {

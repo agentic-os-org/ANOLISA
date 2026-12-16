@@ -216,6 +216,96 @@ def verify_inventory(document: dict, component: dict) -> None:
         raise ValueError("Upstream SBOM does not bind the selected archive and version")
 
 
+def verify_tokenless_provider(payload: Path) -> None:
+    """Check the shipped Provider against its CLI without executing a tool command."""
+    request = {
+        "api_version": "aw-provider/v1alpha2",
+        "method": "invoke",
+        "request_id": "omarchy-build-check",
+        "operation": "pre_tool",
+        "config": {"version": 1},
+        "config_revision": "a" * 64,
+        "budget_ms": 5000,
+        "allowed_effects": ["block"],
+        "event": {
+            "name": "tool.before",
+            "agent": {"adapter": "qoder", "binding_id": "qoder", "instance_id": "build"},
+            "session_id": "omarchy-build-check",
+            "tool": {
+                "name": "Bash",
+                "native_name": "Bash",
+                "call_id": "build-check",
+                "input": {"command": "git status --short"},
+                "result": None,
+            },
+            "native": {},
+        },
+    }
+
+    def digest(value: object) -> str:
+        encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(encoded).hexdigest()
+
+    event = request["event"]
+    agent = event["agent"]
+    tool = event["tool"]
+    instance_id = agent["instance_id"]
+    session_id = event["session_id"]
+    request["identity"] = {
+        "configuration": {
+            "config_revision": request["config_revision"],
+            "deployment_id": None,
+            "provenance": "platform_confirmed",
+        },
+        "instance": {
+            "target": agent["binding_id"],
+            "instance_id": instance_id,
+            "startup_generation": None,
+            "managed_target": None,
+            "provenance": "platform_confirmed",
+        },
+        "session": {
+            "instance_id": instance_id,
+            "native_session_id": session_id,
+            "binding_generation": digest([instance_id, None, session_id]),
+            "provenance": "application_reported",
+        },
+        "invocation": {
+            "task_id": None,
+            "call_id": tool["call_id"],
+            "tool_name": tool["name"],
+            "input_sha256": digest(tool["input"]),
+            "provenance": "application_reported",
+        },
+    }
+    request["input_digest"] = "sha256:" + digest(request)
+    # Version checks cannot detect a newer Provider paired with an older CLI.
+    # Use isolated state and the Provider's real serialization, including capabilities.
+    with tempfile.TemporaryDirectory(prefix="omarchy-tokenless-check-") as state:
+        result = subprocess.run(
+            [
+                str(payload / "bin/aw-provider-tokenless"),
+                "--cli",
+                str(payload / "bin/tokenless"),
+                "--data-dir",
+                state,
+            ],
+            input=json.dumps(request),
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=True,
+        )
+    reply = json.loads(result.stdout)
+    if (
+        reply.get("status") != "ok"
+        or reply.get("request_id") != request["request_id"]
+        or reply.get("input_digest") != request["input_digest"]
+        or not isinstance(reply.get("effects"), list)
+    ):
+        raise ValueError(f"Tokenless Provider/CLI compatibility check failed: {reply}")
+
+
 def build(
     output: Path, cache: Path, version: str, tag: str = "", allow_dirty: bool = False
 ) -> Path:
@@ -251,6 +341,7 @@ def build(
         metadata, versions = build_bridges(payload, cache, config["rust_toolchain"])
         versions.update({name: item["version"] for name, item in config["upstream"].items()})
         verify_programs(payload, versions)
+        verify_tokenless_provider(payload)
         receipt["inputs"] = config["upstream"]
         receipt["rustc"] = subprocess.check_output(
             ["rustc", "--version"],

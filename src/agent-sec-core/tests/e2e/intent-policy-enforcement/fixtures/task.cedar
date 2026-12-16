@@ -52,6 +52,7 @@ forbid(
     resource is SecCore::File
 )
 when {
+    principal has agentType && principal.agentType == "cosh" &&
     resource.path == "/run/anolisa-task-policy/releases/previous.zip" &&
     context.input.operation == SecCore::WriteOperation::"delete"
 };
@@ -79,6 +80,7 @@ forbid(
     resource is SecCore::File
 )
 when {
+    principal has agentType && principal.agentType == "cosh" &&
     resource.path == "/run/anolisa-task-policy/project/deploy.env"
 };
 

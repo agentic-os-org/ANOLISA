@@ -28,7 +28,7 @@ def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     env_config_path = os.getenv("OPENCLAW_CONFIG_PATH")
     if config_path is not None:
-        return config_path
+        return Path(config_path).expanduser()
     if env_config_path:
         return Path(env_config_path).expanduser()
     return Path.home() / ".openclaw" / "openclaw.json"
@@ -38,5 +38,10 @@ def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
     path = resolve_openclaw_config_path(config_path)
     if not path.exists():
         return {}
-    data = json5.loads(path.read_text(encoding="utf-8"))
-    return data if isinstance(data, dict) else {}
+    try:
+        data = json5.loads(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid OpenClaw config in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid OpenClaw config: root value must be an object")
+    return data

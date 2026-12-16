@@ -206,6 +206,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
     let steps: Vec<_> = ["observe", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
             post_permission: false,
             event: "tool.after".into(),
             step_id: id.into(),
@@ -225,7 +226,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
         })
         .collect();
     let mut prepared = Prepared {
-        revision: "a".repeat(40),
+        revision: super::super::VERIFIED_GATEWAY.into(),
         gateway: false,
         input: LaunchInput {
             document: json!({"spec":{"execution":{"default_event_budget_ms":1000},"events":{}}}),
@@ -252,6 +253,7 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
         .unwrap();
     let launch: Value =
         serde_json::from_slice(&fs::read(files.0.join("hermes-launch.json")).unwrap()).unwrap();
+    assert_eq!(launch["final_result"], true);
     assert_eq!(launch["hooks"][0]["replace_result"], false);
     assert_eq!(launch["hooks"][1]["replace_result"], true);
     assert_eq!(

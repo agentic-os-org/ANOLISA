@@ -14,6 +14,13 @@
 //!   (size < offset) is treated as truncation and reset.
 //! - **Offsets advance only after a successful POST** so a failed round is
 //!   retried next tick with no data loss.
+//! - **Lossy line decoding**: a record carrying corrupted (non-UTF-8) bytes
+//!   is decoded with U+FFFD replacements instead of failing the read, so one
+//!   damaged line cannot pin the offset and starve every later record.
+//! - **JSON records only**: a line that is not a complete JSON object (a torn
+//!   write, two records fused by a missing newline, an outside writer) is
+//!   dropped and the offset still advances past it; it is never shipped as
+//!   opaque `raw` text.
 //! - **Single instance** via a non-blocking `flock` on `uploader.lock`.
 //! - **Routing**: a single SLS project; `link_id` (when present) is embedded
 //!   per log for correlation but does not change the destination.
@@ -431,8 +438,7 @@ impl Uploader {
                 // The stored offset only applies while the rotated file is
                 // still the one we were tailing. After a double rotation the
                 // offset belongs to a file that is gone; applying it would
-                // slice the wrong rotated file mid-line (and a non-UTF-8
-                // boundary would fail the read every round), so verify the
+                // slice the wrong rotated file mid-line, so verify the
                 // inode first and drain from the start on mismatch. The
                 // verification and the read share one open handle: statting
                 // the path and reopening would let a rotation swap the file
@@ -453,22 +459,25 @@ impl Uploader {
                     } else {
                         0
                     };
-                    if let Ok((mut residue, res_consumed)) =
-                        read_from_handle(rotated, drain_from, MAX_LINES_PER_ROUND)
-                    {
-                        lines.append(&mut residue);
-                        if lines.len() >= MAX_LINES_PER_ROUND {
-                            // Cap hit: keep the offset on the rotated file so
-                            // the remainder is drained next round instead of
-                            // being skipped.
-                            return Ok(Some((
-                                lines,
-                                FileOffset {
-                                    inode: rotated_inode,
-                                    offset: drain_from + res_consumed,
-                                },
-                            )));
-                        }
+                    // A read failure here must not be swallowed: silently
+                    // dropping the residue would lose every line the rotated
+                    // file still holds. Propagate it so the round fails, the
+                    // offset stays pinned on the rotated file, and the drain
+                    // is retried next round.
+                    let (mut residue, res_consumed) =
+                        read_from_handle(rotated, drain_from, MAX_LINES_PER_ROUND)?;
+                    lines.append(&mut residue);
+                    if lines.len() >= MAX_LINES_PER_ROUND {
+                        // Cap hit: keep the offset on the rotated file so
+                        // the remainder is drained next round instead of
+                        // being skipped.
+                        return Ok(Some((
+                            lines,
+                            FileOffset {
+                                inode: rotated_inode,
+                                offset: drain_from + res_consumed,
+                            },
+                        )));
                     }
                 }
                 0
@@ -578,6 +587,24 @@ impl Uploader {
                 }
             };
             let (lines, new_offset) = collected;
+            // A record is one complete JSON object. Anything else in the file
+            // (a torn write, two records fused by a missing newline, an
+            // outside writer) is not a record, so it is dropped instead of
+            // being shipped as opaque text. The offset must still advance
+            // past it: that is what keeps a malformed line from starving the
+            // rest of the component's tail.
+            let (lines, dropped) = partition_records(lines);
+            if dropped > 0 {
+                eprintln!(
+                    "[anolisa] telemetry: dropped {dropped} non-JSON line(s) from `{component}`"
+                );
+            }
+            if lines.is_empty() {
+                // Nothing shippable, but the dropped lines are consumed.
+                offsets.insert(component, new_offset);
+                self.save_offsets(&offsets)?;
+                continue;
+            }
             // logstore is the component name (e.g. agent-sec-core.jsonl →
             // logstore agent-sec-core).
             let url = endpoint.track_url(&region, use_internal, &component);
@@ -639,6 +666,10 @@ impl Uploader {
 /// component is conveyed by the destination logstore (and any `component`
 /// field the source line already carries), so it is not injected here.
 ///
+/// The uploader pre-filters lines to complete JSON objects (see
+/// [`partition_records`]), so the `raw` fallback only serves direct callers
+/// of this helper.
+///
 /// PutWebtracking requires every field value inside `__logs__` to be a
 /// string; non-string values produce `PostBodyInvalid: Value in log is not
 /// string data type`. Values are therefore normalized to strings here.
@@ -678,6 +709,28 @@ pub fn build_body(
         "__source__": source,
     });
     serde_json::to_string(&body)
+}
+
+/// Split collected lines into shippable records and the count of dropped ones.
+///
+/// A record is one complete line holding a JSON object — the shape every
+/// component writes through `serde_json`. A line that does not parse as one
+/// describes no event any consumer could interpret, so it is dropped rather
+/// than shipped. The caller must still advance the offset past the dropped
+/// lines; that is what prevents them from being re-read forever.
+fn partition_records(lines: Vec<String>) -> (Vec<String>, usize) {
+    let mut dropped = 0;
+    let kept = lines
+        .into_iter()
+        .filter(|line| {
+            let shippable = matches!(serde_json::from_str::<Value>(line), Ok(Value::Object(_)));
+            if !shippable {
+                dropped += 1;
+            }
+            shippable
+        })
+        .collect();
+    (kept, dropped)
 }
 
 /// Normalize a log object's field values to strings.
@@ -721,6 +774,13 @@ fn read_from(path: &Path, offset: u64, max_lines: usize) -> io::Result<(Vec<Stri
 /// Handle-based counterpart of [`read_from`]: the caller opens the file and
 /// supplies the metadata used to pick `offset`, so both refer to the same
 /// inode even if the path is swapped underneath (e.g. by logrotate).
+///
+/// Reads raw bytes and decodes each line lossily: a record whose bytes are not
+/// valid UTF-8 (a write torn by ENOSPC, a crash splitting a multi-byte
+/// character, or an outside writer) keeps its position in the stream and
+/// ships with U+FFFD replacements. A hard decode error would instead pin the
+/// offset just before the damaged line and re-fail on it every round, so one
+/// corrupt record would block the whole component's tail forever.
 fn read_from_handle(
     mut file: File,
     offset: u64,
@@ -732,28 +792,42 @@ fn read_from_handle(
 
     let mut lines = Vec::new();
     let mut consumed: u64 = 0;
-    let mut raw = String::new();
+    let mut raw: Vec<u8> = Vec::new();
     loop {
         raw.clear();
-        let n = reader.read_line(&mut raw)?;
+        let n = reader.read_until(b'\n', &mut raw)?;
         if n == 0 {
             break; // EOF
         }
         // Only complete lines (terminated by '\n') are consumed; a trailing
         // partial line is left for the next round.
-        if !raw.ends_with('\n') {
+        if raw.last() != Some(&b'\n') {
             break;
         }
+        // Count the bytes before decoding: a damaged record must still move
+        // the offset past itself. This also covers a truncated tail whose
+        // partial multi-byte sequence never became valid UTF-8.
         consumed += n as u64;
-        let trimmed = raw.trim_end_matches(['\n', '\r']);
+        let trimmed = trim_line_end(&raw);
         if !trimmed.is_empty() {
-            lines.push(trimmed.to_string());
+            lines.push(String::from_utf8_lossy(trimmed).into_owned());
         }
         if max_lines > 0 && lines.len() >= max_lines {
             break;
         }
     }
     Ok((lines, consumed))
+}
+
+/// Strip trailing `'\n'` / `'\r'` bytes from one raw line.
+fn trim_line_end(mut line: &[u8]) -> &[u8] {
+    while let Some((last, rest)) = line.split_last() {
+        if *last != b'\n' && *last != b'\r' {
+            break;
+        }
+        line = rest;
+    }
+    line
 }
 
 /// Whether `offset` in `file` points just past a newline byte.
@@ -1464,6 +1538,118 @@ mod tests {
         let (lines2, off2) = up.collect_component("cosh", Some(&off)).unwrap().unwrap();
         assert_eq!(lines2, vec!["{\"c\":3}".to_string()]);
         assert_eq!(off2.offset, 24);
+    }
+
+    #[test]
+    fn test_collect_component_invalid_utf8_line_does_not_stall_offsets() {
+        let dir = TempDir::new().unwrap();
+        let up = test_uploader(&dir);
+        let path = up.jsonl_path("cosh");
+        // A record damaged mid multi-byte character (torn write) between two
+        // valid records. Decoding it as a hard error would pin the offset just
+        // before it and re-fail every round, so neither the damaged line nor
+        // the valid line after it would ever ship.
+        let mut content = b"{\"a\":1}\n".to_vec();
+        content.extend_from_slice(b"{\"msg\":\"\xe4\xb8\"}\n");
+        content.extend_from_slice(b"{\"c\":3}\n");
+        fs::write(&path, &content).unwrap();
+
+        let (lines, off) = up.collect_component("cosh", None).unwrap().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "{\"a\":1}");
+        assert!(lines[1].contains('\u{FFFD}'), "damaged line: {}", lines[1]);
+        assert_eq!(lines[2], "{\"c\":3}");
+        // The damaged record's bytes were consumed, so the offset sits past it.
+        assert_eq!(off.offset, content.len() as u64);
+        // Nothing left behind: the next round starts clean.
+        assert!(up.collect_component("cosh", Some(&off)).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_collect_component_invalid_utf8_residue_still_drains() {
+        let dir = TempDir::new().unwrap();
+        let up = test_uploader(&dir);
+        let path = up.jsonl_path("cosh");
+        let rotated = up.rotated_path("cosh");
+        // The rotated residue carries a damaged record: it must not abort the
+        // drain, otherwise the fresh file's head would be skipped as well.
+        fs::write(&rotated, b"{\"ok\":1}\n{\"bad\":\"\xff\"}\n").unwrap();
+        write_lines(&path, "{\"fresh\":1}\n");
+        let stored = FileOffset {
+            inode: inode_of(&fs::metadata(&rotated).unwrap()),
+            offset: 0,
+        };
+
+        let (lines, off) = up
+            .collect_component("cosh", Some(&stored))
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "{\"ok\":1}");
+        assert!(lines[1].contains('\u{FFFD}'), "damaged line: {}", lines[1]);
+        assert_eq!(lines[2], "{\"fresh\":1}");
+        assert_eq!(off.inode, inode_of(&fs::metadata(&path).unwrap()));
+        assert_eq!(off.offset, "{\"fresh\":1}\n".len() as u64);
+    }
+
+    #[test]
+    fn test_run_once_drops_non_json_lines_and_advances() {
+        crate::telemetry::metadata::with_cloud_init_disabled(|| {
+            let dir = TempDir::new().unwrap();
+            let up = test_uploader(&dir);
+            let path = up.jsonl_path("cosh");
+            // The middle line is damaged (lossy decoding yields `{"a":}`,
+            // which is not JSON). Only complete JSON objects are records, so
+            // it is dropped — never shipped as opaque text — while both valid
+            // records still ship and the offset moves past the dropped line.
+            let content = b"{\"a\":1}\n{\"a\":\xff}\n{\"b\":2}\n";
+            fs::write(&path, content).unwrap();
+
+            let mut bodies = Vec::new();
+            up.run_once_with_post(|_, body| {
+                bodies.push(body.to_string());
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(bodies.len(), 1);
+            let parsed: Value = serde_json::from_str(&bodies[0]).unwrap();
+            let logs = parsed["__logs__"].as_array().unwrap();
+            assert_eq!(logs.len(), 2);
+            assert_eq!(logs[0]["a"].as_str().unwrap(), "1");
+            assert_eq!(logs[1]["b"].as_str().unwrap(), "2");
+            assert_eq!(up.load_offsets()["cosh"].offset, content.len() as u64);
+        });
+    }
+
+    #[test]
+    fn test_run_once_all_malformed_lines_advance_without_post() {
+        crate::telemetry::metadata::with_cloud_init_disabled(|| {
+            let dir = TempDir::new().unwrap();
+            let up = test_uploader(&dir);
+            let path = up.jsonl_path("cosh");
+            // Nothing shippable: an empty POST must not be attempted, yet the
+            // offset has to move past the dropped lines, otherwise they would
+            // be re-read on every round.
+            let content = b"garbage\n{\"a\":\xff}\n";
+            fs::write(&path, content).unwrap();
+
+            let mut posts = 0;
+            up.run_once_with_post(|_, _| {
+                posts += 1;
+                Ok(())
+            })
+            .unwrap();
+
+            assert_eq!(posts, 0);
+            assert_eq!(up.load_offsets()["cosh"].offset, content.len() as u64);
+            // The consumed lines are not retried on the next round.
+            assert!(
+                up.collect_component("cosh", Some(&up.load_offsets()["cosh"]))
+                    .unwrap()
+                    .is_none()
+            );
+        });
     }
 
     #[test]

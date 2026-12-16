@@ -99,7 +99,7 @@ pub struct CandidatePolicy {
 }
 
 impl CandidatePolicy {
-    /// Validated task policy in its original Cedar representation.
+    /// Validated task policy with the selected subject applied.
     pub fn policy_text(&self) -> &str {
         &self.content.artifact.text
     }
@@ -304,7 +304,22 @@ fn first_task_draft(
         Err(error) => return Err(error.into()),
         Ok(draft) => match prepare_task_policy(draft.policy()) {
             Err(error @ (PolicyError::InvalidPath | PolicyError::WildcardLiteral
-                | PolicyError::Syntax | PolicyError::Validation | PolicyError::PrincipalHeaders | PolicyError::Advice)) => error.to_string(),
+                | PolicyError::Syntax | PolicyError::Validation | PolicyError::PrincipalHeaders | PolicyError::Advice
+                | PolicyError::TaskProgram)) => error.to_string(),
+            Ok(artifact) if !draft.unresolved().is_empty() => {
+                check_deadline(deadline)?;
+                // An incomplete but valid draft is still useful for review. Only replace it with
+                // an admitted answer that has resolved every item; a failed retry should not lose it.
+                let reason = "recheck the outstanding requirements. Requirements covered by a broader rule, explicit file prohibitions and per-command startup approvals are expressible. Keep any genuine ambiguity in unresolved";
+                if let Ok(retry) = generate_policy_draft_after(provider, model, task, deadline, Some(reason))
+                    && retry.unresolved().is_empty()
+                    && let Ok(prepared) = prepare_task_policy(retry.policy())
+                    && !prepared.text.trim().is_empty()
+                {
+                    return Ok((retry, Ok(prepared)));
+                }
+                return Ok((draft, Ok(artifact)));
+            }
             prepared => return Ok((draft, prepared)),
         },
     };
@@ -318,14 +333,15 @@ fn first_task_draft(
 ///
 /// The model receives the task text only; no file contents are sent and no path metadata is
 /// accepted. The draft keeps unresolved items; Strict validation does not prove that task and
-/// policy are semantically equivalent. The artifact preserves the validated draft.
+/// policy are semantically equivalent. The artifact uses the Subject principal.
 ///
 /// As for command proposals, a draft rejected for its syntax, Strict typing or a path literal is
 /// retried once with the local reason. After that retry a syntax or typing failure is an error,
 /// while a persistent path rejection becomes a clarification; unsupported-policy features are
 /// never retried.
 ///
-/// Once admitted, the draft is preserved. Consumer compatibility findings travel in the
+/// A draft with unresolved items gets one chance to resolve them, preserving the first admitted
+/// draft for review if the retry fails. Consumer compatibility findings travel in the
 /// candidate notes. A confirmation that would widen the requested grant needs clarification.
 /// Paths are interpreted lexically; the execution boundary resolves filesystem objects.
 ///
@@ -338,18 +354,39 @@ pub fn propose_task(
     context: &ProposalContext,
     deadline: Instant,
 ) -> Result<ProposalOutcome, ProposalError> {
+    propose_task_for_agent(provider, model, task, context, deadline, None)
+}
+
+/// Generates a task candidate scoped to the optional agent category.
+///
+/// # Errors
+/// Returns the same errors as [`propose_task`] and rejects invalid agent categories.
+pub fn propose_task_for_agent(
+    provider: &dyn ModelProvider,
+    model: &str,
+    task: &TaskInput,
+    context: &ProposalContext,
+    deadline: Instant,
+    agent_type: Option<&str>,
+) -> Result<ProposalOutcome, ProposalError> {
+    use crate::policy_validation::render_task_artifact;
+
+    if let Some(name) = agent_type {
+        crate::validate_task_agent_type(name)?;
+    }
     let deadline = deadline
         .min(context.started + context.ttl)
         .min(Instant::now() + INTENT_BUDGET);
     check_deadline(deadline)?;
     let (draft, prepared) = first_task_draft(provider, model, task, deadline)?;
-    let artifact = match prepared {
+    let admitted_draft = match prepared {
         Ok(artifact) => artifact,
         Err(
             error @ (PolicyError::InvalidPath
             | PolicyError::WildcardLiteral
             | PolicyError::UnsupportedPolicy
             | PolicyError::PrincipalHeaders
+            | PolicyError::TaskProgram
             | PolicyError::Advice),
         ) => {
             check_deadline(deadline)?;
@@ -360,7 +397,7 @@ pub fn propose_task(
         }
         Err(error) => return Err(error.into()),
     };
-    let widening = confirmation_gaps(&artifact.text)?;
+    let widening = confirmation_gaps(&admitted_draft.text)?;
     if !widening.is_empty() {
         check_deadline(deadline)?;
         // Local clarification reasons share the wire limits with model-reported reasons.
@@ -377,10 +414,22 @@ pub fn propose_task(
             reasons,
         });
     }
+    let source = Some(task.text.as_str());
+    let artifact = render_task_artifact(&admitted_draft, None, source)?;
     let gates = human_gates(&artifact.text)?;
     let views = crate::policy_validation::consumer_review(&artifact.text)?;
     let mut notes = candidate_notes(&views.launch, &views.protection, &gates, &views.coverage);
     notes.insert(0, rule_review(&artifact.text)?);
+    let artifact = match agent_type {
+        Some(name) => {
+            notes.insert(
+                0,
+                format!("Agent type: {name:?} applies to every statement."),
+            );
+            render_task_artifact(&admitted_draft, agent_type, source)?
+        }
+        None => artifact,
+    };
     let payload = CandidateContent {
         format_version: CANDIDATE_VERSION,
         status: "CANDIDATE",

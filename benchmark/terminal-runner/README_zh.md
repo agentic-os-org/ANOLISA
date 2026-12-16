@@ -139,6 +139,14 @@ harbor run \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
 
+External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机的
+`agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
+`fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
+
+External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
+只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
+OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
+
 ### Installed mode（harbor 内置）
 
 Installed 模式下，harbor 内置的 `openclaw` agent 在**容器内**运行 OpenClaw（通过 nvm + npm 自动安装）。内置 agent 仅支持固定的一组 provider（`openai`、`anthropic`、`nvidia`）；对于任何 OpenAI 兼容端点（如 DashScope），请使用 `openai` provider 配合 `OPENAI_BASE_URL` / `OPENAI_API_KEY`。Qwen 模型不支持 thinking 模式，需传 `--agent-kwarg thinking=off`。
@@ -170,7 +178,7 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 ### 每次试验隔离
 
-每次试验获得独立的 `~/.openclaw-<profile>` 目录（profile 名称源自 harbor session id），并发试验互不冲突。
+每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
 
 ### 自动 skill 提示
 

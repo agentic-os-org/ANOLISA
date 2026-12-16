@@ -77,6 +77,18 @@ pub enum ObjectKind {
     Osbase,
 }
 
+impl ObjectKind {
+    /// Stable label for diagnostics and wire payloads.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capability => "capability",
+            Self::Component => "component",
+            Self::Adapter => "adapter",
+            Self::Osbase => "osbase",
+        }
+    }
+}
+
 /// Lifecycle status for an installed object.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

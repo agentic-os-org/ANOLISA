@@ -122,6 +122,8 @@ fn options() -> EntryOptions {
         compression_enabled: true,
         search_path_sharing_enabled: true,
         diff_compression_enabled: false,
+        vcs_status_enabled: false,
+        vcs_log_enabled: false,
         html_extraction_enabled: false,
         browser_snapshot_enabled: false,
         mixed_content_enabled: false,
@@ -1483,21 +1485,15 @@ fn before_model_applied_emitted_markers_authorize_retrieve_of_verbatim_originals
     assert_eq!(outcome.artifact_keys.len(), 2);
     assert_eq!(outcome.stats.recoverability, Recoverability::Retrievable);
 
-    // `artifact_keys` mirrors the compressor's pending-key HashMap, whose
-    // iteration order is an implementation detail with no tie to the
-    // read/write input order — zip-positioning `originals` against it
-    // only passes when the hash seed happens to cooperate. The stash key
-    // of each original is its BLAKE3, so pair every original with its
-    // expected key, sort by key, and compare against the sorted emitted
-    // keys: the expectation is derived from the keys themselves, and the
-    // retrieve loop below stays key-aligned.
+    // Reference keys are sorted independently of the tool input order.
+    // Pair each original with its content key so both the identity check
+    // and the retrieval assertions below use the matching payload.
     let mut expected: Vec<(String, &String)> = originals
         .iter()
         .map(|original| (compute_key(original.as_bytes()), original))
         .collect();
     expected.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut emitted = outcome.artifact_keys.clone();
-    emitted.sort();
+    let emitted = outcome.artifact_keys.clone();
     assert_eq!(
         emitted,
         expected
@@ -2232,6 +2228,47 @@ fn pnpm_entry_reports_storage_failure_even_with_profitable_layout() {
     let failing: Arc<dyn StashStore> = Arc::new(FailingStore);
     assert!(matches!(
         post_tool_with_store(&request, &options(), Some(&failing)),
+        Err(RuntimeError::StashWrite { count: 1 })
+    ));
+}
+
+#[test]
+fn vcs_log_entry_reports_storage_failure_even_with_lossless_stage1() {
+    let input: String = (0..12)
+        .map(|i| {
+            format!(
+                concat!(
+                    "commit {i:040x}\n",
+                    "Author: Alice Developer <alice@example.com>\n",
+                    "Date:   Tue Dec {day} 14:51:40 2026 +0800\n",
+                    "\n",
+                    "    feat(tokenless): commit summary number {i}\n",
+                    "    \n",
+                    "    Long rationale paragraph explaining the invariants checked by this change\n",
+                    "    and why callers can rely on lossless fallback when recovery is unavailable.\n",
+                    "    \n",
+                    "    Additional verification context covering colored output, CRLF endings,\n",
+                    "    and byte-exact Stash recovery across all supported CLI and SDK adapters.\n",
+                    "    \n",
+                    "    Signed-off-by: Alice Developer <alice@example.com>\n",
+                    "\n",
+                    " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n",
+                    " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+                ),
+                i = i,
+                day = 1 + i,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut request = post_tool_request(&input);
+    request.command = Some("git log -n 12 --stat".to_owned());
+    request.capabilities.recovery = tokenless_protocol::RecoveryMethod::Shell;
+    let mut opts = options();
+    opts.vcs_log_enabled = true;
+    let failing: Arc<dyn StashStore> = Arc::new(FailingStore);
+    assert!(matches!(
+        post_tool_with_store(&request, &opts, Some(&failing)),
         Err(RuntimeError::StashWrite { count: 1 })
     ));
 }

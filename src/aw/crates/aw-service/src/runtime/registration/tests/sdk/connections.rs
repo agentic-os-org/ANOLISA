@@ -15,7 +15,7 @@ fn sdk_close_waits_for_the_matching_rpc_to_reach_its_reply() {
     let deadline = || Instant::now() + Duration::from_secs(5);
     let cancelled = AtomicBool::new(false);
     f.runtime
-        .handle_connected(callback(&f, &id), deadline(), &cancelled, Some(&rpc))
+        .handle_connected(callback(&f, &id), deadline(), &cancelled, Some(&rpc), None)
         .unwrap();
     drop(peer);
 
@@ -79,12 +79,12 @@ fn sdk_close_reclaims_disconnected_callbacks_before_registration() {
         native_input["tool_use_id"] = json!("fresh-after-early-cancel");
     }
     f.runtime
-        .handle_connected(fresh, deadline(), &cancelled, Some(&next))
+        .handle_connected(fresh, deadline(), &cancelled, Some(&next), None)
         .unwrap();
     // Resume the old worker only after a new callback has used its slot.
     code(
         f.runtime
-            .handle_connected(callback(&f, &id), deadline(), &cancelled, Some(&old)),
+            .handle_connected(callback(&f, &id), deadline(), &cancelled, Some(&old), None),
         "event_cancelled",
     );
     assert!(old.begin_reply().is_err());

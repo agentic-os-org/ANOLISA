@@ -1,7 +1,10 @@
-//! Project one model-visible text slot and preserve its native envelope on replacement.
+//! Project one model-visible text slot and encode its native replacement.
 
 use super::{adapter::HookOutput, Exit, Result};
-use crate::completion::codex_result_status;
+use crate::{
+    adapters::{deepseek, openclaw, pi},
+    completion::codex_result_status,
+};
 use serde_json::{json, Value};
 
 /// Add the bounded evaluation projection to a normalized post-tool callback.
@@ -28,12 +31,52 @@ pub(crate) fn project_within_limit(event: &mut Value, projection: Value) -> Resu
     Ok(())
 }
 
+enum BashExit<'a> {
+    Complete(&'a str),
+    Truncated,
+}
+
+// Worker 1.1.78 accepts a block reason for returned failures but rethrows exceptions.
+fn qoder_bash_exit(native: &Value) -> Option<BashExit<'_>> {
+    if native["hook_event_name"] != "PostToolUseFailure"
+        || native["tool_name"] != "Bash"
+        || native["is_interrupt"] == true
+        || native["tool_input"]["run_in_background"] == true
+        || native["tool_input"]["pty"] == true
+    {
+        return None;
+    }
+    let error = native["error"].as_str()?;
+    let header = error.split('\n').next()?;
+    let digits = header.strip_prefix("Exit code ")?;
+    let code = digits.parse::<u8>().ok()?;
+    if code == 0 || digits != code.to_string() {
+        return None;
+    }
+    // The Worker appends a notice after slicing the first 10,000 UTF-16 units.
+    Some(if error.encode_utf16().nth(10_000).is_some() {
+        BashExit::Truncated
+    } else {
+        BashExit::Complete(header)
+    })
+}
+
+/// A partial callback cannot establish that the original result passed a check.
+pub fn incomplete_result(event: &Value) -> bool {
+    event["name"] == "tool.after"
+        && event["agent"]["adapter"] == "qoder-sdk"
+        && matches!(qoder_bash_exit(&event["native"]), Some(BashExit::Truncated))
+}
+
 fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
     match adapter {
         "sdk" => &native["result"],
         "deepseek-harness" if native["nested"] != true => &native["tool_response"],
         "qoder" | "qwenpaw" | "pi" | "agentscope" | "codex" => &native["tool_response"],
         "qoder-sdk" if native["hook_event_name"] == "PostToolUse" => &native["tool_response"],
+        "qoder-sdk" if matches!(qoder_bash_exit(native), Some(BashExit::Complete(_))) => {
+            &native["error"]
+        }
         "claude-sdk"
             if native["hook_event_name"] == "PostToolUse"
                 && native["tool_name"] == "Bash"
@@ -60,9 +103,21 @@ fn result<'a>(adapter: &str, native: &'a Value) -> &'a Value {
     }
 }
 
-// Only one text block is replaceable: media and multiple blocks retain their
-// native structure and ordering. Qoder/Hermes also expose whole string slots.
 fn text_slot<'a>(
+    adapter: &str,
+    native: &Value,
+    result: &'a Value,
+) -> Option<(&'static str, &'a str)> {
+    let (pointer, text) = candidate_text_slot(adapter, native, result)?;
+    super::adapter::catalog::policy(adapter)?
+        .result_pointers
+        .contains(&pointer)
+        .then_some((pointer, text))
+}
+
+// Only one text block is replaceable: media and multiple blocks retain their
+// native structure and ordering.
+fn candidate_text_slot<'a>(
     adapter: &str,
     native: &Value,
     result: &'a Value,
@@ -215,9 +270,19 @@ pub(crate) fn openclaw_result_failed(value: &Value) -> bool {
         || details["exitCode"].as_f64().is_some_and(|code| code != 0.0)
 }
 
+// Projection and native adoption must agree on which copies form one slot.
+fn paired_text_paths(adapter: &str, native: &Value) -> Option<&'static [&'static str]> {
+    match adapter {
+        "deepseek-harness" if deepseek::mirrored_stdout(native) => Some(&deepseek::BASH_TEXT_PATHS),
+        "pi" if pi::paired_output(&native["tool_response"]) => Some(&pi::TEXT_PATHS),
+        "openclaw" if openclaw::mirrored_exec(native) => Some(&openclaw::EXEC_TEXT_PATHS),
+        _ => None,
+    }
+}
+
 /// Select the supported native text slot without modifying its envelope.
 pub fn project(adapter: &str, native: &Value) -> Option<Value> {
-    if adapter == "deepseek-harness" && !crate::adapters::deepseek::replaceable(native) {
+    if adapter == "deepseek-harness" && !deepseek::replaceable(native) {
         return None;
     }
     if adapter == "claude-sdk" && native.get("aw_source").is_some() {
@@ -252,15 +317,10 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
     let status = match adapter {
         // A replaceable text slot can lack native completion evidence.
         "codex" => codex_result_status(result(adapter, native), native).unwrap_or("success"),
+        "qoder-sdk" if native["hook_event_name"] == "PostToolUseFailure" => "error",
         "qwenpaw" | "agentscope" => value["state"].as_str()?,
         "openclaw" if openclaw_result_failed(&value) => "error",
-        "hermes" => match native["extra"]["status"].as_str()? {
-            "ok" => "success",
-            "error" => "error",
-            "blocked" => "denied",
-            "interrupted" => "interrupted",
-            _ => return None,
-        },
+        "hermes" => crate::completion::hermes_result_status(native)?,
         _ => {
             if value["isError"] == true
                 || native["event"]["isError"] == true
@@ -282,8 +342,8 @@ pub fn project(adapter: &str, native: &Value) -> Option<Value> {
         return None;
     }
     let mut projection = json!({"text":text, "status":status, "content_origin":origin});
-    if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
-        projection["text_paths"] = json!(crate::adapters::deepseek::BASH_TEXT_PATHS);
+    if let Some(paths) = paired_text_paths(adapter, native) {
+        projection["text_paths"] = json!(paths);
     }
     if let Some(command) = command {
         projection["command"] = json!(command);
@@ -299,8 +359,21 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     if adapter == "claude-sdk" && native.get("aw_source").is_some() {
         return crate::adapters::claude_mcp::reply(native, text);
     }
-    if adapter == "deepseek-harness" && !crate::adapters::deepseek::replaceable(native) {
+    if adapter == "deepseek-harness" && !deepseek::replaceable(native) {
         return Err("DeepSeek result has no replaceable single-text success slot".into());
+    }
+    if adapter == "qoder-sdk" && native["hook_event_name"] == "PostToolUseFailure" {
+        let Some(BashExit::Complete(header)) = qoder_bash_exit(native) else {
+            return Err("missing complete Bash exit diagnostic".into());
+        };
+        text_slot(adapter, native, &native["error"]).ok_or("unsupported Bash error slot")?;
+        // Whole-result notices can omit the original exit status.
+        let reason = if text.lines().next() == Some(header) {
+            text.to_owned()
+        } else {
+            format!("{header}\n{text}")
+        };
+        return encode(json!({"decision":"block", "reason":reason}));
     }
     let mut value = decoded_result(adapter, native);
     if adapter == "codex" && !value.is_string() {
@@ -308,12 +381,10 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
     }
     let (pointer, _) =
         text_slot(adapter, native, &value).ok_or("native result has no replaceable text slot")?;
-    let pointer = pointer.to_owned();
-    *value
-        .pointer_mut(&pointer)
-        .ok_or("native result slot disappeared")? = json!(text);
-    if adapter == "deepseek-harness" && crate::adapters::deepseek::mirrored_stdout(native) {
-        value["value"]["stdout"]["text"] = json!(text);
+    for path in paired_text_paths(adapter, native).unwrap_or(&[pointer]) {
+        *value
+            .pointer_mut(path)
+            .ok_or("native result slot disappeared")? = json!(text);
     }
     let response = match adapter {
         "codex" => json!({"continue":false,"reason":text}),
@@ -332,6 +403,10 @@ pub fn reply(adapter: &str, native: &Value, text: &str) -> Result<HookOutput> {
         }
         _ => return Err("unsupported result replacement adapter".into()),
     };
+    encode(response)
+}
+
+fn encode(response: Value) -> Result<HookOutput> {
     Ok(HookOutput {
         exit: Exit::Code(0),
         stdout: serde_json::to_vec(&response)?,

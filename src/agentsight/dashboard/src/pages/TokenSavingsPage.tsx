@@ -51,16 +51,34 @@ function shortId(id: string, len = 16): string {
   return id.length > len ? id.slice(0, len) + '…' : id;
 }
 
-// ─── Types ────────────────────────────────────────────────────────────────────
+const MAX_EPOCH_MS = 9_223_372_036_854; // <= JS Date max (8.64e15) and floor(i64::MAX / 1e6)
 
-type OptimizationCategory = 'tool_output' | 'mcp_response';
+function parseEpochMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n > MAX_EPOCH_MS) return null;
+  const truncated = Math.trunc(n);
+  return truncated > 0 ? truncated : null;
+}
 
 // ─── Category config ──────────────────────────────────────────────────────────
 
-const CATEGORY_CONFIG: Record<OptimizationCategory, { labelKey: MessageKey; color: string; bg: string }> = {
+const CATEGORY_CONFIG: Record<string, { labelKey: MessageKey; color: string; bg: string }> = {
   tool_output: { labelKey: 'ts.toolOutput', color: 'text-orange-700', bg: 'bg-orange-100' },
   mcp_response: { labelKey: 'ts.mcpOutput', color: 'text-violet-700', bg: 'bg-violet-100' },
 };
+
+function getCategoryPresentation(
+  category: string,
+  t: (key: MessageKey) => string,
+): { label: string; color: string; bg: string } {
+  const cfg = Object.prototype.hasOwnProperty.call(CATEGORY_CONFIG, category)
+    ? CATEGORY_CONFIG[category]
+    : undefined;
+  return cfg
+    ? { label: t(cfg.labelKey), color: cfg.color, bg: cfg.bg }
+    : { label: category || '', color: 'text-gray-700', bg: 'bg-gray-100' };
+}
 
 // ─── Pie chart data ───────────────────────────────────────────────────────────
 
@@ -231,13 +249,13 @@ const SavingsBreakdownPanel: React.FC<{ sessions: SessionSavings[] }> = ({ sessi
       </h3>
       <div className="space-y-2">
         {topItems.map((item, idx) => {
-          const cfg = CATEGORY_CONFIG[item.category];
+          const cat = getCategoryPresentation(item.category, t);
           const pct = (item.compounded_saved / maxSaved) * 100;
           return (
             <div key={item.id || idx} className="flex items-center gap-3">
               <span className="text-xs text-gray-400 w-4 text-right">#{idx + 1}</span>
-              <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${cfg.bg} ${cfg.color} flex-shrink-0`}>
-                {t(cfg.labelKey)}
+              <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${cat.bg} ${cat.color} flex-shrink-0`}>
+                {cat.label}
               </span>
               <div className="flex-1 min-w-0">
                 <div className="h-5 bg-gray-100 rounded-full overflow-hidden relative">
@@ -267,7 +285,7 @@ const OptimizationTableRow: React.FC<{ item: OptimizationItem }> = ({ item }) =>
   const { t } = useI18n();
   const locale = useLocaleTag();
   const [expanded, setExpanded] = useState(false);
-  const cfg = CATEGORY_CONFIG[item.category];
+  const cat = getCategoryPresentation(item.category, t);
   const stratConfig = OPTIMIZATION_STRATEGIES[item.strategy];
   const stratStyle = stratConfig ?? { color: 'text-gray-700', bg: 'bg-gray-100', pie: '#9ca3af' };
   const stratLabel = stratConfig ? t(stratConfig.labelKey) : (item.strategy_label || item.strategy);
@@ -280,8 +298,8 @@ const OptimizationTableRow: React.FC<{ item: OptimizationItem }> = ({ item }) =>
     <>
       <tr className="hover:bg-gray-50 transition-colors">
         <td className="px-4 py-3">
-          <span className={`px-2 py-0.5 rounded text-xs font-medium ${cfg.bg} ${cfg.color}`}>
-            {t(cfg.labelKey)}
+          <span className={`px-2 py-0.5 rounded text-xs font-medium ${cat.bg} ${cat.color}`}>
+            {cat.label}
           </span>
           <span className="ml-2 text-xs text-gray-500">{item.title}</span>
         </td>
@@ -456,12 +474,17 @@ export const TokenSavingsPage: React.FC = () => {
 
   // Read URL params for deep-link from homepage
   const targetSessionId = searchParams.get('session_id');
-  const paramStart = Number(searchParams.get('start'));
-  const paramEnd = Number(searchParams.get('end'));
+  const paramStart = parseEpochMs(searchParams.get('start'));
+  const paramEnd = parseEpochMs(searchParams.get('end'));
   const paramAgent = searchParams.get('agent') ?? '';
 
-  const [startMs, setStartMs] = useState(paramStart || (now - 24 * 3600 * 1000));
-  const [endMs, setEndMs] = useState(paramEnd || now);
+  const defaultWindowMs = 24 * 3600 * 1000;
+  const rawEndMs = paramEnd ?? now;
+  const rawStartMs = paramStart ?? (rawEndMs - defaultWindowMs);
+  const hasValidWindow = rawStartMs > 0 && rawStartMs <= rawEndMs;
+
+  const [startMs, setStartMs] = useState(hasValidWindow ? rawStartMs : (now - defaultWindowMs));
+  const [endMs, setEndMs] = useState(hasValidWindow ? rawEndMs : now);
   const [hasQueried, setHasQueried] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState(paramAgent);
 
@@ -535,27 +558,62 @@ export const TokenSavingsPage: React.FC = () => {
     };
   }, [startMs, endMs]);
 
+  const queryRequestIdRef = useRef(0);
+  const queryControllerRef = useRef<AbortController | null>(null);
+  const hasAutoQueriedRef = useRef(false);
+
+  // Invalidate and abort any in-flight savings query on unmount, and reset the
+  // auto-query guard so React 18 StrictMode's mount -> cleanup -> remount cycle
+  // cleanly re-issues the deep-link query instead of dropping its only response.
+  useEffect(() => () => {
+    ++queryRequestIdRef.current;
+    queryControllerRef.current?.abort();
+    queryControllerRef.current = null;
+    hasAutoQueriedRef.current = false;
+  }, []);
+
   const handleQuery = useCallback(async () => {
+    const requestId = ++queryRequestIdRef.current;
+    queryControllerRef.current?.abort();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    queryControllerRef.current = controller;
+
     setLoading(true);
     setError(null);
     setHasQueried(true);
     try {
       const startNs = startMs * 1_000_000;
       const endNs = endMs * 1_000_000;
-      const resp = await fetchTokenSavings(startNs, endNs, selectedAgent || undefined);
+      const resp = await fetchTokenSavings(
+        startNs,
+        endNs,
+        selectedAgent || undefined,
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (requestId !== queryRequestIdRef.current || controller?.signal.aborted) return;
       setSessions(resp.sessions);
       setSummary(resp.summary);
       setStatsAvailable(resp.stats_available);
       setTips(resp.optimization_tips ?? []);
-    } catch (e: any) {
-      setError(e.message || t('ts.fetchFailed'));
+    } catch (e: unknown) {
+      if (requestId === queryRequestIdRef.current && !controller?.signal.aborted) {
+        const message =
+          typeof e === 'object' && e !== null && 'message' in e && typeof (e as { message?: unknown }).message === 'string'
+            ? (e as { message: string }).message
+            : '';
+        setError(message || t('ts.fetchFailed'));
+      }
     } finally {
-      setLoading(false);
+      if (queryControllerRef.current === controller) {
+        queryControllerRef.current = null;
+      }
+      if (requestId === queryRequestIdRef.current && !controller?.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [startMs, endMs, selectedAgent, t]);
 
   // Auto-query on mount when navigated from homepage with URL params
-  const hasAutoQueriedRef = useRef(false);
   useEffect(() => {
     if (targetSessionId && !hasAutoQueriedRef.current) {
       hasAutoQueriedRef.current = true;

@@ -1,5 +1,281 @@
 # Changelog
 
+## 1.4.1
+
+**RPM User-facing Changes**
+
+### Intent & Landlock
+
+- Added the opt-in `agent-sec-cli intent drift --input FILE` advisory check and
+  `intent.drift` RPC, comparing a confirmed task with a proposed action through the
+  configured cloud model. Results do not replace Cedar/PDP authorization. (#11791)
+- Added `agent-sec-cli landlock --probe` filesystem checks and projected static
+  Cedar `file.exec` paths onto executable access; available checks depend on the
+  running Linux Landlock ABI. (#11760)
+- Preserved the leading `--` terminator when proposing deletion policies, so literal
+  `-`-prefixed operands of `rm`, `rmdir` and `unlink` use the existing local
+  parent-directory write proposal instead of unnecessarily requiring a model.
+  (#11884)
+- Constructed Cedar entity identifiers directly, allowing permitted paths and
+  program names containing control characters to reach normal authorization and
+  permission projection without JSON-escape parse failures. (#11530)
+
+### Code Scanner & CLI
+
+- Added mutually exclusive `--code-file FILE` and `--stdin` (`--code-stdin`) source
+  channels to `scan-code`, with UTF-8 and business-frame bounds, for input larger
+  than a single operating-system argv entry. (#11908)
+- Scaled and cached the Rust Python inline-command extractor's bounded regex budget
+  by input size, retaining findings when benign padding makes the source large.
+  (#11903)
+- Kept underscores inside ASCII verdict words, so model fragments such as `PASS_`
+  and `DENY_FLAG` report an unparsable result rather than a guessed verdict.
+  (#11907)
+- Reported invalid chat response body, message and content types in LLM code-scan
+  diagnostics instead of flattening them into an empty error. (#11909)
+- Extended the shipped kernel-module rule to `/usr/sbin/` spellings of `insmod`,
+  `modprobe` and `rmmod`, matching the existing bare-name and `/sbin/` judgments.
+  (#11905)
+
+### Events & Observability
+
+- Ignored `--offset` in the V2 `events --count` and `--count-by` aggregate requests,
+  preserving offset-based ordinary list paging. (#11955)
+- Clamped extreme `--last-hours` windows to the epoch with integer arithmetic,
+  avoiding timestamp-subtraction panics in list and summary queries. (#11927)
+- Reduced an oversized events page at the same cursor on `resource_exhausted`,
+  allowing complete JSON, JSONL and summary reads when smaller pages fit; a single
+  oversized record still fails without a partial report. (#11914)
+- Counted repeated Hermes `before_agent_run` entries with the placeholder run ID
+  as separate turns in both V2 SQLite session-query entry points. (#11685)
+- Accepted the supported V1 basic/extended timestamp and compact-offset spellings
+  in Rust while retaining leap-second rejection, UTC range checks and existing
+  precision; previously stored out-of-range rows remain readable. (#11263)
+
+### Agent Hook Integrations
+
+- Included requested permissions in Cosh `ask` approval details and truncated long
+  display lines without discarding the surrounding summary; PDP decisions and
+  blocked-request messages remain authoritative. (#11892)
+- Failed open on malformed Codex code-scan verdicts or findings rather than
+  blocking benign actions or raising an exception; well-formed results retain
+  their existing allow/block behavior. (#11913)
+- Guarded Qwen Code code-scan verdict, findings and finding metadata types, avoiding
+  malformed-result crashes and zero-finding block notices. (#11502)
+- Guaranteed a string fallback for OpenClaw PII text conversion when serialization
+  or string coercion fails. (#11498)
+- Deduplicated OpenClaw observability tool calls by normalized ID while retaining
+  distinct IDs and entries without IDs. (#11278)
+- Skipped Qoder observability redaction calls for null and blank sensitive values,
+  avoiding unnecessary PII scans and misleading drop diagnostics. (#11633)
+
+### SkillSec & Packaged Skill Score
+
+- Returned retained backup listings with `intentError` and unknown `liveBackup`
+  when intent metadata is damaged or mismatched; explicit removal still fails
+  closed when active recovery state cannot be verified. (#11930)
+- Listed only valid removable backup names in `backups` and reported other directory
+  entries separately in the additive `unrecognized` field. (#11933)
+- Rejected uppercase backup-name spellings instead of silently accepting a name
+  that cannot match the canonical lowercase copy. (#11935)
+- Reported each successfully removed backup once when `--remove` arguments repeat.
+  (#11934)
+- Confined Skill scanner symlink classification to the Skill root descriptor,
+  rejecting paths escaping that root without probing privileged host paths.
+  (#11517)
+- Redacted complete quoted credentials and sensitive mapping keys in the packaged
+  x86_64 Skill Score shared evidence code, and scrubbed overlapping runtime secrets
+  longest-first. The optional runtime still needs its documented preparation;
+  this does not add the Python V1 CLI to the RPM runtime. (#11387)
+
+### Linux Sandbox & Policy Storage
+
+- Denied Unix-datagram `sendmsg` in restricted sandbox networking and blocked x32
+  ABI syscalls in restricted and proxy-routed modes on x86_64. (#11555)
+- Rejected orphaned Policy SQLite `-journal` sidecars before directory preparation,
+  lock acquisition or database creation, matching the existing `-wal`/`-shm` guard.
+  (#11929)
+
+**Source-only Changes (not included in this RPM release)**
+
+- Matched additional destructive `rm` and `kill` option forms in the Python V1
+  classifier; this does not change the RPM Rust CLI's classification. (#11646)
+- Replaced backtracking inline-code extraction with a linear scanner in the Python
+  implementation; this is not a correction to the RPM Rust `scan-code` path.
+  Python scanner sources in optional image recipes are not a default CLI entry.
+  (#11382)
+- Required direct URI-prefix adjacency for remote-identity email classification in
+  Python and pinned the already-strict Rust behavior with tests; there is no new
+  RPM Rust PII detection behavior from this change. (#7000)
+
+**Source/library Changes (RPM delivery unconfirmed)**
+
+- Rejected final-component symlinks in the library's user-tier data-directory
+  resolver. The daemon already uses its separate hardened system resolver; no
+  newly affected installed user entry point was confirmed. (#11130)
+
+**Testing & CI**
+
+- Calibrated Codex PII examples and E2E assertions to distinguish personal-data
+  warnings from credential-level blocks without changing hook policy. (#11473)
+- Synchronized OpenClaw timeout-cleanup regression tests with child readiness and
+  mock timers instead of a fixed startup window; runtime behavior is unchanged.
+  (#11189)
+
+## 1.4.0
+
+**Breaking Changes**
+
+- Unified the `seccore.system` Cedar schema at revision 3: the intent compiler, CLI and
+  daemon consume the runtime schema, and the authoring skill ships a regular file whose
+  staged bytes are compared with it. Re-author and re-deploy existing Cedar policies so
+  their schema references match revision 3. (#10814)
+- Bound the built-in `cosh` matcher to `processName=cosh`. Re-apply the policy binding
+  for hosts that relied on the previous built-in selector. (#11040)
+- Made Scope CLI and RPC operations read-only and moved deploy and withdraw to the source
+  Policy while retaining the last admitted execution snapshot. Switch scripted scope
+  deployments to Policy-based deploy and withdraw, and target packaged GitHub credential
+  grants to an Agent type and non-root owner UID. (#11295)
+
+**Policy Enforcement Backends**
+
+- Added a native Lua-LSM PEP backend with a translator, protocol and deployment client
+  that persists a receipt before registration, verifies kernel module state and resumes
+  incomplete initialization after a daemon restart. (#10506)
+- Deployed each selected route independently and reported per-route translate and deploy
+  results in `status.deployments[]`, so a failing route no longer blocks the others.
+  (#11025)
+- Marked file permits as skipped in AgentSight selection and pinned each skip's source
+  statement and reason onto the policy revision and process scope. (#11100)
+- Added `agent-sec-cli landlock --policy FILE -- PROGRAM` and the `asc-landlock` crate,
+  projecting positive Cedar file and directory grants onto Landlock ABI 3. (#11262)
+- Projected directory grants onto their descendants and tracked file restrictions that
+  Landlock cannot guarantee as separate diagnostics before building a ruleset. (#11301)
+- Added a Landlock rehearsal mode and versioned launch reports on a separate status pipe,
+  with runtime ABI probing that selects filesystem rights per version (ABI 2 `REFER`,
+  ABI 3 `TRUNCATE`, ABI 5 device `IOCTL_DEV`). (#11375)
+
+**Cedar Policy Engine**
+
+- Accepted `@id`-labelled Cedar file-protection rules and either a bare `principal` or
+  `principal is SecCore::Subject` in the shared compiler, while automatic deployment
+  still requires a verifiable process target. (#11067)
+- Derived parent-directory write requests for literal `rm`, `rmdir` and `unlink` operands
+  and documented the request in the bilingual policy CLI guide. (#11112)
+- Added read requests for the Linux resolver and NSS files when a combined command and
+  runtime preset request network access, sending them through normal path binding and
+  PDP evaluation. (#11114)
+- Shared task rendering between daemon and CLI, exported subject rules with the agent
+  guard and consecutive numeric IDs, and normalized redundant file-operation forbids and
+  read exclusions. (#11188)
+- Charged list operands of comparison conditions against the shared node budget, so `in`
+  and array `eq`/`ne` rules are bounded like scalar rules. (#11268)
+
+**Scanner & Policy Engine**
+
+- Ignored flag values when extracting subcommands for git, npm, pip, docker, cargo, go,
+  gem, yarn, pnpm and bundle rules, so option arguments are no longer read as commands.
+  (#11023)
+- Accepted `],` as a list terminator in rule authoring, matching the existing entry-level
+  comma tolerance. (#11058)
+- Applied the linear candidate prefilter to any plain regex rule above the budget ceiling
+  instead of only Bash rules, keeping findings unchanged while bounding large Python
+  scans. (#11068)
+- Rejected non-mapping rule documents and non-string `regex` fields with the existing
+  typed validation error. (#11104)
+- Extended sibling scan rules to `rmmod`, `dill`/`cPickle` deserialization and further
+  data-exfiltration APIs. (#11113)
+- Matched fallback Judge verdicts on standalone ASCII tokens only and reported ERROR
+  instead of inventing a verdict when no token is present. (#11282)
+- Rejected non-string `target_regexes_ref` values with the existing rule-reference error
+  instead of a raw `TypeError`. (#11289)
+- Validated Ollama response bodies as JSON objects and raised a descriptive error for
+  array, null, string, number and boolean bodies. (#11045)
+
+**Agent Hook Integrations**
+
+- Bypassed PII scanning for explicit `None` metrics and deduplicated per-record scans in
+  the Hermes plugin. (#10886)
+- Extended the Codex hook payload guard to `prompt_scanner_hook.py` and
+  `skill_ledger_hook.py`, returning silently on non-object payloads. (#11096)
+- Normalized the trimmed `qwen-code` alias to `qwencode` in both hook generations.
+  (#11101)
+- Added a `Requested permissions` section to Cosh command-mode governance notifications,
+  grouped by the five shell action categories. (#11127)
+- Failed open on malformed prompt-scanner results in the Codex and Cosh hooks and coerced
+  non-string verdicts to `pass`. (#11252)
+- Coerced non-string Qwen prompt-scanner verdicts to `pass` before the pass/error check.
+  (#11255)
+- Validated Hermes code-scan `tool_name`, `args` and `args[args_key]` types and warned on
+  non-object scan JSON. (#11257)
+- Short-circuited null and undefined observability values in the OpenClaw plugin and
+  guaranteed a string fallback for serialized stdin. (#11259)
+
+**Daemon, Event Store & Telemetry**
+
+- Removed staged maintenance marker temp files on every error path in both the V1 and V2
+  implementations. (#10676)
+- Preserved sub-second precision when rendering nanosecond timestamps and truncated
+  sub-microsecond nanoseconds onto the correct second. (#10700)
+- Persisted the cleaned `traceId` alias as `trace_id` in the daemon client without
+  mutating caller payloads. (#10873)
+- Raised contextual `ValueError`s on time overflow instead of leaking conversion errors.
+  (#11041)
+- Validated daemon client timeouts as positive non-boolean integers within the protocol
+  limit before any socket I/O. (#11047)
+- Counted session security events with a scoped SQLite `GROUP BY category, result`
+  instead of the bounded correlation-candidate list. (#11083)
+- Shared one candidate read per correlation group and kept tail matches when a group
+  filled a full candidate page. (#11084)
+- Treated non-finite maintenance marker values as absent so the next call can replace
+  them with a normal timestamp. (#11169)
+- Opened maintenance gate files with `O_NOFOLLOW` and required a regular file, reading
+  hostile entries as absent. (#11261)
+- Rejected leap-second timestamps in `parse_iso` and at the repository boundary.
+  (#11265)
+- Tolerated malformed stored session metrics by returning an empty mapping and treating
+  non-integer byte counters as zero. (#11269)
+- Ordered equal timestamps by `event_id` in the newest-first security event query, count
+  and summary subqueries. (#11270)
+- Retried interrupted telemetry writes instead of dropping the record. (#11293)
+- Rejected orphaned policy database sidecars before directory preparation and lease
+  acquisition. (#11297)
+
+**Linux Sandbox**
+
+- Snapshotted the environment through `vars_os()` and skipped non-Unicode entries when
+  planning host proxy routes. (#11266)
+- Resolved loopback proxy endpoints through parsed URL hosts, accepting IPv6 loopback
+  addresses alongside `localhost`. (#11267)
+- Replaced regex unescaping in the sandbox failure handler with a single-quote payload
+  scanner that preserves literal backslashes. (#11288)
+
+**CLI & Reporting**
+
+- Rendered exact `--last-hours` values in the summary label and omitted the `.0` suffix
+  for whole hours. (#10640)
+- Ignored `--offset` for `--count` and `--count-by` aggregates while keeping it for list
+  paging. (#10657)
+- Escaped control bytes as visible `\xNN` mnemonics in human-readable scan-prompt
+  summaries and event output. (#11292)
+
+**Skill Score & Skill Ledger Runtime**
+
+- Skipped dangling symlink entries during skill discovery and propagated only real stat
+  I/O errors. (#11059)
+- Added a `backups` SkillSec command that lists retained rollback copies and removes only
+  explicitly named ones under the per-Skill lock. (#11064)
+- Streamed Skill Score Judge replies across SSE events and used cumulative token counts
+  with the existing bounded truncation retry. (#11152)
+
+**Testing & CI**
+
+- Waited for the daemon listener with a shared bounded retry in the local and CI tracing
+  suites. (#10908)
+- Imported a Cedar fixture in the SecCore Linux E2E job and verified AgentSight forbids,
+  skipped file permits and the Gateway credential rule. (#11145)
+- Retried copied-executable spawns on `ETXTBSY` in scope-discovery tests. (#11264)
+
 ## 1.3.1
 
 **Breaking Changes**

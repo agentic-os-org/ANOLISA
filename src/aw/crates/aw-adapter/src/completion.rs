@@ -85,6 +85,14 @@ pub fn result_status(adapter: &str, event: &Value) -> Option<&'static str> {
             }
             _ => None,
         },
+        "hermes"
+            if matches!(
+                event["native"]["hook_event_name"].as_str(),
+                Some("transform_tool_result" | "post_tool_call")
+            ) =>
+        {
+            hermes_result_status(&event["native"])
+        }
         "codex" if event["native"]["hook_event_name"] == "PostToolUse" => {
             codex_result_status(result, &event["native"])
         }
@@ -106,6 +114,27 @@ pub fn result_status(adapter: &str, event: &Value) -> Option<&'static str> {
             Some(false) => Some("success"),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+/// Public audit can identify a completed Codex callback even when its text has no exit status.
+pub fn audit_result_status(adapter: &str, event: &Value) -> Option<&'static str> {
+    result_status(adapter, event).or_else(|| {
+        (adapter == "codex"
+            && event["name"] == "tool.after"
+            && event["native"]["hook_event_name"] == "PostToolUse"
+            && event["native"]["tool_response"].is_string())
+        .then_some("unknown")
+    })
+}
+
+pub(crate) fn hermes_result_status(native: &Value) -> Option<&'static str> {
+    match native["extra"]["status"].as_str()? {
+        "ok" => Some("success"),
+        "error" => Some("error"),
+        "blocked" => Some("denied"),
+        "cancelled" | "interrupted" => Some("interrupted"),
         _ => None,
     }
 }

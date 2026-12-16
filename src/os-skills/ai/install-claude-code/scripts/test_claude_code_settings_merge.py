@@ -138,6 +138,24 @@ class SettingsMergeTests(unittest.TestCase):
         self.assert_dashscope_env(document, "sk-plain")
         self.assertEqual(len(self.backups()), 1, "the previous file must be backed up")
 
+    def test_existing_settings_with_utf8_bom_are_merged(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        bom_payload = b"\xef\xbb\xbf" + json.dumps(EXISTING_SETTINGS).encode("utf-8")
+        self.settings.write_bytes(bom_payload)
+        result = self.run_installer("sk-bom")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        raw_after = self.settings.read_bytes()
+        self.assertFalse(raw_after.startswith(b"\xef\xbb\xbf"))
+        document = json.loads(raw_after.decode("utf-8"))
+        self.assertEqual(document["permissions"], EXISTING_SETTINGS["permissions"])
+        self.assertEqual(document["statusLine"], EXISTING_SETTINGS["statusLine"])
+        self.assertEqual(document["env"]["KEEP_ME"], "yes")
+        self.assert_dashscope_env(document, "sk-bom")
+        backups = self.backups()
+        self.assertEqual(len(backups), 1, "the previous file must be backed up")
+        self.assertEqual(backups[0].read_bytes(), bom_payload)
+
     def test_api_key_with_quotes_and_backslashes_stays_loadable(self):
         self.write_settings("{}")
         result = self.run_installer(WEIRD_KEY)

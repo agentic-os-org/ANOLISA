@@ -66,7 +66,6 @@ def load_module() -> types.ModuleType:
 class ProbeTests(unittest.TestCase):
     def test_valid_but_unwired_events_are_unavailable(self) -> None:
         for event, fields in (
-            ("permission.request", {"tool_name": {"const": "run"}}),
             ("compact.before", {}),
             ("compact.after", {}),
             ("subagent.start", {}),
@@ -125,7 +124,12 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
         self.tasks: list[FakeTask] = []
 
     def fake_language(
-        self, profile: ProfileSource, handler: Any, routes: list[dict] | None
+        self,
+        profile: ProfileSource,
+        handler: Any,
+        routes: list[dict] | None,
+        *,
+        on_approval_requested: Any = None,
     ) -> LanguageSource:
         source = LanguageSource(
             Instance(
@@ -134,6 +138,7 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
                 availability=profile.availability,
                 capabilities=profile.capabilities,
                 install=lambda _: True,
+                on_approval_requested=on_approval_requested,
             )
         )
         source.instance.state = "ready"
@@ -150,6 +155,7 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
 
         async def open_task(**options: Any) -> FakeTask:
             task = FakeTask(handler)
+            task.binding = {"instance_id": f"task-{len(self.tasks)}"}
             task.routes["hooks"] = negotiated
             self.tasks.append(task)
             await source.instance.installed(task.routes, install=options.get("install"))
@@ -165,13 +171,21 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
         handler: Any,
         *,
         routes: list[dict] | None = None,
+        origin: str = "builtin",
         **options: Any,
     ) -> ProfileSource:
-        profile = ProfileSource.probe(document(*declarations), **options)
+        profile = ProfileSource.probe(document(*declarations, origin=origin), **options)
         self.addAsyncCleanup(profile.teardown)
         profile.install()
         profile.verify()
-        await profile.activate(self.fake_language(profile, handler, routes))
+        await profile.activate(
+            self.fake_language(
+                profile,
+                handler,
+                routes,
+                on_approval_requested=options.get("on_approval_requested"),
+            )
+        )
         return profile
 
 
@@ -617,3 +631,49 @@ class ProfileRuntimeTests(ProfileFixture):
             self.module.other({})
         with self.assertRaisesRegex(AwError, "source_unavailable"):
             cached({})
+
+    async def test_positional_only_receiver_allows_matching_kwarg_input(self) -> None:
+        cases = (
+            (
+                "PosOnlyPermissionAgent",
+                "permission.request",
+                capability("block", "ask", actions=("report",), mode="control"),
+                {"on_approval_requested": lambda *_: "allow_once"},
+            ),
+            (
+                "PosOnlyToolAgent",
+                "tool.before",
+                capability("block", "replace_input", actions=("report",), mode="control"),
+                {},
+            ),
+        )
+        for cls_name, event, hook_cap, extra_opts in cases:
+            with self.subTest(event=event):
+                class PosOnlyAgent:
+                    async def run(agent, /, **kwargs):
+                        return (agent, kwargs["agent"]["payload"])
+
+                setattr(self.module, cls_name, PosOnlyAgent)
+                spec = target(
+                    MODULE,
+                    f"{cls_name}.run",
+                    call="async",
+                    hooks={event: hook_cap},
+                    fields={
+                        "tool_name": {"const": "run"},
+                        "input": field("kwarg.agent.payload", "json"),
+                    },
+                )
+                profile = await self.activate(
+                    [spec], AsyncMock(return_value=CONTINUE), **extra_opts
+                )
+                posonly_agent = PosOnlyAgent()
+                async with profile.request():
+                    result = await posonly_agent.run(
+                        agent={"payload": {"items": ["checked"]}}
+                    )
+                self.assertIs(result[0], posonly_agent)
+                self.assertEqual(result[1], {"items": ["checked"]})
+                task = self.tasks[-1]
+                self.assertEqual([name for name, _ in task.events], [event])
+                self.assertEqual(task.events[0][1]["input"], {"items": ["checked"]})

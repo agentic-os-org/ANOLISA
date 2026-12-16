@@ -102,6 +102,7 @@ fn legacy_hook_admission_atomically_excludes_protocol_enable() {
     thread::scope(|threads| {
         let opening = threads.spawn(|| {
             fixture.runtime.open_hook(
+                None,
                 fixture.id.clone(),
                 fixture.event(),
                 b"{}".to_vec(),
@@ -128,8 +129,7 @@ fn completed_uncorrelated_event_cannot_switch_protocol() {
         .open(
             fixture.id.clone(),
             fixture.event(),
-            None,
-            None,
+            crate::runtime::EventInput::Reported(None),
             deadline(),
             Arc::new(AtomicBool::new(false)),
         )
@@ -288,6 +288,7 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
     );
     let guard = hooks.lock().unwrap();
     let locked = runtime.open_hook(
+        None,
         "fixture".into(),
         json!({
             "name": "tool.before", "session_id": "session", "tool": {"call_id": "call"}
@@ -323,8 +324,7 @@ fn release_timeout_keeps_instance_draining_until_cleanup_can_finish() {
         .open(
             "fixture".into(),
             json!({}),
-            None,
-            None,
+            crate::runtime::EventInput::Reported(None),
             Instant::now() + Duration::from_secs(1),
             Arc::new(AtomicBool::new(false)),
         )

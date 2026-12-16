@@ -16,6 +16,11 @@ python3 src/aw/scripts/check.py
 门禁执行 Python 行为测试、格式、Clippy、locked Rust 测试、摘要向量、rustdoc、布局与能力清单检查。
 日志标出失败命令，每条命令有期限和所属进程清理。修改 AW 实现需通过完整 Linux 门禁；打包流程见[源码构建](../../contribute/zh/aw/building.md)。
 
+仅涉及 Adapter 的 PR 按完整差异选择对应的 CLI 专属测试和关联消费者。例如 Pi 和
+Qoder SDK 相互验证工具选择，修改 Pi 时两组都会运行。所有 AW 变更都运行公共测试和工作区结构检查。
+PR 仅在涉及 ws-ckpt Provider 的输入时才编译和测试该 Provider。上面的本地命令、合并队列、主线与发行分支推送
+及手动检查均运行全部测试。详见 [CI 选择规则](docs/design/zh/development/validation.md)。
+
 | 改动范围 | 最小本地验证命令 |
 | --- | --- |
 | 文档与链接 | `bash scripts/docs-lint.sh && python3 scripts/docs-link-check.py && python3 -B -m unittest src/aw/tests/test_ci_scope_docs.py` |
@@ -35,7 +40,7 @@ python3 src/aw/scripts/check.py
 | 方向 | 推荐起步任务 | 入口文档 |
 | --- | --- | --- |
 | 新框架适配与 SDK 桥接 | 用 `LanguageSource`（`aw_sdk.sources` / `@anolisa/aw-sdk/sources`）接入新的 Python/Node.js Agent 并补充示例；新增可选 SDK 适配包或薄层原生 Adapter 并补齐 `regression-matrix.json` 覆盖。 | [双语言 Runtime SDK](../../docs/developer-guide/zh/aw/deployment/native-sdk.md) · [Agent 接入索引](../../docs/developer-guide/zh/aw/native-agents.md) |
-| 轻量外部 Provider | 基于 `aw-provider/v1alpha1`（`describe` / `validate_config` / `invoke`）编写独立 Provider，例如工作区／文件快照、规则或语义命令／提示词检查、自定义审计输出或结果过滤。 | [Provider 开发与分发](../../docs/developer-guide/zh/aw/providers/index.md) · [Provider 协议](../../docs/developer-guide/zh/aw/providers/protocol.md) |
+| 轻量外部 Provider | 基于 `aw-provider/v1alpha2`（`describe` / `validate_config` / `invoke`）编写独立 Provider，例如工作区／文件快照、规则或语义命令／提示词检查、自定义审计输出或结果过滤。 | [Provider 开发与分发](../../docs/developer-guide/zh/aw/providers/index.md) · [Provider 协议](../../docs/developer-guide/zh/aw/providers/protocol.md) |
 | 文档与示例完善 | 补充可运行的端到端示例、新版本 Agent 排错指南，或完善中英文（`en/` + `zh/`）文档一致性与导航。 | [快速入门](../../docs/user-guide/zh/aw/index.md) · [文档规范](../../specs/documentation-standard.md) |
 
 向本仓库提交新框架或新 Provider PR 前，建议先开 Issue 说明目标框架／协议边界与本地验证方式，并遵循[仓库贡献指南](../../CONTRIBUTING_zh.md)。
@@ -62,7 +67,7 @@ python3 scripts/check.py
 Adapter 管理原生方言；CLI 管理参数、信号和资源；service 管理状态、预算与审计。
 架构图见[设计索引](docs/design/zh/README.md)，文档读者与写作要求见 [AGENTS.md](AGENTS.md#documentation-audiences-and-writing)。
 
-Rust、Python、JavaScript 文件上限为 699 行，600 行时提示拆分；既有 validation.rs 的 711 行例外保持固定。
+Rust、Python、JavaScript 文件上限为 699 行，600 行时提示拆分。
 修改边界时更新 `scripts/check_layout.py` 及行为测试。测试输出放在 `target/`，显式清理所属进程、容器和临时目录。
 
 ## CI 结果

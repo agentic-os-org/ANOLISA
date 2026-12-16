@@ -58,7 +58,7 @@ migrator 或版本化接口承接，不要求保留 Python 运行时。
 - V1 daemon 是 per-user Unix socket 服务，当前默认 registry 有 9 个 method；
 - V1 daemon 当前提供 health、Skill Ledger notify、security event/observability query 和后台
   Skill Ledger activation，不执行八个 security action；
-- V1 query handler 直接同步读取 SQLite，存在阻塞 event loop 的实现缺口；
+- V1 query handler 同步读取 SQLite，由 daemon 交给 worker thread 执行，不阻塞 event loop；
 - V1 Skill Ledger job 使用持久 Python worker，这是实现细节而不是兼容目标；
 - security event 当前写 JSONL 与 SQLite，部分 action 具有专用 sanitizer；
 - 当前 trace_id 是 opaque correlation string，不是 OTel TraceId；

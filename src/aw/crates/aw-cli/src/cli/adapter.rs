@@ -1,6 +1,6 @@
 //! CLI-owned binding and persistent-install orchestration.
 
-use super::{read_file, Arguments, Exit, Result};
+use super::{Arguments, Exit, Result};
 pub(super) use aw_adapter::*;
 use aw_exec::{CommandSpec, PackageLeases};
 use aw_service::Binding;
@@ -71,8 +71,15 @@ pub(super) fn install(args: &Arguments) -> Result<Exit> {
     if args.flags.contains_key("--pid") || args.flags.contains_key("--remove") {
         return super::attachment::install(args);
     }
-    args.check(&["--config", "--agent", "--native-profile"], false)?;
-    let bytes = read_file(args.required("--config")?, 4 * 1024 * 1024)?;
+    args.check(
+        &["--config", "--agent", "--binding", "--native-profile"],
+        false,
+    )?;
+    let bytes = crate::configuration::load(
+        Path::new(args.required("--config")?),
+        args.flags.get("--binding").map(Path::new),
+    )?
+    .bytes;
     let config = aw_config::Validator::new()?.parse(&bytes)?;
     let target = args.required("--agent")?;
     let name = config.as_value()["spec"]["agents"][target]["adapter"]

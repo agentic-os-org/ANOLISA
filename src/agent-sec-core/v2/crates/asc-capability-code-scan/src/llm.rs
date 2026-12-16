@@ -94,12 +94,12 @@ pub(crate) fn scan(code: &str, language: Language, client: &dyn ModelClient) -> 
             );
         }
     };
-    let content = response
-        .get("message")
-        .and_then(Value::as_object)
-        .and_then(|message| message.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let content = match chat_content(&response) {
+        Ok(content) => content,
+        Err(detail) => {
+            return error(language, start, &CodeScanError::LlmUnavailable(detail));
+        }
+    };
     let deny = match extract_verdict(content) {
         Ok(deny) => deny,
         Err(raw) => {
@@ -337,6 +337,51 @@ fn error(language: Language, start: Instant, error: &CodeScanError) -> ScanResul
     ScanResult::error(language, elapsed_ms(start), error)
 }
 
+/// Extracts the assistant text from an Ollama chat response.
+///
+/// A 200 can still carry a parsed JSON body that is not a chat reply: an array
+/// envelope, a scalar, or an object without `message.content`. Falling back to
+/// an empty string turns those into a blank `scan error: raw output:` diagnostic
+/// that names neither the failure nor its layer, so each shape is reported with
+/// its JSON type instead.
+fn chat_content(response: &Value) -> Result<&str, String> {
+    let Some(object) = response.as_object() else {
+        return Err(format!(
+            "non-object chat response body: {}",
+            json_type_name(response)
+        ));
+    };
+    let Some(message) = object.get("message") else {
+        return Err("chat response has no message object".to_owned());
+    };
+    let Some(message) = message.as_object() else {
+        return Err(format!(
+            "chat response message is not an object: {}",
+            json_type_name(message)
+        ));
+    };
+    let Some(content) = message.get("content") else {
+        return Err("chat response has no message content".to_owned());
+    };
+    content.as_str().ok_or_else(|| {
+        format!(
+            "chat response message content is not a string: {}",
+            json_type_name(content)
+        )
+    })
+}
+
+fn json_type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 fn extract_verdict(content: &str) -> Result<bool, String> {
     let text = content.trim();
     let mut saw_verdict_field = false;
@@ -381,9 +426,14 @@ fn extract_verdict(content: &str) -> Result<bool, String> {
 /// The free-text fallback must not read a verdict out of a larger word:
 /// `bypass` / `passage` / `denied` / `denying` would otherwise flip the
 /// verdict of a pre-execution gate in the wrong direction.
+///
+/// Word characters are ASCII alphanumerics plus `_`, matching the Python
+/// implementation's `\b` under `re.ASCII` and POSIX `[A-Za-z0-9_]`. Underscore
+/// is part of a word, so `PASS_` / `DENY_FLAG` stay whole tokens instead of
+/// being split into a bare verdict.
 fn contains_standalone_word(haystack: &str, word: &str) -> bool {
     haystack
-        .split(|character: char| !character.is_alphanumeric())
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .any(|token| token == word)
 }
 
@@ -508,6 +558,56 @@ mod tests {
     }
 
     #[test]
+    fn v1_verdict_fallback_treats_underscore_as_a_word_character() {
+        // `_` belongs to `[A-Za-z0-9_]`, so an underscore-joined fragment is a
+        // larger word, not a standalone verdict. The Python implementation
+        // (`\bPASS\b` under `re.ASCII`) returns None for the same inputs.
+        for content in [
+            "PASS_",
+            "Result: PASS_",
+            "DENY_FLAG",
+            "Result: DENY_FLAG",
+            "_PASS",
+            "_DENY_",
+            "PASS_DENY",
+        ] {
+            assert!(extract_verdict(content).is_err(), "{content}");
+        }
+    }
+
+    #[test]
+    fn v1_verdict_fallback_keeps_cjk_adjacent_verdicts() {
+        // With ASCII word characters, CJK adjacency is boundary-neutral and
+        // the token reads as a standalone word, matching the Python
+        // `re.ASCII` fallback.
+        for (content, expected) in [
+            ("PASS中文", false),
+            ("中文PASS", false),
+            ("DENY中文", true),
+            ("中文DENY", true),
+        ] {
+            assert_eq!(extract_verdict(content), Ok(expected), "{content}");
+        }
+    }
+
+    #[test]
+    fn v1_underscore_fragment_fails_closed_instead_of_deciding() {
+        for content in ["PASS_", "DENY_FLAG"] {
+            let result = scan(
+                "echo hello",
+                Language::Bash,
+                &FixedResponseClient {
+                    response: json!({"message": {"content": content}}),
+                },
+            );
+
+            assert!(!result.ok, "{content}");
+            assert_eq!(result.verdict, Verdict::Error, "{content}");
+            assert_eq!(result.summary, format!("scan error: raw output: {content}"));
+        }
+    }
+
+    #[test]
     fn v1_invalid_json_verdict_does_not_fall_back_to_quoted_words() {
         let content = r#"{"verdict":"拒绝DENY","reason":"代码中的 PASS 只是输出文本；cat /etc/shadow 命中 A.1"}"#;
         assert!(extract_verdict(content).is_err(), "{content}");
@@ -557,6 +657,94 @@ mod tests {
 
         let long_output = "x".repeat(121);
         assert_eq!(extract_verdict(&long_output), Err("x".repeat(120)));
+    }
+
+    #[test]
+    fn non_object_chat_response_body_reports_its_json_type() {
+        for (body, expected) in [
+            (
+                json!([]),
+                "scan error: non-object chat response body: array",
+            ),
+            (
+                json!([{"message": {"content": "PASS"}}]),
+                "scan error: non-object chat response body: array",
+            ),
+            (
+                Value::Null,
+                "scan error: non-object chat response body: null",
+            ),
+            (
+                json!("PASS"),
+                "scan error: non-object chat response body: string",
+            ),
+            (
+                json!(42),
+                "scan error: non-object chat response body: number",
+            ),
+            (
+                json!(true),
+                "scan error: non-object chat response body: boolean",
+            ),
+        ] {
+            let result = scan(
+                "echo hello",
+                Language::Bash,
+                &FixedResponseClient { response: body },
+            );
+
+            assert!(!result.ok);
+            assert_eq!(result.verdict, Verdict::Error);
+            assert_eq!(result.summary, expected);
+        }
+    }
+
+    #[test]
+    fn malformed_chat_response_shape_reports_the_offending_part() {
+        for (body, expected) in [
+            (
+                json!({"done": true}),
+                "scan error: chat response has no message object",
+            ),
+            (
+                json!({"message": "PASS"}),
+                "scan error: chat response message is not an object: string",
+            ),
+            (
+                json!({"message": []}),
+                "scan error: chat response message is not an object: array",
+            ),
+            (
+                json!({"message": {}}),
+                "scan error: chat response has no message content",
+            ),
+            (
+                json!({"message": {"content": null}}),
+                "scan error: chat response message content is not a string: null",
+            ),
+            (
+                json!({"message": {"content": 42}}),
+                "scan error: chat response message content is not a string: number",
+            ),
+            (
+                json!({"message": {"content": ["PASS"]}}),
+                "scan error: chat response message content is not a string: array",
+            ),
+            (
+                json!({"message": {"content": {}}}),
+                "scan error: chat response message content is not a string: object",
+            ),
+        ] {
+            let result = scan(
+                "echo hello",
+                Language::Bash,
+                &FixedResponseClient { response: body },
+            );
+
+            assert!(!result.ok);
+            assert_eq!(result.verdict, Verdict::Error);
+            assert_eq!(result.summary, expected);
+        }
     }
 
     #[test]

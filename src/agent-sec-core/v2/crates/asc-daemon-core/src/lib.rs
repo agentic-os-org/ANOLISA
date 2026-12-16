@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod authorization;
+pub use asc_policy_types::denial::Denial;
 pub use authorization::{
     AuthorizationError, AuthorizationEvaluator, AuthorizationReceiptSink, AuthorizationService,
 };

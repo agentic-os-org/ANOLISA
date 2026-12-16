@@ -1,14 +1,22 @@
 //! Safe Agent-run grouping and compaction split-point selection.
 //!
 //! Compaction may only cut the transcript at complete semantic boundaries: a
-//! full Agent run spans one user prompt through its final assistant response,
-//! and an assistant tool call is indivisible from all of its tool results.
+//! full Agent run spans one user prompt through its final assistant response
+//! or explicit cancellation. A tool call is indivisible from its result.
 //! Any malformed tool-protocol structure fails closed.
 
 use std::collections::HashSet;
 use std::fmt;
 
-use crate::provider::Message;
+use crate::provider::{Message, MessageContent};
+
+/// System message persisted after a cancelled run's paired tool results.
+pub(crate) const CANCELLED_RUN_MARKER: &str = "[Agent run cancelled by the user.]";
+
+pub(super) fn is_cancelled_run_marker(message: &Message) -> bool {
+    message.role == "system"
+        && matches!(&message.content, MessageContent::Text(text) if text == CANCELLED_RUN_MARKER)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Malformed tool-protocol structure detected while grouping a transcript.
@@ -143,9 +151,21 @@ pub(crate) fn is_safe_split_point(messages: &[Message], index: usize) -> bool {
     }
 }
 
-fn last_compactable_run_index(runs: &[RunSpan], preserve_recent_runs: usize) -> Option<usize> {
-    let preserve = preserve_recent_runs.max(1);
-    (runs.len() > preserve).then(|| runs.len() - preserve)
+fn recent_run_cuts<'a>(
+    messages: &'a [Message],
+    runs: &'a [RunSpan],
+    preserve_recent_runs: usize,
+    compacted_through: usize,
+    completed_only: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let eligible = runs.len().saturating_sub(preserve_recent_runs.max(1));
+    runs.iter()
+        .take(eligible)
+        .skip_while(move |run| run.end <= compacted_through)
+        .take_while(move |run| {
+            !completed_only || transcript_ends_with_complete_agent_run(messages, **run)
+        })
+        .map(|run| run.end)
 }
 
 fn choose_target_cut(
@@ -168,14 +188,18 @@ fn transcript_ends_with_complete_agent_run(messages: &[Message], run: RunSpan) -
     messages[run.start..run.end]
         .iter()
         .rev()
-        .find(|message| matches!(message.role.as_str(), "user" | "assistant" | "tool"))
-        .is_some_and(|message| {
-            message.role == "assistant"
-                && message
+        .find_map(|message| match message.role.as_str() {
+            "user" | "tool" => Some(false),
+            "assistant" => Some(
+                message
                     .tool_calls
                     .as_ref()
-                    .is_none_or(|calls| calls.is_empty())
+                    .is_none_or(|calls| calls.is_empty()),
+            ),
+            _ if is_cancelled_run_marker(message) => Some(true),
+            _ => None,
         })
+        .unwrap_or(false)
 }
 
 /// Reports whether the transcript's last Agent run is still in flight.
@@ -208,10 +232,17 @@ pub(crate) fn has_new_compactable_prefix(
     messages: &[Message],
     preserve_recent_runs: usize,
     compacted_through: usize,
+    completed_only: bool,
 ) -> Result<bool, BoundaryError> {
     let runs = group_agent_runs(messages)?;
-    Ok(last_compactable_run_index(&runs, preserve_recent_runs)
-        .is_some_and(|index| runs[index].start > compacted_through))
+    let mut cuts = recent_run_cuts(
+        messages,
+        &runs,
+        preserve_recent_runs,
+        compacted_through,
+        completed_only,
+    );
+    Ok(cuts.next().is_some())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +261,8 @@ pub(crate) enum PreservationPolicy {
     /// Values below one are raised to one: normal automatic compaction never
     /// summarizes away the run the model is still reasoning about.
     RecentRuns(usize),
+    /// Preserve recent runs and stop before the first incomplete run in history.
+    RecentCompletedRuns(usize),
     /// Keep no complete run unconditionally; the latest *completed* run may be
     /// summarized.
     ///
@@ -255,8 +288,13 @@ pub(crate) fn select_compacted_through_after(
     compacted_through: usize,
 ) -> Result<Option<usize>, BoundaryError> {
     match policy {
-        PreservationPolicy::RecentRuns(runs) => {
-            select_preserving_recent_runs(messages, runs, target_tokens, compacted_through)
+        PreservationPolicy::RecentRuns(preserve)
+        | PreservationPolicy::RecentCompletedRuns(preserve) => {
+            let runs = group_agent_runs(messages)?;
+            let completed_only = matches!(policy, PreservationPolicy::RecentCompletedRuns(_));
+            let candidates =
+                recent_run_cuts(messages, &runs, preserve, compacted_through, completed_only);
+            Ok(choose_target_cut(messages, candidates, target_tokens))
         }
         PreservationPolicy::ThroughLatestCompletedRun => {
             select_through_latest_completed_run(messages, target_tokens, compacted_through)
@@ -264,37 +302,17 @@ pub(crate) fn select_compacted_through_after(
     }
 }
 
-/// Selects a cut that keeps at least `preserve_recent_runs` trailing runs.
-///
-/// Within that constraint the cut preserving the most history whose retained
-/// suffix still fits `target_tokens` wins; when nothing fits, semantic
-/// integrity wins and exactly `preserve_recent_runs` runs are preserved.
-fn select_preserving_recent_runs(
-    messages: &[Message],
-    preserve_recent_runs: usize,
-    target_tokens: u64,
-    compacted_through: usize,
-) -> Result<Option<usize>, BoundaryError> {
-    let runs = group_agent_runs(messages)?;
-    let Some(last_candidate) = last_compactable_run_index(&runs, preserve_recent_runs) else {
-        return Ok(None);
-    };
-    // Candidate cuts are run starts from runs[1] (compact at least one run)
-    // through runs[len - preserve] (keep the required recent runs).
-    let candidates = runs[1..=last_candidate]
-        .iter()
-        .map(|span| span.start)
-        .filter(|cut| *cut > compacted_through);
-    Ok(choose_target_cut(messages, candidates, target_tokens))
-}
-
 /// Selects a cut that may reach the end of the latest *completed* Agent run,
 /// including the transcript end when the transcript has no active run.
 ///
 /// No recent run is reserved unconditionally. As much verbatim history as the
 /// target permits is still preserved, and the latest completed run is only
-/// summarized when no earlier cut satisfies the target. An incomplete trailing
-/// run stops candidate generation, so the active run is never cut.
+/// summarized when no earlier cut satisfies the target. Every Agent-run
+/// boundary is a candidate, so this policy is never stricter than
+/// `RecentRuns(1)`. The one exception is the end of an incomplete *trailing*
+/// run: that run is the active run and is never cut. An earlier run that ended
+/// without a final reply (interrupt, `max_turns`, or provider error) was closed
+/// by the next user prompt, so its end is a safe boundary.
 fn select_through_latest_completed_run(
     messages: &[Message],
     target_tokens: u64,
@@ -304,12 +322,11 @@ fn select_through_latest_completed_run(
     if runs.is_empty() {
         return Ok(None);
     }
+    let last = runs.len() - 1;
     let mut candidates = Vec::with_capacity(runs.len());
-    let mut prefix_is_complete = true;
     for (index, run) in runs.iter().copied().enumerate() {
-        prefix_is_complete &= transcript_ends_with_complete_agent_run(messages, run);
-        if !prefix_is_complete {
-            continue;
+        if index == last && !transcript_ends_with_complete_agent_run(messages, run) {
+            break;
         }
         let cut = runs
             .get(index + 1)
@@ -390,11 +407,11 @@ mod tests {
         let mut messages = run_with_tools("first", "call-1");
         messages.extend(run_with_tools("second", "call-2"));
 
-        assert!(!has_new_compactable_prefix(&messages, 2, 0).unwrap());
-        assert!(has_new_compactable_prefix(&messages, 1, 0).unwrap());
+        assert!(!has_new_compactable_prefix(&messages, 2, 0, false).unwrap());
+        assert!(has_new_compactable_prefix(&messages, 1, 0, false).unwrap());
 
         let first_cut = group_agent_runs(&messages).unwrap()[1].start;
-        assert!(!has_new_compactable_prefix(&messages, 1, first_cut).unwrap());
+        assert!(!has_new_compactable_prefix(&messages, 1, first_cut, false).unwrap());
     }
 
     #[test]
@@ -450,6 +467,95 @@ mod tests {
         assert_eq!(
             select_latest_completed(&older_complete, u64::MAX, 0).unwrap(),
             Some(first_run_end)
+        );
+    }
+
+    fn interrupted_run(prompt: &str, call_id: &str) -> Vec<Message> {
+        vec![
+            Message::user(prompt),
+            Message::assistant_with_tool_calls("", vec![tool_call(call_id)]),
+            Message::tool_result(call_id, "partial", false),
+        ]
+    }
+
+    #[test]
+    fn manual_selection_advances_past_an_interrupted_earlier_run() {
+        let mut messages = interrupted_run("interrupted", "call-0");
+        messages.extend(run_with_tools("second", "call-1"));
+        assert!(group_agent_runs(&messages).is_ok());
+
+        // Generous target preserves the completed second run by cutting after
+        // the closed interrupted prefix; zero target summarizes both runs.
+        assert_eq!(
+            select_latest_completed(&messages, u64::MAX, 0).unwrap(),
+            Some(3)
+        );
+        assert_eq!(
+            select_latest_completed(&messages, 0, 0).unwrap(),
+            Some(messages.len())
+        );
+    }
+
+    #[test]
+    fn manual_selection_is_never_stricter_than_one_preserved_run() {
+        let mut messages = interrupted_run("first", "call-0");
+        messages.extend(interrupted_run("second", "call-1"));
+        let runs = group_agent_runs(&messages).expect("valid transcript");
+        assert!(has_active_run(&messages));
+
+        let recent = select_preserving(&messages, 1, u64::MAX).unwrap();
+        assert_eq!(recent, Some(runs[1].start));
+        assert_eq!(
+            select_latest_completed(&messages, u64::MAX, 0).unwrap(),
+            recent
+        );
+        // Even a zero target must never reach into the trailing active run.
+        assert_eq!(
+            select_latest_completed(&messages, 0, 0).unwrap(),
+            Some(runs[1].start)
+        );
+        assert_eq!(
+            select_latest_completed(&messages, 0, runs[1].start).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn manual_selection_advances_past_aborted_user_only_and_system_closed_runs() {
+        let mut aborted_then_complete = vec![Message::user("aborted"), Message::system("hook")];
+        aborted_then_complete.extend(run_with_tools("second", "call-1"));
+        assert_eq!(
+            select_latest_completed(&aborted_then_complete, u64::MAX, 0).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            select_latest_completed(&aborted_then_complete, 0, 0).unwrap(),
+            Some(aborted_then_complete.len())
+        );
+
+        let mut incremental = interrupted_run("first", "call-0");
+        incremental.push(Message::system("loop warning"));
+        let second_start = incremental.len();
+        incremental.extend(run_with_tools("second", "call-1"));
+        let third_start = incremental.len();
+        incremental.extend(run_with_tools("third", "call-2"));
+        assert_eq!(
+            select_latest_completed(&incremental, u64::MAX, second_start).unwrap(),
+            Some(third_start)
+        );
+        assert_eq!(
+            select_latest_completed(&incremental, 0, second_start).unwrap(),
+            Some(incremental.len())
+        );
+
+        let mut trailing_system = interrupted_run("first", "call-0");
+        let trailing_start = trailing_system.len();
+        trailing_system.extend(interrupted_run("second", "call-1"));
+        trailing_system.push(Message::system("loop warning"));
+        assert!(has_active_run(&trailing_system));
+        assert_eq!(
+            select_latest_completed(&trailing_system, 0, 0).unwrap(),
+            Some(trailing_start)
         );
     }
 

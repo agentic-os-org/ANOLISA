@@ -12,6 +12,8 @@ permit (
     resource is SecCore::HttpEndpoint
 )
 when {
+    principal has agentType && principal.agentType == "asc-gateway-probe" &&
+    principal has ownerUid && principal.ownerUid == {owner_uid} &&
     resource.host == "api.github.com" &&
     context.input.scheme == "https" &&
     context.input.method == "GET" &&

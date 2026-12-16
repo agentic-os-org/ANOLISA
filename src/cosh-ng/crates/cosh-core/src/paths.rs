@@ -1,6 +1,65 @@
-//! Installed and XDG resource discovery shared by skills and extensions.
+//! Installed resource discovery and bounded local file access.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+
+pub(crate) fn open_optional_regular_file(path: &Path) -> io::Result<Option<File>> {
+    let check_regular = |metadata: fs::Metadata| {
+        if metadata.is_file() {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ))
+        }
+    };
+    let open = || -> io::Result<File> {
+        check_regular(fs::metadata(path)?)?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(nix::libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        check_regular(file.metadata()?)?;
+        Ok(file)
+    };
+    match open() {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && path_is_missing(path) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn path_is_missing(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                return ancestor != path
+                    && (metadata.is_dir() || metadata.is_symlink() && ancestor.is_dir());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+pub(crate) fn read_bounded_file(file: File, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds the size limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Ordered resource roots, keeping user contributions above system packages.
 #[derive(Default)]
@@ -227,6 +286,30 @@ fn parse_resources(text: &str) -> Result<ResourceEntries<'_>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_regular_file_distinguishes_missing_and_dangling_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        let link = dir.path().join("linked-state.json");
+
+        assert!(open_optional_regular_file(&file).unwrap().is_none());
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(open_optional_regular_file(&link).is_err());
+        fs::write(&file, b"{}").unwrap();
+        let contents =
+            read_bounded_file(open_optional_regular_file(&link).unwrap().unwrap(), 2).unwrap();
+        assert_eq!(contents, b"{}");
+
+        let target_dir = dir.path().join("state-directory");
+        let link_dir = dir.path().join("linked-state-directory");
+        let nested = link_dir.join("subdirectory/state.json");
+        std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        assert!(open_optional_regular_file(&nested).is_err());
+        fs::create_dir(target_dir).unwrap();
+        assert!(open_optional_regular_file(&nested).unwrap().is_none());
+    }
 
     #[test]
     fn namespaces_and_prefixes_are_not_product_specific() {

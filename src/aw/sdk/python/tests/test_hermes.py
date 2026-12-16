@@ -30,6 +30,10 @@ class HermesListener(unittest.TestCase):
                 options = dict(config_file="/config", descriptor_file="/descriptor", target="worker")
                 self.assertIs(listen(runner, **options), module.start_sdk.return_value)
                 module.start_sdk.assert_called_once_with(runner, "/config", "/descriptor", "worker", 5000)
+                present = Mock()
+                listen(runner, **options, on_approval_requested=present)
+                module.start_sdk.assert_called_with(runner, "/config", "/descriptor", "worker", 5000,
+                                                    on_approval_requested=present)
                 with self.assertRaisesRegex(AwError, "invalid_attach_timeout"):
                     listen(runner, **options, attach_timeout_ms=0)
                 for enabled, error, path in [(False, None, installed), (True, "failed", installed),
