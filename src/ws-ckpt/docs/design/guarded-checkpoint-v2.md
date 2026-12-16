@@ -46,19 +46,22 @@ on that internal live subvolume while holding the same daemon locks.
 
 ## Guarded creation and evidence
 
-Before the backend runs, guarded creation validates syntax, registration,
-generation, ID conflicts, peer credentials, quiescence, and metadata. After a
-successful snapshot, the daemon clones the snapshot metadata and evidence into
-the next `SnapshotIndex`, strictly persists file contents, rename, and parent
-directory, and only then publishes the state in memory. An empty workspace's
-`Skipped` evidence follows the same save-before-publish order.
+After validation, duplicate detection, evidence capacity checks, and the
+quiescence check, guarded creation reads one entry from the internal live
+directory. A read error rejects the operation; it is not an empty result. If
+there are no entries, the daemon records `Skipped` without calling the snapshot
+backend or changing the snapshot metadata, head, or generation. Otherwise it
+creates a snapshot and records `Created` with its snapshot metadata. In both
+cases the daemon strictly persists the next `SnapshotIndex` (file contents,
+rename, and parent directory) before publishing it in memory or returning success.
 
 Evidence records the `caller_uid` obtained from the listener's `SO_PEERCRED`.
 This is receipt attribution, not a daemon UID allowlist; the socket retains its
 existing `0o666` authority model.
 
 A checkpoint ID cannot be reused while its evidence is retained. An exact
-guarded duplicate returns the original evidence without invoking the backend.
+guarded duplicate returns the original evidence without invoking the backend,
+even if files are added after a `Skipped` outcome.
 Legacy `Checkpoint` also refuses to reuse a retained ID, preventing old
 evidence from claiming a new subvolume created under the same ID after cleanup.
 A governed client with an incomplete write or response must reconcile through
@@ -103,12 +106,12 @@ rollback, so it can never roll back twice; this rejection does not reveal the
 original outcome either. Eviction deletes the receipt from the index, and
 running an older daemon does not restore it.
 
-`GuardedCheckpointV2Rejected` means the backend did not run and therefore the
-checkpoint had no side effect. An error after backend execution begins uses the
-legacy `Response::Error`; the caller must treat it as uncertain and query
-evidence. Created is conclusive only when exact evidence exists and the Created
-snapshot metadata exists with `missing == false`. Every other result is
-Unknown.
+`GuardedCheckpointV2Rejected` means the checkpoint had no side effect. An error
+after backend execution begins or when saving `Skipped` evidence uses the legacy
+`Response::Error`; the caller must treat it as uncertain and query evidence.
+Exact `Skipped` evidence does not require snapshot metadata. `Created` evidence
+is conclusive only if it matches the query and its snapshot metadata exists with
+`missing == false`. Otherwise the result is Unknown.
 
 C0 has no prepared journal or permanent receipt ledger, so a process crash
 between backend success and evidence persistence may leave a permanent Unknown.

@@ -35,16 +35,17 @@ generation check 与 backend create 在同一组 daemon lock 下作用于内部 
 
 ## Guarded create 与 evidence
 
-Guarded create 在 backend 前完成格式、登记、generation、ID 冲突、peer credential、
-quiescence 与 metadata 检查。成功创建 snapshot 后，daemon 把 snapshot metadata 和 evidence
-克隆到下一版 `SnapshotIndex`，对文件内容、rename 和父目录分别执行严格持久化，再发布到
-内存。空 workspace 的 `Skipped` evidence 采用相同的 save-before-publish 顺序。
+完成校验、幂等检查、evidence 容量检查和静默检查后，guarded create 从内部 live 目录读取
+一个目录项。读取出错会拒绝操作，不视为空目录。没有目录项时，daemon 记录 `Skipped`，
+不调用快照后端，也不改变快照 metadata、head 或 generation。否则创建快照，记录
+`Created` 和对应的快照 metadata。两种结果都先严格持久化下一版 `SnapshotIndex`（文件内容、
+rename 和父目录），再发布到内存并返回成功。
 
 evidence 中的 `caller_uid` 来自 listener 读取的 `SO_PEERCRED`。它用于 receipt 归属，不是
 daemon UID allowlist；socket 保持既有 `0o666` authority model。
 
-同一 checkpoint ID 在 evidence 保留期间不可复用。guarded exact duplicate 只返回原
-evidence，不会再次调用 backend。legacy `Checkpoint` 也拒绝复用被保留的 ID，避免 cleanup
+同一 checkpoint ID 在 evidence 保留期间不可复用。即使 `Skipped` 后新增了文件，完全相同的
+guarded 请求也只返回原 evidence，不会调用 backend。legacy `Checkpoint` 也拒绝复用被保留的 ID，避免 cleanup
 后用相同 ID 创建的新 subvolume 被旧 evidence 错误认领。受治理客户端在写请求或响应不完整
 时必须通过 `CheckpointEvidenceV2` reconcile，不应重放 create request 探测结果。
 
@@ -75,10 +76,11 @@ receipt：它与从未记录无法区分，也不能证明回滚没有执行。�
 二次回滚；这一拒绝同样不能说明原结果。淘汰会从 index 删除 receipt，换回旧版本
 daemon 也不会恢复。
 
-`GuardedCheckpointV2Rejected` 表示 backend 未运行，因此 checkpoint 确定没有副作用。
-backend 开始执行后发生的错误使用 legacy `Response::Error`，调用方必须视为 uncertain 并查询
-evidence。只有精确 evidence 存在，且 Created snapshot metadata 存在并满足
-`missing == false` 时，Created 才是确定结论；其他结果均为 Unknown。
+`GuardedCheckpointV2Rejected` 表示 checkpoint 没有副作用。backend 开始执行后发生的错误，
+或者保存 `Skipped` evidence 失败，都会使用 legacy `Response::Error`；调用方必须视为
+uncertain 并查询 evidence。精确匹配的 `Skipped` evidence 不依赖快照 metadata。
+`Created` evidence 必须与查询匹配，且对应快照 metadata 存在并满足 `missing == false`，
+才是确定结论；否则结果为 Unknown。
 
 C0 没有 prepared journal 或永久 receipt ledger，所以 backend 成功与 evidence 持久化之间
 的进程崩溃可能永久留下 Unknown。严格 parent-directory fsync 也可能在 rename 成功后报错，

@@ -521,7 +521,7 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
             assert_eq!(evidence.caller_uid, nix::unistd::geteuid().as_raw());
             assert!(matches!(
                 evidence.outcome,
-                GuardedCheckpointOutcomeV2::Created { .. }
+                GuardedCheckpointOutcomeV2::Skipped { .. }
             ));
         }
         other => panic!("expected guarded response, got {other:?}"),
@@ -532,26 +532,44 @@ async fn listener_binds_kernel_peer_uid_for_guarded_round_trip() {
 }
 
 #[tokio::test]
-async fn empty_workspace_checkpoint_is_created_and_published_after_durable_save() {
+async fn empty_workspace_checkpoint_persists_skip_without_snapshot() {
     let fixture = Fixture::new(false);
-    let response = create_checkpoint(&fixture, 1000).await;
-    match response {
-        Response::GuardedCheckpointV2Ok { evidence } => assert!(matches!(
-            evidence.outcome,
-            GuardedCheckpointOutcomeV2::Created { .. }
-        )),
-        other => panic!("expected created evidence, got {other:?}"),
+    let evidence = match create_checkpoint(&fixture, 1000).await {
+        Response::GuardedCheckpointV2Ok { evidence } => evidence,
+        other => panic!("expected skipped evidence, got {other:?}"),
+    };
+    assert!(matches!(
+        evidence.outcome,
+        GuardedCheckpointOutcomeV2::Skipped { .. }
+    ));
+    let loaded = crate::index_store::load(&fixture.state.index_dir(WS_ID))
+        .await
+        .expect("fresh index load");
+    assert_eq!(loaded.governed_evidence.get(CHECKPOINT_ID), Some(&evidence));
+    assert!(loaded.head.is_none());
+    assert!(loaded.snapshots.is_empty());
+
+    std::fs::write(fixture.workspace_path.join("file.txt"), "content").expect("workspace file");
+    match create_checkpoint(&fixture, 1000).await {
+        Response::GuardedCheckpointV2Ok { evidence: replay } => assert_eq!(replay, evidence),
+        other => panic!("expected original evidence on replay, got {other:?}"),
     }
-    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 1);
-    let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
-    let workspace = workspace.read().await;
-    assert!(workspace.index.snapshots.contains_key(CHECKPOINT_ID));
-    assert!(workspace
-        .index
-        .governed_evidence
-        .contains_key(CHECKPOINT_ID));
-    drop(workspace);
-    assert_snapshot_page(&fixture.state, &[CHECKPOINT_ID]).await;
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 0);
+    assert_snapshot_page(&fixture.state, &[]).await;
+}
+
+#[tokio::test]
+async fn unreadable_live_workspace_is_not_treated_as_empty() {
+    let fixture = Fixture::new(false);
+    let live_path = fixture.backend.data_root.join(WS_ID);
+    std::fs::remove_dir(&live_path).expect("remove live workspace directory");
+    std::fs::write(&live_path, "not a directory").expect("obstruct live workspace directory");
+
+    assert_rejected(
+        create_checkpoint(&fixture, 1000).await,
+        GuardedCheckpointRejectionCodeV2::DaemonNotReady,
+    );
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -570,9 +588,9 @@ async fn empty_workspace_save_failure_does_not_publish_evidence_in_memory() {
 
     assert!(matches!(
         create_checkpoint(&fixture, 1000).await,
-        Response::Error { .. }
+        Response::Error { message, .. } if message.contains("checkpoint was skipped but durable evidence save failed")
     ));
-    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 0);
     let workspace = fixture.state.get_by_wsid(WS_ID).expect("registered");
     let workspace = workspace.read().await;
     assert!(!workspace.index.snapshots.contains_key(CHECKPOINT_ID));

@@ -217,18 +217,59 @@ pub(crate) async fn checkpoint(
         );
     };
 
-    if let Err(error) = state.backend.create_snapshot(ws_id, checkpoint_id).await {
-        // Admission refuses before any snapshot exists: retry is safe (#7234).
-        if error.downcast_ref::<CreateAdmissionRefused>().is_some() {
+    let live_path = state.backend.data_root().join(ws_id);
+    let first_entry = async { tokio::fs::read_dir(&live_path).await?.next_entry().await }.await;
+    let is_empty = match first_entry {
+        Ok(entry) => entry.is_none(),
+        Err(error) => {
             return rejected(
-                GuardedCheckpointRejectionCodeV2::InsufficientSpace,
-                format!("{error:#}"),
-            );
+                GuardedCheckpointRejectionCodeV2::DaemonNotReady,
+                format!("failed to read live workspace directory: {error}"),
+            )
         }
-        return backend_effect_error(format!(
-            "guarded checkpoint backend operation failed; reconcile before retrying: {error:#}"
-        ));
-    }
+    };
+
+    let outcome = if is_empty {
+        GuardedCheckpointOutcomeV2::Skipped {
+            reason: "empty workspace".to_string(),
+        }
+    } else {
+        if let Err(error) = state.backend.create_snapshot(ws_id, checkpoint_id).await {
+            // Admission refuses before any snapshot exists: retry is safe (#7234).
+            if error.downcast_ref::<CreateAdmissionRefused>().is_some() {
+                return rejected(
+                    GuardedCheckpointRejectionCodeV2::InsufficientSpace,
+                    format!("{error:#}"),
+                );
+            }
+            return backend_effect_error(format!(
+                "guarded checkpoint backend operation failed; reconcile before retrying: {error:#}"
+            ));
+        }
+
+        if let Some(old_head) = next_index.head.clone() {
+            if let Some(head) = next_index.snapshots.get_mut(&old_head) {
+                head.child_ids.retain(|child| child != LIVE_CHILD);
+                head.child_ids.push(checkpoint_id.to_string());
+            }
+        }
+        next_index.snapshots.insert(
+            checkpoint_id.to_string(),
+            SnapshotMeta {
+                message,
+                metadata: parsed_metadata,
+                pinned: pin,
+                created_at: chrono::Utc::now(),
+                missing: false,
+                parent_id: next_index.head.clone(),
+                child_ids: vec![LIVE_CHILD.to_string()],
+            },
+        );
+        next_index.head = Some(checkpoint_id.to_string());
+        GuardedCheckpointOutcomeV2::Created {
+            snapshot_id: checkpoint_id.to_string(),
+        }
+    };
 
     let evidence = evidence(
         ws_id,
@@ -237,37 +278,21 @@ pub(crate) async fn checkpoint(
         checkpoint_id,
         operation_digest,
         caller_uid,
-        GuardedCheckpointOutcomeV2::Created {
-            snapshot_id: checkpoint_id.to_string(),
-        },
+        outcome,
     );
-    if let Some(old_head) = next_index.head.clone() {
-        if let Some(head) = next_index.snapshots.get_mut(&old_head) {
-            head.child_ids.retain(|child| child != LIVE_CHILD);
-            head.child_ids.push(checkpoint_id.to_string());
-        }
-    }
-    next_index.snapshots.insert(
-        checkpoint_id.to_string(),
-        SnapshotMeta {
-            message,
-            metadata: parsed_metadata,
-            pinned: pin,
-            created_at: chrono::Utc::now(),
-            missing: false,
-            parent_id: next_index.head.clone(),
-            child_ids: vec![LIVE_CHILD.to_string()],
-        },
-    );
-    next_index.head = Some(checkpoint_id.to_string());
     next_index
         .governed_evidence
         .insert(checkpoint_id.to_string(), evidence.clone());
 
     if let Err(error) = crate::index_store::save_durable(&state.index_dir(ws_id), &next_index).await
     {
+        let outcome = if is_empty {
+            "checkpoint was skipped"
+        } else {
+            "snapshot was created"
+        };
         return backend_effect_error(format!(
-            "snapshot was created but durable evidence save failed; reconcile before retrying: {error:#}"
+            "{outcome} but durable evidence save failed; reconcile before retrying: {error:#}"
         ));
     }
     workspace.replace_index(next_index);
