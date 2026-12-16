@@ -290,7 +290,13 @@ an unsupported `ask` or `block` boundary may fall back
 to `warn`; post-execution hooks never claim to undo an external side effect. The environment
 policy overrides Hermes/OpenClaw capability configuration. `debug` maps to `observe`, and `deny`
 maps to `block`. Qwen Code additionally accepts the legacy `PII_CHECKER_ENABLED` switch when
-`PII_CHECKER_HOOK_ENABLED` is absent.
+`PII_CHECKER_HOOK_ENABLED` is absent. Qwen Code PII hooks read and parse oversized hook input
+instead of skipping it. Scan text is limited to the first 1 MiB through
+`scan-pii --max-bytes`; truncated scans report the truncation on stderr, in warning messages,
+and in block reasons instead of silently passing the input unscanned. When the scanner returns
+a valid `summary.scanned_bytes`, notices report that exact UTF-8 prefix passed to the detector;
+otherwise they report truncation without a byte count, never using the legacy `bytes_scanned`
+counter or the configured limit as the scanned count.
 
 `PII_CHECKER_HOOK_ENABLED` and `PII_CHECKER_MODE` are read by all six hosts. Two further
 variables are only read by some of them:

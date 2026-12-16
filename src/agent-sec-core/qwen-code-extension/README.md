@@ -123,7 +123,12 @@ subagent 等无法交互的场景会按 Qwen Code 规则退化为拒绝。
 敏感原文只通过 stdin 传给
 `agent-sec-cli scan-pii --stdin --format json --redact-output`，不会作为命令行参数。
 非阻断告警和阻断理由只使用 `evidence_redacted`。CLI 缺失、超时、非零退出、非法
-JSON、`error` 或未知 verdict 均 fail-open。
+JSON、`error` 或未知 verdict 均 fail-open。hook 会完整读取并解析超过 1 MiB 的输入，
+通过 `--max-bytes` 将扫描文本限制为前 1 MiB；发生截断时向 stderr 输出诊断，并在告警
+`systemMessage` 或阻断理由中说明截断（`PostToolUseFailure` / `StopFailure` 仍只输出
+诊断）。若扫描器返回有效的 `summary.scanned_bytes`，提示会报告实际送入检测器的精确
+UTF-8 前缀字节数；否则只报告截断而不声称具体字节数，不以旧字段 `bytes_scanned` 或配置
+上限代替。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |

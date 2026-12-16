@@ -242,7 +242,11 @@ pre-stream output gate，不会修改或阻断模型输出。其它宿主或 hoo
 可 fallback 为 `warn`；后置 hook 不会声称撤销已经发生的
 外部副作用。环境变量 policy 优先于 Hermes/OpenClaw capability 配置。`debug` 映射为
 `observe`，`deny` 映射为 `block`。仅 Qwen Code 在未设置 `PII_CHECKER_HOOK_ENABLED` 时
-额外兼容旧开关 `PII_CHECKER_ENABLED`。
+额外兼容旧开关 `PII_CHECKER_ENABLED`。Qwen Code PII hook 会读取并解析超过大小限制的
+hook 输入，而不是直接跳过。扫描文本通过 `scan-pii --max-bytes` 限制为前 1 MiB；发生
+截断时会向 stderr 写入诊断，并在告警消息或阻断理由中报告截断，避免静默放行未扫描的内容。
+若扫描器返回有效的 `summary.scanned_bytes`，提示会报告实际送入检测器的精确 UTF-8 前缀
+字节数；否则只报告截断而不声称具体字节数，不以旧字段 `bytes_scanned` 或配置上限代替。
 
 `PII_CHECKER_HOOK_ENABLED` 和 `PII_CHECKER_MODE` 被全部六个宿主读取。另有两个变量只被部分
 宿主读取：
