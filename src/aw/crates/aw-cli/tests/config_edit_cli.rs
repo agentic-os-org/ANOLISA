@@ -16,9 +16,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/config-edit-cli");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        // Keep the generated socket path independent of the checkout length.
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let config = directory.path().join("aw.yaml");
         let document = aw_package::document(&Settings {
