@@ -13,11 +13,10 @@ fn run_legacy_cli(args: &[&str]) -> Output {
         .expect("linux-sandbox should start")
 }
 
-fn assert_clean_failure(output: &Output, expected_message: &str) {
+fn assert_clean_failure(output: &Output, expected_code: i32, expected_message: &str) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let code = output.status.code().expect("process should exit normally");
-    assert_ne!(code, 0, "invalid input must fail: {stderr}");
-    assert_ne!(code, 101, "invalid input must not panic: {stderr}");
+    assert_eq!(code, expected_code, "unexpected exit status: {stderr}");
     assert!(!stderr.contains("panicked"), "panic leaked: {stderr}");
     assert!(
         !stderr.contains("src/cli.rs") && !stderr.contains("src/bwrap_args.rs"),
@@ -39,7 +38,7 @@ fn missing_command_reports_clean_usage_error() {
         "--network-sandbox-policy",
         r#""restricted""#,
     ]);
-    assert_clean_failure(&output, "No command specified to execute.");
+    assert_clean_failure(&output, 2, "No command specified to execute.");
 }
 
 #[test]
@@ -56,7 +55,7 @@ fn nonexistent_writable_root_reports_clean_policy_error() {
         "/bin/echo",
         "ok",
     ]);
-    assert_clean_failure(&output, "cannot resolve writable root /nonexistent/root");
+    assert_clean_failure(&output, 1, "cannot resolve writable root /nonexistent/root");
 }
 
 #[test]
@@ -73,5 +72,5 @@ fn nonexistent_policy_cwd_reports_clean_policy_error() {
         "/bin/echo",
         "ok",
     ]);
-    assert_clean_failure(&output, "cannot resolve writable root /nonexistent/cwd");
+    assert_clean_failure(&output, 1, "cannot resolve writable root /nonexistent/cwd");
 }
