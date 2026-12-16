@@ -2434,10 +2434,11 @@ fn hermes_root_listing_preserves_reachable_entries() {
     let normal = MountFixture::normal_hermes(seed_hermes_workspace);
     let root = normal.mountpoint().join("skills");
     let entries = list_dir_names(&root);
-    for name in ["apple", ".hub", ".bundled_manifest"] {
+    for name in ["apple", ".hub", ".bundled_manifest", "skill-discover"] {
         assert!(entries.iter().any(|entry| entry == name), "missing {name}");
     }
     assert!(root.join("apple/apple-notes/SKILL.md").is_file());
+    assert!(root.join("skill-discover/SKILL.md").is_file());
 
     let in_place = MountFixture::in_place_hermes(|dir| {
         seed_hermes_workspace(dir);
@@ -2449,4 +2450,65 @@ fn hermes_root_listing_preserves_reachable_entries() {
         std::fs::read_to_string(root.join("README.md")).unwrap(),
         "workspace notes"
     );
+}
+
+#[test]
+fn hermes_lists_the_default_view_and_serves_virtual_discovery() {
+    skip_if_no_fuse!();
+
+    let seed = |dir: &Path| {
+        seed_hermes_workspace(dir);
+        create_skill_dir(dir, "top");
+        create_skill_dir(dir, "other");
+        std::fs::create_dir(dir.join(".skill-meta")).unwrap();
+        // A physical entry must not shadow or duplicate the virtual Skill.
+        create_skill_dir(&dir.join("skill-discover"), "leaf");
+        std::fs::write(
+            dir.join("skillfs-views.toml"),
+            r#"[[view]]
+name = "major"
+default = true
+skills = ["top"]
+
+[[view]]
+name = "secondary"
+skills = ["top", "other", "apple", "apple-notes", "leaf"]
+"#,
+        )
+        .unwrap();
+    };
+
+    for fixture in [
+        MountFixture::normal_hermes(seed),
+        MountFixture::in_place_hermes(seed),
+    ] {
+        let root = fixture.skills_root();
+        let names = list_dir_names(&root);
+        assert!(names.iter().any(|n| n == "top"));
+        assert!(!names.iter().any(|n| n == "other"), "{names:?}");
+        assert!(!names.iter().any(|n| n == ".skill-meta"), "{names:?}");
+        assert!(names.iter().any(|n| n == "apple"));
+        assert_eq!(list_dir_names(&root.join("apple")), ["apple-music"]);
+        assert!(root.join("other/SKILL.md").is_file());
+        assert!(root.join("apple/apple-notes/SKILL.md").is_file());
+        assert_eq!(names.iter().filter(|n| *n == "skill-discover").count(), 1);
+        assert_eq!(list_dir_names(&root.join("skill-discover")), ["SKILL.md"]);
+        assert_eq!(
+            std::fs::read(root.join("skill-discover/leaf/SKILL.md"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let discover = root.join("skill-discover/SKILL.md");
+        let manifest = std::fs::read_to_string(&discover).unwrap();
+        assert!(!manifest.contains("leaf"), "{manifest}");
+        assert!(manifest.contains("| other |"));
+        assert!(manifest.contains("| apple-notes |"));
+        assert_eq!(
+            std::fs::write(discover, "replace")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+    }
 }

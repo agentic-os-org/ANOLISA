@@ -672,6 +672,14 @@ default view 会直接出现在挂载后的 skill 视图中。Secondary views �
 并显示其已批准版本的描述。Secondary view 中的 `source_path` 默认指向可读取的
 SkillFS 挂载视图。
 
+Hermes 布局使用 Skill 目录名配置视图。例如，`apple/notes/SKILL.md` 对应的名称是
+`notes`。目录列表会隐藏只属于次级视图的 Skill，同时保留分类目录。
+虚拟的 `skill-discover` 在 `--skill-discover-root` 下保留分类路径。
+Hermes 将顶层目录 `skill-discover` 留给自动生成的 `SKILL.md`。
+如果源目录中有同名分类，发现列表会忽略其中的 Skill，挂载点也无法直接读取该分类的内容。
+请在源目录中重命名该分类并重新挂载，即可访问其中的 Skill。
+保留目录 `.skill-meta` 不出现在列表中。
+
 未分配到任何 view 的 skill 会纳入内存中的有效 default view。挂载不改写
 `skillfs-views.toml`；需要持久化分配时显式编辑配置，修改视图配置后重挂载生效。
 
