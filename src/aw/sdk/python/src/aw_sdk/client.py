@@ -428,6 +428,11 @@ class Task:
                 self.instance.lost(self.connection, error)
                 if self.fallback and error.unavailable:
                     return None
+            elif operation.get("method") == "sdk_callback" and error.code in (
+                "event_size_limit",
+                "native_input_limit",
+            ):
+                raise AwError("input_limit") from error
             raise
 
     async def open(self, *, install: Callable | None = None) -> None:

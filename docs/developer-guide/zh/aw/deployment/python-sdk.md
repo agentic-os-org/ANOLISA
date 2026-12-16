@@ -65,6 +65,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+如果 Service 以 `event_size_limit` 或 `native_input_limit` 拒绝 SDK 回调，
+Python SDK 会抛出 `AwError`，其 `code` 为 `input_limit`。
+如果拒绝发生在 `tool.before`，插桩的工具不会执行。请缩小输入后再试。
+
 如需通过 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config`、`--profile claude-resident-hooks`
 与 `aw connect --sdk-pid`）接入常驻 Claude Worker，见 [Claude SDK 指南](../agents/claude-sdk.md)。
 

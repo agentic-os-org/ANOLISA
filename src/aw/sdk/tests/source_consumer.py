@@ -330,6 +330,11 @@ async def main() -> None:
             assert agent.prompts == ["allow-then-deny-tool"]
             assert agent.tool_runs == []
 
+            with TestCase().assertRaises(AwError) as oversized:
+                await agent.shell({"command": "x" * (2 * 1024 * 1024)})
+            assert agent.tool_runs == []
+            assert oversized.exception.code == "input_limit", oversized.exception.code
+
             # 3. Allowed input + tool executes once and emits tool.after with original snapshot.
             assert await agent.ask("allow-all", command="echo") == "ran:echo"
             assert agent.tool_runs == ["echo"]
