@@ -478,6 +478,18 @@ fn load_daemon_config(
     })
 }
 
+/// Whether `init` must still reach the daemon for a target this process
+/// cannot see. The daemon resolves a workspace ID to its registration, and it
+/// restores a directory whose interrupted initialization left only the
+/// `.pre-init-bak` sibling behind.
+fn daemon_resolves_missing_init_target(workspace: &str) -> bool {
+    // Generated workspace IDs are single `ws-...` components.
+    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
+        return true;
+    }
+    std::fs::symlink_metadata(format!("{}.pre-init-bak", workspace.trim_end_matches('/'))).is_ok()
+}
+
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Daemon {
@@ -501,8 +513,12 @@ async fn run(cli: Cli) -> Result<()> {
             // workspace symlink is the daemon's re-init recovery path. Only
             // NotFound is conclusive — the daemon is privileged and may reach
             // paths this process cannot stat, so any other error goes to it.
+            // A workspace ID and an interrupted initialization are not plain
+            // missing paths: the daemon owns both decisions.
             if let Err(e) = std::fs::symlink_metadata(&workspace) {
-                if e.kind() == std::io::ErrorKind::NotFound {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !daemon_resolves_missing_init_target(&workspace)
+                {
                     anyhow::bail!("path does not exist: {}", workspace);
                 }
             }
@@ -4946,5 +4962,26 @@ mod tests {
         let e = eff(false, CleanupRetention::Count(0));
         let l = ws_ckpt_common::WorkspacePolicy::default();
         assert!(disabled_warning_for(false, false, &e, &l).is_none());
+    }
+
+    #[test]
+    fn init_daemon_resolves_workspace_ids_and_interrupted_initializations() {
+        // A generated ID names a registered workspace, so the daemon decides.
+        assert!(daemon_resolves_missing_init_target("ws-abc123"));
+        // Any other name is a path, like anything that contains a separator.
+        assert!(!daemon_resolves_missing_init_target("myws"));
+        assert!(!daemon_resolves_missing_init_target("ws-abc123/sub"));
+        assert!(!daemon_resolves_missing_init_target("sub\\ws-abc123"));
+
+        let dir =
+            std::env::temp_dir().join(format!("ws-ckpt-init-precheck-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("ws").to_str().unwrap().to_owned();
+        assert!(!daemon_resolves_missing_init_target(&original));
+        // The daemon's `backup_path_for` ignores trailing slashes.
+        std::fs::create_dir(format!("{original}.pre-init-bak")).unwrap();
+        assert!(daemon_resolves_missing_init_target(&original));
+        assert!(daemon_resolves_missing_init_target(&format!("{original}/")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
