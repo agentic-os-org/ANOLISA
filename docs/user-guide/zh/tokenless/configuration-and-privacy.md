@@ -482,7 +482,12 @@ SQLite sidecar 不会被 `git add -A` 暂存。Adapter 不会修改自定义路�
 - API 返回的业务数据。
 - 日志中的访问令牌、Cookie 或凭证。
 
-`tokenless` CLI 的 SQLite Recorder 每次打开 `stats.db` 时都会尝试设置 `0600`。随包提供的 RTK 统计补丁也可以直接创建或打开同一个文件，但它本身不会执行该权限修改。不要依赖进程 umask，应检查数据库及 sidecar 文件：
+在 Unix 上，两条写入路径都会在 SQLite 打开文件之前将 `stats.db` 及其已存在的 `-wal`、`-shm` 和 `-journal` sidecar 收紧为 `0600`，避免新建数据库或 SQLite 派生的 sidecar 暴露给其他用户：
+
+- `tokenless` CLI 的 SQLite Recorder 会在打开 SQLite 之前创建或收紧 `stats.db` 及已存在的 sidecar，在 WAL 初始化之后再次检查 sidecar（并在空间回收时尽力重新收紧已存在文件），随后的常规记录写入直接复用已打开的连接。如果打开前无法收紧 `stats.db` 或已存在的 sidecar，或 WAL 初始化后的 sidecar 检查失败，打开流程会 fail-closed 拒绝写入（`tokenless stats` 命令返回错误，压缩路径发出告警并跳过统计写入）。
+- 随包提供的 RTK 统计补丁在打开 `stats.db` 之前执行同样的打开前检查——若收紧失败则静默跳过统计写入并保持被包装命令的输出与退出码不变——并在写入尝试之后执行一次尽力而为（best-effort）的 sidecar 检查。
+
+旧版本遗留的 `0644` 文件会在下一次写入时收紧；不要依赖进程 umask，仍应检查部署后的数据库及 sidecar 文件：
 
 ```bash
 ls -l ~/.tokenless/stats.db*

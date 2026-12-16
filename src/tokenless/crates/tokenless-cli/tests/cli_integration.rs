@@ -8779,3 +8779,203 @@ fn html_code_edges_preserve_syntax_and_recover_the_page() {
         assert_eq!(retrieved.stdout, html.as_bytes());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn rtk_stats_db_is_owner_only_under_permissive_umask_and_hardens_existing() {
+    use std::ffi::OsString;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let rtk_dir = temp.path().join("tl-rtk");
+    let native_dir = temp.path().join("tl-native");
+    let preexisting_dir = temp.path().join("tl-preexisting");
+    let logs_dir = temp.path().join("logs");
+    for dir in [&rtk_dir, &native_dir, &preexisting_dir, &logs_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Generate enough matching lines with sensitive-looking tokens so `rtk grep`
+    // compresses the output and persists `before_text` into `stats.db`.
+    let big_log = logs_dir.join("big.txt");
+    let mut content = String::new();
+    for i in 0..800 {
+        content.push_str(&format!("line {i} secret-token-{}\n", i * 7));
+    }
+    std::fs::write(&big_log, content).unwrap();
+
+    let run_with_umask_022 =
+        |data_dir: &std::path::Path, args: &[&str], stdin_data: Option<&str>| {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "umask 022 && bin=\"$1\" && shift && exec \"$bin\" \"$@\"",
+                "sh",
+                env!("CARGO_BIN_EXE_tokenless"),
+            ])
+            .args(args)
+            .env("TOKENLESS_DATA_DIR", data_dir)
+            .env("TOKENLESS_STATS_ENABLED", "1")
+            .env("RTK_DB_PATH", temp.path().join("rtk.db"))
+            .env_remove("TOKENLESS_STATS_DB")
+            .env_remove("TOKENLESS_STASH_DB")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+            if let Some(payload) = stdin_data {
+                cmd.stdin(Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(payload.as_bytes())
+                    .unwrap();
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.output().unwrap()
+            }
+        };
+
+    // 1. Fresh `tokenless rtk` run under umask 022 in a 0755 data directory.
+    let big_log_arg = big_log.to_str().unwrap();
+    let rtk_output = run_with_umask_022(&rtk_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        rtk_output.status.success(),
+        "tokenless rtk grep failed: {}",
+        String::from_utf8_lossy(&rtk_output.stderr)
+    );
+    let rtk_db = rtk_dir.join("stats.db");
+    assert!(rtk_db.is_file(), "expected rtk path to create stats.db");
+    assert_eq!(
+        std::fs::metadata(&rtk_db).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "rtk stats.db must be owner-only (0600) under umask 022"
+    );
+    assert_eq!(
+        std::fs::metadata(&rtk_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "existing data directory permissions must be preserved"
+    );
+    let conn = rusqlite::Connection::open(&rtk_db).unwrap();
+    let secret_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM stats \
+             WHERE INSTR(CAST(before_text AS BLOB), CAST('secret-token' AS BLOB)) > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        secret_rows, 1,
+        "expected rtk stats row with raw grep output"
+    );
+    drop(conn);
+
+    // 2. Parity check: native `compress-response` under the same umask & 0755 dir.
+    let array_payload = serde_json::to_string(
+        &(0..40)
+            .map(|i| serde_json::json!({"id": i, "token": format!("secret-token-{i}")}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let native_output = run_with_umask_022(
+        &native_dir,
+        &["compress-response", "--truncate-arrays-at", "5"],
+        Some(&array_payload),
+    );
+    assert!(
+        native_output.status.success(),
+        "tokenless compress-response failed: {}",
+        String::from_utf8_lossy(&native_output.stderr)
+    );
+    let native_db = native_dir.join("stats.db");
+    assert!(native_db.is_file());
+    assert_eq!(
+        std::fs::metadata(&native_db).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 3. Pre-existing world-readable (0644) stats.db + WAL/SHM sidecars are
+    //    tightened to 0600 on the next `tokenless rtk` stats write.
+    let pre_db = preexisting_dir.join("stats.db");
+    let seed = StatsRecorder::new(&pre_db).unwrap();
+    seed.record(&scope_record(CompressionMode::Active)).unwrap();
+    let sidecar = |suffix: &str| {
+        let mut os = OsString::from(pre_db.as_os_str());
+        os.push(suffix);
+        std::path::PathBuf::from(os)
+    };
+    let wal_path = sidecar("-wal");
+    let shm_path = sidecar("-shm");
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert!(path.is_file(), "expected {} to exist", path.display());
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let harden_output = run_with_umask_022(
+        &preexisting_dir,
+        &["rtk", "grep", "line 10", big_log_arg],
+        None,
+    );
+    assert!(
+        harden_output.status.success(),
+        "tokenless rtk grep failed on preexisting db: {}",
+        String::from_utf8_lossy(&harden_output.stderr)
+    );
+    for path in [&pre_db, &wal_path, &shm_path] {
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "expected {} to be hardened to 0600 by rtk path",
+            path.display()
+        );
+    }
+    assert_eq!(
+        seed.count().unwrap(),
+        2,
+        "expected rtk stats write to append a second row to preexisting WAL db"
+    );
+    drop(seed);
+
+    // 4. When an existing sidecar cannot be secured (e.g. symlinked -wal),
+    //    `tokenless rtk` skips the stats write while preserving command output
+    //    and exit code 0, without altering the symlink target.
+    let blocked_dir = temp.path().join("tl-blocked-sidecar");
+    std::fs::create_dir_all(&blocked_dir).unwrap();
+    std::fs::set_permissions(&blocked_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target_wal = temp.path().join("external-wal-target");
+    std::fs::write(&target_wal, b"external").unwrap();
+    std::fs::set_permissions(&target_wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let blocked_db = blocked_dir.join("stats.db");
+    let blocked_wal = {
+        let mut os = OsString::from(blocked_db.as_os_str());
+        os.push("-wal");
+        std::path::PathBuf::from(os)
+    };
+    std::os::unix::fs::symlink(&target_wal, &blocked_wal).unwrap();
+
+    let blocked_output =
+        run_with_umask_022(&blocked_dir, &["rtk", "grep", "line 10", big_log_arg], None);
+    assert!(
+        blocked_output.status.success(),
+        "tokenless rtk grep must still succeed when stats sidecar cannot be secured: {}",
+        String::from_utf8_lossy(&blocked_output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&blocked_output.stdout).contains("line 10 secret-token-70"),
+        "expected wrapped rtk command output to remain intact"
+    );
+    assert!(
+        !blocked_db.exists(),
+        "stats write must be skipped when an existing sidecar cannot be secured"
+    );
+    assert_eq!(
+        std::fs::metadata(&target_wal).unwrap().permissions().mode() & 0o777,
+        0o644,
+        "symlinked sidecar target must not be modified"
+    );
+}
