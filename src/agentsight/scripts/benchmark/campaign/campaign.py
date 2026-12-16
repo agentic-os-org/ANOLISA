@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
@@ -71,11 +72,22 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def read_optional_json(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object when present, returning None on corrupt or non-object files."""
+    if not path.exists():
+        return None
+    try:
+        return read_json(path)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as error:
+        print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
+        return None
+
+
 def completed_run(path: Path, identity: dict[str, Any]) -> dict[str, Any] | None:
     """Reuse only a matching terminal checkpoint, never an interrupted write."""
     try:
         result = read_json(path)
-    except (OSError, ValueError, TypeError):
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return None
     if any(
         type(result.get(key)) is not type(value) or result[key] != value
@@ -242,7 +254,7 @@ def run_once(
         if warmup_status != 0:
             safety_stop_path = warmup_output / "safety-stop.json"
             if warmup_status == SAFETY_EXIT_CODE or safety_stop_path.exists():
-                safety_stop = read_json(safety_stop_path) if safety_stop_path.exists() else {}
+                safety_stop = read_optional_json(safety_stop_path) or {}
                 reason = safety_stop.get("reason", "unknown")
                 raise RuntimeError(
                     f"benchmark safety guard stopped {version_name}:{scenario} "
@@ -271,9 +283,10 @@ def run_once(
             command, stdout=log, stderr=subprocess.STDOUT, check=False
         ).returncode
     summary_path = output / "measurement" / "run-summary.json"
-    summary = read_json(summary_path) if summary_path.exists() else {}
+    loaded_summary = read_optional_json(summary_path)
+    summary = loaded_summary if loaded_summary is not None else {}
     safety_stop_path = output / "measurement" / "safety-stop.json"
-    safety_stop = read_json(safety_stop_path) if safety_stop_path.exists() else None
+    safety_stop = read_optional_json(safety_stop_path)
     if safety_stop is not None:
         summary["safety_stop"] = safety_stop
     runtime_clean, runtime_errors = capture_runtime_log(
@@ -281,7 +294,7 @@ def run_once(
     )
     summary["runtime_clean"] = runtime_clean
     summary["runtime_errors"] = runtime_errors
-    if summary_path.exists():
+    if loaded_summary is not None:
         write_json(summary_path, summary)
     evaluation = evaluate(summary, campaign["thresholds"], scenario)
     if status != 0:
