@@ -235,6 +235,45 @@ if (!isMainThread) {
       run(() => check(1));
     });
 
+    await t.test("direct identities survive nesting and reject lossy writes", async (t) => {
+      const { createSessionWriter } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+      const file = join(root, "direct");
+      writeFileSync(file, Buffer.alloc(1024 * 1024), { mode: 0o600 });
+      const fd = openSync(file, "r+");
+      const write = createSessionWriter(fd);
+      const other = createSessionWriter(fd);
+      closeSync(fd);
+      t.after(() => other.close());
+      t.after(() => write.close());
+      const a = { instanceId: "i".repeat(256), sessionId: "é".repeat(256), sessionEpoch: "first" };
+      const b = { instanceId: "worker", sessionId: "b", sessionEpoch: "second" };
+      const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+      let sequence = 0n;
+      for (const value of [a, b, a, null, b, null]) {
+        assert.equal(write(value), true);
+        if (value) {
+          assert.throws(() => other(b), { code: "tid_carrier_slot_collision" });
+          assert.throws(write.close, { code: "tid_carrier_busy" });
+          for (const sessionId of ["", "x\0y", "é".repeat(257), "\u0085", "\ufeff", "\ud800"])
+            assert.throws(() => write({ ...a, sessionId }), { code: "tid_carrier_binding_mismatch" });
+        }
+        const row = readFileSync(file).subarray(index * 1024, (index + 1) * 1024);
+        const [owner, version] = new BigUint64Array(row.buffer, row.byteOffset, 2);
+        assert.equal(owner, value ? (BigInt(process.pid) << 32n) | BigInt(tid) : 0n);
+        sequence += 2n;
+        assert.equal(version, sequence);
+        const expected = Buffer.alloc(1008);
+        if (value) {
+          expected.write(value.instanceId);
+          expected.write(value.sessionId, 256);
+          expected.write(value.sessionEpoch, 768);
+        }
+        assert.deepEqual(row.subarray(16), expected);
+      }
+      write.close();
+      assert.throws(() => write(b), { code: "tid_carrier_closed" });
+    });
+
     await t.test("descriptor admission rejects invalid inputs and frees failed duplicates", () => {
       for (const fd of [null, -1, 1.5, NaN, 2 ** 32, "3", {}, true])
         assert.throws(() => TidCarrier.fromFd(fd, registry), { code: "tid_carrier_invalid_fd" });
