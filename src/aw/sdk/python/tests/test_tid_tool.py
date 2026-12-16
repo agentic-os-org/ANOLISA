@@ -2,7 +2,11 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+import errno
 import json
+from pathlib import Path
+from runpy import run_path
 import threading
 from unittest.mock import patch
 
@@ -162,3 +166,125 @@ class ToolTests(CarrierCase):
         with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
             await self.run_a(returns_stream)
         self.check(0)
+
+    def file_worker(self, run_tool=None):
+        example = run_path(Path(__file__).parents[1] / "examples/tool_worker.py")
+        return example["tool_worker"](run_tool or self.carrier.run_tool)
+
+    async def test_file_worker_runs_with_the_dispatch_context(self):
+        current = ContextVar("session")
+        path = self.path.parent / "file"
+
+        def append(slot, *, text):
+            self.check(slot)
+            self.assertEqual(current.get(), text)
+            with path.open("a") as output:
+                output.write(text)
+            return threading.get_native_id()
+
+        with self.file_worker() as run:
+            current.set("a")
+            first = run(self.tasks["a"], "a", "epoch-a", append, 1, text="a")
+            current.set("b")
+            tid = await first
+            self.assertNotEqual(tid, threading.get_native_id())
+            with self.assertRaises(FileNotFoundError):
+                await run(
+                    self.tasks["b"], "b", "epoch-b", path.with_name("missing").read_text
+                )
+            self.assertEqual(
+                await run(self.tasks["b"], "b", "epoch-b", append, 2, text="b"), tid
+            )
+            self.assertEqual(path.read_text(), "ab")
+            self.check(0)
+            with self.assertRaisesRegex(AwError, "tid_carrier_binding_mismatch"):
+                await run(self.tasks["b"], "b", "epoch-a", self.fail)
+
+    async def test_file_worker_reuses_thread_after_policy_denial(self):
+        def denied():
+            self.check(1)
+            raise PermissionError(errno.EPERM, "denied")
+
+        with self.file_worker() as run:
+            with self.assertRaisesRegex(AwError, "tid_carrier_policy_denied"):
+                await run(self.tasks["a"], "a", "epoch-a", denied)
+            await run(self.tasks["b"], "b", "epoch-b", self.check, 2)
+
+    async def test_file_worker_drains_before_delivering_cancellation(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def work():
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(5))
+            self.check(1)
+            finished.set()
+
+        with self.file_worker() as run:
+            active = asyncio.create_task(run(self.tasks["a"], "a", "epoch-a", work))
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                queued = asyncio.create_task(
+                    run(self.tasks["b"], "b", "epoch-b", self.fail)
+                )
+                await asyncio.sleep(0)
+                queued.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await queued
+                for _ in range(2):
+                    active.cancel()
+                    await asyncio.sleep(0)
+                    self.assertFalse(active.done())
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await active
+            self.assertTrue(finished.is_set())
+            await run(self.tasks["b"], "b", "epoch-b", self.check, 2)
+
+    async def test_file_worker_retires_on_restore_failure(self):
+        from concurrent.futures import CancelledError
+
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def broken(task, session, epoch, call):
+            self.carrier.run_tool(task, session, epoch, call)
+            loop.call_soon_threadsafe(started.set)
+            self.assertTrue(release.wait(5))
+            raise OSError("restore failed")
+
+        with self.file_worker(broken) as run:
+            first = asyncio.create_task(
+                run(self.tasks["a"], "a", "epoch-a", self.check, 1)
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 5)
+                queued = asyncio.create_task(
+                    run(self.tasks["b"], "b", "epoch-b", self.fail)
+                )
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            with self.assertRaisesRegex(OSError, "restore failed"):
+                await first
+            with self.assertRaises(CancelledError):
+                await queued
+            with self.assertRaises(RuntimeError):
+                await run(self.tasks["b"], "b", "epoch-b", self.fail)
+
+    async def test_file_worker_rejects_deferred_work(self):
+        async def later():
+            self.fail()
+
+        class Lines:
+            async def __aiter__(self):
+                yield self.fail()
+
+        for operation in (later, Lines):
+            with self.file_worker() as run:
+                with self.assertRaisesRegex(AwError, "tid_carrier_unsupported_tool"):
+                    await run(self.tasks["a"], "a", "epoch-a", operation)
