@@ -73,12 +73,12 @@ def source_capabilities(
 ) -> dict[str, Any]:
     """Build canonical aw-hook-source/v1 capabilities for the selected events."""
     selected = list(dict.fromkeys(events))
-    if events is DEFAULT_EVENTS and on_approval_requested:
-        selected.append("permission.request")
     if not selected or any(
         not isinstance(event, str) or event not in SUPPORTED_EVENTS for event in selected
     ):
         raise AwError("semantic_event_unavailable")
+    if on_approval_requested and set(selected) == set(DEFAULT_EVENTS):
+        selected.append("permission.request")
     if replace_input and "tool.before" not in selected:
         raise AwError("semantic_event_unavailable")
     if (replace_result or withhold_result) and "tool.after" not in selected:

@@ -490,6 +490,10 @@ asyncio.run(main())
   （支持 `required` 与 `native_fallback`）。每次请求开启一个独立会话（TypeScript 用
   `source.withSession(...)`／`source.session(...)`，Python 用 `async with source.session(...)`），
   持有单一 `Admission` 与不可变 `Task`。缩小会话事件列表无法跳过已准入路由（报 `source_route_coverage_incomplete`）。
+- **审批事件**。在 `LanguageSource.create` 中设置 `onApprovalRequested`（TypeScript）或
+  `on_approval_requested`（Python）后，省略 `events` 或按任意顺序传入默认集合
+  （`input.submit`、`tool.before`、`tool.after`），SDK 会自动加入 `permission.request`。
+  使用其他事件集合时，如需处理原生审批提示，请显式加入 `permission.request`。
 - **压缩观察**：在 Source 事件列表中加入 `compact.before`，配置 `observe` 步骤与 `on_error: report`。
   选定压缩内容后、首次折叠或生成摘要前调用 `await session.compactBefore("automatic")`（TypeScript）或
   `await session.compact_before("automatic")`（Python），按需使用 `manual` 或 `unknown`。

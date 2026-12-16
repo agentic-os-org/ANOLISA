@@ -672,12 +672,17 @@ test("interactive generic profiles register pre-permission capabilities", async 
   const { root, entry } = appFixture(t, { "main.cjs": "exports.run = async (value) => value;" });
   const service = await policyFixture(t, root, []);
   const source = await installProfile(t, profile([target("run", { call: "async",
-    hooks: { "tool.before": hook(["block", "ask", "replace_input"], ["report", "block"]) },
-    fields: { tool_name: { const: "Shell" }, input: field("arg.0", "json") },
+    hooks: {
+      ...inputHook,
+      "tool.before": hook(["block", "ask", "replace_input"], ["report", "block"]),
+      "tool.after": hook(),
+    },
+    fields: { prompt: field("arg.0.prompt"), ...tools() },
   })]), { resolveFrom: entry });
   try {
     await source.activate({ endpoint: service.endpoint, target: "fixture", onApprovalRequested: () => "reject_once" });
     const caps = service.capabilities();
+    assert.equal(caps.events["permission.request"], undefined);
     assert.ok(caps.events["tool.before"].includes("ask"));
     assert.ok(caps.events["tool.before"].includes("replace_input"));
     assert.equal(caps.post_permission ?? false, false);

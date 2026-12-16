@@ -25,7 +25,6 @@ export function sourceCapabilities(
 ) {
   if (!Array.isArray(events)) throw new AwError("semantic_event_unavailable");
   const selected = [...new Set(events)];
-  if (events === DEFAULT_SOURCE_EVENTS && onApprovalRequested) selected.push("permission.request");
   if (
     !selected.length ||
     selected.some(
@@ -34,6 +33,12 @@ export function sourceCapabilities(
     )
   )
     throw new AwError("semantic_event_unavailable");
+  if (
+    onApprovalRequested &&
+    selected.length === DEFAULT_SOURCE_EVENTS.length &&
+    DEFAULT_SOURCE_EVENTS.every((event) => selected.includes(event))
+  )
+    selected.push("permission.request");
   if (replaceInput && !selected.includes("tool.before"))
     throw new AwError("semantic_event_unavailable");
   if ((replaceResult || withholdResult) && !selected.includes("tool.after"))
