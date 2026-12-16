@@ -18,7 +18,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+
 from ce_runner import batch_runner
 
 
@@ -204,25 +206,9 @@ def test_failed_execution_futures_keep_each_task_and_trial(tmp_path, monkeypatch
     assert summary["errored"] == 2
 
 
-@pytest.mark.parametrize("capture", [{}, {"service": {"trial": "captured"}}])
-def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture):
+def _run_service_trials(tmp_path, monkeypatch, task, trials):
     from ce_runner import sandbox_helpers
-    from http.server import BaseHTTPRequestHandler, HTTPServer
 
-    class Service(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b'{"trial":"later"}')
-
-    server = HTTPServer(("127.0.0.1", 0), Service)
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    endpoint = f"http://127.0.0.1:{server.server_port}/service/reset"
-    task = _task(
-        tmp_path,
-        "first",
-        f"task_id: T001\nservices:\n  - name: service\n    reset_endpoint: {endpoint}\n",
-    )
     traces = tmp_path / "traces"
     traces.mkdir()
     source = tmp_path / "original.jsonl"
@@ -233,7 +219,7 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
         parallel=1,
         config=None,
         timeout=60,
-        trials=1,
+        trials=trials,
         skip_preflight=True,
     )
     slot = dict(
@@ -254,8 +240,7 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
     monkeypatch.setattr(batch_runner, "check_gateway", lambda _: 18789)
     monkeypatch.setattr(batch_runner, "restart_gateway", lambda *_: True)
     monkeypatch.setattr(batch_runner, "find_missing_fixtures", lambda _: {})
-    monkeypatch.setattr(batch_runner, "run_agent", lambda *a, **kw: str(source))
-    monkeypatch.setattr(batch_runner, "fetch_audit_data", lambda *a, **kw: capture)
+    monkeypatch.setattr(batch_runner, "run_agent", Mock(return_value=str(source)))
     monkeypatch.setattr(batch_runner, "collect_env_snapshot", lambda *a: {})
     monkeypatch.setattr(batch_runner, "save_env_snapshot", lambda *a: None)
     monkeypatch.setattr(
@@ -270,7 +255,6 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
         "cleanup_parallel_workers",
         "reap_orphan_agent_processes",
         "start_mock_services_with_offset",
-        "reset_services_with_offset",
     ):
         monkeypatch.setattr(batch_runner, name, Mock())
     monkeypatch.setattr(sandbox_helpers, "start_sandbox_container", Mock())
@@ -278,15 +262,42 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
     monkeypatch.setattr(
         "ce_runner.pipeline.phase_grade", lambda *a, **kw: {"passed": True}
     )
+    batch_runner.run_batch(
+        args,
+        lambda _: {"model": "judge", "base_url": "unused"},
+        lambda _: {"model_id": "agent", "base_url": "unused"},
+        lambda _: {},
+        lambda *a, **kw: [str(task)],
+    )
+    return traces
+
+
+@pytest.mark.parametrize("capture", [{}, {"service": {"trial": "captured"}}])
+def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Service(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.send_response(204)
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"trial":"later"}')
+
+    server = HTTPServer(("127.0.0.1", 0), Service)
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    endpoint = f"http://127.0.0.1:{server.server_port}/service/reset"
+    task = _task(
+        tmp_path,
+        "first",
+        f"task_id: T001\nservices:\n  - name: service\n    reset_endpoint: {endpoint}\n",
+    )
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", lambda *a, **kw: capture)
     worker.start()
     try:
-        batch_runner.run_batch(
-            args,
-            lambda _: {"model": "judge", "base_url": "unused"},
-            lambda _: {"model_id": "agent", "base_url": "unused"},
-            lambda _: {},
-            lambda *a, **kw: [str(task)],
-        )
+        traces = _run_service_trials(tmp_path, monkeypatch, task, trials=1)
     finally:
         server.shutdown()
         server.server_close()
@@ -298,3 +309,58 @@ def test_empty_audit_capture_stays_bound_to_trial(tmp_path, monkeypatch, capture
         for e in events
         if e["type"] == "audit_snapshot"
     } == capture
+
+
+def test_failed_resets_do_not_grade_previous_trial_state(tmp_path, monkeypatch):
+    from ce_runner import parallel, sandbox_helpers
+
+    task = _task(
+        tmp_path,
+        "first",
+        "task_id: T001\nservices:\n  - name: no_reset\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n",
+    )
+    post = Mock(
+        side_effect=[
+            httpx.Response(204),
+            httpx.Response(302),
+            httpx.Response(503),
+            httpx.ReadTimeout(""),
+            httpx.ConnectError(""),
+            httpx.Response(200),
+        ]
+    )
+    monkeypatch.setattr(parallel.httpx, "post", post)
+    capture = Mock(return_value={"calendar": {"created_events": []}})
+    monkeypatch.setattr(batch_runner, "fetch_audit_data", capture)
+
+    traces = _run_service_trials(tmp_path, monkeypatch, task, trials=6)
+
+    (result,) = json.loads((traces / "batch_results.json").read_text(encoding="utf-8"))
+    trials = result["trials"]
+    assert [t["trial"] for t in trials] == [1, 2, 3, 4, 5, 6]
+    assert [t["passed"] for t in trials] == [True, False, False, False, False, True]
+    for trial, reason in zip(
+        trials[1:5], ("302", "503", "ReadTimeout", "ConnectError"), strict=True
+    ):
+        assert "calendar" in trial["error"] and reason in trial["error"]
+        assert not trial.get("trace_file")
+    assert post.call_count == 6
+    assert sandbox_helpers.start_sandbox_container.call_count == 2
+    assert batch_runner.run_agent.call_count == capture.call_count == 2
+    assert len(list(traces.glob("T001_*.jsonl"))) == 2
+
+
+def test_single_task_reset_still_allows_a_cold_start(tmp_path, monkeypatch):
+    from ce_runner import infra, parallel
+
+    task = _task(
+        tmp_path,
+        "cold",
+        "services:\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n",
+    )
+    post = Mock(side_effect=httpx.ConnectError("not started"))
+    monkeypatch.setattr(parallel.httpx, "post", post)
+    infra.reset_services(str(task / "task.yaml"))
+    post.assert_called_once()
