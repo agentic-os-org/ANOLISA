@@ -145,6 +145,9 @@ class TestHermesScripts(unittest.TestCase):
             with self.subTest(action=action):
                 stdout, _ = self.run_script(action, "hang", dry_run=True)
                 self.assertIn("DRY-RUN:", stdout)
+                if action == "uninstall":
+                    self.assertIn("plugins disable ws-ckpt", stdout)
+                    self.assertNotIn("plugins remove", stdout)
                 self.assertFalse(self.calls.exists())
                 self.assertEqual(self.config.read_bytes(), original_config)
                 self.assertEqual(self.link.resolve(), self.plugin)
@@ -687,6 +690,20 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                 "  ws-ckpt: {}\n",
                 True,
             ),
+            (
+                "unclosed_double_quoted_scalar_containing_plugins",
+                'note: "first line\n'
+                "plugins:\n"
+                "  ws-ckpt: fake\n",
+                False,
+            ),
+            (
+                "unclosed_single_quoted_scalar_containing_plugins",
+                "note: 'first line\n"
+                "plugins:\n"
+                "  ws-ckpt: fake\n",
+                False,
+            ),
         ]
 
         for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
@@ -696,6 +713,7 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
                     self.config.write_bytes(original.encode("utf-8"))
                     res = self.run_uninstall(extra_env=extra_env, expect_rc=None)
                     self.assertNotEqual(res.returncode, 0, f"{label}/{name}: expected non-zero")
+                    self.assertNotIn("ws-ckpt config removed", res.stdout)
                     self.assertIn("Error:", res.stderr)
                     self.assertIn("manually", res.stderr)
                     self.assertIn("Recovery:", res.stderr)
@@ -1338,6 +1356,141 @@ class TestHermesUninstallConfigCleanup(unittest.TestCase):
         )
         self.assertFalse(plugin_link.exists())
         self.assertFalse(skill.exists())
+
+    def test_multiline_quoted_scalars_containing_plugins_with_and_without_pyyaml(self):
+        no_yaml_env = self._make_no_pyyaml_env("no-pyyaml-quoted")
+        unchanged_cases = [
+            (
+                "double_quoted_multiline_scalar_only",
+                'note: "first line\n'
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                'last line"\n'
+                "server: 1\n",
+            ),
+            (
+                "single_quoted_multiline_scalar_only",
+                "note: 'first line\n"
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                "last line'\n"
+                "server: 1\n",
+            ),
+            (
+                "double_quoted_with_escaped_quotes_and_backslash",
+                'note: "first \\"line\\" \\\\\n'
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                'last line"\n'
+                "server: 1\n",
+            ),
+            (
+                "single_quoted_with_doubled_quotes",
+                "note: 'it''s first line\n"
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                "still ''inside'' line'\n"
+                "server: 1\n",
+            ),
+            (
+                "outer_flow_mapping_containing_plugins_key",
+                "other: {\n"
+                "plugins: {ws-ckpt: fake}\n"
+                "}\n",
+            ),
+        ]
+
+        cleaned_cases = [
+            (
+                "real_plugins_after_double_quoted_multiline_scalar",
+                'note: "first line\n'
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                '# closing line"\n'
+                "plugins:\n"
+                "  enabled:\n"
+                "    - ws-ckpt\n"
+                "    - keep\n"
+                "  ws-ckpt:\n"
+                "    workspace: /work\n",
+                {
+                    "note": "first line plugins: ws-ckpt: fake # closing line",
+                    "plugins": {"enabled": ["keep"]},
+                },
+            ),
+            (
+                "real_plugins_after_single_quoted_multiline_scalar",
+                "note: 'first line\n"
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                "last line'\n"
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  ws-ckpt: {}\n",
+                {
+                    "note": "first line plugins: ws-ckpt: fake last line",
+                    "plugins": {"enabled": ["keep"]},
+                },
+            ),
+            (
+                "real_plugins_before_multiline_quoted_scalar",
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  ws-ckpt: {}\n"
+                'note: "first line\n'
+                "plugins:\n"
+                "  ws-ckpt: fake\n"
+                'last line"\n',
+                {
+                    "plugins": {"enabled": ["keep"]},
+                    "note": "first line plugins: ws-ckpt: fake last line",
+                },
+            ),
+            (
+                "real_plugins_after_block_scalar_and_midline_quotes",
+                "prompt: |\n"
+                '  "unclosed quote inside block scalar\n'
+                "  don't break\n"
+                'desc: hello "world\n'
+                "other: it's 'great\n"
+                "plugins:\n"
+                "  enabled: [ws-ckpt, keep]\n"
+                "  ws-ckpt: {}\n",
+                {
+                    "prompt": '"unclosed quote inside block scalar\ndon\'t break\n',
+                    "desc": 'hello "world',
+                    "other": "it's 'great",
+                    "plugins": {"enabled": ["keep"]},
+                },
+            ),
+        ]
+
+        for label, extra_env in [("with_pyyaml", None), ("without_pyyaml", no_yaml_env)]:
+            for name, original in unchanged_cases:
+                with self.subTest(env=label, case=name):
+                    expected = yaml.safe_load(original)
+                    self.config.write_bytes(original.encode("utf-8"))
+                    before_ino = self.config.stat().st_ino
+                    res = self.run_uninstall(extra_env=extra_env, expect_rc=0)
+                    self.assertNotIn("ws-ckpt config removed", res.stdout)
+                    self.assertEqual(self.config.read_bytes(), original.encode("utf-8"))
+                    self.assertEqual(self.config.stat().st_ino, before_ino)
+                    self.assertEqual(yaml.safe_load(self.config.read_text(encoding="utf-8")), expected)
+            for name, original, expected in cleaned_cases:
+                with self.subTest(env=label, case=name):
+                    self.config.write_text(original, encoding="utf-8")
+                    res = self.run_uninstall(extra_env=extra_env, expect_rc=0)
+                    self.assertIn("ws-ckpt config removed", res.stdout)
+                    self.assertEqual(yaml.safe_load(self.config.read_text(encoding="utf-8")), expected)
+
+    def test_dry_run_preview_without_cli_matches_uninstall_actions(self):
+        original = "plugins:\n  enabled: [ws-ckpt]\n  ws-ckpt: {}\n"
+        self.config.write_text(original, encoding="utf-8")
+        res = self.run_uninstall(extra_env={"ANOLISA_DRY_RUN": "1"}, expect_rc=0)
+        self.assertIn("DRY-RUN: hermes CLI not found; skip CLI disable", res.stdout)
+        self.assertNotIn("plugins remove", res.stdout)
+        self.assertNotIn("disable/remove", res.stdout)
+        self.assertEqual(self.config.read_text(encoding="utf-8"), original)
 
 
 if __name__ == "__main__":
