@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -265,6 +266,10 @@ class CheckpointManager:
 # Singleton & workspace helpers (shared by __init__ and tools)
 # ---------------------------------------------------------------------------
 
+# Serialize config read/modify/save and cron sync within this process.
+# Take this before the per-user crontab lock. Config updates may themselves
+# call get_manager() before the singleton has been initialized.
+plugin_config_lock = threading.RLock()
 _manager: Optional[CheckpointManager] = None
 
 
@@ -272,9 +277,11 @@ def get_manager() -> CheckpointManager:
     """Return (or create) the singleton CheckpointManager."""
     global _manager
     if _manager is None:
-        config = load_config()
-        _manager = CheckpointManager(config)
-        print("[ws-ckpt] Plugin initialized", flush=True)
+        with plugin_config_lock:
+            if _manager is None:
+                config = load_config()
+                _manager = CheckpointManager(config)
+                print("[ws-ckpt] Plugin initialized", flush=True)
     return _manager
 
 

@@ -26,6 +26,7 @@ from .checkpoint_manager import (
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    plugin_config_lock,
     workspace_registration_path,
     resolve_workspace_path,
     map_error_to_message,
@@ -465,8 +466,8 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
 
     view  → print plugin config + transparently dump
         `ws-ckpt config -w <workspace>` stdout (3-column effective/local/global view).
-    update autoCheckpoint / workspace  → mutate the in-process manager
-        config; persistence requires editing ~/.hermes/config.yaml.
+    update autoCheckpoint / workspace / cronSchedules → save plugin
+        settings in ~/.hermes/config.yaml and activate them in this process.
     update maxSnapshotsNum / maxSnapshotsDuration → shell out to
         `ws-ckpt config -w <workspace> --enable-auto-cleanup --auto-cleanup-keep <v>`.
 
@@ -575,9 +576,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             f"(auto-cleanup enabled, keep {keep})"
         )
 
-    # Plugin-level keys: persist to ~/.hermes/config.yaml AND sync the
-    # singleton manager's config in-place so the change takes effect this
-    # session without re-reading yaml on every hook fire.
+    # All plugin keys share one YAML mapping. Serialize from the first
+    # read through activation, including any migration of installed jobs.
+    with plugin_config_lock:
+        return _update_plugin_config(key, value)
+
+
+def _update_plugin_config(key: str, value: Any) -> str:
     if key == "autoCheckpoint":
         if value is None:
             return _err('autoCheckpoint requires a value: "true" or "false"')
