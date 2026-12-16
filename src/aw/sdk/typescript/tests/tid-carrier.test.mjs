@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync, closeSync, cpSync, fstatSync, mkdtempSync, openSync, readFileSync,
   readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
@@ -9,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isMainThread, Worker, workerData } from "node:worker_threads";
+import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 const sdk = fileURLToPath(new URL("../", import.meta.url));
 
@@ -24,7 +25,20 @@ function build(root) {
   ], { cwd: root, timeout: 15000 });
 }
 
-async function fixture(root, map = join(root, "map"), fd) {
+function nativeTid() {
+  return Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+}
+
+function checkMarker(bytes, tid, slot) {
+  const entries = new BigUint64Array(Uint8Array.from(bytes).buffer);
+  const index = tid % 1024 * 2;
+  const owner = (BigInt(process.pid) << 32n) | BigInt(tid);
+  assert.equal(entries[index], slot ? owner : 0n);
+  assert.equal(entries[index + 1], slot ? (BigInt(slot) << 32n) | 1n : 0n);
+  return slot;
+}
+
+async function fixture(root) {
   const { Instance, Task } = await import(pathToFileURL(join(root, "client.mjs")));
   const { TidCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
   const instance = new Instance({
@@ -40,11 +54,11 @@ async function fixture(root, map = join(root, "map"), fd) {
   await task.acknowledge();
 
   const registry = join(root, "registry");
-  const row = {
-    adapter: "sdk", binding_id: "app", instance_id: "root", session_epoch: "epoch",
-    cwd: root, active: true, slot: 1,
-  };
-  function publish(changes = {}) {
+  function publish(changes = {}, instanceId = "root") {
+    const row = {
+      adapter: "sdk", binding_id: "app", instance_id: instanceId, session_epoch: "epoch",
+      cwd: root, active: true, slot: 1,
+    };
     const data = {
       version: "aw-sec-session-registry/v1alpha1", next_slot: 3,
       sessions: { a: { ...row, ...changes }, b: { ...row, slot: 2 } },
@@ -52,28 +66,34 @@ async function fixture(root, map = join(root, "map"), fd) {
     writeFileSync(registry + ".new", JSON.stringify(data), { mode: 0o600 });
     renameSync(registry + ".new", registry);
   }
-  const carrier = fd === undefined
-    ? TidCarrier.fromMmapFile(map, registry)
-    : TidCarrier.fromFd(fd, registry);
+  const map = join(root, "map");
+  const carrier = TidCarrier.fromMmapFile(map, registry);
   const run = (fn, id = "a") => carrier.runToolSync(task, id, "epoch", fn);
-  const tid = Number(readlinkSync("/proc/thread-self").split("/").at(-1));
+  const tid = nativeTid();
   const index = tid % 1024;
-  function check(slot) {
-    const entries = new BigUint64Array(Uint8Array.from(readFileSync(map)).buffer);
-    const owner = (BigInt(process.pid) << 32n) | BigInt(tid);
-    assert.equal(entries[index * 2], slot ? owner : 0n);
-    assert.equal(entries[index * 2 + 1], slot ? (BigInt(slot) << 32n) | 1n : 0n);
-    return slot;
-  }
+  const check = (slot) => checkMarker(readFileSync(map), tid, slot);
   return { carrier, check, index, instance, map, publish, registry, run, task, tid, TidCarrier };
 }
 
 if (!isMainThread) {
-  const { carrier, run, check, tid } = await fixture(workerData.root, workerData.map, workerData.fd);
-  assert.notEqual(tid, process.pid);
-  run(() => check(2), "b");
-  check(0);
-  carrier.close();
+  const { serveFileReads } = await import("../examples/file-worker.mjs");
+  const { root, endpoint, fd, registry } = workerData;
+  const { Instance } = await import(pathToFileURL(join(root, "client.mjs")));
+  const { TidCarrier } = await import(pathToFileURL(join(root, "tid-carrier.mjs")));
+  const instance = new Instance({
+    endpoint, cwd: root, target: "app", availability: "required",
+    capabilities: { adapter: "sdk", version: "aw-hook-source/v1", entrypoint: "application", events: {} },
+    install: (routes) => routes.hooks.length === 0,
+  });
+  const carrier = TidCarrier.fromFd(fd, registry);
+  try {
+    await instance.connect();
+    parentPort.postMessage(nativeTid());
+    await serveFileReads(instance, carrier);
+  } finally {
+    carrier.close();
+    await instance.close();
+  }
 } else {
   test("trusted synchronous tools publish only on the executing Linux thread", async (t) => {
     const temp = mkdtempSync(join(realpathSync(tmpdir()), "aw-node-tid-"));
@@ -125,23 +145,56 @@ if (!isMainThread) {
       check(0);
     });
 
-    await t.test("worker publishes its native TID in its own delegated mapping", async () => {
+    async function fileWorker(t) {
+      const { policyFixture } = await import("./profile-fixture.mjs");
+      const { endpoint } = await policyFixture(t, temp, []);
+      publish({}, "parent");
       const workerMap = map + ".worker";
-      writeFileSync(workerMap, Buffer.alloc(1024 * 16), { mode: 0o600 });
+      const empty = Buffer.alloc(1024 * 16);
+      writeFileSync(workerMap, empty, { mode: 0o600 });
       const fd = openSync(workerMap, "r+");
-      const worker = new Worker(new URL(import.meta.url), { workerData: { root, map: workerMap, fd } });
-      try {
-        const code = await new Promise((resolve, reject) => {
-          worker.on("error", reject);
-          worker.on("exit", resolve);
-        });
-        assert.equal(code, 0);
-        assert.deepEqual(readFileSync(map), Buffer.alloc(1024 * 16));
-        fstatSync(fd);
-      } finally {
-        closeSync(fd);
+      const worker = new Worker(new URL(import.meta.url), { workerData: { root, endpoint, fd, registry } });
+      t.after(async () => {
         await worker.terminate();
+        closeSync(fd);
+        publish();
+      });
+      const exit = new Promise((resolve) => worker.once("exit", resolve));
+      const message = async () => (await once(worker, "message", { signal: AbortSignal.timeout(10000) }))[0];
+      const read = (sessionId, path, sessionEpoch = "epoch") => {
+        worker.postMessage({ sessionId, path, sessionEpoch });
+        return message();
+      };
+      const tid = await message();
+      assert.notEqual(tid, process.pid);
+      const cleared = () => {
+        assert.deepEqual(readFileSync(workerMap), empty);
+        assert.deepEqual(readFileSync(map), empty);
+        fstatSync(fd);
+      };
+      return { tid, worker, workerMap, read, cleared, exit };
+    }
+
+    await t.test("file requests use the worker TID and clear it before reply", { timeout: 15000 }, async (t) => {
+      const { tid, worker, workerMap, read, cleared, exit } = await fileWorker(t);
+      for (const [session, slot] of [["a", 1], ["b", 2]]) {
+        // Reading the mapping itself captures the marker during the actual read.
+        const { bytes } = await read(session, workerMap);
+        checkMarker(bytes, tid, slot);
+        cleared();
+        assert.deepEqual(await read(session, workerMap + ".missing"), { error: "ENOENT" });
+        cleared();
       }
+      worker.postMessage(null);
+      assert.equal(await exit, 0);
+      cleared();
+    });
+
+    await t.test("a stale dispatch epoch stops the file worker", { timeout: 15000 }, async (t) => {
+      const { workerMap, read, cleared, exit } = await fileWorker(t);
+      await assert.rejects(read("a", workerMap, "old"), { code: "tid_carrier_binding_mismatch" });
+      assert.notEqual(await exit, 0);
+      cleared();
     });
 
     await t.test("async and lazy functions are rejected", () => {

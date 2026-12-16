@@ -63,7 +63,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         names = [member.name for member in archive.getmembers() if member.isfile()]
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
-        examples/session-tool/prepare.mjs
+        examples/file-worker.mjs examples/session-tool/prepare.mjs
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}

@@ -122,6 +122,21 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 仅使用同步叶子回调（`spawn()` 在回调内返回子进程并在外部等待；严禁在 `runToolSync` 中返回 Promise 或调用 `fs.promises`）。
 
+#### 在 Node.js 工作线程读取文件
+
+使用[文件读取示例](../../../../../src/aw/sdk/typescript/examples/file-worker.mjs)让调用方保持异步。
+在工作线程内连接 SDK 实例，创建载体，再调用 `await serveFileReads(instance, carrier)`。
+函数返回或抛出错误时，关闭载体和实例。
+
+该实例的会话绑定生效后，由可信宿主发送 `worker.postMessage({ sessionId, sessionEpoch, path })`。
+沿用派发时的代次，指定已获准读取的小型普通文件的绝对路径。
+将应用原有的目录和大小检查保留在同步回调内。
+工作线程在同一线程上完成打开、检查、读取和关闭，按请求顺序返回 `{ bytes }` 或文件错误 `{ error }`。
+收到回复后再发送下一项请求。发送 `null` 停止工作线程。
+
+如果工作线程在回复前报错或退出，将待处理请求标记为失败并停用该线程。
+替换线程需要独立的绑定。
+
 ## 重叠后端与 Agent 启动
 
 在 `transport.argv` 末尾追加 `--wait-for-backend`，允许 `agent-sec-core` 与 Agent 并行启动，同时保持受保护任务开始前的 AW 就绪要求：

@@ -136,6 +136,24 @@ const text = carrier.runToolSync(task, sessionId, epoch, () => readFileSync(path
 
 Use synchronous leaf callbacks only (for `spawn()`, return the child and await outside; never return a Promise or call `fs.promises` inside `runToolSync`).
 
+#### Read files on a Node.js worker
+
+Use the [file worker example](../../../../../src/aw/sdk/typescript/examples/file-worker.mjs)
+to keep the caller asynchronous. In the worker, connect an SDK instance and
+create its carrier. Call `await serveFileReads(instance, carrier)`. Close the
+carrier and instance when the function returns or throws.
+
+After the session binding is active for that instance, send
+`worker.postMessage({ sessionId, sessionEpoch, path })` from the trusted host.
+Use the original dispatch epoch and an approved absolute path to a small
+regular file. Keep the application's directory and size checks inside the
+synchronous callback. The worker opens, checks, reads and closes the file
+on one thread. It returns `{ bytes }` or a file error `{ error }` in request
+order. Wait for the reply before sending the next request. Send `null` to stop.
+
+If the worker reports an error or exits before the reply, fail the pending
+request and retire the worker. A new worker needs its own binding.
+
 ## Overlap backend and Agent startup
 
 Append `--wait-for-backend` to `transport.argv` to start `agent-sec-core` in parallel with the Agent while keeping AW readiness before protected work:
