@@ -18,9 +18,8 @@ HERMES_CONFIG="${HERMES_CONFIG_PATH:-${HERMES_HOME%/}/config.yaml}"
 if [ "$DRY_RUN" = "1" ]; then
     if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
         echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} timeout --kill-after=5s 30s $HERMES_BIN plugins disable ws-ckpt"
-        echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} $HERMES_BIN plugins remove ws-ckpt"
     else
-        echo "DRY-RUN: hermes CLI not found; skip CLI disable/remove"
+        echo "DRY-RUN: hermes CLI not found; skip CLI disable"
     fi
     echo "DRY-RUN: update $HERMES_CONFIG to remove ws-ckpt entries"
     echo "DRY-RUN: rm -rf $PLUGIN_DST"
@@ -47,7 +46,7 @@ ENABLED_RE = re.compile(r"""^([ \t]*)(enabled|"enabled"|'enabled')[ \t]*:(?:([ \
 WS_CKPT_RE = re.compile(r"""^[ \t]*(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')[ \t]*:(?:([ \t]+)(.*)|[ \t]*)$""")
 ENABLED_ITEM_RE = re.compile(r"""^[ \t]*-[ \t]+(?:ws-ckpt|"ws-ckpt"|'ws-ckpt')(?:[ \t]+#.*|[ \t]*)$""")
 BLOCK_SCALAR_START_RE = re.compile(r"""^[|>][+-]?[1-9]?[+-]?(?:[ \t]|$)""")
-BLOCK_SCALAR_END_RE = re.compile(r"""(?:^|[:\-?][ \t]+)[|>][+-]?[1-9]?[+-]?$""")
+BLOCK_SCALAR_END_RE = re.compile(r"""(?:^|[:\-?][ \t]+)(?:(?:&|!)[^\s,\[\]{}:]+[ \t]+)*[|>][+-]?[1-9]?[+-]?$""")
 DOC_MARKER_RE = re.compile(r"""^(?:---|\.\.\.)(?:[ \t]|$)""")
 ANCHOR_ALIAS_RE = re.compile(r"""(?:^|[\s,\[\{:?\-])(?:&|\*)[^\s,\[\]{}:]+""")
 MERGE_KEY_RE = re.compile(r"""^[ \t]*<<[ \t]*:""")
@@ -160,6 +159,66 @@ def _block_scalar_parent_indent(body, indent):
     return indent
 
 
+def _advance_outer_state(body, quote, flow_stack):
+    """Advance quote and flow-collection state for a non-block-scalar line outside plugins:."""
+    unquoted, i, n = [], 0, len(body)
+    at_node_start, just_closed_quote, bad_flow = True, False, False
+    while i < n:
+        ch = body[i]
+        if quote:
+            if (quote == '"' and ch == "\\") or (quote == "'" and ch == "'" and i + 1 < n and body[i + 1] == "'"):
+                i += 2
+                continue
+            if ch == quote:
+                quote, just_closed_quote, at_node_start = "", True, False
+                unquoted.append(" ")
+            i += 1
+            continue
+        if ch in (" ", "\t"):
+            unquoted.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or body[i - 1] in (" ", "\t")):
+            break
+        if ch in ("'", '"') and at_node_start:
+            quote, at_node_start, just_closed_quote = ch, False, False
+            i += 1
+            continue
+        if ch in ("&", "!") and at_node_start:
+            j = i + 1
+            while j < n and body[j] not in (" ", "\t", ",", "]", "}", "{", "["):
+                j += 1
+            unquoted.append(body[i:j])
+            i = j
+            continue
+        if ch in ("{", "[") and (at_node_start or flow_stack):
+            flow_stack.append("}" if ch == "{" else "]")
+            at_node_start, just_closed_quote = True, False
+            unquoted.append(ch)
+            i += 1
+            continue
+        if ch in ("}", "]") and (flow_stack or at_node_start):
+            if not flow_stack or flow_stack[-1] != ch:
+                bad_flow = True
+            else:
+                flow_stack.pop()
+            at_node_start, just_closed_quote = False, False
+            unquoted.append(ch)
+            i += 1
+            continue
+        if flow_stack and ch in (",", ":", "?"):
+            at_node_start, just_closed_quote = True, False
+        elif not flow_stack and ch == ":" and (just_closed_quote or i + 1 == n or body[i + 1] in (" ", "\t")):
+            at_node_start, just_closed_quote = True, False
+        elif not flow_stack and at_node_start and ch in ("-", "?") and (i + 1 == n or body[i + 1] in (" ", "\t")):
+            at_node_start, just_closed_quote = True, False
+        else:
+            at_node_start, just_closed_quote = False, False
+        unquoted.append(ch)
+        i += 1
+    return quote, bad_flow, "".join(unquoted).strip()
+
+
 def _verify_with_pyyaml(original, cleaned):
     try:
         import yaml
@@ -188,6 +247,8 @@ def _verify_with_pyyaml(original, cleaned):
             p["enabled"] = [x for x in p["enabled"] if not (type(x) is str and x == "ws-ckpt")]
         if after != {**before, "plugins": p}:
             _fail("config.yaml contains YAML structures whose semantics cannot be preserved automatically")
+    elif after != before:
+        _fail("config.yaml contains YAML structures whose semantics cannot be preserved automatically")
 
 
 def _clean_config_text(original):
@@ -210,6 +271,7 @@ def _clean_config_text(original):
     out, mode = [], "normal"
     seen_plugins = in_plugins = p_kept = p_removed = seen_enabled = seen_ws_ckpt = False
     p_hdr, p_indent, sib_block_indent = -1, None, -1
+    top_quote, top_flow_stack, top_flow_bad, top_block_indent = "", [], False, -1
     skip_indent, skip_children, skip_trivia = -1, True, []
     en_indent, en_item_indent, en_hdr, en_lines, en_kept, en_removed = -1, None, "", [], False, False
 
@@ -241,7 +303,25 @@ def _clean_config_text(original):
             flush(exit_plugins=True)
 
         if not in_plugins:
-            if not is_blank and not is_comment and indent == 0:
+            if top_quote:
+                if not is_blank:
+                    top_quote, bad, outer_u = _advance_outer_state(body, top_quote, top_flow_stack)
+                    top_flow_bad = top_flow_bad or bad
+                    if not top_quote and not top_flow_stack and BLOCK_SCALAR_END_RE.search(outer_u):
+                        top_block_indent = _block_scalar_parent_indent(body, indent)
+                out.append(line)
+                continue
+            if is_blank or is_comment:
+                if is_comment and top_block_indent >= 0 and indent <= top_block_indent:
+                    top_block_indent = -1
+                out.append(line)
+                continue
+            if top_block_indent >= 0:
+                if indent > top_block_indent:
+                    out.append(line)
+                    continue
+                top_block_indent = -1
+            if not top_flow_stack and indent == 0:
                 pm = PLUGINS_RE.match(body)
                 if pm:
                     if seen_plugins:
@@ -256,6 +336,12 @@ def _clean_config_text(original):
                         or (not rq and rc.startswith("{") and single_outer and not WS_CKPT_MENTION_RE.search(rc))
                     ):
                         _fail("unsupported plugins: syntax (flow mapping, anchor, or tag)")
+                    out.append(line)
+                    continue
+            top_quote, bad, outer_u = _advance_outer_state(body, top_quote, top_flow_stack)
+            top_flow_bad = top_flow_bad or bad
+            if not top_quote and not top_flow_stack and BLOCK_SCALAR_END_RE.search(outer_u):
+                top_block_indent = _block_scalar_parent_indent(body, indent)
             out.append(line)
             continue
 
@@ -367,6 +453,8 @@ def _clean_config_text(original):
 
     if in_plugins:
         flush(exit_plugins=True)
+    if top_quote or top_flow_stack or top_flow_bad:
+        _fail("unclosed or unbalanced quoted scalar or flow collection in config.yaml")
     cleaned = "".join(out)
     _verify_with_pyyaml(original, cleaned)
     return cleaned
