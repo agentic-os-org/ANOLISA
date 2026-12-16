@@ -876,4 +876,31 @@ mod tests {
         assert_eq!(decision.matched_rule, None);
         assert_eq!(decision.policy_version, loaded.policy_version);
     }
+
+    #[test]
+    fn structured_shell_target_matches_raw_action_string_decision() {
+        let loaded = audit::builtin::balanced();
+        let structured = match build_action(&CheckArgs {
+            subsystem: Some("shell".to_string()),
+            operation: Some("cat".to_string()),
+            target: Some("/etc/passwd".to_string()),
+            arg_key: vec![],
+            arg_value: vec![],
+            action_string: None,
+        }) {
+            BuiltAction::Structured(action) => action,
+            _ => panic!("expected structured action"),
+        };
+        let raw = parse_action_string("cat /etc/passwd").unwrap();
+
+        let structured_decision = audit::evaluate(&structured, &loaded);
+        let raw_decision = audit::evaluate(&raw, &loaded);
+        assert_eq!(structured_decision.outcome, Outcome::RequireApproval);
+        assert_eq!(
+            structured_decision.matched_rule.as_deref(),
+            Some("shell-sensitive-system-files")
+        );
+        assert_eq!(structured_decision.outcome, raw_decision.outcome);
+        assert_eq!(structured_decision.matched_rule, raw_decision.matched_rule);
+    }
 }
