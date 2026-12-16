@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 
 use agentsight_atif::{
-    ATIF_SCHEMA_VERSION, Agent, AtifTrajectory, EXTRA_IS_ERROR, FinalMetrics, Metrics, Observation,
+    ATIF_SCHEMA_VERSION, Agent, AtifTrajectory, FinalMetrics, Metrics, Observation,
     ObservationResult, Step, StepSource, ToolCall, resolve_call_id,
 };
 
@@ -22,6 +22,13 @@ use crate::storage::sqlite::genai::TraceEventDetail;
 
 /// Build a plain text step (system prompt or user query) with no agent payload.
 fn text_step(step_id: usize, source: StepSource, timestamp_ns: i64, message: String) -> Step {
+    // Native export concatenates the request's full system instructions.
+    let extra = matches!(source, StepSource::System).then(|| {
+        HashMap::from([(
+            agentsight_atif::EXTRA_SYSTEM_PROMPT_SNAPSHOT.to_string(),
+            serde_json::Value::Bool(true),
+        )])
+    });
     Step {
         step_id,
         source,
@@ -33,9 +40,10 @@ fn text_step(step_id: usize, source: StepSource, timestamp_ns: i64, message: Str
         tool_calls: None,
         observation: None,
         metrics: None,
-        extra: None,
+        extra,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -122,7 +130,7 @@ pub fn convert_session_to_atif(
     // Group events into conversation turns, preserving order
     let trace_groups = group_by_conversation(&events, &parsed);
 
-    for (trace_events, trace_parsed) in &trace_groups {
+    for (group_idx, (trace_events, trace_parsed)) in trace_groups.iter().enumerate() {
         if trace_events.is_empty() {
             continue;
         }
@@ -168,6 +176,23 @@ pub fn convert_session_to_atif(
                     trace_events[i + 1],
                     trace_parsed.get(i + 1).and_then(|p| p.as_ref()),
                 ))
+            } else if trace_events[i].conversation_id.is_some()
+                && let Some((next_events, next_parsed)) = trace_groups.get(group_idx + 1)
+                && let Some(next_event) = next_events.first()
+                && next_event.conversation_id.is_some()
+                && next_event.start_timestamp_ns
+                    >= trace_events[i]
+                        .end_timestamp_ns
+                        .unwrap_or(trace_events[i].start_timestamp_ns)
+            {
+                // A tool result can be delivered by the first request of the
+                // next turn: a user interjection while the tool runs starts a
+                // new conversation, and that request replays the pending
+                // result. The result still belongs to the step that issued
+                // the call. Both turns need a resolved conversation id; an
+                // unknown turn must not be cross-correlated (it may be an
+                // unrelated replayed request).
+                Some((*next_event, next_parsed.first().and_then(|p| p.as_ref())))
             } else {
                 None
             };
@@ -537,9 +562,9 @@ fn build_agent_step(
         }
     }
 
-    // Observation: correlate tool_calls with responses from next event
+    // Provider results may be inline; client results arrive in the next request.
     let observation = if !tool_calls.is_empty() {
-        build_observation(&tool_calls, next)
+        build_observation(&tool_calls, event, parsed, next)
     } else {
         None
     };
@@ -598,61 +623,57 @@ fn build_agent_step(
         extra: Some(extra),
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
-/// Extract only the latest-round tool responses from a full message history.
-/// In an agentic loop the pattern is:
-///   ... | assistant(tool_calls) | tool | tool | ... | assistant(tool_calls) | tool | tool
-/// The tool responses for the *current* step are the `tool`-role messages that
-/// follow the last `assistant` message which contains ToolCall parts.
+/// Narrow a request history to the round whose tool responses it carries.
+///
+/// In a replayed agentic loop (`... | assistant(tool_calls) | tool/user(results)`),
+/// the current step's responses sit after the last `assistant` message carrying
+/// a `ToolCall`. Two shapes depart from that baseline:
+///
+/// * If no `assistant` message carries a `ToolCall` (stateful `/v1/responses`
+///   continuations, or incremental slices where the result rides on a `user`
+///   turn or precedes a `user` interjection), the scan starts at the beginning
+///   rather than after the last `user` message — slicing after `user` drops
+///   both user-carried results and any `function_call_output` preceding an
+///   interjection.
+/// * If a non-trailing `assistant` message appears later in that slice (for
+///   example `assistant("Done.")` followed by a new `user` turn), any earlier
+///   tool responses belong to a completed prior round rather than an unanswered
+///   current call; advancing past that `assistant` message keeps prior-round
+///   outputs from answering the current step while leaving a trailing assistant
+///   prefill (`[..., tool_result, assistant("{")]`) intact.
 fn latest_round_messages(messages: &[InputMessage]) -> &[InputMessage] {
-    // Find the last assistant message that contains a ToolCall part.
-    let last_assistant_with_tc = messages.iter().rposition(|m| {
-        m.role == "assistant"
-            && m.parts
-                .iter()
-                .any(|p| matches!(p, MessagePart::ToolCall { .. }))
-    });
+    let after_last_tool_call = messages
+        .iter()
+        .rposition(|m| {
+            m.role == "assistant"
+                && m.parts
+                    .iter()
+                    .any(|p| matches!(p, MessagePart::ToolCall { .. }))
+        })
+        .map_or(messages, |idx| &messages[idx + 1..]);
 
-    if let Some(idx) = last_assistant_with_tc {
-        // Return messages after that assistant message (the tool responses).
-        &messages[idx + 1..]
+    if let Some(later_assistant) = after_last_tool_call
+        .iter()
+        .enumerate()
+        .rposition(|(pos, m)| m.role == "assistant" && pos + 1 < after_last_tool_call.len())
+    {
+        &after_last_tool_call[later_assistant + 1..]
     } else {
-        // No assistant-with-tool-call found; fall back to messages after last user.
-        if let Some(idx) = messages.iter().rposition(|m| m.role == "user") {
-            &messages[idx + 1..]
-        } else {
-            messages
-        }
+        after_last_tool_call
     }
 }
 
-/// The tail of a replayed history from its last tool call on — the round whose
-/// responses that history carries. Unlike [`latest_round_messages`] there is no
-/// user-message fallback: a column that carries only the responses themselves
-/// (the measured live shape, where the result rides on the user turn) holds no
-/// assistant turn and must be scanned whole.
-fn messages_after_the_last_tool_call(messages: &[InputMessage]) -> &[InputMessage] {
-    let last_tool_call = messages.iter().rposition(|m| {
-        m.role == "assistant"
-            && m.parts
-                .iter()
-                .any(|p| matches!(p, MessagePart::ToolCall { .. }))
-    });
-    match last_tool_call {
-        Some(idx) => &messages[idx + 1..],
-        None => messages,
-    }
-}
-
-/// Build observation by looking for ToolCallResponse in the next event's input.
+/// Match inline provider results, then client results in the next request.
 fn build_observation(
     tool_calls: &[ToolCall],
+    event: &TraceEventDetail,
+    parsed: Option<&LLMCall>,
     next: Option<(&TraceEventDetail, Option<&LLMCall>)>,
 ) -> Option<Observation> {
-    let (next_event, next_parsed) = next?;
-
     let tc_ids: HashMap<&str, usize> = tool_calls
         .iter()
         .enumerate()
@@ -662,32 +683,53 @@ fn build_observation(
     let mut results: Vec<ObservationResult> = Vec::new();
     let mut matched_by_id = vec![false; tool_calls.len()];
 
-    // Strategy 1: from parsed LLMCall's full request messages (latest round only)
-    if let Some(call) = next_parsed {
-        let latest = latest_round_messages(&call.request.messages);
-        collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
-    } else {
-        // Strategy 2: from event_json parsed as LLMCall (latest round only)
-        if let Some(call) = parse_event_json(next_event) {
+    // Results in the response are authoritative; a replay must not replace
+    // them or consume an unmatched client call.
+    if let Some(call) = parsed {
+        collect_tool_response_parts(
+            call.response
+                .messages
+                .iter()
+                .map(|message| message.parts.as_slice()),
+            &tc_ids,
+            &mut results,
+            &mut matched_by_id,
+        );
+    } else if let Some(messages) = event
+        .output_messages
+        .as_deref()
+        .and_then(|json| serde_json::from_str::<Vec<OutputMessage>>(json).ok())
+    {
+        collect_tool_response_parts(
+            messages.iter().map(|message| message.parts.as_slice()),
+            &tc_ids,
+            &mut results,
+            &mut matched_by_id,
+        );
+    }
+
+    if let Some((next_event, next_parsed)) = next {
+        let inline_count = results.len();
+        // Strategy 1: from parsed LLMCall's full request messages (latest round only)
+        if let Some(call) = next_parsed {
             let latest = latest_round_messages(&call.request.messages);
             collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
         }
-    }
 
-    // Strategy 3: from input_messages column. Narrowed to the round it
-    // carries: a completed row keeps only the current round there, but a row
-    // that never completed keeps the whole replayed history, and a multi-round
-    // turn keeps every round of the turn — an earlier round's id-less response
-    // would otherwise take this step's call through the positional fallback.
-    if results.is_empty() {
-        if let Some(ref json) = next_event.input_messages {
-            if let Some(msgs) = crate::genai::semantic::input_messages_from_column(json) {
-                let latest = messages_after_the_last_tool_call(&msgs);
-                collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
+        // Fall back to the input_messages column, narrowed to the round it
+        // carries: a completed row keeps only the current round there, but a row
+        // that never completed keeps the whole replayed history, and a multi-round
+        // turn keeps every round of the turn — an earlier round's id-less response
+        // would otherwise take this step's call through the positional fallback.
+        if results.len() == inline_count {
+            if let Some(ref json) = next_event.input_messages {
+                if let Some(msgs) = crate::genai::semantic::input_messages_from_column(json) {
+                    let latest = latest_round_messages(&msgs);
+                    collect_tool_responses(latest, &tc_ids, &mut results, &mut matched_by_id);
+                }
             }
         }
     }
-
     if results.is_empty() {
         None
     } else {
@@ -736,6 +778,11 @@ fn flatten_result_content(payload: &serde_json::Value) -> String {
     }
     match payload {
         serde_json::Value::String(s) => s.clone(),
+        // An explicit null is "the producer recorded no output", not the
+        // four-character string "null": the shared ATIF message reader maps a
+        // null *message* to empty text, and stringifying the result here would
+        // hand the classifiers a fabricated output.
+        serde_json::Value::Null => String::new(),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
@@ -765,7 +812,7 @@ const ERROR_ENVELOPE_KEYS: &[&str] = &[
 /// `tool_call_response` sat on a `user` message and none on a `tool` message, so
 /// gating on role dropped all of them and left every observation empty. The part
 /// type is the reliable discriminator — `ToolCallResponse` is the only variant
-/// carrying a result, and assistant turns only ever carry `ToolCall`.
+/// carrying a result; provider-side results can also appear on assistant turns.
 ///
 /// Matching runs in two passes: every response that names a call through its id
 /// claims that call first, and only the responses the ids could not place are
@@ -779,6 +826,20 @@ fn collect_tool_responses(
     results: &mut Vec<ObservationResult>,
     matched: &mut [bool],
 ) {
+    collect_tool_response_parts(
+        messages.iter().map(|message| message.parts.as_slice()),
+        tc_ids,
+        results,
+        matched,
+    );
+}
+
+fn collect_tool_response_parts<'a>(
+    messages: impl IntoIterator<Item = &'a [MessagePart]>,
+    tc_ids: &HashMap<&str, usize>,
+    results: &mut Vec<ObservationResult>,
+    matched: &mut [bool],
+) {
     // Flatten the responses in message order once; both passes work over the
     // same list.
     let mut pending: Vec<(
@@ -786,8 +847,8 @@ fn collect_tool_responses(
         String,
         Option<HashMap<String, serde_json::Value>>,
     )> = Vec::new();
-    for msg in messages {
-        for part in &msg.parts {
+    for parts in messages {
+        for part in parts {
             if let MessagePart::ToolCallResponse { id, response } = part {
                 // Providers report tool failure out of band: Anthropic wraps a
                 // failed result as `{"content": …, "is_error": true}`, real
@@ -817,38 +878,35 @@ fn collect_tool_responses(
                 // JSON-encoded *string* rather than an object. The detector and
                 // the grader both re-parse that shape before judging it; read
                 // the same envelope here so the same bytes get the same
-                // outcome. Only an object envelope is looked through — a
-                // plain string payload keeps its previous rendering, which is
+                // outcome. An object envelope is looked through for its flags;
+                // a plain string payload keeps its previous rendering, which is
                 // what the flattening below expects.
                 let encoded = match response {
                     serde_json::Value::String(text) => {
-                        serde_json::from_str::<serde_json::Value>(text.trim())
-                            .ok()
-                            .filter(serde_json::Value::is_object)
+                        serde_json::from_str::<serde_json::Value>(text.trim()).ok()
                     }
                     _ => None,
                 };
-                let envelope = encoded.as_ref().unwrap_or(response);
-                let status_is_error = envelope
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|status| status.eq_ignore_ascii_case("error"));
-                let declared = envelope
-                    .get(EXTRA_IS_ERROR)
-                    .or_else(|| envelope.get("isError"))
-                    .and_then(|v| v.as_bool())
-                    .or_else(|| {
-                        envelope
-                            .get("success")
-                            .and_then(|v| v.as_bool())
-                            .map(|success| !success)
-                    });
-                let is_error = declared
-                    .map(|is_error| is_error || status_is_error)
-                    .or_else(|| status_is_error.then_some(true));
-                let extra = is_error.map(|flag| {
-                    HashMap::from([(EXTRA_IS_ERROR.to_string(), serde_json::Value::Bool(flag))])
-                });
+                // An encoded *array* is not an envelope: an MCP tool with
+                // several content items serialises its block array as that
+                // string, and there are no flags to read off it. The typed
+                // path parses such strings into real arrays, and both twins
+                // recurse through the parsed array
+                // (`tool_response_failure_text`, `value_has_error_signal`),
+                // so the parsed array becomes the payload below and the
+                // flattening reads its text blocks instead of exporting the
+                // encoding.
+                let encoded_blocks = encoded.as_ref().filter(|value| value.is_array());
+                let envelope = encoded
+                    .as_ref()
+                    .filter(|value| value.is_object())
+                    .unwrap_or(response);
+                // The precedence itself lives in `agentsight_atif` beside the
+                // schema, because the interruption detector, the grader and the
+                // trajectory collectors all read the same spellings and must
+                // resolve a self-contradicting payload the same way.
+                let is_error = agentsight_atif::declared_tool_failure(envelope);
+                let extra = is_error.map(agentsight_atif::is_error_extra);
 
                 // ATIF allows any JSON for observation content, but downstream
                 // consumers (analyzers, dashboard) render it as text — flatten
@@ -867,7 +925,9 @@ fn collect_tool_responses(
                 // "output"]. `content` stays first (the common spelling), a
                 // null value is skipped, and an envelope with none of the keys
                 // keeps the whole response as before.
-                let payload = if is_error.is_some() {
+                let payload = if let Some(blocks) = encoded_blocks {
+                    blocks
+                } else if is_error.is_some() {
                     ERROR_ENVELOPE_KEYS
                         .iter()
                         .filter_map(|key| envelope.get(*key))
@@ -900,7 +960,7 @@ fn collect_tool_responses(
         }
         matched[idx] = true;
         results.push(ObservationResult {
-            source_call_id: Some(tc_id.to_string()),
+            source_call_id: owner.map(str::to_string),
             content: Some(serde_json::Value::String(content_str.clone())),
             subagent_trajectory_ref: None,
             extra: extra.clone(),
@@ -1527,21 +1587,36 @@ pub(crate) mod tests {
     /// stayed in the evidence pool, where `grep: no such file or directory`
     /// could ground — or refuse to ground — a later claim it never sourced.
     ///
+    /// An encoded *array* is the other shape that string arrives in: an MCP
+    /// tool with several content items serialises its block array as that
+    /// string, and the converter rejected it with the same object filter, so
+    /// the observation exported the raw encoding — the `[{"type":"text"`
+    /// punctuation that defeats a classifier matching lines that start with
+    /// an error token — while both twins recurse through the parsed array.
+    ///
     /// Both spellings must agree on the same bytes; that agreement is what
     /// this pins.
     #[test]
     fn an_encoded_tool_result_envelope_keeps_its_declared_outcome() {
         use crate::grounding::{evidence::build_index, outcome::CallStatus};
 
-        for (encoded, flag, expected) in [
+        for (encoded, flag, expected_content, expected) in [
             (
                 r#"{"content":"grep: no such file or directory","isError":false}"#,
                 Some(false),
+                "grep: no such file or directory",
                 CallStatus::Ok,
             ),
             (
                 r#"{"content":"command failed","isError":true}"#,
                 Some(true),
+                "command failed",
+                CallStatus::Failed,
+            ),
+            (
+                r#"[{"type":"text","text":"command failed"},{"type":"text","text":"exit code 1"}]"#,
+                None,
+                "command failed\nexit code 1",
                 CallStatus::Failed,
             ),
         ] {
@@ -1574,6 +1649,11 @@ pub(crate) mod tests {
             .unwrap();
             let result = &doc.steps[2].observation.as_ref().unwrap().results[0];
             assert_eq!(result.is_error(), flag, "payload {encoded}");
+            assert_eq!(
+                result.content.as_ref().and_then(|content| content.as_str()),
+                Some(expected_content),
+                "the payload must be read through its encoded form, got {encoded}"
+            );
 
             let index = build_index(&doc, 0..doc.steps.len());
             assert_eq!(
@@ -2135,6 +2215,57 @@ pub(crate) mod tests {
         );
     }
 
+    /// An explicit `null` tool-result payload means the producer recorded no
+    /// output, not the four-character string "null".
+    ///
+    /// The observation content is the text every downstream consumer reads:
+    /// `outcome::classify_call` scans it for a line starting with an error
+    /// token and the evidence pool's haystack carries it, so a null flattened
+    /// to `"null"` fabricates an output the tool never produced — and the
+    /// trajectory then serialises that fabricated text back. The shared ATIF
+    /// message reader maps an explicit null *message* to the empty string for
+    /// the same reason.
+    #[test]
+    fn an_explicit_null_tool_result_is_empty_not_the_text_null() {
+        let agent_turn = vec![OutputMessage {
+            role: "assistant".into(),
+            parts: vec![MessagePart::ToolCall {
+                id: Some("tc-null".into()),
+                name: "Read".into(),
+                arguments: Some(serde_json::json!({"file_path": "/tmp/empty"})),
+            }],
+            name: None,
+            finish_reason: Some("tool_call".into()),
+        }];
+        let replayed = vec![InputMessage {
+            role: "user".into(),
+            parts: vec![MessagePart::ToolCallResponse {
+                id: Some("tc-null".into()),
+                response: serde_json::Value::Null,
+            }],
+            name: None,
+        }];
+
+        let doc = convert_trace_to_atif(
+            "trace-null",
+            vec![
+                call_event(1, 1_000_000_000, Some(agent_turn), None, Some("read it")),
+                call_event(2, 3_000_000_000, None, Some(replayed), None),
+            ],
+        )
+        .expect("trace converts");
+        let results = &doc.steps[2]
+            .observation
+            .as_ref()
+            .expect("the call carries a result")
+            .results;
+        assert_eq!(results[0].source_call_id.as_deref(), Some("tc-null"));
+        assert_eq!(
+            results[0].content.as_ref().and_then(|c| c.as_str()),
+            Some("")
+        );
+    }
+
     #[test]
     fn test_extract_text_from_input_messages() {
         let messages = vec![InputMessage {
@@ -2649,6 +2780,61 @@ pub(crate) mod tests {
         assert_eq!(results[0].source_call_id.as_deref(), Some("tc-9"));
     }
 
+    /// A tool result can arrive after a user interjection starts a new
+    /// conversation: the next request carries the pending call's result plus
+    /// the interjection, so the resolver assigns it a different
+    /// `conversation_id`. The result still belongs to the step that issued the
+    /// call. The file-based converter merges exactly this shape
+    /// (`test_convert_late_tool_result_merges_into_its_calling_step`); the
+    /// session exporter only inspected the next event of the same group, so
+    /// the observation vanished from the export.
+    #[test]
+    fn session_export_merges_a_late_result_across_a_new_conversation() {
+        let events = vec![
+            event_with_ids(
+                1,
+                1_000_000_000,
+                Some("conv-a"),
+                Some("resp-1"),
+                Some("read /tmp/a"),
+                Some(tool_call_turn("tc-late")),
+                None,
+            ),
+            event_with_ids(
+                2,
+                3_000_000_000,
+                Some("conv-b"),
+                Some("resp-2"),
+                Some("actually, hold on"),
+                None,
+                Some(replayed_response("tc-late")),
+            ),
+        ];
+
+        let doc = convert_session_to_atif("session-late", events).unwrap();
+
+        let agent_steps: Vec<&Step> = doc
+            .steps
+            .iter()
+            .filter(|s| s.source == StepSource::Agent)
+            .collect();
+        assert_eq!(agent_steps.len(), 2);
+
+        let observation = agent_steps[0]
+            .observation
+            .as_ref()
+            .expect("the late result must attach to the step that issued the call");
+        assert_eq!(observation.results.len(), 1);
+        assert_eq!(
+            observation.results[0].source_call_id.as_deref(),
+            Some("tc-late")
+        );
+        assert!(
+            agent_steps[1].observation.is_none(),
+            "the interjection's own turn must not claim the result"
+        );
+    }
+
     #[test]
     fn session_export_emits_one_user_step_per_conversation() {
         let events = vec![
@@ -2727,5 +2913,343 @@ pub(crate) mod tests {
             e.model = None;
         }
         assert_eq!(most_frequent_model(&none), None);
+    }
+
+    fn semantic_event_json(
+        id: i64,
+        start_ns: u64,
+        request_messages: Vec<InputMessage>,
+        response_messages: Vec<OutputMessage>,
+    ) -> String {
+        let mut call = call_with_tools(serde_json::json!([]));
+        call.call_id = format!("call-{id}");
+        call.start_timestamp_ns = start_ns;
+        call.end_timestamp_ns = start_ns + 1_000_000_000;
+        call.duration_ns = 1_000_000_000;
+        call.request.tools = None;
+        call.request.messages = request_messages;
+        call.response.messages = response_messages;
+        serde_json::to_string(&GenAISemanticEvent::LLMCall(call)).unwrap()
+    }
+
+    fn in_msg(role: &str, part: MessagePart) -> InputMessage {
+        InputMessage {
+            role: role.into(),
+            parts: vec![part],
+            name: None,
+        }
+    }
+
+    fn in_text(role: &str, text: &str) -> InputMessage {
+        in_msg(
+            role,
+            MessagePart::Text {
+                content: text.into(),
+            },
+        )
+    }
+
+    fn in_resp(role: &str, id: Option<&str>, text: &str) -> InputMessage {
+        in_msg(
+            role,
+            MessagePart::ToolCallResponse {
+                id: id.map(str::to_string),
+                response: serde_json::json!(text),
+            },
+        )
+    }
+
+    fn turn_ev(
+        id: i64,
+        conv: &str,
+        query: Option<&str>,
+        req: Option<Vec<InputMessage>>,
+        resp: Option<Vec<OutputMessage>>,
+        typed: bool,
+    ) -> TraceEventDetail {
+        let start_ns = id * 1_000_000_000;
+        let resp_id = format!("resp-{id}");
+        let mut ev = event_with_ids(
+            id,
+            start_ns,
+            Some(conv),
+            Some(&resp_id),
+            query,
+            resp.clone(),
+            req.clone(),
+        );
+        if typed {
+            ev.event_json = Some(semantic_event_json(
+                id,
+                start_ns as u64,
+                req.unwrap_or_default(),
+                resp.unwrap_or_default(),
+            ));
+        }
+        ev
+    }
+
+    #[test]
+    fn typed_late_result_survives_interjection_without_replayed_assistant_turn() {
+        use crate::grounding::{
+            evidence::{Grounding, build_index},
+            outcome::CallStatus,
+        };
+
+        for session_export in [false, true] {
+            let first = turn_ev(
+                1,
+                "conv-a",
+                Some("read /tmp/port.cfg"),
+                None,
+                Some(tool_call_turn("tc-late")),
+                true,
+            );
+            // Stateful `/v1/responses` continuation: `latest_round_input_messages`
+            // keeps only the trailing text user turn in `input_messages`, leaving
+            // `event_json` as the sole copy of `function_call_output`.
+            let second_req = vec![
+                in_resp("tool", Some("tc-late"), "Observed port: 24816"),
+                in_text("user", "actually, hold on"),
+            ];
+            let second_out = vec![OutputMessage {
+                role: "assistant".into(),
+                parts: vec![MessagePart::Text {
+                    content: "Pausing; the configured port is 24816.".into(),
+                }],
+                name: None,
+                finish_reason: Some("stop".into()),
+            }];
+            let incremental_json = serde_json::to_string(
+                &crate::genai::semantic::latest_round_input_messages(&second_req),
+            )
+            .unwrap();
+            let mut second = turn_ev(
+                2,
+                "conv-b",
+                Some("actually, hold on"),
+                Some(second_req),
+                Some(second_out),
+                true,
+            );
+            second.input_messages = Some(incremental_json);
+
+            let doc = if session_export {
+                convert_session_to_atif("session-typed-late", vec![first, second]).unwrap()
+            } else {
+                convert_trace_to_atif("trace-typed-late", vec![first, second]).unwrap()
+            };
+            doc.validate_step_ids().unwrap();
+
+            let agents: Vec<&Step> = doc
+                .steps
+                .iter()
+                .filter(|s| s.source == StepSource::Agent)
+                .collect();
+            let results = &agents[0]
+                .observation
+                .as_ref()
+                .expect("typed late tool result must attach to its calling step")
+                .results;
+            assert_eq!(results[0].source_call_id.as_deref(), Some("tc-late"));
+            assert_eq!(
+                results[0].content.as_ref().and_then(|v| v.as_str()),
+                Some("Observed port: 24816")
+            );
+            assert!(agents[1].observation.is_none());
+
+            let index = build_index(&doc, 0..doc.steps.len());
+            assert_eq!(index.call_verdicts[0].verdict.status, CallStatus::Ok);
+            assert_eq!(index.unresolved_count(), 0);
+            assert!(index.claims.iter().all(|c| matches!(
+                &c.grounding,
+                Grounding::Grounded { source_call_id: Some(id), .. } if id == "tc-late"
+            )));
+        }
+    }
+
+    #[test]
+    fn typed_user_carried_tool_result_survives_without_replayed_assistant_turn() {
+        for session_export in [false, true] {
+            let first = turn_ev(
+                1,
+                "conv-1",
+                Some("inspect file"),
+                None,
+                Some(tool_call_turn("tc-user")),
+                true,
+            );
+            let mut second = turn_ev(
+                2,
+                "conv-1",
+                None,
+                Some(vec![in_resp(
+                    "user",
+                    Some("tc-user"),
+                    "user-carried output",
+                )]),
+                None,
+                true,
+            );
+            second.input_messages = None;
+
+            let doc = if session_export {
+                convert_session_to_atif("session-user-role", vec![first, second]).unwrap()
+            } else {
+                convert_trace_to_atif("trace-user-role", vec![first, second]).unwrap()
+            };
+            let agent = doc
+                .steps
+                .iter()
+                .find(|s| s.source == StepSource::Agent)
+                .unwrap();
+            let results = &agent
+                .observation
+                .as_ref()
+                .expect("user-carried tool result in event_json must survive")
+                .results;
+            assert_eq!(results[0].source_call_id.as_deref(), Some("tc-user"));
+            assert_eq!(
+                results[0].content.as_ref().and_then(|v| v.as_str()),
+                Some("user-carried output")
+            );
+        }
+    }
+
+    #[test]
+    fn completed_assistant_turn_blocks_earlier_round_result_on_unanswered_call() {
+        use crate::grounding::{evidence::build_index, outcome::CallStatus};
+
+        for typed in [false, true] {
+            for call_id in [None, Some("call_0")] {
+                for session_export in [false, true] {
+                    let make_call = |name: &str| {
+                        vec![OutputMessage {
+                            role: "assistant".into(),
+                            parts: vec![MessagePart::ToolCall {
+                                id: call_id.map(str::to_string),
+                                name: name.into(),
+                                arguments: Some(serde_json::json!({"target": name})),
+                            }],
+                            name: None,
+                            finish_reason: Some("tool_call".into()),
+                        }]
+                    };
+                    let checked_reply = vec![OutputMessage {
+                        role: "assistant".into(),
+                        parts: vec![MessagePart::Text {
+                            content: "Checked.".into(),
+                        }],
+                        name: None,
+                        finish_reason: Some("stop".into()),
+                    }];
+                    let round1_replay = vec![
+                        in_text("user", "check config"),
+                        in_msg(
+                            "assistant",
+                            MessagePart::ToolCall {
+                                id: call_id.map(str::to_string),
+                                name: "Read".into(),
+                                arguments: Some(serde_json::json!({"target": "Read"})),
+                            },
+                        ),
+                        in_resp("tool", call_id, "turn-1 output"),
+                    ];
+                    let mut turn3_replay = round1_replay.clone();
+                    turn3_replay.push(in_text("assistant", "Checked."));
+                    turn3_replay.push(in_text("user", "abort deploy"));
+
+                    let batch = vec![
+                        turn_ev(
+                            1,
+                            "conv-1",
+                            Some("check config"),
+                            None,
+                            Some(make_call("Read")),
+                            typed,
+                        ),
+                        turn_ev(
+                            2,
+                            "conv-1",
+                            None,
+                            Some(round1_replay),
+                            Some(checked_reply),
+                            typed,
+                        ),
+                        turn_ev(
+                            3,
+                            "conv-2",
+                            Some("deploy"),
+                            None,
+                            Some(make_call("Bash")),
+                            typed,
+                        ),
+                        turn_ev(
+                            4,
+                            "conv-3",
+                            Some("abort deploy"),
+                            Some(turn3_replay),
+                            None,
+                            typed,
+                        ),
+                    ];
+                    let doc = if session_export {
+                        convert_session_to_atif("session-stale", batch).unwrap()
+                    } else {
+                        convert_trace_to_atif("trace-stale", batch).unwrap()
+                    };
+                    let acting: Vec<&Step> =
+                        doc.steps.iter().filter(|s| s.has_tool_calls()).collect();
+                    assert_eq!(acting.len(), 2);
+                    assert_eq!(
+                        acting[0]
+                            .observation
+                            .as_ref()
+                            .and_then(|o| o.results[0].content.as_ref())
+                            .and_then(|v| v.as_str()),
+                        Some("turn-1 output")
+                    );
+                    assert!(
+                        acting[1].observation.is_none(),
+                        "unanswered call must not inherit an earlier round's result (typed={typed}, id={call_id:?}, session={session_export})"
+                    );
+                    let index = build_index(&doc, 0..doc.steps.len());
+                    assert_eq!(index.call_verdicts[0].verdict.status, CallStatus::Ok);
+                    assert_eq!(index.call_verdicts[1].verdict.status, CallStatus::Unknown);
+                }
+            }
+        }
+
+        // Trailing assistant prefill (`[..., tool_result, assistant("{")]`) still
+        // belongs to the in-flight round and must keep the tool observation.
+        let prefill_req = vec![
+            in_msg(
+                "assistant",
+                MessagePart::ToolCall {
+                    id: Some("tc-prefill".into()),
+                    name: "Read".into(),
+                    arguments: Some(serde_json::json!({"file_path": "/tmp/a"})),
+                },
+            ),
+            in_resp("user", Some("tc-prefill"), "prefill-ok"),
+            in_text("assistant", "{"),
+        ];
+        let first = turn_ev(
+            1,
+            "conv-p",
+            Some("format json"),
+            None,
+            Some(tool_call_turn("tc-prefill")),
+            true,
+        );
+        let second = turn_ev(2, "conv-p", None, Some(prefill_req), None, true);
+        let doc = convert_trace_to_atif("trace-prefill", vec![first, second]).unwrap();
+        assert_eq!(
+            doc.steps[1].observation.as_ref().unwrap().results[0]
+                .content
+                .as_ref()
+                .and_then(|v| v.as_str()),
+            Some("prefill-ok")
+        );
     }
 }

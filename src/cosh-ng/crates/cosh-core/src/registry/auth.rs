@@ -3,6 +3,18 @@
 use super::*;
 use crate::provider::sysom::{CredentialStatus, ProbeError};
 
+mod ecs_trial;
+mod oauth;
+
+#[cfg(test)]
+#[path = "auth/trial_tests.rs"]
+mod trial_tests;
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_ECS_PROBE: (Result<bool, ProbeError>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+}
+
 fn ecs_probe_response(
     request_id: &str,
     result: Result<CredentialStatus, ProbeError>,
@@ -56,8 +68,66 @@ pub(super) async fn handle_auth(
     params: &Value,
     config: &mut CoreConfig,
 ) -> OutputMessage {
+    let guarded = params.get("guarded_writes").and_then(Value::as_bool) == Some(true);
     match action {
+        "oauth_logout" => oauth::logout(request_id, config).await,
+        "oauth_commit_state" => {
+            let mut reference = params.clone();
+            if let Some(object) = reference.as_object_mut() {
+                if object
+                    .get("guarded_writes")
+                    .is_some_and(serde_json::Value::is_boolean)
+                {
+                    object.remove("guarded_writes");
+                }
+            }
+            let result = serde_json::from_value(reference)
+                .map_err(|_| "invalid commit reference".to_string())
+                .and_then(|plan| {
+                    crate::auth::oauth::store()
+                        .resolve_commit(&plan)
+                        .map_err(|error| error.code().to_string())
+                });
+            match result {
+                Ok(outcome) => OutputMessage::RegistryResponse {
+                    request_id: request_id.into(),
+                    success: true,
+                    data: Some(serde_json::json!({"outcome":outcome})),
+                    error: None,
+                },
+                Err(error) => registry_error(request_id, &error),
+            }
+        }
         "state" => {
+            let (trial_preferences, probe) = tokio::join!(
+                async {
+                    match tokio::task::spawn_blocking(crate::auth::trial_preferences::load).await {
+                        Ok(Ok(auto_use)) => serde_json::json!({ "auto_use": auto_use }),
+                        result => {
+                            let error = match result {
+                                Ok(Err(error)) => error,
+                                _ => crate::auth::trial_preferences::Error::Worker,
+                            };
+                            serde_json::json!({ "auto_use": false, "error_code": error.code() })
+                        }
+                    }
+                },
+                async {
+                    if params.get("probe_ecs_trial").and_then(Value::as_bool) == Some(true) {
+                        Some(ecs_trial::available().await)
+                    } else {
+                        None
+                    }
+                }
+            );
+            let ecs_trial = ecs_trial::state(
+                config,
+                probe,
+                trial_preferences
+                    .get("auto_use")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            );
             let templates: Vec<Value> = crate::auth::builtin_auth_providers()
                 .into_iter()
                 .map(|provider| {
@@ -94,7 +164,11 @@ pub(super) async fn handle_auth(
                         "source": source,
                         "editable": editable,
                         "auth_source": provider.auth_source,
-                        "model": provider.model,
+                        "model": if provider.is_ecs_identity() {
+                            Some(crate::auth::trial_policy::MODEL)
+                        } else {
+                            provider.model.as_deref()
+                        },
                         "base_url": provider.base_url,
                         "api_key_len": provider.api_key.as_ref().map(|v| v.chars().count()).unwrap_or(0),
                         "access_key_id_len": provider.access_key_id.as_ref().map(|v| v.chars().count()).unwrap_or(0),
@@ -111,14 +185,66 @@ pub(super) async fn handle_auth(
                 request_id: request_id.to_string(),
                 success: true,
                 data: Some(serde_json::json!({
+                    "trial_preferences": trial_preferences,
+                    "ecs_trial": ecs_trial,
                     "templates": templates,
                     "saved_providers": saved_providers,
                     "active_provider": active_provider,
                     "effective_auth_required": effective_auth_required,
+                    "config_write_guard": "v1",
+                    "oauth_login_task_v1": crate::oauth_login::LIVE_ADMITTED,
+                    "oauth": match crate::auth::oauth::effective(config) {
+                        crate::auth::oauth::SourceState::Active { generation, client_id, .. } =>
+                            serde_json::json!({"source": "oauth_active", "generation": generation, "client_id": client_id}),
+                        crate::auth::oauth::SourceState::NeedsLogin =>
+                            serde_json::json!({"source": "oauth_needs_login"}),
+                        crate::auth::oauth::SourceState::NotSelected =>
+                            serde_json::json!({"source": "not_selected"}),
+                        crate::auth::oauth::SourceState::Unavailable(error) =>
+                            serde_json::json!({"source":"oauth_unavailable","error_code":error.code()}),
+                    },
                 })),
                 error: None,
             }
         }
+        "set_trial_preference" => {
+            let Some(auto_use) = params.get("auto_use").and_then(Value::as_bool) else {
+                return OutputMessage::RegistryResponse {
+                    request_id: request_id.to_string(),
+                    success: false,
+                    data: Some(
+                        serde_json::json!({ "error_code": "trial_preferences_invalid_argument" }),
+                    ),
+                    error: Some("trial_preferences_invalid_argument".into()),
+                };
+            };
+            let result =
+                tokio::task::spawn_blocking(move || crate::auth::trial_preferences::save(auto_use))
+                    .await;
+            match result {
+                Ok(Ok(())) => OutputMessage::RegistryResponse {
+                    request_id: request_id.to_string(),
+                    success: true,
+                    data: Some(
+                        serde_json::json!({ "trial_preferences": { "auto_use": auto_use } }),
+                    ),
+                    error: None,
+                },
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => error,
+                        _ => crate::auth::trial_preferences::Error::Worker,
+                    };
+                    OutputMessage::RegistryResponse {
+                        request_id: request_id.to_string(),
+                        success: false,
+                        data: Some(serde_json::json!({ "error_code": error.code() })),
+                        error: Some(error.to_string()),
+                    }
+                }
+            }
+        }
+        "activate_trial" => ecs_trial::activate(request_id, config, None, guarded).await,
         "activate" => {
             let provider_id = params
                 .get("provider_id")
@@ -127,20 +253,33 @@ pub(super) async fn handle_auth(
             if provider_id.is_empty() || !config.ai.providers.contains_key(provider_id) {
                 return registry_error(request_id, "provider not found");
             }
-            let mut candidate = config.clone();
-            candidate.ai.active_provider = Some(provider_id.to_string());
-            candidate.user_ai.active_provider = Some(provider_id.to_string());
-            let model = candidate
-                .ai
-                .providers
-                .get(provider_id)
-                .and_then(|provider| provider.model.clone());
-            candidate.ai.active_model.clone_from(&model);
-            candidate.user_ai.active_model = model;
-            if let Err(e) = crate::config::persist_config(&candidate) {
+            let provider = &config.ai.providers[provider_id];
+            if provider.provider_type.as_deref() == Some("aliyun")
+                && provider.auth_source.as_deref() == Some("ecs_identity")
+            {
+                return ecs_trial::activate(request_id, config, Some(provider_id), guarded).await;
+            }
+            let previous_oauth = oauth::observe_for_provider_select();
+            let persisted = crate::config::persist_auth_update(config, guarded, |latest| {
+                let provider = latest
+                    .ai
+                    .providers
+                    .get(provider_id)
+                    .ok_or("provider not found")?;
+                if provider.is_ecs_identity() {
+                    return Err("provider changed to ECS identity; reload authentication state and activate again".into());
+                }
+                let model = provider.model.clone();
+                latest.ai.active_provider = Some(provider_id.to_string());
+                latest.user_ai.active_provider = Some(provider_id.to_string());
+                latest.ai.active_model.clone_from(&model);
+                latest.user_ai.active_model = model;
+                Ok(None)
+            });
+            if let Err(e) = persisted {
                 return registry_error(request_id, &format!("failed to persist config: {e}"));
             }
-            *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,
@@ -156,21 +295,26 @@ pub(super) async fn handle_auth(
             if provider_id.is_empty() {
                 return registry_error(request_id, "missing provider_id");
             }
-            let mut candidate = config.clone();
-            let removed = match crate::auth::remove_auth_provider(&mut candidate, provider_id) {
-                Ok(removed) => removed,
-                Err(error) => return registry_error(request_id, &error.to_string()),
-            };
-            if let Err(error) = crate::config::persist_config(&candidate) {
+            let mut previous_oauth = None;
+            let persisted = crate::config::persist_auth_update(config, guarded, |latest| {
+                let active_provider = latest.ai.active_provider.clone();
+                crate::auth::remove_auth_provider(latest, provider_id)
+                    .map_err(|error| error.to_string())?;
+                if active_provider != latest.ai.active_provider {
+                    previous_oauth = oauth::observe_for_provider_select();
+                }
+                Ok(Some(provider_id.to_string()))
+            });
+            if let Err(error) = persisted {
                 return registry_error(request_id, &format!("failed to persist config: {error}"));
             }
-            *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,
                 data: Some(serde_json::json!({
                     "deleted_provider": provider_id,
-                    "active_provider": removed.active_provider,
+                    "active_provider": config.ai.active_provider,
                 })),
                 error: None,
             }
@@ -268,10 +412,11 @@ pub(super) async fn handle_auth(
                 values,
                 persist: true,
             };
+            let previous_oauth = oauth::observe_for_provider_select();
             let candidate = match crate::auth::prepare_and_persist_auth_candidate(
                 config,
                 &response,
-                crate::config::persist_config,
+                |candidate| crate::config::persist_auth_provider(candidate, provider_id, guarded),
             )
             .await
             {
@@ -279,6 +424,7 @@ pub(super) async fn handle_auth(
                 Err(error) => return auth_registry_error(request_id, &error),
             };
             *config = candidate;
+            oauth::retire_after_provider_select(previous_oauth).await;
             OutputMessage::RegistryResponse {
                 request_id: request_id.to_string(),
                 success: true,

@@ -10,6 +10,8 @@
 //! exhaust memory before the deadline fires.
 
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +41,10 @@ pub struct BoundedOutput {
     pub stdout_truncated: bool,
     /// Whether stderr exceeded the size limit and was cut short.
     pub stderr_truncated: bool,
+    /// Whether a pipe remained open past the post-truncation drain deadline.
+    /// Collected bytes and the reaped status are retained; this does not imply
+    /// that the timed-out pipe exceeded the size limit.
+    pub drain_timed_out: bool,
 }
 
 /// Failure modes of [`output_with_timeout`].
@@ -50,6 +56,8 @@ pub enum OutputError {
     Io(std::io::Error),
     /// The deadline expired; the process group was killed and reaped.
     Timeout,
+    /// The supervised process group could not be cleaned up reliably.
+    Cleanup(std::io::Error),
 }
 
 impl std::fmt::Display for OutputError {
@@ -58,6 +66,7 @@ impl std::fmt::Display for OutputError {
             Self::Spawn(e) => write!(f, "failed to spawn process: {e}"),
             Self::Io(e) => write!(f, "process I/O failed: {e}"),
             Self::Timeout => write!(f, "process timed out"),
+            Self::Cleanup(e) => write!(f, "process-group cleanup failed: {e}"),
         }
     }
 }
@@ -66,24 +75,52 @@ impl std::fmt::Display for OutputError {
 ///
 /// Covers cancellation of the caller's future: drop runs synchronously, and
 /// tokio's orphan reaper collects the killed child afterwards.
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     pgid: Option<u32>,
+    cleanup_failure: Option<Arc<AtomicBool>>,
+    kill: fn(u32) -> Result<(), nix::errno::Errno>,
 }
 
 impl ProcessGroupGuard {
-    fn new(pgid: Option<u32>) -> Self {
-        Self { pgid }
+    pub(crate) fn supervise(child: &Child, cleanup_failure: Arc<AtomicBool>) -> Self {
+        Self::new(
+            child.id(),
+            Some(cleanup_failure),
+            cosh_platform::process::kill_process_group,
+        )
+    }
+
+    fn new(
+        pgid: Option<u32>,
+        cleanup_failure: Option<Arc<AtomicBool>>,
+        kill: fn(u32) -> Result<(), nix::errno::Errno>,
+    ) -> Self {
+        Self {
+            pgid,
+            cleanup_failure,
+            kill,
+        }
     }
 
     fn disarm(&mut self) {
         self.pgid = None;
     }
 
-    /// Kills the group now and disarms; logs failures other than ESRCH.
-    fn kill_now(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            if let Err(e) = cosh_platform::process::kill_process_group(pgid) {
-                tracing::warn!(target: "cosh_process", pgid, "failed to kill process group: {e}");
+    fn kill_now(&mut self) -> Result<(), nix::errno::Errno> {
+        let Some(pgid) = self.pgid else {
+            return Ok(());
+        };
+        match (self.kill)(pgid) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => {
+                self.pgid = None;
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(failure) = &self.cleanup_failure {
+                    failure.store(true, Ordering::SeqCst);
+                }
+                tracing::warn!(target: "cosh_process", pgid, "failed to kill process group: {error}");
+                Err(error)
             }
         }
     }
@@ -91,7 +128,7 @@ impl ProcessGroupGuard {
 
 impl Drop for ProcessGroupGuard {
     fn drop(&mut self) {
-        self.kill_now();
+        let _ = self.kill_now();
     }
 }
 
@@ -111,6 +148,8 @@ impl Drop for ProcessGroupGuard {
 /// When either pipe exceeds the limit, the whole process group is killed
 /// immediately (before the deadline), the child is reaped, and the collected
 /// head of each pipe is returned with the corresponding truncated flag set.
+/// If a pipe stays open past the drain deadline, `drain_timed_out` is set
+/// separately; the collected bytes and reaped exit status are still returned.
 /// Callers serving an LLM should surface that partial output plus a hint on
 /// how to retrieve the rest, not a bare error.
 ///
@@ -134,15 +173,58 @@ pub async fn output_with_timeout(
     output_with_limit(cmd, stdin_data, timeout, MAX_PIPE_OUTPUT_BYTES).await
 }
 
+/// Runs a command in a new session and kills any remaining group on exit.
+pub async fn output_with_timeout_session(
+    cmd: Command,
+    timeout: Duration,
+    cleanup_failure: Option<Arc<AtomicBool>>,
+) -> Result<BoundedOutput, OutputError> {
+    output_with_limit_mode(
+        cmd,
+        None,
+        timeout,
+        MAX_PIPE_OUTPUT_BYTES,
+        true,
+        cleanup_failure,
+        cosh_platform::process::kill_process_group,
+    )
+    .await
+}
+
 /// [`output_with_timeout`] with a caller-chosen per-pipe cap, so tests can
 /// exercise the limit logic without materializing 32 MB of output.
 async fn output_with_limit(
-    mut cmd: Command,
+    cmd: Command,
     stdin_data: Option<Vec<u8>>,
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<BoundedOutput, OutputError> {
-    cosh_platform::process::isolate_process_group(cmd.as_std_mut());
+    output_with_limit_mode(
+        cmd,
+        stdin_data,
+        timeout,
+        max_output_bytes,
+        false,
+        None,
+        cosh_platform::process::kill_process_group,
+    )
+    .await
+}
+
+async fn output_with_limit_mode(
+    mut cmd: Command,
+    stdin_data: Option<Vec<u8>>,
+    timeout: Duration,
+    max_output_bytes: usize,
+    new_session: bool,
+    cleanup_failure: Option<Arc<AtomicBool>>,
+    kill: fn(u32) -> Result<(), nix::errno::Errno>,
+) -> Result<BoundedOutput, OutputError> {
+    if new_session {
+        cosh_platform::process::isolate_process_session(cmd.as_std_mut());
+    } else {
+        cosh_platform::process::isolate_process_group(cmd.as_std_mut());
+    }
     cmd.stdin(if stdin_data.is_some() {
         std::process::Stdio::piped()
     } else {
@@ -155,7 +237,7 @@ async fn output_with_limit(
     .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(OutputError::Spawn)?;
-    let mut guard = ProcessGroupGuard::new(child.id());
+    let mut guard = ProcessGroupGuard::new(child.id(), cleanup_failure, kill);
 
     let stdin = child.stdin.take();
     let mut stdout_task = spawn_reader(child.stdout.take(), max_output_bytes);
@@ -227,6 +309,11 @@ async fn output_with_limit(
             stdout,
             stderr,
         })) => {
+            if new_session {
+                guard.kill_now().map_err(|error| {
+                    OutputError::Cleanup(std::io::Error::from_raw_os_error(error as i32))
+                })?;
+            }
             guard.disarm();
             Ok(BoundedOutput {
                 status,
@@ -234,23 +321,30 @@ async fn output_with_limit(
                 stderr,
                 stdout_truncated: false,
                 stderr_truncated: false,
+                drain_timed_out: false,
             })
         }
         Ok(Ok(RunOutcome::Truncated {
             stdout: stdout_done,
             stderr: stderr_done,
         })) => {
-            let status = kill_and_reap(&mut guard, &mut child)
+            let status = kill_and_reap(&mut guard, &mut child, new_session)
                 .await
-                .map_err(OutputError::Io)?;
+                .map_err(|error| {
+                    if new_session {
+                        OutputError::Cleanup(error)
+                    } else {
+                        OutputError::Io(error)
+                    }
+                })?;
             // The overflowed pipe already reported; the other one may still
             // be reading. Bound the drain so a descendant that escapes the
             // process group (e.g. via setsid) and keeps the pipe open cannot
             // block past the original deadline (issue #2841).
-            let stdout = join_or_default(&mut stdout_task, stdout_done, deadline)
+            let stdout = drain_reader(&mut stdout_task, stdout_done, deadline)
                 .await
                 .map_err(OutputError::Io)?;
-            let stderr = join_or_default(&mut stderr_task, stderr_done, deadline)
+            let stderr = drain_reader(&mut stderr_task, stderr_done, deadline)
                 .await
                 .map_err(OutputError::Io)?;
             Ok(BoundedOutput {
@@ -259,16 +353,19 @@ async fn output_with_limit(
                 stderr: stderr.bytes,
                 stdout_truncated: stdout.truncated,
                 stderr_truncated: stderr.truncated,
+                drain_timed_out: stdout.drain_timed_out || stderr.drain_timed_out,
             })
         }
-        Ok(Err(e)) => {
-            let _ = kill_and_reap(&mut guard, &mut child).await;
-            Err(OutputError::Io(e))
-        }
-        Err(_) => {
-            let _ = kill_and_reap(&mut guard, &mut child).await;
-            Err(OutputError::Timeout)
-        }
+        Ok(Err(e)) => match kill_and_reap(&mut guard, &mut child, new_session).await {
+            Ok(_) => Err(OutputError::Io(e)),
+            Err(error) if new_session => Err(OutputError::Cleanup(error)),
+            Err(_) => Err(OutputError::Io(e)),
+        },
+        Err(_) => match kill_and_reap(&mut guard, &mut child, new_session).await {
+            Ok(_) => Err(OutputError::Timeout),
+            Err(error) if new_session => Err(OutputError::Cleanup(error)),
+            Err(_) => Err(OutputError::Timeout),
+        },
     }
     // Reader tasks are aborted by their drop guards on every exit path.
 }
@@ -296,11 +393,18 @@ enum RunOutcome {
 async fn kill_and_reap(
     guard: &mut ProcessGroupGuard,
     child: &mut Child,
+    require_group_cleanup: bool,
 ) -> std::io::Result<ExitStatus> {
-    guard.kill_now();
+    let group_result = guard
+        .kill_now()
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32));
     // Fallback for the direct child; harmless if the group kill landed.
     let _ = child.start_kill();
-    child.wait().await
+    let status = child.wait().await;
+    if require_group_cleanup {
+        group_result?;
+    }
+    status
 }
 
 /// Reader task handle that aborts on drop, so neither cancellation nor an
@@ -311,6 +415,7 @@ async fn kill_and_reap(
 struct ReaderTask {
     handle: JoinHandle<()>,
     rx: tokio::sync::mpsc::UnboundedReceiver<std::io::Result<ReaderOutput>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// Aborts the wrapped task on drop, so a stdin writer still blocked on a child
@@ -329,10 +434,11 @@ impl Drop for ReaderTask {
     }
 }
 
-/// Output collected from one pipe plus whether it hit the size limit.
+/// Output collected from one pipe, distinguishing size overflow from a drain timeout.
 struct ReaderOutput {
     bytes: Vec<u8>,
     truncated: bool,
+    drain_timed_out: bool,
 }
 
 fn spawn_reader<R>(reader: Option<R>, max_bytes: usize) -> ReaderTask
@@ -340,44 +446,58 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let handle = tokio::spawn(async move {
-        let result = read_bounded(reader, max_bytes).await;
+        // Keep the buffer outside the read future so stopping a stuck pipe
+        // retains everything already read, without copying a second head.
+        let mut bytes = Vec::new();
+        let result = tokio::select! {
+            result = read_bounded(reader, max_bytes, &mut bytes) => {
+                result.map(|truncated| (truncated, false))
+            }
+            stopped = stop_rx => {
+                stopped.map(|()| (false, true)).map_err(std::io::Error::other)
+            }
+        };
+        let result = result.map(|(truncated, drain_timed_out)| ReaderOutput {
+            bytes,
+            truncated,
+            drain_timed_out,
+        });
         // The receiver may already be gone (caller cancelled); dropping the
         // result then is fine, the abort guard owns the cleanup.
         let _ = tx.send(result);
     });
-    ReaderTask { handle, rx }
+    ReaderTask {
+        handle,
+        rx,
+        stop: Some(stop_tx),
+    }
 }
 
-async fn read_bounded<R>(reader: Option<R>, max_bytes: usize) -> std::io::Result<ReaderOutput>
+async fn read_bounded<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut buf = Vec::new();
     let Some(mut r) = reader else {
-        return Ok(ReaderOutput {
-            bytes: buf,
-            truncated: false,
-        });
+        return Ok(false);
     };
     let mut chunk = [0u8; 8192];
     loop {
         let n = r.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(ReaderOutput {
-                bytes: buf,
-                truncated: false,
-            });
+            return Ok(false);
         }
         if buf.len() + n > max_bytes {
             // Keep at most max_bytes; stopping early marks truncation
             // and lets the caller kill the still-running group.
             let take = max_bytes.saturating_sub(buf.len());
             buf.extend_from_slice(&chunk[..take]);
-            return Ok(ReaderOutput {
-                bytes: buf,
-                truncated: true,
-            });
+            return Ok(true);
         }
         buf.extend_from_slice(&chunk[..n]);
     }
@@ -400,16 +520,10 @@ async fn join_reader(task: &mut ReaderTask) -> std::io::Result<ReaderOutput> {
     recv_reader_result(task.rx.recv().await)
 }
 
-/// Awaits a reader task's result up to `deadline`, returning an empty output
-/// if the deadline fires. This prevents a descendant that escapes the process
-/// group and keeps a pipe open from blocking the caller past the original
-/// timeout.
-///
-/// On deadline the bytes already buffered are lost: the reader task owns its
-/// buffer and only hands it over through the channel when it finishes. The
-/// caller still learns the output was cut short, because the pipe that hit
-/// the size limit always reports through `done` with its flag intact.
-async fn join_or_default(
+/// Drains until `deadline`, then stops the reader while retaining its head.
+/// Read and task failures remain I/O errors; an open pipe instead reports
+/// `drain_timed_out`, independently of size truncation.
+async fn drain_reader(
     task: &mut ReaderTask,
     done: Option<ReaderOutput>,
     deadline: tokio::time::Instant,
@@ -418,10 +532,14 @@ async fn join_or_default(
         Some(out) => Ok(out),
         None => match tokio::time::timeout_at(deadline, join_reader(task)).await {
             Ok(res) => res,
-            Err(_) => Ok(ReaderOutput {
-                bytes: Vec::new(),
-                truncated: false,
-            }),
+            Err(_) => {
+                if let Some(stop) = task.stop.take() {
+                    // A closed receiver means the reader has already ended;
+                    // join_reader still surfaces its actual result or failure.
+                    let _ = stop.send(());
+                }
+                join_reader(task).await
+            }
         },
     }
 }
@@ -574,6 +692,74 @@ mod tests {
         cmd
     }
 
+    fn fail_kill(_: u32) -> Result<(), nix::errno::Errno> {
+        Err(nix::errno::Errno::EPERM)
+    }
+
+    #[tokio::test]
+    async fn group_cleanup_failure_still_reaps_the_direct_child() {
+        let mut command = sh("exec sleep 30");
+        cosh_platform::process::isolate_process_group(command.as_std_mut());
+        command.kill_on_drop(true);
+        let mut child = command.spawn().expect("spawn direct child");
+        let mut guard = ProcessGroupGuard::new(child.id(), None, fail_kill);
+
+        let result = kill_and_reap(&mut guard, &mut child, true).await;
+
+        assert!(result.is_err());
+        assert!(child.try_wait().expect("inspect child").is_some());
+    }
+
+    #[tokio::test]
+    async fn legacy_group_cleanup_failure_preserves_timeout_and_truncated_output() {
+        let timeout = output_with_limit_mode(
+            sh("exec sleep 30"),
+            None,
+            Duration::from_millis(100),
+            1024,
+            false,
+            None,
+            fail_kill,
+        )
+        .await;
+        assert!(matches!(timeout, Err(OutputError::Timeout)), "{timeout:?}");
+
+        let output = output_with_limit_mode(
+            sh("head -c 4096 /dev/zero; exec sleep 30"),
+            None,
+            Duration::from_secs(3),
+            1024,
+            false,
+            None,
+            fail_kill,
+        )
+        .await
+        .expect("legacy truncated output");
+        assert!(output.stdout_truncated);
+        assert_eq!(output.stdout.len(), 1024);
+    }
+
+    #[tokio::test]
+    async fn cancellation_records_process_group_cleanup_failure() {
+        let cleanup_failure = Arc::new(AtomicBool::new(false));
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            output_with_limit_mode(
+                sh("sleep 30"),
+                None,
+                Duration::from_secs(5),
+                MAX_PIPE_OUTPUT_BYTES,
+                true,
+                Some(Arc::clone(&cleanup_failure)),
+                fail_kill,
+            ),
+        )
+        .await;
+
+        assert!(result.is_err(), "fixture should cancel the command");
+        assert!(cleanup_failure.load(Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn collects_output_and_status() {
         let out = output_with_limit(
@@ -638,6 +824,63 @@ mod tests {
         assert!(out.stderr_truncated);
         assert_eq!(out.stderr.len(), 1024);
         assert!(!out.stdout_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_pipe_holder() {
+        let Some(ready) = std::env::var_os("COSH_TEST_DETACHED_PIPE_HOLDER") else {
+            return;
+        };
+        // Re-enter this test in a separate process to avoid requiring a
+        // platform-specific `setsid` executable. Signal readiness only once
+        // the inherited stderr holder has escaped the supervised group.
+        nix::unistd::setsid().expect("detach pipe holder");
+        std::fs::write(ready, b"ready").expect("signal detached holder readiness");
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn truncation_with_stuck_stderr_preserves_head_status_and_drain_timeout() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let _fixture_guard = exclusive_process_tree_test().await;
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let pids = dir.path().join("pids");
+        let executable = std::env::current_exe().expect("test executable");
+        let quote = |path: &std::path::Path| {
+            format!("'{}'", path.to_string_lossy().replace("'", "'\"'\"'"))
+        };
+        let script = format!(
+            "COSH_TEST_DETACHED_PIPE_HOLDER={} {} \
+             --exact process::tests::detached_pipe_holder --nocapture >/dev/null & \
+             echo $$ $! > {}; \
+             while [ ! -e {} ]; do sleep 0.01; done; \
+             printf err >&2; printf head-overflow; exec sleep 30",
+            quote(&ready),
+            quote(&executable),
+            quote(&pids),
+            quote(&ready),
+        );
+
+        let started = Instant::now();
+        let result = output_with_limit(sh(&script), None, Duration::from_secs(2), 4).await;
+        // Install cleanup before inspecting the result: even a regression
+        // returning Err must not leave the escaped holder behind.
+        let pids = read_pids(&pids);
+        let _cleanup = PidCleanup(pids.clone());
+        let out = result.expect("truncation retains output even when stderr cannot reach EOF");
+        assert_eq!(out.stdout, b"head");
+        assert_eq!(out.stderr, b"err");
+        assert!(out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+        assert!(out.drain_timed_out);
+        assert_eq!(out.status.signal(), Some(nix::libc::SIGKILL));
+        assert_process_gone(pids[0]);
+        assert!(ready.exists(), "holder must escape before truncation");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]
@@ -844,10 +1087,10 @@ mod tests {
 
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-        let out = join_or_default(&mut task, None, deadline).await.unwrap();
-
-        assert!(out.bytes.is_empty());
-        assert!(!out.truncated);
+        let out = drain_reader(&mut task, None, deadline)
+            .await
+            .expect("a held pipe returns its collected head with an incompleteness signal");
+        assert!(out.drain_timed_out);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "drain must return at the deadline, took {:?}",
@@ -865,15 +1108,15 @@ mod tests {
         let done = ReaderOutput {
             bytes: b"head".to_vec(),
             truncated: true,
+            drain_timed_out: false,
         };
         let expired = tokio::time::Instant::now() - Duration::from_secs(1);
 
-        let out = join_or_default(&mut task, Some(done), expired)
-            .await
-            .unwrap();
+        let out = drain_reader(&mut task, Some(done), expired).await.unwrap();
 
         assert_eq!(out.bytes, b"head");
         assert!(out.truncated);
+        assert!(!out.drain_timed_out);
     }
 
     // Multi-threaded runtime: the test thread polls with blocking sleeps

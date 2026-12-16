@@ -11,7 +11,7 @@ import type {
   OptimizeLlmConfig,
 } from '../types/optimization';
 
-const API_BASE: string = (() => {
+export const API_BASE: string = (() => {
   // Explicit override via env var (set at build time for non-embedded deployments)
   if (typeof process !== 'undefined' && (process.env as any).REACT_APP_API_BASE) {
     return (process.env as any).REACT_APP_API_BASE as string;
@@ -114,12 +114,18 @@ export class ApiRequestError extends Error {
   }
 }
 
-async function apiFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(url, { ...init, credentials: 'same-origin' });
+function redirectIfUnauthorized(res: Response): void {
   if (res.status === 401) {
     // Session expired or invalid — redirect to login
     window.location.hash = '#/login';
     throw new Error('Authentication required');
+  }
+}
+
+export async function apiFetch<T>(url: string, init: RequestInit = {}, redirectOnUnauthorized = true): Promise<T> {
+  const res = await fetch(url, { ...init, credentials: 'same-origin' });
+  if (redirectOnUnauthorized) {
+    redirectIfUnauthorized(res);
   }
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
@@ -151,17 +157,23 @@ export async function runReuseTriage(limit?: number): Promise<TriageReport> {
 }
 
 /** Lists labelled trajectories, newest decision first. */
-export async function fetchReuseSessions(filter: {
-  label?: TrajectoryLabel;
-  confirmState?: ConfirmState;
-  limit?: number;
-} = {}): Promise<SessionsResponse> {
+export async function fetchReuseSessions(
+  filter: {
+    label?: TrajectoryLabel;
+    confirmState?: ConfirmState;
+    limit?: number;
+  } = {},
+  options?: { signal?: AbortSignal },
+): Promise<SessionsResponse> {
   const params = new URLSearchParams();
   if (filter.label) params.set('label', filter.label);
   if (filter.confirmState) params.set('confirm_state', filter.confirmState);
   if (filter.limit !== undefined) params.set('limit', String(filter.limit));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch<SessionsResponse>(`${API_BASE}/api/reuse/sessions${qs}`);
+  return apiFetch<SessionsResponse>(
+    `${API_BASE}/api/reuse/sessions${qs}`,
+    options?.signal ? { signal: options.signal } : {},
+  );
 }
 
 /**
@@ -226,11 +238,13 @@ export async function fetchReuseLabelStats(): Promise<LabelStatsResponse> {
  */
 export async function runReuseJudgements(
   input: { sessionIds?: string[]; limit?: number } = {},
+  options?: { signal?: AbortSignal },
 ): Promise<JudgeReport> {
   return apiFetch<JudgeReport>(`${API_BASE}/api/reuse/judge`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_ids: input.sessionIds, limit: input.limit }),
+    ...(options?.signal ? { signal: options.signal } : {}),
   });
 }
 
@@ -253,6 +267,7 @@ export interface EnforcementCapabilities {
   test_development: boolean;
   file_delete_guard?: boolean;
   file_delete_guard_mode?: string | null;
+  file_read_protection?: boolean;
 }
 
 export interface EnforcementBinding {
@@ -266,6 +281,7 @@ export interface EnforcementBinding {
     policy_revision: string;
     policy_dsl: string;
     policy_mode?: EnforcementPolicyMode | null;
+    file_protection_policy?: { targets: Array<{ path: string; protections: { read?: boolean } }> };
   };
   state: 'pending' | 'enforced' | 'failed' | 'degraded' | 'detaching' | 'detached';
   message: string | null;
@@ -326,7 +342,7 @@ export function enforcementViolationTotal(
   violations: ReadonlyArray<Pick<EnforcementViolation, 'blocked'>>,
   health: EnforcementHealth | null,
 ): number {
-  if (health?.capabilities.credential_enforce === true) {
+  if (health?.capabilities.credential_enforce === true || health?.capabilities.file_read_protection === true) {
     return violations.filter((event) => event.blocked).length;
   }
   return violations.length;
@@ -416,6 +432,15 @@ export const fetchEnforcementViolations = (limit = 100) =>
 
 export const createFileBinding = (input: FileBindingInput) =>
   enforcementRequest<EnforcementBinding>('/api/enforcement/file-bindings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+
+// A dedicated route makes servers without read protection answer 404 instead
+// of silently applying an open-only policy.
+export const createFileReadBinding = (input: FileBindingInput) =>
+  enforcementRequest<EnforcementBinding>('/api/enforcement/file-read-bindings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(input),
@@ -561,6 +586,8 @@ export interface TrajectorySummary {
   project: string;
   source: string;
   is_subagent: boolean;
+  /** Collected parent for sources whose child IDs do not encode ownership. */
+  parent_session_id?: string | null;
   collected_at_ns: number;
 }
 
@@ -568,8 +595,15 @@ export interface TrajectorySummary {
  * List log-collected trajectories (newest first). Returns an empty list when
  * trajectory collection has never run (graceful degradation).
  */
-export async function fetchTrajectories(limit = 1000): Promise<TrajectorySummary[]> {
-  return apiFetch<TrajectorySummary[]>(`${API_BASE}/api/trajectories?limit=${limit}`);
+export async function fetchTrajectories(
+  limit = 1000,
+  startNs?: number | null,
+  endNs?: number | null,
+): Promise<TrajectorySummary[]> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (startNs != null) params.set('start_ns', String(startNs));
+  if (endNs != null) params.set('end_ns', String(endNs));
+  return apiFetch<TrajectorySummary[]>(`${API_BASE}/api/trajectories?${params.toString()}`);
 }
 
 /**
@@ -773,14 +807,96 @@ export interface LatencyMetricsSummary {
 export async function fetchLatencyMetrics(
   startNs: number,
   endNs: number,
-  agentName?: string
+  agentName?: string,
+  signal?: AbortSignal
 ): Promise<LatencyMetricsSummary[]> {
   const params = new URLSearchParams({
     start_ns: String(startNs),
     end_ns: String(endNs),
   });
   if (agentName) params.set('agent_name', agentName);
-  return apiFetch<LatencyMetricsSummary[]>(`${API_BASE}/api/metrics/latency?${params.toString()}`);
+  return apiFetch<LatencyMetricsSummary[]>(
+    `${API_BASE}/api/metrics/latency?${params.toString()}`,
+    signal ? { signal } : undefined
+  );
+}
+
+export type CacheStatus = 'no_usage' | 'undeterminable' | 'insufficient_samples' | 'needs_review' | 'healthy';
+export type CacheFindingKind = 'suspected' | 'undeterminable' | 'expected';
+export type CacheTrend = 'improved' | 'regressed' | 'unchanged' | 'incomparable';
+
+export interface CacheLatencyBucket {
+  calls: number;
+  median_input_tokens: number | null;
+  ttft_ms: MetricPercentiles | null;
+  e2e_latency_ms: MetricPercentiles | null;
+}
+
+export interface CacheFinding {
+  reason: string;
+  kind: CacheFindingKind;
+  calls: number;
+  unread_tokens: number;
+  missed_tokens: number;
+  ttft_ms_p50: number | null;
+  e2e_latency_ms_p50: number | null;
+  recommendation: string;
+  examples: {
+    trace_id: string | null;
+    call_id: string | null;
+    session_id: string | null;
+    start_ns: number;
+    input_tokens: number;
+    cache_read_tokens: number | null;
+    previous_input_tokens: number | null;
+  }[];
+}
+
+export interface CacheGroupDiagnosis {
+  agent_name: string | null;
+  provider: string | null;
+  model: string | null;
+  status: CacheStatus;
+  coverage: {
+    calls: number;
+    duplicate_calls: number;
+    failed_calls: number;
+    usage_calls: number;
+    cache_read_field_calls: number;
+    cache_creation_field_calls: number;
+    explicit_zero_read_calls: number;
+  };
+  tokens: { input: number; cache_read: number; cache_creation: number; output: number; uncached_input: number };
+  conservative_hit_rate: number | null;
+  complete_hit_rate: number | null;
+  latency: { warm: CacheLatencyBucket; cold: CacheLatencyBucket };
+  findings: CacheFinding[];
+  baseline: {
+    status: CacheStatus;
+    conservative_hit_rate: number | null;
+    hit_rate_change_pp: number | null;
+    trend: CacheTrend;
+    sufficient_samples: boolean;
+  } | null;
+}
+
+export interface CacheDiagnosis {
+  start_ns: number;
+  end_ns: number;
+  truncated: boolean;
+  groups: CacheGroupDiagnosis[];
+}
+
+/**
+ * Fetch prompt-cache hit rates and low-hit causes, compared with the preceding window of equal length.
+ */
+export async function fetchCacheDiagnosis(startNs: number, endNs: number): Promise<CacheDiagnosis> {
+  const params = new URLSearchParams({
+    start_ns: String(startNs),
+    end_ns: String(endNs),
+    compare: 'true',
+  });
+  return apiFetch<CacheDiagnosis>(`${API_BASE}/api/metrics/cache?${params.toString()}`);
 }
 
 /**
@@ -906,13 +1022,17 @@ export async function fetchTokenSavings(
   startNs: number,
   endNs: number,
   agentName?: string,
+  options?: { signal?: AbortSignal },
 ): Promise<TokenSavingsResponse> {
   const params = new URLSearchParams({
     start_ns: String(startNs),
     end_ns: String(endNs),
   });
   if (agentName) params.set('agent_name', agentName);
-  return apiFetch<TokenSavingsResponse>(`${API_BASE}/api/token-savings?${params.toString()}`);
+  return apiFetch<TokenSavingsResponse>(
+    `${API_BASE}/api/token-savings?${params.toString()}`,
+    options?.signal ? { signal: options.signal } : undefined,
+  );
 }
 
 // ─── Session-scoped Token Savings ─────────────────────────────────────────────
@@ -1046,6 +1166,7 @@ export async function fetchInterruptions(opts?: {
   severity?: string;
   resolved?: boolean;
   limit?: number;
+  signal?: AbortSignal;
 }): Promise<InterruptionRecord[]> {
   const params = new URLSearchParams();
   if (opts?.startNs !== undefined) params.set('start_ns', String(opts.startNs));
@@ -1056,7 +1177,10 @@ export async function fetchInterruptions(opts?: {
   if (opts?.resolved !== undefined) params.set('resolved', String(opts.resolved));
   if (opts?.limit !== undefined) params.set('limit', String(opts.limit));
   const qs = params.toString() ? `?${params.toString()}` : '';
-  return apiFetch<InterruptionRecord[]>(`${API_BASE}/api/interruptions${qs}`);
+  return apiFetch<InterruptionRecord[]>(
+    `${API_BASE}/api/interruptions${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /** Per-(severity, type) detail returned by session/trace-counts endpoints. */
@@ -1161,6 +1285,7 @@ export async function resolveInterruption(interruptionId: string): Promise<void>
     `${API_BASE}/api/interruptions/${encodeURIComponent(interruptionId)}/resolve`,
     { method: 'POST', credentials: 'same-origin' }
   );
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
     throw new Error(`POST /api/interruptions/${interruptionId}/resolve -> ${res.status}: ${text}`);
@@ -1210,16 +1335,25 @@ export async function fetchInterruptionConversationCounts(
 /**
  * Fetch historical activity for all Agents observed by either SQLite store.
  */
-export async function fetchAgentHealth(): Promise<AgentHealthResponse> {
-  return apiFetch<AgentHealthResponse>(`${API_BASE}/api/agent-health`);
+export async function fetchAgentHealth(opts?: {
+  signal?: AbortSignal;
+}): Promise<AgentHealthResponse> {
+  return apiFetch<AgentHealthResponse>(
+    `${API_BASE}/api/agent-health`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /** Fetch live process health for diagnostics and restart actions. */
 export async function fetchAgentProcessHealth(opts?: {
   includeClients?: boolean;
+  signal?: AbortSignal;
 }): Promise<AgentProcessHealthResponse> {
   const qs = opts?.includeClients ? '?include_clients=true' : '';
-  return apiFetch<AgentProcessHealthResponse>(`${API_BASE}/api/agent-process-health${qs}`);
+  return apiFetch<AgentProcessHealthResponse>(
+    `${API_BASE}/api/agent-process-health${qs}`,
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
 }
 
 /**
@@ -1227,6 +1361,7 @@ export async function fetchAgentProcessHealth(opts?: {
  */
 export async function deleteAgentHealth(pid: number): Promise<void> {
   const res = await fetch(`${API_BASE}/api/agent-health/${pid}`, { method: 'DELETE', credentials: 'same-origin' });
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const text = await res.text().catch(() => res.statusText);
     throw new Error(`DELETE /api/agent-health/${pid} -> ${res.status}: ${text}`);
@@ -1239,6 +1374,7 @@ export async function deleteAgentHealth(pid: number): Promise<void> {
  */
 export async function restartAgentHealth(pid: number): Promise<{ ok: boolean; new_pid: number; cmd: string[] }> {
   const res = await fetch(`${API_BASE}/api/agent-health/${pid}/restart`, { method: 'POST', credentials: 'same-origin' });
+  redirectIfUnauthorized(res);
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(`POST /api/agent-health/${pid}/restart -> ${res.status}: ${body.error ?? res.statusText}`);
@@ -2154,6 +2290,7 @@ export async function saveStorageLimit(maxTotalSizeMb: number): Promise<void> {
     credentials: 'same-origin',
     body: JSON.stringify({ max_total_size_mb: maxTotalSizeMb }),
   });
+  redirectIfUnauthorized(res);
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     throw new Error(detail || `POST /api/storage/config -> ${res.status}`);
@@ -2229,6 +2366,7 @@ export async function fetchOptimizeConfig(): Promise<OptimizeLlmConfig> {
  */
 export async function saveOptimizeConfig(body: {
   api_key?: string;
+  current_api_key?: string;
   base_url?: string;
   model?: string;
   search_timeout_secs?: number;

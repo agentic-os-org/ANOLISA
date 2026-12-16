@@ -180,11 +180,80 @@ fn buffered_pty_output_stays_before_queued_candidate_redraw() {
         "prompt> ",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("draw queued candidate");
 
     assert_eq!(output, b"BACKGROUND\r\n\r\x1b[2Kprompt> /cancel");
+}
+
+#[test]
+fn suggestion_redraw_moves_over_list_and_blank_row_and_keeps_one_prompt() {
+    let presentation = PromptPresentation::new(false);
+    let lines = vec![
+        "┃ Cosh AI  可以直接提问".to_string(),
+        "  › 1. q1".to_string(),
+        "  Tab 填入".to_string(),
+    ];
+    let mut output = Vec::new();
+    super::input_events::redraw_suggestion_list(
+        &mut output,
+        &lines,
+        "prompt> ",
+        "q1",
+        &presentation,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.starts_with("\x1b[?7l\x1b[4A"));
+    assert!(text.contains("\n\r\x1b[2Kprompt> "));
+    assert!(text.ends_with("\x1b[?7h"));
+    assert_eq!(text.matches("┃ Cosh AI").count(), 1);
+}
+
+#[test]
+fn prompt_local_cycle_shows_number_and_question_once() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut parser = parser_for_test("surface-local");
+    let mut output = Vec::new();
+    let mut echoed = 0;
+    let (_, mut replay) = tracker_for_test();
+    let mut presentation = PromptPresentation::new(false);
+    let payload = crate::raw_input::SuggestionSurfacePayload {
+        variants: vec![vec!["a".to_string()], vec!["b".to_string()]],
+        labels: vec!["1.".to_string(), "2.".to_string()],
+        ids: vec!["c0".to_string(), "c1".to_string()],
+        rows: 40,
+        width: 80,
+        height: 24,
+    };
+    presentation.selection_surface_mut().publish(
+        payload,
+        0,
+        3,
+        "prompt> ",
+        parser.display_position(),
+    );
+    sender
+        .send(crate::raw_input::RawInputEvent::PromptGhostCycle {
+            text: "q1".to_string(),
+            suggestion_id: Some("c1".to_string()),
+            generation: 3,
+        })
+        .unwrap();
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut replay,
+        &mut presentation,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&output);
+    assert!(text.contains(" › 2. q1"), "{text}");
+    assert_eq!(text.matches("q1").count(), 1);
 }
 
 #[test]
@@ -322,7 +391,7 @@ fn pty_user_writes_emit_independent_prompt_evidence_barriers() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let mut output = Vec::new();
     let mut echoed = 0usize;
-    let prompt_presentation = PromptPresentation::new(false);
+    let mut prompt_presentation = PromptPresentation::new(false);
 
     let barrier_count = |parser: &OscParser, component| {
         parser
@@ -350,7 +419,7 @@ fn pty_user_writes_emit_independent_prompt_evidence_barriers() {
         "prompt> ",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("drain pty writes");
     assert_eq!(
@@ -375,7 +444,7 @@ fn pty_user_writes_emit_independent_prompt_evidence_barriers() {
         "prompt> ",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("drain post-prompt write");
     assert_eq!(
@@ -403,7 +472,7 @@ fn pty_user_writes_emit_independent_prompt_evidence_barriers() {
         "prompt> ",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("drain post-command write");
 
@@ -445,7 +514,7 @@ fn composer_slash_retains_workspace_before_the_next_shell_ready() {
         "prompt$ ",
         &mut 0,
         &mut prompt_replay,
-        &PromptPresentation::new(false),
+        &mut PromptPresentation::new(false),
     )
     .unwrap();
     assert!(!parser
@@ -469,7 +538,7 @@ fn candidate_hint_uses_terminfo_cursor_save_restore() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let mut output = Vec::new();
     let mut echoed = 0usize;
-    let prompt_presentation = PromptPresentation::new(false);
+    let mut prompt_presentation = PromptPresentation::new(false);
 
     sender
         .send(crate::raw_input::RawInputEvent::CandidateRedraw {
@@ -484,7 +553,7 @@ fn candidate_hint_uses_terminfo_cursor_save_restore() {
         "",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("draw candidate hint");
 
@@ -505,7 +574,7 @@ fn isolated_candidate_repaints_do_not_add_status_lines() {
     let mut output = Vec::new();
     let mut echoed = 0usize;
     // Status symbols enabled: candidate redraws must still not publish.
-    let prompt_presentation = PromptPresentation::new(true);
+    let mut prompt_presentation = PromptPresentation::new(true);
 
     sender
         .send(crate::raw_input::RawInputEvent::CandidateRedraw {
@@ -529,14 +598,135 @@ fn isolated_candidate_repaints_do_not_add_status_lines() {
         "prompt> ",
         &mut echoed,
         &mut prompt_replay,
-        &prompt_presentation,
+        &mut prompt_presentation,
     )
     .expect("draw isolated candidate states");
 
     assert_eq!(
         String::from_utf8(output).expect("utf8 output"),
-        "\r\x1b[2Kprompt> 你好\r\x1b[2Kprompt> 你好\n\r\x1b[2Kprompt> "
+        "\r\x1b[2Kprompt> 你好\r\x1b[2Kprompt> 你好\r\n\r\x1b[2Kprompt> "
     );
+}
+
+#[test]
+fn path_prompt_intercept_timing_matches_line_owner() {
+    let mut parser = parser_for_test("path-prompt-boundary");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "打开./missing".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: false,
+            hold_until_prompt_boundary: Some(0),
+        })
+        .expect("queue path prompt intercept");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain path prompt intercept");
+
+    assert!(
+        !parser
+            .events
+            .iter()
+            .any(|event| event.kind == ShellEventKind::UserInputIntercepted),
+        "intercept became visible before the shell echo reached its prompt boundary"
+    );
+
+    feed_enhanced_prompt_ready(&mut parser);
+    let intercept = parser
+        .events
+        .iter()
+        .find(|event| event.kind == ShellEventKind::UserInputIntercepted)
+        .expect("intercept after prompt boundary");
+    assert_eq!(intercept.input.as_deref(), Some("打开./missing"));
+    assert_eq!(intercept.cwd.as_deref(), Some("/tmp"));
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "candidate".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: false,
+            hold_until_prompt_boundary: None,
+        })
+        .expect("queue committed candidate intercept");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain committed candidate intercept");
+    assert_eq!(
+        parser
+            .events
+            .iter()
+            .filter(|event| event.kind == ShellEventKind::UserInputIntercepted)
+            .count(),
+        2,
+        "CandidateCommit already owns the candidate's fresh line"
+    );
+}
+
+#[test]
+fn path_prompt_intercept_releases_when_boundary_precedes_drain() {
+    let mut parser = parser_for_test("path-prompt-boundary-before-drain");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::NativePathPromptIntercept {
+            input: "打开./missing".to_string(),
+            cwd: "/tmp".to_string(),
+            sensitive: true,
+            hold_until_prompt_boundary: Some(0),
+        })
+        .expect("queue path prompt intercept");
+    feed_enhanced_prompt_ready(&mut parser);
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "prompt> ",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("drain path prompt intercept after its boundary");
+
+    let intercepts: Vec<_> = parser
+        .events
+        .iter()
+        .filter(|event| event.kind == ShellEventKind::UserInputIntercepted)
+        .collect();
+    assert_eq!(
+        intercepts.len(),
+        1,
+        "a held intercept must not wait for an unrelated second prompt boundary"
+    );
+    assert_eq!(intercepts[0].input.as_deref(), Some("打开./missing"));
+    assert_eq!(intercepts[0].cwd.as_deref(), Some("/tmp"));
+    assert!(intercepts[0]
+        .routing
+        .as_ref()
+        .is_some_and(|routing| routing.sensitive));
 }
 
 // A wrapped hint tail would land below the erase-to-EOL reach of the next
@@ -550,7 +740,7 @@ fn candidate_hint_disables_autowrap_in_both_branches() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut output = Vec::new();
         let mut echoed = 0usize;
-        let prompt_presentation = PromptPresentation::new(false);
+        let mut prompt_presentation = PromptPresentation::new(false);
 
         sender
             .send(crate::raw_input::RawInputEvent::CandidateRedraw {
@@ -565,7 +755,7 @@ fn candidate_hint_disables_autowrap_in_both_branches() {
             prompt,
             &mut echoed,
             &mut prompt_replay,
-            &prompt_presentation,
+            &mut prompt_presentation,
         )
         .expect("draw candidate hint");
 
@@ -1067,6 +1257,7 @@ fn prompt_restore_waits_through_passive_observer_cycles() {
     let restore = RawObserverAction::RestorePrompt {
         ghost_text: Some("analyze failure".to_string()),
         ghost_route: Default::default(),
+        suggestion_surface: None,
     };
     let mut pending = None;
     remember_pending_prompt_restore(&restore, &mut pending);
@@ -1083,6 +1274,7 @@ fn active_observer_action_supersedes_waiting_prompt_restore() {
     let restore = RawObserverAction::RestorePrompt {
         ghost_text: Some("analyze failure".to_string()),
         ghost_route: Default::default(),
+        suggestion_surface: None,
     };
     let mut pending = Some(restore);
 
@@ -1099,6 +1291,7 @@ fn foreground_passthrough_cancels_waiting_prompt_restore() {
     let restore = RawObserverAction::RestorePrompt {
         ghost_text: Some("analyze failure".to_string()),
         ghost_route: Default::default(),
+        suggestion_surface: None,
     };
     let mut pending = Some(restore);
 
@@ -1110,7 +1303,308 @@ fn foreground_passthrough_cancels_waiting_prompt_restore() {
 }
 
 #[test]
+fn unwrapped_candidate_erase_keeps_the_backspace_path() {
+    let mut parser = parser_for_test("candidate-unwrapped-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 5usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear unwrapped candidate");
+
+    assert_eq!(
+        output,
+        b"\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x08 \x08\x1b[K"
+    );
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn unknown_terminal_width_never_clears_rows_above_the_cursor() {
+    let mut parser = parser_for_test("candidate-unknown-width-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 46usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with unknown width");
+
+    assert!(!output.windows(3).any(|window| window == b"\x1b[A"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn wrapped_candidate_erase_clears_the_rows_above_the_cursor() {
+    let mut parser = parser_for_test("candidate-wrapped-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    // With no captured prompt, only an echo wider than the terminal proves
+    // that it wrapped. The whole-row clear cannot restore that unknown prompt.
+    let mut echoed = 46usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
+
+    assert!(parser.last_prompt_display().is_empty());
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2K");
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn uncaptured_prompt_width_never_guesses_extra_rows() {
+    let mut parser = parser_for_test("candidate-uncaptured-prompt-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    // A 35-column echo may or may not wrap depending on the unknown prompt.
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+
+    assert!(parser.last_prompt_display().is_empty());
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with uncaptured prompt");
+
+    assert!(!output.windows(3).any(|window| window == b"\x1b[A"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn captured_prompt_width_counts_toward_the_wrapped_echo_rows() {
+    let mut parser = parser_for_test("candidate-captured-prompt-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateClearLine)
+        .expect("queue candidate clear");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("clear candidate with captured prompt");
+
+    assert_eq!(
+        output
+            .windows(3)
+            .filter(|window| *window == b"\x1b[A")
+            .count(),
+        1
+    );
+    assert!(output.windows(10).any(|window| window == b"prompt-10>"));
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn wrapped_candidate_redraw_erases_every_echo_row() {
+    let mut parser = parser_for_test("candidate-wrapped-redraw-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    assert!(echoed > 0);
+    assert!(b"prompt-10>".len() + echoed > 40);
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateRedraw {
+            input: b"new".to_vec(),
+            hint: None,
+        })
+        .expect("queue wrapped candidate redraw");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("redraw wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2Kprompt-10>new");
+    assert_eq!(echoed, 3);
+}
+
+#[test]
+fn wrapped_candidate_commit_erases_every_echo_row() {
+    let mut parser = parser_for_test("candidate-wrapped-commit-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 35usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    prompt_presentation.set_native_candidate_echoed_extra_rows(1);
+
+    feed_shell_ready(&mut parser);
+    parser.feed(b"prompt-10>").expect("feed PS1 paint");
+    assert_eq!(parser.last_prompt_display(), b"prompt-10>");
+    assert!(echoed > 0);
+    assert!(b"prompt-10>".len() + echoed > 40);
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateCommit(
+            b"new".to_vec(),
+        ))
+        .expect("queue wrapped candidate commit");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("commit wrapped candidate");
+
+    assert_eq!(output, b"\r\x1b[2K\x1b[A\r\x1b[2Kprompt-10>new\r\n");
+    assert_eq!(echoed, 0);
+}
+
+#[test]
+fn wide_candidate_commit_erases_early_right_margin_wrap() {
+    let mut parser = parser_for_test("candidate-wide-right-margin-erase");
+    let (_generation, mut prompt_replay) = tracker_for_test();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut output = Vec::new();
+    let mut echoed = 0usize;
+    let mut prompt_presentation = PromptPresentation::new(false);
+    prompt_presentation.set_terminal_columns(40);
+    let prompt = "123456789012345678901234567890123";
+    let mut old_input = b"/mode ".to_vec();
+    old_input.extend("界".as_bytes());
+    old_input.extend(b"a".repeat(39));
+
+    feed_shell_ready(&mut parser);
+    parser.feed(prompt.as_bytes()).expect("feed PS1 paint");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateRedraw {
+            input: old_input,
+            hint: None,
+        })
+        .expect("queue wide candidate redraw");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("draw wide candidate");
+    sender
+        .send(crate::raw_input::RawInputEvent::CandidateCommit(
+            b"new".to_vec(),
+        ))
+        .expect("queue wide candidate commit");
+    drain_raw_input_events(
+        &receiver,
+        &mut parser,
+        &mut output,
+        "",
+        &mut echoed,
+        &mut prompt_replay,
+        &mut prompt_presentation,
+    )
+    .expect("commit wide candidate");
+
+    let mut actual = vt100::Parser::new(5, 40, 0);
+    actual.process(prompt.as_bytes());
+    actual.process(&output);
+    let mut expected = vt100::Parser::new(5, 40, 0);
+    expected.process(prompt.as_bytes());
+    expected.process(b"new\r\n");
+    assert_eq!(actual.screen().contents(), expected.screen().contents());
+    assert_eq!(
+        actual.screen().cursor_position(),
+        expected.screen().cursor_position()
+    );
+}
+
+#[test]
 fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
+    for (stale_replay, pending) in [(false, true), (true, true), (true, false)] {
+        for ghost in [None, Some("objdump")] {
+            assert_prompt_fragment_restore(stale_replay, pending, ghost);
+        }
+    }
+}
+
+fn assert_prompt_fragment_restore(stale_replay: bool, pending: bool, ghost: Option<&str>) {
     let mut parser = parser_for_test("fragmented-prompt-ghost");
     feed_shell_ready(&mut parser);
     parser
@@ -1119,6 +1613,16 @@ fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
     let mut output = Vec::new();
     let mut display_start = 0;
     let (_generation, mut prompt_replay) = tracker_for_test();
+    if stale_replay {
+        parser.feed(b"[root@host]# ").expect("feed cached prompt");
+        prompt_replay.arm_for_replay(parser.last_prompt_display());
+        parser
+            .feed(b"\x1b[?1h\x1b=\x1b[?2004h")
+            .expect("feed zsh mode tail");
+    }
+    if !pending {
+        display_start = parser.display_position();
+    }
     let input_mode = Arc::new(Mutex::new(RawInputMode::Passthrough));
     let mut pending_terminal_restore = PendingTerminalRecovery::default();
     let mut prompt_presentation = PromptPresentation::new(false);
@@ -1132,8 +1636,9 @@ fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
         &mut output,
         &input_mode,
         RawObserverAction::RestorePrompt {
-            ghost_text: Some("objdump".to_string()),
+            ghost_text: ghost.map(str::to_string),
             ghost_route: Default::default(),
+            suggestion_surface: None,
         },
         &mut display_start,
         &mut prompt_replay,
@@ -1145,6 +1650,21 @@ fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
     )
     .expect("restore prompt");
     assert_eq!(action, RawObserverAction::Continue);
+    if stale_replay {
+        assert!(
+            String::from_utf8_lossy(&output)
+                .matches("[root@host]# ")
+                .count()
+                == 1,
+            "a new restore must not deduplicate the prompt against an earlier ghost: {:?}",
+            output
+        );
+    }
+
+    if !pending {
+        assert!(prompt_replay.is_armed());
+        assert!(prompt_replay.strip(parser.last_prompt_display()).is_empty());
+    }
 
     parser
         .feed(b"\x1b[?2004h[root@host]# ")
@@ -1159,11 +1679,15 @@ fn prompt_fragment_after_restore_keeps_ghost_last_on_screen() {
     )
     .expect("write prompt fragment");
 
-    assert!(
-        output.ends_with(b"\x1b7\x1b[?7l\x1b[2m objdump\x1b[0m\x1b[?7h\x1b8"),
-        "{}",
-        String::from_utf8_lossy(&output)
-    );
+    if ghost.is_some() {
+        assert!(
+            output.ends_with(b"\x1b7\x1b[?7l\x1b[2m objdump\x1b[0m\x1b[?7h\x1b8"),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    } else {
+        assert!(output.ends_with(b"[root@host]# "));
+    }
 }
 
 #[test]
@@ -1176,7 +1700,7 @@ fn capture_batch_is_drained_under_mode_lock_before_observe() {
     let mut parser = parser_for_test("inline-capture-batch");
     let mut output = Vec::new();
     let (_, mut replay) = tracker_for_test();
-    let presentation = PromptPresentation::new(false);
+    let mut presentation = PromptPresentation::new(false);
     let mut echoed = 0;
     let action = observe_with_input_mode_lock(
         &mut |view: ShellEventView<'_>, _: &mut Vec<u8>| {
@@ -1199,7 +1723,7 @@ fn capture_batch_is_drained_under_mode_lock_before_observe() {
                 "prompt> ",
                 &mut echoed,
                 &mut replay,
-                &presentation,
+                &mut presentation,
             )?);
             Ok(())
         },

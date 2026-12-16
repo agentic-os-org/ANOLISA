@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ impl InodePolicy {
         dsl: &str,
         compiled: &Compiled,
         inode_only: bool,
+        root_pid: i32,
     ) -> Result<Self, BackendError> {
         // Full-path hooks evaluate the original policy, including globs and conditions.
         // Do not replace those semantics with an unconditional inode fast path.
@@ -53,17 +55,22 @@ impl InodePolicy {
             .iter()
             .filter(|source| source.kind == Kind::File)
         {
-            prepared.add_file(&source.pattern, None)?;
+            prepared.add_file(&source.pattern, None, root_pid)?;
         }
         for (path, rule_id) in guards {
-            prepared.add_file(&path, Some(rule_id))?;
+            prepared.add_file(&path, Some(rule_id), root_pid)?;
         }
-        prepared.add_ancestors()?;
+        prepared.add_ancestors(root_pid)?;
         Ok(prepared)
     }
 
-    fn add_file(&mut self, path: &str, rule_id: Option<u32>) -> Result<(), BackendError> {
-        let file = pin_file(path, rule_id)?;
+    fn add_file(
+        &mut self,
+        path: &str,
+        rule_id: Option<u32>,
+        root_pid: i32,
+    ) -> Result<(), BackendError> {
+        let file = pin_file(path, rule_id, root_pid)?;
         if let Some(existing) = self
             .files
             .iter_mut()
@@ -90,7 +97,7 @@ impl InodePolicy {
     /// Hold every directory above each guarded file so path-relation changes
     /// (rename or removal of an ancestor) cannot detach the guarded entry from
     /// its authored path while the binding is active.
-    fn add_ancestors(&mut self) -> Result<(), BackendError> {
+    fn add_ancestors(&mut self, root_pid: i32) -> Result<(), BackendError> {
         let guarded: Vec<(String, Option<u32>)> = self
             .files
             .iter()
@@ -107,25 +114,27 @@ impl InodePolicy {
                 let parent_path = parent.to_str().ok_or_else(|| {
                     invalid(format!("'{path}': ancestor path is not valid UTF-8"))
                 })?;
-                if self.known_inode(parent_path).is_some() {
+                if self
+                    .files
+                    .iter()
+                    .chain(&self.ancestors)
+                    .any(|entry| entry.path == parent_path)
+                {
                     continue;
                 }
-                self.ancestors.push(pin_dir(parent_path, rule_id)?);
+                let dir = pin_dir(parent_path, rule_id, root_pid)?;
+                if self
+                    .files
+                    .iter()
+                    .chain(&self.ancestors)
+                    .any(|entry| entry.ino == dir.ino && entry.dev == dir.dev)
+                {
+                    continue;
+                }
+                self.ancestors.push(dir);
             }
         }
         Ok(())
-    }
-
-    /// Reports an already held identity for the path, in files or ancestors.
-    fn known_inode(&self, path: &str) -> Option<&InodeFile> {
-        let canonical = fs::canonicalize(path).ok()?;
-        let metadata = fs::metadata(&canonical).ok()?;
-        let ino = metadata.ino();
-        let dev = userspace_dev_to_kernel(metadata.dev());
-        self.files
-            .iter()
-            .chain(&self.ancestors)
-            .find(|entry| entry.ino == ino && entry.dev == dev)
     }
 
     /// Device/inode identities of guarded files for the pre-attach
@@ -295,7 +304,7 @@ fn matches_clause(meta: &RuleMeta, rule: &Rule, clause: &Clause) -> bool {
         && meta.target_arg == clause.target.arg
 }
 
-fn pin_file(path: &str, rule_id: Option<u32>) -> Result<InodeFile, BackendError> {
+fn pin_file(path: &str, rule_id: Option<u32>, root_pid: i32) -> Result<InodeFile, BackendError> {
     if !Path::new(path).is_absolute() || path.contains(['*', '?', '[', ']', '{', '}', '\\']) {
         return Err(invalid(format!(
             "'{path}': inode-only paths must be exact absolute literals, not globs; use full-path mode for patterns"
@@ -306,9 +315,15 @@ fn pin_file(path: &str, rule_id: Option<u32>) -> Result<InodeFile, BackendError>
             "'{path}': inode path exceeds the 126-byte event limit; use a shorter canonical path (the compiler also has a smaller pattern limit)"
         )));
     }
-    let canonical = fs::canonicalize(path).map_err(|error| invalid(format!(
-        "'{path}': cannot resolve inode path: {error}; create an existing regular file before applying the policy"
-    )))?;
+    // realpath would re-enter the enforcer's PrivateTmp namespace after expanding proc root.
+    let namespaced_path = format!("/proc/{root_pid}/root{path}");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&namespaced_path)
+        .map_err(|error| invalid(format!("'{path}': cannot hold inode with O_PATH: {error}")))?;
+    let canonical = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|error| invalid(format!("'{path}': cannot resolve held inode path: {error}")))?;
     // Compare raw spelling, since Path equality normalizes redundant separators.
     if canonical.as_os_str() != OsStr::new(path) {
         return Err(invalid(format!(
@@ -316,11 +331,6 @@ fn pin_file(path: &str, rule_id: Option<u32>) -> Result<InodeFile, BackendError>
             canonical.display()
         )));
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|error| invalid(format!("'{path}': cannot hold inode with O_PATH: {error}")))?;
     let metadata = file
         .metadata()
         .map_err(|error| invalid(format!("'{path}': cannot stat held inode: {error}")))?;
@@ -339,11 +349,12 @@ fn pin_file(path: &str, rule_id: Option<u32>) -> Result<InodeFile, BackendError>
 }
 
 /// Hold one ancestor directory of a guarded file for path-stability guards.
-fn pin_dir(path: &str, rule_id: Option<u32>) -> Result<InodeFile, BackendError> {
+fn pin_dir(path: &str, rule_id: Option<u32>, root_pid: i32) -> Result<InodeFile, BackendError> {
+    let namespaced_path = format!("/proc/{root_pid}/root{path}");
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-        .open(path)
+        .open(&namespaced_path)
         .map_err(|error| {
             invalid(format!(
                 "'{path}': cannot hold ancestor with O_PATH: {error}"
@@ -427,6 +438,7 @@ mod tests {
             dsl,
             &compile_str(dsl).map_err(BackendError::CompileFailure)?,
             true,
+            std::process::id() as i32,
         )
     }
 
@@ -499,7 +511,8 @@ mod tests {
         let compiled = compile_str(&dsl).unwrap();
         assert_eq!(compiled.meta[3].name, "protect");
         assert_eq!(compiled.meta[3].clause_source_index, 1);
-        let prepared = InodePolicy::prepare(&dsl, &compiled, true).unwrap();
+        let prepared =
+            InodePolicy::prepare(&dsl, &compiled, true, std::process::id() as i32).unwrap();
         assert_eq!(prepared.files.len(), 1);
         assert_eq!(prepared.files[0].rule_id, Some(3));
         assert_eq!(prepared.files[0].path, path);
@@ -625,6 +638,264 @@ mod tests {
     }
 
     #[test]
+    fn pin_file_resolves_through_the_target_process_root() {
+        let fixture = Fixture::new();
+        let path = fixture.file("cred");
+        let pinned = pin_file(&path, None, std::process::id() as i32).unwrap();
+        assert_eq!(pinned.path, path);
+
+        let error = pin_file(&path, None, i32::MAX).unwrap_err();
+        assert!(error.to_string().contains("cannot hold inode with O_PATH"));
+    }
+
+    #[test]
+    fn pin_dir_resolves_through_target_root_and_rejects_non_directories() {
+        let fixture = Fixture::new();
+        let nested = fixture.path("sub");
+        fs::create_dir(&nested).unwrap();
+        let file = fixture.file("plain");
+        let link = fixture.path("sub-link");
+        std::os::unix::fs::symlink(&nested, &link).unwrap();
+
+        let self_pid = std::process::id() as i32;
+        let pinned = pin_dir(&nested, Some(0), self_pid).unwrap();
+        assert_eq!(pinned.path, nested);
+        assert_eq!(pinned.rule_id, Some(0));
+
+        // Even when the directory exists in the enforcer's own namespace,
+        // an invalid target root_pid must fail closed instead of falling back
+        // to the enforcer's filesystem view.
+        let missing_root = pin_dir(&nested, Some(0), i32::MAX).unwrap_err();
+        assert!(
+            missing_root
+                .to_string()
+                .contains("cannot hold ancestor with O_PATH"),
+            "{missing_root}"
+        );
+
+        let not_dir = pin_dir(&file, Some(0), self_pid).unwrap_err();
+        assert!(
+            not_dir
+                .to_string()
+                .contains("guarded file ancestors must be directories"),
+            "{not_dir}"
+        );
+
+        // O_NOFOLLOW opens the symlink inode itself under O_PATH, which is not a directory.
+        let symlink_err = pin_dir(&link, Some(0), self_pid).unwrap_err();
+        assert!(
+            symlink_err
+                .to_string()
+                .contains("guarded file ancestors must be directories")
+                || symlink_err
+                    .to_string()
+                    .contains("cannot hold ancestor with O_PATH"),
+            "{symlink_err}"
+        );
+    }
+
+    struct NamespacedTmpChild {
+        child: std::process::Child,
+        stdin: std::process::ChildStdin,
+    }
+
+    impl NamespacedTmpChild {
+        fn spawn(setup_script: &str) -> Option<Self> {
+            use std::io::{BufRead, BufReader};
+            use std::process::{Command, Stdio};
+
+            let script =
+                format!("set -eu\nmount -t tmpfs tmpfs /tmp\n{setup_script}\necho READY\nread _\n");
+            let attempts: &[&[&str]] = &[
+                &["-m", "--propagation", "private", "sh", "-c"],
+                &["-U", "-r", "-m", "sh", "-c"],
+            ];
+            for prefix in attempts {
+                let Ok(mut child) = Command::new("unshare")
+                    .args(*prefix)
+                    .arg(&script)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    continue;
+                };
+                let Some(stdin) = child.stdin.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                };
+                let Some(stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    continue;
+                };
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok() && line.trim() == "READY" {
+                    return Some(Self { child, stdin });
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            None
+        }
+
+        fn pid(&self) -> i32 {
+            self.child.id() as i32
+        }
+    }
+
+    impl Drop for NamespacedTmpChild {
+        fn drop(&mut self) {
+            use std::io::Write;
+            let _ = self.stdin.write_all(b"done\n");
+            let _ = self.stdin.flush();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn guarded_ancestors_resolve_through_target_mount_namespace_not_enforcer_tmp() {
+        let host_fixture = Fixture::new();
+        let shared_rel = format!("ai-shared-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let host_shared_dir = fs::canonicalize("/tmp").unwrap().join(&shared_rel);
+        fs::create_dir(&host_shared_dir).unwrap();
+        let shared_dir_str = host_shared_dir.to_str().unwrap().to_owned();
+        let private_dir_str = format!(
+            "{}/ns-only",
+            host_fixture.0.parent().unwrap().to_str().unwrap()
+        );
+        let private_dir_unique = format!(
+            "{}-{}",
+            private_dir_str,
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let bind_dir_unique = format!(
+            "{}/ai-bind-{}",
+            host_fixture.0.parent().unwrap().to_str().unwrap(),
+            &Uuid::new_v4().simple().to_string()[..8]
+        );
+        let shared_keep = format!("{shared_dir_str}/keep");
+        let shared_keep2 = format!("{shared_dir_str}/keep2");
+        let bind_keep3 = format!("{bind_dir_unique}/keep3");
+        let private_keep = format!("{private_dir_unique}/keep");
+
+        let setup = format!(
+            "mkdir -p '{shared_dir_str}' '{bind_dir_unique}' '{private_dir_unique}'\n\
+             mount --bind '{shared_dir_str}' '{bind_dir_unique}'\n\
+             printf 'secret1' > '{shared_keep}'\n\
+             printf 'secret2' > '{shared_keep2}'\n\
+             printf 'secret3' > '{bind_keep3}'\n\
+             printf 'secret4' > '{private_keep}'\n"
+        );
+        let Some(ns_child) = NamespacedTmpChild::spawn(&setup) else {
+            let _ = fs::remove_dir_all(&host_shared_dir);
+            return;
+        };
+        assert!(!Path::new(&private_dir_unique).exists());
+
+        // 1. Even when an identically named ancestor directory exists in the
+        // enforcer's own /tmp, InodePolicy::prepare must pin the target
+        // namespace's directory inodes rather than silently guarding the
+        // enforcer's private /tmp or host directory inodes.
+        let host_tmp_meta = fs::metadata("/tmp").unwrap();
+        let host_shared_meta = fs::metadata(&host_shared_dir).unwrap();
+        let target_tmp_meta = fs::metadata(format!("/proc/{}/root/tmp", ns_child.pid())).unwrap();
+        let target_shared_meta =
+            fs::metadata(format!("/proc/{}/root{shared_dir_str}", ns_child.pid())).unwrap();
+        let target_private_meta =
+            fs::metadata(format!("/proc/{}/root{private_dir_unique}", ns_child.pid())).unwrap();
+
+        let dsl = format!(
+            "source AGENT = exec \"**\"\n\
+             rule r1:\n block unlink file \"{shared_keep}\" if AGENT\n because \"s1\"\n\
+             rule r2:\n block unlink file \"{shared_keep2}\" if AGENT\n because \"s2\"\n\
+             rule r3:\n block unlink file \"{bind_keep3}\" if AGENT\n because \"s3\"\n\
+             rule r4:\n block unlink file \"{private_keep}\" if AGENT\n because \"s4\"\n"
+        );
+        let compiled = compile_str(&dsl).unwrap();
+        let prepared = InodePolicy::prepare(&dsl, &compiled, true, ns_child.pid());
+        let _ = fs::remove_dir_all(&host_shared_dir);
+        let prepared =
+            prepared.expect("prepare guarded files inside isolated /tmp mount namespace");
+
+        let find_ancestor = |target_path: &str| -> &InodeFile {
+            prepared
+                .ancestors
+                .iter()
+                .find(|entry| entry.path == target_path)
+                .unwrap_or_else(|| {
+                    panic!("missing ancestor {target_path}: {:?}", prepared.ancestors)
+                })
+        };
+
+        let held_tmp = find_ancestor("/tmp");
+        assert_eq!(
+            (held_tmp.dev, held_tmp.ino),
+            (
+                userspace_dev_to_kernel(target_tmp_meta.dev()),
+                target_tmp_meta.ino()
+            ),
+            "must guard target root's /tmp inode, not enforcer's /tmp inode"
+        );
+        assert_ne!(
+            (held_tmp.dev, held_tmp.ino),
+            (
+                userspace_dev_to_kernel(host_tmp_meta.dev()),
+                host_tmp_meta.ino()
+            )
+        );
+
+        let held_shared = find_ancestor(&shared_dir_str);
+        assert_eq!(
+            (held_shared.dev, held_shared.ino),
+            (
+                userspace_dev_to_kernel(target_shared_meta.dev()),
+                target_shared_meta.ino()
+            ),
+            "must guard target root's shared-name directory inode, not host's"
+        );
+        assert_ne!(
+            (held_shared.dev, held_shared.ino),
+            (
+                userspace_dev_to_kernel(host_shared_meta.dev()),
+                host_shared_meta.ino()
+            )
+        );
+
+        let held_private = find_ancestor(&private_dir_unique);
+        assert_eq!(
+            (held_private.dev, held_private.ino),
+            (
+                userspace_dev_to_kernel(target_private_meta.dev()),
+                target_private_meta.ino()
+            )
+        );
+
+        // Shared ancestors across sibling and bind-mounted guarded files in the
+        // target root are deduplicated both by path and by (dev, ino).
+        assert_eq!(
+            prepared
+                .ancestors
+                .iter()
+                .filter(|entry| entry.ino == held_shared.ino && entry.dev == held_shared.dev)
+                .count(),
+            1
+        );
+        assert_eq!(
+            prepared
+                .ancestors
+                .iter()
+                .filter(|entry| entry.path == "/tmp")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn required_paths_reject_missing_glob_noncanonical_and_nonregular_files() {
         let fixture = Fixture::new();
         let path = fixture.file("p");
@@ -644,7 +915,12 @@ mod tests {
                 format!("source AGENT = exec \"**\"\nsource CREDENTIAL = file \"{bad}\"\n");
             assert!(prepare(&source).is_err(), "source: {bad}");
         }
-        let error = pin_file(&format!("/{}", "a".repeat(126)), None).unwrap_err();
+        let error = pin_file(
+            &format!("/{}", "a".repeat(126)),
+            None,
+            std::process::id() as i32,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("126-byte"));
     }
 
@@ -681,20 +957,20 @@ mod tests {
         let mut compiled = compile_str(&dsl).unwrap();
         compiled.meta.push(compiled.meta[0].clone());
         assert!(
-            InodePolicy::prepare(&dsl, &compiled, true)
+            InodePolicy::prepare(&dsl, &compiled, true, std::process::id() as i32)
                 .unwrap_err()
                 .to_string()
                 .contains("unambiguous")
         );
         let mut compiled = compile_str(&dsl).unwrap();
         compiled.meta[0].target_pattern = "/wrong".into();
-        assert!(InodePolicy::prepare(&dsl, &compiled, true).is_err());
+        assert!(InodePolicy::prepare(&dsl, &compiled, true, std::process::id() as i32).is_err());
         let mut compiled = compile_str(&dsl).unwrap();
         compiled.meta[0].kernel_op = "read".into();
-        assert!(InodePolicy::prepare(&dsl, &compiled, true).is_err());
+        assert!(InodePolicy::prepare(&dsl, &compiled, true, std::process::id() as i32).is_err());
         let mut compiled = compile_str(&dsl).unwrap();
         compiled.reasons[0] = "wrong reason".into();
-        assert!(InodePolicy::prepare(&dsl, &compiled, true).is_err());
+        assert!(InodePolicy::prepare(&dsl, &compiled, true, std::process::id() as i32).is_err());
     }
 
     #[test]
@@ -705,7 +981,7 @@ mod tests {
         );
         let compiled = compile_str(&dsl).unwrap();
         assert!(
-            InodePolicy::prepare(&dsl, &compiled, false)
+            InodePolicy::prepare(&dsl, &compiled, false, std::process::id() as i32)
                 .unwrap()
                 .files
                 .is_empty()

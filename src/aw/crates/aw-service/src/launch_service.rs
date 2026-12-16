@@ -5,18 +5,16 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-use crate::{rejected, Client, Operation, Result};
+use crate::{rejected, Client, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
     fs, io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt},
-    },
-    path::{Component, Path, PathBuf},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
     process::Child,
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
 
@@ -31,6 +29,13 @@ pub struct ServicePaths {
     pub config_revision: String,
     namespace: Option<PathBuf>,
     on_demand: bool,
+}
+
+impl ServicePaths {
+    /// Socket path to give to Agent-side SDK and Hook clients.
+    pub fn semantic_socket(&self) -> PathBuf {
+        aw_config::service_paths::semantic_socket(&self.socket)
+    }
 }
 
 /// A service whose protocol, generation and full configuration revision were checked.
@@ -74,6 +79,12 @@ impl Drop for EnsuredService {
     }
 }
 
+/// Return the lowercase SHA-256 revision of the original configuration bytes.
+#[must_use]
+pub fn config_revision(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 /// Resolve desired service locations without creating files or starting processes.
 ///
 /// `runtime_dir` is the caller's `XDG_RUNTIME_DIR`; `None` selects `/tmp/aw-UID`.
@@ -88,6 +99,29 @@ impl Drop for EnsuredService {
 /// directories. An existing state directory is checked later, before connection.
 pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths> {
     let configuration = aw_config::Validator::new()?.parse(bytes)?;
+    resolve_paths(&configuration, config_revision(bytes), runtime_dir)
+}
+
+/// Resolve a deployment endpoint from the exact candidate used for its descriptor.
+///
+/// # Errors
+/// Rejects invalid service paths and unsafe runtime directories.
+pub fn resolve_candidate(
+    candidate: &aw_core::admission::PolicyCandidate,
+    runtime_dir: Option<&Path>,
+) -> Result<ServicePaths> {
+    resolve_paths(
+        candidate.configuration(),
+        candidate.revision().into(),
+        runtime_dir,
+    )
+}
+
+fn resolve_paths(
+    configuration: &aw_config::Configuration,
+    revision: String,
+    runtime_dir: Option<&Path>,
+) -> Result<ServicePaths> {
     let daemon = &configuration.as_value()["spec"]["daemon"];
     let field = |name: &str| {
         daemon[name]
@@ -96,7 +130,6 @@ pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths>
     };
     let state = field("state_dir")?;
     let endpoint = field("endpoint")?;
-    let revision = format!("{:x}", Sha256::digest(bytes));
     let (state_dir, namespace) = match (state, endpoint) {
         ("auto", "auto") => {
             let namespace = match runtime_dir {
@@ -109,31 +142,10 @@ pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths>
             };
             (namespace.join(&revision[..24]), Some(namespace))
         }
-        ("auto", endpoint) => {
-            let socket = Path::new(endpoint);
-            absolute(socket)?;
-            if socket.file_name() != Some(std::ffi::OsStr::new("aw.sock")) {
-                return Err(rejected("daemon_endpoint_must_be_aw_sock"));
-            }
-            (
-                socket
-                    .parent()
-                    .ok_or_else(|| rejected("daemon_path_invalid"))?
-                    .to_owned(),
-                None,
-            )
-        }
         (state, _) => (PathBuf::from(state), None),
     };
-    absolute(&state_dir)?;
-    let socket = state_dir.join("aw.sock");
-    if endpoint != "auto" && Path::new(endpoint) != socket {
-        return Err(rejected("daemon_path_mismatch"));
-    }
-    // sockaddr_un reserves its final byte for the pathname terminator.
-    if socket.as_os_str().as_bytes().len() >= 108 {
-        return Err(rejected("service_socket_path_too_long"));
-    }
+    let (state_dir, socket) = aw_config::service_paths::resolve(&state_dir, Path::new(endpoint))
+        .map_err(|error| rejected(&error.to_string()))?;
     Ok(ServicePaths {
         state_dir,
         socket,
@@ -143,23 +155,63 @@ pub fn resolve(bytes: &[u8], runtime_dir: Option<&Path>) -> Result<ServicePaths>
     })
 }
 
+/// Keep a stopped service from restarting while its connection record is moved.
+///
+/// Hold the returned guard through publication of the replacement identity.
+/// A removed state directory or missing lock file yields no guard.
+///
+/// # Errors
+/// Rejects an occupied or unsafe lock and any endpoint present after locking.
+pub fn lock_stopped_service(socket: &Path) -> Result<Option<aw_exec::PackageLock>> {
+    let state = socket
+        .parent()
+        .ok_or_else(|| rejected("missing_service_directory"))?;
+    let guard = match crate::endpoint::recovery::lock_existing(state) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            return Err(rejected("recorded_service_busy"));
+        }
+        result => result?,
+    };
+    match fs::symlink_metadata(socket) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(guard),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(rejected("recorded_service_busy")),
+    }
+}
+
 /// Reuse an exact matching daemon or start the configured on-demand service.
 ///
 /// Startup is serialized with a private per-state lock. Configuration is copied
-/// from these bytes into a private immutable snapshot before spawning `aw serve`.
-/// Existing sockets are never unlinked, including stale sockets. The new child
+/// from these bytes into a private immutable snapshot before spawning `aw service serve`.
+/// The child reclaims private, unoccupied endpoints from a previous service. It
 /// has a separate session, null stdin/stdout and a private stderr log; it survives
 /// Agent and launcher exit. External mode never creates files or starts a process.
 ///
 /// # Errors
-/// Rejects unsafe paths, mismatched revisions, unavailable external or stale
-/// services, failed child startup and the caller's shared startup deadline.
+/// Rejects unsafe paths, mismatched revisions, unavailable external services,
+/// unowned stale sockets, failed child startup and the shared startup deadline.
 /// Failed startup terminates and reaps only the process started by this call.
 pub fn ensure_service(
     bytes: &[u8],
     executable: &Path,
     deadline: Instant,
 ) -> Result<EnsuredService> {
+    ensure_service_cancellable(bytes, executable, deadline, &AtomicBool::new(false))
+}
+
+/// Like [`ensure_service`], but allow cancellation while waiting to launch.
+/// Once spawned, the child follows the usual startup and ownership rules.
+///
+/// # Errors
+/// Returns the same errors as [`ensure_service`], or an interrupted I/O error
+/// if cancellation is observed before spawning the child.
+pub fn ensure_service_cancellable(
+    bytes: &[u8],
+    executable: &Path,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<EnsuredService> {
+    check_cancelled(cancelled)?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
     let paths = resolve(bytes, runtime.as_deref().map(Path::new))?;
     process::remaining(deadline)?;
@@ -173,34 +225,57 @@ pub fn ensure_service(
     }
     files::check_parent(&paths.state_dir)?;
     files::private_directory(&paths.state_dir)?;
-    let _lock = files::lock(&paths.state_dir, deadline)?;
+    let _lock = files::lock(&paths.state_dir, deadline, cancelled)?;
+    check_cancelled(cancelled)?;
     match fs::symlink_metadata(&paths.socket) {
-        Ok(_) => existing(paths, deadline),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            absolute(executable)?;
-            let snapshot = files::snapshot(&paths, bytes)?;
-            let (client, pid, child) = process::start(executable, &paths, &snapshot, deadline)?;
-            Ok(EnsuredService {
-                client,
-                paths,
-                started: true,
-                pid,
-                child: Some(child),
-            })
-        }
-        Err(error) => Err(error.into()),
+        Ok(_) => match connect(&paths, deadline) {
+            Ok((client, pid)) => return Ok(reused(paths, client, pid)),
+            Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                if !crate::endpoint::recovery::restartable(
+                    &paths.state_dir,
+                    &paths.socket,
+                    deadline,
+                )? {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
+    absolute(executable)?;
+    let snapshot = files::snapshot(&paths, bytes)?;
+    let (client, pid, child) = process::start(executable, &paths, &snapshot, deadline, cancelled)?;
+    Ok(EnsuredService {
+        client,
+        paths,
+        started: true,
+        pid,
+        child: Some(child),
+    })
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "service startup cancelled").into());
+    }
+    Ok(())
 }
 
 fn existing(paths: ServicePaths, deadline: Instant) -> Result<EnsuredService> {
     let (client, pid) = connect(&paths, deadline)?;
-    Ok(EnsuredService {
+    Ok(reused(paths, client, pid))
+}
+
+fn reused(paths: ServicePaths, client: Client, pid: u32) -> EnsuredService {
+    EnsuredService {
         client,
         paths,
         started: false,
         pid,
         child: None,
-    })
+    }
 }
 
 fn connect(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {
@@ -211,11 +286,13 @@ fn connect(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {
     {
         return Err(rejected("unsafe_service_socket"));
     }
-    let client = Client::connect(&paths.socket, deadline)?;
+    let (client, status) = Client::connect_with_status(&paths.socket, deadline)?;
     if client.identity().config_revision != paths.config_revision {
         return Err(rejected("service_revision_mismatch"));
     }
-    let status = client.call(Operation::Status, deadline)?;
+    if status["semantic_endpoint"] != "io.sock" {
+        return Err(rejected("service_semantic_endpoint_unavailable"));
+    }
     let pid = status
         .get("pid")
         .and_then(Value::as_u64)
@@ -229,20 +306,13 @@ fn connect(paths: &ServicePaths, deadline: Instant) -> Result<(Client, u32)> {
 }
 
 fn absolute(path: &Path) -> Result<()> {
-    if !path.is_absolute()
-        || path.as_os_str().as_bytes().contains(&0)
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
-    {
-        return Err(rejected("service_path_must_be_absolute"));
-    }
-    Ok(())
+    aw_config::service_paths::absolute(path).map_err(|error| rejected(&error.to_string()))
 }
 
-/// Literal `aw serve` arguments; no shell expansion or original config path is used.
-fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 5] {
+/// Literal `aw service serve` arguments; no shell expansion or original config path is used.
+fn arguments(paths: &ServicePaths, snapshot: &Path) -> [OsString; 6] {
     [
+        "service".into(),
         "serve".into(),
         "--config".into(),
         snapshot.into(),

@@ -4,7 +4,7 @@
 //! [`StateStore`], and repo configuration. Keep this module thin —
 //! handlers compose these calls; we do not introduce a service layer here.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anolisa_core::adapter::manager::{AdapterManager, VisibleRoot};
 use anolisa_core::domain::{
@@ -27,6 +27,20 @@ use crate::response::CliError;
 const INSTALLED_COMPONENT_MANIFESTS_SUBDIR: &str = "component-manifests";
 /// Filename used for the locally persisted installed component contract.
 const INSTALLED_COMPONENT_MANIFEST_FILE: &str = "component.toml";
+
+const AW_STATUS_HINT: &str = "For sec-core or Tokenless running through AW, check Provider status \
+                             and recent executions.\n  aw inspect --config /path/to/aw.yaml --json";
+
+fn is_aw_provider_component(component: &str) -> bool {
+    matches!(component, "sec-core" | "agent-sec-core" | "tokenless")
+}
+
+/// Directs status readers to the AW runtime view for the shipped Providers.
+pub(crate) fn print_aw_status_hint(component: Option<&str>) {
+    if component.is_none_or(is_aw_provider_component) {
+        println!("{AW_STATUS_HINT}");
+    }
+}
 
 /// Build the layout for the active install mode, honoring `--prefix`
 /// (system-mode) and the current process user's home (user-mode).
@@ -53,22 +67,46 @@ pub(crate) fn scoped_component_command(
         InstallationScope::System => InstallMode::System,
         InstallationScope::User { .. } => InstallMode::User,
     };
-    scoped_component_command_for_mode(mode, operation, component)
+    scoped_component_command_for_mode(mode, operation, component, None)
 }
 
 pub(crate) fn scoped_component_command_for_mode(
     mode: InstallMode,
     operation: &str,
     component: &str,
+    prefix: Option<&Path>,
 ) -> String {
     match mode {
         InstallMode::System => {
-            format!("sudo anolisa --install-mode system {operation} {component}")
+            let command = format!("sudo anolisa --install-mode system {operation} {component}");
+            match prefix.filter(|prefix| *prefix != Path::new("/")) {
+                // Keep the lifecycle verb first for doctor's journal guard.
+                Some(prefix) => format!(
+                    "{command} --prefix {}",
+                    shell_quote_literal(&prefix.display().to_string())
+                ),
+                None => command,
+            }
         }
         InstallMode::User => {
             format!("anolisa --install-mode user {operation} {component}")
         }
     }
+}
+
+/// Quotes one literal POSIX shell argument without expanding a leading tilde.
+pub(crate) fn shell_quote_literal(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Build a consistent non-zero package-transaction error.
@@ -407,10 +445,23 @@ pub(crate) fn lookup_component_name_in_store(
     ctx: &CliContext,
     command: &str,
 ) -> Result<String, CliError> {
+    lookup_component_name_with_identity(input, store, || {
+        component_identity_from_repo_index(input, ctx, command, None)
+    })
+}
+
+/// Store-record precedence for callers that resolve the repo-side identity
+/// themselves, so an invocation that already loaded the component index can
+/// reuse it instead of fetching it again.
+pub(crate) fn lookup_component_name_with_identity(
+    input: &str,
+    store: &anolisa_core::state_store::StateStore,
+    identity_from_index: impl FnOnce() -> Result<String, CliError>,
+) -> Result<String, CliError> {
     if store.contains_record(ObjectKind::Component, input) {
         return Ok(input.to_string());
     }
-    component_identity_from_repo_index(input, ctx, command, None)
+    identity_from_index()
 }
 
 /// Step 2 of component-name resolution: establish the identity through the
@@ -437,7 +488,17 @@ fn component_identity_from_repo_index(
         }
     };
 
-    match crate::resolution::resolve_index_identity(input, component_index.as_ref()) {
+    component_identity_from_index(input, component_index.as_ref(), command)
+}
+
+/// Identity verdict over an index the caller already holds, so a named query
+/// that loaded one for another purpose does not fetch it a second time.
+pub(crate) fn component_identity_from_index(
+    input: &str,
+    component_index: Option<&crate::resolution::ComponentIndex>,
+    command: &str,
+) -> Result<String, CliError> {
+    match crate::resolution::resolve_index_identity(input, component_index) {
         crate::resolution::IndexIdentity::Resolved(component) => Ok(component),
         crate::resolution::IndexIdentity::Unsupported => {
             Err(unsupported_component_error(command, input))
@@ -462,11 +523,16 @@ pub(crate) fn unsupported_component_error(command: &str, input: &str) -> CliErro
 /// index could be loaded. Distinct from [`unsupported_component_error`] so
 /// callers can tell "the index rejected this" from "nothing could check it".
 pub(crate) fn component_index_unavailable_error(command: &str, input: &str) -> CliError {
+    let mut reason = format!(
+        "component index is unavailable; cannot validate component '{input}'; run `anolisa list` to inspect repository metadata"
+    );
+    if matches!(command, "status" | "adapter status") && is_aw_provider_component(input) {
+        reason.push('\n');
+        reason.push_str(AW_STATUS_HINT);
+    }
     CliError::Runtime {
         command: command.to_string(),
-        reason: format!(
-            "component index is unavailable; cannot validate component '{input}'; run `anolisa list` to inspect repository metadata"
-        ),
+        reason,
     }
 }
 
@@ -1133,6 +1199,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn remediation_commands_preserve_only_custom_system_prefixes() {
+        for (mode, prefix, expected) in [
+            (
+                InstallMode::System,
+                None,
+                "sudo anolisa --install-mode system repair cosh",
+            ),
+            (
+                InstallMode::System,
+                Some(Path::new("/")),
+                "sudo anolisa --install-mode system repair cosh",
+            ),
+            (
+                InstallMode::System,
+                Some(Path::new("/opt/staging root")),
+                "sudo anolisa --install-mode system repair cosh --prefix '/opt/staging root'",
+            ),
+            (
+                InstallMode::System,
+                Some(Path::new("/opt/operator's ~staging")),
+                "sudo anolisa --install-mode system repair cosh --prefix '/opt/operator'\\''s ~staging'",
+            ),
+            (
+                InstallMode::User,
+                Some(Path::new("/opt/staging root")),
+                "anolisa --install-mode user repair cosh",
+            ),
+        ] {
+            assert_eq!(
+                scoped_component_command_for_mode(mode, "repair", "cosh", prefix),
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn literal_shell_arguments_preserve_tildes_spaces_and_apostrophes() {
+        for (arg, expected) in [
+            ("", "''"),
+            ("~", "'~'"),
+            ("~/staging root", "'~/staging root'"),
+            ("/opt/operator's root", "'/opt/operator'\\''s root'"),
+        ] {
+            assert_eq!(shell_quote_literal(arg), expected);
+        }
+    }
+
     fn test_component(name: &str) -> InstalledObject {
         InstalledObject {
             kind: ObjectKind::Component,
@@ -1224,6 +1338,7 @@ mod tests {
         let system_root = view.visible_roots.pop().expect("system root");
         view.unavailable_roots.push(UnavailableStateRoot {
             scope: StateScope::System,
+            prefix: Some(system_root.layout.prefix),
             state_path: system_root.state_path,
             reason: "future state schema".to_string(),
         });

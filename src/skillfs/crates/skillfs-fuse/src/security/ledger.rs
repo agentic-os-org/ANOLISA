@@ -465,12 +465,17 @@ pub(crate) fn validate_skill_name_component(name: &str) -> Result<(), LedgerErro
 
 /// Strict validator for a `relative_to_skill_dir` snapshot path.
 ///
-/// Returns the normalized [`PathBuf`] (verbatim, no canonicalization) on
-/// success. The constraints are deliberately narrow:
+/// Returns the [`PathBuf`] for the validated spelling (verbatim, no
+/// canonicalization) on success. The constraints are deliberately
+/// narrow:
 ///
 /// * non-empty;
 /// * not absolute;
 /// * no `.` / `..` / Windows prefix components;
+/// * no `\` bytes and no empty segments (checked on the raw string,
+///   because `Path::components()` silently drops embedded `.` segments
+///   and repeated separators, and treats `\` as an ordinary byte on
+///   Unix);
 /// * starts with the literal two-component prefix
 ///   `.skill-meta/versions`;
 /// * has at least one component beyond the prefix (so a bare
@@ -497,6 +502,31 @@ fn validate_snapshot_target(raw: &str) -> Result<PathBuf, LedgerError> {
             field: "target",
             reason: "must not contain NUL".to_string(),
         });
+    }
+    // `Path::components()` silently normalizes embedded `.` segments and
+    // repeated separators, and on Unix a `\` is an ordinary filename
+    // byte, so a raw target can pass the component checks below while
+    // keeping an unnormalized spelling. Check the raw string lexically
+    // first so the accepted spelling is exactly the validated spelling.
+    if raw.contains('\\') {
+        return Err(LedgerError::InvalidField {
+            field: "target",
+            reason: "must not contain '\\'".to_string(),
+        });
+    }
+    for segment in raw.split('/') {
+        if segment.is_empty() {
+            return Err(LedgerError::InvalidField {
+                field: "target",
+                reason: format!("must not contain empty segments: '{raw}'"),
+            });
+        }
+        if segment == "." || segment == ".." {
+            return Err(LedgerError::InvalidField {
+                field: "target",
+                reason: format!("must not contain '.' or '..' components: '{raw}'"),
+            });
+        }
     }
     let path = Path::new(raw);
     if path.is_absolute() {
@@ -1402,6 +1432,12 @@ mod tests {
             "../escape/v000001.snapshot",
             ".skill-meta/versions/../../etc/passwd",
             ".skill-meta/versions/./.",
+            // `Path::components()` drops these spellings silently, so
+            // they passed validation before the raw-string check.
+            ".skill-meta/./versions/v000001.snapshot",
+            ".skill-meta//versions/v000001.snapshot",
+            ".skill-meta/versions/..\\\\..\\\\etc\\\\passwd",
+            ".skill-meta/versions/v000001.snapshot/",
             // JSON-escaped NUL: the parser hands the validator a real NUL.
             ".skill-meta/versions/v1\\u0000.snapshot",
             "",

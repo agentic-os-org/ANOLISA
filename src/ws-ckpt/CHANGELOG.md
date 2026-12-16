@@ -2,6 +2,121 @@
 
 [中文版](CHANGELOG_zh.md)
 
+## 0.7.6
+
+### Changed
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart (#11982)
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery (#11599)
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran (#11839)
+
+### Fixed
+- Applied the daemon's seccomp restrictions to all existing daemon threads (#11280)
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory (#11316)
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview (#11838)
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace (#10840)
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running (#11888)
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error (#12033)
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules (#11323)
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs (#11805)
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup (#11837)
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors (#11753)
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"` (#11431)
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note (#11778)
+
+## 0.7.5
+
+### Fixed
+- Auto cleanup no longer runs early when `auto_cleanup_interval_secs` is too large to schedule
+- `ws-ckpt init` and rollback now see processes running in a bind-mounted subdirectory of the workspace
+- `ws-ckpt rollback --preview` reports failure instead of success on an unexpected daemon reply (#10915)
+- `ws-ckpt recover` reports failure when it cannot record the unregister step (#10928)
+- The daemon refuses to start when a loop image resize fails, instead of writing snapshots to an unmounted directory
+- Copying a sparse disk image no longer fills the disk and fails with ENOSPC (#11071)
+- `ws-ckpt diff` no longer hangs when btrfs prints many diagnostics (#10547)
+- An interrupted `ws-ckpt recover` leaves the workspace link intact, so recovery can simply be retried (#10748)
+- A failed `ws-ckpt config` write no longer wipes the existing configuration file (#10837)
+- A failed checkpoint no longer leaves the workspace pointing at an unrecorded snapshot
+- Recovery guidance after an unmount cycle names the mount that is actually in use (#11186)
+- The daemon exits with the socket path in its error instead of staying alive without a working socket (#10911)
+- `ws-ckpt list --orphans` no longer lists a new snapshot that reuses a pruned ID
+- `ws-ckpt config -g` fails when the daemon does not confirm the new settings (#11319)
+
+## 0.7.4
+
+### Changed
+- RPM builds now require Rust >= 1.91 (#10379)
+
+### Fixed
+- `ws-ckpt rollback --guarded --json` reports the daemon's rejection code and message for identity rejections instead of `PreflightFailed` (#10563)
+- Daemon startup stops if legacy index migration encounters an I/O error or fails to persist the new state; legacy `index.json` is removed only after the new state is saved (#10643)
+- Atomic writes no longer follow or overwrite stale `.tmp` symlinks (#10642)
+- Hermes and OpenClaw cron matching now handles workspace paths containing apostrophes, avoiding duplicate or orphaned crontab entries (#10469)
+
+## 0.7.3
+
+### Added
+- Added `ws-ckpt rollback --json` for machine-readable rollback and preview results, and `ws-ckpt rollback --guarded --json` for the guarded protocol: compatibility checks, exact preview, confirmed execution and durable result lookup; guarded result lookup also accepts valid legacy snapshot IDs (#10233)
+- Added `ws-ckpt diff --format json` returning file-level changes and elapsed seconds; omit `--to` to compare against the current workspace (#9368)
+
+### Fixed
+- Escaped control characters and backslashes in `ws-ckpt list` table fields, `ws-ckpt status` workspace rows and command receipts so each entry stays on one line; JSON output keeps the original values (#9987)
+- Rejected snapshot IDs containing control characters at `ws-ckpt checkpoint` creation before any workspace mutation; historical IDs remain usable through diff, rollback preview, rollback and delete (#9987)
+
+## 0.7.2
+
+### Changed
+- Recursive watching no longer follows directory symlinks inside a workspace; writes under a symlink target are detected only by a workspace registered on that target directory (#9988)
+
+### Fixed
+- Fixed rollback leaking one inotify watch per watched directory; rollback now releases the retired tree's watches before swapping and fails before the swap if they cannot be detached (#9988, #9986)
+
+## 0.7.1
+
+### Changed
+- Documentation: Documented that switching `btrfs-base.btrfs_mount` back to a previous root does not recover pruned snapshot records; subvolumes still on that root are re-adopted as pinned recovered orphans to review with `list --orphans` and delete explicitly (#9856, #9784)
+- Documentation: Updated the RPM packaging guide for split-package ownership and `/usr/bin` executables, distinguishing RPM installation from the default `/usr/local/bin` source-install layout (#9863)
+
+### Fixed
+- Fixed OpenClaw cron snapshots to use the installed `ws-ckpt` executable discovered from the plugin's PATH, including RPM's `/usr/bin/ws-ckpt`, instead of hardcoded `/usr/local/bin/ws-ckpt`; launcher symlinks remain stable across upgrades (#9892)
+- Fixed Hermes plugin initialization with non-mapping `plugins.ws-ckpt` sections; invalid sections now fall back to defaults and environment overrides (#9770)
+- Scoped Hermes rollback auto-checkpoint suppression to the originating session; hosts without session identity no longer arm suppression (#9860)
+- Rejected blank or null Hermes rollback `preview` values and non-boolean OpenClaw `preview` values before executing rollback (#9796)
+- Rejected fractional, boolean and string rollback depths in both plugins; positive integer-valued JSON numbers remain accepted (#9792)
+- Removed Hermes `tests/` and `.coverage` from `make install` and `make install-plugins` outputs (#9838)
+- Fixed overlapping writers being reported as quiet when one file closes; required a fresh 200 ms quiet interval after observed activity or watcher re-arming (#9756)
+- Rejected quiet-window observations affected by recursive watcher registration instead of treating delayed file events as silence (#8494)
+- Preserved Hermes checkpoint message truncation markers within the existing 80-character limit (#9595)
+
+## 0.7.0
+
+### Added
+- Added `limit` and `cursor` pagination to Hermes `ws-ckpt-list` (#8874)
+- Added cached health advisory sampling; `health-check-interval=0` disables periodic diagnostics but retains advisory sampling; warnings are omitted when samples are incomplete or stale (#8774)
+- Added skill-only per-turn snapshots, cron schedules and retention management without host plugins; orchestration is model-driven, not a guaranteed lifecycle hook (#9465)
+
+### Changed
+- **BREAKING** Changed `make install` to install prebuilt files without building or activation; added selective `install-core`, `install-plugins` and `install-skills` targets (#9222)
+- **BREAKING** Defaulted `make install` to `AWPRJ=anolisa`; use `AWPRJ=` for the independent layout (#9462)
+- Moved RPM executables from `/usr/local/bin` to `/usr/bin` (#9222)
+- Removed ANOLISA discovery contracts from standalone packages; new raw packages require ANOLISA ≥ 0.3.21 (#9222, #9351)
+- Improved cursor paging performance on long snapshot histories (#8881)
+
+### Fixed
+- Shared one inotify instance across workspaces; exposed missing watcher coverage and queue overflows in ws-ckpt and cosh checkpoint status (#7592)
+- Preserved service enablement and activity when rolling back to the legacy unsplit RPM (#9472)
+- Rejected unsafe snapshot IDs at the legacy IPC boundary (#7593)
+- Detached idle loop associations before remount, with bounded retries for transient device holders (#9385, #9471)
+- Enforced a 5 GiB minimum for btrfs-loop `img_size`; invalid configuration now fails startup instead of falling back to defaults; repair legacy values with `ws-ckpt config -g --img-size <GiB>` (#9400)
+- Fixed out-of-range `auto_cleanup_keep` ages stopping periodic cleanup; such retentions now keep all snapshots (#9399)
+- Honored `btrfs-base.btrfs_mount` and reused persisted native storage roots across restarts; mount changes require restart without data migration (#8943)
+- Correctly parsed stringified Hermes rollback `preview`, preventing unintended rollback (#9527)
+- Scoped rollback auto-checkpoint suppression to the target workspace and session (#8866)
+- Bounded Hermes plugin activation and deactivation commands; failures or timeouts no longer block local installation or cleanup (#8998)
+- Persisted Hermes workspace and cron configuration before activation (#3618)
+- Resolved symlinked workspace paths in OpenClaw cwd checks (#4768)
+- Corrected the skill's rollback parent-chain guidance: `-n 1` selects HEAD and `-n 2` its parent; undoing a completed turn selects that turn snapshot's parent (#9465)
+- Corrected ws-ckpt IPC enum indices, payload fields and client-mirror compatibility in the cosh-ng reference; wire encoding is unchanged (#9466)
+
 ## [0.6.1] - Unreleased
 
 ### Changed

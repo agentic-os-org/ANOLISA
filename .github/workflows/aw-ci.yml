@@ -6,21 +6,26 @@ on:
     paths:
       - 'src/aw/**'
       - 'providers/**'
+      - 'src/ws-ckpt/src/skills/ws-ckpt/**'
       - 'src/tokenless/**'
-      - 'distribution/packaging/**'
+      - 'distribution/packaging/aw/**'
       - 'distribution/Makefile'
       - '.github/workflows/aw-ci.yml'
       - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-release.yml'
   pull_request:
     paths:
       - '.github/workflows/aw-ci.yml'
       - 'src/aw/**'
       - 'providers/**'
+      - 'src/ws-ckpt/src/skills/ws-ckpt/**'
       - 'src/tokenless/**'
-      - 'distribution/packaging/**'
+      - 'distribution/packaging/aw/**'
       - 'distribution/Makefile'
       - '.github/workflows/aw-integration.yml'
+      - '.github/workflows/aw-release.yml'
   merge_group:
+  workflow_call:
   workflow_dispatch:
     inputs:
       integration:
@@ -36,7 +41,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: aw-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Manual acceptance stays tied to its candidate while newer PRs and pushes supersede stale checks.
+  group: aw-contracts-${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -61,6 +67,8 @@ jobs:
     outputs:
       selected: ${{ steps.scope.outputs.selected }}
       tokenless: ${{ steps.scope.outputs.tokenless }}
+      adapters: ${{ steps.scope.outputs.adapters }}
+      ws_ckpt: ${{ steps.scope.outputs.ws_ckpt }}
       candidate_sha: ${{ steps.scope.outputs.candidate_sha }}
     steps:
       - uses: actions/checkout@v4
@@ -82,14 +90,15 @@ jobs:
     if: needs.scope.outputs.selected == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      # Reduce link and cache size without changing the test optimization level.
+      CARGO_PROFILE_DEV_DEBUG: '0'
     outputs:
       tested_sha: ${{ steps.checks.outputs.tested_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          # Scope checks compare the complete candidate history.
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -97,6 +106,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.15.0'
+      - name: Type-check the packed DeepSeek ACP entrypoint
+        run: |
+          cd "$(mktemp -d)"
+          sdk="$GITHUB_WORKSPACE/src/aw/sdk"
+          npm pack "$sdk/typescript" "$sdk/typescript-adapters/deepseek-harness"
+          npm install --ignore-scripts --no-audit --no-fund ./*.tgz typescript@5.9.3 @agentclientprotocol/sdk@1.4.0
+          cp "$sdk/typescript-adapters/deepseek-harness/tests/acp.types.mts" .
+          ./node_modules/.bin/tsc --strict --noEmit --module nodenext --target esnext acp.types.mts
+          ./node_modules/.bin/tsc --strict --exactOptionalPropertyTypes --noEmit --module nodenext --target esnext acp.types.mts
+      - name: Prepare offline SDK packaging tools
+        run: python3 -m pip install setuptools==68.1.2 wheel==0.42.0
       - name: Select trusted Python for native fixtures
         run: |
           # The hosted setup-python cache is writable by other users. Keep it
@@ -111,15 +131,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aw-checks
+          # All workspace lockfiles contribute registry dependencies to the shared build.
           workspaces: |
-            src/aw
+            src/aw -> target/cargo-contracts
             providers/agent-sec-core
+            providers/ask
             providers/tokenless
+            providers/ws-ckpt
           # Main warms the dependency cache; PRs avoid uploading disposable caches.
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Run AW checks
         id: checks
-        run: '"${pythonLocation}/bin/python3" src/aw/scripts/check.py'
+        env:
+          AW_ADAPTER_TESTS: ${{ needs.scope.outputs.adapters }}
+          AW_CHECK_WS_CKPT: ${{ needs.scope.outputs.ws_ckpt }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/src/aw/target/cargo-contracts
+          CHECK_MODE: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'daily' || 'check' }}
+        run: '"${pythonLocation}/bin/python3" src/aw/scripts/check.py "$CHECK_MODE"'
 
   tokenless:
     name: AW / Tokenless compatibility
@@ -145,6 +173,7 @@ jobs:
         working-directory: src/aw
         run: rustup show active-toolchain
       - uses: Swatinem/rust-cache@v2
+        id: tokenless-cache
         with:
           key: aw-tokenless
           workspaces: |
@@ -152,13 +181,18 @@ jobs:
             providers/tokenless
             src/tokenless
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Reduce Tokenless link time for cold PR and merge queue builds
+        if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && steps.tokenless-cache.outputs.cache-hit != 'true'
+        run: |
+          echo 'CARGO_PROFILE_RELEASE_LTO=false' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' >> "$GITHUB_ENV"
       - name: Validate real Tokenless and RTK consumer contracts
         id: tokenless
         run: python3 -B src/aw/scripts/check_tokenless.py --output "$AW_TOKENLESS_EVIDENCE"
       - uses: actions/upload-artifact@v4
         if: always() && steps.tokenless.outcome != '' && steps.tokenless.outcome != 'skipped'
         with:
-          name: aw-tokenless-compatibility-${{ github.sha }}
+          name: aw-tokenless-compatibility-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             ${{ env.AW_TOKENLESS_EVIDENCE }}/*.json
             ${{ env.AW_TOKENLESS_EVIDENCE }}/*.jsonl

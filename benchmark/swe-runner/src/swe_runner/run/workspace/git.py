@@ -58,11 +58,12 @@ def run_git(
     config: Sequence[tuple[str, str]] = (),
     timeout: float | None = None,
     check: bool = False,
+    preserve_newlines: bool = False,
 ) -> CommandResult:
     """Run a git command with normalized execution and optional error mapping."""
     command = _git_command(args, work_dir=work_dir, config=config)
     try:
-        result = run_command(command, timeout=timeout)
+        result = run_command(command, timeout=timeout, preserve_newlines=preserve_newlines)
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitCommandError(command, output=str(exc)) from exc
     if check and result.returncode != 0:
@@ -113,9 +114,29 @@ def cached_diff(
     pathspecs: Sequence[str] = (),
 ) -> str:
     """Return the cached text diff for *work_dir*."""
-    args = ["diff", "--cached", "--no-color", "--no-ext-diff"]
+    args = ["diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv"]
     if base_revision:
         args.append(base_revision)
     args.extend(["--", ".", *pathspecs])
-    result = run_git(args, work_dir=work_dir, config=(("core.quotepath", "off"),), check=True)
+    result = run_git(
+        args,
+        work_dir=work_dir,
+        config=(
+            ("core.quotepath", "off"),
+            # Submitted patches must keep the ``a/`` and ``b/`` prefixes that
+            # ``patch -p1`` expects and expand renames/copies into full
+            # delete/add hunks. A user's ``diff.noprefix``,
+            # ``diff.mnemonicPrefix``, ``diff.srcPrefix``/``diff.dstPrefix``,
+            # or ``diff.renames`` setting would otherwise leak into the
+            # prediction and make it unappliable, or hide the path the patch
+            # policy reads when it drops temporary root helper scripts.
+            ("diff.noprefix", "false"),
+            ("diff.mnemonicPrefix", "false"),
+            ("diff.srcPrefix", "a/"),
+            ("diff.dstPrefix", "b/"),
+            ("diff.renames", "false"),
+        ),
+        check=True,
+        preserve_newlines=True,
+    )
     return result.stdout

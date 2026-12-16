@@ -16,7 +16,7 @@ pub struct SessionSummary {
     pub first_seen_epoch: f64,
     /// Epoch of the latest record in the session.
     pub last_seen_epoch: f64,
-    /// Number of distinct runs (user turns).
+    /// Number of user turns, including repeated placeholder-run starts.
     pub turn_count: u64,
     /// Number of records in the session.
     pub event_count: u64,

@@ -11,6 +11,7 @@ pub(super) struct TestProbes {
     events: RefCell<VecDeque<Event>>,
     /// Pids handed to `attach_process` by the production handlers.
     attached_pids: RefCell<Vec<i32>>,
+    cpu_budget: RefCell<Option<Arc<crate::utils::cpu_budget::CpuBudget>>>,
     failed_registration_pid: Option<u32>,
 }
 
@@ -32,6 +33,24 @@ impl DerefMut for TestProbes {
 }
 
 impl TestProbes {
+    pub(super) fn poll_pending_ssl(&mut self) {
+        if let Some(live) = self.live.as_mut() {
+            live.poll_pending_ssl();
+        }
+    }
+
+    pub(super) fn set_cpu_budget(&self, budget: Option<Arc<crate::utils::cpu_budget::CpuBudget>>) {
+        if let Some(live) = self.live.as_ref() {
+            live.set_cpu_budget(budget.clone());
+        }
+        *self.cpu_budget.borrow_mut() = budget;
+    }
+
+    pub(super) fn detach_ssl_probes(&mut self, pid: u32) {
+        if let Some(live) = self.live.as_mut() {
+            live.detach_ssl_probes(pid);
+        }
+    }
     pub(super) fn new_with_cgroup_filter(
         pids: &[u32],
         uid: Option<u32>,
@@ -47,6 +66,7 @@ impl TestProbes {
             )?),
             events: RefCell::new(VecDeque::new()),
             attached_pids: RefCell::new(Vec::new()),
+            cpu_budget: RefCell::new(None),
             failed_registration_pid: None,
         })
     }
@@ -157,18 +177,19 @@ impl RuntimeFixture {
             )
             .unwrap(),
         );
-        let budget = (percent != 0)
-            .then(|| Arc::new(crate::utils::cpu_budget::CpuBudget::new(percent).unwrap()));
+        let probes = TestProbes {
+            live: None,
+            events: RefCell::new(VecDeque::new()),
+            attached_pids: RefCell::new(Vec::new()),
+            cpu_budget: RefCell::new(None),
+            failed_registration_pid: None,
+        };
+        let budget = maintenance::configure_cpu_budget(&probes, percent).unwrap();
         let storage = AgentSight::create_storage(&config.storage.primary_path(), &config).unwrap();
         Self {
             directory,
             sight: Some(AgentSight {
-                probes: TestProbes {
-                    live: None,
-                    events: RefCell::new(VecDeque::new()),
-                    attached_pids: RefCell::new(Vec::new()),
-                    failed_registration_pid: None,
-                },
+                probes,
                 core: PipelineCore::new(&config, Analyzer::new()),
                 genai_builder: GenAIBuilder::new(),
                 genai_exporters: vec![Box::new(Arc::clone(&store))],
@@ -231,6 +252,38 @@ impl Drop for RuntimeFixture {
         drop(self.sight.take());
         std::fs::remove_dir_all(&self.directory).unwrap();
     }
+}
+
+#[test]
+fn cpu_budget_is_shared_by_probe_scans_and_capture() {
+    for percent in [1, 25, 100] {
+        let fixture = RuntimeFixture::new(percent);
+        let probe_budget = fixture.probes.cpu_budget.borrow();
+        assert!(Arc::ptr_eq(
+            probe_budget.as_ref().unwrap(),
+            fixture.completions.budget.as_ref().unwrap(),
+        ));
+    }
+}
+
+#[test]
+fn cpu_budget_zero_disables_probe_and_capture_pacing() {
+    let fixture = RuntimeFixture::new(0);
+    assert!(fixture.probes.cpu_budget.borrow().is_none());
+    assert!(fixture.completions.budget.is_none());
+}
+
+#[test]
+fn cpu_budget_invalid_target_preserves_installed_probe_budget() {
+    let fixture = RuntimeFixture::new(25);
+    let error = maintenance::configure_cpu_budget(&fixture.probes, 101)
+        .err()
+        .expect("invalid CPU target must fail");
+    assert!(error.to_string().contains("between 1 and 100"));
+    assert!(Arc::ptr_eq(
+        fixture.probes.cpu_budget.borrow().as_ref().unwrap(),
+        fixture.completions.budget.as_ref().unwrap(),
+    ));
 }
 
 #[test]
@@ -452,7 +505,140 @@ fn compatibility_accessors_can_drain_and_analyze_retained_responses() {
         .complete_pid_partial_responses(std::process::id());
     assert_eq!(completed.len(), 1);
     let analysis = fixture.analyzer().analyze_aggregated(&completed[0]);
-    assert!(analysis.iter().any(|result| matches!(result, crate::analyzer::AnalysisResult::Http(record) if record.status_code == 500)));
+    assert!(analysis.iter().any(|result| matches!(result, crate::analyzer::AnalysisResult::HttpContext(context) if context.http.status_code == 500)));
+}
+
+#[test]
+fn dns_discovered_agent_crash_records_exit_and_interruption() {
+    let pid = std::process::id();
+    let mut fixture = pending_runtime(pid, b"");
+    let istore = Arc::new(
+        crate::storage::sqlite::interruption::InterruptionStore::new_with_path(
+            &fixture.directory.join("interruption_events.db"),
+        )
+        .unwrap(),
+    );
+    fixture.interruption_store = Some(Arc::clone(&istore));
+    fixture.scanner = crate::discovery::AgentScanner::from_rules(
+        &[],
+        &[crate::config::HttpsRule {
+            pattern: "*.example.com".to_string(),
+        }],
+    );
+
+    fixture.process_event(Event::UdpDns(crate::probes::udpdns::UdpDnsEvent {
+        pid,
+        tid: pid,
+        uid: 0,
+        timestamp_ns: 0,
+        comm: "definitely-not-a-known-agent".to_string(),
+        domain: "api.example.com".to_string(),
+    }));
+    assert!(!fixture.scanner.is_tracked(pid));
+
+    fixture.handle_procmon_event(&crate::probes::procmon::Event::Exit {
+        pid,
+        tid: pid,
+        uid: 0,
+        timestamp_ns: 2_000_000_000,
+        comm: "definitely-not-a-known-agent".into(),
+        exit_code: 9,
+    });
+
+    assert_eq!(istore.get_process_exit_recent(pid as i32, 60), Some(9));
+    let idb = rusqlite::Connection::open(fixture.directory.join("interruption_events.db")).unwrap();
+    let crash_count: i64 = idb
+        .query_row(
+            "SELECT COUNT(*) FROM interruption_events WHERE interruption_type='agent_crash'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(crash_count, 1);
+    assert!(
+        fixture
+            .genai_sqlite_store
+            .as_ref()
+            .unwrap()
+            .list_pending_for_pids(&[pid as i32])
+            .unwrap()
+            .is_empty(),
+        "crash exit must not leave stuck pending calls"
+    );
+}
+
+#[test]
+fn resource_target_clean_exit_completes_partial_response_and_records_exit() {
+    let pid = std::process::id();
+    let mut fixture = pending_runtime(
+        pid,
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 128\r\n\r\n",
+    );
+    let istore = Arc::new(
+        crate::storage::sqlite::interruption::InterruptionStore::new_with_path(
+            &fixture.directory.join("interruption_events.db"),
+        )
+        .unwrap(),
+    );
+    fixture.interruption_store = Some(Arc::clone(&istore));
+    fixture
+        .resource_targets
+        .write()
+        .unwrap()
+        .insert(pid, "QwenCode".to_string());
+
+    fixture.handle_procmon_event(&crate::probes::procmon::Event::Exit {
+        pid,
+        tid: pid,
+        uid: 0,
+        timestamp_ns: 2_000_000_000,
+        comm: "node".into(),
+        exit_code: 0,
+    });
+    fixture.flush_completions();
+
+    assert_eq!(istore.get_process_exit_recent(pid as i32, 60), Some(0));
+    let gdb = rusqlite::Connection::open(fixture.directory.join("genai_events.db")).unwrap();
+    let (status, http_status): (String, i64) = gdb
+        .query_row("SELECT status, status_code FROM genai_events", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(status, "complete");
+    assert_eq!(http_status, 500);
+}
+
+#[test]
+fn unclassified_process_exit_skips_agent_crash_detection() {
+    let pid = std::process::id();
+    let mut fixture = pending_runtime(pid, b"");
+    let istore = Arc::new(
+        crate::storage::sqlite::interruption::InterruptionStore::new_with_path(
+            &fixture.directory.join("interruption_events.db"),
+        )
+        .unwrap(),
+    );
+    fixture.interruption_store = Some(Arc::clone(&istore));
+
+    fixture.handle_procmon_event(&crate::probes::procmon::Event::Exit {
+        pid,
+        tid: pid,
+        uid: 0,
+        timestamp_ns: 2_000_000_000,
+        comm: "curl".into(),
+        exit_code: 9,
+    });
+
+    assert_eq!(istore.get_process_exit_recent(pid as i32, 60), None);
+    let idb = rusqlite::Connection::open(fixture.directory.join("interruption_events.db")).unwrap();
+    let crash_count: i64 = idb
+        .query_row(
+            "SELECT COUNT(*) FROM interruption_events WHERE interruption_type='agent_crash'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(crash_count, 0);
 }
 
 fn pending_runtime(pid: u32, response: &[u8]) -> RuntimeFixture {

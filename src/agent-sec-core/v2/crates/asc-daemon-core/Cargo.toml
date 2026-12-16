@@ -9,6 +9,10 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+asc-intent.workspace = true
+asc-model-client.workspace = true
+tracing.workspace = true
+asc-daemon-protocol = { workspace = true }
 serde = { workspace = true }
 asc-security-events = { workspace = true }
 sha2 = { workspace = true }
@@ -18,6 +22,7 @@ asc-action-types.workspace = true
 asc-foundation-types = { workspace = true }
 asc-pap = { workspace = true }
 asc-policy-types = { workspace = true }
+rustix = { workspace = true, features = ["event"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

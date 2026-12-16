@@ -14,14 +14,15 @@ let daemon;
 const reloadable = process.env.QODER_RELOAD_ACCEPTANCE === "1";
 const awConfig = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const awBinding = JSON.parse(fs.readFileSync(awConfig.binding));
+const managementSocket = path.join(path.dirname(awBinding.socket), "aw.sock");
 function update(file, busy = false) {
-  const result = spawnSync(awConfig.executable, ["update", "--socket", awBinding.socket,
+  const result = spawnSync(awConfig.executable, ["update", "--socket", managementSocket,
     "--agent", "sdk", "--policy", path.join(root, file)], { encoding: "utf8", timeout: 15000 });
   if (busy) { assert.notEqual(result.status, 0); assert.match(result.stderr, /busy/); }
   else assert.equal(result.status, 0, result.stderr);
 }
 function state() {
-  const result = spawnSync(awConfig.executable, ["service", "status", "--socket", awBinding.socket],
+  const result = spawnSync(awConfig.executable, ["service", "status", "--socket", managementSocket],
     { encoding: "utf8", timeout: 5000 });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result.instances[0];
@@ -174,6 +175,19 @@ try {
   }
   if (reloadable) update("candidate.json");
   await safety({ session, turn, prompt, results, root, reloadable, update, state });
+  if (!reloadable) {
+    const messages = await prompt(allowed, "/compact");
+    assert(messages.some((message) => message.type === "system" && message.subtype === "compact_boundary"));
+    const compactions = events().filter((event) => event.name === "compact.before");
+    assert.equal(compactions.length, 1);
+    const [event] = compactions;
+    assert.equal(event.session_id, after.session_id);
+    assert.equal(event.compaction.trigger, "manual");
+    assert.match(event.compaction.id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(event.native, {});
+    assert(!("compaction_context" in event));
+    results.push({ case: "manual-pre-compact", status: "passed" });
+  }
   assert.deepEqual(pids.map(({ pid }) => identity(pid)), pids);
   results.push({ case: "daemon-not-restarted", status: "passed" });
   fs.writeFileSync(path.join(root, "results.json"), JSON.stringify(results));

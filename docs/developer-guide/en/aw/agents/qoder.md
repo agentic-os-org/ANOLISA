@@ -2,30 +2,41 @@
 
 [中文版](../../../zh/aw/agents/qoder.md)
 
-Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
+Use this guide to integrate Qoder CLI (`1.1.64` verified baseline; `1.1.73` for
+live terminal attachment; `1.1.91` for `compact.before`) with AW via managed
+launch (`aw run`), native startup Hooks (`aw instance setup`), or live TUI
+attachment (`aw connect --pid`). Build AW with the
+[integration tutorial](../integration.md) first, and run source examples from
+`src/aw`.
+
+Choose your integration mode:
+
+| Mode | Entrypoint | Key capabilities |
+| --- | --- | --- |
+| Managed TUI / print mode | `aw run --agent qoder` | `input.submit`, `tool.before`, `tool.after`, `compact.before` (fixed TUI on `1.1.64`/`1.1.91`), `--native-settings` merge |
+| Preinstalled native startup | `aw instance setup --agent qoder` + normal `qoder` / `qodercli` | Multi-process shared profile, `aw update --instance` while idle, clean `--remove` |
+| Live terminal attachment (`1.1.73`) | `aw connect --agent qoder --pid "$QODER_PID"` | Attach exclusive private-HOME TUI before first request; idle `aw update` and `aw disconnect` |
 
 ## Build and start Qoder
 
-AW is not yet available through `anolisa install` or an RPM. Developers can
-build it on Linux with rustup and the repository's pinned toolchain. Install
-Qoder CLI separately and verify its version. From `src/aw`:
+Prerequisites: Build AW on Linux with `rustup` and the repository's pinned
+toolchain (not yet published via `anolisa install` or RPM), and install Qoder
+CLI separately (`--settings`, literal `args` command Hooks, `PreToolUse`/
+`PostToolUse`, callback identity, and exit-code-2 denial are required).
+
+1. From `src/aw`, build AW, verify `qodercli`, validate the
+   [neutral Qoder example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qoder.yaml),
+   and start Qoder:
 
 ```bash
 cargo build --locked -p aw-cli --bin aw
 qodercli --version
-target/debug/aw validate --config crates/aw-service/examples/aw.qoder.yaml
+target/debug/aw config validate --config crates/aw-service/examples/aw.qoder.yaml
 target/debug/aw run --config crates/aw-service/examples/aw.qoder.yaml --agent qoder
 ```
 
-The [Qoder example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qoder.yaml)
-uses `argv: [qodercli]`. To select a particular installation, replace that entry
-with the absolute path of its executable. `--agent qoder` selects the named
-entry under `spec.agents`; the name is yours to choose, while `adapter: qoder`
-selects the framework.
-
-The verified baseline is CLI 1.1.64. AW records the installed bare SemVer output. Integration requires `--settings`, literal `args` command Hooks, `PreToolUse`/`PostToolUse`, callback identity and exit-code-2 denial.
-
-For example, name the target `qodercli` and select your installed executable:
+   To pin a specific binary path, configure a target under `spec.agents` (target
+   name is free-form; `adapter: qoder` selects the framework):
 
 ```yaml
 agents:
@@ -34,60 +45,153 @@ agents:
     argv: [/absolute/path/to/qodercli]
 ```
 
-Merge that block under `spec` in your complete configuration, then run
-`aw run --config /absolute/aw.yaml --agent qodercli`. The target name is separate
-from the native executable name and version.
-
-This example consumes Hook input and returns `{}` before and after tools. It
-adds no restriction and is not a security policy. Ask Qoder to run a harmless
-read-only tool to exercise both callbacks. A reply produced without a tool call
-does not exercise them. Arguments after `--` go to Qoder, for example:
+2. Exercise both callbacks by passing a read-only tool prompt after `--` (a
+   reply without a tool call skips tool Hooks):
 
 ```bash
 target/debug/aw run --config crates/aw-service/examples/aw.qoder.yaml --agent qoder -- -p 'Read the current directory name with a tool.'
 ```
 
-AW opens Qoder's native terminal interface, then returns to the original shell
-when Qoder exits. It releases that session's binding and unfinished work. The
-shared daemon remains available to later sessions using the same configuration.
+3. Check or stop the shared daemon after Qoder exits:
 
 ```bash
-target/debug/aw status --config crates/aw-service/examples/aw.qoder.yaml
-target/debug/aw stop --config crates/aw-service/examples/aw.qoder.yaml
+target/debug/aw service status --config crates/aw-service/examples/aw.qoder.yaml
+target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
 ```
+
+Runtime notes:
+
+- **Audit projection**: Both `PostToolUse` and `PostToolUseFailure` enter
+  `tool.after`. Public audit records derive `resultStatus` from exit/signal/
+  interruption fields and `resultDigest` from normalized output; missing
+  metadata remains `projection_unavailable` during
+  [audit export](../reference/cli.md).
+- **Context compaction (`compact.before`)**: On CLI `1.1.64` and `1.1.91`,
+  managed TUI with fixed policy supports `compact.before` (`best_effort` or
+  `effects: [observe]` + `on_error: report`). Native `PreCompact` waits within
+  one budget with a shared operation ID, sending session and trigger only
+  (omitting transcript content, paths, and custom instructions); failures leave
+  compaction running. Print, preinstalled, and reloadable entries do not
+  advertise this event.
+
+## Single-use tool approvals
+
+The standalone `qoder` CLI adapter rejects `permission.request` and
+`tool.before` `ask` policies across managed launch, preinstalled Hooks, and TUI
+attachment. On CLI `1.1.64` and `1.1.91`, native `PermissionRequest` omits
+`tool_use_id` (`1.1.91`), delivers parsed/rounded `tool_input` (for example
+`1234.5678901234567890123` arrives as `1234.567890123457`), and reports launch
+cwd even after `cd`, so standalone command Hooks cannot guarantee single-use
+approval integrity. For single-use Bash approvals, use the
+[Qoder SDK guide](qoder-sdk.md#single-use-bash-approvals).
+
+## Prepare native startup
+
+Prerequisites: Stop Qoder first. Ensure `argv[0]` resolves to the real
+`qodercli` executable (not an inferred wrapper), and ensure `HOME/.qoder` and
+the startup directory are canonical, same-user mode-`0700` directories. Setup
+preserves existing settings and user Hooks.
+
+1. Install startup Hooks once, then launch `qoder` normally (TUI or print mode):
+
+```bash
+mkdir -p "$HOME/.local/state/aw"
+target/debug/aw instance setup --config aw.yaml --agent qoder \
+  --directory "$HOME/.local/state/aw/qoder-startup"
+qoder
+# Or use native print mode:
+qoder -p 'Review this harmless prompt.'
+```
+
+   `SessionStart` prepares and confirms each process independently (each PID
+   gets its own binding so multiple Qoder processes share the prepared profile).
+   Missing or stale startup bindings block input and before-tool callbacks.
+
+2. While an instance is idle, edit permitted policy fields and run:
+
+```bash
+target/debug/aw update --config aw.yaml --instance INSTANCE_ID
+```
+
+   Print requests keep their startup policy; custom settings sources, disabled
+   Hooks, worktrees, resume, and remote entrypoints remain unsupported.
+
+3. After all owners exit (and Service cleanup settles after any abnormal exit),
+   remove the installation cleanly:
+
+```bash
+target/debug/aw instance setup --remove --config aw.yaml --agent qoder \
+  --directory "$HOME/.local/state/aw/qoder-startup"
+```
+
+   Removal refuses live owners, removes exact installed AW Hook groups (restore
+   any manual edits to AW groups first), and preserves user settings. See
+   [independent instances](../deployment/independent-instances.md) for TUI
+   attachment.
+
+## Check user submissions
+
+Ordinary print, TUI, reloadable, and attached TUI routes support `input.submit`
+via Qoder's `UserPromptSubmit` command Hook. Add `sec-core` `scan_user_input`
+from [submission checks](../../../../user-guide/en/aw/security.md#check-user-submissions):
+
+- A `block` effect or `on_error: block` fault exits the Hook with code `2` and
+  prevents the model request (`on_error: report` records failure and continues).
+- Native `session_id` and `request_set_id` correlate steps across one
+  submission. Existing native Hooks stay enabled; context they add later is
+  outside this snapshot.
+- Ordinary CLI bindings retain replay records for at most **1,024 distinct
+  checked submissions**; start a fresh CLI session before reaching the cap.
+
+## Manage a native terminal session
+
+Prerequisites (Qoder CLI `1.1.73`): Start the terminal normally with an
+exclusive private `HOME` profile (print mode, headless fast hooks, and shared
+profiles are rejected), and match `spec.agents.qoder.argv` in `aw.yaml`.
+
+1. Before the terminal's first request, attach by PID and later update between
+   idle requests (use `--instance INSTANCE_ID` when multiple instances exist):
+
+```bash
+aw connect --agent qoder --pid "$QODER_PID"
+aw update --agent qoder
+```
+
+   This route supports `input.submit`, `tool.before`, and `tool.after`. Active
+   requests, tools, or uncertain cleanup reject updates.
+
+2. When the terminal is idle, detach cleanly (restores only AW-owned settings
+   entries while keeping the terminal running):
+
+```bash
+aw disconnect --agent qoder --pid "$QODER_PID"
+```
+
+See [policy updates](../deployment/policy-updates.md) for revision checks and
+interrupted-attachment recovery.
 
 ## Keep existing Hooks and scheduling
 
-Qoder continues to load its normal user, project and local settings. AW creates
-session-specific callback entries without editing those files. To include an
-existing JSON file that you normally pass through Qoder's `--settings`, use:
+Qoder keeps loading user, project, and local settings unchanged; AW creates
+session-scoped callback entries without editing those files.
+
+1. To merge an extra JSON settings file you normally pass via `--settings`, pass
+   `--native-settings`:
 
 ```bash
 target/debug/aw run --config ./aw.yaml --agent qoder --native-settings ./qoder.settings.json
 ```
 
-AW preserves that file's other fields and Hook entries, adds its callbacks and
-passes the merged settings to Qoder. Each AW step becomes a separate synchronous
-native Hook. Qoder determines serial or parallel execution, including how the
-new callbacks coexist with other matching Hooks.
+2. To force all matching synchronous Hook groups to run sequentially, set
+   `spec.agents.qoder.qoder.sequential: true` (steps in one event share one AW
+   budget).
 
-Set `spec.agents.qoder.qoder.sequential: true` to mark the generated groups as
-sequential. If any matching synchronous Qoder group requests sequential
-execution, all matching synchronous Hooks run in sequence. Omitting this field
-or setting it to false does not override an existing group's true value.
-Steps in one native event share the AW budget; later callbacks do not reset it.
+Constraints:
 
-This adapter supports scripts whose input remains unchanged across AW steps.
-Sequential input-rewrite chains are not supported: if a command returns
-`updatedInput`, a later callback with changed input is rejected and follows that
-step's `on_error`. Forwarding native bytes does not promise every native effect
-combination or approval flow.
-
-The launcher rejects settings and arguments that would disable or replace its
-Hooks rather than overriding a user's disabled-hook choice. This includes raw
-`--settings`, `--setting-sources`, `--headless-fast-hooks` and conflicting native
-settings. Custom configuration roots, alternate Qoder configuration-directory
-modes, resumed sessions, remote sessions and worktree launch are outside the current adapter's
-scope. Pass short options separately rather than combining them, and launch from
-the intended working directory. Existing native Hooks remain
-responsible for their own behavior and audit records.
+- **No input-rewrite chains**: If an earlier command returns `updatedInput`, a
+  later AW callback receiving changed input fails per its `on_error`.
+- **Rejected flags and scopes**: AW rejects raw `--settings`,
+  `--setting-sources`, `--headless-fast-hooks`, and conflicting settings rather
+  than overriding disabled Hooks. Custom config roots, resumed/remote sessions,
+  and worktree launches are unsupported. Pass short options separately, and
+  launch from your intended working directory.

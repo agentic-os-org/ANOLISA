@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { runCausalAttribution } from '../utils/apiClient';
+import { useNavigate } from 'react-router-dom';
+import { ApiRequestError, runCausalAttribution } from '../utils/apiClient';
 import { truncateText } from '../utils/text';
 import type {
   CausalAttrib,
@@ -26,7 +27,10 @@ interface HistoryEntry {
   caseData: CausalCase;
 }
 
-const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v2';
+// v3: aligns cached round indices with the round-boundary rule that ignores
+// empty and system-injected user steps, preventing old indices from surfacing
+// stale verdicts under a shifted round.
+const HISTORY_KEY_PREFIX = 'agentsight.causal.history.v3';
 const HISTORY_MAX_ENTRIES = 20;
 
 function historyKey(
@@ -42,8 +46,8 @@ function readHistory(
   roundIndex?: number,
   idKind?: 'session' | 'conversation',
 ): HistoryEntry[] {
-  if (typeof window === 'undefined' || !window.localStorage) return [];
   try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
     const raw = window.localStorage.getItem(historyKey(sessionId, roundIndex, idKind));
     if (!raw) return [];
     const parsed = JSON.parse(raw) as HistoryEntry[];
@@ -59,8 +63,8 @@ function writeHistory(
   idKind: 'session' | 'conversation' | undefined,
   entries: HistoryEntry[],
 ): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
   try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
     const trimmed = entries.slice(-HISTORY_MAX_ENTRIES);
     window.localStorage.setItem(
       historyKey(sessionId, roundIndex, idKind),
@@ -87,6 +91,10 @@ function appendHistory(
   return next;
 }
 
+type CausalError =
+  | { kind: 'llmNotConfigured' }
+  | { kind: 'failed'; details: string };
+
 interface CausalAttributionPanelProps {
   sessionId: string;
   roundIndex?: number;
@@ -96,6 +104,8 @@ interface CausalAttributionPanelProps {
   isPreambleRound?: boolean;
   /** "conversation" when the parent page is viewing a conversation_id; unset otherwise. */
   idKind?: 'session' | 'conversation';
+  /** True when the active view is an embedded subagent without its own backend session id. */
+  unsupportedTarget?: boolean;
   /** Called when the user clicks a causal node — parent scrolls the trajectory to that step. */
   onScrollToStep?: (stepId: number) => void;
 }
@@ -486,11 +496,13 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   roundLabel,
   isPreambleRound = false,
   idKind,
+  unsupportedTarget = false,
   onScrollToStep,
 }) => {
+  const navigate = useNavigate();
   const [complaint, setComplaint] = useState('');
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<CausalError | null>(null);
   const [caseData, setCaseData] = useState<CausalCase | null>(null);
   const [cached, setCached] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
@@ -502,6 +514,23 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   // response describes the old key and must not be rendered — or filed — as
   // the new one's result.
   const requestVersion = useRef(0);
+  const runTimerRef = useRef<number | null>(null);
+
+  const retireRun = () => {
+    requestVersion.current += 1;
+    if (runTimerRef.current !== null) {
+      window.clearInterval(runTimerRef.current);
+      runTimerRef.current = null;
+    }
+  };
+
+  const leaveRun = () => {
+    retireRun();
+    setLoading(false);
+    setError(null);
+    setStageIdx(0);
+    setElapsed(0);
+  };
 
   // Stage definitions with estimated durations (seconds)
   const stages = [
@@ -516,9 +545,15 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   // any in-flight run (bump the version) and clears the previous key's case:
   // leaving it up would render the old round's verdict under the new label.
   useEffect(() => {
-    requestVersion.current += 1;
-    setLoading(false);
-    setError(null);
+    leaveRun();
+    if (unsupportedTarget || !sessionId.trim()) {
+      setHistory([]);
+      setCaseData(null);
+      setCached(false);
+      setComplaint('');
+      setSelectedAltIdx(null);
+      return retireRun;
+    }
     const past = readHistory(sessionId, roundIndex, idKind);
     setHistory(past);
     if (past.length > 0) {
@@ -529,15 +564,18 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
     } else {
       setCaseData(null);
       setCached(false);
+      setComplaint('');
     }
     setSelectedAltIdx(null);
-  }, [sessionId, roundIndex, idKind]);
+    return retireRun;
+  }, [sessionId, roundIndex, idKind, unsupportedTarget]);
 
-  const canRun = complaint.trim().length > 0 && !loading;
+  const hasTarget = !unsupportedTarget && sessionId.trim().length > 0;
+  const canRun = hasTarget && complaint.trim().length > 0 && !loading;
 
   const run = async (force: boolean) => {
     if (!canRun) return;
-    const version = requestVersion.current;
+    const version = ++requestVersion.current;
     setLoading(true);
     setError(null);
     setStageIdx(0);
@@ -559,6 +597,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
         return next;
       });
     }, 1000);
+    runTimerRef.current = timer;
 
     try {
       const req: CausalAttributionRequest = {
@@ -587,15 +626,28 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
       setHistory(next);
     } catch (e) {
       if (requestVersion.current === version) {
-        setError(e instanceof Error ? e.message : '归因失败');
+        if (
+          e instanceof ApiRequestError &&
+          e.status === 400 &&
+          e.body?.error === 'llm_not_configured'
+        ) {
+          setError({ kind: 'llmNotConfigured' });
+        } else {
+          setError({
+            kind: 'failed',
+            details: e instanceof Error ? e.message : '归因失败',
+          });
+        }
       }
     } finally {
       window.clearInterval(timer);
+      if (runTimerRef.current === timer) runTimerRef.current = null;
       if (requestVersion.current === version) setLoading(false);
     }
   };
 
   const loadFromHistory = (entry: HistoryEntry) => {
+    leaveRun();
     setComplaint(entry.complaint);
     setCaseData(entry.caseData);
     setCached(true);
@@ -603,8 +655,14 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   };
 
   const clearHistory = () => {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.removeItem(historyKey(sessionId, roundIndex, idKind));
+    leaveRun();
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage?.removeItem(historyKey(sessionId, roundIndex, idKind));
+      }
+    } catch {
+      // Optional persistence must not prevent clearing the current panel.
+    }
     setHistory([]);
     setCaseData(null);
     setCached(false);
@@ -652,6 +710,12 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
         </span>
       </div>
 
+      {unsupportedTarget && (
+        <div className="mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-snug">
+          <b>提示：</b>当前嵌入式子 Agent 轨迹没有独立的 Session ID，无法单独发起因果归因；请切回主轨迹或选择带独立 Session ID 的子轨迹后再分析。
+        </div>
+      )}
+
       {isPreambleRound && (
         <div className="mt-3 px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800 leading-snug">
           <b>提示：</b>“前置”轮只包含系统 prompt，没有 agent 决策可分析。建议切到左侧某个“第 N 轮”再发起归因，结果会更有意义。
@@ -663,16 +727,18 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
           <textarea
             value={complaint}
             onChange={(e) => setComplaint(e.target.value)}
+            disabled={!hasTarget}
             placeholder="如：这轮引用靠谱吗？总觉得不太对…"
             rows={2}
-            className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent"
+            className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-transparent disabled:bg-gray-50 disabled:text-gray-400 disabled:cursor-not-allowed"
           />
           <div className="flex flex-wrap gap-2 mt-2">
             {DEFAULT_PROMPTS.map((p) => (
               <button
                 key={p}
+                disabled={!hasTarget}
                 onClick={() => setComplaint(p)}
-                className="text-xs px-2.5 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-full"
+                className="text-xs px-2.5 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-full disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 {p}
               </button>
@@ -703,8 +769,38 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
               已缓存 · 秒出
             </span>
           )}
-          {error && <span className="text-sm text-red-600">{error}</span>}
         </div>
+
+        {error?.kind === 'llmNotConfigured' && (
+          <div
+            role="alert"
+            className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800"
+          >
+            <p>当前未配置 LLM，无法发起因果归因。请先前往「优化设置」填写 API Key 与模型后再试。</p>
+            <button
+              type="button"
+              onClick={() => navigate('/settings')}
+              className="mt-2 font-medium underline hover:text-amber-900"
+            >
+              前往优化设置
+            </button>
+          </div>
+        )}
+
+        {error?.kind === 'failed' && (
+          <div
+            role="alert"
+            className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+          >
+            <p>归因失败，请稍后重试。</p>
+            <details className="mt-2">
+              <summary className="cursor-pointer text-xs text-red-600">查看详情</summary>
+              <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs text-red-600">
+                {error.details}
+              </pre>
+            </details>
+          </div>
+        )}
 
         {loading && (
           <div className="pt-3 space-y-2">

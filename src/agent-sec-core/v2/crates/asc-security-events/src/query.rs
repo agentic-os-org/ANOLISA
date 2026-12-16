@@ -14,7 +14,7 @@
 //! swallowing readers stay available for their old consumers; anything
 //! exposed as a new RPC goes through this port instead.
 
-use crate::timestamp::utc_iso_to_epoch;
+use crate::timestamp::utc_iso_to_epoch_and_rank;
 use crate::{SecurityEvent, SecurityEventsSummary, TimestampError};
 
 /// The UID scope one server query is authorized to read.
@@ -73,8 +73,15 @@ pub struct EventFilters {
     pub verdict: Option<String>,
     /// Inclusive lower bound on `timestamp_epoch`.
     pub since_epoch: Option<f64>,
+    /// Rank paired with [`Self::since_epoch`] to keep the lower bound inside
+    /// the shared leap-second bucket; `None` only when the epoch was set
+    /// directly rather than through [`Self::since`].
+    pub since_rank: Option<i64>,
     /// Exclusive upper bound on `timestamp_epoch`.
     pub until_epoch: Option<f64>,
+    /// Rank paired with [`Self::until_epoch`] for the same reason as
+    /// [`Self::since_rank`].
+    pub until_rank: Option<i64>,
 }
 
 impl EventFilters {
@@ -85,7 +92,9 @@ impl EventFilters {
     /// Returns [`TimestampError`] when `value` is not ISO-8601, matching v1,
     /// where `utc_iso_to_epoch` raises out of `query()`.
     pub fn since(mut self, value: &str) -> Result<Self, TimestampError> {
-        self.since_epoch = Some(utc_iso_to_epoch(value, "since")?);
+        let (epoch, rank) = utc_iso_to_epoch_and_rank(value, "since")?;
+        self.since_epoch = Some(epoch);
+        self.since_rank = Some(rank);
         Ok(self)
     }
 
@@ -95,7 +104,9 @@ impl EventFilters {
     ///
     /// Returns [`TimestampError`] when `value` is not ISO-8601.
     pub fn until(mut self, value: &str) -> Result<Self, TimestampError> {
-        self.until_epoch = Some(utc_iso_to_epoch(value, "until")?);
+        let (epoch, rank) = utc_iso_to_epoch_and_rank(value, "until")?;
+        self.until_epoch = Some(epoch);
+        self.until_rank = Some(rank);
         Ok(self)
     }
 }

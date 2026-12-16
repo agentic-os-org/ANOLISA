@@ -16,14 +16,22 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun, register_agent
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.client import OpenClawClient
+from swe_runner.agents.openclaw.headroom_evidence import write_headroom_evidence
+from swe_runner.agents.openclaw.headroom_proxy import (
+    fetch_proxy_counters,
+    proxy_compression_delta,
+    resolve_proxy_url,
+)
 from swe_runner.agents.openclaw.identifiers import (
     build_openclaw_agent_id,
     build_openclaw_session_id,
@@ -34,6 +42,7 @@ from swe_runner.agents.openclaw.prompts import build_openclaw_agents_text, build
 from swe_runner.agents.openclaw.sandbox import (
     OpenClawSandboxManager,
     OpenClawSandboxSpec,
+    validate_staged_openclaw_profile,
 )
 from swe_runner.agents.openclaw.tokenless_evidence import write_tokenless_evidence
 from swe_runner.common.models import AgentResult, Settings, SWEInstance
@@ -123,86 +132,115 @@ class OpenClawAdapter(AgentAdapter):
         image_name = get_docker_image_name(instance)
         workspace_root = default_workspace_root(instance.instance_id)
         openclaw_workspace_root = workspace_root / "openclaw-workspace"
-        clean_openclaw_workspace_root(workspace_root)
-        work_dir = prepare_workspace_from_image(
-            image_name,
-            instance_id=instance.instance_id,
-            work_dir=workspace_root / "repo",
-            pull_registry=settings.agent.docker_pull_registry,
-        )
-        base_revision = get_git_revision(work_dir)
+        injection_mode, agents_text = _resolve_openclaw_agents_text(settings)
         prompt = build_openclaw_prompt(
             instance,
             use_per_case_prompt=settings.agent.per_case_prompt,
             prompts_dir=settings.agent.prompts_dir,
         )
-        injection_mode, agents_text = _resolve_openclaw_agents_text(settings)
-
-        profile_manager = OpenClawCaseProfileManager(
-            output_dir=settings.output.output_dir,
-            base_config_path=self._base_config_path,
-            profile_link_root=self._profile_link_root,
+        work_dir = prepare_workspace_from_image(
+            image_name,
+            instance_id=instance.instance_id,
+            work_dir=workspace_root / "repo",
+            pull_registry=settings.agent.docker_pull_registry,
+            reset_workspace=lambda: clean_openclaw_workspace_root(workspace_root),
         )
-        profile = profile_manager.prepare(instance.instance_id)
-        runtime_agent_id = build_openclaw_agent_id(instance.instance_id)
-
-        sandbox_manager = OpenClawSandboxManager(
-            config_path=profile.config_path,
-            profile=profile.name,
-            cli_path=self._cli_path,
-            tokenless=settings.agent.tokenless,
-        )
-        sandbox_manager.configure(
-            OpenClawSandboxSpec(
-                agent_id=runtime_agent_id,
-                image_name=image_name,
-                workspace_root=openclaw_workspace_root,
-                testbed_dir=work_dir,
-                agents_text=agents_text,
-            )
-        )
-        session_id = build_openclaw_session_id(instance.instance_id)
-
-        def remove_profile_link() -> None:
-            profile_manager.cleanup_link(profile)
-
-        def remove_sandbox() -> None:
-            sandbox_manager.remove_agent_containers(runtime_agent_id)
 
         def remove_workspace() -> None:
             if workspace_root.exists():
                 shutil.rmtree(workspace_root, ignore_errors=True)
 
-        run_artifacts = RunArtifacts(
-            agent_id=runtime_agent_id,
-            docker_image_name=image_name,
-            session_id=session_id,
-        )
-        openclaw_artifacts = OpenClawArtifacts(
-            base_agent_id=self._agent_id,
-            openclaw_profile=profile.name,
-            openclaw_profile_dir=str(profile.directory),
-            openclaw_config_path=str(profile.config_path),
-            openclaw_workspace_root=str(openclaw_workspace_root),
-            openclaw_injection_mode=injection_mode,
-            openclaw_tokenless_requested=_string_bool(settings.agent.tokenless),
-        )
-        if agents_text is not None:
-            openclaw_artifacts = openclaw_artifacts.with_updates(
-                openclaw_agents_path=str(openclaw_workspace_root / "AGENTS.md")
+        cleanup_callbacks: list[Callable[[], None]] = [remove_workspace]
+        try:
+            base_revision = get_git_revision(work_dir)
+
+            profile_manager = OpenClawCaseProfileManager(
+                output_dir=settings.output.output_dir,
+                base_config_path=settings.agent.base_config or self._base_config_path,
+                profile_link_root=self._profile_link_root,
+            )
+            profile = profile_manager.prepare(
+                instance.instance_id,
+                prepare_staged=lambda staged: validate_staged_openclaw_profile(
+                    staged,
+                    tokenless=settings.agent.tokenless,
+                    headroom=settings.agent.headroom,
+                    temperature=settings.agent.temperature,
+                    seed=settings.agent.seed,
+                ),
             )
 
-        return PreparedAgentRun(
-            instance=instance,
-            settings=settings,
-            work_dir=work_dir,
-            prompt=prompt,
-            timeout=settings.agent.timeout,
-            max_turns=settings.agent.step_limit,
-            base_revision=base_revision,
-            metadata=merge_metadata(run_artifacts.to_metadata(), openclaw_artifacts.to_metadata()),
-            cleanup_callbacks=[remove_workspace, remove_profile_link, remove_sandbox],
-        )
+            def remove_profile_link() -> None:
+                profile_manager.cleanup_link(profile)
+
+            cleanup_callbacks.append(remove_profile_link)
+            runtime_agent_id = build_openclaw_agent_id(instance.instance_id)
+
+            sandbox_manager = OpenClawSandboxManager(
+                config_path=profile.config_path,
+                profile=profile.name,
+                cli_path=self._cli_path,
+                tokenless=settings.agent.tokenless,
+                headroom=settings.agent.headroom,
+                temperature=settings.agent.temperature,
+                seed=settings.agent.seed,
+            )
+
+            def remove_sandbox() -> None:
+                sandbox_manager.remove_agent_containers(runtime_agent_id)
+
+            cleanup_callbacks.append(remove_sandbox)
+            sandbox_manager.configure(
+                OpenClawSandboxSpec(
+                    agent_id=runtime_agent_id,
+                    image_name=image_name,
+                    workspace_root=openclaw_workspace_root,
+                    testbed_dir=work_dir,
+                    agents_text=agents_text,
+                )
+            )
+            session_id = build_openclaw_session_id(instance.instance_id)
+
+            run_artifacts = RunArtifacts(
+                agent_id=runtime_agent_id,
+                docker_image_name=image_name,
+                session_id=session_id,
+            )
+            openclaw_artifacts = OpenClawArtifacts(
+                base_agent_id=self._agent_id,
+                openclaw_profile=profile.name,
+                openclaw_profile_dir=str(profile.directory),
+                openclaw_config_path=str(profile.config_path),
+                openclaw_workspace_root=str(openclaw_workspace_root),
+                openclaw_injection_mode=injection_mode,
+                openclaw_tokenless_requested=_string_bool(settings.agent.tokenless),
+                openclaw_headroom_requested=_string_bool(settings.agent.headroom),
+            )
+            if agents_text is not None:
+                openclaw_artifacts = openclaw_artifacts.with_updates(
+                    openclaw_agents_path=str(openclaw_workspace_root / "AGENTS.md")
+                )
+
+            return PreparedAgentRun(
+                instance=instance,
+                settings=settings,
+                work_dir=work_dir,
+                prompt=prompt,
+                timeout=settings.agent.timeout,
+                max_turns=settings.agent.step_limit,
+                base_revision=base_revision,
+                metadata=merge_metadata(run_artifacts.to_metadata(), openclaw_artifacts.to_metadata()),
+                cleanup_callbacks=cleanup_callbacks,
+            )
+        except BaseException:
+            while cleanup_callbacks:
+                callback = cleanup_callbacks.pop()
+                try:
+                    callback()
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        logger.exception("OPENCLAW_PREPARE_CLEANUP_FAILED instance=%s", instance.instance_id)
+            raise
 
     def run(self, prepared: PreparedAgentRun) -> AgentResult:
         prompt = prepared.prompt
@@ -228,6 +266,16 @@ class OpenClawAdapter(AgentAdapter):
             timeout,
             max_turns,
         )
+
+        # Snapshot the Headroom proxy counters around the invocation: they are
+        # the only place the arm's treatment is observable, and a delta taken
+        # after the fact cannot tell this instance's traffic from the run's.
+        headroom_proxy_url: str | None = None
+        headroom_counters_before: dict[str, object] | None = None
+        if prepared_openclaw_artifacts.openclaw_headroom_requested == "true":
+            headroom_proxy_url = resolve_proxy_url(Path(prepared_openclaw_artifacts.openclaw_config_path or ""))
+            if headroom_proxy_url is not None:
+                headroom_counters_before = fetch_proxy_counters(headroom_proxy_url)
 
         client = OpenClawClient(
             profile=profile_name,
@@ -295,6 +343,22 @@ class OpenClawAdapter(AgentAdapter):
             except Exception:
                 logger.exception("OPENCLAW_TOKENLESS_EVIDENCE_FAILED instance=%s", instance_id)
                 metadata["openclaw_tokenless_evidence_error"] = "failed"
+
+        if prepared_openclaw_artifacts.openclaw_headroom_requested == "true":
+            try:
+                counters_after = fetch_proxy_counters(headroom_proxy_url) if headroom_proxy_url is not None else None
+                metadata.update(
+                    write_headroom_evidence(
+                        output_dir=prepared.settings.output.output_dir,
+                        instance_id=instance_id,
+                        metadata={**prepared.metadata, **metadata},
+                        proxy_delta=proxy_compression_delta(headroom_counters_before, counters_after),
+                        workers=prepared.settings.agent.workers,
+                    )
+                )
+            except Exception:
+                logger.exception("OPENCLAW_HEADROOM_EVIDENCE_FAILED instance=%s", instance_id)
+                metadata["openclaw_headroom_evidence_error"] = "failed"
 
         return AgentResult(
             raw_output=outcome.raw_output,

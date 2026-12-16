@@ -12,6 +12,8 @@ LEGACY_AGENTSCOPE_BACKUP="$TMP/legacy-agentscope.backup"
 CACHE_FIXTURE=""
 QWENWORK_PLUGIN="$ROOT/adapters/tokenless/qwenwork/.qoder-plugin/plugin.json"
 STALE_PLUGIN_SEEDED=0
+OPENCLAW_INDEX="$ROOT/adapters/tokenless/openclaw/dist/index.js"
+OPENCLAW_INDEX_MOVED=0
 
 cleanup() {
     if [[ -n "$CACHE_FIXTURE" ]]; then
@@ -23,6 +25,13 @@ cleanup() {
         else
             rm -f "$QWENWORK_PLUGIN"
         fi
+    fi
+    if [[ "$OPENCLAW_INDEX_MOVED" = 1 && -f "$TMP/openclaw-index.js.backup" ]]; then
+        if [[ -d "$OPENCLAW_INDEX" && ! -L "$OPENCLAW_INDEX" ]]; then
+            rmdir "$OPENCLAW_INDEX"
+        fi
+        mkdir -p "$(dirname "$OPENCLAW_INDEX")"
+        mv "$TMP/openclaw-index.js.backup" "$OPENCLAW_INDEX"
     fi
     rm -rf "$PREBUILT"
     rm -rf "$LEGACY_AGENTSCOPE"
@@ -103,22 +112,26 @@ else:
     struct.pack_into("<H", header, 68, 0x8664)
     struct.pack_into("<H", header, 88, 0x20B)
     content = bytes(header)
-for name in ("tokenless", "rtk"):
-    if target == "win32-x64":
-        name += ".exe"
-    (root / name).write_bytes(content + f"\n{name}-{target}\n".encode())
+name = "tokenless.exe" if target == "win32-x64" else "tokenless"
+(root / name).write_bytes(content + f"\n{name}-{target}\n".encode())
 PY
     local suffix=""
     if [[ "$target" == "win32-x64" ]]; then suffix=".exe"; fi
-    chmod 0755 "$destination/tokenless$suffix" "$destination/rtk$suffix"
+    chmod 0755 "$destination/tokenless$suffix"
 }
 
 for target in win32-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
     make_binaries "$target"
 done
 
+SKIP_ADAPTER_BUILD="${TOKENLESS_SKIP_ADAPTER_BUILD:-0}"
+INITIAL_BUILD_FLAG=()
+if [[ "$SKIP_ADAPTER_BUILD" = 1 ]]; then
+    INITIAL_BUILD_FLAG=(--skip-adapter-build)
+fi
+
 cp "$PREBUILT/linux-x64/"* "$PREBUILT/linux-arm64/"
-if node "$ROOT/packaging/npm/package-npm.js" --target linux-arm64 \
+if node "$ROOT/packaging/npm/package-npm.js" --target linux-arm64 ${INITIAL_BUILD_FLAG[@]+"${INITIAL_BUILD_FLAG[@]}"} \
     >"$TMP/mismatch.out" 2>&1; then
     echo "ERROR: npm packer accepted mislabeled x86_64 binaries as arm64" >&2
     exit 1
@@ -133,7 +146,7 @@ import sys
 path = pathlib.Path(sys.argv[1])
 path.write_bytes(path.read_bytes().replace(b"GLIBC_2.17", b"GLIBC_2.18"))
 PY
-if ! node "$ROOT/packaging/npm/package-npm.js" --target linux-x64 \
+if ! node "$ROOT/packaging/npm/package-npm.js" --target linux-x64 ${INITIAL_BUILD_FLAG[@]+"${INITIAL_BUILD_FLAG[@]}"} \
     >"$TMP/glibc.out" 2>&1; then
     echo "ERROR: npm packer rejected a binary above the GLIBC 2.17 baseline" >&2
     exit 1
@@ -144,7 +157,7 @@ make_binaries linux-x64
 check_selector() {
     local selector="$1"
     local expected="$2"
-    node "$ROOT/packaging/npm/package-npm.js" --target "$selector" >"$TMP/selector.out"
+    node "$ROOT/packaging/npm/package-npm.js" --target "$selector" --skip-adapter-build >"$TMP/selector.out"
     grep -Fq "Targets: $expected" "$TMP/selector.out"
 }
 
@@ -159,7 +172,7 @@ if [[ -f "$QWENWORK_PLUGIN" ]]; then
 fi
 STALE_PLUGIN_SEEDED=1
 printf '{"name":"tokenless","version":"0.0.0-stale"}\n' > "$QWENWORK_PLUGIN"
-node "$ROOT/packaging/npm/package-npm.js" --all
+node "$ROOT/packaging/npm/package-npm.js" --all --skip-adapter-build
 test ! -e "$ROOT/npm/dist/tokenless/adapters/tokenless/agentscope"
 
 # Inspect the published tarball: staging can contain working symlinks that
@@ -224,15 +237,17 @@ for target in win32-x64 linux-x64 linux-arm64 darwin-x64 darwin-arm64; do
     package="$ROOT/npm/dist/tokenless-$target"
     test -f "$package/package.json"
     test -f "$package"/*.tgz
-    for binary in tokenless rtk; do
-        if [[ "$target" = win32-x64 ]]; then binary="$binary.exe"; fi
-        cmp "$PREBUILT/$target/$binary" "$package/bin/$binary"
-        test "$(stat -c '%a' "$package/bin/$binary")" = 755
-    done
+    binary=tokenless
+    if [[ "$target" = win32-x64 ]]; then binary="$binary.exe"; fi
+    cmp "$PREBUILT/$target/$binary" "$package/bin/$binary"
+    test "$(stat -c '%a' "$package/bin/$binary")" = 755
+    # RTK is linked into tokenless; no standalone helper may ship.
+    test ! -e "$package/bin/rtk"
+    test ! -e "$package/bin/rtk.exe"
 done
 
 # Platform packages must not declare bin entries: they would collide with
-# the root package's tokenless/rtk bins, and npm resolves such
+# the root package's tokenless bin, and npm resolves such
 # collisions by removing every conflicting .bin link, leaving installs
 # without a tokenless executable. The root package's postinstall links its
 # bins to these platform binaries instead (esbuild's platform packages use
@@ -244,7 +259,7 @@ const manifest = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 if (manifest.bin !== undefined) {
   throw new Error(
     `${manifest.name} must not declare bin entries; ` +
-    'the root package owns the tokenless/rtk bin names',
+    'the root package owns the tokenless bin name',
   );
 }
 JS
@@ -278,6 +293,30 @@ if (manifest.dsh?.bundle?.patch !== './cordis.patch.yml') {
   throw new Error('dsh bundle patch contract missing');
 }
 JS
+
+# Verify --skip-adapter-build rejects missing or directory adapter outputs before replacing npm/dist.
+touch "$ROOT/npm/dist/.preserve-sentinel"
+mv "$OPENCLAW_INDEX" "$TMP/openclaw-index.js.backup"
+OPENCLAW_INDEX_MOVED=1
+if node "$ROOT/packaging/npm/package-npm.js" --target linux-x64 --skip-adapter-build \
+    >"$TMP/missing-adapter.out" 2>&1; then
+    echo "ERROR: npm packer accepted missing OpenClaw bundle under --skip-adapter-build" >&2
+    exit 1
+fi
+grep -Fq 'OpenClaw plugin build did not produce' "$TMP/missing-adapter.out"
+test -f "$ROOT/npm/dist/.preserve-sentinel"
+mkdir -p "$OPENCLAW_INDEX"
+if node "$ROOT/packaging/npm/package-npm.js" --target linux-x64 --skip-adapter-build \
+    >"$TMP/dir-adapter.out" 2>&1; then
+    echo "ERROR: npm packer accepted a directory for OpenClaw bundle under --skip-adapter-build" >&2
+    exit 1
+fi
+grep -Fq 'OpenClaw plugin build did not produce' "$TMP/dir-adapter.out"
+test -f "$ROOT/npm/dist/.preserve-sentinel"
+rmdir "$OPENCLAW_INDEX"
+mv "$TMP/openclaw-index.js.backup" "$OPENCLAW_INDEX"
+OPENCLAW_INDEX_MOVED=0
+rm -f "$ROOT/npm/dist/.preserve-sentinel"
 
 if grep -Eq \
     'cargo-zigbuild|cargo zigbuild|cross build|rustup target|SDKROOT|detectBuilder' \

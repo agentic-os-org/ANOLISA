@@ -274,6 +274,57 @@ fn v1_tool_and_shell_identity_minima_fail_closed() {
 }
 
 #[test]
+fn future_event_names_obey_the_reader_limits() {
+    let mut event = v1_event(
+        AuditEventType::Unknown("future.event".into()),
+        AuditIdentity::default(),
+    );
+    for name in [
+        "",
+        "bad name",
+        "bad\0name",
+        &format!("{}x", "界".repeat(32)),
+    ] {
+        event.event_type = AuditEventType::Unknown(name.into());
+        assert_eq!(
+            event.validate().unwrap_err(),
+            AuditEventType::parse(name).unwrap_err()
+        );
+    }
+}
+
+#[test]
+fn future_component_names_obey_the_reader_limits() {
+    let mut event = v1_event(
+        KnownAuditEventType::ToolRequested.into(),
+        AuditIdentity {
+            run_id: Some("run-1".into()),
+            tool_use_id: Some("tool-1".into()),
+            ..AuditIdentity::default()
+        },
+    );
+    for name in ["", "bad name", "bad\0name", &format!("{}x", "é".repeat(32))] {
+        event.component.name = AuditComponentName::Other(name.into());
+        assert_eq!(
+            event.validate().unwrap_err(),
+            AuditComponentName::parse(name).unwrap_err()
+        );
+    }
+}
+
+#[test]
+fn future_names_round_trip_at_their_utf8_byte_limits() {
+    let mut event = v1_event(
+        AuditEventType::Unknown("界".repeat(32)),
+        AuditIdentity::default(),
+    );
+    event.component.name = AuditComponentName::Other("é".repeat(32));
+    event.validate().unwrap();
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(serde_json::from_value::<AuditEventV1>(wire).unwrap(), event);
+}
+
+#[test]
 fn unknown_event_payload_is_bounded() {
     let mut event = v1_event(
         AuditEventType::Unknown("future.event".to_string()),

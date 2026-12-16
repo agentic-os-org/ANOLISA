@@ -28,7 +28,7 @@ async function fixture(t, before, after, existing = []) {
   const directory = mkdtempSync(join(root, 'case-'));
   const entry = join(directory, 'plugin');
   mkdirSync(entry, { mode: 0o700 });
-  for (const name of ['index.mjs', 'hooks.mjs', 'package.json', 'openclaw.plugin.json']) {
+  for (const name of ['index.mjs', 'hooks.mjs', 'reload.mjs', 'package.json', 'openclaw.plugin.json']) {
     copyFileSync(fileURLToPath(new URL(`../../aw-adapter/native/openclaw/${name}`, import.meta.url)), join(entry, name));
     chmodSync(join(entry, name), 0o600);
   }
@@ -81,6 +81,76 @@ test('official before runner keeps existing priority and immutable snapshots, th
   assert.equal(rows[0].received.event.params.command, 'original');
   assert.equal(rows[1].phase, 'end');
   assert.equal(rows[2].phase, 'start');
+});
+
+test('native approval presentation and final tool input follow independent owners', { timeout: 15000 }, async t => {
+  const loadBundle = prefix => import(pathToFileURL(join(dist,
+    readdirSync(dist).find(name => name.startsWith(prefix) && name.endsWith('.mjs')))));
+  const { i: initialize, a: reset } = await loadBundle('hook-runner-global-');
+  const { u: wrapTool, Y: ApprovalBroker, Z: setBroker, X: clearBroker } = await loadBundle('agent-tools.before-tool-call-');
+  const { n: setEmbeddedMode } = await loadBundle('embedded-mode-');
+  const f = await fixture(t, ['first'], []);
+  const aw = f.registry.typedHooks.find(hook => hook.hookName === 'before_tool_call');
+  const broker = new ApprovalBroker();
+  setEmbeddedMode(true);
+  setBroker(broker);
+  t.after(() => { clearBroker(broker); setEmbeddedMode(false); reset(); });
+
+  const original = { command: 'original', unicode: 'original' };
+  const rewritten = { command: 'native output', unicode: '你好' };
+  const cases = [
+    { name: 'rewrite before approval', expected: rewritten },
+    { name: 'approval before rewrite', approvalFirst: true, expected: original },
+    { name: 'intervening writer', laterWriter: true },
+    { name: 'tool finalizer', finalizer: true, expected: { ...rewritten, command: 'finalized' } },
+    { name: 'cooperating presenter', shareInput: true, expected: rewritten },
+    { name: 'native denial', denied: true },
+  ];
+  for (const sample of cases) {
+    const shown = [], executed = [];
+    let captured;
+    const rewrite = { ...aw, async handler(input, context) {
+      const reply = await aw.handler(input, context);
+      captured = { ...input.params, ...reply.params };
+      return reply;
+    } };
+    const approval = {
+      hookName: 'before_tool_call', pluginId: 'fixture-approval', priority: sample.approvalFirst ? 10 : -20,
+      handler: input => ({ requireApproval: { title: 'Echo test input',
+        description: JSON.stringify(sample.shareInput ? captured : input.params), allowedDecisions: ['allow-once', 'deny'] } }),
+    };
+    const hooks = [rewrite, approval];
+    if (sample.laterWriter) hooks.push({ hookName: 'before_tool_call', pluginId: 'fixture-writer',
+      priority: -10, handler: () => ({ params: { command: 'later' } }) });
+    initialize({ ...f.registry, typedHooks: hooks });
+    for (const hook of f.registry.typedHooks.filter(hook => hook.hookName === 'gateway_start'))
+      await hook.handler({}, {});
+    const unsubscribe = broker.subscribe(({ event, payload }) => {
+      if (event !== 'plugin.approval.requested') return;
+      shown.push(JSON.parse(payload.request.description));
+      assert.equal(broker.resolve(payload.id, sample.denied ? 'deny' : 'allow-once'), true);
+    });
+    try {
+      const tool = wrapTool({
+        name: 'fixture_echo', label: 'Echo', description: 'Local echo', parameters: {},
+        ...(sample.finalizer && { finalizeBeforeToolCallParams: params => ({ ...params, command: 'finalized' }) }),
+        execute: async (_id, params) => {
+          executed.push(structuredClone(params));
+          return { content: [{ type: 'text', text: params.command }] };
+        },
+      }, { sessionId: 'fixture-session', runId: sample.name }, { emitDiagnostics: false });
+      const execution = tool.execute('fixture-echo', { ...original });
+      let outcome;
+      if (sample.denied) await assert.rejects(execution, /Denied by user/);
+      else outcome = await execution;
+      assert.deepEqual(shown, sample.laterWriter ? [] : [sample.shareInput ? rewritten : original], sample.name);
+      assert.deepEqual(executed, sample.denied || sample.laterWriter ? [] : [sample.expected], sample.name);
+      if (sample.laterWriter) {
+        assert.equal(outcome.details.status, 'blocked', sample.name);
+        assert.match(outcome.details.reason, /changed after AW/);
+      }
+    } finally { unsubscribe(); }
+  }
 });
 
 test('official after runner starts independent handlers concurrently and ignores their return values', { timeout: 10000 }, async t => {
@@ -138,6 +208,7 @@ test('official before runner allows the tool when policy does not block', { time
   const f = await fixture(t, ['first'], []);
   const result = await f.runner.runBeforeToolCall(event, context);
   assert.notEqual(result?.block, true);
+  assert.deepEqual(result.params, { command: "native output", unicode: "你好" });
   assert.deepEqual(f.records().filter(row => row.phase === 'start').map(row => row.step), ['first']);
 });
 

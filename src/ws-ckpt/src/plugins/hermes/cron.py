@@ -2,32 +2,99 @@
 
 from __future__ import annotations
 
-import fcntl
+from dataclasses import dataclass
+import errno
+import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import tempfile
-from typing import List, Optional
+import threading
+import time
+from typing import Callable, List, Literal, Optional
 
-_LOCK_PATH = os.path.join(tempfile.gettempdir(), "ws-ckpt-cron.lock")
 
-# Match: ws-ckpt checkpoint ... -w '<path>' or -w <path>
-_CRON_RE = re.compile(r"^\S+\s+\S+\s+\S+\s+\S+\s+\S+$")
-_MARKER_RE = re.compile(r"ws-ckpt['\"]?\s+checkpoint\s+.*-w\s+'([^']+)'")
-_MARKER_RE_UNQUOTED = re.compile(r"ws-ckpt['\"]?\s+checkpoint\s+.*-w\s+(\S+)")
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CronLockError:
+    """Structured diagnostic produced when cron lock acquisition fails."""
+
+    kind: Literal["timeout", "os_error"]
+    lock_path: str
+    message: str
+    os_error: Optional[str] = None
+
+
+_thread_state = threading.local()
+
+
+def _format_os_error(exc: OSError) -> str:
+    code = errno.errorcode.get(exc.errno) if exc.errno is not None else None
+    text = str(exc)
+    if code and code not in text:
+        return f"{code}: {text}" if text else code
+    return text or exc.__class__.__name__
+
+
+def _format_lock_timeout_error(lock_path: str) -> str:
+    return (
+        f"Timed out acquiring cron lock directory {lock_path}: another sync may "
+        "be running or a previous holder exited without releasing it. Confirm "
+        f"no live holder process is running, then run `rmdir {lock_path}`."
+    )
+
+
+def _format_lock_os_error(lock_path: str, os_error: str) -> str:
+    return (
+        f"Failed to create cron lock directory {lock_path} ({os_error}). "
+        "Check parent directory permissions and filesystem state; if a stale "
+        "lock directory exists after confirming no live holder process is "
+        f"running, run `rmdir {lock_path}`."
+    )
+
+
+def _default_lock_path() -> str:
+    """Return the per-user lock directory shared by Hermes and OpenClaw.
+
+    Uses a dedicated `.lockdir` name scoped by UID so existing hosts with a
+    legacy Hermes `ws-ckpt-cron.lock` regular file are not blocked on upgrade
+    and distinct users editing their own crontabs do not contend in /tmp.
+    """
+    return os.path.join(tempfile.gettempdir(), f"ws-ckpt-cron-{os.getuid()}.lockdir")
+
+
+_LOCK_PATH = _default_lock_path()
+_LOCK_MAX_WAIT_S = 5.0
+_LOCK_POLL_INTERVAL_S = 0.05
+
+_CRON_RE = re.compile(r"^\S+(?:[ \t]+\S+){4}$")
+_CRON_UNSAFE_SCHEDULE_CHARS = ("\n", "\r", "%")
+# Cron pairs backslashes before %, so a literal backslash before % cannot be
+# escaped reliably; such workspaces are rejected instead.
+_CRON_UNSAFE_WORKSPACE_SEQ = "\\%"
+# A generated launcher is a single word, quoted with shlex.quote or OpenClaw's shellQuote.
+_CRON_JOB = re.compile(
+    r"[ \t]*(?:[^\s#=]+[ \t]+){5}('(?:[^']|'\\''|'\"'\"')*'|[\w@%+=:,./-]+) "
+)
+
+
+def _snapshot_args(workspace: str, id_flag: str) -> str:
+    # Vixie cron turns unescaped % into newlines (stdin) even inside single quotes.
+    quoted_ws = ("'" + workspace.replace("'", "'\\''") + "'").replace("%", "\\%")
+    return (
+        f"checkpoint -w {quoted_ws} {id_flag} "
+        '"cron-$(date +\\%s)" -m "scheduled snapshot"'
+        " --metadata '{\"auto\":true,\"type\":\"cron\"}'"
+        " >/dev/null 2>&1"
+    )
 
 
 def _build_cron_line(workspace: str, schedule: str, binary: str) -> str:
-    quoted_ws = "'" + workspace.replace("'", "'\\''") + "'"
-    return (
-        f"{schedule} {shlex.quote(binary)} checkpoint -w {quoted_ws}"
-        f' -s "cron-$(date +\\%s)"'
-        f' -m "scheduled snapshot"'
-        f" --metadata '{{\"auto\":true,\"type\":\"cron\"}}'"
-        f" >/dev/null 2>&1"
-    )
+    return f"{schedule} {shlex.quote(binary)} {_snapshot_args(workspace, '-s')}"
 
 
 def _read_crontab() -> Optional[List[str]]:
@@ -61,23 +128,25 @@ def _write_crontab(lines: List[str]) -> bool:
         return False
 
 
-def _extract_workspace(line: str) -> Optional[str]:
-    m = _MARKER_RE.search(line)
-    if m:
-        return m.group(1)
-    m = _MARKER_RE_UNQUOTED.search(line)
-    if m:
-        return m.group(1)
-    return None
-
-
 def _match_workspace(line: str, workspace: str) -> bool:
-    return _extract_workspace(line) == workspace
+    job = _CRON_JOB.match(line)
+    if job is None:
+        return False
+    launcher = job[1].strip("'")
+    if launcher != "ws-ckpt" and not (
+        launcher.startswith("/") and launcher.endswith("/ws-ckpt")
+    ):
+        return False
+    # The original plugin used -i for the generated snapshot ID.
+    args = line[job.end():]
+    return args == _snapshot_args(workspace, "-s") or args == _snapshot_args(workspace, "-i")
 
 
 def validate_cron_expr(expr: str) -> bool:
-    """Return True if expr looks like a valid 5-field cron expression."""
-    return bool(_CRON_RE.match(expr.strip()))
+    """Return True if expr looks like a valid single-line 5-field cron expression."""
+    if any(ch in expr for ch in _CRON_UNSAFE_SCHEDULE_CHARS):
+        return False
+    return bool(_CRON_RE.match(expr.strip(" \t")))
 
 
 def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[List[str]], Optional[str]]:
@@ -131,24 +200,84 @@ class CrontabManager:
     """Manage crontab entries for ws-ckpt scheduled snapshots."""
 
     @staticmethod
-    def _with_lock(fn):
-        """Execute fn while holding an exclusive flock to prevent TOCTOU races."""
-        fd = os.open(_LOCK_PATH, os.O_CREAT | os.O_RDWR, 0o600)
+    def last_lock_error() -> Optional[CronLockError]:
+        """Return the last lock-acquisition error recorded on the current thread."""
+        return getattr(_thread_state, "last_lock_error", None)
+
+    @staticmethod
+    def clear_last_lock_error() -> None:
+        """Clear any lock-acquisition error recorded on the current thread."""
+        _thread_state.last_lock_error = None
+
+    @staticmethod
+    def _with_lock(fn: Callable[[], bool]) -> bool:
+        """Execute fn while holding an exclusive lock directory to prevent TOCTOU races.
+
+        Uses atomic mkdir so Hermes and OpenClaw share one cross-plugin lock
+        protocol. Fails closed on acquisition timeout or any non-contention OS
+        error, records a structured diagnostic + warning log, and only removes
+        the lock directory when this caller created it.
+        """
+        _thread_state.last_lock_error = None
+        deadline = time.monotonic() + _LOCK_MAX_WAIT_S
+        acquired = False
+        while not acquired:
+            try:
+                os.mkdir(_LOCK_PATH, 0o700)
+                acquired = True
+            except FileExistsError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    err = CronLockError(
+                        kind="timeout",
+                        lock_path=_LOCK_PATH,
+                        message=_format_lock_timeout_error(_LOCK_PATH),
+                    )
+                    _thread_state.last_lock_error = err
+                    logger.warning("[ws-ckpt] %s", err.message)
+                    return False
+                time.sleep(min(_LOCK_POLL_INTERVAL_S, remaining))
+            except OSError as exc:
+                # Non-contention failures (e.g. EACCES, ENOENT, EROFS) cannot
+                # clear by waiting; fail closed immediately like OpenClaw.
+                detail = _format_os_error(exc)
+                err = CronLockError(
+                    kind="os_error",
+                    lock_path=_LOCK_PATH,
+                    message=_format_lock_os_error(_LOCK_PATH, detail),
+                    os_error=detail,
+                )
+                _thread_state.last_lock_error = err
+                logger.warning("[ws-ckpt] %s", err.message)
+                return False
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
             return fn()
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+            if acquired:
+                try:
+                    os.rmdir(_LOCK_PATH)
+                except OSError:
+                    pass
 
     @staticmethod
     def sync(workspace: str, schedules: List[str]) -> bool:
+        _thread_state.last_lock_error = None
         def _do():
             # Fail closed: never touch the crontab when an interpolated
-            # value could split a line (see _build_cron_line).
-            if "\n" in workspace or "\r" in workspace or any(
-                "\n" in s or "\r" in s for s in schedules
+            # value could split a line or inject stdin via % (see _build_cron_line).
+            if (
+                "\n" in workspace
+                or "\r" in workspace
+                or any(
+                    any(ch in s for ch in _CRON_UNSAFE_SCHEDULE_CHARS)
+                    for s in schedules
+                )
             ):
+                return False
+            # A backslash before % cannot reach the job intact, so refuse to
+            # install new lines for it; removal (empty schedules) still drops
+            # entries the exact ownership match recognizes.
+            if schedules and _CRON_UNSAFE_WORKSPACE_SEQ in workspace:
                 return False
             binary = ""
             if schedules:
@@ -175,9 +304,12 @@ class CrontabManager:
 
     @staticmethod
     def sync_with_retry(workspace: str, schedules: List[str], retries: int = 3) -> bool:
+        _thread_state.last_lock_error = None
         for _ in range(retries):
             if CrontabManager.sync(workspace, schedules):
                 return True
+            if CrontabManager.last_lock_error() is not None:
+                return False
         return False
 
     @staticmethod
@@ -189,17 +321,33 @@ class CrontabManager:
         """Remove old crontab entries and install under new workspace. Returns warnings."""
         warnings: List[str] = []
         if old_workspace and old_workspace != new_workspace:
+            CrontabManager.clear_last_lock_error()
             if not CrontabManager.remove_with_retry(old_workspace):
-                warnings.append(
-                    f"WARNING: Failed to remove cron entries for old workspace {old_workspace}. "
-                    f"Run `crontab -e` to manually remove lines containing -w '{old_workspace}'."
-                )
+                lock_err = CrontabManager.last_lock_error()
+                if lock_err is not None:
+                    warnings.append(
+                        f"WARNING: Failed to remove cron entries for old workspace {old_workspace}: "
+                        f"{lock_err.message}"
+                    )
+                else:
+                    warnings.append(
+                        f"WARNING: Failed to remove cron entries for old workspace {old_workspace}. "
+                        f"Run `crontab -e` to manually remove lines containing -w '{old_workspace}'."
+                    )
         if schedules:
+            CrontabManager.clear_last_lock_error()
             if not CrontabManager.sync_with_retry(new_workspace, schedules):
-                warnings.append(
-                    f"WARNING: Failed to install cron entries for {new_workspace}. "
-                    f"Cron snapshots will not run until next session start or manual retry."
-                )
+                lock_err = CrontabManager.last_lock_error()
+                if lock_err is not None:
+                    warnings.append(
+                        f"WARNING: Failed to install cron entries for {new_workspace}: "
+                        f"{lock_err.message}"
+                    )
+                else:
+                    warnings.append(
+                        f"WARNING: Failed to install cron entries for {new_workspace}. "
+                        f"Cron snapshots will not run until next session start or manual retry."
+                    )
         return warnings
 
     @staticmethod

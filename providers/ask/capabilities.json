@@ -1,0 +1,18 @@
+{
+  "apiVersion": "aw-provider-capabilities/v1alpha1",
+  "version": "0.1.0",
+  "capabilities": {
+    "shell_approval": {
+      "modes": ["enforce"],
+      "tool_class": "shell",
+      "bindings": [
+        {
+          "id": "confirm",
+          "event": "tool.before",
+          "operation": "confirm",
+          "effects": ["ask"]
+        }
+      ]
+    }
+  }
+}

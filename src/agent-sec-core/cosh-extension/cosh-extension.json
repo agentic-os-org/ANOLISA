@@ -1,8 +1,20 @@
 {
   "name": "agent-sec-core",
-  "version": "1.1.2",
+  "version": "1.4.1",
   "hooks": {
     "PreToolUse": [
+      {
+        "matcher": "^(shell|run_shell_command|read_file|write_file|edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-drift",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 5000
+          }
+        ]
+      },
       {
         "matcher": "skill",
         "hooks": [
@@ -32,7 +44,10 @@
           {
             "type": "command",
             "command": "python3 ${extensionPath}/hooks/sandbox-guard.py",
-            "name": "sandbox-guard"
+            "name": "sandbox-guard",
+            "fail_open": false,
+            "require_output_when_env": "AGENT_SEC_COSH_SANDBOX_ALL_SHELL",
+            "timeout": 60000
           }
         ]
       },
@@ -60,6 +75,17 @@
       }
     ],
     "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-drift",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 5000
+          }
+        ]
+      },
       {
         "hooks": [
           {
@@ -129,6 +155,29 @@
     ],
     "PostToolUse": [
       {
+        "matcher": "^(shell|run_shell_command|read_file|write_file|edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-trajectory",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 1000
+          }
+        ]
+      },
+      {
+        "matcher": "^(run_shell_command|shell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ${extensionPath}/hooks/sandbox-guard.py",
+            "name": "sandbox-receipt",
+            "timeout": 15000
+          }
+        ]
+      },
+      {
         "hooks": [
           {
             "type": "command",
@@ -152,6 +201,18 @@
       }
     ],
     "PostToolUseFailure": [
+      {
+        "matcher": "^(shell|run_shell_command|read_file|write_file|edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-trajectory",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 1000
+          }
+        ]
+      },
       {
         "hooks": [
           {
@@ -186,6 +247,17 @@
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "intent-trajectory",
+            "command": "python3 ${extensionPath}/hooks/intent_drift_hook.py",
+            "fail_open": true,
+            "timeout": 1000
+          }
+        ]
+      },
       {
         "hooks": [
           {

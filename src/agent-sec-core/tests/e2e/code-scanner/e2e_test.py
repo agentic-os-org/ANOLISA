@@ -917,16 +917,19 @@ class TestLlmMode:
 
 
 # ---------------------------------------------------------------------------
-# I. Mode dispatch is exact-match
+# I. Mode dispatch
 #
-# Only the literal string ``llm`` selects the LLM engine.  Every other value --
-# including a misspelling or a different case -- falls through to the regex
-# engine instead of failing.  A rewrite that validates ``mode`` as an enum
-# would silently turn today's typo-tolerant behaviour into an error, so the
-# fallthrough is pinned here rather than left implicit.
+# The engine is selected case- and whitespace-insensitively: ``llm``, ``LLM``,
+# ``Llm`` and ``" llm "`` all reach the LLM engine.  That behaviour is pinned by
+# the unit suite, since this e2e cannot assert a successful LLM scan without a
+# model service.  Every non-``llm`` value -- a misspelling or a different engine
+# name -- still falls through to the regex engine instead of failing.  A rewrite
+# that validates ``mode`` as an enum would silently turn today's typo-tolerant
+# behaviour into an error, so the fallthrough is pinned here rather than left
+# implicit.
 # ---------------------------------------------------------------------------
 
-_MODE_FALLTHROUGH_VALUES = ["regex", "bogus", "LLM", "Regex", ""]
+_MODE_FALLTHROUGH_VALUES = ["regex", "bogus", "Regex", ""]
 
 
 def _scan_payload(result: dict) -> dict:

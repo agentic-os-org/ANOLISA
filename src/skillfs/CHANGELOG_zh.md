@@ -9,6 +9,138 @@
 
 ## [未发布]
 
+## [0.6.1] - 2026-12-08
+
+### 修复
+
+- 底层父目录路径超过系统长度上限时，仍可修改文件属性，或创建、重命名、
+  删除目录项及创建链接。
+- 在各挂载布局中统一执行 Skill 元数据和激活属性的访问控制，
+  按实际运行的可执行文件验证受信写入者。
+- 激活重载期间发生的新变更会在下次检查时生效。拒绝路径写法不规范的快照目标。
+- `skillfs classify` 将解析失败的 Skill 放入 `other` 并打印警告，
+  为可用 Skill 保留默认视图名额。
+- OpenClaw 代理列表包含无效记录时，会话用量统计仍保留有效的工作区映射。
+
+## [0.6.0] - 2026-12-04
+
+### 从 0.5.9 升级
+
+1. 替换二进制前，用 0.5.9 的 `skillfs stop MOUNT` 逐个停止托管挂载。
+   0.6.0 无法核实旧挂载归属时会拒绝卸载。若已升级，请按
+   [用户指南](../../docs/user-guide/zh/skillfs/index.md#managed-mount)清理旧实例。
+2. 使用文件激活时，将现有记录原样保存为真实目录 `.skill-meta` 下的普通文件
+   `activation.json`，并确保后续写入仍使用普通文件。若目录或记录是符号链接，
+   重新加载时 Skill 可能被隐藏。重新挂载后，逐个读取受影响的 Skill，核对快照内容。
+
+### 新增
+
+- Linux 上的托管只读多源挂载支持 `skillfs explain --mountpoint MOUNT --skill NAME`。
+  可查看运行中的挂载实际选用了哪个来源，以及默认视图是否列出该 Skill。
+  脚本可加 `--format json`。
+
+### 变更
+
+- OS 命令适配只扫描候选规则，缩短缓存未命中时的处理时间。
+- 复用托管挂载前核对运行参数和挂载归属。挂载繁忙时，释放占用后可重试
+  `skillfs stop`。
+
+### 修复
+
+- 解析挂载点符号链接后再检查与源目录的重叠。挂载内的链接只能指向所属子树，
+  激活目标拒绝符号链接。读取激活快照时使用守护进程的根目录。
+- 审计和激活事件日志路径指向符号链接时，挂载会失败。进程日志遇到符号链接时改写到标准错误，操作日志跳过该目标。
+- 文件改为只读后，已打开的可写句柄仍可截断文件。修复长路径上的 `chmod`，
+  目录列表跳过非 UTF-8 文件名和 Hermes 中无法访问的条目。
+- `validate` 报告不可读目录，读取过程中持续检查大小上限。新的暂存事件会保留已有重试间隔。
+- 参数和返回值解析跳过 Markdown 示例。代码块结束后恢复命令适配，
+  保留 Python 虚拟环境专用选项，并识别 Yarn 环境中行内代码里的无参数安装命令。
+- 识别含转义的发行版 ID 和非 UTF-8 环境变量。即使某条规则保留原命令，也会检查规则冲突。
+- 会话统计排除 `soft-skills/` 等无关路径，并拒绝布尔类型的时间戳。
+
+## [0.5.9] - 2026-11-26
+
+### 新增
+
+- 挂载前可运行 `skillfs explain --config PATH`，查看选中了哪个来源的 Skill，
+  以及该 Skill 是否出现在默认视图中。用 `--skill NAME` 查看单个 Skill，
+  用 `--format json` 获取结构化报告
+  ([#10100](https://github.com/agentic-os-org/ANOLISA/pull/10100))。
+
+### 修复
+
+- `max_skills` 按不同名称的 Skill 计数。跨分类出现同名 Skill 时仍会报告冲突，
+  其余 Skill 可继续使用剩余名额
+  ([#10560](https://github.com/agentic-os-org/ANOLISA/pull/10560))。
+- 从正文提取描述时在下一个 ATX 标题（以 # 标记的标题）处结束。后续顶层内容不会被误读为参数或返回值
+  ([#10497](https://github.com/agentic-os-org/ANOLISA/pull/10497)、
+  [#10651](https://github.com/agentic-os-org/ANOLISA/pull/10651))。
+- Markdown 列表项末尾的代码围栏随列表项结束，后续参数和返回值章节可以正常读取
+  ([#10709](https://github.com/agentic-os-org/ANOLISA/pull/10709))。
+- 条件块重复出现 `@else` 时保留原始 `SKILL.md`。命令适配会忽略正文中的指令引用和格式错误的指令标记
+  ([#10475](https://github.com/agentic-os-org/ANOLISA/pull/10475)、
+  [#10552](https://github.com/agentic-os-org/ANOLISA/pull/10552))。
+- 会话用量统计跳过目录等非普通日志文件，并使用 UTF-8 读取 JSON 配置和写入 JSON 报告
+  ([#10572](https://github.com/agentic-os-org/ANOLISA/pull/10572)、
+  [#10620](https://github.com/agentic-os-org/ANOLISA/pull/10620))。
+
+## [0.5.8] - 2026-11-20
+
+### 修复
+
+- 后台挂载等待 FUSE 就绪并返回启动错误。穷举匹配 `FuseError` 时需处理超时变体 `MountPending`
+  ([#9913](https://github.com/agentic-os-org/ANOLISA/pull/9913))。
+- 读取聊天日志时跳过以 `.jsonl` 结尾的目录
+  ([#10228](https://github.com/agentic-os-org/ANOLISA/pull/10228))。
+- 会话日志中的数字时间戳（含 `0`）按 UTC 日期归类，ISO 时间戳保留原日期
+  ([#10357](https://github.com/agentic-os-org/ANOLISA/pull/10357))。
+
+## [0.5.7] - 2026-11-11
+
+### 修复
+
+- managed stop 和孤儿进程清理保留与 `skillfs` 同名的无关进程
+  ([#9825](https://github.com/agentic-os-org/ANOLISA/pull/9825))。
+- 提升后的 Skill 目录立即可读并进入实时发现结果
+  ([#9820](https://github.com/agentic-os-org/ANOLISA/pull/9820))。
+- 正确解析和验证带结束井号的契约章节标题
+  ([#9826](https://github.com/agentic-os-org/ANOLISA/pull/9826))。
+- 命令适配保留 pip 专属安装、包装命令和跨行 shell 数据
+  ([#9821](https://github.com/agentic-os-org/ANOLISA/pull/9821)、
+  [#9824](https://github.com/agentic-os-org/ANOLISA/pull/9824)、
+  [#9823](https://github.com/agentic-os-org/ANOLISA/pull/9823))。
+- 用量统计脚本跳过非 UTF-8 日志记录，并在工作区不可用时统计仅指向 Skill 目录的引用
+  ([#9822](https://github.com/agentic-os-org/ANOLISA/pull/9822)、
+  [#9530](https://github.com/agentic-os-org/ANOLISA/pull/9530))。
+
+## [0.5.6] - 2026-11-06
+
+### 变更
+
+- RPM 拆分为 `skillfs-core` 和 `skillfs-skills`，由 `skillfs` 入口包统一安装。
+  CLI 迁至 `/usr/bin/skillfs`，内置 Skill 迁至
+  `/usr/share/anolisa/skills/skillfs-mount/`
+  ([#9222](https://github.com/agentic-os-org/ANOLISA/pull/9222))。
+- 组件发现契约改由 ANOLISA 持有。升级时一起更新已安装的 SkillFS RPM 子包；
+  已安装 ANOLISA 的机器及 raw 安装要求 ANOLISA 0.3.21 或更高版本
+  ([#9351](https://github.com/agentic-os-org/ANOLISA/pull/9351))。
+- `make install` 默认使用 ANOLISA 共享技能目录，独立布局使用 `AWPRJ=`
+  ([#9462](https://github.com/agentic-os-org/ANOLISA/pull/9462))。
+
+### 修复
+
+- managed stop 和孤儿清理在 PID 复用后保留无关进程；异常挂载表转义不再造成
+  目标路径误匹配 ([#9242](https://github.com/agentic-os-org/ANOLISA/pull/9242))。
+- 拒绝将文件、符号链接和特殊文件重命名到虚拟目录槽位，保留已支持的目录移动
+  ([#5375](https://github.com/agentic-os-org/ANOLISA/pull/5375))。
+- pip 用户安装命令保留原样，缺少 `which` 时仍可检测可用命令
+  ([#9300](https://github.com/agentic-os-org/ANOLISA/pull/9300)、
+  [#9276](https://github.com/agentic-os-org/ANOLISA/pull/9276))。
+- Skill 解析识别缩进和制表符分隔的章节标题；仅列出已启用技能且结果为空时，
+  输出空结果提示并省略空来源标题。
+- 会话日志用量区分名称前缀相同的 Skill，并识别紧邻 shell 操作符的路径
+  ([#8694](https://github.com/agentic-os-org/ANOLISA/pull/8694))。
+
 ## [0.5.5] - 未发布
 
 ### 变更

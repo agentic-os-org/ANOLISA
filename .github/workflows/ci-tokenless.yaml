@@ -1,0 +1,316 @@
+name: CI / tokenless tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-tokenless-rust:
+    name: Test tokenless (Rust & benchmarks)
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: &cache_environment >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    timeout-minutes: 20
+    env:
+      # Disable Fat LTO and codegen-units=1 in PR CI while preserving Cargo.toml
+      # release profiles for release/preview/prebuilt workflows.
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+
+      # The workspace MSRV, which RTK also requires.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.91.0'
+          components: 'rustfmt, clippy'
+
+      - name: Configure trusted compiler cache writes
+        if: &trusted_cache_write >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tokenless-cargo-registry-rust-v1-${{ hashFiles('src/tokenless/Cargo.lock', 'src/tokenless/benchmark/l1-compressor/Cargo.lock', 'src/tokenless/benchmark/l2-module/Cargo.lock') }}
+          restore-keys: |
+            tokenless-cargo-registry-rust-v1-
+            tokenless-cargo-registry-integration-v1-
+
+      # RTK is a path dependency of the workspace, so every cargo command below
+      # needs the pinned, patched checkout. The cache keeps its mtimes, which
+      # lets Cargo reuse the cached RTK build.
+      - name: Cache pinned RTK source
+        uses: actions/cache@v4
+        with:
+          path: src/tokenless/third_party/rtk
+          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
+
+      - name: Set up pinned RTK source
+        run: bash src/tokenless/packaging/build/setup-rtk.sh
+
+      - name: Check formatting
+        run: |
+          cd src/tokenless
+          cargo fmt --all -- --check
+
+      - name: Lint
+        run: |
+          cd src/tokenless
+          cargo clippy --workspace -- -D warnings
+
+      - name: Run tests
+        run: make -C src/tokenless test-tokenless
+
+      # The benchmark suite is split into two standalone workspaces (each with an
+      # empty [workspace] table in its Cargo.toml), so the --workspace commands
+      # above never touch them. Exercise both explicitly: fmt, clippy and the
+      # quality/adversarial tests, all with --locked so a stale Cargo.lock fails
+      # fast. Criterion benches stay a manual/periodic task.
+      - name: Check L1 benchmark suite formatting
+        run: |
+          cd src/tokenless/benchmark/l1-compressor
+          cargo fmt --all -- --check
+
+      - name: Lint L1 benchmark suite
+        run: |
+          cd src/tokenless/benchmark/l1-compressor
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test L1 benchmark suite
+        env:
+          # Deep-recursion adversarial tests overflow the default Linux
+          # thread stack; give test threads 16 MiB.
+          RUST_MIN_STACK: '16777216'
+        run: |
+          cd src/tokenless/benchmark/l1-compressor
+          cargo test --release --locked
+
+      - name: Check L2 benchmark suite formatting
+        run: |
+          cd src/tokenless/benchmark/l2-module
+          cargo fmt --all -- --check
+
+      - name: Lint L2 benchmark suite
+        run: |
+          cd src/tokenless/benchmark/l2-module
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test L2 benchmark suite
+        env:
+          # Deep-recursion adversarial tests overflow the default Linux
+          # thread stack; give test threads 16 MiB.
+          RUST_MIN_STACK: '16777216'
+        run: |
+          cd src/tokenless/benchmark/l2-module
+          cargo test --release --locked
+
+  test-tokenless-integration:
+    name: Test tokenless (hooks, adapters & npm)
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: *cache_environment
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.91.0'
+
+      - name: Configure trusted compiler cache writes
+        if: *trusted_cache_write
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tokenless-cargo-registry-integration-v1-${{ hashFiles('src/tokenless/Cargo.lock') }}
+          restore-keys: |
+            tokenless-cargo-registry-integration-v1-
+
+      - name: Cache pinned RTK source
+        uses: actions/cache@v4
+        with:
+          path: src/tokenless/third_party/rtk
+          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
+
+      - name: Set up pinned RTK source
+        run: bash src/tokenless/packaging/build/setup-rtk.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: extractions/setup-just@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: src/tokenless/adapters/tokenless/openclaw/package-lock.json
+
+      - name: Build debug CLI for integration tests
+        run: cargo build --locked --manifest-path src/tokenless/Cargo.toml -p tokenless-cli
+
+      - name: Run Python integration tests
+        run: make -C src/tokenless -j4 test-integration
+
+      - name: Test bundled RTK integration
+        run: make -C src/tokenless test-rtk-integration
+
+      # Adapter lifecycle tests (install / detect / uninstall for openclaw,
+      # dsh, qoder, opencode and qwenpaw) sit behind `make test-adapters`,
+      # which no CI job ever called: a broken adapter installer only showed
+      # up on a developer machine. They need node (the openclaw plugin build
+      # plus two `node --test` suites) and python3 (installer probes), both
+      # already set up above.
+      - name: Test adapter installers
+        run: make -C src/tokenless test-adapters
+
+      - name: npm packaging smoke test (native Linux)
+        run: |
+          set -euo pipefail
+          make -C src/tokenless npm-package
+          # Install root + platform tarballs into a scratch project and verify
+          # the binary and its embedded RTK actually run. The root install
+          # omits registry optional deps (unpublished during CI); the platform
+          # tarball installed in step 1 satisfies the platform lookup instead.
+          DIST="$GITHUB_WORKSPACE/src/tokenless/npm/dist"
+          SMOKE=$(mktemp -d)
+          cd "$SMOKE"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$DIST"/tokenless-linux-x64/*.tgz
+          npm install --no-audit --no-fund --omit=optional \
+            --install-strategy=nested "$DIST"/tokenless/*.tgz
+          ./node_modules/.bin/tokenless --version
+          ./node_modules/.bin/tokenless rtk --version
+          test ! -e ./node_modules/.bin/rtk
+          # Verify the bundled OpenClaw adapter was built and packaged
+          test -f ./node_modules/anolisa-tokenless/adapters/tokenless/openclaw/dist/index.js
+          # Verify adapter install scripts are executable
+          test -x ./node_modules/anolisa-tokenless/adapters/tokenless/openclaw/scripts/install.sh
+
+  test-tokenless-python:
+    name: Test tokenless (Python packages & L4)
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: *cache_environment
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      CARGO_PROFILE_PYTHON_RELEASE_LTO: 'false'
+      CARGO_PROFILE_PYTHON_RELEASE_CODEGEN_UNITS: '16'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.91.0'
+
+      - name: Configure trusted compiler cache writes
+        if: *trusted_cache_write
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - name: Cache Cargo registry downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: tokenless-cargo-registry-python-v1-${{ hashFiles('src/tokenless/Cargo.lock') }}
+          restore-keys: |
+            tokenless-cargo-registry-python-v1-
+            tokenless-cargo-registry-integration-v1-
+
+      - name: Cache pinned RTK source
+        uses: actions/cache@v4
+        with:
+          path: src/tokenless/third_party/rtk
+          key: tokenless-rtk-source-v1-${{ hashFiles('src/tokenless/packaging/build/setup-rtk.sh', 'src/tokenless/third_party/patches/*.patch') }}
+
+      - name: Set up pinned RTK source
+        run: bash src/tokenless/packaging/build/setup-rtk.sh
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          prune-cache: false
+          cache-dependency-glob: |
+            src/tokenless/python/tokenless/pyproject.toml
+            src/tokenless/python/agentscope/pyproject.toml.in
+            src/tokenless/tests/test-agentscope-integration.sh
+
+      - uses: extractions/setup-just@v2
+
+      - name: Test L4 benchmark offline regressions
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/l4-benchmark-venv"
+          uv pip install --python "$RUNNER_TEMP/l4-benchmark-venv/bin/python" pytest pydantic tiktoken
+          make -C src/tokenless test-benchmark-l4 L4_TEST_PYTHON="$RUNNER_TEMP/l4-benchmark-venv/bin/python"
+
+      - name: Test benchmark subset reports
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/report-benchmark-venv"
+          uv pip install --python "$RUNNER_TEMP/report-benchmark-venv/bin/python" pytest
+          make -C src/tokenless test-benchmark-reporting REPORT_TEST_PYTHON="$RUNNER_TEMP/report-benchmark-venv/bin/python"
+
+      - name: Build and test Tokenless Python packages
+        run: |
+          make -C src/tokenless \
+            test-python-runtime test-agentscope-integration
+
+      - name: Remove local wheels from UV dependency cache
+        run: uv cache clean anolisa-tokenless anolisa-tokenless-agentscope
+
+  test-tokenless:
+    name: Test tokenless
+    needs:
+      - test-tokenless-rust
+      - test-tokenless-integration
+      - test-tokenless-python
+    if: always()
+    runs-on: anolisa-k8s-general-ci-x64
+    timeout-minutes: 15
+    steps:
+      - name: Require all tokenless test jobs
+        env:
+          RUST_RESULT: ${{ needs.test-tokenless-rust.result }}
+          INTEGRATION_RESULT: ${{ needs.test-tokenless-integration.result }}
+          PYTHON_RESULT: ${{ needs.test-tokenless-python.result }}
+        run: |
+          test "$RUST_RESULT" = success
+          test "$INTEGRATION_RESULT" = success
+          test "$PYTHON_RESULT" = success

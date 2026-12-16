@@ -1,11 +1,15 @@
 //! AW Provider projection over public agent-sec-cli scans and Skill checks.
 
 mod config;
+pub mod daemon_client;
 pub mod health;
 pub mod pii;
 mod prompt;
+mod sandbox;
 mod scan;
+mod session;
 mod skill;
+mod startup;
 mod tool_pii;
 mod trace_context;
 
@@ -32,12 +36,82 @@ use self::config::{Config, Mode, UnmappedTool};
 ///
 /// # Errors
 /// Rejects malformed AW input and reports input/output or internal protocol errors.
+/// Explicit backend transport mechanism for supported sec-core scans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Transport {
+    /// Invoke `agent-sec-cli` per request (default backwards-compatible mode).
+    #[default]
+    Cli,
+    /// Connect directly to the sec-core daemon Unix domain socket without CLI spawning.
+    Daemon,
+}
+
 pub fn run(
     input: &mut impl Read,
     output: &mut impl Write,
     cli: &Path,
     socket: &Path,
     timeout: Duration,
+) -> Result<(), Error> {
+    run_inner(input, output, cli, socket, timeout, false, Transport::Cli)
+}
+
+/// Wait for an externally started backend on the first backend-dependent call.
+///
+/// Discovery and private configuration validation remain offline. Socket
+/// appearance is only a startup barrier: the CLI still authenticates its peer
+/// and performs the requested check. Waiting and scanning share the invocation
+/// budget; no daemon is started and no scan is retried.
+///
+/// # Errors
+/// Returns the same framing and protocol errors as [`run`]. Startup failure is
+/// a Provider error response, never a successful scan or a security decision.
+pub fn run_with_backend_wait(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cli: &Path,
+    socket: &Path,
+    timeout: Duration,
+) -> Result<(), Error> {
+    run_inner(input, output, cli, socket, timeout, true, Transport::Cli)
+}
+
+/// Processes one request using the explicitly selected backend [`Transport`].
+///
+/// Supported direct-daemon operations (`scan_code`, `scan_prompt`, `scan_user_input`)
+/// bypass CLI subprocess creation when [`Transport::Daemon`] is chosen, while keeping
+/// strict deadline and peer-authentication invariants with no automatic fallback.
+///
+/// # Errors
+/// Returns the same framing and protocol errors as [`run`].
+pub fn run_with_transport(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cli: &Path,
+    socket: &Path,
+    timeout: Duration,
+    wait_for_backend: bool,
+    transport: Transport,
+) -> Result<(), Error> {
+    run_inner(
+        input,
+        output,
+        cli,
+        socket,
+        timeout,
+        wait_for_backend,
+        transport,
+    )
+}
+
+fn run_inner(
+    input: &mut impl Read,
+    output: &mut impl Write,
+    cli: &Path,
+    socket: &Path,
+    timeout: Duration,
+    wait_for_backend: bool,
+    transport: Transport,
 ) -> Result<(), Error> {
     let started = Instant::now();
     let mut bytes = Vec::new();
@@ -50,14 +124,27 @@ pub fn run(
     let mut reply = json!({
         "api_version": VERSION, "request_id": value["request_id"], "status": "ok"
     });
-    match dispatch(&request, cli, socket, timeout, started) {
+    match dispatch(
+        &request,
+        cli,
+        socket,
+        timeout,
+        started,
+        wait_for_backend,
+        transport,
+    ) {
         Ok(fields) => reply.as_object_mut().ok_or(Error::Internal)?.extend(fields),
         Err(code) => {
             reply["status"] = json!("error");
             reply["error_code"] = json!(code);
         }
     }
-    let bytes = serde_json::to_vec(&reply).map_err(|_| Error::Internal)?;
+    let mut bytes = serde_json::to_vec(&reply).map_err(|_| Error::Internal)?;
+    // Count the entire reply, including JSON escaping and the trailing newline.
+    if bytes.len() >= MAX_MESSAGE_BYTES && reply["effects"][0]["type"] == "replace_result" {
+        reply["effects"][0]["text"] = json!(tool_pii::WITHHELD);
+        bytes = serde_json::to_vec(&reply).map_err(|_| Error::Internal)?;
+    }
     match protocol.check_response(&request, &bytes) {
         Ok(_) | Err(aw_provider::Error::ProviderFailure { .. }) => {}
         Err(error) => return Err(error.into()),
@@ -73,37 +160,98 @@ fn dispatch(
     socket: &Path,
     timeout: Duration,
     started: Instant,
+    wait_for_backend: bool,
+    transport: Transport,
 ) -> Result<serde_json::Map<String, Value>, &'static str> {
     let value = request.as_value();
     if value["method"] == "describe" {
+        let mut operations = vec![
+            json!({"name":"scan_code", "events":["tool.before"], "effects":["observe","block"]}),
+            json!({"name":"observe_tool", "events":["tool.after"], "effects":["observe"]}),
+            json!({"name":"scan_prompt", "events":["input.submit"], "effects":["observe","block"]}),
+            json!({"name":"scan_user_input", "events":["input.submit"], "effects":["observe","block"]}),
+            json!({"name":"scan_tool_input", "events":["tool.before"], "effects":["observe","block"]}),
+            json!({"name":"scan_tool_output", "events":["tool.after"], "effects":["observe","replace_result"]}),
+            json!({"name":"check_final_tool_output", "events":["security.violation"], "effects":["observe","block"]}),
+            json!({"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]}),
+        ];
+        if !matches!(transport, Transport::Daemon) || !cli.as_os_str().is_empty() {
+            operations.insert(
+                0,
+                json!({"name":"check_skill", "events":["tool.before","input.submit"], "effects":["observe","block"], "event_adapters":{"input.submit":["pi"]}}),
+            );
+        }
+        if !cli.as_os_str().is_empty() {
+            operations.push(json!({
+                "name":"sandbox_bash", "events":["tool.before"], "effects":["replace_input","block"]
+            }));
+        }
         return Ok(serde_json::Map::from_iter([(
             "operations".to_owned(),
-            json!([
-                {"name":"check_skill", "events":["tool.before"], "effects":["observe","block"]},
-                {"name":"scan_code", "events":["tool.before"], "effects":["observe","block"]},
-                {"name":"observe_tool", "events":["tool.after"], "effects":["observe"]},
-                {"name":"scan_prompt", "events":["input.submit"], "effects":["observe","block"]},
-                {"name":"scan_user_input", "events":["input.submit"], "effects":["observe","block"]},
-                {"name":"scan_tool_input", "events":["tool.before"], "effects":["observe","block"]},
-                {"name":"scan_tool_output", "events":["tool.after"], "effects":["observe","replace_result"]}
-            ]),
+            Value::Array(operations),
         )]));
     }
     let config = Config::parse(&value["config"])?;
+    if config.bash_sandbox.is_some() && cli.as_os_str().is_empty() {
+        return Err("cli_path_required");
+    }
     if value["method"] == "validate_config" {
         return Ok(serde_json::Map::new());
     }
-    let remaining = remaining_budget(value, timeout, started)?;
+    remaining_budget(value, timeout, started)?;
+    let backend_budget = || {
+        if wait_for_backend {
+            startup::wait(socket, remaining_budget(value, timeout, started)?)?;
+        }
+        remaining_budget(value, timeout, started)
+    };
     let event = &value["event"];
+    if value["operation"] == "sandbox_bash" && event["name"] == "tool.before" {
+        if !admitted(value, "replace_input") {
+            return Err("replacement_not_admitted");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+    }
     if matches!(
         value["operation"].as_str(),
-        Some("scan_tool_input" | "scan_tool_output")
+        Some("scan_tool_input" | "scan_tool_output" | "check_final_tool_output")
     ) {
-        let fields = tool_pii::invoke(value, &config, cli, socket, remaining)?;
+        if matches!(transport, Transport::Cli) && cli.as_os_str().is_empty() {
+            return Err("cli_path_required");
+        }
+        let fields = tool_pii::invoke(value, &config, transport, cli, socket, backend_budget)?;
         remaining_budget(value, timeout, started)?;
         return Ok(fields);
     }
     let (effect, reason) = match (value["operation"].as_str(), event["name"].as_str()) {
+        (Some("bind_session"), Some("session.start" | "session.end")) => {
+            let session = config.session.as_ref().ok_or("session_not_configured")?;
+            if !admitted(value, "observe") {
+                return Err("effect_not_admitted");
+            }
+            let reason = session::bind(
+                session,
+                event,
+                &value["identity"],
+                || remaining_budget(value, timeout, started),
+                |params| {
+                    daemon_client::call(
+                        socket,
+                        "session.bind",
+                        params,
+                        &trace_context::from_event(event),
+                        backend_budget()?,
+                    )?;
+                    Ok(())
+                },
+            )?;
+            // Session publication has its own deadline check at rename.
+            return Ok(effect_fields(value, "observe", reason));
+        }
         (Some("scan_prompt"), Some("input.submit")) => {
             let mode = config.prompt.as_ref().ok_or("prompt_not_configured")?.mode;
             if mode == Mode::Block && !admitted(value, "block") {
@@ -112,13 +260,11 @@ fn dispatch(
             let text = event["input"]["text"]
                 .as_str()
                 .ok_or("invalid_user_input")?;
-            let verdict = prompt::call(
-                cli,
-                socket,
-                text,
-                &trace_context::from_event(event),
-                remaining,
-            )?;
+            let trace = trace_context::from_event(event);
+            let verdict = match transport {
+                Transport::Cli => prompt::call(cli, socket, text, &trace, backend_budget)?,
+                Transport::Daemon => prompt::call_daemon(socket, text, &trace, backend_budget)?,
+            };
             match (mode, verdict) {
                 (Mode::Block, scan::Verdict::Risk) => ("block", "prompt_risk"),
                 (_, scan::Verdict::Risk) => ("observe", "prompt_risk"),
@@ -133,14 +279,24 @@ fn dispatch(
             let text = event["input"]["text"]
                 .as_str()
                 .ok_or("invalid_user_input")?;
-            let verdict = pii::call(
-                cli,
-                socket,
-                text,
-                pii::Source::UserInput,
-                &trace_context::from_event(event),
-                remaining,
-            )
+            let trace = trace_context::from_event(event);
+            let verdict = match transport {
+                Transport::Cli => pii::call(
+                    cli,
+                    socket,
+                    text,
+                    pii::Source::UserInput,
+                    &trace,
+                    backend_budget()?,
+                ),
+                Transport::Daemon => pii::call_daemon(
+                    socket,
+                    text,
+                    pii::Source::UserInput,
+                    &trace,
+                    backend_budget()?,
+                ),
+            }
             .map_err(|error| error.code())?;
             match (mode, verdict) {
                 (Mode::Block, pii::Verdict::Risk) => ("block", "pii_risk"),
@@ -149,18 +305,30 @@ fn dispatch(
             }
         }
         (Some("observe_tool"), Some("tool.after")) => ("observe", "tool_observed"),
-        (Some("check_skill"), Some("tool.before")) => {
+        (Some("check_skill"), Some("tool.before" | "input.submit")) => {
             if config.mode == Mode::Block && !admitted(value, "block") {
                 return Err("block_not_admitted");
             }
             if !config.skill {
                 return Err("skill_check_disabled");
             }
-            if event["tool"]["native_name"] != "Skill" {
-                return Err("skill_tool_unmapped");
+            if event["name"] == "tool.before" {
+                if event["tool"]["native_name"] != "Skill"
+                    && !(event["agent"]["adapter"] == "hermes"
+                        && event["tool"]["native_name"] == "skill_view")
+                {
+                    return Err("skill_tool_unmapped");
+                }
+            } else if event["agent"]["adapter"] != "pi" {
+                return Err("skill_source_unmapped");
             }
-            let reason = skill::call(cli, socket, event, remaining)?;
-            let effect = if config.mode == Mode::Block && reason != "skill_pass" {
+            if cli.as_os_str().is_empty() {
+                return Err("cli_path_required");
+            }
+            let reason = skill::call(cli, socket, event, backend_budget)?;
+            let effect = if config.mode == Mode::Block
+                && !matches!(reason, "skill_pass" | "skill_not_requested")
+            {
                 "block"
             } else {
                 "observe"
@@ -185,14 +353,23 @@ fn dispatch(
                         .and_then(Value::as_str)
                         .ok_or("invalid_tool_input")?;
                     let trace_context = trace_context::from_event(event);
-                    let verdict = scan::call(
-                        cli,
-                        socket,
-                        code,
-                        mapping.language,
-                        &trace_context,
-                        remaining,
-                    )?;
+                    let verdict = match transport {
+                        Transport::Cli => scan::call(
+                            cli,
+                            socket,
+                            code,
+                            mapping.language,
+                            &trace_context,
+                            backend_budget()?,
+                        )?,
+                        Transport::Daemon => scan::call_daemon(
+                            socket,
+                            code,
+                            mapping.language,
+                            &trace_context,
+                            backend_budget()?,
+                        )?,
+                    };
                     match (config.mode, verdict) {
                         (Mode::Block, scan::Verdict::Risk) => ("block", "code_risk"),
                         (_, scan::Verdict::Risk) => ("observe", "code_risk"),
@@ -207,13 +384,17 @@ fn dispatch(
     if !admitted(value, effect) {
         return Err("effect_not_admitted");
     }
-    Ok(serde_json::Map::from_iter([
+    Ok(effect_fields(value, effect, reason))
+}
+
+fn effect_fields(value: &Value, effect: &str, reason: &str) -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([
         ("input_digest".to_owned(), value["input_digest"].clone()),
         (
             "effects".to_owned(),
             json!([{"type":effect,"reason_code":reason}]),
         ),
-    ]))
+    ])
 }
 
 fn admitted(request: &Value, effect: &str) -> bool {

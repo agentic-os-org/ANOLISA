@@ -46,6 +46,7 @@ dev = [
     "maturin>=1.0,<2.0",
     "pytest>=7.0",
     "pytest-cov",
+    "pytest-xdist",
     "ruff>=0.11",
 ]
 
@@ -134,7 +135,7 @@ select = [
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["agent_sec_cli"]
+known-first-party = ["agent_sec_cli", "agent_sec_skill_score_runtime"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -147,14 +148,14 @@ ban-relative-imports = "all"
 "tests/**" = ["ANN", "S"]
 
 [tool.black]
-line-length = 100
+line-length = 88
 target-version = ["py311"]
 extend-exclude = "/backend-skill/templates/"
 
 [tool.isort]
 profile = "black"
 line_length = 80
-known_first_party = ["agent_sec_cli"]
+known_first_party = ["agent_sec_cli", "agent_sec_skill_score_runtime"]
 extend_skip_glob = ["dev-tools/backend-skill/templates/*"]
 
 [[tool.uv.index]]

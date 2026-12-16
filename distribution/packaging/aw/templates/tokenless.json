@@ -1,5 +1,13 @@
 {
   "format": 1,
+  "capabilities": {
+    "tokenless": {
+      "provider": "tokenless",
+      "select": {
+        "tool_output_compression": "best_effort"
+      }
+    }
+  },
   "packages": [],
   "constraints": [
     {
@@ -9,7 +17,7 @@
   ],
   "providers": {
     "tokenless": {
-      "protocol": "aw-provider/v1alpha1",
+      "protocol": "aw-provider/v1alpha2",
       "transport": {
         "type": "stdio",
         "location": "agent",
@@ -18,11 +26,7 @@
           "--cli",
           "${TOKENLESS_CLI}",
           "--data-dir",
-          "${STATE}/tokenless",
-          "--rtk",
-          "${RTK_BINARY}",
-          "--rtk-sha256",
-          "${RTK_SHA256}"
+          "${STATE}/tokenless"
         ]
       },
       "timeout_ms": 2000,
@@ -55,6 +59,25 @@
       "steps": [
         {
           "id": "rewrite-command",
+          "match": {
+            "tools": [
+              "native:qoder:Bash"
+            ]
+          },
+          "provider": "tokenless",
+          "operation": "pre_tool",
+          "effects": [
+            "replace_input"
+          ],
+          "on_error": "block"
+        },
+        {
+          "id": "retry-command-openclaw",
+          "match": {
+            "tools": [
+              "native:openclaw:exec"
+            ]
+          },
           "provider": "tokenless",
           "operation": "pre_tool",
           "effects": [

@@ -137,7 +137,12 @@ pub async fn get_preferences(
         "source": resolved.as_str(),
         "preferences": prefs,
     });
-    cache_put(cache_key, body.clone());
+    // Only cache `llm=true` responses when the LLM layer actually succeeded;
+    // otherwise a transient LLM error or pre-setup probe pins `llm_enabled: false`
+    // for the full 10-minute TTL.
+    if !llm_requested || llm_enabled {
+        cache_put(cache_key, body.clone());
+    }
     HttpResponse::Ok().json(body)
 }
 
@@ -157,7 +162,7 @@ async fn llm_findings(
     let turns = llm_input_turns(rows.iter());
     analyze_user_turns(&client, &turns)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("{e:#}"))
 }
 
 /// GET /api/preferences/export?window_days=7&source=auto

@@ -7,6 +7,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.17] - 2026-11-26
+
+### Fixed
+
+- OpenClaw discovery and plugin reloads keep memory tools, automatic recall, and automatic capture working while the host can still call the active plugin instance (#9439).
+- OpenClaw automatic recall can match names containing supplementary Han characters such as 𠮷野家. The `anolisa_memory_search` tool also reports an empty search as “no matching memories found” (#10515, #10464).
+- Changes to automatic capture and consolidation consent take effect on the next check. An existing consent file that is empty, unreadable, or invalid blocks automatic writes. Updating one scope in an empty or invalid file keeps the other scope denied (#9557).
+- `memory_sessions` reads tool-call counts from the call-count wording in session summaries, so a duration such as 15 minutes no longer appears as 15 calls (#3720).
+- Task tools use the task filename as the ID, so listed tasks can be resumed, updated, or closed even when the stored ID is inconsistent. Files with invalid task filenames are skipped. Task progress values above 100 are capped at 100% when saved or read (#9558, #9411).
+- Full index rescans retain existing search entries for temporarily unreadable files and still remove entries for deleted files (#9409).
+- `mem_snapshot` reports gzip finalization failures before publishing a snapshot and attempts to remove the incomplete archive (#6929).
+
+## [0.2.16] - 2026-11-13
+
+### Fixed
+
+- `mem_snapshot_restore` preserves a separate pre-restore tree for every successful restore, including repeated restores of the same snapshot within one second. Existing recovery directories are never overwritten, and legacy rollback leftovers no longer block new restores. Failed trash creation or moves retain old data in that attempt's rollback directory and report its path; failure to reserve a rollback directory stops restoration before moving live files. Snapshot archives, MCP arguments and successful responses are unchanged. Retained trash and rollback data require manual cleanup; keep these directories intact when downgrading (#10007).
+
+## [0.2.15] - 2026-11-12
+
+### Fixed
+
+- `mem_import` validates memory and task paths before an overwrite clears existing Markdown files, and saves a private, synced AMA backup whose path is returned as `Backup:`. Unsafe paths skip the whole-store clear, while valid entries still import and may replace matching paths; backup failures stop the operation before clearing. Dry runs validate without writing or creating backups. Pause other writers during overwrite and retain space for backups, which require manual removal; later write failures can still leave a partial import (#9929).
+- `mem_snapshot_restore` and mount-open snapshot reclamation now share a per-mount lock across processes, preventing competing restores or cleanup from changing an active restore's staging files. A busy lock makes restore fail with a retryable error and makes reclamation skip that sweep. Restart all `serve` processes sharing a mount after upgrading; do not delete `.anolisa/.restore.lock` while any process uses the mount. Other file writers are not coordinated by this lock (#9898).
+- Snapshot reclamation validates aged archives even when their sidecars parse, discards invalid archives, and retains backups with opening or filesystem read errors for a later retry. Valid metadata and archive-named directories remain intact; `mem_snapshot_list` hides missing or non-regular archives without scanning their contents. Mount opening now reads every eligible paired archive in full, increasing startup I/O. Disable `[memory.snapshot_reclaim].enabled` to stop future cleanup; rollback cannot recover already discarded archives (#9911).
+- Failed startup and incremental index writes now retry automatically with delays increasing from 1 to 64 seconds, without another file change or a server restart. While recovery is pending, `memory_search` reports an incomplete index instead of successful empty or partial results; file tools, including `mem_grep`, remain available (#9928).
+- `mem_grep` continues searching after invalid UTF-8 lines and preserves the original line numbers of later matches, instead of silently dropping the remainder of the file (#9904).
+- `mem_list` warns only when an additional matching entry is omitted, so a complete listing of exactly 5000 entries no longer reports truncation; the 5000-entry cap remains (#9905).
+
+## [0.2.14] - 2026-11-08
+
+### Changed
+
+- **Breaking for source installations:** `make install` now defaults to `AWPRJ=anolisa`, placing the adapter in the shared ANOLISA namespace while preserving unrelated files in that adapter tree. To keep managing an existing independent installation, pass `AWPRJ=` explicitly; to migrate, first run `make uninstall AWPRJ=` with the original profile and path overrides. This source-install change leaves runtime configuration paths and RPM/raw payload layouts unchanged (#9462).
+- Raw archives no longer claim ANOLISA's distribution-owned discovery contract, avoiding installation collisions with its pre-staged registry. Raw installation requires ANOLISA 0.3.21 or later (#9351).
+
+### Added
+
+- Reclaim abandoned snapshot files and restore staging directories when opening a memory mount, with a default age threshold of 24 hours. Corrupt snapshot sidecars are repaired only after validating the archive; invalid archives are discarded and healthy pairs are retained. Configure `[memory.snapshot_reclaim]` to disable cleanup or change `min_artifact_age_secs`; values below 60 seconds fail startup in TOML and are ignored with a warning through the environment override. Across processes, protection of active operations relies on this age threshold, so keep it longer than snapshot creation or restoration can take (#9219).
+
+### Fixed
+
+- Concurrent memory clients now serialize index schema upgrades, preventing duplicate migrations from disabling an otherwise usable search index. This does not repair an already damaged index (#9302).
+- Failed `mem_snapshot` calls clean up incomplete archives and archives created by that call without a completed sidecar, preventing repeated failures from silently consuming disk. Cleanup failures are logged (#9145).
+- Consolidation preserves quoted paths and date words beside path separators instead of rewriting filenames containing terms such as `today` or `昨天`; ordinary date phrases in prose still normalize (#7935).
+- `mem_grep` clips oversized lines at a complete UTF-8 character boundary, preventing long Chinese text and other multibyte input from crashing the worker. The existing line-length limit remains (#9408).
+- Starting the index watcher no longer duplicates the mount's root descriptor, avoiding the panic previously caused by that duplication under file-descriptor exhaustion (#3523).
+- OpenClaw plugin removal delegates configuration and managed-file changes to OpenClaw, preserving included and custom configuration files. A missing host CLI or leftover plugin paths now produces an error; an already-unregistered plugin succeeds only when both known plugin paths are absent (#9271).
+
 ## [0.2.13] - Unreleased
 
 ### Changed

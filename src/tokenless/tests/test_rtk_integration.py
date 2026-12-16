@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Tokenless patches through the built RTK executable."""
+"""Verify Tokenless patches through the RTK embedded in tokenless (`tokenless rtk`)."""
 
 from __future__ import annotations
 
@@ -17,9 +17,6 @@ from unittest.mock import patch
 from test_hermes_lifecycle import _load_plugin
 
 ROOT = Path(__file__).resolve().parents[1]
-RTK = Path(
-    os.environ.get("TOKENLESS_TEST_RTK_BINARY", ROOT / "third_party/rtk/target/release/rtk")
-).resolve()
 TOKENLESS = Path(
     os.environ.get("TOKENLESS_TEST_TOKENLESS_BINARY", ROOT / "target/debug/tokenless")
 ).resolve()
@@ -48,7 +45,7 @@ class RtkIntegrationTest(unittest.TestCase):
 
     def run_rtk(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(RTK), *args],
+            [str(TOKENLESS), "rtk", *args],
             cwd=self.root,
             env=self.env,
             capture_output=True,
@@ -79,9 +76,13 @@ class RtkIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)["result"]
 
+    def install_standalone_rtk(self) -> None:
+        """Puts an `rtk` on PATH for commands that call RTK themselves."""
+        shim = self.bin_dir / "rtk"
+        shim.write_text(f'#!/bin/sh\nexec {shlex.quote(str(TOKENLESS))} rtk "$@"\n')
+        shim.chmod(0o755)
+
     def rewrite_command(self, command: str, tracked: bool = True) -> str:
-        if not (self.bin_dir / "rtk").exists():
-            (self.bin_dir / "rtk").symlink_to(RTK)
         rewritten = self.protocol("pre_tool", {
             "tool_name": "Bash", "arguments": {"command": command}, "command_field": "command",
             "capabilities": {"replace_arguments": True, "block_and_suggest": False},
@@ -146,6 +147,8 @@ class RtkIntegrationTest(unittest.TestCase):
 
         # Counterfactual: the pinned RTK rewrites this spelling of head, and
         # smart_truncate in --max-lines loses bodies inside the requested window.
+        # `rtk rewrite` prints bare `rtk` commands.
+        self.install_standalone_rtk()
         rewritten = self.run_rtk("rewrite", "head -40 source.py")
         self.assertEqual(rewritten.returncode, 3, rewritten.stderr)
         self.assertIn("--max-lines 40", rewritten.stdout)
@@ -174,6 +177,7 @@ class RtkIntegrationTest(unittest.TestCase):
         content = json.dumps([{"name": f"item-{index}", "value": index} for index in range(30)], indent=2)
         (self.root / "filtered.js").write_text("// stripped by RTK\n" + content)
         (self.root / "empty.txt").write_text("")
+        self.install_standalone_rtk()
         old_command = self.rewrite_command("cat clean.txt")
         self.execute(old_command)
         command = self.rewrite_command("rtk read -l minimal filtered.js && cat empty.txt", tracked=False)
@@ -190,6 +194,7 @@ class RtkIntegrationTest(unittest.TestCase):
         content = json.dumps([{"name": f"item-{index}", "value": index} for index in range(30)], indent=2)
         (self.root / "filtered.js").write_text("// stripped by RTK\n" + content)
         (self.root / "empty.txt").write_text("")
+        self.install_standalone_rtk()
         for retry in ["cat filtered.js", "rtk read -l minimal filtered.js && cat empty.txt"]:
             with self.subTest(retry=retry):
                 self.execute_rewrite("cat clean.txt")
@@ -222,7 +227,6 @@ class RtkIntegrationTest(unittest.TestCase):
 
     def test_hermes_recognizes_real_tracked_wrappers(self) -> None:
         plugin = _load_plugin(str(ROOT / "adapters/tokenless/hermes/__init__.py"), "hermes_real_rtk")
-        (self.bin_dir / "rtk").symlink_to(RTK)
         self.env["TOKENLESS_HTML_EXTRACTION_ENABLED"] = "1"
         html = "<html><body><main>" + "<p>Editable source markup.</p>" * 100 + "</main></body></html>"
         data = json.dumps([{"name": f"item-{index}", "value": index} for index in range(30)], indent=2)
@@ -237,7 +241,8 @@ class RtkIntegrationTest(unittest.TestCase):
 
         with patch.object(plugin, "_resolve_binary", return_value=str(TOKENLESS)), \
              patch.object(plugin, "run_compress", side_effect=run_core), \
-             patch.object(plugin, "tokenless_retrieve_command_available", return_value=True):
+             patch.object(plugin, "tokenless_retrieve_command_available", return_value=True), \
+             patch.dict(os.environ, {"TOKENLESS_HERMES_PRETOOL_RTK": "1"}):
             for filename, source, expected, suffix in [
                 ("page.html", html, html, ""),
                 ("filtered.js", "// stripped by RTK\n" + data, data, " -l minimal"),
@@ -346,13 +351,21 @@ class RtkIntegrationTest(unittest.TestCase):
         self.assertEqual(result["disposition"], "passthrough")
         self.assertEqual(result["output"], output)
 
+    def test_rewritten_commands_run_without_a_standalone_rtk(self) -> None:
+        stray = self.bin_dir / "rtk"
+        stray.write_text("#!/bin/sh\necho stray rtk >&2\nexit 97\n")
+        stray.chmod(0o755)
+        (self.root / "clean.txt").write_text("embedded output")
+        command = self.rewrite_command("cat clean.txt")
+        self.assertIn(f"{TOKENLESS} rtk ", command)
+        self.assertEqual(self.execute(command), "embedded output")
+
     def test_rewrite_returns_command_without_executing_it(self) -> None:
         result = self.run_rtk("rewrite", "git status")
         self.assertIn(result.returncode, (0, 3), result.stderr)
         self.assertEqual(result.stdout.strip(), "rtk git status")
 
     def test_native_find_hooks_keep_paths_when_pinned_rtk_would_rewrite(self) -> None:
-        (self.bin_dir / "rtk").symlink_to(RTK)
         (self.bin_dir / "tokenless").symlink_to(TOKENLESS)
         self.env["TOKENLESS_AGENT_ID"] = "qwenwork"
         self.env["HOME"] = str(self.root / "home")
@@ -399,6 +412,38 @@ class RtkIntegrationTest(unittest.TestCase):
                 self.assertEqual(counterfactual.returncode, 3, counterfactual.stderr)
                 self.assertIn("rtk find", counterfactual.stdout)
                 self.assertEqual(pre_tool(command, f"native-{index}"), {})
+
+        # Counterfactual across post_tool_replacement capabilities: H3 hosts that cannot
+        # replace PostTool output report `post_tool_replacement: "none"`, restoring RTK
+        # rewriting on `find`, while capable hosts (`qwenwork`) keep `find` native.
+        codex_rewrite = ROOT / "adapters/tokenless/codex/scripts/rewrite-hook"
+        find_cmd = f"find {quoted} -type f"
+        for agent_id in ("codex", "qwencode"):
+            with self.subTest(non_replacing_agent=agent_id):
+                h3_env = {**self.env, "TOKENLESS_AGENT_ID": agent_id}
+                h3_proc = subprocess.run(
+                    [sys.executable, str(hooks / "rewrite_hook.py")],
+                    input=json.dumps({
+                        "session_id": "h3-session", "tool_use_id": f"h3-{agent_id}",
+                        "tool_name": "Bash", "tool_input": {"command": find_cmd},
+                    }),
+                    env=h3_env, cwd=self.root, capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(h3_proc.returncode, 0, h3_proc.stderr)
+                rewritten = json.loads(h3_proc.stdout)
+                self.assertIn("rtk find", rewritten["hookSpecificOutput"]["updatedInput"]["command"])
+
+        codex_standalone = subprocess.run(
+            [sys.executable, str(codex_rewrite)],
+            input=json.dumps({
+                "session_id": "h3-standalone", "tool_use_id": "h3-codex-script",
+                "tool_name": "Bash", "tool_input": {"command": find_cmd},
+            }),
+            env={**self.env, "TOKENLESS_AGENT_ID": "codex"},
+            cwd=self.root, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(codex_standalone.returncode, 0, codex_standalone.stderr)
+        self.assertIn("rtk find", json.loads(codex_standalone.stdout)["hookSpecificOutput"]["updatedInput"]["command"])
 
         for index, prefix in enumerate(("timeout 30", "nice -n 10", "nohup", "command \\\n")):
             command = f"{prefix} find {quoted} -type f"
@@ -509,6 +554,32 @@ class RtkIntegrationTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][:3], ("rtk-integration", "session-49", "tool-49"))
         self.assertGreater(rows[0][3], rows[0][4])
+
+    def test_stats_flag_trims_overrides_and_falls_back_on_blank(self) -> None:
+        self.fake_pytest(
+            "=== test session starts ===\ncollected 100 items\n"
+            + "tests/test_sample.py . [ 50%]\n" * 100
+            + "=== 100 passed in 0.10s ===\n"
+        )
+        del self.env["TOKENLESS_STATS_ENABLED"]
+        result = self.run_rtk("pytest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fallback_records_stats = Path(self.env["TOKENLESS_STATS_DB"]).is_file()
+
+        for index, (value, records_stats) in enumerate((
+            ("  YeS\t", True),
+            ("  FaLsE ", False),
+            ("", fallback_records_stats),
+            (" \t\n", fallback_records_stats),
+        )):
+            with self.subTest(value=value):
+                database = self.root / f"tokenless/stats-{index}.db"
+                self.env["TOKENLESS_STATS_DB"] = str(database)
+                self.env["TOKENLESS_STATS_ENABLED"] = value
+                result = self.run_rtk("pytest")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("100 passed", result.stdout)
+                self.assertEqual(database.is_file(), records_stats)
 
 
 if __name__ == "__main__":

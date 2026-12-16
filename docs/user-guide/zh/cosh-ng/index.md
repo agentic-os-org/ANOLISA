@@ -108,7 +108,7 @@ Enhanced Assisted 中的常用起始命令如下。
 /session list
 ```
 
-`/auth` 用于选择或更新模型提供商认证，`/help` 查看斜杠命令，`/status` 查看运行时和会话状态，`/mode approval recommend` 在每次 Agent 工具调用前请求确认，`/session list` 列出当前工作区可恢复的会话。
+`/auth` 用于选择或更新模型提供商认证，`/help` 查看斜杠命令，`/status` 查看运行时和会话状态，`/mode approval recommend` 让 Agent 只解释和建议（默认不自动执行有副作用的工具，只读检查仍可能运行，详见[工具审批](shell/approval.md)），`/session list` 列出当前工作区可恢复的会话。
 
 使用 `/session list --all` 可同时列出其他工作区创建的会话；恢复会话时，请先进入创建它的工作区。
 
@@ -132,7 +132,7 @@ Enhanced Assisted 中的常用起始命令如下。
 | 选择模型并完成认证 | [模型提供商](core/providers.md) |
 | 接入其他服务提供的工具 | [接入 MCP 服务](mcp.md) |
 | 自动处理软件包、服务、快照或审计工作 | [结构化 OS CLI](cli/overview.md) |
-| 集成其他前端 | [无界面模式](core/headless-mode.md) |
+| 脚本自动化或集成其他前端 | [无界面模式](core/headless-mode.md) |
 
 ## 从这里开始
 
@@ -460,5 +460,5 @@ development integration，但保留持久 Task state，供后续 setup 复用。
   multi-user role 或 public listener。这些 route 只有通过启动准入后才可访问。
 - [结构化 OS CLI](cli/overview.md)：命令域和安全的自动化方式。
 - [输出格式](output-format.md)：`CoshResponse<T>` 成功和失败响应封装。
-- [无界面模式](core/headless-mode.md)：供其他前端使用的 JSONL 集成。
+- [无界面模式](core/headless-mode.md)：脚本使用单次任务，前端使用 JSONL 协议。
 - [Agent 工具](core/tools.md)：工具边界和审批行为。

@@ -46,12 +46,14 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version; V2 currently reports `2.1.1` |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.1`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
 from `scanned_bytes`. A `partial` result may still be `pass`: verdict only aggregates observed
-findings. Check coverage before treating evidence as complete.
+findings. Check coverage before treating evidence as complete. `--format text` prints
+`Truncated: true` when input was shortened and `Coverage: <status> (<reasons>)` when coverage is
+not complete, so the human-readable output is distinguishable from a complete scan.
 
 
 V2 bounds retained finding details while matching and builds redacted text incrementally.
@@ -84,7 +86,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.1.1` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.1` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -107,6 +109,30 @@ with these intentional changes from V1:
 Version 2.1.1 corrects fixture-word boundaries in confidence scoring, as described under
 [Built-in detection](#built-in-detection).
 
+Version 2.1.2 recognizes supported API keys, email addresses, Chinese IDs, Alibaba Cloud
+access key IDs and `Bearer` labels directly beside Han, kana or Hangul prose. For example,
+`中文sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ中文` detects the complete key
+and leaves the surrounding Chinese text outside its span. Trailing `_`, `-` and `=` remain
+part of an API key before such prose. Other Unicode letters retain the existing continuation
+checks: the scanner does not extract `lise@company.cn` from `élise@company.cn`, and an ASCII
+period followed by another domain label, including `alice@company.cn.中国`, remains rejected.
+Generic secret-field values still support Unicode and are not trimmed at CJK characters.
+
+Version 2.2.0 identifies Alibaba Cloud credentials using the documented variable names in
+`KEY=value` and `export KEY=value` text. Matching is case-sensitive and supports paired quotes
+around the value. AccessKey IDs produce `warn` findings. Secrets and tokens produce `deny`
+findings with a fully masked value. Alibaba attribution requires an approved variable name.
+An unlabeled value with an `LTAI` prefix no longer produces an Alibaba AccessKey ID finding.
+This change applies to V2; the retained Python V1 detector is unchanged.
+
+Version 2.2.1 applies the approved card-recognition contract adjustment to both V1
+and V2. Complete expressions are validated first as before. When the complete
+expression fails validation, the detector validates each whitespace-delimited
+fragment independently after trimming trailing spaces/hyphens and emits a finding
+only for fragments that pass the supported format, network prefix/length and Luhn
+checks. Hyphen-connected and other malformed fragments remain rejected, and spans,
+confidence and redaction format are unchanged.
+
 The retained V1 corpus checks unchanged behavior; separate positive, negative and resource-limit
 cases define V2 changes. These checks cover the supported formats, not a guarantee of zero errors
 on arbitrary data. Short/unlabeled secrets, formats outside the 11 types, and contextual ambiguity
@@ -115,7 +141,8 @@ still need application-specific rules and representative examples.
 ### Supported card-number formats
 
 Version 2.0.1 and the retained Python detector require a complete numeric format,
-a supported network prefix paired with its allowed length, then Luhn. Prefixes and
+a supported network prefix paired with its allowed length, then Luhn; version 2.2.1
+adds independent validation of whitespace-delimited fragments. Prefixes and
 lengths follow [these pinned card-type definitions](https://github.com/braintree/credit-card-type/blob/c50db7708ce3945a1cf00aca4220ee2356d2a580/src/lib/card-types.ts):
 
 | Network | Supported digit counts |
@@ -135,12 +162,24 @@ Repeated/mixed separators and unconventional splitting are rejected. Existing Un
 decimal normalization and character spans are retained. Every network requires Luhn;
 all-zero values fail the network-prefix check.
 
-The detector validates the entire run of digits, spaces and hyphens. It never retries
-inside an invalid run: `1-4111111111111111` is rejected, while
+The detector first validates the entire run of digits, spaces and hyphens. If that
+fails, it validates each whitespace-delimited fragment in the same run independently
+and masks only fragments that pass the same structure and checksum rules. This keeps
+valid card numbers detectable beside phone numbers or other numeric identifiers:
+`4111111111111111 13812345678` masks the card and phone, and
+`4111-1111-1111-1111 13812345678` masks the card. It never retries inside a fragment:
+`1-4111111111111111`, `4111111111111111-13812345678` and other hyphen-connected or
+malformed fragments remain rejected as card findings, while
 `card-4111111111111111` and `/cards/4111111111111111/` remain detectable. Trailing
-spaces/hyphens without a following digit stay outside the finding. Commas and newlines
-separate expressions; two card numbers joined only by spaces form one rejected run.
-The same rule removes version/timestamp path false positives without exempting paths.
+spaces/hyphens without a following digit stay outside the finding, including per
+fragment: `4111111111111111- 13812345678` masks the card and keeps the hyphen, and
+`4111111111111111  4000000000000002-` masks both cards; standalone
+`4111111111111111-` becomes `[REDACTED_CARD:1111]-`. Commas and newlines
+separate expressions; two card numbers joined only by spaces validate as independent
+fragments and are both masked. A space-grouped card must form the complete expression;
+it is not reassembled from fragments when joined to another whitespace-separated
+number. The same rule removes version/timestamp path false positives without
+exempting paths.
 
 This is a deliberately bounded format/network set, not an issued-card lookup. Formats
 outside it can be missed, and unrelated numeric identifiers can still satisfy every
@@ -198,7 +237,8 @@ adjustment.
 |----------|-------|------------------|
 | Personal data | `email`, `phone_cn`, `credit_card`, `cn_id` | `warn` |
 | Credentials | `private_key`, `bearer_token`, `api_key`, `jwt` | `deny` |
-| Alibaba Cloud credentials | `aliyun_access_key_id`, `aliyun_access_key_secret` | `deny` |
+| Alibaba Cloud AccessKey ID | `aliyun_access_key_id` | `warn` |
+| Alibaba Cloud AccessKey secret | `aliyun_access_key_secret` | `deny` |
 | Secret fields | `generic_secret_field` | `deny` |
 
 Credit card, Chinese ID, and JWT candidates are validated before becoming findings. Surrounding
@@ -215,7 +255,9 @@ is followed by end of input, whitespace, or a supported sentence/closing delimit
 `alice@company.co.uk.` produces a finding for `alice@company.co.uk`; the period remains outside
 both the finding span and the redaction replacement. Invalid domain suffixes such as `.123`, `.c`,
 `.-bad`, `._bad`, and `..evil` are rejected without reporting a shorter address. Reserved domains
-and remote identities retain their existing low-confidence handling.
+and remote identities retain their existing low-confidence handling. A remote-identity URI prefix
+(`git+ssh`, `ssh`, `sftp`, `scp` or `rsync` scheme) must end immediately before the address;
+a space or a line break between the URI and the address keeps the finding at normal confidence.
 
 ## Verdicts and redaction
 

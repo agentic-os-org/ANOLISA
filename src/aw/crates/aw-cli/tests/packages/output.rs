@@ -63,7 +63,7 @@ fn offline_edits_report_changed_and_noop_without_echoing_definitions() {
     report(f.install().arg("--json"), 0, "install");
     report(f.init().arg("--json"), 0, "config init");
     fs::write(f.root.join("provider.json"), serde_json::to_vec(&json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio", "location":"agent", "argv":["/unexecuted/private-api-key"]},
         "timeout_ms":1000, "max_output_bytes":4096, "config":{"token":"private-api-key"}
     })).unwrap()).unwrap();
@@ -177,15 +177,6 @@ fn json_remains_local_and_syntax_errors_do_not_emit_result_objects() {
             "install", "--prefix", "/missing", "--bundle", "/missing", "--json", "--json",
         ],
         vec![
-            "install",
-            "--config",
-            "missing.yaml",
-            "--agent",
-            "qoder",
-            "--json",
-        ],
-        vec![
-            "agent",
             "connect",
             "--config",
             "missing.yaml",

@@ -20,9 +20,7 @@
 //!     structure to make the daemon's `std::fs::*(physical)` fail with
 //!     `ENAMETOOLONG` while leaving the mount-side path short enough that
 //!     the userspace caller can still reach the FUSE callback. The seed
-//!     uses a custom mount fixture so the source prefix is longer than the
-//!     mountpoint prefix, which is the only configuration where the
-//!     daemon-side ENAMETOOLONG path is reachable through the kernel.
+//!     uses a longer source prefix or walks the mount via directory fds.
 
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -164,9 +162,8 @@ fn openat_family_handles_paths_over_path_max() {
 
 // ─────────────────────────────────────────────────────────────────────────────
 // FUSE end-to-end: a mount where the source prefix is longer than the
-// mountpoint prefix. This is the only configuration where the daemon side
-// hits ENAMETOOLONG on the physical path before the kernel rejects the
-// caller's mount-side path string.
+// mountpoint prefix. This lets tests address an overlong source leaf with
+// a single pathname on the mount side.
 // ─────────────────────────────────────────────────────────────────────────────
 
 struct LongSourceMount {
@@ -175,6 +172,7 @@ struct LongSourceMount {
     source: PathBuf,
     mount: PathBuf,
     handle: Option<MountHandle>,
+    _mount_guard: parking_lot::MutexGuard<'static, ()>,
 }
 
 impl LongSourceMount {
@@ -182,6 +180,10 @@ impl LongSourceMount {
         if !common::fuse_available() {
             return None;
         }
+        // Concurrent libfuse mounts in one process can cross their fusermount
+        // communication fds. Hold the lock through unmount and fixture cleanup.
+        static MOUNT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let mount_guard = MOUNT_LOCK.lock();
         let source_root = tempfile::tempdir().expect("source tempdir");
         let mount_root = tempfile::tempdir().expect("mount tempdir");
 
@@ -230,6 +232,7 @@ impl LongSourceMount {
             source: padded_source,
             mount: mount_path,
             handle: Some(handle),
+            _mount_guard: mount_guard,
         })
     }
 
@@ -617,4 +620,123 @@ fn fuse_nofollow_setattr_via_openat_fallback_at_max_path() {
             "the symlink target's group must be untouched"
         );
     }
+}
+
+#[test]
+fn fuse_chmod_via_openat_fallback_at_max_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    skip_if_no_fuse!();
+    let fx = LongSourceMount::new().expect("mount long-source fixture");
+    let source_sandbox = fx.source_sandbox();
+    let (source_parent, leaf) = seed_dirs_to_overflow(&source_sandbox, PATH_MAX_LINUX + 30);
+    let source_parent_fd = open_dir_for_at(&source_parent).expect("open source parent");
+    let mount_parent = fx.mount_sandbox().join(
+        source_parent
+            .strip_prefix(&source_sandbox)
+            .expect("relative parent"),
+    );
+
+    // Seed through the backing directory fd so setup is independent of mounted chmod.
+    let seed_parent = PathBuf::from(format!("/proc/self/fd/{}", source_parent_fd.as_raw_fd()));
+    for (suffix, initial, requested) in [("file", 0o644, 0o600), ("dir", 0o755, 0o700)] {
+        let leaf = format!("{leaf}{suffix}");
+        let mount_leaf = mount_parent.join(&leaf);
+        assert!(source_parent.join(&leaf).as_os_str().len() >= PATH_MAX_LINUX);
+        assert!(mount_leaf.as_os_str().len() < PATH_MAX_LINUX);
+
+        let seed = seed_parent.join(&leaf);
+        if suffix == "file" {
+            std::fs::File::create(&seed).expect("seed backing file");
+        } else {
+            std::fs::create_dir(&seed).expect("seed backing directory");
+        }
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(initial))
+            .expect("set initial mode independently of umask");
+        std::fs::set_permissions(&mount_leaf, std::fs::Permissions::from_mode(requested))
+            .expect("chmod through mount");
+
+        let st = fstatat_local(&source_parent_fd, &leaf, false).expect("stat backing leaf");
+        assert_eq!(st.st_mode & 0o777, requested);
+    }
+}
+
+#[test]
+fn fuse_mutations_with_parent_beyond_path_max() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    skip_if_no_fuse!();
+    let fx = LongSourceMount::new().expect("mount long-source fixture");
+    let component = long_segment(b'd', 200);
+    let mut source_dir = open_dir_for_at(&fx.source_sandbox()).expect("open backing sandbox");
+    let mut mount_dir = open_dir_for_at(&fx.mount_sandbox()).expect("open mounted sandbox");
+    let fd_path = |dir: &std::fs::File| PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+
+    let levels = 22;
+    assert!(levels * (component.len() + 1) > PATH_MAX_LINUX);
+    for _ in 0..levels {
+        let next_source = fd_path(&source_dir).join(&component);
+        std::fs::create_dir(&next_source).expect("seed backing ancestor");
+        source_dir = open_dir_for_at(&next_source).expect("open backing ancestor");
+        mount_dir =
+            open_dir_for_at(&fd_path(&mount_dir).join(&component)).expect("open mounted ancestor");
+    }
+
+    let file = fd_path(&source_dir).join("file");
+    let dir = fd_path(&source_dir).join("dir");
+    std::fs::File::create(&file).expect("seed backing file");
+    std::fs::create_dir(&dir).expect("seed backing directory");
+    for (leaf, initial, requested) in [("file", 0o644, 0o600), ("dir", 0o755, 0o700)] {
+        let backing = fd_path(&source_dir).join(leaf);
+        let mounted = fd_path(&mount_dir).join(leaf);
+        std::fs::set_permissions(&backing, std::fs::Permissions::from_mode(initial))
+            .expect("set initial backing permissions");
+        let metadata = std::fs::metadata(&mounted).expect("stat through mount");
+        assert_eq!(metadata.permissions().mode() & 0o777, initial);
+        std::fs::set_permissions(&mounted, std::fs::Permissions::from_mode(requested))
+            .expect("chmod through mount with an overlong backing parent");
+        let st = fstatat_local(&source_dir, leaf, false).expect("stat backing leaf");
+        assert_eq!(st.st_mode & 0o777, requested);
+    }
+
+    let mounted = fd_path(&mount_dir);
+    let backing = fd_path(&source_dir);
+    std::fs::create_dir(mounted.join("new-dir")).expect("mkdir through mount");
+    assert!(backing.join("new-dir").is_dir());
+
+    symlink("file", mounted.join("sym")).expect("symlink through mount");
+    assert_eq!(
+        std::fs::read_link(backing.join("sym")).unwrap(),
+        Path::new("file")
+    );
+    assert_eq!(
+        std::fs::hard_link(mounted.join("sym"), mounted.join("rejected"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EPERM),
+    );
+    std::fs::hard_link(mounted.join("file"), mounted.join("alias")).expect("link through mount");
+    assert_eq!(
+        std::fs::metadata(backing.join("alias")).unwrap().ino(),
+        std::fs::metadata(backing.join("file")).unwrap().ino(),
+    );
+    assert_eq!(
+        std::fs::rename(mounted.join("file"), fx.mount.join("skills/new-skill"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EROFS),
+    );
+    std::fs::rename(mounted.join("file"), mounted.join("alias")).expect("same-inode rename");
+    assert!(mounted.join("file").is_file() && mounted.join("alias").is_file());
+    std::fs::rename(mounted.join("alias"), mounted.join("new-dir/moved"))
+        .expect("rename across deep parents");
+    assert!(!backing.join("alias").exists() && backing.join("new-dir/moved").is_file());
+    std::fs::remove_file(mounted.join("new-dir/moved")).expect("unlink through mount");
+    std::fs::remove_dir(mounted.join("new-dir")).expect("rmdir through mount");
+    assert!(!backing.join("new-dir").exists());
+    std::fs::remove_file(mounted.join("sym")).expect("unlink symlink through mount");
+    assert!(std::fs::symlink_metadata(backing.join("sym")).is_err());
+    assert!(backing.join("file").is_file());
+    std::fs::remove_file(mounted.join("file")).expect("unlink file through mount");
+    assert!(!backing.join("file").exists());
 }

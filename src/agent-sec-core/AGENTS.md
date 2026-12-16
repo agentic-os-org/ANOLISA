@@ -75,11 +75,12 @@ cd agent-sec-cli && uv sync
 
 ### 4. 代码格式化
 
-使用 **black + isort** 进行代码格式化（配置在 `agent-sec-cli/pyproject.toml`）：
+使用 **black + isort** 进行代码格式化。Makefile 显式为 Black 传入
+`agent-sec-cli/pyproject.toml`，整个组件使用同一配置：
 
-- `line-length = 100`
-- `target-version = py311`
-- `isort` profile = "black"
+- Black `line-length = 88`
+- Black `target-version = py311`
+- isort `profile = "black"`、`line_length = 80`
 
 ```bash
 # 从 agent-sec-core 目录执行
@@ -263,6 +264,14 @@ include = [
 > Lint 检查仅在 PR 触发时对增量代码检查，不检查历史代码。违规信息显示在 PR 的 Job Summary 区域。
 > 增量覆盖率门禁仅在 PR 触发，要求本次 PR 新增/修改的代码行中被测试覆盖的比例 ≥ 80%。
 
+Before pushing a sec-core PR, check coverage against the PR target branch.
+The workflow evaluates Python, Rust and TypeScript separately. For Rust,
+run the affected Linux coverage jobs in [ci.yaml](../../.github/workflows/ci.yaml).
+From `src/agent-sec-core`, check their normalized Cobertura reports together
+with `diff-cover rust*-coverage.xml --compare-branch=upstream/main --fail-under=80`
+(use the remote that tracks the PR base). Inspect the reported missing lines
+and test the corresponding behavior, including denial and error paths.
+
 ### 12. Capability View Maintenance
 
 `agent-sec-cli capabilities` is the canonical read-only environment-variable view of agent-sec plugin hook capabilities. Treat it as part of the hook environment contract, but do not treat it as proof of the target Agent's live runtime state.
@@ -293,6 +302,9 @@ for the V2 product architecture, process topology, crate boundaries, migration
 strategy, and the transition from the V1 implementation and contracts. Keep
 the complete rationale and all actionable constraints in repository-accessible
 documents; development or acceptance must not depend on a private document.
+
+For changes to Cedar file conditions or enforcement backends, follow the
+[Cedar semantics and backend capabilities contract](docs/design/POLICY_FRONTEND_AST_AND_TRANSLATION.md#821-cedar-semantics-and-backend-capabilities).
 
 The current six language-independent behavior contracts are:
 

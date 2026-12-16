@@ -11,7 +11,6 @@ import threading
 from contextlib import aclosing
 from http.server import ThreadingHTTPServer
 
-from aw_claude import create_client
 from claude_agent_sdk import ClaudeAgentOptions, HookMatcher, ResultMessage
 
 ROOT = Path(os.environ["AW_TEST_ROOT"])
@@ -59,7 +58,7 @@ async def lifecycle():
         assert all(not Path(f"/proc/{pid}").exists() for pid in pids), (index, pids)
         status = json.loads(
             subprocess.check_output(
-                [config["executable"], "status", "--config", str(ROOT / "aw.json")],
+                [config["executable"], "service", "status", "--config", str(ROOT / "aw.json")],
                 timeout=5,
             )
         )["result"]
@@ -104,7 +103,11 @@ async def lifecycle():
     )
 
 
-async def task(index, mode, consumer="response", settings_origin=None):
+async def task(index, mode, consumer="response", settings_origin=None, factory=None):
+    if factory is None:
+        from aw_claude import create_client
+
+        factory = create_client
     directory = ROOT / str(index)
     directory.mkdir()
     spec = importlib.util.spec_from_file_location(f"model_{index}", SOURCE)
@@ -123,14 +126,17 @@ async def task(index, mode, consumer="response", settings_origin=None):
             (directory / "requests.json").write_text(json.dumps(fixture.REQUESTS))
             super().reply(data, kind)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    # Exercise an address outside the implicit loopback grant on both launch paths.
+    host = "127.0.0.2" if settings_origin or os.environ["AW_TEST_SCENARIO"] == "cooperative-attach" else "127.0.0.1"
+    server = ThreadingHTTPServer((host, 0), Handler)
+    endpoint = f"http://{host}:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     (directory / "endpoint.json").write_text(
         json.dumps(
             {
                 "pid": os.getpid(),
-                "port": server.server_port,
+                "host": host, "port": server.server_port,
                 "lifetime": "one task",
                 "stop": "server.shutdown(); server.server_close(); thread.join()",
             }
@@ -155,7 +161,8 @@ async def task(index, mode, consumer="response", settings_origin=None):
         max_turns=2,
         hooks={name: [HookMatcher(hooks=[hook])] for name in ("PreToolUse", "PostToolUse")},
         env={
-            "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}",
+            "ANTHROPIC_BASE_URL": endpoint,
+            "NO_PROXY": f"{host}:{server.server_port}" if host == "127.0.0.2" else host,
             "ANTHROPIC_API_KEY": "local-fixture",
             "AW_TEST_MODE": mode,
             "AW_TEST_TENANT": str(index),
@@ -168,14 +175,14 @@ async def task(index, mode, consumer="response", settings_origin=None):
         from claude_settings import configure
 
         options, native_files = configure(
-            options, directory, settings_origin, f"http://127.0.0.1:{server.server_port}"
+            options, directory, settings_origin, endpoint
         )
-    client = create_client(options)
+    client = factory(options)
     failed = False
     try:
         async with client:
             if settings_origin is not None:
-                assert client._aw_relay.upstream == f"http://127.0.0.1:{server.server_port}"
+                assert client._aw_relay.upstream == endpoint
                 assert client.options.settings == options.settings
                 assert options.env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1"
             info = await client.get_server_info()
@@ -186,7 +193,7 @@ async def task(index, mode, consumer="response", settings_origin=None):
             (directory / "sdk-process.json").write_text(
                 json.dumps({"pid": cli_pid, "owner": os.getpid()})
             )
-            turns = 1 if mode.endswith("error") else 2
+            turns = 2
             for turn in range(turns):
                 await client.query("Run the fixture tool")
                 try:
@@ -198,13 +205,6 @@ async def task(index, mode, consumer="response", settings_origin=None):
                 except Exception:
                     failed = True
                 assert client._transport.delegate._process.pid == cli_pid
-            if mode.endswith("error"):
-                try:
-                    await client.query("failed client must remain stopped")
-                except RuntimeError:
-                    pass
-                else:
-                    raise AssertionError("failed client accepted another query")
         await client.disconnect()
         assert all(path.read_bytes() == content for path, content in native_files.items())
         try:
@@ -221,12 +221,15 @@ async def task(index, mode, consumer="response", settings_origin=None):
         assert all(item["tenant"] == str(index) for item in events)
         assert len({item["event"]["agent"]["instance_id"] for item in events}) == 1
         assert (directory / "effect").exists() == (mode in {"allow", "after-error"}), mode
-        assert failed == mode.endswith("error"), (mode, failed)
-        if mode.endswith("error"):
-            assert len(requests) == 1, (mode, "model continued after Hook failure", len(requests))
-            assert fixture.ORIGINAL not in json.dumps(requests)
-        else:
-            assert len(requests) == 2 * turns, (mode, len(requests))
+        assert not failed, mode
+        assert len(requests) == 2 * turns, (mode, len(requests))
+        if mode == "before-error":
+            assert fixture.ORIGINAL not in json.dumps([
+                b["content"] for m in requests[-1]["messages"] if isinstance(m["content"], list)
+                for b in m["content"] if b.get("type") == "tool_result"
+            ])
+        if mode == "allow" and os.environ.get("AW_TEST_SCENARIO") == "cooperative-attach":
+            assert fixture.ORIGINAL in json.dumps(requests[1]), requests
         assert native.count("PreToolUse") == turns, native
         assert native.count("PostToolUse") == turns * (mode in {"allow", "after-error"}), native
         RESULTS.append(
@@ -244,12 +247,42 @@ async def task(index, mode, consumer="response", settings_origin=None):
         assert not thread.is_alive()
 
 
+async def cooperative_attach():
+    from aw_sdk.claude import ResidentClaude
+
+    worker = ResidentClaude.from_config(
+        os.environ["AW_TEST_CONFIG"],
+        target="claude",
+        descriptor_file=os.environ["AW_TEST_DESCRIPTOR"],
+        executable="/nonexistent/aw",
+        attach_timeout_ms=15000,
+    )
+    worker.listen()
+    (ROOT / "application-started").write_text("started")
+    try:
+        await task(0, "allow", factory=worker.create_client)
+        await task(1, "deny", factory=worker.create_client)
+    finally:
+        await worker.close()
+    assert RESULTS[0]["instance"] != RESULTS[1]["instance"]
+    (ROOT / "result.json").write_text(json.dumps({"tasks": 2, "cases": RESULTS, "passed": True}))
+
+
 async def main():
+    scenario = os.environ.get("AW_TEST_SCENARIO", "lifecycle")
+    if scenario == "cooperative-attach":
+        await cooperative_attach()
+        return
     (ROOT / "application-started").write_text("started")
     # Host readiness must precede the first task/client.
     config = json.loads(Path(os.environ["AW_CLAUDE_CONFIG"]).read_text())
     assert Path(config["ready_path"]).exists()
-    scenario = os.environ.get("AW_TEST_SCENARIO", "lifecycle")
+    if scenario == "observation":
+        await task(0, "allow")
+        await task(1, "deny")
+        assert RESULTS[0]["instance"] != RESULTS[1]["instance"]
+        (ROOT / "result.json").write_text(json.dumps({"tasks": 2, "cases": RESULTS, "passed": True}))
+        return
     if scenario == "settings":
         from claude_settings import run
 
@@ -261,6 +294,16 @@ async def main():
             await eof_stop_failure(ROOT, config)
         else:
             await run(ROOT, config, task)
+        return
+    if scenario == "report":
+        from claude_report import run
+
+        await run(ROOT, SOURCE)
+        return
+    if scenario.startswith("recovery-"):
+        from claude_recovery import run
+
+        await run(ROOT, scenario.removeprefix("recovery-"))
         return
     if scenario == "denial":
         from claude_denial import run
@@ -293,8 +336,14 @@ async def main():
         async def broken_interrupt(self):
             raise RuntimeError("injected interrupt control failure")
 
+        from aw_invocations import Invocations
+
+        def lost_identity(self, *args):
+            raise RuntimeError("injected invocation ownership failure")
+
         ClaudeSDKClient.interrupt = broken_interrupt
-        await task(0, "before-error")
+        Invocations.claim = lost_identity
+        await task(0, "allow")
         raise AssertionError("unacknowledged interruption did not terminate the host")
     if scenario == "cancel":
         running = asyncio.create_task(task(0, "cancel"))
@@ -314,4 +363,27 @@ async def main():
     await lifecycle()
 
 
-asyncio.run(main())
+async def check_proxy_bypass():
+    connections = 0
+
+    def reject_connection(reader, writer):
+        nonlocal connections
+        connections += 1
+        writer.close()
+
+    async with await asyncio.start_server(reject_connection, "127.0.0.1", 0) as proxy:
+        for key in ("http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "no_proxy"):
+            os.environ.pop(key, None)
+        os.environ["HTTP_PROXY"] = f"http://127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+        await main()
+    assert connections == 0, f"unexpected proxy connections: {connections}"
+    report = ROOT / "result.json"
+    result = json.loads(report.read_text())
+    result["proxy_connections"] = connections
+    report.write_text(json.dumps(result))
+
+
+if os.environ.get("AW_TEST_SCENARIO") in {"settings", "cooperative-attach"}:
+    asyncio.run(check_proxy_bypass())
+else:
+    asyncio.run(main())

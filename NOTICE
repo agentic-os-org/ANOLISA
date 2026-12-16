@@ -7,6 +7,14 @@ This product includes software developed at Alibaba Cloud.
 Derived Works
 =========================================================================
 
+Popup implementation (distribution/omarchy/plugin/AssistantPopup.qml)
+  Adapted from Omarchy shell/Ui/PopupCard.qml
+  Upstream: https://github.com/omacom/omarchy
+  Copyright (c) David Heinemeier Hansson
+  Licensed under the MIT License
+  The complete license is preserved in
+  distribution/omarchy/plugin/OMARCHY-LICENSE.
+
 copilot-shell (deprecated/copilot-shell/)
   Based on Qwen Code (https://github.com/QwenLM/qwen-code),
   which is itself derived from Gemini CLI.
@@ -76,7 +84,8 @@ Third-Party Software
 
 rtk (src/tokenless/third_party/rtk/)
   Pinned source from https://github.com/rtk-ai/rtk.git
-  Built using src/tokenless/packaging/build/setup-rtk.sh and Tokenless patches
+  Fetched and patched by src/tokenless/packaging/build/setup-rtk.sh,
+  then linked into the tokenless executable as a library
   Copyright RTK Contributors
   Licensed under the Apache License, Version 2.0
 

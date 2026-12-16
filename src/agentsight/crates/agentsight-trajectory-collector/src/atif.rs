@@ -7,13 +7,13 @@
 //!   - Assistant messages have content blocks: `thinking`, `text`, `tool_use`
 //!   - User messages may have content blocks: `text`, `tool_result`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
 use agentsight_atif::{
     resolve_call_id, Agent, AtifTrajectory, FinalMetrics, Metrics, Observation, ObservationResult,
-    Step, StepSource, ToolCall, ATIF_SCHEMA_VERSION, EXTRA_IS_ERROR,
+    Step, StepSource, ToolCall, ATIF_SCHEMA_VERSION,
 };
 
 /// Event types to skip entirely.
@@ -36,10 +36,17 @@ pub fn convert_qoder_events(
     };
 
     let mut steps: Vec<Step> = Vec::new();
+    let mut unmatched_tool_results = Vec::new();
     let mut step_id: usize = 0;
     let mut total_prompt_tokens: u64 = 0;
     let mut total_completion_tokens: u64 = 0;
     let mut total_cached_tokens: u64 = 0;
+
+    let superseded_usage = if agent_name == "claude-code" {
+        superseded_claude_usage(events)
+    } else {
+        HashSet::new()
+    };
 
     let mut i: usize = 0;
     while i < events.len() {
@@ -66,14 +73,16 @@ pub fn convert_qoder_events(
             let mixed_event = !tool_results.is_empty() && has_text_block(&content);
             let result_ts = e.get("timestamp").and_then(|v| v.as_str());
 
-            // A user event that only carries tool_results is not a user turn:
-            // the results answer an earlier agent step's tool calls and must
-            // merge into that step's observation. Attaching them to "the
-            // previous step" used to put them on an intervening user step
-            // (overwriting each other when several events arrived), hiding
-            // them from analyzers that pair a step's results with its calls.
+            let unmatched =
+                merge_tool_results_into_agent_steps(&mut steps, &tool_results, result_ts);
+            // Partial transcripts can omit an issuing call. Preserve its
+            // result as metadata without inventing a user turn or call owner.
             if !tool_results.is_empty() && !mixed_event {
-                let _ = merge_tool_results_into_agent_steps(&mut steps, &tool_results, result_ts);
+                if let Some(observation) = observation_from_tool_results(&unmatched) {
+                    unmatched_tool_results.push(
+                        serde_json::json!({"timestamp": result_ts, "results": observation.results}),
+                    );
+                }
                 i += 1;
                 continue;
             }
@@ -81,16 +90,7 @@ pub fn convert_qoder_events(
             // Regular user message
             step_id += 1;
             let text = extract_text_from_content(&content);
-            // Mixed replies answer their issuing calls too. Keep unmatched
-            // replayed results on the user step, without replacing earlier
-            // observations or attaching known results to intervening text.
-            let observation = if mixed_event {
-                let unmatched =
-                    merge_tool_results_into_agent_steps(&mut steps, &tool_results, result_ts);
-                observation_from_tool_results(&unmatched)
-            } else {
-                None
-            };
+            let observation = observation_from_tool_results(&unmatched);
             steps.push(Step {
                 step_id,
                 timestamp: e
@@ -108,6 +108,7 @@ pub fn convert_qoder_events(
                 extra: None,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             });
             i += 1;
             continue;
@@ -116,13 +117,13 @@ pub fn convert_qoder_events(
         // --- Assistant message ---
         if t == "assistant" {
             // Collect all consecutive assistant events (same LLM turn)
-            let mut turn_events: Vec<&serde_json::Value> = vec![e];
+            let mut turn_events = vec![i];
             let mut j = i + 1;
             while j < events.len() {
                 let ne = &events[j];
                 let nt = ne.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if nt == "assistant" {
-                    turn_events.push(ne);
+                    turn_events.push(j);
                     j += 1;
                 } else if SKIP_TYPES.contains(&nt) {
                     j += 1;
@@ -136,59 +137,44 @@ pub fn convert_qoder_events(
             let mut reasoning_parts: Vec<String> = Vec::new();
             let mut message_parts: Vec<String> = Vec::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
-            let step_timestamp = turn_events[0]
+            let step_timestamp = e
                 .get("timestamp")
                 .and_then(|v| v.as_str())
                 .map(String::from);
             let mut step_model: Option<String> = None;
             let mut step_metrics: Option<Metrics> = None;
+            let mut latest_activity = None;
 
-            // Claude Code splits one message into blocks with cumulative
-            // usage. Other collectors retain per-event partial accounting.
-            let mut last_usage_by_id = HashMap::new();
-            for te in turn_events.iter().filter(|_| agent_name == "claude-code") {
-                let Some(msg) = te.get("message") else {
-                    continue;
-                };
-                if let (Some(id), Some(usage)) = (
-                    msg.get("id")
-                        .and_then(|value| value.as_str())
-                        .filter(|id| !id.is_empty()),
-                    msg.get("usage").filter(|usage| {
-                        usage
-                            .get("input_tokens")
-                            .and_then(|value| value.as_u64())
-                            .is_some()
-                            || usage
-                                .get("output_tokens")
-                                .and_then(|value| value.as_u64())
-                                .is_some()
-                    }),
-                ) {
-                    last_usage_by_id.insert(id, usage);
-                }
-            }
-
-            for te in &turn_events {
+            for index in turn_events {
+                let te = &events[index];
                 let msg = match te.get("message") {
                     Some(m) => m,
                     None => continue,
                 };
+                if let Some((time, raw)) = te
+                    .get("timestamp")
+                    .and_then(|value| value.as_str())
+                    .and_then(|raw| {
+                        chrono::DateTime::parse_from_rfc3339(raw)
+                            .ok()
+                            .map(|time| (time, raw))
+                    })
+                {
+                    if latest_activity
+                        .as_ref()
+                        .is_none_or(|(previous, _)| time > *previous)
+                    {
+                        latest_activity = Some((time, raw));
+                    }
+                }
                 if step_model.is_none() {
                     step_model = msg.get("model").and_then(|v| v.as_str()).map(String::from);
                 }
 
-                // Count each Claude Code message once; unidentified records
-                // and other sources keep their existing partial accounting.
-                let message_id = msg
-                    .get("id")
-                    .and_then(|value| value.as_str())
-                    .filter(|id| agent_name == "claude-code" && !id.is_empty());
-                let usage = match message_id {
-                    Some(id) => last_usage_by_id.remove(id),
-                    None => msg.get("usage"),
-                };
-                if let Some(usage) = usage {
+                if let Some(usage) = msg
+                    .get("usage")
+                    .filter(|_| !superseded_usage.contains(&index))
+                {
                     let pt = usage.get("input_tokens").and_then(|v| v.as_u64());
                     let ct = usage.get("output_tokens").and_then(|v| v.as_u64());
                     let cache_read = usage
@@ -303,6 +289,9 @@ pub fn convert_qoder_events(
                 total_cached_tokens += m.cached_tokens.unwrap_or(0);
             }
 
+            let extra = latest_activity
+                .filter(|(_, raw)| Some(*raw) != step_timestamp.as_deref())
+                .map(|(_, raw)| HashMap::from([("end_timestamp".into(), raw.into())]));
             steps.push(Step {
                 step_id,
                 timestamp: step_timestamp,
@@ -318,42 +307,15 @@ pub fn convert_qoder_events(
                 },
                 observation: None,
                 metrics: step_metrics,
-                extra: None,
+                extra,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             });
 
-            // Collect tool_results that follow
-            let mut k = j;
-            while k < events.len() {
-                let ne = &events[k];
-                let nt = ne.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if SKIP_TYPES.contains(&nt) {
-                    k += 1;
-                    continue;
-                }
-                if nt == "user" {
-                    let nc = ne
-                        .get("message")
-                        .and_then(|m| m.get("content"))
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    let trs = extract_tool_results(&nc);
-                    // A mixed event (tool_result + genuine text) is a user
-                    // turn, exactly as the main loop classifies it above.
-                    // Consuming it here would drop the user's text entirely;
-                    // break instead so the main loop emits the user step.
-                    if !trs.is_empty() && !has_text_block(&nc) {
-                        let result_ts = ne.get("timestamp").and_then(|v| v.as_str());
-                        let _ = merge_tool_results_into_agent_steps(&mut steps, &trs, result_ts);
-                        k += 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-
-            i = k;
+            // Route every following user event through the same ownership and
+            // replay handling, including result-only events after an assistant.
+            i = j;
             continue;
         }
 
@@ -385,13 +347,43 @@ pub fn convert_qoder_events(
         final_metrics,
         continued_trajectory_ref: None,
         subagent_trajectories: None,
-        extra: None,
+        extra: (!unmatched_tool_results.is_empty()).then(|| {
+            HashMap::from([(
+                "unmatched_tool_results".into(),
+                serde_json::json!(unmatched_tool_results),
+            )])
+        }),
     })
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Claude streams cumulative snapshots, and a tool result can split one
+/// inference across steps. In reverse order the first valid snapshot wins.
+fn superseded_claude_usage(events: &[serde_json::Value]) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut superseded = HashSet::new();
+    for (index, event) in events.iter().enumerate().rev() {
+        if event["type"] != "assistant" {
+            continue;
+        }
+        let message = &event["message"];
+        let Some(id) = message["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let usage = &message["usage"];
+        if usage["input_tokens"].as_u64().is_none() && usage["output_tokens"].as_u64().is_none() {
+            continue;
+        }
+        let request = event["requestId"].as_str().filter(|id| !id.is_empty());
+        if !seen.insert((id, request)) {
+            superseded.insert(index);
+        }
+    }
+    superseded
+}
 
 /// Extract `(session_id, model_name, version)` from the raw events.
 fn extract_agent_info(
@@ -479,13 +471,7 @@ fn observation_from_tool_results(tool_results: &[ExtractedToolResult]) -> Option
     let results = tool_results
         .iter()
         .map(|tr| {
-            let extra = if tr.is_error {
-                let mut m = HashMap::new();
-                m.insert(EXTRA_IS_ERROR.into(), serde_json::Value::Bool(true));
-                Some(m)
-            } else {
-                None
-            };
+            let extra = tr.is_error.map(agentsight_atif::is_error_extra);
             ObservationResult {
                 source_call_id: Some(tr.tool_use_id.clone()),
                 content: Some(serde_json::Value::String(tr.content.clone())),
@@ -502,7 +488,9 @@ fn observation_from_tool_results(tool_results: &[ExtractedToolResult]) -> Option
 struct ExtractedToolResult {
     tool_use_id: String,
     content: String,
-    is_error: bool,
+    /// The outcome the block declared, if it declared one. `None` is *unknown*,
+    /// not success: it preserves the text fallback for flag-less traces.
+    is_error: Option<bool>,
 }
 
 /// Extract `tool_result` blocks from a user-message `content` array.
@@ -544,13 +532,23 @@ fn extract_tool_results(content: &serde_json::Value) -> Vec<ExtractedToolResult>
                     .collect();
                 text_parts.join("\n")
             }
+            // An explicit null is "the producer recorded no output", not the
+            // four-character string "null": stringifying it here hands every
+            // consumer of the observation a result the tool never produced.
+            serde_json::Value::Null => String::new(),
             other => other.to_string(),
         };
 
-        let is_error = obj
-            .get("is_error")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        // The block itself carries `is_error` for the Claude/Qoder envelope, but
+        // an MCP result is often a JSON-encoded object under `content` — the
+        // shape the eBPF-side converter and the grader both look through. Read
+        // it the same way so the same bytes get the same outcome.
+        let is_error = agentsight_atif::declared_tool_failure(block).or_else(|| {
+            serde_json::from_str::<serde_json::Value>(content_str.trim())
+                .ok()
+                .filter(serde_json::Value::is_object)
+                .and_then(|envelope| agentsight_atif::declared_tool_failure(&envelope))
+        });
 
         results.push(ExtractedToolResult {
             tool_use_id,
@@ -561,30 +559,25 @@ fn extract_tool_results(content: &serde_json::Value) -> Vec<ExtractedToolResult>
     results
 }
 
-/// Return `true` if a content array contains any `text`-type block.
-fn has_text_block(content: &serde_json::Value) -> bool {
-    if let Some(arr) = content.as_array() {
+/// Return `true` if a content array contains any non-blank `text`-type block.
+pub(crate) fn has_text_block(content: &serde_json::Value) -> bool {
+    content.as_array().is_some_and(|arr| {
         arr.iter().any(|b| {
-            b.as_object()
-                .and_then(|o| o.get("type"))
-                .and_then(|t| t.as_str())
-                == Some("text")
+            b.as_object().is_some_and(|o| {
+                o.get("type").and_then(|t| t.as_str()) == Some("text")
+                    && o.get("text")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| !t.trim().is_empty())
+            })
         })
-    } else {
-        false
-    }
+    })
 }
 
 /// Merge tool results into the observation of the agent step owning the calls.
 ///
-/// The post-assistant scan consumes contiguous result-only user events, but a
-/// mixed `tool_result`+text event or a plain user turn stops it; those results
-/// then reach the main loop. They still answer the earlier agent step's calls,
-/// and downstream analyzers pair a step's observations with that same step's
-/// calls (`agentsight-opt::trace`), so results are merged into the owning
-/// agent step instead of replacing its observation or landing on a user step.
-/// Results the scan already collected are extended, never overwritten.
-/// Returns unowned results for a mixed user event to retain as replayed context.
+/// Downstream analyzers pair a step's observations with that same step's calls,
+/// so known results extend the owning agent step. Return unowned results for
+/// the caller to keep on a mixed user step or in `extra["unmatched_tool_results"]`.
 fn merge_tool_results_into_agent_steps(
     steps: &mut [Step],
     tool_results: &[ExtractedToolResult],
@@ -611,8 +604,9 @@ fn merge_tool_results_into_agent_steps(
                         .any(|call| &call.tool_call_id == id)
             })
         }) else {
-            // The mixed-event caller can retain replayed context on its user
-            // step; result-only carriers keep the existing discard policy.
+            // Mixed events retain replayed context on their user step;
+            // result-only carriers preserve unowned results in
+            // extra["unmatched_tool_results"].
             unmatched.push(tr.clone());
             continue;
         };
@@ -634,15 +628,9 @@ fn merge_tool_results_into_agent_steps(
             }
         }
 
-        let extra = if tr.is_error {
-            let mut m = HashMap::new();
-            m.insert(EXTRA_IS_ERROR.into(), serde_json::Value::Bool(true));
-            Some(m)
-        } else {
-            None
-        };
+        let extra = tr.is_error.map(agentsight_atif::is_error_extra);
         let result = ObservationResult {
-            source_call_id: Some(tr.tool_use_id.clone()),
+            source_call_id: owner,
             content: Some(serde_json::Value::String(tr.content.clone())),
             subagent_trajectory_ref: None,
             extra,
@@ -720,6 +708,37 @@ mod tests {
         let obs = traj.steps[0].observation.as_ref().unwrap();
         let extra = obs.results[0].extra.as_ref().unwrap();
         assert_eq!(extra["is_error"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn test_convert_records_a_declared_success() {
+        // `is_error: false` on a successful result whose output mentions a
+        // missing path. Only the `true` polarity used to be carried, so this
+        // result reached the grounding classifier flag-less and its free text
+        // was read as a failure.
+        let content = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t9\",\"name\":\"bash\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t9\",\"content\":\"grep: /root: No such file or directory\",\"is_error\":false}]}}\n",
+        );
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+        let obs = traj.steps[0].observation.as_ref().unwrap();
+        assert_eq!(obs.results[0].is_error(), Some(false));
+    }
+
+    #[test]
+    fn test_convert_records_an_encoded_envelope_outcome() {
+        // An MCP result serialised as a JSON string under `content`: the
+        // declared `isError: false` lives inside the envelope, not on the
+        // block, and used to be dropped.
+        let content = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t9\",\"name\":\"mcp__fs\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t9\",\"content\":\"{\\\"content\\\":\\\"cat: /root/x: No such file or directory\\\",\\\"isError\\\":false}\"}]}}\n",
+        );
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+        let obs = traj.steps[0].observation.as_ref().unwrap();
+        assert_eq!(obs.results[0].is_error(), Some(false));
     }
 
     #[test]
@@ -964,5 +983,118 @@ mod tests {
         let traj = convert_qoder_events(&[], "qoder").unwrap();
         assert!(traj.steps.is_empty());
         assert!(traj.final_metrics.is_none());
+    }
+
+    #[test]
+    fn test_convert_null_tool_result_is_empty_not_the_text_null() {
+        // An explicit null content is "the tool produced no output", not the
+        // four-character string "null". Stringifying it fabricated a result
+        // the tool never produced, which the analyzers then scanned as real
+        // output.
+        let content = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t8\",\"name\":\"bash\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t8\",\"content\":null}]}}\n",
+        );
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+        let obs = traj.steps[0]
+            .observation
+            .as_ref()
+            .expect("the null result still attaches to its call");
+        assert_eq!(obs.results[0].source_call_id.as_deref(), Some("t8"));
+        assert_eq!(
+            obs.results[0].content.as_ref(),
+            Some(&serde_json::Value::String(String::new())),
+            "a null tool result records no text"
+        );
+    }
+
+    #[test]
+    fn test_has_text_block_ignores_blank_missing_and_non_string_text() {
+        assert!(!has_text_block(&serde_json::json!("plain string")));
+        assert!(!has_text_block(&serde_json::json!(null)));
+        assert!(!has_text_block(&serde_json::json!([])));
+        assert!(!has_text_block(&serde_json::json!(["not-an-object", null])));
+        assert!(!has_text_block(&serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            {"type": "text"},
+            {"type": "text", "text": null},
+            {"type": "text", "text": 123},
+            {"type": "text", "text": ""},
+            {"type": "text", "text": "   \n\t\u{00a0}  "},
+        ])));
+        assert!(has_text_block(&serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
+            {"type": "text", "text": "   "},
+            {"type": "text", "text": "  keep going  "},
+        ])));
+    }
+
+    #[test]
+    fn test_convert_tool_result_with_blank_text_block_emits_no_user_step() {
+        let content = concat!(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-07-25T10:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[",
+            "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}},",
+            "{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"bash\",\"input\":{}},",
+            "{\"type\":\"tool_use\",\"id\":\"t3\",\"name\":\"bash\",\"input\":{}},",
+            "{\"type\":\"tool_use\",\"id\":\"t4\",\"name\":\"bash\",\"input\":{}},",
+            "{\"type\":\"tool_use\",\"id\":\"t5\",\"name\":\"bash\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"r1\"},{\"type\":\"text\",\"text\":\"\"}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:03Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"content\":\"r2\"},{\"type\":\"text\",\"text\":\"   \\n\\t  \"}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:04Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t3\",\"content\":\"r3\"},{\"type\":\"text\"}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:05Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t4\",\"content\":\"r4\"},{\"type\":\"text\",\"text\":null}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:06Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t5\",\"content\":\"r5\"},{\"type\":\"text\",\"text\":42}]}}\n",
+        );
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+        traj.validate_step_ids().unwrap();
+
+        assert_eq!(
+            traj.steps.len(),
+            1,
+            "blank text blocks on tool_result carriers must not emit phantom user steps, got {:#?}",
+            traj.steps
+        );
+        assert_eq!(traj.steps[0].source, StepSource::Agent);
+        let obs = traj.steps[0]
+            .observation
+            .as_ref()
+            .expect("all tool results must still attach to the owning agent step");
+        assert_eq!(obs.results.len(), 5);
+    }
+
+    #[test]
+    fn test_convert_unmatched_tool_result_with_blank_text_records_extra_not_user_step() {
+        let content = "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t-orphan\",\"content\":\"orphan\"},{\"type\":\"text\",\"text\":\"   \"}]}}\n";
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+
+        assert!(
+            traj.steps.is_empty(),
+            "orphan tool_result with blank text must not invent a user step, got {:#?}",
+            traj.steps
+        );
+        let extra = traj
+            .extra
+            .as_ref()
+            .expect("unmatched tool result must be preserved in extra");
+        assert!(extra.contains_key("unmatched_tool_results"));
+    }
+
+    #[test]
+    fn test_convert_tool_result_with_blank_and_non_blank_text_keeps_user_turn() {
+        let content = concat!(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-07-25T10:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"bash\",\"input\":{}}]}}\n",
+            "{\"type\":\"user\",\"timestamp\":\"2026-07-25T10:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"ok\"},{\"type\":\"text\",\"text\":\"  \"},{\"type\":\"text\",\"text\":\"  also run tests  \"}]}}\n",
+        );
+        let events = load_jsonl_events(content);
+        let traj = convert_qoder_events(&events, "qoder").unwrap();
+        traj.validate_step_ids().unwrap();
+
+        assert_eq!(traj.steps.len(), 2);
+        assert_eq!(traj.steps[0].source, StepSource::Agent);
+        assert!(traj.steps[0].observation.is_some());
+        assert_eq!(traj.steps[1].source, StepSource::User);
+        assert!(traj.steps[1].message.contains("also run tests"));
     }
 }

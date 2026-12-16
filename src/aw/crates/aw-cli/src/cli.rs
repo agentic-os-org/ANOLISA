@@ -6,10 +6,17 @@ mod bridge;
 pub(crate) mod connection;
 mod dispatch;
 mod hook;
+mod hook_chain;
+pub(crate) mod instance;
+mod native;
+mod native_setup;
 mod policy;
+pub(crate) mod profile_launch;
+mod qoder_bootstrap;
 mod readiness;
 mod run;
 mod scope;
+mod sdk_control;
 mod update;
 
 use std::{collections::BTreeMap, io::Read, path::Path, time::Instant};
@@ -101,19 +108,40 @@ pub(crate) fn read_file(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>>
 }
 
 pub(crate) fn connect_service(args: &Arguments, deadline: Instant) -> Result<aw_service::Client> {
-    let paths = if let Some(config) = args.flags.get("--config") {
+    connect_endpoint(args, deadline, false)
+}
+
+pub(crate) fn connect_endpoint(
+    args: &Arguments,
+    deadline: Instant,
+    binding_selects_service: bool,
+) -> Result<aw_service::Client> {
+    let paths = if let Some(config) = args.flags.get("--config").map(Path::new) {
         if args.flags.contains_key("--socket") {
             return Err("choose --config or --socket".into());
         }
-        if let Some(client) = connection::connect(Path::new(config), deadline)? {
+        let resolve = || -> Result<_> {
+            let loaded =
+                crate::configuration::load(config, args.flags.get("--binding").map(Path::new))?;
+            if binding_selects_service && loaded.source_sha256.is_none() {
+                return Err("--binding requires an aw/v1alpha2 short policy".into());
+            }
+            let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
+            Ok(aw_service::launch_service::resolve(
+                &loaded.bytes,
+                runtime.as_deref().map(Path::new),
+            )?)
+        };
+        // An explicit service binding must agree with the recorded launch.
+        // Other commands can use the record even after the policy changes.
+        let expected = binding_selects_service.then(resolve).transpose()?;
+        if let Some(client) = connection::connect_recorded(config, expected.as_ref(), deadline)? {
             return Ok(client);
         }
-        let bytes = read_file(config, aw_config::MAX_DOCUMENT_BYTES)?;
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|value| !value.is_empty());
-        Some(aw_service::launch_service::resolve(
-            &bytes,
-            runtime.as_deref().map(Path::new),
-        )?)
+        Some(match expected {
+            Some(paths) => paths,
+            None => resolve()?,
+        })
     } else {
         None
     };
@@ -134,11 +162,17 @@ pub(crate) fn connect_service(args: &Arguments, deadline: Instant) -> Result<aw_
 pub(crate) fn dispatch(command: &str, args: &Arguments) -> Result<Exit> {
     match command {
         "run" => run::launch(args),
+        "qoder-bootstrap" => qoder_bootstrap::callback(args),
+        "native-setup" => native_setup::setup(args),
+        "native-prepare" => native::prepare(args),
+        "native-release" => native::release(args),
         "update" => update::update(args),
         "bridge" => bridge::lifecycle(args),
         "scope" => scope::run(args),
+        "sdk-control" => sdk_control::run(args),
         "install" => adapter::install(args),
         "hook" => Ok(hook::callback(args)),
+        "codex-hook" => hook_chain::callback(args, "codex", "AW_CODEX_CONFIG"),
         "policy" => {
             args.check(&[], false)?;
             policy::run()?;

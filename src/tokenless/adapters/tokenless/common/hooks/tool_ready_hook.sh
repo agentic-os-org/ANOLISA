@@ -117,15 +117,15 @@ SPEC_FILE=""
 for candidate in \
     "${TOKENLESS_TOOL_READY_SPEC:-}" \
     "${ANOLISA_ADAPTER_DIR:+$ANOLISA_ADAPTER_DIR/common/tool-ready-spec.json}" \
-    "${USER_DATA:+$USER_DATA/tokenless/adapters/common/tool-ready-spec.json}" \
+    "${SCRIPT_DIR}/../tool-ready-spec.json" \
     "${USER_DATA:+$USER_DATA/anolisa/adapters/tokenless/common/tool-ready-spec.json}" \
-    "/usr/local/share/tokenless/adapters/common/tool-ready-spec.json" \
-    "/usr/share/tokenless/adapters/common/tool-ready-spec.json" \
     "${USER_HOME:+$USER_HOME/.local/share/anolisa/adapters/tokenless/common/tool-ready-spec.json}" \
     "/usr/local/share/anolisa/adapters/tokenless/common/tool-ready-spec.json" \
     "/usr/share/anolisa/adapters/tokenless/common/tool-ready-spec.json" \
-    "${USER_HOME:+$USER_HOME/.tokenless/tool-ready-spec.json}" \
-    "${SCRIPT_DIR}/../tool-ready-spec.json"; do
+    "${USER_DATA:+$USER_DATA/tokenless/adapters/common/tool-ready-spec.json}" \
+    "/usr/local/share/tokenless/adapters/common/tool-ready-spec.json" \
+    "/usr/share/tokenless/adapters/common/tool-ready-spec.json" \
+    "${USER_HOME:+$USER_HOME/.tokenless/tool-ready-spec.json}"; do
     if [ -n "$candidate" ] && is_trusted_file "$candidate"; then
         SPEC_FILE="$candidate"
         break
@@ -138,15 +138,15 @@ FIX_SCRIPT=""
 for candidate in \
     "${TOKENLESS_ENV_FIX_SCRIPT:-}" \
     "${ANOLISA_ADAPTER_DIR:+$ANOLISA_ADAPTER_DIR/common/tokenless-env-fix.sh}" \
-    "${USER_DATA:+$USER_DATA/tokenless/adapters/common/tokenless-env-fix.sh}" \
+    "${SCRIPT_DIR}/../tokenless-env-fix.sh" \
     "${USER_DATA:+$USER_DATA/anolisa/adapters/tokenless/common/tokenless-env-fix.sh}" \
-    "/usr/local/share/tokenless/adapters/common/tokenless-env-fix.sh" \
-    "/usr/share/tokenless/adapters/common/tokenless-env-fix.sh" \
     "${USER_HOME:+$USER_HOME/.local/share/anolisa/adapters/tokenless/common/tokenless-env-fix.sh}" \
     "/usr/local/share/anolisa/adapters/tokenless/common/tokenless-env-fix.sh" \
     "/usr/share/anolisa/adapters/tokenless/common/tokenless-env-fix.sh" \
-    "${USER_HOME:+$USER_HOME/.tokenless/tokenless-env-fix.sh}" \
-    "${SCRIPT_DIR}/../tokenless-env-fix.sh"; do
+    "${USER_DATA:+$USER_DATA/tokenless/adapters/common/tokenless-env-fix.sh}" \
+    "/usr/local/share/tokenless/adapters/common/tokenless-env-fix.sh" \
+    "/usr/share/tokenless/adapters/common/tokenless-env-fix.sh" \
+    "${USER_HOME:+$USER_HOME/.tokenless/tokenless-env-fix.sh}"; do
     if [ -n "$candidate" ] && [ -r "$candidate" ] && is_trusted_file "$candidate"; then
         FIX_SCRIPT="$candidate"
         break
@@ -292,7 +292,7 @@ version_ge() {
 # KEEP IN SYNC with hook_utils.py::_known_binary_paths,
 # env_check.rs::binary_fallback_paths, OpenClaw's fallback constants, and the
 # Codex standalone scripts. Makefile and the Anolisa component manifest define
-# the supported layouts; the canonical order is user, /usr/local, /usr, legacy.
+# the supported layouts; the canonical order is user, /usr/local, then /usr.
 resolve_binary() {
   local name="$1"
   case "$name" in
@@ -306,39 +306,7 @@ resolve_binary() {
   if [ -n "$USER_HOME" ]; then
     candidates+=("$USER_HOME/.local/bin/$name")
   fi
-  case "$name" in
-    rtk)
-      if [ -n "$USER_HOME" ]; then
-        candidates+=(
-          "$USER_HOME/.local/libexec/tokenless/$name"
-          "$USER_HOME/.local/lib/anolisa/libexec/tokenless/$name"
-          "$USER_HOME/.local/libexec/anolisa/tokenless/$name"
-        )
-      fi
-      ;;
-  esac
-  candidates+=("/usr/local/bin/$name")
-  case "$name" in
-    rtk)
-      candidates+=("/usr/local/libexec/tokenless/$name" "/usr/local/libexec/anolisa/tokenless/$name")
-      ;;
-  esac
-  candidates+=("/usr/bin/$name")
-  case "$name" in
-    rtk)
-      candidates+=(
-        "/usr/libexec/tokenless/$name"
-        "/usr/libexec/anolisa/tokenless/$name"
-        "/usr/lib/anolisa/tokenless/$name"
-      )
-      if [ -n "$USER_HOME" ]; then
-        candidates+=(
-          "$USER_HOME/.local/share/anolisa/tokenless/$name"
-          "$USER_HOME/.local/lib/anolisa/tokenless/$name"
-        )
-      fi
-      ;;
-  esac
+  candidates+=("/usr/local/bin/$name" "/usr/bin/$name")
 
   local candidate
   for candidate in "${candidates[@]}"; do

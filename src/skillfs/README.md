@@ -53,7 +53,7 @@ mounted filesystem while ordinary skill files remain backed by the source tree.
 
 ## Scope
 
-- Public CLI commands are `mount`, `stop`, `classify`, `validate`, and `list`.
+- Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, `list`, and `tools` (experimental, requires mcpfs-fusefs).
 - Skill visibility is controlled by `skillfs-views.toml`.
 - FUSE write passthrough is supported while mounted, but only `SKILL.md`
   changes trigger store synchronization.
@@ -132,11 +132,17 @@ make build
 # Validate skills.
 cargo run -p skillfs -- validate /path/to/skills
 
+# Validate an Agent Plugins package (experimental).
+cargo run -p skillfs -- validate --package /path/to/package --format json
+
 # List skills.
 cargo run -p skillfs -- list /path/to/skills
 
 # Generate or inspect skillfs-views.toml.
 cargo run -p skillfs -- classify /path/to/skills
+
+# Explain source precedence and views without mounting.
+cargo run -p skillfs -- explain --config /path/to/skillfs-mount.toml
 
 # Mount the FUSE filesystem.
 cargo run -p skillfs -- mount /path/to/skills /path/to/mountpoint
@@ -154,6 +160,8 @@ Use `skillfs mount --config /path/to/skillfs-mount.toml` with `mountpoint` and
 an ordered `sources` array to aggregate directories. Earlier sources win whole
 skill-name conflicts; multiple distinct sources are read-only. A single source
 is writable unless `--read-only` is supplied. Paths must be absolute.
+Experimental `[[packages]]` entries expose read-only Agent Plugins under
+`/plugins/<id>/` alongside or independently of `sources`.
 Add `--managed` for supervised recovery:
 
 ```bash
@@ -168,6 +176,12 @@ To apply configuration changes, run `skillfs stop <MOUNTPOINT>` successfully,
 then start again with `--config ... --managed`.
 See the [configuration reference](../../docs/user-guide/en/skillfs/index.md#mount-configuration)
 for the TOML example, supported flags, and OpenClaw integration limits.
+
+`explain --config` inspects the current files. For a running Linux managed
+multi-source mount, use `skillfs explain --mountpoint /mnt/skillfs --skill demo`
+to see the worker's selected source and default directory membership.
+See the [diagnostic reference](../../docs/user-guide/en/skillfs/index.md#explain)
+for output and exit codes.
 
 ### Managed Mount Mode
 
@@ -190,9 +204,10 @@ restarts:
 - Only `skillfs stop <MOUNTPOINT>` clears desired mounted state, terminates the
   supervisor/worker, and unmounts. `stop` is idempotent and can be run safely on
   an already-unmounted path. Successful cleanup removes runtime state and the
-  frozen mount configuration. For configuration-based mounts, a busy mount or
-  an unconfirmed unmount returns an error and retains the `stopped` state and
-  frozen configuration; resolve the cause and run `stop` again to retry cleanup.
+  frozen mount configuration. A busy mount keeps its worker and control socket.
+  Release the holder and run `stop` again. If the worker exited, stop can
+  finish cleanup of its recorded backing resources. Mount and stop
+  reject endpoints occupied by another filesystem.
 - If the supervisor is killed with `kill -9`, an orphan worker may continue to
   serve the mount without monitoring. Run `skillfs stop <MOUNTPOINT>` to clean
   residual state, processes, and mounts before starting `mount --managed` again.
@@ -283,8 +298,10 @@ heuristic command normalizations, for example:
 
 - Bare `pip install` / `pip3 install` -> `uv pip install`; interpreter-specific
   `python -m pip` calls and installs with `--user` stay unchanged because uv
-  does not support user-site installs. Bare invocations use a conservative
-  command-position heuristic rather than a complete shell parser; unfinished
+  does not support user-site installs. `PIP_USER` in the mount environment or
+  preceding text on the same line also keeps pip, as do known pip-only options
+  such as `--root` (see the [user guide](../../docs/user-guide/en/skillfs/index.md#read-time-transforms)).
+  Bare invocations use a conservative command-position heuristic; unfinished
   arguments, including line continuations and command substitutions, stay unchanged.
   Descriptor redirections do not end the argument scan. Inline code spans in lists
   or prose are independent; trailing parenthetical notes do not prevent rewriting.
@@ -449,7 +466,7 @@ silently disabled adapter.
 crates/
   skillfs-core/   parser, store, views, compiler, env, watcher
   skillfs-fuse/   FUSE filesystem and POSIX passthrough layer
-  skillfs-cli/    mount / stop / classify / validate / list
+  skillfs-cli/    mount / stop / explain / classify / validate / list / tools
 container/        sidecar image: Dockerfile, entrypoint, preflight, mount probe
 deploy/kubernetes/  Kubernetes sidecar manifests and example skill source
 docs/specs/       implementation specifications
@@ -470,6 +487,12 @@ scripts/          build.sh, test.sh, and optional POSIX harness
   - Verifies that `skill-discover` paths open secondary skills.
   - Verifies passthrough reads for physical files inside a skill directory.
   - Verifies clean unmount through `SIGTERM`.
+- [Optional Hermes test for a mounted plugin](docs/testing/plugin-consumers.md)
+- [Public plugin compatibility tests](docs/testing/plugin-corpus.md).
+  The [workflow](https://github.com/agentic-os-org/ANOLISA/actions/workflows/skillfs-plugin-compatibility.yaml)
+  runs weekly on `main`. To start a manual check, select **Run workflow** on
+  `main`. Download `skillfs-plugin-compatibility` from the run to see results
+  for each package. A failed check also saves the log.
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - Optional external POSIX harness; normal `cargo test` does not depend on it.
 

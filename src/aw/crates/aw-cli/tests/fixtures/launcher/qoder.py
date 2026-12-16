@@ -60,10 +60,19 @@ def hooks(name):
                "tool_use_id": "fixture-call", "tool_name": "custom_tool",
                "tool_input": {"command": option("--tool-command", "echo fixture"), "ratio": 0.125, "标签": "测试"},
                "scenario": scenario, "run_id": run_id}
+    if name == "PreCompact":
+        payload = {"hook_event_name": name, "cwd": os.getcwd(), "session_id": "fixture-session",
+                   "trigger": "manual", "custom_instructions": "private", "transcript_path": "/private"}
     if name == "PostToolUse":
         payload["tool_response"] = os.environ.get("FAKE_QODER_RESULT_TEXT", {"result": "native-output"})
         if "FAKE_QODER_RESULT_BYTES" in os.environ:
             payload["tool_response"] = "x" * int(os.environ["FAKE_QODER_RESULT_BYTES"])
+    if name == "UserPromptSubmit":
+        payload = {"hook_event_name": name, "cwd": os.getcwd(),
+                   "session_id": "fixture-session", "request_set_id": "fixture-request",
+                   "prompt": "check this input", "scenario": scenario}
+        if scenario == "missing-identity":
+            del payload["request_set_id"]
     encoded = (json.dumps(payload, ensure_ascii=False, indent=1) + "\n").encode()
     (root / f"payload-{run_id}-{name}.bin").write_bytes(encoded)
     groups = settings.get("hooks", {}).get(name, [])
@@ -82,7 +91,12 @@ if scenario == "no-hooks":
     print(json.dumps({"events": [], "tool_executed": False}), flush=True)
     sys.exit(0)
 
-blocked = hooks("PreToolUse")
+if scenario == "compact":
+    hooks("PreCompact")
+
+blocked = hooks("UserPromptSubmit") if settings.get("hooks", {}).get("UserPromptSubmit") else False
+if not blocked:
+    blocked = hooks("PreToolUse")
 if not blocked:
     (root / f"tool-{run_id}").write_text("executed")
     hooks("PostToolUse")

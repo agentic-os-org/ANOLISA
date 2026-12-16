@@ -113,7 +113,7 @@ Losing the `ws-state` volume loses the loop image and its data.
    container layer, a Pod restart removes the image while leaving host-level
    loop devices or mounts behind.
 
-4. Point `--mount-path` to a shared volume mounted at the same path in
+4. For BtrfsLoop, point `--mount-path` to a shared volume mounted at the same path in
    both containers. Use `Bidirectional` propagation for the daemon and
    `HostToContainer` for the app. A root filesystem directory is private
    to the daemon's mount namespace, so the app would receive a dangling symlink
@@ -123,21 +123,36 @@ Losing the `ws-state` volume loses the loop image and its data.
    volume mount point itself. `ws-ckpt init` renames the workspace, and
    renaming a mount point fails with `EBUSY`.
 
-6. Enable `shareProcessNamespace: true`. This lets `fuser -m` see
-   application processes while rollback, recovery, and image shrinking check
-   whether a mount is busy.
+6. Enable `shareProcessNamespace: true` so the daemon can see application
+   processes. Loop-image shrinking checks mount occupancy with `fuser -m`, but
+   sharing the process namespace **does not make `recover` check workspace cwd**.
+   Stop related tasks and have processes leave the workspace before recovery;
+   `--force` only skips the prompt, adding no process-occupancy protection. See
+   [recovery safety guidance](../../../docs/user-guide/en/ws-ckpt/troubleshooting.md#recovering-interrupted-initialization-and-stale-registrations).
 
-7. Backend selection is automatic. When the filesystem containing
-   `/var/lib` is btrfs, `auto_detect` selects `BtrfsBase` and
-   operates on subvolumes without a loop device. Filesystems such as ext4 and
-   XFS use the `BtrfsLoop` overmount path.
+7. Automatic backend selection applies to a fresh installation. It chooses the
+   first writable physical btrfs mount, otherwise BtrfsLoop; it does not depend
+   only on the filesystem containing `/var/lib`. For a predictable BtrfsBase
+   deployment, explicitly set `backend.type = "btrfs-base"` and
+   `[backend.btrfs-base] btrfs_mount = "/shared-btrfs"` in the shared config.
+   This must be an existing writable btrfs mount visible at the same path in
+   both containers; data lives in `/shared-btrfs/ws-ckpt-data`. `--mount-path`
+   does not configure BtrfsBase. An unpinned restart uses the mount recorded
+   in `state.json` and fails if it is missing, unmounted, non-btrfs or read-only,
+   rather than choosing another mount. Changing the pin requires a restart and
+   can make old snapshots invisible and prune unpinned index records; switching
+   back does not restore them, and leftover subvolumes return as pinned orphans
+   (see `ws-ckpt list --orphans`). Back up state and data before intentional changes.
 
 8. Share `/etc/ws-ckpt` between both containers.
    `ws-ckpt config --global` writes
    `/etc/ws-ckpt/config.toml` directly, and the daemon reloads its own
-   view of that path. Without the shared volume, the daemon keeps its built-in
-   defaults and policies such as `auto-cleanup` do not take effect.
-   Per-workspace configuration through `config -w` is stored in daemon
+   view of that path. Without the shared volume, the CLI's settings may not
+   reach the daemon, which keeps using its own configuration (built-in defaults
+   when no file exists). The CLI reports an error and exits non-zero if it
+   cannot confirm the file was read or detects differing fields; its local file
+   has still been saved. Fix the shared volume, rerun the command, and confirm
+   success. Per-workspace configuration through `config -w` is stored in daemon
    state and does not have this requirement.
 
 ## SIGTERM and loop device cleanup

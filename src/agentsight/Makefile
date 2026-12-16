@@ -19,14 +19,19 @@ test-raw-package: ## Validate Linux and macOS raw package assembly
 # =============================================================================
 
 .PHONY: test-batch-analysis
-test-batch-analysis: ## Exercise batch discovery and execution without model calls
+test-batch-analysis: ## Exercise batch discovery, execution and source accounting
 	python3 -m unittest discover -s scripts/benchmark/tests -p test_batch_execution_regressions.py
+	python3 -m unittest discover -s scripts/benchmark/tests -p test_batch_source_accounting_regressions.py -v
 
 # Add the dependency separately from the shared native-test rule.
 test: test-batch-analysis
 
+.PHONY: test-scripts
+test-scripts: ## Run the scripts/tests Python test suites
+	cd $(CURDIR) && uv run --python 3.11.6 --with pytest --no-project -m pytest scripts/tests -q
+
 .PHONY: test
-test: test-rpm-packaging test-raw-package ## Run unit tests (fast, no coverage)
+test: test-rpm-packaging test-raw-package test-scripts ## Run unit tests (fast, no coverage)
 	cd $(CURDIR) && cargo test
 
 .PHONY: bench

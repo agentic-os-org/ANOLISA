@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as stdmpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,11 +28,13 @@ struct PendingEvents {
     rescan_retry: Option<Instant>,
     // Consecutive failed scans; reset only after successful recovery.
     rescan_attempts: u32,
+    incomplete: Arc<AtomicBool>,
 }
 
 impl PendingEvents {
     // Schedule and return the chosen delay, doubling up to a 64-second cap.
     fn schedule_rescan_retry(&mut self, now: Instant) -> Duration {
+        self.incomplete.store(true, Ordering::Release);
         let delay = RESCAN_RETRY_DELAY * (1 << self.rescan_attempts.min(6));
         self.rescan_attempts = self.rescan_attempts.saturating_add(1);
         self.rescan_retry = Some(now + delay);
@@ -46,6 +49,8 @@ pub struct IndexWorker {
     handle: Option<thread::JoinHandle<()>>,
     /// Sender to signal shutdown; the watcher thread polls for it.
     cancel_tx: stdmpsc::Sender<()>,
+    /// Shared with searches until a full recovery pass succeeds.
+    pub(super) incomplete: Arc<AtomicBool>,
 }
 
 impl IndexWorker {
@@ -71,9 +76,17 @@ impl IndexWorker {
         let (event_tx, event_rx) = stdmpsc::channel::<notify::Result<notify::Event>>();
         let watcher = watch_mount(&mount, event_tx)?;
 
-        // Preserve synchronous initial indexing. If it fails, the local
-        // watcher is dropped without starting an orphan worker thread.
-        full_scan(&mount, &store, embedding.as_deref(), rt_handle.as_ref())?;
+        // A failed initial scan still needs a live worker to retry after the
+        // writer releases its lock, even if no file changes again.
+        let mut pending = PendingEvents::default();
+        recover(
+            &mount,
+            &store,
+            embedding.as_deref(),
+            rt_handle.as_ref(),
+            &mut pending,
+        );
+        let incomplete = Arc::clone(&pending.incomplete);
 
         let (cancel_tx, cancel_rx) = stdmpsc::channel::<()>();
         let mount_clone = mount.clone();
@@ -92,6 +105,7 @@ impl IndexWorker {
                     rt_clone,
                     cancel_rx,
                     event_rx,
+                    pending,
                 ) {
                     tracing::warn!("index watcher exited: {e}");
                 }
@@ -101,6 +115,7 @@ impl IndexWorker {
         Ok(Self {
             handle: Some(handle),
             cancel_tx,
+            incomplete,
         })
     }
 
@@ -174,10 +189,8 @@ fn run_watcher(
     rt_handle: Option<tokio::runtime::Handle>,
     cancel_rx: stdmpsc::Receiver<()>,
     event_rx: stdmpsc::Receiver<notify::Result<notify::Event>>,
+    mut pending: PendingEvents,
 ) -> Result<()> {
-    // Debounce buffer: track unique paths touched since last flush
-    let mut pending = PendingEvents::default();
-
     loop {
         // Cancellation check (non-blocking)
         if cancel_rx.try_recv().is_ok() {
@@ -275,6 +288,7 @@ fn recover(
             pending.remove.clear();
             pending.rescan_retry = None;
             pending.rescan_attempts = 0;
+            pending.incomplete.store(false, Ordering::Release);
         }
         Err(e) => {
             let retry_delay = pending.schedule_rescan_retry(Instant::now());
@@ -304,14 +318,21 @@ fn flush_pending(
             recover(mount, store, embedding, rt_handle, pending);
         }
     } else if !pending.modify.is_empty() || !pending.remove.is_empty() {
-        flush(
+        if let Err(e) = flush(
             mount,
             store,
             embedding,
             rt_handle,
             &mut pending.modify,
             &mut pending.remove,
-        )?;
+        ) {
+            let retry_delay = pending.schedule_rescan_retry(Instant::now());
+            tracing::warn!(
+                root = %mount.root.display(), error = %e,
+                retry_delay_secs = retry_delay.as_secs(),
+                "index flush failed; full rescan scheduled"
+            );
+        }
     }
     Ok(())
 }
@@ -369,19 +390,39 @@ fn flush(
     // the full subtree is still O(new files) because only directories
     // that received events are expanded, not the entire mount tree.
     let mut expanded: HashSet<PathBuf> = HashSet::new();
+    // Directories whose complete current file set was walked. A directory
+    // moved away and replaced within one debounce window (snapshot restore,
+    // `mv dir aside && mv new dir`) coalesces into a single event for a path
+    // that exists again, so no Remove ever names the old children.
+    let mut walked_dirs: HashSet<String> = HashSet::new();
     for path in pending_modify.iter() {
         if path.is_dir() {
+            let mut complete = true;
             for entry in walkdir::WalkDir::new(path)
                 .follow_links(false)
                 .into_iter()
                 .filter_entry(|e| !is_under_meta(mount, e.path()))
-                .flatten()
-                .filter(|e| e.file_type().is_file())
             {
-                expanded.insert(entry.path().to_path_buf());
+                match entry {
+                    Ok(entry) if entry.file_type().is_file() => {
+                        expanded.insert(entry.path().to_path_buf());
+                    }
+                    Ok(_) => {}
+                    // An unreadable subtree must not read as deleted.
+                    Err(_) => complete = false,
+                }
+            }
+            if complete {
+                if let Some(rel) = relative(mount, path) {
+                    walked_dirs.insert(rel);
+                }
             }
         }
     }
+    // Include non-indexable files too: a conservative superset prevents
+    // pruning a row merely because extraction policy skipped its file.
+    let walked_files: HashSet<String> =
+        expanded.iter().filter_map(|p| relative(mount, p)).collect();
     pending_modify.extend(expanded);
 
     // Phase 2 (lock-free): I/O — stat only. Walking the FS and re-reading
@@ -515,16 +556,49 @@ fn flush(
     // entire walk+extract pass.
     let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
     let agent_id = std::env::var("MCP_CLIENT_NAME").ok();
+    let mut first_error = None;
+    if !walked_dirs.is_empty() {
+        let known_paths = match store.known_paths() {
+            Ok(paths) => paths,
+            Err(error) => {
+                // A transient read error must not terminate the watcher or
+                // discard the normal upserts/removals from this window.
+                tracing::warn!("index prune skipped; known_paths failed: {error}");
+                first_error.get_or_insert(error);
+                Vec::new()
+            }
+        };
+        for known in known_paths {
+            if is_under_walked(&walked_dirs, &known)
+                && !walked_files.contains(&known)
+                // reindex_file can publish a newly written file after the
+                // walk. Recheck absence under the store lock so pruning
+                // does not undo that synchronous visibility guarantee.
+                && matches!(
+                    crate::safe_fs::metadata(mount.root_fd.as_fd(), Path::new(&known)),
+                    Err(MemoryError::NotFound(_))
+                )
+            {
+                to_remove_files.push(known);
+            }
+        }
+    }
+    to_remove_files.sort_unstable();
+    to_remove_files.dedup();
     for rel in to_remove {
         if let Err(e) = store.remove(&rel) {
             tracing::warn!("index remove failed for {rel}: {e}");
+            first_error.get_or_insert(e);
         }
     }
     for rel in to_remove_files {
         match store.remove_file(&rel) {
             Ok(true) => tracing::info!("index entry evicted for {rel}: no longer indexable"),
             Ok(false) => {}
-            Err(e) => tracing::warn!("index file removal failed for {rel}: {e}"),
+            Err(e) => {
+                tracing::warn!("index file removal failed for {rel}: {e}");
+                first_error.get_or_insert(e);
+            }
         }
     }
     let mut failed_text = HashSet::new();
@@ -532,6 +606,7 @@ fn flush(
         if let Err(e) = store.upsert(&rel, mtime, size, &body, agent_id.as_deref()) {
             tracing::warn!("index upsert failed for {rel}: {e}");
             failed_text.insert(rel);
+            first_error.get_or_insert(e);
         }
     }
     for (rel, vec) in to_upsert_vec {
@@ -542,10 +617,20 @@ fn flush(
         }
         if let Err(e) = store.upsert_vec(&rel, &vec) {
             tracing::warn!("index vector upsert failed for {rel}: {e}");
+            first_error.get_or_insert(e);
         }
     }
 
-    Ok(())
+    first_error.map_or(Ok(()), Err)
+}
+
+fn is_under_walked(walked_dirs: &HashSet<String>, known: &str) -> bool {
+    // Probe literal ancestors rather than scanning every walked directory:
+    // cost depends on path depth, and `_`/`%` never act as SQL wildcards.
+    Path::new(known)
+        .ancestors()
+        .skip(1)
+        .any(|parent| parent.to_str().is_some_and(|dir| walked_dirs.contains(dir)))
 }
 
 fn full_scan(
@@ -557,9 +642,11 @@ fn full_scan(
     use walkdir::WalkDir;
 
     let mut failed_text = HashSet::new();
+    let mut first_error = None;
     {
         let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
         let mut seen: HashSet<String> = HashSet::new();
+        let mut traversal_complete = true;
         let agent_id = std::env::var("MCP_CLIENT_NAME").ok();
 
         for entry in WalkDir::new(&mount.root)
@@ -569,7 +656,12 @@ fn full_scan(
         {
             let entry = match entry {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(e) => {
+                    tracing::warn!("index full-scan traversal failed, keeping unseen rows: {e}");
+                    traversal_complete = false;
+                    first_error.get_or_insert(MemoryError::Io(e.into()));
+                    continue;
+                }
             };
             if !entry.file_type().is_file() {
                 continue;
@@ -590,34 +682,58 @@ fn full_scan(
             if !is_indexable(rel_path, meta.len()) {
                 continue;
             }
-            let body = match extract_text(mount.root_fd.as_fd(), rel_path) {
-                Some(b) => b,
-                None => continue,
-            };
-            let mtime = super::store::mtime_ms_of(&meta);
-            // Match the incremental fingerprint: timestamps alone can survive
-            // a rewrite, for example when a restored file retains its mtime.
-            // Same-mtime, same-size rewrites remain undetected.
-            if let Some(known) = store.index_stat_for(&rel) {
-                if known.mtime_ms == mtime && known.size == meta.len() {
+            // Read with the error classification intact: `extract_text`
+            // collapses every failure into `None`, and the stale-row sweep
+            // below treats "not seen" as "gone from disk". A file that is
+            // merely unreadable *right now* (chmod 000, EIO, an atomic
+            // replace race) would be evicted from the index even though it
+            // is still on disk — and because its events were lost (that is
+            // why this rescan runs) nothing would re-index it until the
+            // next overflow rescan or a restart. The incremental flush path
+            // already retains rows on transient read errors; mirror that
+            // here: evict only NotFound (gone) and InvalidData (binary —
+            // same eviction the flush path performs), keep everything else.
+            let body = match crate::safe_fs::read_to_string(mount.root_fd.as_fd(), rel_path) {
+                Ok(b) => b,
+                Err(MemoryError::NotFound(_)) => continue,
+                Err(MemoryError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                Err(e) => {
+                    tracing::warn!("index full-scan read failed for {rel}, keeping its row: {e}");
                     seen.insert(rel.clone());
                     continue;
                 }
+            };
+            let mtime = super::store::mtime_ms_of(&meta);
+            match store.matches_scan_entry(&rel, mtime, meta.len(), &body) {
+                Ok(true) => {
+                    seen.insert(rel);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    "index full-scan lookup failed for {rel}, retrying with upsert: {e}"
+                ),
             }
             if let Err(e) = store.upsert(&rel, mtime, meta.len(), &body, agent_id.as_deref()) {
                 tracing::warn!("index full-scan upsert failed for {rel}: {e}");
                 failed_text.insert(rel.clone());
+                first_error.get_or_insert(e);
             }
             seen.insert(rel);
         }
 
-        // Each known path is a file row. A stale file may now be a directory
-        // whose children were just indexed, so remove only the exact row.
-        let known = store.known_paths()?;
-        for p in known {
-            if !seen.contains(&p) {
-                if let Err(e) = store.remove_file(&p) {
-                    tracing::warn!("index full-scan remove failed for {p}: {e}");
+        // An incomplete walk cannot distinguish deleted files from unvisited
+        // subtrees. Keep their rows until a successful recovery scan can sweep.
+        if traversal_complete {
+            // Each known path is a file row. A stale file may now be a directory
+            // whose children were just indexed, so remove only the exact row.
+            let known = store.known_paths()?;
+            for p in known {
+                if !seen.contains(&p) {
+                    if let Err(e) = store.remove_file(&p) {
+                        tracing::warn!("index full-scan remove failed for {p}: {e}");
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -629,7 +745,7 @@ fn full_scan(
     // file that never received a modify event after the provider was enabled.
     backfill_vectors(mount, store, embedding, rt_handle, &failed_text)?;
 
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Compute and store embeddings for every indexed file that lacks one.
@@ -675,15 +791,17 @@ fn backfill_vectors(
     }
 
     // Phase 3 (locked): write vectors.
+    let mut first_error = None;
     if !to_upsert.is_empty() {
         let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
         for (rel, v) in to_upsert {
             if let Err(e) = store.upsert_vec(&rel, &v) {
                 tracing::warn!("index full-scan vec upsert failed for {rel}: {e}");
+                first_error.get_or_insert(e);
             }
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Drive an async embedding call from sync context, picking the blocking
@@ -756,7 +874,7 @@ mod tests {
     use crate::index::store::mtime_ms_of;
     use crate::ns::Namespace;
     use async_trait::async_trait;
-    use notify::event::{Flag, ModifyKind};
+    use notify::event::{Flag, ModifyKind, RenameMode};
     use std::fs::{self, FileTimes};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
@@ -974,11 +1092,17 @@ mod tests {
         )
         .unwrap();
         let embedding = CountingEmbedding::new();
-        flush_rels(
+        let result = flush(
             &mount,
             &store,
             Some(&embedding),
-            &["failed.md", "healthy.md"],
+            None,
+            &mut HashSet::from([mount.root.join("failed.md"), mount.root.join("healthy.md")]),
+            &mut HashSet::new(),
+        );
+        assert!(
+            result.is_err(),
+            "per-file failures must reach the retry scheduler"
         );
         let store = store.lock().unwrap();
         assert_eq!(embedding.calls(), 2);
@@ -1082,6 +1206,38 @@ mod tests {
         let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
         assert_eq!(vectors.len(), 1);
         assert_eq!(vectors[0].0, "notes-alike/keep.md");
+    }
+
+    #[test]
+    fn directory_remove_event_preserves_case_distinct_sibling() {
+        use notify::event::RemoveKind;
+
+        let (_tmp, mount, store) = setup();
+        let retained = "Notes/a.md";
+        for path in ["notes/a.md", "notes/deep/b.md", retained] {
+            seed_file(&mount, &store, path);
+        }
+        let removed = mount.root.join("notes");
+        fs::remove_dir_all(&removed).unwrap();
+
+        // Deliver only the directory event so descendant unlinks cannot mask a missed cascade.
+        let mut pending = PendingEvents::default();
+        classify(
+            &mount,
+            notify::Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(removed),
+            &mut pending.modify,
+            &mut pending.remove,
+        );
+        flush_pending(&mount, &store, None, None, &mut pending, Instant::now()).unwrap();
+
+        let store = store.lock().unwrap();
+        assert_eq!(store.known_paths().unwrap(), [retained]);
+        let hits = store.search("cobaltzebra", 10, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, retained);
+        let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, retained);
     }
 
     #[test]
@@ -1367,6 +1523,35 @@ mod tests {
         false
     }
 
+    #[test]
+    fn move_out_event_prunes_indexed_directory_descendants() {
+        let (tmp, mount, store) = setup();
+        for path in ["notes/a.md", "notes/deep/b.md", "keep.md"] {
+            seed_file(&mount, &store, path);
+        }
+        let original = mount.root.join("notes");
+        let moved = tmp.path().join("moved-notes");
+        assert!(!moved.starts_with(&mount.root));
+        fs::rename(&original, &moved).unwrap();
+        assert!(moved.join("deep/b.md").is_file());
+
+        // Moving the directory out supplies a rename-from event at the old path.
+        let mut pending = PendingEvents::default();
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(original);
+        classify(&mount, event, &mut pending.modify, &mut pending.remove);
+        flush_pending(&mount, &store, None, None, &mut pending, Instant::now()).unwrap();
+
+        let store = store.lock().unwrap();
+        assert_eq!(store.known_paths().unwrap(), ["keep.md"]);
+        let keyword = store.search("cobaltzebra", 10, false).unwrap();
+        assert_eq!(keyword.len(), 1);
+        assert_eq!(keyword[0].path, "keep.md");
+        let vectors = store.search_vec(&[1.0, 0.0], 10).unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].0, "keep.md");
+    }
+
     /// `classify` files an unlink under `pending_remove` and a rename back
     /// onto the same path under `pending_modify`, so one debounce window can
     /// queue a removal *and* a modification for a file that is still there.
@@ -1409,6 +1594,128 @@ mod tests {
         assert_eq!(hits.len(), 1, "the restored file must still be searchable");
         assert_eq!(hits[0].path, "notes/a.md");
         assert_eq!(stat(&store, "notes/a.md").mtime_ms, indexed.mtime_ms);
+    }
+
+    /// A file that exists but is unreadable at full-scan time (chmod 000,
+    /// EIO, an atomic replace race) must not be evicted from the index: the
+    /// rescan is the only recovery path after an inotify overflow dropped
+    /// the events, so evicting it here leaves it invisible to search until
+    /// the next overflow rescan or a restart. The incremental flush path
+    /// already retains rows on transient read errors; the full scan must
+    /// not be stricter than that.
+    #[test]
+    fn full_scan_keeps_the_row_of_a_temporarily_unreadable_file() {
+        // Root can bypass file permissions, so this fixture requires an
+        // ordinary user to exercise the read-error branch.
+        if nix::unistd::Uid::effective().is_root() {
+            eprintln!("skipped permission-error fixture: running as root");
+            return;
+        }
+        let (_tmp, mount, store) = setup();
+        let root = mount.root.clone();
+        write(&root, "notes/a.md", "cobaltzebra original content");
+        flush_rels(&mount, &store, None, &["notes/a.md"]);
+
+        let path = root.join("notes/a.md");
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let scan_result = full_scan(&mount, &store, None, None);
+        // Restore before assertions so a failure cannot leave the fixture unreadable.
+        std::fs::set_permissions(&path, permissions).unwrap();
+        scan_result.unwrap();
+
+        let hits = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .search("cobaltzebra", 10, false)
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "an unreadable-but-present file must stay indexed"
+        );
+        assert_eq!(hits[0].path, "notes/a.md");
+    }
+
+    #[test]
+    fn unreadable_subtree_keeps_rows_and_retries_recovery_without_new_events() {
+        if nix::unistd::Uid::effective().is_root() {
+            eprintln!("skipped permission-error fixture: running as root");
+            return;
+        }
+        let (_tmp, mount, store) = setup();
+        write(&mount.root, "notes/keep.md", "cobaltzebra original");
+        write(&mount.root, "notes/gone.md", "cobaltzebra removed");
+        write(&mount.root, "outside.md", "cobaltzebra outside");
+        flush_rels(
+            &mount,
+            &store,
+            None,
+            &["notes/keep.md", "notes/gone.md", "outside.md"],
+        );
+        write(&mount.root, "notes/keep.md", "heliotrope replacement");
+        fs::remove_file(mount.root.join("notes/gone.md")).unwrap();
+        write(&mount.root, "outside.md", "heliotrope outside");
+
+        let dir = mount.root.join("notes");
+        let permissions = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut pending = PendingEvents::default();
+        handle_event(
+            &mount,
+            &store,
+            None,
+            None,
+            Ok(notify::Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &mut pending,
+        );
+        let retained = store
+            .lock()
+            .unwrap()
+            .search("cobaltzebra", 10, false)
+            .unwrap();
+        let updated = store
+            .lock()
+            .unwrap()
+            .search("heliotrope", 10, false)
+            .unwrap();
+        // Restore before assertions so failures cannot strand an unreadable fixture.
+        fs::set_permissions(&dir, permissions).unwrap();
+        assert_eq!(retained.len(), 2, "an unvisited subtree must stay indexed");
+        assert_eq!(updated.len(), 1, "readable files still make progress");
+        assert!(pending.incomplete.load(Ordering::Acquire));
+        let retry_at = pending
+            .rescan_retry
+            .expect("incomplete traversal must retry");
+
+        // No new filesystem event is needed to reconcile edits and deletions.
+        flush_pending(&mount, &store, None, None, &mut pending, retry_at).unwrap();
+        assert!(pending.rescan_retry.is_none());
+        assert!(!pending.incomplete.load(Ordering::Acquire));
+        let store = store.lock().unwrap();
+        assert!(store.search("cobaltzebra", 10, false).unwrap().is_empty());
+        assert_eq!(store.search("heliotrope", 10, false).unwrap().len(), 2);
+        assert!(store.index_stat_for("notes/gone.md").is_none());
+    }
+
+    /// The conservative read-error handling above must not weaken the sweep:
+    /// a row whose file really is gone still gets evicted by the full scan.
+    #[test]
+    fn full_scan_still_evicts_rows_whose_file_is_gone() {
+        let (_tmp, mount, store) = setup();
+        let root = mount.root.clone();
+        write(&root, "notes/a.md", "cobaltzebra original content");
+        flush_rels(&mount, &store, None, &["notes/a.md"]);
+
+        std::fs::remove_file(root.join("notes/a.md")).expect("unlink");
+        full_scan(&mount, &store, None, None).unwrap();
+
+        let hits = store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .search("cobaltzebra", 10, false)
+            .unwrap();
+        assert!(hits.is_empty(), "a gone file's row must be evicted");
     }
 
     /// The same regression end to end through the real watcher with embedding
@@ -1723,6 +2030,87 @@ mod tests {
     }
 
     #[test]
+    fn per_file_vector_and_removal_failures_keep_recovery_pending() {
+        for remove in [false, true] {
+            let (_tmp, mount, _) = setup();
+            let db = mount.meta_dir.join("retry.db");
+            let store = Arc::new(Mutex::new(BM25Store::open(&db, 0.0, 0.0, false).unwrap()));
+            seed_file(&mount, &store, "note.md");
+            let conn = rusqlite::Connection::open(db).unwrap();
+            let mut pending = PendingEvents::default();
+            if remove {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_write BEFORE DELETE ON files
+                     WHEN OLD.path = 'note.md'
+                     BEGIN SELECT RAISE(ABORT, 'controlled removal failure'); END;",
+                )
+                .unwrap();
+                fs::remove_file(mount.root.join("note.md")).unwrap();
+                pending.remove.insert(mount.root.join("note.md"));
+            } else {
+                conn.execute_batch(
+                    "CREATE TRIGGER fail_write BEFORE INSERT ON files_vec
+                     WHEN NEW.path = 'note.md'
+                     BEGIN SELECT RAISE(ABORT, 'controlled vector failure'); END;",
+                )
+                .unwrap();
+                write(&mount.root, "note.md", "heliotrope replacement");
+                pending.modify.insert(mount.root.join("note.md"));
+            }
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let embedding: Option<&dyn EmbeddingProvider> = Some(&TestEmbedding);
+            flush_pending(
+                &mount,
+                &store,
+                embedding,
+                Some(runtime.handle()),
+                &mut pending,
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(pending.incomplete.load(Ordering::Acquire));
+            let retry_at = pending.rescan_retry.expect("partial flush must retry");
+            flush_pending(
+                &mount,
+                &store,
+                embedding,
+                Some(runtime.handle()),
+                &mut pending,
+                retry_at,
+            )
+            .unwrap();
+            assert_eq!(
+                pending.rescan_attempts, 2,
+                "partial full scan must remain pending"
+            );
+            assert!(pending.incomplete.load(Ordering::Acquire));
+            conn.execute_batch("DROP TRIGGER fail_write").unwrap();
+            let retry_at = pending.rescan_retry.unwrap();
+            flush_pending(
+                &mount,
+                &store,
+                embedding,
+                Some(runtime.handle()),
+                &mut pending,
+                retry_at,
+            )
+            .unwrap();
+            assert!(pending.rescan_retry.is_none());
+            assert!(!pending.incomplete.load(Ordering::Acquire));
+            let store = store.lock().unwrap();
+            assert_eq!(store.mtime_for("note.md").is_none(), remove);
+            assert_eq!(
+                store
+                    .search_vec(&[1.0, 0.0], 10)
+                    .unwrap()
+                    .iter()
+                    .any(|hit| hit.0 == "note.md"),
+                !remove
+            );
+        }
+    }
+
+    #[test]
     fn failed_recovery_with_empty_buffers_retries() {
         let (_tmp, mount, _) = setup();
         let db_path = mount.meta_dir.join("recovery.db");
@@ -1808,5 +2196,77 @@ mod tests {
         };
         let lite = mount.clone_lite();
         assert_eq!(lite.root_fd.as_raw_fd(), mount.root_fd.as_raw_fd());
+    }
+}
+
+#[cfg(test)]
+mod walked_directory_tests {
+    use super::*;
+
+    #[test]
+    fn walked_directories_match_only_literal_descendants() {
+        let dirs = HashSet::from(["notes".into(), "special_%".into()]);
+        assert!(is_under_walked(&dirs, "notes/a.md"));
+        assert!(is_under_walked(&dirs, "notes/nested/a.md"));
+        assert!(is_under_walked(&dirs, "special_%/a.md"));
+        assert!(!is_under_walked(&dirs, "notes"));
+        assert!(!is_under_walked(&dirs, "notes_x/a.md"));
+        assert!(!is_under_walked(&dirs, "special_x/a.md"));
+        let root = HashSet::from([String::new()]);
+        assert!(is_under_walked(&root, "a.md"));
+        assert!(is_under_walked(&root, "notes/a.md"));
+    }
+
+    #[test]
+    fn failed_prune_read_does_not_abort_future_flushes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let meta_dir = root.join(".anolisa");
+        std::fs::create_dir(&meta_dir).unwrap();
+        std::fs::create_dir(root.join("notes")).unwrap();
+        std::fs::write(root.join("notes/new.md"), "fresh unicorn").unwrap();
+        let mount = MountPointLite {
+            root_fd: Arc::new(crate::safe_fs::open_root(&root).unwrap()),
+            root,
+            meta_dir: meta_dir.clone(),
+            meta_dir_name: ".anolisa".into(),
+        };
+        let db_path = meta_dir.join("test.db");
+        let store = Arc::new(Mutex::new(
+            BM25Store::open(&db_path, 0.0, 0.0, false).unwrap(),
+        ));
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        // Deterministic database read failure without relying on busy-timeout
+        // timing. Restore the temporary schema before the next event batch.
+        connection
+            .execute("ALTER TABLE files RENAME TO unavailable_files", [])
+            .unwrap();
+        let mut modified = HashSet::from([mount.root.join("notes")]);
+        flush(
+            &mount,
+            &store,
+            None,
+            None,
+            &mut modified,
+            &mut HashSet::new(),
+        )
+        .expect_err("a failed index update must reach the watcher retry path");
+        connection
+            .execute("ALTER TABLE unavailable_files RENAME TO files", [])
+            .unwrap();
+        modified.insert(mount.root.join("notes"));
+        flush(
+            &mount,
+            &store,
+            None,
+            None,
+            &mut modified,
+            &mut HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            store.lock().unwrap().known_paths().unwrap(),
+            vec!["notes/new.md"]
+        );
     }
 }

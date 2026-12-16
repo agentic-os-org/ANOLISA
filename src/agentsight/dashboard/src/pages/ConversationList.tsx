@@ -9,6 +9,7 @@ import { InterruptionPanel, ResolvedEventInfo } from '../components/Interruption
 import { EvaluationBadge } from '../components/EvaluationBadge';
 import { EvaluationPanel } from '../components/EvaluationPanel';
 import { DateTimePicker } from '../components/DateTimePicker';
+import { CopyButton } from '../components/CopyButton';
 import { SessionIdHelp } from '../components/SessionIdHelp';
 import { SessionResourceChart } from '../components/SessionResourceChart';
 import { useI18n, useLocaleTag } from '../i18n';
@@ -46,56 +47,37 @@ function shortId(id: string, len = 16): string {
   return id.length > len ? id.slice(0, len) + '…' : id;
 }
 
-/** Copy button with a brief "Copied" feedback */
-const CopyButton: React.FC<{ text: string }> = ({ text }) => {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handleCopy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const done = () => {
-      setCopied(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopied(false), 1500);
-    };
-    // Clipboard API may be unavailable over HTTP; fall back to execCommand
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-    } else {
-      fallbackCopy(text, done);
-    }
-  };
-  return (
-    <button
-      onClick={handleCopy}
-      className={`flex-shrink-0 px-1.5 py-0.5 rounded text-xs transition-colors ${
-        copied
-          ? 'bg-green-100 text-green-600'
-          : 'bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-700'
-      }`}
-      title={t('common.copyFullId')}
-    >
-      {copied ? t('common.copied') : t('common.copy')}
-    </button>
-  );
-};
-
-function fallbackCopy(text: string, done: () => void) {
-  const el = document.createElement('textarea');
-  el.value = text;
-  el.style.position = 'fixed';
-  el.style.opacity = '0';
-  document.body.appendChild(el);
-  el.focus();
-  el.select();
-  try { document.execCommand('copy'); } catch {}
-  document.body.removeChild(el);
-  done();
-}
-
 /** Format token number */
 function fmtTokens(n: number): string {
   return n.toLocaleString();
+}
+
+/** Largest millisecond epoch whose nanosecond value fits in signed 64-bit integer */
+const MAX_EPOCH_MS = 9_223_372_036_854;
+
+/** Parse a bounded positive millisecond epoch timestamp from a URL parameter */
+function parseEpochMs(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 1 || n > MAX_EPOCH_MS) return null;
+  return n;
+}
+
+type SeverityCounts = InterruptionCountResponse['by_severity'];
+
+/** Decrement a known severity count without introducing NaN or unknown keys */
+function decrementSeverityCount(bySeverity: SeverityCounts, severity: string): SeverityCounts {
+  if (!Object.prototype.hasOwnProperty.call(bySeverity, severity)) {
+    return bySeverity;
+  }
+  const key = severity as keyof SeverityCounts;
+  const current = bySeverity[key];
+  if (typeof current !== 'number' || !Number.isFinite(current)) {
+    return bySeverity;
+  }
+  return { ...bySeverity, [key]: Math.max(0, current - 1) };
 }
 
 // ─── Trace sub-table ──────────────────────────────────────────────────────────
@@ -129,6 +111,9 @@ const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, con
     let cancelled = false;
     setLoading(true);
     setPage(0);
+    setTraces([]);
+    setExpandedTracePanel(null);
+    setExpandedEvaluationPanel(null);
     // A previous failure must not survive a successful reload: the render
     // branch keys on `error`, so a transient failure would pin the error
     // panel even after the next fetch returns rows. Guarding the responses
@@ -188,7 +173,9 @@ const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, con
       setEvaluations((prev) => {
         const next = new Map(prev);
         for (const entry of entries) {
-          if (entry.ok && entry.result) {
+          // A manual evaluation may have completed while this cached read
+          // was in flight. Background lookups only hydrate missing results.
+          if (entry.ok && entry.result && !next.has(entry.conversationId)) {
             next.set(entry.conversationId, entry.result);
           }
         }
@@ -313,7 +300,7 @@ const TraceSubTable: React.FC<TraceSubTableProps> = ({ sessionId, detailsId, con
                     >
                       {shortId(tr.conversation_id, 18)}
                     </span>
-                    <CopyButton text={tr.conversation_id} />
+                    <CopyButton text={tr.conversation_id} showIcon={false} />
                   </div>
                 </div>
                 {/* Col 2: User query */}
@@ -695,11 +682,24 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
   // Restore state from URL params (set when navigating to detail page)
   const now = Date.now();
   const defaultPresetMs = 24 * 3600 * 1000;
-  const restoredStart = Number(searchParams.get('start'));
-  const restoredEnd = Number(searchParams.get('end'));
-  const hasCustomTimeRange = Boolean(restoredStart || restoredEnd);
-  const initStart = restoredStart || (now - defaultPresetMs);
-  const initEnd   = restoredEnd || now;
+  const rawStart = searchParams.get('start');
+  const rawEnd = searchParams.get('end');
+  const restoredStart = parseEpochMs(rawStart);
+  const restoredEnd = parseEpochMs(rawEnd);
+  const startInvalid = rawStart !== null && rawStart.trim() !== '' && restoredStart === null;
+  const endInvalid = rawEnd !== null && rawEnd.trim() !== '' && restoredEnd === null;
+  let initStart = now - defaultPresetMs;
+  let initEnd = now;
+  let hasCustomTimeRange = false;
+  if (!startInvalid && !endInvalid && (restoredStart !== null || restoredEnd !== null)) {
+    const candidateStart = restoredStart ?? (now - defaultPresetMs);
+    const candidateEnd = restoredEnd ?? now;
+    if (candidateStart <= candidateEnd) {
+      initStart = candidateStart;
+      initEnd = candidateEnd;
+      hasCustomTimeRange = true;
+    }
+  }
   const initAgent = searchParams.get('agent') ?? '';
 
   // Time range state
@@ -751,15 +751,13 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
   // Called when a single interruption event is resolved inside InterruptionPanel.
   // Decrements counts in all relevant state maps so badges update without re-query.
   const handleResolvedEvent = useCallback((info: ResolvedEventInfo) => {
-    const sev = info.severity as 'critical' | 'high' | 'medium' | 'low';
-
     // 1. Update overview card total + by_severity
     setInterruptionCount(prev => {
       if (!prev) return prev;
       const newTotal = Math.max(0, prev.total - 1);
       return {
         total: newTotal,
-        by_severity: { ...prev.by_severity, [sev]: Math.max(0, prev.by_severity[sev] - 1) },
+        by_severity: decrementSeverityCount(prev.by_severity, info.severity),
       };
     });
 
@@ -784,7 +782,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
         if (!existing) return prev;
         const next = new Map(prev);
         const newTotal = Math.max(0, existing.total - 1);
-        const newBySev = { ...existing.by_severity, [sev]: Math.max(0, existing.by_severity[sev] - 1) };
+        const newBySev = decrementSeverityCount(existing.by_severity, info.severity);
         const newTypes = existing.types.map(t =>
           t.severity === info.severity && t.interruption_type === info.interruption_type
             ? { ...t, count: Math.max(0, t.count - 1) }
@@ -807,7 +805,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
         if (!existing) return prev;
         const next = new Map(prev);
         const newTotal = Math.max(0, existing.total - 1);
-        const newBySev = { ...existing.by_severity, [sev]: Math.max(0, existing.by_severity[sev] - 1) };
+        const newBySev = decrementSeverityCount(existing.by_severity, info.severity);
         const newTypes = existing.types.map(t =>
           t.severity === info.severity && t.interruption_type === info.interruption_type
             ? { ...t, count: Math.max(0, t.count - 1) }
@@ -839,6 +837,8 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
   // late response would otherwise render data for the previous filters.
   const loadRequestIdRef = useRef(0);
   const agentNamesRequestIdRef = useRef(0);
+  // Agent filter committed by the last successful query (for cross-page links)
+  const [queriedAgent, setQueriedAgent] = useState<string>('');
 
   // Load agent names whenever time range changes (for dropdown options)
   const loadAgentNames = useCallback(async (sMs: number, eMs: number) => {
@@ -848,8 +848,14 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
       const names = await fetchAgentNames(sMs * 1_000_000, eMs * 1_000_000);
       if (requestId !== agentNamesRequestIdRef.current) return;
       setAgentNames(names);
-      // If currently selected agent is no longer in list, reset
-      setSelectedAgent((prev) => (names.includes(prev) ? prev : ''));
+      // Match case-insensitively to align with backend COLLATE NOCASE,
+      // canonicalizing to the returned option spelling when present.
+      setSelectedAgent((prev) => {
+        if (!prev) return '';
+        if (names.includes(prev)) return prev;
+        const lower = prev.toLowerCase();
+        return names.find((name) => name.toLowerCase() === lower) ?? '';
+      });
     } catch {
       // silently ignore — agent name list is best-effort
     } finally {
@@ -862,6 +868,9 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
   // Load agent names on mount and on time range changes
   useEffect(() => {
     loadAgentNames(startMs, endMs);
+    return () => {
+      agentNamesRequestIdRef.current += 1;
+    };
   }, [startMs, endMs, loadAgentNames]);
 
   // Shared data-fetch helper: runs all 7 parallel queries and updates state.
@@ -891,6 +900,8 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
     ]);
       if (requestId !== loadRequestIdRef.current) return { ok: true, requestId };
       setSessions(sessData);
+      setQueryRangeNs([startNs, endNs]);
+      setQueriedAgent(agent ?? '');
       setTokenSeries(tsData.token_series);
       setModelSeries(tsData.model_series);
       setInterruptionCount(intData);
@@ -924,7 +935,6 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
     const startNs = startMs * 1_000_000;
     const endNs = effectiveEnd * 1_000_000;
     const agent = selectedAgent || undefined;
-    setQueryRangeNs([startNs, endNs]);
     syncParams(startMs, effectiveEnd, selectedAgent);
 
     const { ok, error, requestId } = await runQuery(startNs, endNs, agent);
@@ -942,13 +952,16 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
       const endNs = initEnd * 1_000_000;
       const agent = initAgent || undefined;
       setHasQueried(true);
-      setQueryRangeNs([startNs, endNs]);
       void runQuery(startNs, endNs, agent).then(({ ok, error, requestId }) => {
         if (!ok && requestId === loadRequestIdRef.current) {
           setError((error as Error)?.message ?? t('cl.queryFailed'));
         }
       });
     }
+    return () => {
+      hasRestoredRef.current = false;
+      loadRequestIdRef.current += 1;
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1247,7 +1260,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
                                   {shortId(sess.session_id, 20)}
                                 </span>
                               </button>
-                              <CopyButton text={sess.session_id} />
+                              <CopyButton text={sess.session_id} showIcon={false} />
                             </div>
                           </td>
                           <td className="px-4 lg:px-6 py-4 text-sm text-gray-700">
@@ -1276,10 +1289,10 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
                               if (!saved) return <span className="text-xs text-gray-300">—</span>;
                               const params = new URLSearchParams({
                                 session_id: sess.session_id,
-                                start: String(startMs),
-                                end: String(endMs),
+                                start: String(Math.round(queryRangeNs[0] / 1_000_000)),
+                                end: String(Math.round(queryRangeNs[1] / 1_000_000)),
                               });
-                              if (selectedAgent) params.set('agent', selectedAgent);
+                              if (queriedAgent) params.set('agent', queriedAgent);
                               return (
                                 <a
                                   href={`#/savings?${params.toString()}`}
@@ -1322,7 +1335,7 @@ export const ConversationList: React.FC<ConversationListProps> = () => {
                         {/* Expanded trace sub-table */}
                         {isExpanded && (
                           <TraceSubTable
-                            key={`${sess.session_id}-${queryRangeNs[0]}`}
+                            key={`${sess.session_id}-${queryRangeNs[0]}-${queryRangeNs[1]}`}
                             sessionId={sess.session_id}
                             detailsId={detailsId}
                             conversationInterruptionCounts={conversationInterruptionCounts}

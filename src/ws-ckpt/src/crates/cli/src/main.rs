@@ -9,20 +9,27 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use ws_ckpt_common::{
-    decode_payload, default_auto_cleanup_keep, encode_frame, load_config_file, save_config_file,
-    ChangeType, CleanupRetention, DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp,
-    RecoveryPreview, Request, Response, SnapshotListItem, WorkspacePolicyJson,
-    ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH, DEFAULT_AUTO_CLEANUP,
-    DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    decode_payload, default_auto_cleanup_keep, encode_frame, escape_terminal_text,
+    load_config_file, load_config_file_unvalidated, save_config_file, ChangeType, CleanupRetention,
+    DaemonConfig, ErrorCode, GlobalConfigJson, PolicyFieldOp, RecoveryPreview, Request, Response,
+    SnapshotListItem, StatusReport, WorkspacePolicyJson, ADVISORY_SNAPSHOT_LIMIT, CONFIG_FILE_PATH,
+    DEFAULT_AUTO_CLEANUP, DEFAULT_AUTO_CLEANUP_INTERVAL_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
     DEFAULT_IMG_MAX_PERCENT, DEFAULT_IMG_SIZE_GB, DEFAULT_MOUNT_PATH, DEFAULT_SOCKET_PATH,
     GLOBAL_CONFIG_JSON_SCHEMA, MAX_FRAME_SIZE, MAX_LIST_PAGE_ITEMS, OVERVIEW_JSON_SCHEMA,
 };
 
 use std::cell::RefCell;
 
+mod checkpoint;
+mod rollback;
+
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
 const ADVISORY_FS_USAGE_PCT: f64 = 90.0;
 const ADVISORY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(30);
+/// Watcher-health sidecar timeout for `status`: interactive, and the
+/// daemon-side computation is a lock walk over registered workspaces, so
+/// it gets more headroom than the post-command advisory poll.
+const WATCHER_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const DEFAULT_LIST_PAGE_LIMIT: u32 = 1000;
 
 // JSON output buffer: handlers stage their payload here so main() can wrap
@@ -85,8 +92,8 @@ struct ConfigArgs {
     #[arg(long)]
     health_check_interval: Option<u64>,
 
-    /// Set target image size in GB (image will be grown/shrunk at next daemon restart).
-    /// Global-only.
+    /// Set target image size in GiB, minimum 5 (image will be grown/shrunk at
+    /// next daemon restart). Global-only.
     #[arg(long)]
     img_size: Option<u64>,
 
@@ -124,7 +131,7 @@ struct ConfigArgs {
 enum Commands {
     /// Start the ws-ckpt daemon (manual mode)
     Daemon {
-        /// btrfs filesystem mount point
+        /// BtrfsLoop image mount point. BtrfsBase uses backend.btrfs-base.btrfs_mount.
         #[arg(long, default_value = DEFAULT_MOUNT_PATH)]
         mount_path: PathBuf,
 
@@ -164,11 +171,27 @@ enum Commands {
         /// Additional metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Use a registered workspace and an exact generation. Read the operation from stdin
+        #[arg(long, requires = "json", conflicts_with_all = ["snapshot", "legacy_id", "message", "metadata"])]
+        guarded: bool,
+
+        /// Return a single versioned JSON result for a guarded operation
+        #[arg(long, requires = "guarded")]
+        json: bool,
+
+        /// Read the live generation for an exact registered path without creating a snapshot
+        #[arg(long, requires = "guarded", conflicts_with = "result")]
+        check: bool,
+
+        /// Look up a guarded operation by workspace ID and the original stdin JSON
+        #[arg(long, requires = "guarded")]
+        result: bool,
     },
 
     /// Rollback workspace to a specific snapshot
     Rollback {
-        /// Workspace path or ID (absolute path, relative path, or workspace ID)
+        /// Workspace path or ID. Guarded modes use the registered path, except --result uses the workspace ID
         #[arg(long, short = 'w', value_parser = workspace_value_parser())]
         workspace: String,
 
@@ -183,6 +206,22 @@ enum Commands {
         /// Preview file changes without executing rollback
         #[arg(long)]
         preview: bool,
+
+        /// Use an exact guarded preview, confirmed execution, or durable result lookup
+        #[arg(long, requires = "json", conflicts_with = "num_ancestors")]
+        guarded: bool,
+
+        /// Return a single versioned JSON result
+        #[arg(long)]
+        json: bool,
+
+        /// Check the guarded protocol for a registered workspace path
+        #[arg(long, requires = "guarded", conflicts_with_all = ["to", "preview", "result"])]
+        check: bool,
+
+        /// Query guarded evidence for a workspace ID and the operation read from stdin
+        #[arg(long, requires = "guarded", conflicts_with_all = ["to", "preview"])]
+        result: bool,
     },
 
     /// Delete a specific snapshot
@@ -221,6 +260,10 @@ enum Commands {
         /// Opaque continuation token returned by a previous page
         #[arg(long)]
         cursor: Option<String>,
+
+        /// List newest snapshots first. Repeat this option with a reverse cursor.
+        #[arg(long)]
+        reverse: bool,
     },
 
     /// Show diff between two snapshots, or between a snapshot and the current workspace
@@ -236,6 +279,10 @@ enum Commands {
         /// Target snapshot (ID or name); omit to diff against current workspace
         #[arg(long, short = 't', value_parser = snapshot_id_value_parser())]
         to: Option<String>,
+
+        /// Output format: text or json (default: text)
+        #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+        format: String,
     },
 
     /// Show daemon and workspace status
@@ -330,6 +377,8 @@ enum PluginRuntime {
 async fn main() {
     let cli = Cli::parse();
     let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { guarded: true, .. });
+    let rollback_json = matches!(cli.command, Commands::Rollback { json: true, .. });
     let start = std::time::Instant::now();
 
     match run(cli).await {
@@ -342,12 +391,19 @@ async fn main() {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
                     println!("{}", serde_json::to_string_pretty(&data).unwrap());
+                    if (rollback_json && !rollback::succeeded(&data))
+                        || (checkpoint_json && !checkpoint::succeeded(&data))
+                    {
+                        process::exit(1);
+                    }
                 } else {
                     println!("Completed in {:.3}s", elapsed);
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
-            print_health_advisory_if_needed().await;
+            if !rollback_json && !checkpoint_json {
+                print_health_advisory_if_needed().await;
+            }
         }
         Err(e) => {
             let elapsed = start.elapsed().as_secs_f64();
@@ -372,6 +428,56 @@ async fn main() {
     }
 }
 
+fn load_daemon_config(
+    config_path: &std::path::Path,
+    mount_path: PathBuf,
+    socket: PathBuf,
+    log_level: String,
+) -> Result<DaemonConfig> {
+    let file_config = load_config_file(config_path).with_context(|| {
+        format!(
+            "Failed to load {}; refusing default backend selection",
+            config_path.display()
+        )
+    })?;
+    Ok(DaemonConfig {
+        mount_path,
+        socket_path: socket,
+        log_level,
+        auto_cleanup: file_config.auto_cleanup.unwrap_or(DEFAULT_AUTO_CLEANUP),
+        auto_cleanup_keep: file_config
+            .auto_cleanup_keep
+            .clone()
+            .unwrap_or_else(default_auto_cleanup_keep),
+        auto_cleanup_interval_secs: file_config
+            .auto_cleanup_interval_secs
+            .unwrap_or(DEFAULT_AUTO_CLEANUP_INTERVAL_SECS),
+        health_check_interval_secs: file_config
+            .health_check_interval_secs
+            .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL_SECS),
+        backend_type: file_config.backend.r#type.clone(),
+        btrfs_mount: file_config
+            .backend
+            .btrfs_base
+            .as_ref()
+            .and_then(|b| b.btrfs_mount.clone()),
+        img_size: file_config
+            .backend
+            .btrfs_loop
+            .as_ref()
+            .and_then(|b| b.img_size)
+            .unwrap_or(DEFAULT_IMG_SIZE_GB),
+        img_max_percent: file_config
+            .backend
+            .btrfs_loop
+            .as_ref()
+            .and_then(|b| b.img_max_percent)
+            .unwrap_or(DEFAULT_IMG_MAX_PERCENT * 100.0),
+        min_free_bytes: 512 * 1024 * 1024,
+        min_free_percent: 1.0,
+    })
+}
+
 async fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Commands::Daemon {
@@ -379,46 +485,12 @@ async fn run(cli: Cli) -> Result<()> {
             socket,
             log_level,
         } => {
-            // Load auto-cleanup settings from config file
-            let file_config = load_config_file(std::path::Path::new(CONFIG_FILE_PATH))
-                .unwrap_or_else(|e| {
-                    eprintln!(
-                        "Warning: failed to load {}: {}, using defaults",
-                        CONFIG_FILE_PATH, e
-                    );
-                    Default::default()
-                });
-            let config = DaemonConfig {
+            let config = load_daemon_config(
+                std::path::Path::new(CONFIG_FILE_PATH),
                 mount_path,
-                socket_path: socket,
+                socket,
                 log_level,
-                auto_cleanup: file_config.auto_cleanup.unwrap_or(DEFAULT_AUTO_CLEANUP),
-                auto_cleanup_keep: file_config
-                    .auto_cleanup_keep
-                    .clone()
-                    .unwrap_or_else(default_auto_cleanup_keep),
-                auto_cleanup_interval_secs: file_config
-                    .auto_cleanup_interval_secs
-                    .unwrap_or(DEFAULT_AUTO_CLEANUP_INTERVAL_SECS),
-                health_check_interval_secs: file_config
-                    .health_check_interval_secs
-                    .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL_SECS),
-                backend_type: file_config.backend.r#type.clone(),
-                img_size: file_config
-                    .backend
-                    .btrfs_loop
-                    .as_ref()
-                    .and_then(|b| b.img_size)
-                    .unwrap_or(DEFAULT_IMG_SIZE_GB),
-                img_max_percent: file_config
-                    .backend
-                    .btrfs_loop
-                    .as_ref()
-                    .and_then(|b| b.img_max_percent)
-                    .unwrap_or(DEFAULT_IMG_MAX_PERCENT * 100.0),
-                min_free_bytes: 512 * 1024 * 1024,
-                min_free_percent: 1.0,
-            };
+            )?;
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
@@ -444,7 +516,15 @@ async fn run(cli: Cli) -> Result<()> {
             legacy_id,
             message,
             metadata,
+            guarded,
+            check,
+            result,
+            ..
         } => {
+            if guarded {
+                emit_json(checkpoint::run_json(&workspace, check, result).await);
+                return Ok(());
+            }
             let id = match (snapshot, legacy_id) {
                 (_, Some(legacy)) => {
                     eprintln!("Warning: --id/-i is deprecated, use --snapshot/-s instead");
@@ -473,7 +553,33 @@ async fn run(cli: Cli) -> Result<()> {
             to,
             num_ancestors,
             preview,
+            guarded,
+            json,
+            check,
+            result,
         } => {
+            if json {
+                let mode = if check {
+                    rollback::Mode::Check
+                } else if result {
+                    rollback::Mode::Result
+                } else if preview {
+                    rollback::Mode::Preview
+                } else {
+                    rollback::Mode::Execute
+                };
+                emit_json(
+                    rollback::run_json(
+                        resolve_workspace_arg(&workspace),
+                        to,
+                        num_ancestors,
+                        guarded,
+                        mode,
+                    )
+                    .await,
+                );
+                return Ok(());
+            }
             if to.is_none() && num_ancestors.is_none() {
                 anyhow::bail!("either --snapshot/-s or --num-ancestors/-n must be specified");
             }
@@ -514,30 +620,37 @@ async fn run(cli: Cli) -> Result<()> {
             orphans,
             limit,
             cursor,
+            reverse,
         } => {
             let workspace = workspace.as_deref().map(resolve_workspace_arg);
             let explicit_page = limit.is_some() || cursor.is_some();
             let page_limit = limit.unwrap_or(DEFAULT_LIST_PAGE_LIMIT);
+            let request_page = |cursor| {
+                if reverse {
+                    Request::ListPageReverse {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                } else {
+                    Request::ListPage {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                }
+            };
             if explicit_page {
-                let request = Request::ListPage {
-                    orphans_only: orphans,
-                    workspace,
-                    limit: page_limit,
-                    cursor,
-                };
-                let response = send_request_to_daemon(&request).await?;
+                let response = send_request_to_daemon(&request_page(cursor)).await?;
                 handle_list_page_response(response, &format, true)?;
             } else {
                 let mut all = Vec::new();
                 let mut next_cursor = None;
                 loop {
-                    let request = Request::ListPage {
-                        orphans_only: orphans,
-                        workspace: workspace.clone(),
-                        limit: page_limit,
-                        cursor: next_cursor.take(),
-                    };
-                    let response = send_request_to_daemon(&request).await?;
+                    let response =
+                        send_request_to_daemon(&request_page(next_cursor.take())).await?;
                     next_cursor = accept_list_page(&mut all, response)?;
                     if next_cursor.is_none() {
                         break;
@@ -550,6 +663,7 @@ async fn run(cli: Cli) -> Result<()> {
             workspace,
             from,
             to,
+            format,
         } => {
             let request = Request::Diff {
                 workspace: resolve_workspace_arg(&workspace),
@@ -558,14 +672,19 @@ async fn run(cli: Cli) -> Result<()> {
             };
 
             let response = send_request_to_daemon(&request).await?;
-            handle_diff_response(response)?;
+            handle_diff_response(response, &format)?;
         }
         Commands::Status { workspace, format } => {
             let request = Request::Status {
                 workspace: workspace.as_deref().map(resolve_workspace_arg),
             };
             let response = send_request_to_daemon(&request).await?;
-            handle_status_response(response, &format)?;
+            // Watcher health rides a sidecar request so the bincode status
+            // layout stays byte-compatible with older daemons and the
+            // cosh-ng mirror (#7592 review). An older daemon fails the
+            // request and the section is simply omitted.
+            let watcher_health = fetch_watcher_health().await;
+            handle_status_response(response, &format, watcher_health)?;
         }
         Commands::Cleanup { workspace, keep } => {
             let request = Request::Cleanup {
@@ -605,15 +724,24 @@ fn get_socket_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOCKET_PATH))
 }
 
-/// Clap value parser that rejects empty and whitespace-only workspace strings.
-/// Stricter than `NonEmptyStringValueParser`, which only rejects `""`.
+/// Reject blank workspace selectors and expand the caller's `.` and `..`.
 fn workspace_value_parser() -> impl TypedValueParser<Value = String> {
     StringValueParser::new().try_map(|s: String| {
         if s.trim().is_empty() {
-            Err("workspace argument must not be empty or whitespace")
-        } else {
-            Ok(s)
+            return Err("workspace argument must not be empty or whitespace".to_owned());
         }
+        if matches!(s.as_str(), "." | "..") {
+            // These refer to the CLI's physical working directory. Only resolve
+            // these two selectors: a named final symlink can be the registration.
+            let path = std::fs::canonicalize(&s).map_err(|error| {
+                format!("cannot resolve workspace {s:?} from current directory: {error}")
+            })?;
+            return path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "workspace path is not valid UTF-8".to_owned());
+        }
+        Ok(s)
     })
 }
 
@@ -857,8 +985,8 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// the user-facing path is a symlink (e.g. `/tmp/test-ws -> /mnt/btrfs-workspace/ws-xxx`).
 /// The daemon registers the symlink path, so we must preserve it.
 ///
-/// Assumes the input has already been validated non-empty by
-/// `workspace_value_parser`; callers feeding raw strings should validate first.
+/// `workspace_value_parser` has already rejected blanks and expanded standalone
+/// `.` and `..` in the caller's directory.
 fn resolve_workspace_arg(workspace: &str) -> String {
     let path = std::path::Path::new(workspace);
     // If it looks like a workspace ID (no path separators), pass through unchanged
@@ -878,59 +1006,105 @@ fn resolve_workspace_arg(workspace: &str) -> String {
 
 /// Send a request to the daemon via Unix Socket and receive a response
 async fn send_request_to_daemon(request: &Request) -> Result<Response> {
-    let socket_path = get_socket_path();
-
-    let mut stream = UnixStream::connect(&socket_path).await.map_err(|e| {
-        match e.kind() {
-            std::io::ErrorKind::NotFound => {
+    match send_request(request, configured_peer_uid()?).await {
+        Ok(response) => Ok(response),
+        Err(IpcFailure::Connect(error)) => match error.kind() {
+            io::ErrorKind::NotFound => {
                 eprintln!("\x1b[31m\u{2717} Daemon is not running.\x1b[0m");
                 eprintln!("  Start the systemd service `ws-ckpt`, or its daemon container.");
                 process::exit(1);
             }
-            std::io::ErrorKind::ConnectionRefused => {
+            io::ErrorKind::ConnectionRefused => {
                 eprintln!(
                     "\x1b[33m\u{26a0} Daemon is starting up. Please retry in a few seconds.\x1b[0m"
                 );
                 process::exit(1);
             }
-            _ => {}
-        }
-        anyhow::anyhow!(
-            "Failed to connect to ws-ckpt daemon ({}): {}",
-            socket_path.display(),
-            e
-        )
-    })?;
+            _ => Err(IpcFailure::Connect(error).into_error()),
+        },
+        Err(error) => Err(error.into_error()),
+    }
+}
 
-    // Send request
-    let frame = encode_frame(request)?;
+enum IpcFailure {
+    Connect(io::Error),
+    BeforeSend(anyhow::Error),
+    PossiblyApplied(anyhow::Error),
+}
+
+impl IpcFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Connect(error) => anyhow::Error::new(error).context(format!(
+                "Failed to connect to ws-ckpt daemon ({})",
+                get_socket_path().display()
+            )),
+            Self::BeforeSend(error) | Self::PossiblyApplied(error) => error,
+        }
+    }
+}
+
+fn effective_uid() -> Result<u32> {
+    // The credentials on a local socket pair describe the process that created it.
+    let (stream, _peer) = UnixStream::pair()?;
+    Ok(stream.peer_cred()?.uid())
+}
+
+fn configured_peer_uid() -> Result<Option<u32>> {
+    (std::env::var("WS_CKPT_REQUIRE_TRUSTED_PEER").as_deref() == Ok("1"))
+        .then(effective_uid)
+        .transpose()
+}
+
+fn verify_peer(stream: &UnixStream, caller_uid: u32) -> Result<()> {
+    let uid = stream
+        .peer_cred()
+        .context("read ws-ckpt peer credentials")?
+        .uid();
+    anyhow::ensure!(
+        uid == 0 || uid == caller_uid,
+        "untrusted ws-ckpt socket peer UID {uid}"
+    );
+    Ok(())
+}
+
+async fn send_request(
+    request: &Request,
+    trusted_peer_uid: Option<u32>,
+) -> std::result::Result<Response, IpcFailure> {
+    let mut stream = UnixStream::connect(get_socket_path())
+        .await
+        .map_err(IpcFailure::Connect)?;
+    if let Some(uid) = trusted_peer_uid {
+        verify_peer(&stream, uid).map_err(IpcFailure::BeforeSend)?;
+    }
+
+    let frame = encode_frame(request).map_err(|error| IpcFailure::BeforeSend(error.into()))?;
+    // write_all can fail after transmitting part of the request.
+    exchange_frame(&mut stream, &frame)
+        .await
+        .map_err(IpcFailure::PossiblyApplied)
+}
+
+async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Response> {
     stream
-        .write_all(&frame)
+        .write_all(frame)
         .await
         .context("failed to send request")?;
-
-    // Read response: 4-byte LE length + payload
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
+    let len = stream
+        .read_u32_le()
         .await
         .context("failed to read response length")?;
-    let len = u32::from_le_bytes(len_buf);
-    if len > MAX_FRAME_SIZE {
-        anyhow::bail!(
-            "Response frame too large: {} bytes (max {})",
-            len,
-            MAX_FRAME_SIZE
-        );
-    }
-    let mut payload = vec![0u8; len as usize];
+    anyhow::ensure!(
+        len <= MAX_FRAME_SIZE,
+        "Response frame too large: {len} bytes (max {MAX_FRAME_SIZE})"
+    );
+    let mut payload = vec![0; len as usize];
     stream
         .read_exact(&mut payload)
         .await
         .context("failed to read response payload")?;
-
-    let response: Response = decode_payload(&payload)?;
-    Ok(response)
+    Ok(decode_payload(&payload)?)
 }
 
 /// Best-effort pre-view reload. `None` = global only; `Some(ws)` = global + that ws.
@@ -959,39 +1133,9 @@ async fn silent_reload(req: &Request) {
 
 /// Silent IPC: errors bubble up so the caller can ignore them; never `process::exit`.
 async fn try_send_request_to_daemon_silent(request: &Request) -> Result<Response> {
-    let socket_path = get_socket_path();
-
-    let mut stream = UnixStream::connect(&socket_path)
+    send_request(request, configured_peer_uid()?)
         .await
-        .context("connect to daemon (silent)")?;
-
-    let frame = encode_frame(request)?;
-    stream
-        .write_all(&frame)
-        .await
-        .context("send request (silent)")?;
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .context("read response length (silent)")?;
-    let len = u32::from_le_bytes(len_buf);
-    if len > MAX_FRAME_SIZE {
-        anyhow::bail!(
-            "Response frame too large: {} bytes (max {})",
-            len,
-            MAX_FRAME_SIZE
-        );
-    }
-    let mut payload = vec![0u8; len as usize];
-    stream
-        .read_exact(&mut payload)
-        .await
-        .context("read response payload (silent)")?;
-
-    let response: Response = decode_payload(&payload)?;
-    Ok(response)
+        .map_err(IpcFailure::into_error)
 }
 
 /// Emit a best-effort advisory to stderr when any threshold is crossed.
@@ -1060,26 +1204,39 @@ async fn print_health_advisory_if_needed() {
 async fn handle_response(response: Response, original_request: &Request) -> Result<()> {
     match response {
         Response::InitOk { ws_id } => {
-            println!("\x1b[32m✓ Workspace initialized: {}\x1b[0m", ws_id);
+            println!(
+                "\x1b[32m✓ Workspace initialized: {}\x1b[0m",
+                escape_terminal_text(&ws_id)
+            );
         }
         Response::CheckpointOk { snapshot_id } => {
-            println!("\x1b[32m✓ Checkpoint created: {}\x1b[0m", snapshot_id);
+            println!(
+                "\x1b[32m✓ Checkpoint created: {}\x1b[0m",
+                escape_terminal_text(&snapshot_id)
+            );
         }
         Response::RollbackOk { from, to } => {
             println!(
                 "\x1b[32m✓ Rolled back workspace {} to snapshot: {}\x1b[0m",
-                from, to
+                escape_terminal_text(&from),
+                escape_terminal_text(&to)
             );
         }
         Response::DeleteOk { target } => {
-            println!("\x1b[32m✓ Deleted: {}\x1b[0m", target);
+            println!(
+                "\x1b[32m✓ Deleted: {}\x1b[0m",
+                escape_terminal_text(&target)
+            );
         }
         Response::RecoverWithWarning { workspace, warning } => {
-            eprintln!("WARNING: {}", warning);
-            println!("Workspace recovered: {}", workspace);
+            print_recovery_warning(&warning);
+            println!("Workspace recovered: {}", escape_terminal_text(&workspace));
         }
         Response::RecoverOk { workspace } => {
-            println!("\x1b[32m\u{2713} Workspace recovered: {}\x1b[0m", workspace);
+            println!(
+                "\x1b[32m\u{2713} Workspace recovered: {}\x1b[0m",
+                escape_terminal_text(&workspace)
+            );
         }
         Response::Error {
             code: ErrorCode::ConfirmationRequired,
@@ -1214,13 +1371,6 @@ fn snapshot_item_json(item: &SnapshotListItem) -> Result<serde_json::Value> {
     }
 }
 
-fn list_item_workspace(item: &SnapshotListItem) -> &str {
-    match item {
-        SnapshotListItem::Full(entry) => &entry.workspace,
-        SnapshotListItem::Summary(summary) => &summary.workspace,
-    }
-}
-
 fn render_snapshot_list(
     snapshots: Vec<SnapshotListItem>,
     next_cursor: Option<String>,
@@ -1243,10 +1393,18 @@ fn render_snapshot_list(
         return Ok(());
     }
 
+    write_snapshot_table(&mut io::stdout().lock(), &snapshots, next_cursor.as_deref())
+}
+
+fn write_snapshot_table(
+    writer: &mut impl Write,
+    snapshots: &[SnapshotListItem],
+    next_cursor: Option<&str>,
+) -> Result<()> {
     if snapshots.is_empty() {
-        println!("No snapshots found.");
+        writeln!(writer, "No snapshots found.")?;
         if let Some(cursor) = next_cursor {
-            println!("Next cursor: {cursor}");
+            writeln!(writer, "Next cursor: {cursor}")?;
         }
         return Ok(());
     }
@@ -1265,63 +1423,68 @@ fn render_snapshot_list(
     let hdr_date_owned = format!("CREATED (UTC{local_offset})");
     let hdr_date = hdr_date_owned.as_str();
     let hdr_msg = "MESSAGE";
-    let id_len = |item: &SnapshotListItem| match item {
-        SnapshotListItem::Full(entry) => {
-            entry.id.len() + usize::from(entry.meta.missing) * " [MISSING]".len()
-        }
-        SnapshotListItem::Summary(summary) => {
-            summary.id.len()
-                + usize::from(summary.missing) * " [MISSING]".len()
-                + " [SUMMARY]".len()
-        }
-    };
-    let w_ws = snapshots
+    let rows: Vec<_> = snapshots
         .iter()
-        .map(|item| list_item_workspace(item).len())
+        .map(|item| {
+            let (workspace, id, created_at, pinned, message) = match item {
+                SnapshotListItem::Full(entry) => (
+                    entry.workspace.as_str(),
+                    if entry.meta.missing {
+                        format!("{} [MISSING]", entry.id)
+                    } else {
+                        entry.id.clone()
+                    },
+                    entry.meta.created_at,
+                    entry.meta.pinned,
+                    entry.meta.message.as_deref().unwrap_or("-").to_string(),
+                ),
+                SnapshotListItem::Summary(summary) => (
+                    summary.workspace.as_str(),
+                    format!(
+                        "{}{} [SUMMARY]",
+                        summary.id,
+                        if summary.missing { " [MISSING]" } else { "" }
+                    ),
+                    summary.created_at,
+                    summary.pinned,
+                    format!("details omitted: {}", summary.omitted_fields.join(", ")),
+                ),
+            };
+            (
+                escape_terminal_text(workspace),
+                escape_terminal_text(&id),
+                created_at,
+                pinned,
+                escape_terminal_text(&message),
+            )
+        })
+        .collect();
+    let w_ws = rows
+        .iter()
+        .map(|row| row.0.chars().count())
         .max()
         .unwrap_or(0)
         .max(hdr_ws.len());
-    let w_snap = snapshots
+    let w_snap = rows
         .iter()
-        .map(id_len)
+        .map(|row| row.1.chars().count())
         .max()
         .unwrap_or(0)
         .max(hdr_snap.len());
     let w_date = 19_usize.max(hdr_date.len());
-    println!(
+    writeln!(
+        writer,
         "{:<w_ws$} {:<w_snap$} {:<w_date$} PINNED {}",
         hdr_ws, hdr_snap, hdr_date, hdr_msg,
-    );
-    println!(
+    )?;
+    writeln!(
+        writer,
         "{}",
         "-".repeat(w_ws + w_snap + w_date + hdr_msg.len() + 10)
-    );
-    for item in &snapshots {
-        let (workspace, id, created_at, pinned, message) = match item {
-            SnapshotListItem::Full(entry) => (
-                entry.workspace.as_str(),
-                if entry.meta.missing {
-                    format!("{} [MISSING]", entry.id)
-                } else {
-                    entry.id.clone()
-                },
-                entry.meta.created_at,
-                entry.meta.pinned,
-                entry.meta.message.as_deref().unwrap_or("-").to_string(),
-            ),
-            SnapshotListItem::Summary(summary) => (
-                summary.workspace.as_str(),
-                format!(
-                    "{}{} [SUMMARY]",
-                    summary.id,
-                    if summary.missing { " [MISSING]" } else { "" }
-                ),
-                summary.created_at,
-                summary.pinned,
-                format!("details omitted: {}", summary.omitted_fields.join(", ")),
-            ),
-        };
-        println!(
+    )?;
+    for (workspace, id, created_at, pinned, message) in &rows {
+        writeln!(
+            writer,
             "{:<w_ws$} {:<w_snap$} {:<w_date$} {:<6} {}",
             workspace,
             id,
@@ -1330,11 +1493,14 @@ fn render_snapshot_list(
                 .format("%Y-%m-%d %H:%M:%S"),
             pinned,
             message,
-        );
+        )?;
     }
-    println!("\nTotal: {} snapshot(s)", snapshots.len());
+    writeln!(writer, "\nTotal: {} snapshot(s)", snapshots.len())?;
     if let Some(cursor) = next_cursor {
-        println!("More snapshots are available. Next cursor: {cursor}");
+        writeln!(
+            writer,
+            "More snapshots are available. Next cursor: {cursor}"
+        )?;
     }
     Ok(())
 }
@@ -1351,18 +1517,20 @@ fn handle_list_page_response(response: Response, format: &str, explicit_page: bo
 }
 
 /// Handle DiffOk response, formatting diff entries.
-fn handle_diff_response(response: Response) -> Result<()> {
+fn handle_diff_response(response: Response, format: &str) -> Result<()> {
     match response {
         Response::DiffOk { changes } => {
-            print_diff_entries(&changes);
+            if format == "json" {
+                emit_json(serde_json::json!({ "changes": changes }));
+            } else {
+                print_diff_entries(&changes);
+            }
         }
         Response::Error { code, message } => {
             eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
             process::exit(1);
         }
-        _ => {
-            eprintln!("\x1b[33mUnexpected response type\x1b[0m");
-        }
+        _ => anyhow::bail!("unexpected response type while reading diff"),
     }
     Ok(())
 }
@@ -1380,9 +1548,7 @@ fn handle_rollback_preview_response(response: Response) -> Result<()> {
             eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
             process::exit(1);
         }
-        _ => {
-            eprintln!("\x1b[33mUnexpected response type\x1b[0m");
-        }
+        _ => anyhow::bail!("unexpected response type while reading rollback preview"),
     }
     Ok(())
 }
@@ -1409,35 +1575,93 @@ fn format_diff_entry(entry: &ws_ckpt_common::DiffEntry) -> String {
     let detail = entry
         .detail
         .as_deref()
-        .map(|detail| format!(" ({})", escape_diff_text(detail)))
+        .map(|detail| format!(" ({})", escape_terminal_text(detail)))
         .unwrap_or_default();
     format!(
         "{}  {}{}\x1b[0m",
         marker,
-        escape_diff_text(&entry.path),
+        escape_terminal_text(&entry.path),
         detail
     )
 }
 
-fn escape_diff_text(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        // Backslashes distinguish literal escape text from encoded controls.
-        if character.is_control() || character == '\\' {
-            escaped.extend(character.escape_default());
-        } else {
-            escaped.push(character);
-        }
+fn print_recovery_warning(warning: &str) {
+    if let Some(formatted) = warning.strip_prefix('\n') {
+        eprintln!("WARNING: {formatted}");
+    } else {
+        // Older daemons may interpolate raw paths into the warning.
+        eprintln!("WARNING: {}", escape_terminal_text(warning));
     }
-    escaped
 }
 
 /// Handle StatusOk response, formatting the status report.
-fn handle_status_response(response: Response, format: &str) -> Result<()> {
+/// Fetch watcher health from the daemon. `None` on any error, timeout, or
+/// older daemon (which cannot decode the request and drops the
+/// connection): the caller then omits the section instead of failing
+/// `status`.
+async fn fetch_watcher_health() -> Option<(Vec<String>, u64)> {
+    match tokio::time::timeout(
+        WATCHER_HEALTH_TIMEOUT,
+        try_send_request_to_daemon_silent(&Request::WatcherHealth),
+    )
+    .await
+    {
+        Ok(Ok(Response::WatcherHealthOk {
+            workspaces_without_watcher,
+            watcher_queue_overflows,
+        })) => Some((workspaces_without_watcher, watcher_queue_overflows)),
+        _ => None,
+    }
+}
+
+/// Restrict the global watcher-health sidecar to the workspaces the status
+/// report actually covers.
+///
+/// The sidecar request carries no scope parameter (its shape is
+/// wire-frozen: `Request::WatcherHealth` is a unit variant), so the daemon
+/// answers with every registered workspace's watcher state. A scoped
+/// `status --workspace A` must not import unrelated workspaces' failures:
+/// with healthy A and degraded B it used to list only A under
+/// `workspaces` but B under `workspaces_without_watcher` (#7592 review).
+/// For a global report the filter is the identity — both lists enumerate
+/// the same registered workspaces.
+fn scope_watcher_health_to_report(
+    health: Option<(Vec<String>, u64)>,
+    report: &StatusReport,
+) -> Option<(Vec<String>, u64)> {
+    health.map(|(workspaces_without_watcher, watcher_queue_overflows)| {
+        let scoped: Vec<String> = workspaces_without_watcher
+            .into_iter()
+            .filter(|degraded| report.workspaces.iter().any(|ws| &ws.ws_id == degraded))
+            .collect();
+        (scoped, watcher_queue_overflows)
+    })
+}
+
+/// Handle StatusOk response.
+///
+/// `watcher_health` is the sidecar data from [`fetch_watcher_health`];
+/// `None` means the daemon did not answer it (older daemon or timeout) and
+/// the watcher section is omitted.
+fn handle_status_response(
+    response: Response,
+    format: &str,
+    watcher_health: Option<(Vec<String>, u64)>,
+) -> Result<()> {
     match response {
         Response::StatusOk { report } => {
+            // Scope the global sidecar to the workspaces this report covers
+            // before rendering (#7592 review).
+            let watcher_health = scope_watcher_health_to_report(watcher_health, &report);
             if format == "json" {
-                emit_json(serde_json::to_value(&report)?);
+                let mut value = serde_json::to_value(&report)?;
+                if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
+                {
+                    value["workspaces_without_watcher"] =
+                        serde_json::json!(workspaces_without_watcher);
+                    value["watcher_queue_overflows"] = serde_json::json!(watcher_queue_overflows);
+                }
+                emit_json(value);
             } else {
                 println!("\x1b[1mDaemon Status\x1b[0m");
                 println!("  Uptime: {} seconds", report.uptime_secs);
@@ -1453,9 +1677,32 @@ fn handle_status_response(response: Response, format: &str) -> Result<()> {
                     println!("  {:<25} {:<40} SNAPSHOTS", "WORKSPACE", "PATH");
                     println!("  {}", "-".repeat(75));
                     for ws in &report.workspaces {
-                        println!("  {:<25} {:<40} {}", ws.ws_id, ws.path, ws.snapshot_count);
+                        println!(
+                            "  {:<25} {:<40} {}",
+                            escape_terminal_text(&ws.ws_id),
+                            escape_terminal_text(&ws.path),
+                            ws.snapshot_count
+                        );
                     }
                     println!("\n  Total: {} workspace(s)", report.workspaces.len());
+                }
+                if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
+                {
+                    if !workspaces_without_watcher.is_empty() {
+                        println!(
+                            "\x1b[33m  Watcher: {} workspace(s) run without a live file \
+                             watcher (change detection degraded): {}\x1b[0m",
+                            workspaces_without_watcher.len(),
+                            escape_terminal_text(&workspaces_without_watcher.join(", "))
+                        );
+                    }
+                    if *watcher_queue_overflows > 0 {
+                        println!(
+                            "\x1b[33m  Watcher: the shared inotify queue overflowed {} \
+                             time(s); dropped events forced quiescence re-checks\x1b[0m",
+                            watcher_queue_overflows
+                        );
+                    }
                 }
             }
         }
@@ -1776,7 +2023,10 @@ async fn handle_global_config_view(format: OutputFormat) -> Result<()> {
     try_reload_daemon_for_view(None).await;
     let path = std::path::Path::new(CONFIG_FILE_PATH);
     let fc = load_config_file(path).map_err(|e| anyhow::anyhow!("Failed to read config: {}", e))?;
+    render_global_config_file(&fc, format)
+}
 
+fn render_global_config_file(fc: &ws_ckpt_common::FileConfig, format: OutputFormat) -> Result<()> {
     let auto_cleanup = fc.auto_cleanup.unwrap_or(DEFAULT_AUTO_CLEANUP);
     let keep = fc
         .auto_cleanup_keep
@@ -1969,9 +2219,10 @@ async fn handle_global_config_update(
 ) -> Result<()> {
     let path = std::path::Path::new(CONFIG_FILE_PATH);
 
-    // Load existing config
-    let mut fc =
-        load_config_file(path).map_err(|e| anyhow::anyhow!("Failed to read config: {}", e))?;
+    // Parse without range validation so this update can repair an
+    // out-of-range value; save_config_file validates the result.
+    let mut fc = load_config_file_unvalidated(path)
+        .map_err(|e| anyhow::anyhow!("Failed to read config: {}", e))?;
 
     // Apply updates
     if let Some(interval) = health_check_interval {
@@ -2017,81 +2268,59 @@ async fn handle_global_config_update(
         CONFIG_FILE_PATH
     ));
 
-    // Try to notify running daemon. Only the global cfg changed — no need
-    // to walk every per-ws policy.toml. The reply carries the post-reload
-    // ConfigReport so JSON mode can emit the landed state on stdout
-    // without a follow-up `Config` round-trip.
-    let mut reloaded_config: Option<ws_ckpt_common::ConfigReport> = None;
-    let mut daemon_file: Option<ws_ckpt_common::FileConfig> = None;
-    let mut reload_error: Option<String> = None;
-    match send_request_to_daemon(&Request::ReloadGlobalConfig).await {
-        Ok(Response::ReloadConfigOk { config, file }) => {
-            status_sink(format_args!(
-                "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
-            ));
-            reloaded_config = Some(config);
-            daemon_file = file;
-        }
-        Ok(Response::Error { message, .. }) => {
-            reload_error = Some(format!("daemon reload failed: {}", message));
-        }
-        Err(_) => {
-            status_sink(format_args!(
-                "\x1b[33m\u{26a0} Daemon not running, changes will take effect on next start\x1b[0m"
-            ));
-        }
-        _ => {}
-    }
-
-    // The daemon reloads CONFIG_FILE_PATH as *it* sees it. When CLI and daemon
-    // do not share that path — k8s sidecar puts them in separate container
-    // filesystems — the reload succeeds against an absent file, the daemon
-    // falls back to built-in defaults, and the policy silently never applies.
-    // Compare the file the daemon parsed against the one just written so that
-    // case surfaces as a failure instead of a green checkmark. Comparing files
-    // rather than effective values also covers the bootstrap-only image
-    // settings, which no post-reload runtime view can confirm.
-    if let Some(landed) = &daemon_file {
-        let unlanded = unlanded_global_settings(&fc, landed);
-        if !unlanded.is_empty() {
-            reload_error = Some(format!(
-                "daemon did not load the settings written to {}:\n  {}\n\
-                 The daemon reloads its own view of that path — if it runs in a \
-                 separate container or mount namespace, {} must be on a volume \
-                 shared with this CLI.",
-                CONFIG_FILE_PATH,
-                unlanded.join("\n  "),
-                CONFIG_FILE_PATH
-            ));
-        }
-    }
-
-    // Only advise a restart once the file is known to have reached the daemon;
-    // otherwise the restart would reload the same unseen file.
-    if has_img_settings && reload_error.is_none() && reloaded_config.is_some() {
+    let reply = send_request_to_daemon(&Request::ReloadGlobalConfig).await;
+    confirm_global_reload(&fc, reply, format)?;
+    status_sink(format_args!(
+        "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
+    ));
+    if has_img_settings {
         status_sink(format_args!(
             "\x1b[33m\u{26a0} Note: btrfs-loop image settings (img-size, img-max-percent) require daemon restart to take effect.\x1b[0m"
         ));
     }
+    Ok(())
+}
 
-    // JSON mode emits the post-update state on stdout so callers don't need
-    // a follow-up read. Prefer the daemon's freshly-reloaded ConfigReport
-    // (single source of truth); fall back to a local view only if the
-    // daemon wasn't reachable.
+fn confirm_global_reload(
+    saved: &ws_ckpt_common::FileConfig,
+    reply: Result<Response>,
+    format: OutputFormat,
+) -> Result<()> {
+    // main sends the staged JSON to stderr on error. Keep the saved settings
+    // available for diagnostics without issuing a second reload to read them.
     if format == OutputFormat::Json {
-        match reloaded_config {
-            Some(cr) => {
-                let json = config_report_to_global_json(&cr);
-                emit_json(serde_json::to_value(&json)?);
+        match &reply {
+            Ok(Response::ReloadConfigOk { config, .. }) => {
+                emit_json(serde_json::to_value(config_report_to_global_json(config))?);
             }
-            None => handle_global_config_view(format).await?,
+            _ => render_global_config_file(saved, format)?,
         }
     }
 
-    if let Some(err) = reload_error {
-        anyhow::bail!("{}", err);
+    let landed = match reply
+        .context("could not confirm the daemon reloaded the saved global configuration")?
+    {
+        Response::ReloadConfigOk {
+            file: Some(file), ..
+        } => file,
+        Response::ReloadConfigOk { file: None, .. } => {
+            anyhow::bail!("daemon did not confirm reading the global configuration file")
+        }
+        Response::Error { message, .. } => anyhow::bail!("daemon reload failed: {message}"),
+        _ => anyhow::bail!("unexpected response to global configuration reload"),
+    };
+    let unlanded = unlanded_global_settings(saved, &landed);
+    if !unlanded.is_empty() {
+        anyhow::bail!(
+            "daemon did not load the settings written to {}:\n  {}\n\
+             The daemon reloads its own view of that path — if it runs in a \
+             separate container or mount namespace, {} must be on a volume \
+             shared with this CLI.",
+            CONFIG_FILE_PATH,
+            unlanded.join("\n  "),
+            CONFIG_FILE_PATH
+        );
     }
-
     Ok(())
 }
 
@@ -2155,6 +2384,23 @@ fn unlanded_global_settings(
     }
     let saved_loop = saved.backend.btrfs_loop.as_ref();
     let landed_loop = landed.backend.btrfs_loop.as_ref();
+    let saved_mount = saved
+        .backend
+        .btrfs_base
+        .as_ref()
+        .and_then(|base| base.btrfs_mount.as_deref());
+    let landed_mount = landed
+        .backend
+        .btrfs_base
+        .as_ref()
+        .and_then(|base| base.btrfs_mount.as_deref());
+    if saved_mount != landed_mount {
+        unlanded.push(format!(
+            "backend btrfs_mount: file has {}, daemon has {}",
+            shown(saved_mount.map(|path| path.display())),
+            shown(landed_mount.map(|path| path.display()))
+        ));
+    }
     let (saved_size, landed_size) = (
         saved_loop.and_then(|b| b.img_size),
         landed_loop.and_then(|b| b.img_size),
@@ -2338,11 +2584,11 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             let resp = send_request_to_daemon(&req).await?;
             match resp {
                 Response::RecoverWithWarning { workspace, warning } => {
-                    eprintln!("WARNING: {}", warning);
-                    println!("Workspace recovered: {}", workspace);
+                    print_recovery_warning(&warning);
+                    println!("Workspace recovered: {}", escape_terminal_text(&workspace));
                 }
                 Response::RecoverOk { workspace } => {
-                    println!("Workspace recovered: {}", workspace);
+                    println!("Workspace recovered: {}", escape_terminal_text(&workspace));
                 }
                 Response::Error { code, message } => {
                     eprintln!(
@@ -2366,8 +2612,7 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             // RPM %preun and other automation chain destructive cleanup off
             // this exit code; a partially failed batch must not look successful.
             let summary = format!(
-                "Recover failed for {}/{} workspace(s); failed workspaces \
-                 and their snapshots are preserved for retry.",
+                "Recover failed for {}/{} workspace(s). See the errors above for recovery steps.",
                 failed,
                 workspaces.len(),
             );
@@ -2406,11 +2651,14 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
         let resp = send_request_to_daemon(&req).await?;
         match resp {
             Response::RecoverWithWarning { workspace, warning } => {
-                eprintln!("WARNING: {}", warning);
-                println!("Workspace recovered: {}", workspace);
+                print_recovery_warning(&warning);
+                println!("Workspace recovered: {}", escape_terminal_text(&workspace));
             }
             Response::RecoverOk { workspace } => {
-                println!("\x1b[32m\u{2713} Workspace recovered: {}\x1b[0m", workspace);
+                println!(
+                    "\x1b[32m\u{2713} Workspace recovered: {}\x1b[0m",
+                    escape_terminal_text(&workspace)
+                );
             }
             Response::Error { code, message } => {
                 eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
@@ -2428,6 +2676,71 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
 
 #[cfg(test)]
 mod tests {
+    struct ConfigFixture(std::path::PathBuf);
+
+    impl ConfigFixture {
+        fn new() -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "ws-ckpt-daemon-config-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for ConfigFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("config.toml"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
+    #[test]
+    fn daemon_entry_loads_mount_pin_and_preserves_explicit_runtime_arguments() {
+        let temp = ConfigFixture::new();
+        let path = temp.0.join("config.toml");
+        std::fs::write(&path, "[backend]\ntype = 'btrfs-base'\n[backend.btrfs-base]\nbtrfs_mount = '/mnt/chosen mount'\n[backend.btrfs-loop]\nimg_size = 16\n").unwrap();
+        let config = super::load_daemon_config(
+            &path,
+            "/loop-override".into(),
+            "/socket-override".into(),
+            "debug".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.btrfs_mount.as_deref(),
+            Some(std::path::Path::new("/mnt/chosen mount"))
+        );
+        assert_eq!(config.backend_type, "btrfs-base");
+        assert_eq!(config.mount_path, std::path::Path::new("/loop-override"));
+        assert_eq!(config.socket_path, std::path::Path::new("/socket-override"));
+        assert_eq!(config.log_level, "debug");
+        assert_eq!(config.img_size, 16);
+    }
+
+    #[test]
+    fn daemon_entry_defaults_only_when_config_is_missing() {
+        let temp = ConfigFixture::new();
+        let path = temp.0.join("config.toml");
+        let load =
+            || super::load_daemon_config(&path, "/loop".into(), "/socket".into(), "info".into());
+        assert!(load().unwrap().btrfs_mount.is_none());
+        for content in [
+            "invalid = [toml",
+            "[backend.btrfs-base]\nbtrfs_mount = 'relative'\n",
+        ] {
+            std::fs::write(&path, content).unwrap();
+            assert!(
+                format!("{:#}", load().unwrap_err()).contains("refusing default backend selection")
+            );
+        }
+    }
+
     use super::*;
     use clap::Parser;
 
@@ -2479,6 +2792,61 @@ mod tests {
         assert_eq!(format_diff_entry(&literal), "\x1b[32m+  file\\\\n\x1b[0m");
         assert_eq!(format_diff_entry(&control), "\x1b[32m+  file\\n\x1b[0m");
     }
+
+    fn report_for(ws_ids: &[&str]) -> ws_ckpt_common::StatusReport {
+        ws_ckpt_common::StatusReport {
+            uptime_secs: 1,
+            workspaces: ws_ids
+                .iter()
+                .map(|ws_id| ws_ckpt_common::WorkspaceInfo {
+                    ws_id: (*ws_id).to_string(),
+                    path: format!("/tmp/{ws_id}"),
+                    snapshot_count: 0,
+                })
+                .collect(),
+            fs_total_bytes: 1000,
+            fs_used_bytes: 500,
+        }
+    }
+
+    #[test]
+    fn scoped_status_does_not_import_unrelated_watcher_failures() {
+        // #7592 review: `status --workspace ws-a` reports only ws-a, so a
+        // globally degraded ws-b must not appear under
+        // `workspaces_without_watcher`.
+        let report = report_for(&["ws-a"]);
+        assert_eq!(
+            scope_watcher_health_to_report(Some((vec!["ws-b".to_string()], 2)), &report),
+            Some((vec![], 2)),
+            "unrelated workspaces must be filtered out of the scoped output"
+        );
+        // The scoped workspace's own degradation stays visible...
+        assert_eq!(
+            scope_watcher_health_to_report(
+                Some((vec!["ws-a".to_string(), "ws-b".to_string()], 2)),
+                &report
+            ),
+            Some((vec!["ws-a".to_string()], 2)),
+            "the scoped workspace's own degradation must stay visible"
+        );
+        // ...and a missing sidecar (older daemon) stays missing.
+        assert_eq!(scope_watcher_health_to_report(None, &report), None);
+    }
+
+    #[test]
+    fn global_status_keeps_every_watcher_failure() {
+        // A global report covers every registered workspace, so the filter
+        // must be the identity there.
+        let report = report_for(&["ws-a", "ws-b"]);
+        assert_eq!(
+            scope_watcher_health_to_report(
+                Some((vec!["ws-a".to_string(), "ws-b".to_string()], 1)),
+                &report
+            ),
+            Some((vec!["ws-a".to_string(), "ws-b".to_string()], 1)),
+        );
+    }
+
     fn assert_existing_plugin_install_behavior(
         runtime: PluginRuntime,
         runtime_dir: &str,
@@ -3087,6 +3455,7 @@ mod tests {
                 to,
                 num_ancestors,
                 preview,
+                ..
             } => {
                 assert_eq!(workspace, "/tmp/test");
                 assert_eq!(to.as_deref(), Some("msg1-step1"));
@@ -3114,6 +3483,7 @@ mod tests {
                 to,
                 num_ancestors,
                 preview,
+                ..
             } => {
                 assert_eq!(workspace, "/tmp/test");
                 assert_eq!(to, None);
@@ -3453,6 +3823,112 @@ mod tests {
         ));
     }
 
+    fn control_snapshot_items() -> Vec<SnapshotListItem> {
+        let created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        vec![
+            SnapshotListItem::Full(ws_ckpt_common::SnapshotEntry {
+                id: "evil\nINJECTED-ROW\t\u{1b}[31m\u{85}".into(),
+                workspace: "/tmp/工作区\nforged\tpath\\n".into(),
+                meta: ws_ckpt_common::SnapshotMeta {
+                    created_at,
+                    pinned: false,
+                    missing: true,
+                    message: Some("note\r\nforged\t\u{7f}\\n".into()),
+                    metadata: None,
+                    parent_id: None,
+                    child_ids: vec![],
+                },
+            }),
+            SnapshotListItem::Summary(ws_ckpt_common::SnapshotSummary {
+                id: "tab\there".into(),
+                workspace: "/tmp/short".into(),
+                created_at,
+                pinned: true,
+                missing: true,
+                omitted_fields: vec!["message\nforged".into()],
+            }),
+            SnapshotListItem::Full(ws_ckpt_common::SnapshotEntry {
+                id: "normal".into(),
+                workspace: "/tmp/normal".into(),
+                meta: ws_ckpt_common::SnapshotMeta {
+                    created_at,
+                    pinned: false,
+                    missing: false,
+                    message: None,
+                    metadata: None,
+                    parent_id: None,
+                    child_ids: vec![],
+                },
+            }),
+        ]
+    }
+
+    #[test]
+    fn list_table_escapes_controls_and_aligns_escaped_columns() {
+        let mut output = Vec::new();
+        write_snapshot_table(&mut output, &control_snapshot_items(), Some("next-page")).unwrap();
+        let output = String::from_utf8(output).unwrap();
+        assert!(!output.chars().any(|c| c.is_control() && c != '\n'));
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!(lines.len(), 8, "{output}");
+        assert!(lines[2].contains(r"/tmp/工作区\nforged\tpath\\n"));
+        assert!(lines[2].contains(r"evil\nINJECTED-ROW\t\u{1b}[31m\u{85} [MISSING]"));
+        assert!(lines[2].ends_with(r"note\r\nforged\t\u{7f}\\n"));
+        assert!(lines[3].contains(r"tab\there [MISSING] [SUMMARY]"));
+        assert!(lines[3].ends_with(r"details omitted: message\nforged"));
+        assert!(lines[4].ends_with("false  -"));
+        assert_eq!(lines[6], "Total: 3 snapshot(s)");
+        assert_eq!(
+            lines[7],
+            "More snapshots are available. Next cursor: next-page"
+        );
+
+        let snapshot_column = lines[0].find("SNAPSHOT").unwrap();
+        let date_column = lines[0].find("CREATED").unwrap();
+        for (row, id) in lines[2..5].iter().zip([r"evil\n", r"tab\there", "normal"]) {
+            let snapshot_text: String = row.chars().skip(snapshot_column).collect();
+            assert!(snapshot_text.starts_with(id), "{row}");
+            let date_start = row
+                .find(
+                    &chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                        .unwrap()
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d")
+                        .to_string(),
+                )
+                .unwrap();
+            assert_eq!(row[..date_start].chars().count(), date_column);
+        }
+    }
+
+    #[test]
+    fn list_json_preserves_control_fields_in_full_and_summary_entries() {
+        for explicit_page in [false, true] {
+            let _ = take_json_output();
+            let snapshots = control_snapshot_items();
+            let expected: Vec<_> = snapshots
+                .iter()
+                .map(|item| snapshot_item_json(item).unwrap())
+                .collect();
+            render_snapshot_list(snapshots, Some("next".into()), "json", explicit_page).unwrap();
+            let output = take_json_output().unwrap();
+            let entries = if explicit_page {
+                assert_eq!(output["next_cursor"], "next");
+                &output["snapshots"]
+            } else {
+                &output
+            };
+            assert_eq!(entries, &serde_json::Value::Array(expected));
+            assert_eq!(entries[0]["id"], "evil\nINJECTED-ROW\t\u{1b}[31m\u{85}");
+            assert_eq!(entries[0]["workspace"], "/tmp/工作区\nforged\tpath\\n");
+            assert_eq!(entries[0]["meta"]["message"], "note\r\nforged\t\u{7f}\\n");
+            assert_eq!(entries[1]["id"], "tab\there");
+            let encoded = serde_json::to_string(&output).unwrap();
+            assert!(!encoded.contains('\n'));
+            assert!(encoded.contains(r"evil\nINJECTED-ROW\t"));
+        }
+    }
+
     #[test]
     fn aggregate_list_combines_pages_into_one_json_array() {
         let _ = take_json_output();
@@ -3638,13 +4114,48 @@ mod tests {
                 workspace,
                 from,
                 to,
+                format,
             } => {
                 assert_eq!(workspace, "/tmp/test");
                 assert_eq!(from, "msg1-step0");
                 assert_eq!(to, Some("msg2-step0".to_string()));
+                assert_eq!(format, "text");
             }
             _ => panic!("expected Diff"),
         }
+    }
+
+    #[test]
+    fn parse_diff_json_against_live() {
+        let cli = Cli::try_parse_from([
+            "ws-ckpt",
+            "diff",
+            "-w",
+            "/tmp/test",
+            "--from",
+            "snapshot-1",
+            "--format",
+            "json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Diff { to: None, format, .. } if format == "json"));
+    }
+
+    #[test]
+    fn parse_diff_rejects_invalid_format() {
+        let error = Cli::try_parse_from([
+            "ws-ckpt",
+            "diff",
+            "-w",
+            "/tmp/test",
+            "--from",
+            "snapshot-1",
+            "--format",
+            "jso",
+        ])
+        .err()
+        .expect("invalid diff format must be rejected");
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
     }
 
     #[test]
@@ -3726,13 +4237,36 @@ mod tests {
         let cli = Cli::try_parse_from(["ws-ckpt", "list"]).unwrap();
         match cli.command {
             Commands::List {
-                workspace, format, ..
+                workspace,
+                format,
+                reverse,
+                ..
             } => {
                 assert!(workspace.is_none());
                 assert_eq!(format, "table");
+                assert!(!reverse);
             }
             _ => panic!("expected List"),
         }
+    }
+
+    #[test]
+    fn list_parses_reverse_with_a_continuation() {
+        let command = Cli::try_parse_from([
+            "ws-ckpt",
+            "list",
+            "--reverse",
+            "--limit",
+            "20",
+            "--cursor",
+            "opaque",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::List { reverse: true, limit: Some(20), cursor: Some(cursor), .. }
+                if cursor == "opaque"
+        ));
     }
 
     #[test]
@@ -4201,6 +4735,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn global_reload_fails_if_peer_reads_request_then_disconnects() {
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        let frame = encode_frame(&Request::ReloadGlobalConfig).unwrap();
+        let disconnect = async move {
+            let length = peer.read_u32_le().await.unwrap();
+            let mut payload = vec![0; length as usize];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert!(matches!(
+                decode_payload(&payload).unwrap(),
+                Request::ReloadGlobalConfig
+            ));
+        };
+        let (reply, ()) = tokio::join!(exchange_frame(&mut client, &frame), disconnect);
+        let saved = img_config(Some(47), None);
+        let err = confirm_global_reload(&saved, reply, OutputFormat::Json).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to read response length"));
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 47);
+    }
+
+    #[test]
+    fn global_reload_requires_the_daemons_copy_of_the_saved_file() {
+        let saved = img_config(Some(47), None);
+        let ack = |file| {
+            Ok(Response::ReloadConfigOk {
+                config: ws_ckpt_common::ConfigReport {
+                    mount_path: "/mnt/ckpt".into(),
+                    socket_path: "/run/ckpt.sock".into(),
+                    log_level: "info".into(),
+                    auto_cleanup: false,
+                    auto_cleanup_keep: CleanupRetention::Count(20),
+                    auto_cleanup_interval_secs: 600,
+                    health_check_interval_secs: 60,
+                    // The live image size takes effect only at the next bootstrap.
+                    img_size: 30,
+                    img_max_percent: 40.0,
+                },
+                file,
+            })
+        };
+        confirm_global_reload(&saved, ack(Some(saved.clone())), OutputFormat::Json).unwrap();
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 30);
+
+        for (reply, expected) in [
+            (ack(None), "did not confirm reading"),
+            (ack(Some(img_config(Some(30), None))), "img-size"),
+            (
+                Ok(Response::CleanupOk { removed: vec![] }),
+                "unexpected response",
+            ),
+            (
+                Ok(Response::Error {
+                    code: ErrorCode::InternalError,
+                    message: "cannot read config".into(),
+                }),
+                "cannot read config",
+            ),
+        ] {
+            let err = confirm_global_reload(&saved, reply, OutputFormat::Text).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
+        }
+    }
+
     #[test]
     fn no_unlanded_settings_when_daemon_reloaded_same_file() {
         let saved = ws_ckpt_common::FileConfig {
@@ -4209,6 +4806,34 @@ mod tests {
             health_check_interval_secs: Some(30),
             ..Default::default()
         };
+        assert!(unlanded_global_settings(&saved, &saved).is_empty());
+    }
+
+    #[test]
+    fn btrfs_pin_only_difference_names_saved_and_daemon_values() {
+        let pin = |path: &str| ws_ckpt_common::FileConfig {
+            backend: ws_ckpt_common::BackendConfig {
+                btrfs_base: Some(ws_ckpt_common::BtrfsBaseConfig {
+                    btrfs_mount: Some(PathBuf::from(path)),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let saved = pin("/data mount");
+        let unset = ws_ckpt_common::FileConfig::default();
+        assert_eq!(
+            unlanded_global_settings(&saved, &unset),
+            ["backend btrfs_mount: file has /data mount, daemon has unset"]
+        );
+        assert_eq!(
+            unlanded_global_settings(&unset, &saved),
+            ["backend btrfs_mount: file has unset, daemon has /data mount"]
+        );
+        assert_eq!(
+            unlanded_global_settings(&saved, &pin("/old")),
+            ["backend btrfs_mount: file has /data mount, daemon has /old"]
+        );
         assert!(unlanded_global_settings(&saved, &saved).is_empty());
     }
 

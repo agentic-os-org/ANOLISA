@@ -37,64 +37,86 @@ const AuthGate: React.FC<{ children: (status: AuthStatusResponse | null) => Reac
   const { t } = useI18n();
 
   useEffect(() => {
+    let cancelled = false;
     // Check for token in URL query parameter (e.g. ?token=xxx from CLI link)
     const urlParams = new URLSearchParams(window.location.search);
     const urlToken = urlParams.get('token');
     if (urlToken) {
-      // Auto-login with the token from URL, then clean the URL
+      // Auto-login with the token from URL, then clean the URL unconditionally
+      (async () => {
+        let ok = false;
+        try {
+          ok = await login(urlToken);
+        } catch {
+          ok = false;
+        } finally {
+          // Remove token from URL regardless of success, failure, or cancellation
+          const currentParams = new URLSearchParams(window.location.search);
+          if (currentParams.has('token')) {
+            currentParams.delete('token');
+            const cleanSearch = currentParams.toString();
+            const cleanUrl = window.location.pathname
+              + (cleanSearch ? '?' + cleanSearch : '')
+              + window.location.hash;
+            window.history.replaceState(null, '', cleanUrl);
+          }
+        }
+        if (cancelled) return;
+        let nextStatus: AuthStatusResponse | null = null;
+        try {
+          nextStatus = await fetchAuthStatus();
+          if (cancelled) return;
+          setStatus(nextStatus);
+        } catch {
+          if (cancelled) return;
+          // Status endpoint unreachable — fall back to full capabilities like the non-token path.
+          setStatus(null);
+        }
+        if (ok) {
+          setAuthState('authenticated');
+        } else if (nextStatus && !nextStatus.auth_enabled) {
+          setAuthState('disabled');
+        } else {
+          setAuthState('unauthenticated');
+        }
+      })();
+    } else if (location.pathname === '/login') {
+      // Always allow the login page itself
+      setAuthState('unauthenticated');
+    } else {
       (async () => {
         try {
-          const ok = await login(urlToken);
-          // Remove token from URL regardless of success
-          urlParams.delete('token');
-          const cleanSearch = urlParams.toString();
-          const cleanUrl = window.location.pathname
-            + (cleanSearch ? '?' + cleanSearch : '')
-            + window.location.hash;
-          window.history.replaceState(null, '', cleanUrl);
-          if (ok) {
+          const nextStatus = await fetchAuthStatus();
+          if (cancelled) return;
+          setStatus(nextStatus);
+          if (!nextStatus.auth_enabled) {
+            setAuthState('disabled');
+            return;
+          }
+          const verify = await fetchAuthVerify();
+          if (cancelled) return;
+          if (verify.authenticated) {
             setAuthState('authenticated');
           } else {
             setAuthState('unauthenticated');
           }
         } catch {
-          setAuthState('unauthenticated');
+          if (cancelled) return;
+          // Server unreachable — skip auth check and assume full capabilities for compatibility.
+          setStatus(null);
+          setAuthState('disabled');
         }
       })();
-      return;
     }
 
-    // Always allow the login page itself
-    if (location.pathname === '/login') {
-      setAuthState('unauthenticated');
-      return;
-    }
-
-    (async () => {
-      try {
-        const nextStatus = await fetchAuthStatus();
-        setStatus(nextStatus);
-        if (!nextStatus.auth_enabled) {
-          setAuthState('disabled');
-          return;
-        }
-        const verify = await fetchAuthVerify();
-        if (verify.authenticated) {
-          setAuthState('authenticated');
-        } else {
-          setAuthState('unauthenticated');
-        }
-      } catch {
-        // Server unreachable — skip auth check and assume full capabilities for compatibility.
-        setStatus(null);
-        setAuthState('disabled');
-      }
-    })();
+    return () => {
+      cancelled = true;
+    };
   }, [location.pathname]);
 
   const handleAuthenticated = () => {
     setAuthState('authenticated');
-    navigate(defaultPath(capabilitiesFromStatus(status)));
+    if (location.pathname !== '/atif') navigate(defaultPath(capabilitiesFromStatus(status)));
   };
 
   if (authState === 'loading') {
@@ -121,11 +143,13 @@ const AppShell: React.FC<{ status: AuthStatusResponse | null }> = ({ status }) =
     return <Navigate to={fallbackPath} replace />;
   }
 
+  // The trajectory viewer pins its pending rollback to the page scroll.
+  const trajectoryViewer = location.pathname === '/atif';
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col">
       <NavBar capabilities={capabilities} />
-      <div className="flex flex-1 overflow-hidden">
-        <main className="flex-1 overflow-auto">
+      <div className={`flex flex-1 ${trajectoryViewer ? 'overflow-clip' : 'overflow-hidden'}`}>
+        <main className={`flex-1 ${trajectoryViewer ? 'min-w-0 overflow-clip' : 'overflow-auto'}`}>
           <Routes>
             {/* The bare root renders no page: a fresh visit lands on the
                 Agent dashboard (#2723). `/observability` keeps serving the
@@ -153,11 +177,25 @@ const AppShell: React.FC<{ status: AuthStatusResponse | null }> = ({ status }) =
   );
 };
 
+const LoginRoute: React.FC = () => {
+  const { search } = useLocation();
+  const navigate = useNavigate();
+  const atif = new URLSearchParams(search).get('atif');
+  return <LoginPage onAuthenticated={() => {
+    if (atif) {
+      navigate({ pathname: '/atif', search: `?${atif}` }, { replace: true });
+    } else {
+      window.location.hash = '#/';
+      window.location.reload();
+    }
+  }} />;
+};
+
 const App: React.FC = () => {
   return (
     <HashRouter>
       <Routes>
-        <Route path="/login" element={<LoginPage onAuthenticated={() => { window.location.hash = '#/'; window.location.reload(); }} />} />
+        <Route path="/login" element={<LoginRoute />} />
         <Route path="/*" element={
           <AuthGate>
             {(status) => <AppShell status={status} />}

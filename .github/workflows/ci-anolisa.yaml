@@ -1,0 +1,134 @@
+name: CI / anolisa tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-anolisa:
+    name: Test anolisa
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.93.1'
+          components: 'rustfmt, clippy, llvm-tools-preview'
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Configure trusted compiler cache writes
+        if: >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: distribution/anolisa
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate npm packaging
+        run: |
+          cd distribution/anolisa
+          node npm/tests/platforms.test.js
+          node npm/scripts/package-npm.js --validate
+
+      - name: Validate nightly E2E harness
+        run: |
+          bash -n distribution/anolisa/tests/nightly/raw-lifecycle.sh
+          distribution/anolisa/tests/nightly/raw-lifecycle.sh --list
+          REPO_CONFIG=$(mktemp)
+          trap 'rm -f "$REPO_CONFIG"' EXIT
+          cp distribution/anolisa/manifests/repo.toml "$REPO_CONFIG"
+          ANOLISA_E2E_REPO_CONFIG_PATH="$REPO_CONFIG" \
+            ANOLISA_RAW_REPO_URL="https://mirror.example.com/raw/v1/" \
+            distribution/anolisa/tests/nightly/raw-lifecycle.sh --configure-repo
+          grep -Fx 'base_url = "https://mirror.example.com/raw/v1/"' \
+            "$REPO_CONFIG"
+
+      - name: Validate install promotion permissions
+        run: |
+          bash distribution/anolisa/tests/test-install-chmod-scope.sh
+
+      - name: Check formatting
+        run: |
+          cd distribution/anolisa
+          cargo fmt --all --check
+
+      - name: Lint
+        run: |
+          cd distribution/anolisa
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run documentation tests
+        run: |
+          cd distribution/anolisa
+          cargo test --workspace --doc --locked
+
+      - name: Run tests with coverage
+        run: |
+          cd distribution/anolisa
+          mkdir -p coverage
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --all-targets --locked --no-report
+          # Permission-path tests can leave their process profile write-only;
+          # llvm-profdata needs every emitted profile to be readable.
+          find target/llvm-cov-target -type f -name '*.profraw' \
+            -exec chmod u+r {} +
+          cargo llvm-cov report --json --output-path coverage/coverage.json
+          cargo llvm-cov report --lcov --output-path coverage/lcov.info
+
+      - name: Publish coverage summary
+        id: coverage
+        run: |
+          cd distribution/anolisa
+          LINE_COVERAGE=$(node -e '
+            const report = require("./coverage/coverage.json");
+            process.stdout.write(String(report.data[0].totals.lines.percent));
+          ')
+          FUNCTION_COVERAGE=$(node -e '
+            const report = require("./coverage/coverage.json");
+            process.stdout.write(String(report.data[0].totals.functions.percent));
+          ')
+          echo "line-coverage=${LINE_COVERAGE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## anolisa code coverage"
+            echo ""
+            echo "| Metric | Coverage |"
+            echo "|--------|----------|"
+            printf '| Lines | **%.2f%%** |\n' "$LINE_COVERAGE"
+            printf '| Functions | %.2f%% |\n' "$FUNCTION_COVERAGE"
+            echo ""
+            echo "Coverage is reported for the full \`distribution/anolisa\` Rust workspace."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: anolisa-coverage
+          path: |
+            distribution/anolisa/coverage/coverage.json
+            distribution/anolisa/coverage/lcov.info
+          if-no-files-found: warn
+          retention-days: 14

@@ -168,10 +168,16 @@ def _find_project_root(cwd: Path) -> Path:
 def _skill_roots(cwd: str) -> list[Path]:
     """Return known Codex skill root directories.
 
-    Mirrors Codex's skill_roots logic (loader.rs):
+    Mirrors Codex's default skill_roots logic (loader.rs):
     - Repo level: every .agents/skills/ from project root down to cwd
     - User level: $CODEX_HOME/skills/ and $HOME/.agents/skills/
     - System level: /etc/codex/skills/
+
+    This is the default subset, not every upstream discovery source: plugin
+    skills and extra configured roots are not enumerated here. ANOLISA data
+    roots (/usr/share/anolisa/skills, /usr/local/share/anolisa/skills,
+    $XDG_DATA_HOME/anolisa/skills) are not added as default roots, though an
+    explicit $CODEX_HOME or a symlinked root can still make one discoverable.
     """
     cwd_path = Path(cwd).resolve()
     project_root = _find_project_root(cwd_path)
@@ -204,13 +210,55 @@ def _skill_roots(cwd: str) -> list[Path]:
     return roots
 
 
+def _parse_yaml_scalar(raw: str) -> str | None:
+    """Parse a single-line YAML scalar from the restricted frontmatter subset.
+
+    Handles plain, single-quoted and double-quoted values with trailing
+    comments; full YAML escaping and nested structures are not interpreted.
+    """
+    val = raw.strip()
+    if not val or val.startswith("#"):
+        return None
+    if val[0] == '"':
+        chars: list[str] = []
+        i = 1
+        while i < len(val):
+            ch = val[i]
+            if ch == "\\" and i + 1 < len(val):
+                chars.append(val[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                result = "".join(chars).strip()
+                return result or None
+            chars.append(ch)
+            i += 1
+        return None
+    if val[0] == "'":
+        chars = []
+        i = 1
+        while i < len(val):
+            if val[i] == "'":
+                if i + 1 < len(val) and val[i + 1] == "'":
+                    chars.append("'")
+                    i += 2
+                    continue
+                result = "".join(chars).strip()
+                return result or None
+            chars.append(val[i])
+            i += 1
+        return None
+    unquoted = re.sub(r"\s+#.*$", "", val).strip()
+    return unquoted or None
+
+
 def _parse_skill_name(skill_md_path: Path) -> str | None:
     """Extract 'name' from SKILL.md YAML frontmatter. Returns None on failure."""
     try:
         text = skill_md_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    lines = text.splitlines()
+    lines = text.lstrip("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return None
     frontmatter_lines: list[str] = []
@@ -222,9 +270,10 @@ def _parse_skill_name(skill_md_path: Path) -> str | None:
         return None  # no closing ---
     # Simple YAML parse for 'name: xxx' (avoid importing yaml)
     for line in frontmatter_lines:
-        if line.startswith("name:"):
-            value = line[5:].strip().strip('"').strip("'")
-            return value if value else None
+        # Top-level key only: an indented "name:" belongs to a nested mapping.
+        match = re.match(r"^name[ \t]*:(.*)$", line)
+        if match:
+            return _parse_yaml_scalar(match.group(1))
     return None
 
 
@@ -240,6 +289,7 @@ def _build_skill_catalog(cwd: str) -> dict[str, list[str]]:
     within the skill root boundary (prevents path traversal via symlinks).
     """
     catalog: dict[str, list[str]] = {}
+    seen_roots: set[Path] = set()
     for root in _skill_roots(cwd):
         if not root.is_dir():
             continue
@@ -247,10 +297,13 @@ def _build_skill_catalog(cwd: str) -> dict[str, list[str]]:
             resolved_root = root.resolve()
         except (OSError, ValueError):
             continue
+        if resolved_root in seen_roots:
+            continue
         try:
             entries = sorted(root.iterdir())
         except OSError:
             continue
+        seen_roots.add(resolved_root)
         for entry in entries:
             if not entry.is_dir():
                 continue
@@ -265,7 +318,10 @@ def _build_skill_catalog(cwd: str) -> dict[str, list[str]]:
             if not skill_md.is_file():
                 continue
             name = _parse_skill_name(skill_md) or entry.name
-            catalog.setdefault(name, []).append(str(resolved_entry))
+            resolved_str = str(resolved_entry)
+            entries_for_name = catalog.setdefault(name, [])
+            if resolved_str not in entries_for_name:
+                entries_for_name.append(resolved_str)
     return catalog
 
 

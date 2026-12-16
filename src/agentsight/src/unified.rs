@@ -558,6 +558,11 @@ impl AgentSight {
         // `ProcTrace::run` / `SslSniff::run` paths read the same global); the
         // poll threads read it via `crate::config::poll_timeout_ms()`.
         crate::config::set_poll_timeout_ms(config.poll_timeout_ms);
+        // Publish the learned static-SSL offset cache location before probes
+        // are built: `SslSniff::build` loads the cache so the first discovery
+        // of a previously scanned binary attaches its uprobes synchronously
+        // instead of racing an asynchronous whole-binary scan (#9762).
+        crate::config::set_ssl_offsets_learned_path(config.storage.ssl_offsets_learned_path());
 
         // Create probes - agent discovery is handled by AgentScanner via ProcMon events
         let enable_udpdns = !config.https_rules.is_empty() || !http_domains.is_empty();
@@ -571,6 +576,8 @@ impl AgentSight {
             &config.runtime_limits,
         )
         .context("Failed to create probes")?;
+        let cpu_budget =
+            maintenance::configure_cpu_budget(&probes, config.runtime_limits.cpu_budget_percent)?;
 
         // Attach procmon for process monitoring
         probes.attach().context("Failed to attach probes")?;
@@ -850,12 +857,6 @@ impl AgentSight {
         };
 
         let mut maintenance_jobs = Vec::new();
-        let cpu_budget = (config.runtime_limits.cpu_budget_percent != 0)
-            .then(|| {
-                crate::utils::cpu_budget::CpuBudget::new(config.runtime_limits.cpu_budget_percent)
-            })
-            .transpose()?
-            .map(Arc::new);
         // Global capacity budget shared by every maintenance job: each job
         // re-evaluates its effective size limit right before running.
         let storage_budget = Arc::new(crate::storage_budget::StorageBudget::new(
@@ -1352,6 +1353,7 @@ impl AgentSight {
             return None;
         }
 
+        self.check_pending_logtail();
         self.tick();
         let event = self.probes.try_recv()?;
         self.process_event(event)
@@ -1497,13 +1499,21 @@ impl AgentSight {
             }
             ProcMonEvent::Exit { pid, exit_code, .. } => {
                 self.flush_completions_for_pid(*pid);
-                if let Ok(mut targets) = self.resource_targets.write() {
-                    targets.remove(pid);
-                }
-                // Remove from tracking if it was an agent
-                if let Some(agent) = self.scanner.on_process_exit(*pid) {
-                    let agent_name = agent.agent_info.name.clone();
-                    self.probes.detach_ssl_probes(*pid);
+                let target_agent = self
+                    .resource_targets
+                    .write()
+                    .ok()
+                    .and_then(|mut targets| targets.remove(pid));
+                // Unknown-process scans also retain inode references until exit.
+                self.probes.detach_ssl_probes(*pid);
+                // Remove from tracking if it was an agent (via cmdline scan,
+                // DNS rule, startup connection scan, or descendant tracking).
+                if let Some(agent_name) = self
+                    .scanner
+                    .on_process_exit(*pid)
+                    .map(|agent| agent.agent_info.name)
+                    .or(target_agent)
+                {
                     self.handle_agent_crash_detection(*pid, &agent_name, *exit_code);
                 } else {
                     self.flush_deferred_genai_for_pid(*pid);
@@ -1549,10 +1559,8 @@ impl AgentSight {
 
         // Main event loop
         while self.running.load(Ordering::SeqCst) {
-            // Rate-limited internally, and deliberately outside the idle branch:
-            // a saturated byte budget keeps the queue non-empty, which is exactly
-            // when the watermarks matter most.
-            self.tick();
+            // try_process ticks before receiving, including on a busy channel.
+            // Publish watermarks even when that channel never becomes idle.
             self.maybe_log_buffer_watermarks();
             self.maybe_export_runtime_metrics();
             if let Some(result) = self.try_process() {
@@ -1566,6 +1574,7 @@ impl AgentSight {
             }
         }
 
+        self.retry_local_genai(true);
         self.flush_completions();
         // On shutdown, flush all remaining pending events with fallback session_id
         let abandoned = self.core.drain_pending();
@@ -1589,6 +1598,7 @@ impl AgentSight {
             log::warn!("Agent resource sampler panicked during shutdown");
         }
         // Flush all pending GenAI events before exit
+        self.retry_local_genai(true);
         self.flush_completions();
         let abandoned = self.core.drain_pending();
         self.process_aggregated_results(abandoned);
@@ -2897,13 +2907,6 @@ fn persist_drained_genai_events(
                     exporter.export(events);
                 }
             }
-            if let Some(sender) = ffi_sender {
-                for event in events {
-                    if let GenAISemanticEvent::LLMCall(call) = event {
-                        sender.send_llm(call.clone());
-                    }
-                }
-            }
         }
         // No SQLite store (or no pending info): fall back to plain export,
         // which suppresses exporters under FFI mode exactly like the live path.
@@ -2912,6 +2915,13 @@ fn persist_drained_genai_events(
                 for exporter in exporters {
                     exporter.export(events);
                 }
+            }
+        }
+    }
+    if let Some(sender) = ffi_sender {
+        for event in events {
+            if let GenAISemanticEvent::LLMCall(call) = event {
+                sender.send_llm(call.clone());
             }
         }
     }
@@ -3145,7 +3155,6 @@ fn record_agent_crash_interruptions(
                 is_oom,
             );
         }
-        crate::genai::logtail::export_interruption_events(std::slice::from_ref(&event));
     }
 
     // Mark all pending calls for this PID as interrupted
@@ -3205,41 +3214,11 @@ fn drain_request_input_tokens(body: &serde_json::Value, tokenizer: &LlmTokenizer
     if let Some(system) = instructions.filter(|text| !text.is_empty()) {
         messages.insert(0, serde_json::json!({"role": "system", "content": system}));
     }
-    // Parse tool_calls.arguments from string to object
-    for msg in messages.iter_mut() {
-        if let Some(tcs) = msg.get_mut("tool_calls").and_then(|tc| tc.as_array_mut()) {
-            for tc in tcs.iter_mut() {
-                if let Some(f) = tc.get_mut("function") {
-                    if let Some(a) = f.get("arguments").and_then(|a| a.as_str()) {
-                        if let Ok(p) = serde_json::from_str::<serde_json::Value>(a) {
-                            f["arguments"] = p;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // DashScope/Bailian native requests nest their tool definitions under
-    // "parameters" (the OpenAI-compatible spelling is top level), the same
-    // fallback `GenAIBuilder::parse_request_body` reads them through. Without
-    // this the drained call is estimated without tools the template renders.
-    let tools_json: Option<Vec<serde_json::Value>> = body
-        .get("tools")
-        .or_else(|| body.get("parameters").and_then(|p| p.get("tools")))
-        .and_then(|t| t.as_array())
-        .map(|a| a.to_vec());
-    let count =
-        match tokenizer.apply_chat_template_with_tools(&messages, tools_json.as_deref(), true) {
-            Ok(formatted) => tokenizer.count(&formatted).unwrap_or(0),
-            Err(_) => {
-                // Fallback: raw message count
-                messages
-                    .iter()
-                    .filter_map(|m| serde_json::to_string(m).ok())
-                    .map(|s| tokenizer.count(&s).unwrap_or(0))
-                    .sum()
-            }
-        };
+    let count = crate::analyzer::estimate_input_tokens(
+        messages,
+        crate::parser::llm::extract_tools_view(body),
+        tokenizer,
+    );
     if count > 0 { Some(count as i64) } else { None }
 }
 
@@ -4077,6 +4056,159 @@ mod tests {
             Box::new(RecordingExporter::new("logtail-file-dynamic")),
         );
         assert_eq!(exporters.len(), 1, "same name → replace");
+    }
+
+    #[test]
+    fn pending_logtail_activation_to_default_path_neither_drops_nor_duplicates_records() {
+        let _guard = crate::genai::logtail::tests::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::genai::logtail::set_dynamic_logtail_path("");
+        crate::genai::logtail::clear_last_batch_write();
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agentsight_pending_logtail_handoff_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("agentsight.jsonl");
+        std::fs::write(&target, "").unwrap();
+
+        let default_exporter = LogtailExporter::new_with_path_dynamic(
+            target.to_str().unwrap(),
+            None,
+            true,
+            false,
+            true,
+        );
+        let mut exporters: Vec<Box<dyn GenAIExporter>> = vec![Box::new(default_exporter)];
+        let mailbox: Mutex<Option<Box<dyn GenAIExporter>>> = Mutex::new(None);
+        let sls_activated = AtomicBool::new(false);
+
+        // Watcher activates dynamic path pointing at the same file (via a `..` alias)
+        // and deposits the new exporter into `mailbox` before the main loop drains it.
+        let sub = tmp.join("alias");
+        std::fs::create_dir_all(&sub).unwrap();
+        let alias_path = sub.join("..").join("agentsight.jsonl");
+        let cfg_json = serde_json::json!({
+            "runtime": { "sls_logtail_path": alias_path.to_str().unwrap() }
+        })
+        .to_string();
+        crate::background::handle_config_event(
+            &cfg_json,
+            &sls_activated,
+            || "ecs-uid".to_string(),
+            None,
+            true,
+            &mailbox,
+        );
+
+        let own_response_ids = |path: &std::path::Path| -> Vec<String> {
+            const FIXTURE_IDS: [&str; 3] = [
+                "call-pre-drain",
+                "call-post-drain",
+                "call-reactivate-pre-drain",
+            ];
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|record| {
+                    record
+                        .get("gen_ai.response.id")?
+                        .as_str()
+                        .map(str::to_owned)
+                })
+                .filter(|id| FIXTURE_IDS.contains(&id.as_str()))
+                .collect()
+        };
+
+        // Event arriving before `register_pending_logtail` drains the mailbox must not be lost.
+        let event = GenAISemanticEvent::LLMCall(make_test_llm_call("call-pre-drain"));
+        for exporter in &exporters {
+            exporter.export(std::slice::from_ref(&event));
+        }
+        let pre_drain_ids = own_response_ids(&target);
+        assert_eq!(
+            pre_drain_ids,
+            vec!["call-pre-drain".to_string()],
+            "record exported before pending_logtail is drained must still be written by default exporter"
+        );
+
+        // Drain the mailbox and export a second event; it must be written once, not duplicated.
+        AgentSight::register_pending_logtail(&mut exporters, &mailbox);
+        assert_eq!(exporters.len(), 2);
+        let event_post = GenAISemanticEvent::LLMCall(make_test_llm_call("call-post-drain"));
+        for exporter in &exporters {
+            exporter.export(std::slice::from_ref(&event_post));
+        }
+        let post_drain_ids = own_response_ids(&target);
+        assert_eq!(
+            post_drain_ids,
+            vec!["call-pre-drain".to_string(), "call-post-drain".to_string()],
+            "record exported after draining pending_logtail must be written once"
+        );
+
+        // Deactivate and then re-activate while the previous dynamic exporter
+        // remains in `exporters` and the newly created replacement is still
+        // queued in `mailbox`: exporting in that window must still write once,
+        // not twice.
+        crate::background::handle_config_event(
+            r#"{"runtime":{"sls_logtail_path":""}}"#,
+            &sls_activated,
+            || "ecs-uid".to_string(),
+            None,
+            true,
+            &mailbox,
+        );
+        crate::background::handle_config_event(
+            &cfg_json,
+            &sls_activated,
+            || "ecs-uid".to_string(),
+            None,
+            true,
+            &mailbox,
+        );
+        let event_reactivate_window =
+            GenAISemanticEvent::LLMCall(make_test_llm_call("call-reactivate-pre-drain"));
+        for exporter in &exporters {
+            exporter.export(std::slice::from_ref(&event_reactivate_window));
+        }
+
+        // Other test threads can discover this path through the process-global
+        // dynamic setting. Foreign records must not affect this fixture's counts.
+        let foreign: Vec<_> = (0..2)
+            .map(|index| {
+                crate::interruption::InterruptionEvent::new(
+                    crate::interruption::InterruptionType::AgentCrash,
+                    Some(format!("foreign-session-{index}")),
+                    None,
+                    Some(format!("foreign-conversation-{index}")),
+                    None,
+                    Some(42),
+                    Some("foreign-agent".to_string()),
+                    1_000_000,
+                    None,
+                )
+            })
+            .collect();
+        crate::genai::logtail::export_interruption_events(&foreign);
+
+        let reactivate_ids = own_response_ids(&target);
+        assert_eq!(
+            reactivate_ids,
+            vec![
+                "call-pre-drain".to_string(),
+                "call-post-drain".to_string(),
+                "call-reactivate-pre-drain".to_string(),
+            ],
+            "exporting after reactivation before mailbox drain must write once, not duplicate"
+        );
+
+        std::fs::remove_dir_all(&tmp).ok();
+        crate::genai::logtail::set_dynamic_logtail_path("");
+        crate::genai::logtail::clear_last_batch_write();
     }
 
     fn make_test_llm_call(call_id: &str) -> crate::genai::LLMCall {

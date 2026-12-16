@@ -56,7 +56,7 @@ JWT 扩展与反例。差分只排除耗时、V2 新增元数据及明确升级�
 内置 word 和 decimal 字符表固定为 Python 3.11 / Unicode 14；全量 Unicode scalar
 分类检查和大小写匹配用例保护 V1 的字符边界语义。
 
-检测语义版本为 `summary.scanner_version=2.1.1`，纳入 `ruleset_id`，并在成功/失败扫描及
+检测语义版本为 `summary.scanner_version=2.2.1`，纳入 `ruleset_id`，并在成功/失败扫描及
 审计结果中记录。内置 engine 为 `regex_v2`，自定义 engine 为 `fancy_regex`。该版本独立于包版本。
 2.0.0 修复空 claims JWT 漏报，保留大整数/深层 JSON 的非递归结构检查；身份证日期和校验位
 统一转换数字并支持全角 X；银行卡排除全零占位符。234 个 V1 用例继续验证不变行为，
@@ -74,6 +74,33 @@ JWT 扩展与反例。差分只排除耗时、V2 新增元数据及明确升级�
 子串标记、正向上下文归一化、评分权重、过滤阈值及邮箱/私钥例外不变。
 `tests/compatibility.rs` 显式分类 `sk-test987…` 和 `LTAI5tQnKxExampleToken12` 上下文的
 置信度差异，不改写冻结的 V1 语料，也不忽略其他预期字段。
+
+2.1.2 将 CJK 正文视作 API key、邮箱、中国身份证号、阿里云 AccessKey ID 和 Bearer 标签的边界。
+`CJK_WORD_RANGES` 是冻结 Python word 表与锁定 regex-syntax 0.8.11 的 Unicode 16
+Han/Hiragana/Katakana/Hangul Script_Extensions 表的交集。通用字段、上下文评分、自定义规则
+及其他 Unicode 连续词规则保持不变。API key 在 CJK 前保留全部合法尾部字节；邮箱的
+句点与域名延续检查不变。`tests/compatibility.rs` 显式升级六个具名 V1 观察，包括此前在内部
+连字符处截断的 API key span，同时保留原始 `v1.json` 及来源信息。
+`tests/cjk_boundaries.rs` 定义 span、脱敏和反例；既有 CLI/daemon 测试覆盖 text、stdin、
+文件输入及脱敏审计。Python V1 继续作为未修改的历史 oracle，此变更仅适用于 Rust V2 scanner。
+
+2.2.0 实现[阿里云环境变量赋值约定](https://github.com/agentic-os-org/ANOLISA/issues/2146#issuecomment-6413346837)。
+
+2.2.1 在 Python V1 与 Rust V2 中接受批准的银行卡识别契约调整。完整表达式校验失败时，
+按空白切分并独立校验片段，校验前去掉每个片段末尾的空格、连字符，仅脱敏通过受支持结构
+及 Luhn 校验的片段；连字符连接及其他不合法片段仍被拒绝。共享的
+`tests/fixtures/credit_cards.json` 更新仅以空格连接的卡号用例，并增加邻接和末尾连字符
+片段回归用例；历史 V1 oracle 不变。
+21 个区分大小写的变量名替代原先的裸 AccessKey 前缀规则。成对引号包裹的赋值仅标记引号内的值。
+新规则替代同一赋值的旧匹配，独立 JWT finding 继续保留。审计仅在匹配类型和凭据种类组合获准时
+一并保留厂商与凭据种类。`tests/compatibility.rs` 显式迁移受影响的三条 V1 预期，并保留冻结语料。
+
+远程身份分类要求 URI 前缀之后紧接邮箱地址。V1 oracle 的 `_REMOTE_EMAIL_URI_RE` 以 `$` 锚定，
+而 Python 的 `$` 还匹配末尾单个换行之前的位置：`scheme://\nuser@host` 因此被归为远程身份，
+同一位置的空格或空行却不会——Rust 移植中的 `$` 是严格的输入结尾锚点，从未复刻该行为，
+两个引擎在此静默分歧。Python 锚点现改为 `\Z`；只要 URI 与邮箱之间存在任何字符（包括单个
+换行），两个引擎都保留常规置信度 finding。冻结的 V1 语料不含换行结尾的 URI 前缀用例，
+oracle 字节不变。
 
 V1 顶层字段仍为 `ok`、`verdict`、`summary`、`findings`、`elapsed_ms` 和可选
 `redacted_text`。`summary` 将执行状态与覆盖状态分开：
@@ -169,7 +196,7 @@ opaque 兼容 trace 标签，并为遥测提供白名单 Agent product。PII Han
 | 身份 | UID/GID/PID 来自 UDS peer；trace 和 `agent_name` 不授予权限 |
 | Trace | CLI 顶层 `--trace-context`；V1 别名、去空白和 256 字符限制；复用公共 Context/顶层 carrier，opaque 标签不是 OTel ID |
 | 规则 | 从 V1 用户级、下次扫描加载，显式迁移为中央配置、启动加载 |
-| 检测版本 | `scanner_version=2.1.1`；内置质量改进与原生自定义方言有独立用例 |
+| 检测版本 | `scanner_version=2.2.1`，内置质量改进与原生自定义方言有独立用例 |
 | 正则 | 原生 fancy-regex；实际无效语法、YAML 别名/多文档拒绝，以及执行预算/引擎限制 |
 | Runtime | 检测器、client、daemon 均为 Rust；保留 V1 作为独立回滚及 oracle |
 

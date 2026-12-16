@@ -18,6 +18,7 @@ pub(crate) fn record_auth_required(
     let mut ids = Vec::new();
     for event in governed_events {
         if let AgentEvent::AuthRequired {
+            run_id,
             request_id,
             error_message,
             providers,
@@ -27,7 +28,7 @@ pub(crate) fn record_auth_required(
             if state.auth.state.is_some() {
                 continue;
             }
-            let id = format!("auth-{request_id}");
+            let id = format!("auth-{run_id}-{request_id}");
             if state.auth.completed_ids.contains(&id) {
                 continue;
             }
@@ -36,7 +37,14 @@ pub(crate) fn record_auth_required(
                 request_id: request_id.clone(),
                 phase: AuthPhase::SelectingProvider,
                 providers: auth_providers_for_display(providers),
-                selected_provider: 0,
+                selected_provider: if providers
+                    .first()
+                    .is_some_and(|provider| provider.id == "aliyun_oauth_browser")
+                {
+                    super::first_use::default_selection(state)
+                } else {
+                    0
+                },
                 current_field: 0,
                 collected_values: HashMap::new(),
                 field_input: String::new(),

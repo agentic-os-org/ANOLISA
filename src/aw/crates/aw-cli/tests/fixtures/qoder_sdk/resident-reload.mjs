@@ -9,17 +9,22 @@ const { createQuery, startDaemon, createSdkMcpServer } =
   await import(pathToFileURL(process.env.AW_QODER_SDK_BRIDGE));
 const config = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(fs.readFileSync(config.binding));
+const managementSocket = path.join(path.dirname(binding.socket), "aw.sock");
 assert.equal(config.resident_policy_reload, true);
 const initialPid = process.pid;
 const aw = args => spawnSync(config.executable, args, { encoding: "utf8", timeout: 10000 });
 const status = () => {
-  const result = aw(["service", "status", "--socket", binding.socket]);
+  const result = aw(["service", "status", "--socket", managementSocket]);
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result.instances.find(instance => instance.instance_id === binding.binding.instance_id);
 };
 const update = (name, busy = false) => {
   const previous = status().policy_revision;
-  const result = aw(["update", "--socket", binding.socket, "--agent", "sdk", "--policy", path.resolve(name)]);
+  const command = process.env.AW_TEST_CONFIG
+    ? ["update", "--config", process.env.AW_TEST_CONFIG,
+      "--instance", binding.binding.instance_id]
+    : ["update", "--socket", managementSocket, "--agent", "sdk"];
+  const result = aw([...command, "--policy", path.resolve(name)]);
   if (busy) {
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /busy/);
@@ -42,15 +47,25 @@ try {
   update("deny.json");
   open = await create();
   assert.equal((await runFixture()).denied, true, "new Query must execute newly added scan");
-  assert.equal(state.query.options.hooks.PreToolUse.at(-1).timeout, 5.2,
-    "native timeout must use the new 1200ms policy budget");
+  const evidenceStatus = JSON.parse(aw(["service", "status", "--socket", managementSocket]).stdout).result;
+  const observed = evidenceStatus.observations.find(item => item.callbacks > 0);
+  assert(observed, "configured resident callbacks must reach task-owned observation");
+  assert.notEqual(observed.instance_id, binding.binding.instance_id);
+  assert.equal(observed.association.status, "verified");
+  assert(observed.association.session_id);
+  assert(observed.association.tool_call_id);
+  assert.equal(observed.coverage, "unknown");
+  assert(observed.gaps.includes("source_process_identity_unavailable"));
+
+  assert.equal(state.query.options.hooks.PreToolUse.at(-1).timeout, 7.2,
+    "native timeout must include the new 1200ms policy budget plus cleanup/reply headroom");
   await open.close();
   open = null;
   update("empty.json");
   open = await create();
   assert.equal((await runFixture()).denied, false, "removed scan must not remain attached");
-  assert.equal(state.query.options.hooks.PreToolUse[0].timeout, 1,
-    "removed policy retains only the native identity registration Hook");
+  assert.equal(state.query.options.hooks.PreToolUse[0].timeout, 11,
+    "removed policy retains the bounded metadata callback");
   let releaseClose, enteredClose;
   const entered = new Promise(resolve => { enteredClose = resolve; });
   const gate = new Promise(resolve => { releaseClose = resolve; });

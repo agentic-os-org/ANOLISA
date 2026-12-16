@@ -13,7 +13,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from .config import HermesPluginConfig, MSG_TRUNCATE_LEN, load_config
 
@@ -41,6 +41,13 @@ class CheckpointResult:
     snapshot: str = ""
     skipped: bool = False
     reason: Optional[str] = None
+
+
+def checkpoint_message_args(message: str) -> List[str]:
+    """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
+    if message.startswith("-"):
+        return [f"--message={message}"]
+    return ["--message", message]
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -112,8 +119,8 @@ class CheckpointManager:
     def __init__(self, config: HermesPluginConfig) -> None:
         self._config = config
         self._turn_count: int = 0
-        # Registrations restored this turn; consumed together at turn end.
-        self.skip_auto_checkpoint_workspaces: set[str] = set()
+        # Registrations restored by each session; only that session consumes them.
+        self.rollback_workspaces_by_session: Dict[str, Set[str]] = {}
 
     @property
     def config(self) -> HermesPluginConfig:
@@ -132,6 +139,18 @@ class CheckpointManager:
         """Increment and return the turn counter."""
         self._turn_count += 1
         return self._turn_count
+
+    def remember_rollback(self, workspace: str, session_id: str) -> None:
+        """Record a restored registration only when the host identifies the session."""
+        if not session_id:
+            return
+        self.rollback_workspaces_by_session.setdefault(session_id, set()).add(workspace)
+
+    def take_rollback_workspaces(self, session_id: str) -> Set[str]:
+        """Consume this session's state even when its turn cannot create a checkpoint."""
+        if not session_id:
+            return set()
+        return self.rollback_workspaces_by_session.pop(session_id, set())
 
     # ------------------------------------------------------------------
     # CLI execution
@@ -175,32 +194,44 @@ class CheckpointManager:
     # High-level operations
     # ------------------------------------------------------------------
 
-    def init_workspace(self) -> CommandOutput:
+    def init_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
         """Initialize a workspace for ws-ckpt management.
 
         Equivalent to: ws-ckpt init --workspace <ws>
         """
-        return self._run(["init", "--workspace", self._config.workspace])
+        target = workspace if workspace is not None else self._config.workspace
+        return self._run(["init", "--workspace", target])
 
     def create_checkpoint(
         self,
         snapshot_id: str,
         message: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        workspace: Optional[str] = None,
     ) -> CheckpointResult:
         """Create a checkpoint (snapshot) of the workspace.
+
+        Hooks pass the selector they checked because another session can
+        change the configured default while a daemon call is in progress.
 
         Equivalent to:
             ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
+        target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", self._config.workspace,
+            "--workspace", target,
             "--snapshot", snapshot_id,
         ]
 
         if message:
-            args.extend(["--message", message[:MSG_TRUNCATE_LEN]])
+            # Callers already shorten long text and append an ellipsis; slicing
+            # that result again drops the marker, so only shorten what still
+            # exceeds the limit and leave room for the marker.
+            if len(message) > MSG_TRUNCATE_LEN:
+                message = message[:MSG_TRUNCATE_LEN - 3] + "..."
+            args.extend(checkpoint_message_args(message))
 
         if metadata:
             args.extend(["--metadata", json.dumps(metadata)])
@@ -249,6 +280,14 @@ def get_manager() -> CheckpointManager:
 
 def resolve_workspace_path(workspace: str) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path is empty."
+        )
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+        )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
     try:
@@ -257,16 +296,24 @@ def resolve_workspace_path(workspace: str) -> str:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
+        resolved_path = (
+            entries[0].get("path")
+            if isinstance(entries, list)
+            and len(entries) == 1
+            and isinstance(entries[0], dict)
+            else None
+        )
         if (
-            not isinstance(entries, list)
-            or len(entries) != 1
-            or not isinstance(entries[0], dict)
-            or not isinstance(entries[0].get("path"), str)
-            or not Path(entries[0]["path"]).is_absolute()
+            not isinstance(resolved_path, str)
+            or not resolved_path.strip()
+            or "\x00" in resolved_path
+            or "\n" in resolved_path
+            or "\r" in resolved_path
+            or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
-        return entries[0]["path"]
-    except (ValueError, TypeError) as error:
+        return resolved_path
+    except (OSError, ValueError, TypeError) as error:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: {error}. "
             "Check daemon status or use the registered absolute path."
@@ -295,10 +342,13 @@ def cwd_inside_workspace(workspace: str) -> tuple[bool, str]:
         cwd = Path(os.getcwd()).resolve()
     except (FileNotFoundError, OSError):
         return False, ""
-    try:
-        ws_path = Path(workspace).resolve()
-    except (FileNotFoundError, OSError):
+    if not isinstance(workspace, str) or not workspace.strip():
         return False, str(cwd)
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Cannot check workspace {workspace!r}: path contains NUL character."
+        )
+    ws_path = Path(workspace).resolve()
     return cwd == ws_path or ws_path in cwd.parents, str(cwd)
 
 

@@ -65,6 +65,10 @@ impl AuditAnalyzer {
         token_record: Option<&TokenRecord>,
         request_json: Option<&serde_json::Value>,
     ) -> Option<AuditRecord> {
+        if crate::parser::llm::is_non_inference_operation(&http_record.method, &http_record.path) {
+            return None;
+        }
+
         // Create llm_call audit records for LLM API calls identified by path,
         // and for streaming calls whose parsed events yielded provider/usage
         // evidence. `is_sse` alone must not decide: MCP's legacy HTTP+SSE
@@ -93,8 +97,8 @@ impl AuditAnalyzer {
         // still holds the model the server reported — the provider resolution
         // below already treats it as a source.
         let model = request_json
-            .as_ref()
-            .and_then(|json| json.get("model")?.as_str().map(|s| s.to_string()))
+            .and_then(crate::parser::llm::extract_request_model_from_json)
+            .map(str::to_owned)
             .or_else(|| {
                 crate::analyzer::message::MessageParser::gemini_model_from_path(&http_record.path)
                     .map(|s| s.to_string())
@@ -105,23 +109,24 @@ impl AuditAnalyzer {
                     .filter(|m| !m.is_empty())
             });
 
-        // Provider resolution: the parsed token usage is authoritative; fall
-        // back to the endpoint path (compatible-mode completion paths still
-        // resolve here because matching is substring-based).
-        let provider = token_record
-            .map(|t| t.provider.clone())
-            .filter(|p| !p.is_empty() && p != "unknown")
-            .or_else(|| {
-                crate::analyzer::message::MessageParser::detect_provider(&http_record.path)
-                    .map(|s| s.to_string())
-            });
+        // The Qoder gateway reports OpenAI-compatible token usage.
+        let provider = if crate::parser::llm::is_qoder_path(&http_record.path) {
+            Some("qodercli".to_owned())
+        } else {
+            token_record
+                .map(|t| t.provider.clone())
+                .filter(|p| !p.is_empty() && p != "unknown")
+                .or_else(|| {
+                    crate::analyzer::message::MessageParser::detect_provider(&http_record.path)
+                        .map(|s| s.to_string())
+                })
+        };
 
         // Session id: same first-layer source the GenAI pipeline uses —
         // clients that embed it in the request metadata get it at no cost.
-        let session_id = request_json
-            .as_ref()
-            .and_then(|b| b.get("metadata"))
-            .and_then(crate::analyzer::message::types::session_id_from_metadata);
+        let session_id = request_json.and_then(|request| {
+            crate::analyzer::message::types::session_id_from_request(request, &http_record.path)
+        });
 
         let (input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) =
             match token_record {
@@ -205,6 +210,7 @@ impl AuditAnalyzer {
 
     /// Extract a process action audit record from an aggregated process
     fn extract_process_action(&self, process: &AggregatedProcess) -> AuditRecord {
+        let (exit_code, signal) = decode_process_termination(process.raw_exit_status);
         AuditRecord {
             id: None,
             event_type: AuditEventType::ProcessAction,
@@ -216,10 +222,24 @@ impl AuditAnalyzer {
             extra: AuditExtra::ProcessAction {
                 filename: process.filename.clone(),
                 args: process.args.clone(),
-                exit_code: None,
+                exit_code,
+                signal,
             },
             session_id: process.session_id.clone(),
         }
+    }
+}
+
+fn decode_process_termination(raw: Option<i32>) -> (Option<i32>, Option<i32>) {
+    let Some(raw) = raw else {
+        return (None, None);
+    };
+    let raw = raw as u32;
+    let signal = (raw & 0x7f) as i32;
+    if signal == 0 {
+        (Some(((raw >> 8) & 0xff) as i32), None)
+    } else {
+        (None, Some(signal))
     }
 }
 
@@ -272,6 +292,15 @@ mod tests {
         let record = analyzer.extract_process_action(&proc);
 
         assert_eq!(record.session_id, None);
+    }
+
+    #[test]
+    fn process_termination_decodes_wait_status_without_inventing_unknowns() {
+        assert_eq!(decode_process_termination(Some(0)), (Some(0), None));
+        assert_eq!(decode_process_termination(Some(0x700)), (Some(7), None));
+        assert_eq!(decode_process_termination(Some(0x0f)), (None, Some(15)));
+        assert_eq!(decode_process_termination(Some(0x8f)), (None, Some(15)));
+        assert_eq!(decode_process_termination(None), (None, None));
     }
 
     fn make_http_record(path: &str, is_sse: bool, response_body: Option<&str>) -> HttpRecord {
@@ -382,6 +411,24 @@ mod tests {
     }
 
     #[test]
+    fn test_responses_sub_endpoints_reject_usage_evidence() {
+        let analyzer = AuditAnalyzer::new();
+        let token = TokenRecord::new(1, "test".into(), "openai".into(), 20, 8);
+        for path in [
+            "/v1/responses/resp_abc123",
+            "/v1/responses/resp_abc123/cancel",
+            "/v1/responses/resp_abc123/input_items",
+            "https://api.openai.com/v1/responses/resp_abc123",
+        ] {
+            let record = make_http_record(path, false, None);
+            assert!(
+                analyzer.analyze_http(&record, Some(&token)).is_none(),
+                "{path} is not an inference call even when its stored response carries usage"
+            );
+        }
+    }
+
+    #[test]
     fn test_sse_path_produces_audit_with_sse_true() {
         let analyzer = AuditAnalyzer::new();
         let record = make_http_record("/v1/chat/completions", true, None);
@@ -391,6 +438,30 @@ mod tests {
         if let AuditExtra::LlmCall { is_sse, .. } = &result.unwrap().extra {
             assert!(*is_sse, "SSE call must have is_sse=true");
         }
+    }
+
+    #[test]
+    fn qoder_audit_uses_gateway_identity_over_openai_usage() {
+        let record = make_http_record(
+            "/algo/api/v2/service/pro/sse/agent_chat_generation",
+            true,
+            None,
+        );
+        let request =
+            serde_json::json!({"session_id":"wire", "model_config":{"model":"","key":"fixture"}});
+        let token = TokenRecord::new(1, "test".into(), "openai".into(), 3, 1);
+        let audit = AuditAnalyzer::new()
+            .analyze_http_with_json(&record, Some(&token), Some(&request))
+            .unwrap();
+        let AuditExtra::LlmCall {
+            provider, model, ..
+        } = audit.extra
+        else {
+            panic!("expected LLM call")
+        };
+        assert_eq!(provider.as_deref(), Some("qodercli"));
+        assert_eq!(model.as_deref(), Some("fixture"));
+        assert_eq!(audit.session_id.as_deref(), Some("wire"));
     }
 
     #[test]

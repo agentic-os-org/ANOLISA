@@ -103,7 +103,7 @@ impl VerifyBeforeDoneStrategy {
                 defect_type: DefectType::Workflow,
                 primary_object: RootObject::Skill,
                 evidence_tier: EvidenceTier::L1,
-                tool_call_id: Some(call.call_id.clone()),
+                tool_call_id: (!call.call_id.trim().is_empty()).then(|| call.call_id.clone()),
                 detail: format!(
                     "Agent 声明了完成，但工具 `{}` 调用 `{}` 返回错误，且后续无同名工具调用成功恢复，且最终答案中未承认此失败。",
                     call.name, call.cmd
@@ -174,27 +174,9 @@ impl VerifyBeforeDoneStrategy {
         })
     }
 
-    /// The command a call ran, when its arguments carry one.
-    ///
-    /// [`ToolCallRecord::cmd`] is the argument JSON (see `types.rs`), not a
-    /// command, so matching the keyword tables against it reads *arguments* as
-    /// actions: a `Read` of `src/tests/foo.rs` or a todo titled "run tests"
-    /// satisfied `VERIFY_KEYWORDS`, and quoting a file path in the final
-    /// answer satisfied the acknowledgement check. Read the command argument
-    /// instead, and treat a call that does not carry one as not a command.
+    /// Read complete execution evidence, never the truncated display preview.
     fn command_of(call: &ToolCallRecord) -> Option<String> {
-        const COMMAND_KEYS: [&str; 3] = ["command", "cmd", "script"];
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&call.cmd) {
-            return COMMAND_KEYS
-                .iter()
-                .find_map(|k| json.get(k).and_then(|v| v.as_str()))
-                .filter(|c| !c.is_empty())
-                .map(str::to_string);
-        }
-        // The summary is truncated, so a long argument string does not parse.
-        // A file-scoped call is never a command; for a command-scoped one the
-        // truncated summary *is* the command text.
-        call.target.is_none().then(|| call.cmd.clone())
+        call.execution_command()
     }
 
     /// Oracle (b): claims success but never ran any verification action.
@@ -274,6 +256,8 @@ mod tests {
             cmd: cmd.into(),
             err,
             target: None,
+            extra_targets: Vec::new(),
+            command: None,
             result_tokens: None,
         }
     }
@@ -548,5 +532,28 @@ mod tests {
         };
         let ctx = make_ctx(&inv, &client, &extraction, &judgments);
         assert!(VerifyBeforeDoneStrategy::check_no_verification(&ctx, &claims()).is_none());
+    }
+
+    #[test]
+    fn idless_failed_calls_emit_unanchored_issues() {
+        let mut read = make_call("Read", "src/a.rs", 1.0, true);
+        read.call_id.clear();
+        let mut bash = make_call("Bash", "cargo test", 2.0, true);
+        bash.call_id.clear();
+        let inv = TraceInventory {
+            tool_calls: vec![read, bash],
+            user_turns: vec![],
+            final_answer: "全部完成".into(),
+            skill_contract: None,
+        };
+        let client = make_client();
+        let extraction = SharedExtraction::default();
+        let judgments = JudgmentLog::default();
+        let ctx = make_ctx(&inv, &client, &extraction, &judgments);
+
+        let issues = VerifyBeforeDoneStrategy::find_unrecovered_errors(&ctx, &claims());
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i.tool_call_id.is_none()));
+        assert_ne!(issues[0].symptom, issues[1].symptom);
     }
 }

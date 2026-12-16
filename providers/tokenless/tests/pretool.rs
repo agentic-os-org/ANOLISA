@@ -1,5 +1,8 @@
 //! Retry suggestions and executed RTK ownership share the public lifecycle wire.
 
+#[path = "pretool/negotiation.rs"]
+mod negotiation;
+
 use aw_provider::{Protocol, VERSION};
 use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
@@ -10,12 +13,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(mode: &str) -> Self {
-        let build =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
-        fs::create_dir_all(&build).unwrap();
-        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
-        let cli = root.path().join("tokenless");
-        fs::write(&cli, format!(r#"#!/usr/bin/python3
+        Self::with_script(&format!(
+            r#"#!/usr/bin/python3
 import json, os, pathlib, sys, time
 r = json.load(sys.stdin)
 pathlib.Path(__file__).with_suffix('.request').write_text(json.dumps(r))
@@ -24,12 +23,13 @@ mode = {mode:?}
 if mode == 'failed': sys.exit(1)
 if mode == 'slow': time.sleep(2)
 if r['operation'] == 'pre_tool':
-    assert r['input']['capabilities'] == {{'replace_arguments': False, 'block_and_suggest': True}}
+    replace = r['input']['capabilities']['replace_arguments']
+    assert r['input']['capabilities'] == {{'replace_arguments': replace, 'block_and_suggest': not replace, 'post_tool_replacement': 'lossless_only'}}
     args = r['input']['arguments'].copy()
     args['command'] = ('env TOKENLESS_AGENT_ID=' + r['attribution']['agent_id']
         + ' TOKENLESS_SESSION_ID=session TOKENLESS_TOOL_USE_ID=blocked-call TOKENLESS_DATA_DIR='
-        + os.environ['TOKENLESS_DATA_DIR'] + ' /opt/tokenless/rtk git status')
-    action, optimization = 'block_and_suggest', 'rtk'
+        + os.environ['TOKENLESS_DATA_DIR'] + ' ' + __file__ + ' rtk git status')
+    action, optimization = ('replace_arguments' if replace else 'block_and_suggest'), 'rtk'
     if mode == 'direct': action = 'replace_arguments'
     if mode == 'other_field': args['cwd'] = '/changed'
     if mode == 'empty': args['command'] = ''
@@ -43,7 +43,17 @@ else:
     result = {{'disposition':'passthrough','output':r['input']['content']}}
 if mode == 'wrong_identity': r['attribution']['agent_id'] = 'other'
 print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution':r['attribution'], 'result':result}}))
-"#)).unwrap();
+"#
+        ))
+    }
+
+    fn with_script(script: &str) -> Self {
+        let build =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tokenless-validation");
+        fs::create_dir_all(&build).unwrap();
+        let root = tempfile::tempdir_in(fs::canonicalize(build).unwrap()).unwrap();
+        let cli = root.path().join("tokenless");
+        fs::write(&cli, script).unwrap();
         fs::set_permissions(cli, fs::Permissions::from_mode(0o700)).unwrap();
         Self { root }
     }
@@ -59,14 +69,18 @@ print(json.dumps({{'protocol_version':2,'operation':r['operation'], 'attribution
     }
 
     fn run(&self, value: Value) -> Value {
+        self.run_with(value, self.root.path(), Duration::from_millis(500))
+    }
+
+    fn run_with(&self, value: Value, data: &std::path::Path, timeout: Duration) -> Value {
         let request = Protocol::new().unwrap().bind_invocation(value).unwrap();
         let mut out = Vec::new();
         aw_provider_tokenless::run(
             &mut serde_json::to_vec(request.as_value()).unwrap().as_slice(),
             &mut out,
             &self.root.path().join("tokenless"),
-            self.root.path(),
-            Duration::from_millis(500),
+            data,
+            timeout,
         )
         .unwrap();
         serde_json::from_slice(&out).unwrap()
@@ -247,12 +261,19 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
     let bin = f.root.path().join("bin");
     fs::create_dir_all(&bin).unwrap();
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
-    let rtk = bin.join("rtk");
-    fs::write(&rtk, "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo 'rtk 0.49.0'; elif [ \"$1\" = rewrite ]; then case \"$2\" in sudo\\ *) printf 'sudo rtk %s\\n' \"${2#sudo }\";; *) printf 'rtk %s\\n' \"$2\";; esac; else exit 99; fi\n").unwrap();
-    fs::set_permissions(&rtk, fs::Permissions::from_mode(0o700)).unwrap();
+    // A decoy RTK first on PATH proves rewrites use the CLI's linked RTK.
+    let decoy = bin.join("rtk");
+    let decoy_marker = f.root.path().join("decoy.seen");
+    fs::write(
+        &decoy,
+        format!("#!/bin/sh\ntouch '{}'\nexit 99\n", decoy_marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&decoy, fs::Permissions::from_mode(0o700)).unwrap();
     let cli = PathBuf::from(
         std::env::var_os("AW_TOKENLESS_TEST_CLI").expect("set AW_TOKENLESS_TEST_CLI"),
     );
+    let launcher = cli.canonicalize().unwrap();
     let diagnostics = f.root.path().join("cli.stderr");
     let captured = f.root.path().join("cli.input");
     let wrapper = f.root.path().join("cli-wrapper");
@@ -263,7 +284,6 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let mut environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
-    // Keep dependency discovery independent of runner/developer executables.
     environment.insert(
         "PATH".into(),
         std::env::join_paths([
@@ -286,7 +306,7 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
     );
     let probe = CommandSpec {
         program: "/bin/sh".into(),
-        args: vec!["-c".into(), "command -v rtk && rtk --version".into()],
+        args: vec!["-c".into(), "command -v rtk".into()],
         cwd: f.root.path().into(),
         environment: environment.clone(),
     };
@@ -302,14 +322,9 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    assert!(
-        probe.status.success(),
-        "{}",
-        String::from_utf8_lossy(&probe.stderr)
-    );
     assert_eq!(
         String::from_utf8(probe.stdout).unwrap(),
-        format!("{}\nrtk 0.49.0\n", rtk.display())
+        format!("{}\n", decoy.display())
     );
     let mut command = CommandSpec {
         program: env!("CARGO_BIN_EXE_aw-provider-tokenless").into(),
@@ -362,45 +377,81 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
                 });
             serde_json::from_slice(&output.stdout).unwrap()
         };
-        for original in ["git status", "rg 'foo|bar' src", "sudo git status"] {
+        let original = "git status";
+        let mut before = f.request("hermes");
+        before["event"]["tool"]["input"]["command"] = json!(original);
+        before["budget_ms"] = json!(5000);
+        let reply = invoke(before.clone());
+        assert_eq!(reply["effects"][0]["type"], "block", "{reply}");
+        let retry: Value = serde_json::from_str(
+            reply["effects"][0]["text"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
+                .unwrap(),
+        )
+        .unwrap();
+        let words = shlex::split(retry["command"].as_str().unwrap()).unwrap();
+        assert!(
+            words
+                .windows(2)
+                .any(|pair| pair[0] == launcher.to_str().unwrap() && pair[1] == "rtk"),
+            "{retry}"
+        );
+        before["event"]["tool"]["input"] = retry;
+        before["event"]["tool"]["call_id"] = json!("fresh-retry");
+        assert_eq!(invoke(before.clone())["effects"], json!([]));
+        before["operation"] = json!("post_tool");
+        before["allowed_effects"] = json!(["replace_result"]);
+        before["event"]["name"] = json!("tool.after");
+        let text =
+            serde_json::to_string_pretty(&json!({"values":(0..100).collect::<Vec<_>>()})).unwrap();
+        before["event"]["tool"]["result"] = json!(text);
+        before["event"]["tool"]["result_projection"] =
+            json!({"text":text,"status":"success","content_origin":"api_response"});
+        assert_eq!(invoke(before.clone())["effects"], json!([]));
+        let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
+        assert_eq!(wire["input"]["output_optimization"], "rtk");
+        // The same synthetic output is compressible when it has no RTK owner.
+        before["event"]["tool"]["input"]["command"] = json!(original);
+        let reply = invoke(before);
+        assert_eq!(reply["effects"][0]["type"], "replace_result", "{reply}");
+
+        for original in ["grep -rn needle src", "rg -n 'foo|bar' src"] {
             let mut before = f.request("hermes");
             before["event"]["tool"]["input"]["command"] = json!(original);
             before["budget_ms"] = json!(5000);
-            let reply = invoke(before.clone());
-            assert_eq!(reply["effects"][0]["type"], "block", "{reply}");
-            let retry: Value = serde_json::from_str(
-                reply["effects"][0]["text"]
-                    .as_str()
-                    .unwrap()
-                    .strip_prefix("[tokenless:rewrite] Retry this tool with arguments: ")
-                    .unwrap(),
-            )
-            .unwrap();
-            assert!(retry["command"]
-                .as_str()
-                .unwrap()
-                .contains(rtk.to_str().unwrap()));
-            before["event"]["tool"]["input"] = retry;
-            before["event"]["tool"]["call_id"] = json!("fresh-retry");
             assert_eq!(invoke(before.clone())["effects"], json!([]));
+            let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
+            assert_eq!(wire["input"]["arguments"], before["event"]["tool"]["input"]);
+
             before["operation"] = json!("post_tool");
             before["allowed_effects"] = json!(["replace_result"]);
             before["event"]["name"] = json!("tool.after");
-            let text =
-                serde_json::to_string_pretty(&json!({"values":(0..100).collect::<Vec<_>>()}))
-                    .unwrap();
+            let path = "src/customer_service/handlers/deployment_status.rs";
+            let text = (1..=30)
+                .map(|line| format!("{path}:{line}:needle foo bar\n"))
+                .collect::<String>();
             before["event"]["tool"]["result"] = json!(text);
-            before["event"]["tool"]["result_projection"] =
-                json!({"text":text,"status":"success","content_origin":"api_response"});
-            assert_eq!(invoke(before.clone())["effects"], json!([]));
-            let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
-            assert_eq!(wire["input"]["output_optimization"], "rtk");
-            // The same synthetic output is compressible when it has no RTK owner.
-            before["event"]["tool"]["input"]["command"] = json!(original);
+            before["event"]["tool"]["result_projection"] = json!({"text":text,"status":"success","content_origin":"command_output","command":original});
             let reply = invoke(before);
+            assert_eq!(reply["effects"].as_array().unwrap().len(), 1, "{reply}");
             assert_eq!(reply["effects"][0]["type"], "replace_result", "{reply}");
+            let matches = (1..=30)
+                .map(|line| format!("{line}:needle foo bar\n"))
+                .collect::<String>();
+            assert_eq!(
+                reply["effects"][0]["text"],
+                format!(
+                    "[Search results grouped by file; all received lines retained]\nFile={path:?}\n{matches}"
+                )
+            );
+            let wire: Value = serde_json::from_slice(&fs::read(&captured).unwrap()).unwrap();
+            assert_eq!(wire["input"]["output_optimization"], "none");
+            assert_eq!(wire["input"]["command"], original);
         }
     }
+    assert!(!decoy_marker.exists());
     // Call-scoped receipts remain active when statistics and recovery are off.
     for state in [
         f.root.path().to_path_buf(),
@@ -409,5 +460,33 @@ fn public_cli_pretool_and_posttool_share_the_executed_wrapper() {
         assert!(state.join("rtk-outcomes.db").is_file());
         assert!(!state.join("stats.db").exists());
         assert!(!state.join("stash.db").exists());
+    }
+}
+
+#[test]
+fn admitted_input_replacement_reuses_cli_rewrite_and_preserves_other_arguments() {
+    for adapter in [
+        "qoder",
+        "qoder-sdk",
+        "claude-sdk",
+        "openclaw",
+        "hermes",
+        "pi",
+        "agentscope",
+        "qwenpaw",
+    ] {
+        let f = Fixture::new("suggest");
+        let mut before = f.request(adapter);
+        before["allowed_effects"] = json!(["replace_input"]);
+        let reply = f.run(before.clone());
+        assert_eq!(
+            reply["effects"][0]["type"], "replace_input",
+            "{adapter}: {reply}"
+        );
+        assert_eq!(reply["effects"][0]["input"]["cwd"], "/original");
+        assert!(reply["effects"][0].get("text").is_none());
+        let rewritten = reply["effects"][0]["input"].clone();
+        before["event"]["tool"]["input"] = rewritten;
+        assert_eq!(f.run(before)["effects"], json!([]));
     }
 }

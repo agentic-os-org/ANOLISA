@@ -9,6 +9,61 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path, time::Instant};
 use support::{Fixture, Service, TIMEOUT};
 
+#[path = "claude_sdk/event_receipt.rs"]
+mod event_receipt;
+
+#[path = "claude_sdk/submission.rs"]
+mod submission;
+
+#[path = "claude_sdk/stop_replay.rs"]
+mod stop_replay;
+
+#[path = "claude_sdk/probe.rs"]
+mod probe;
+
+#[test]
+fn final_runtime_gate_checks_owned_bytes_and_native_identity() {
+    let fixture = Fixture::new();
+    let native = Path::new(env!("CARGO_MANIFEST_DIR")).join("../aw-adapter/native");
+    let mut command = std::process::Command::new("node");
+    command
+        .args(["--test", "--test-reporter=tap"])
+        .arg(native.join("shared/js-runtime/fetch-gate.test.mjs"))
+        .arg(native.join("shared/js-runtime/final-records.test.mjs"))
+        .arg(native.join("shared/final-records-race.test.mjs"))
+        .arg(native.join("claude-sdk/final-gate.test.mjs"))
+        .arg(native.join("claude-sdk/final-preload.test.mjs"))
+        .arg(native.join("claude-sdk/typescript-bridge.test.mjs"));
+    let output = support::Process::spawn(&fixture, command)
+        .finish_with_timeout(std::time::Duration::from_secs(45));
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("# pass 41\n"));
+}
+
+#[test]
+fn final_factory_rejects_uncovered_delivery_paths() {
+    let fixture = Fixture::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = std::process::Command::new(&fixture.python);
+    command
+        .arg("-B")
+        .arg(root.join("tests/fixtures/claude-sdk/final_contract.py"))
+        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    // One process exercises all three modes up to the 1,024-record limit.
+    let output = support::Process::spawn(&fixture, command)
+        .finish_with_timeout(std::time::Duration::from_secs(45));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("Ran 7 tests") && stderr.contains("\nOK\n"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn native_configuration_preserves_sources_plugins_and_http_mcp() {
     let fixture = Fixture::new();
@@ -38,7 +93,7 @@ fn resident_model_settings_preserve_native_precedence_and_require_relay_adoption
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stderr.contains("Ran 6 tests") && stderr.contains("\nOK\n"),
+        output.status.success() && stderr.contains("Ran 11 tests") && stderr.contains("\nOK\n"),
         "{stderr}"
     );
 }
@@ -55,7 +110,24 @@ fn managed_response_iterators_close_before_native_teardown() {
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && stderr.contains("Ran 14 tests") && stderr.contains("\nOK\n"),
+        output.status.success() && stderr.contains("Ran 19 tests") && stderr.contains("\nOK\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn resident_report_recovery_preserves_failure_fences() {
+    let fixture = Fixture::new();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut command = std::process::Command::new(&fixture.python);
+    command
+        .args(["-B"])
+        .arg(root.join("tests/fixtures/claude-sdk/report_contract.py"))
+        .arg(root.join("../aw-adapter/native/claude-sdk"));
+    let output = fixture.run(command);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stderr.contains("Ran 8 tests") && stderr.contains("\nOK\n"),
         "{stderr}"
     );
 }
@@ -75,7 +147,7 @@ fn managed_mcp_freezes_registered_tools_and_checked_results() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Ran 9 tests"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Ran 11 tests"));
 }
 
 #[test]
@@ -93,6 +165,7 @@ fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
                 Operation::Bind {
                     target: "claude".into(),
                     capabilities: Capabilities {
+                        post_permission: false,
                         failure_actions: Default::default(),
                         adapter: "claude-sdk".into(),
                         version: "0.2.88".into(),
@@ -162,7 +235,14 @@ fn claude_hook_cli_preserves_deny_success_failure_identity_and_audit() {
     }
     let mut found = BTreeMap::new();
     for entry in fs::read_dir(fixture.root.join("state/journal")).unwrap() {
-        let entries: Vec<Value> = fs::read_to_string(entry.unwrap().path())
+        let path = entry.unwrap().path();
+        if path
+            .extension()
+            .is_none_or(|extension| extension != "jsonl")
+        {
+            continue;
+        }
+        let entries: Vec<Value> = fs::read_to_string(path)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
@@ -217,7 +297,7 @@ fn model_producer_identity_and_callback_drain_contracts() {
     let output = fixture.run(command);
     assert!(
         output.status.success()
-            && String::from_utf8_lossy(&output.stderr).contains("Ran 19 tests")
+            && String::from_utf8_lossy(&output.stderr).contains("Ran 21 tests")
             && String::from_utf8_lossy(&output.stderr).contains("\nOK\n"),
         "{}",
         String::from_utf8_lossy(&output.stderr)
@@ -235,7 +315,7 @@ fn sdk_and_cli_releases_reach_readiness_checks_without_a_version_allowlist() {
         let host = fixture.root.join("python-probe");
         fs::write(
             &host,
-            format!("#!/usr/bin/python3\nimport sys\nif sys.argv[1] == '-c': print({version:?})\n"),
+            format!("#!/usr/bin/python3\nimport sys\nfrom pathlib import Path\nif sys.argv[1] == '-c': Path(sys.argv[3]).write_text({version:?})\n"),
         )
         .unwrap();
         fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
@@ -266,7 +346,7 @@ fn shared_python_scope_monitors_failure_and_joins_concurrent_cleanup() {
     let output = fixture.run(command);
     let report = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success() && report.contains("Ran 5 tests"),
+        output.status.success() && report.contains("Ran 6 tests"),
         "{report}"
     );
 }

@@ -893,6 +893,104 @@ fn savings_sessions_report_the_resolved_agent_name() {
 }
 
 #[test]
+fn agent_filters_and_labels_treat_blank_agent_name_as_process_name() {
+    let (store, path) = create_populated_store("blank_agent_parity");
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO genai_events (
+                call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,
+                provider, model, input_tokens, output_tokens, total_tokens,
+                session_id, trace_id, conversation_id, agent_name, pid,
+                status, event_json, process_name
+             ) VALUES (
+                'call-blank', 'llm_call', ?1, ?2, ?3,
+                'openai', 'gpt-4', 111, 222, 333,
+                'sess-blank', 'trace-blank', 'conv-blank', '   ', 101,
+                'complete', '{}', 'proc-blank'
+             )",
+            params![BASE_NS, BASE_NS + STEP_NS, STEP_NS],
+        )
+        .unwrap();
+    }
+
+    let activities = store.list_agent_activity_summaries().unwrap();
+    assert!(
+        activities.iter().any(|a| a.agent_name == "proc-blank"),
+        "activity summary already resolves blank agent_name to process_name"
+    );
+
+    let names = store
+        .list_agent_names(BASE_NS, BASE_NS + 6 * STEP_NS, true)
+        .unwrap();
+    assert!(
+        names.iter().any(|n| n == "proc-blank"),
+        "list_agent_names must fall back to process_name when agent_name is blank: {names:?}"
+    );
+
+    let ts = store
+        .get_token_timeseries(BASE_NS, BASE_NS + 6 * STEP_NS, Some("proc-blank"), 1)
+        .unwrap();
+    assert_eq!(ts.len(), 1, "token timeseries must match process_name");
+    assert_eq!(ts[0].total_tokens, 333);
+
+    let mts = store
+        .get_model_timeseries(BASE_NS, BASE_NS + 6 * STEP_NS, Some("proc-blank"), 1)
+        .unwrap();
+    assert_eq!(mts.len(), 1, "model timeseries must match process_name");
+    assert_eq!(mts[0].total_tokens, 333);
+
+    let latency_all = store
+        .get_latency_metrics(BASE_NS, BASE_NS + 6 * STEP_NS, None)
+        .unwrap();
+    assert!(
+        latency_all
+            .iter()
+            .any(|m| m.agent_name.as_deref() == Some("proc-blank")),
+        "unfiltered latency metrics must resolve blank agent_name to process_name"
+    );
+    let latency_filtered = store
+        .get_latency_metrics(BASE_NS, BASE_NS + 6 * STEP_NS, Some("proc-blank"))
+        .unwrap();
+    assert_eq!(latency_filtered.len(), 1);
+
+    let summary = store.get_agent_token_summary().unwrap();
+    assert!(
+        summary.iter().any(|s| s.agent_name == "proc-blank"),
+        "agent token summary must resolve blank agent_name to process_name"
+    );
+
+    let savings = store
+        .list_sessions_for_savings(BASE_NS, BASE_NS + 6 * STEP_NS, Some("proc-blank"))
+        .unwrap();
+    assert_eq!(savings.len(), 1);
+    assert_eq!(savings[0].agent_name.as_deref(), Some("proc-blank"));
+
+    let single = store
+        .get_session_for_savings("sess-blank")
+        .unwrap()
+        .expect("sess-blank exists");
+    assert_eq!(single.agent_name.as_deref(), Some("proc-blank"));
+
+    let sessions = store
+        .list_sessions(BASE_NS, BASE_NS + 6 * STEP_NS, true)
+        .unwrap();
+    let sess = sessions
+        .iter()
+        .find(|s| s.session_id == "sess-blank")
+        .expect("sess-blank listed");
+    assert_eq!(sess.agent_name.as_deref(), Some("proc-blank"));
+
+    let events = store
+        .get_events_in_time_range(BASE_NS, BASE_NS + 6 * STEP_NS, Some("proc-blank"))
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].call_id.as_deref(), Some("call-blank"));
+
+    cleanup_db(&path);
+}
+
+#[test]
 fn savings_sessions_agent_filter_matches_case_insensitively() {
     let (store, path) = create_populated_store("sav_case");
     let lower = store
@@ -1309,6 +1407,44 @@ fn call_turn_indices_survives_null_call_id_row() {
     cleanup_db(&path);
 }
 
+/// A skipped NULL `call_id` row must not consume a turn number either. The
+/// existing tests place that row last, which hides the shift: when it precedes
+/// a session's calls, every later call was numbered one turn too high, and the
+/// savings horizon derived from the highest turn index was inflated with it.
+#[test]
+fn null_call_id_row_before_calls_keeps_turn_indices() {
+    let (store, path) = create_populated_store("tc_null_call_id_first");
+    {
+        // Fixture-only raw insert: a foreign writer's malformed row, placed
+        // before every valid sess-1 row.
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO genai_events (\
+             call_id, event_type, start_timestamp_ns, end_timestamp_ns, duration_ns,\
+             provider, model, input_tokens, output_tokens, total_tokens,\
+             session_id, trace_id, conversation_id, agent_name, pid,\
+             status, tool_call_ids, event_json, process_name, user_query\
+             ) VALUES (NULL,'llm_call',?1,?2,?3,'openai','gpt-4',1,1,2,\
+             'sess-1','trace-1','conv-1','agent-a',100,'pending',NULL,'{}','proc-a',NULL)",
+            params![BASE_NS - STEP_NS, BASE_NS, STEP_NS],
+        )
+        .unwrap();
+    }
+
+    let m = store.get_call_turn_indices(&["sess-1"]).unwrap();
+    assert_eq!(m["call-1"], 1);
+    assert_eq!(m["call-2"], 2);
+    assert_eq!(m["call-3"], 3);
+    assert_eq!(m["call-6"], 4);
+
+    let tool = store.get_tool_call_turn_indices(&["sess-1"]).unwrap();
+    assert_eq!(tool["tc-1"].turn_index, 1);
+    assert_eq!(tool["tc-2"].turn_index, 1);
+    assert_eq!(tool["call-2"].turn_index, 2);
+    assert_eq!(tool["call-6"].turn_index, 4);
+    cleanup_db(&path);
+}
+
 #[test]
 fn test_list_traces_by_session() {
     let (store, path) = create_populated_store("traces");
@@ -1590,6 +1726,140 @@ fn test_update_session_id() {
 }
 
 // ─── events.rs tests ──────────────────────────────────────────────────────────
+
+#[test]
+fn trace_event_detail_tokens_match_billed_usage() {
+    let path = std::env::temp_dir().join(format!(
+        "test_genai_trace_detail_tokens_{}.db",
+        std::process::id()
+    ));
+    cleanup_db(&path);
+    let store =
+        GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+            .unwrap();
+
+    // Every row has 2,000 cache creation and 50,000 cache read tokens.
+    // Only legacy Anthropic input excludes those counters.
+    for (id, provider, includes_cache, input, output, raw_total, expected) in [
+        (
+            "legacy",
+            "Anthropic",
+            0,
+            10,
+            Some(500),
+            Some(510),
+            (52_010, 500, 52_510),
+        ),
+        (
+            "modern",
+            "anthropic",
+            1,
+            52_010,
+            Some(500),
+            Some(52_510),
+            (52_010, 500, 52_510),
+        ),
+        (
+            "openai",
+            "openai",
+            0,
+            60_000,
+            Some(300),
+            Some(60_300),
+            (60_000, 300, 60_300),
+        ),
+        (
+            "partial-legacy",
+            "anthropic",
+            0,
+            100,
+            None,
+            None,
+            (52_100, 0, 52_100),
+        ),
+        (
+            "partial-openai",
+            "openai",
+            0,
+            100,
+            None,
+            None,
+            (100, 0, 100),
+        ),
+    ] {
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO genai_events (
+                event_type, event_json, status, trace_id, conversation_id, session_id, agent_name,
+                start_timestamp_ns, provider, input_tokens_includes_cache, input_tokens,
+                output_tokens, total_tokens, cache_creation_tokens, cache_read_tokens
+             ) VALUES ('llm_call', '{}', ?1, ?2, ?2, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2000, 50000)",
+                params![
+                    if output.is_some() {
+                        "complete"
+                    } else {
+                        "interrupted"
+                    },
+                    id,
+                    BASE_NS,
+                    provider,
+                    includes_cache,
+                    input,
+                    output,
+                    raw_total
+                ],
+            )
+            .unwrap();
+
+        let stats = store
+            .get_token_timeseries(BASE_NS, BASE_NS, Some(id), 1)
+            .unwrap();
+        assert_eq!(stats.len(), 1, "{id}");
+        assert_eq!(
+            (
+                stats[0].input_tokens,
+                stats[0].output_tokens,
+                stats[0].total_tokens
+            ),
+            expected,
+            "{id} timeseries"
+        );
+        for (reader, rows) in [
+            ("trace", store.get_trace_events(id).unwrap()),
+            (
+                "conversation",
+                store.get_events_by_conversation(id).unwrap(),
+            ),
+            ("session", store.get_events_by_session(id).unwrap()),
+            (
+                "agent range",
+                store
+                    .get_events_in_time_range(BASE_NS, BASE_NS, Some(id))
+                    .unwrap(),
+            ),
+            (
+                "range",
+                store
+                    .get_events_in_time_range(BASE_NS, BASE_NS, None)
+                    .unwrap(),
+            ),
+        ] {
+            let event = rows
+                .iter()
+                .find(|row| row.trace_id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(
+                (event.input_tokens, event.output_tokens, event.total_tokens),
+                expected,
+                "{id} via {reader}"
+            );
+        }
+    }
+    cleanup_db(&path);
+}
 
 #[test]
 fn test_get_trace_events() {
@@ -1917,6 +2187,102 @@ fn adopting_an_interrupted_idle_snapshot_restores_pending() {
     let pending = store.list_pending_for_pid(42).unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].0, "live-1");
+
+    cleanup_db(&path);
+}
+
+/// A finished call must not stay labelled as interrupted: the serve-mode
+/// HealthChecker flips a pid's pending rows to interrupted/agent_crash on a
+/// transient offline judgment, and `count_interruption_type_for_conversation`
+/// has no status filter, so a stale label kept inflating the RetryStorm
+/// attribution long after the call completed. The adoption branch in
+/// `insert_pending` already proves the intended invariant.
+#[test]
+fn completing_a_pending_call_clears_the_stale_interruption_type() {
+    let path = std::env::temp_dir().join(format!(
+        "test_genai_complete_clears_interruption_{}.db",
+        std::process::id()
+    ));
+    cleanup_db(&path);
+    let store =
+        GenAISqliteStore::new_with_path(&path, crate::config::PeriodicStoragePolicy::default())
+            .unwrap();
+    let info = PendingCallInfo {
+        call_id: "late-complete".to_string(),
+        trace_id: None,
+        conversation_id: Some("c-stale".to_string()),
+        session_id: Some("s-stale".to_string()),
+        start_timestamp_ns: BASE_NS as u64,
+        pid: 42,
+        process_name: "claude".to_string(),
+        agent_name: Some("claude".to_string()),
+        http_method: Some("POST".to_string()),
+        http_path: Some("/v1/messages".to_string()),
+        input_messages: None,
+        system_instructions: None,
+        user_query: Some("hello".to_string()),
+        is_sse: true,
+        model: Some("claude-sonnet".to_string()),
+        provider: Some("anthropic".to_string()),
+        call_kind: "main".to_string(),
+        pending_origin: PendingOrigin::RequestCapture,
+        pending_match_key: None,
+    };
+    store.insert_pending(&info).unwrap();
+    assert_eq!(
+        store
+            .mark_pending_interrupted_for_pid(42, "agent_crash")
+            .unwrap(),
+        1
+    );
+
+    let mut call = LLMCall::new(
+        "late-complete".to_string(),
+        BASE_NS as u64,
+        "anthropic".to_string(),
+        "claude-sonnet".to_string(),
+        LLMRequest {
+            messages: vec![],
+            temperature: None,
+            max_tokens: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            top_p: None,
+            top_k: None,
+            seed: None,
+            stop_sequences: None,
+            stream: true,
+            tools: None,
+            raw_body: None,
+        },
+        42,
+        "claude".to_string(),
+    );
+    call.metadata
+        .insert("conversation_id".to_string(), "c-stale".to_string());
+    call.metadata
+        .insert("call_kind".to_string(), "main".to_string());
+    store
+        .complete_pending(&GenAISemanticEvent::LLMCall(call))
+        .unwrap();
+
+    {
+        let conn = store.conn.lock().unwrap();
+        let (status, itype): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, interruption_type FROM genai_events WHERE call_id = 'late-complete'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "complete");
+        assert_eq!(itype, None, "a finished call is not an interruption");
+    }
+    assert_eq!(
+        store.count_interruption_type_for_conversation("c-stale", "agent_crash"),
+        0,
+        "the stale type must not count toward the RetryStorm threshold"
+    );
 
     cleanup_db(&path);
 }
@@ -4398,6 +4764,41 @@ fn maintenance_prunes_dominant_evaluations_without_deleting_genai_events() {
 }
 
 #[test]
+fn maintenance_prunes_a_legacy_evaluation_table() {
+    // The sibling delete path already guards for an `evaluation_runs` table
+    // written before the `result_json` column existed. The candidate scan did
+    // not, so a store with that supported shape failed the whole maintenance
+    // pass on every attempt and never enforced its size limit.
+    let path = unique_size_test_db("legacy-evaluations");
+    let store = GenAISqliteStore::new_with_path(&path, size_test_policy()).unwrap();
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE evaluation_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+             INSERT INTO evaluation_runs (created_at) VALUES ('2020-01-01 00:00:00');",
+        )
+        .unwrap();
+    }
+    grow_db(&store, 150, 10 * 1024);
+    assert!(store.get_total_db_size() > 1024 * 1024 * 9 / 10);
+
+    store
+        .maintain()
+        .expect("a legacy evaluation table must not fail size maintenance");
+
+    assert!(
+        store.effective_db_size() < 1024 * 1024 * 9 / 10,
+        "size maintenance must still converge, got {} bytes",
+        store.effective_db_size()
+    );
+    drop(store);
+    cleanup_size_test_db(&path);
+}
+
+#[test]
 fn maintenance_never_size_prunes_pending_calls() {
     let path = unique_size_test_db("pending-protected");
     let store = GenAISqliteStore::new_with_path(&path, size_test_policy()).unwrap();
@@ -4853,7 +5254,8 @@ fn call_turn_indices_survive_a_null_call_id_row() {
         .get_call_turn_indices(&["sess-1"])
         .expect("a NULL call_id row must not fail the whole map");
     assert_eq!(indices.get("call-a"), Some(&1));
-    assert_eq!(indices.get("call-b"), Some(&3));
+    // The skipped row is not a call, so it must not consume a turn either.
+    assert_eq!(indices.get("call-b"), Some(&2));
     drop(store);
     let _ = std::fs::remove_file(&path);
 }

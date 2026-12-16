@@ -328,7 +328,117 @@ fn test_audit_help() {
     assert!(stdout.contains("policy"));
 }
 
+// --- audit check: malformed input hint ---
+
+#[test]
+fn test_audit_check_without_action_hints_at_cosh_cli_help() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let audit_log = sandbox.path().join("audit.jsonl");
+    let output = cosh_bin_with_audit_sandbox(&audit_log)
+        .args(["audit", "check"])
+        .output()
+        .unwrap();
+    let json = assert_audit_failure(&output);
+    assert_eq!(json["error"]["code"], "AuditActionMalformed");
+    assert_eq!(
+        json["error"]["hint"],
+        "see `cosh-cli audit check --help` for valid argument combinations"
+    );
+}
+
 // --- audit check: envelope shape & decision payload ---
+
+/// Write `count` version 1 policy decisions, one millisecond apart, spread
+/// round-robin over `segments` private segments of the sandbox store, so
+/// consecutive decisions sit in different files. Returns their
+/// `occurred_at` stamps oldest first.
+fn write_policy_decision_segments(sandbox: &Path, count: usize, segments: usize) -> Vec<String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let day = sandbox.join("v1/segments/2026-12-01");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&day)
+        .unwrap();
+    let mut files = (0..segments)
+        .map(|segment| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(day.join(format!("cosh-cli-1796083200000-{segment}-page.jsonl")))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut stamps = Vec::with_capacity(count);
+    for index in 0..count {
+        let millis = index % 1000;
+        let seconds = index / 1000;
+        let stamp = format!("2026-12-01T00:00:{seconds:02}.{millis:03}Z");
+        let record = serde_json::json!({
+            "schema": "cosh.audit.event",
+            "schema_version": 1,
+            "event_id": format!("00000000-0000-4000-8000-{index:012}"),
+            "event_type": "policy.decision",
+            "occurred_at": stamp,
+            "observed_at": stamp,
+            "sequence": index / segments,
+            "component": {"name": "cosh-cli", "version": "0.31.0"},
+            "identity": {},
+            "actor": {"kind": "user", "uid": 1000, "euid": 1000},
+            "outcome": {"status": "allowed", "retryable": false},
+            "subject": {"kind": "policy_action", "name": "status"},
+            "data": {"decision": "allow", "reason_code": "matched_rule"},
+            "redaction": {"policy_version": "audit-redaction-v1", "status": "clean"}
+        });
+        writeln!(files[index % segments], "{record}").unwrap();
+        stamps.push(stamp);
+    }
+    stamps
+}
+
+fn audit_log_stamps(output: &std::process::Output) -> Vec<String> {
+    assert_audit_success(output)["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["occurred_at"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_audit_log_reads_past_the_first_thousand_decisions() {
+    for segments in [1, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("audit.log");
+        // Resolve the sandbox (and set its private mode) before seeding it.
+        let _ = cosh_bin_with_audit_sandbox(&log);
+        let stamps =
+            write_policy_decision_segments(&dir.path().canonicalize().unwrap(), 1205, segments);
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log", "--limit", "3"])
+            .output()
+            .unwrap();
+        let expected: Vec<String> = stamps.iter().rev().take(3).cloned().collect();
+        assert_eq!(
+            audit_log_stamps(&output),
+            expected,
+            "--limit must return the most recent decisions ({segments} segments)"
+        );
+
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "log"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            audit_log_stamps(&output),
+            stamps,
+            "the unlimited listing must hold every decision, oldest first ({segments} segments)"
+        );
+    }
+}
 
 #[test]
 fn test_audit_check_returns_deny_decision_for_rm() {
@@ -643,6 +753,176 @@ fn test_audit_export_publishes_only_the_stable_four_files() {
             "summary.json"
         ]
     );
+}
+
+fn run_audit_export(log: &Path, destination: &Path, force: bool) -> Output {
+    let mut command = cosh_bin_with_audit_sandbox(log);
+    command
+        .args(["audit", "export", "--output"])
+        .arg(destination);
+    if force {
+        command.arg("--force");
+    }
+    command.output().unwrap()
+}
+
+fn export_created_count(log: &Path) -> usize {
+    let output = cosh_bin_with_audit_sandbox(log)
+        .args(["audit", "events", "--event", "export.created"])
+        .output()
+        .unwrap();
+    assert_audit_success(&output)["data"]["events"]
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn test_audit_export_force_replaces_intact_bundle() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let original = assert_audit_success(&run_audit_export(&log, &destination, false));
+    let replacement = assert_audit_success(&run_audit_export(&log, &destination, true));
+
+    assert_ne!(
+        original["data"]["manifest_sha256"],
+        replacement["data"]["manifest_sha256"]
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 4);
+    assert!(!std::fs::read_dir(directory.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".incident.audit-")
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_records_publication_even_if_cleanup_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    let manifest = destination.join("manifest.json");
+    let state = || {
+        cosh_platform::audit::state::read_state(directory.path())
+            .unwrap()
+            .unwrap()
+    };
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let original = std::fs::read(&manifest).unwrap();
+    assert_eq!(export_created_count(&log), 1);
+
+    // The parent allows both renames. Keep a handle to restore the old
+    // directory's permissions after it moves to the backup path.
+    let old = std::fs::File::open(&destination).unwrap();
+    old.set_permissions(std::fs::Permissions::from_mode(0o500))
+        .unwrap();
+    let output = run_audit_export(&log, &destination, true);
+    old.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+
+    let failure = assert_audit_failure(&output);
+    assert_eq!(failure["error"]["code"], "AuditExportError");
+    assert!(failure["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("export published"));
+    let backup_manifest = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".incident.audit-backup-")
+        })
+        .unwrap()
+        .path()
+        .join("manifest.json");
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(published["event_count"], 1);
+    assert_eq!(state().last_export_error.unwrap().code, "auditexporterror");
+    assert_eq!(export_created_count(&log), 2);
+
+    // The replacement is an intact bundle and can itself be replaced.
+    assert_audit_success(&run_audit_export(&log, &destination, true));
+    assert_eq!(export_created_count(&log), 3);
+    assert!(state().last_export_error.is_none());
+    assert_eq!(std::fs::read(&backup_manifest).unwrap(), original);
+}
+
+#[test]
+fn test_audit_export_force_preserves_added_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let manifest = destination.join("manifest.json");
+    let before = std::fs::read(&manifest).unwrap();
+    let attachments = destination.join("attachments");
+    std::fs::create_dir(&attachments).unwrap();
+    let notes = attachments.join("notes.txt");
+    std::fs::write(&notes, b"incident notes").unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&manifest).unwrap(), before);
+    assert_eq!(std::fs::read(&notes).unwrap(), b"incident notes");
+    assert_eq!(export_created_count(&log), 1);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_bundle_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let edited = br#"{"notes":"manual incident notes"}"#;
+    std::fs::write(&summary, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&summary).unwrap(), edited);
+}
+
+#[test]
+fn test_audit_export_force_preserves_edited_checksums() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let checksums = destination.join("SHA256SUMS");
+    let edited = b"edited checksums\n";
+    std::fs::write(&checksums, edited).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read(&checksums).unwrap(), edited);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_audit_export_force_preserves_bundle_with_linked_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let log = directory.path().join("audit.log");
+    let destination = directory.path().join("incident");
+    assert_audit_success(&run_audit_export(&log, &destination, false));
+    let summary = destination.join("summary.json");
+    let target = directory.path().join("saved-summary.json");
+    std::fs::rename(&summary, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &summary).unwrap();
+
+    let result = assert_audit_failure(&run_audit_export(&log, &destination, true));
+    assert_eq!(result["error"]["code"], "AuditExportError");
+    assert_eq!(std::fs::read_link(&summary).unwrap(), target);
 }
 
 #[test]
@@ -1256,6 +1536,39 @@ fn test_checkpoint_create_skipped_is_success() {
 }
 
 #[test]
+fn test_checkpoint_create_does_not_expose_pin() {
+    let output = cosh_bin()
+        .args(["checkpoint", "create", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("--pin"),
+        "help still lists --pin: {stdout}"
+    );
+
+    let rejected = cosh_bin()
+        .args([
+            "checkpoint",
+            "create",
+            "--workspace",
+            "/tmp",
+            "--id",
+            "snap-001",
+            "--pin",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rejected.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&rejected.stderr);
+    assert!(
+        stderr.contains("--pin"),
+        "unexpected rejection message: {stderr}"
+    );
+}
+
+#[test]
 fn test_checkpoint_create_daemon_unavailable() {
     let output = cosh_bin()
         .args([
@@ -1594,6 +1907,119 @@ fn test_apt_pkg_search_glob_returns_only_matching_names() {
 
 // --- pkg list: JSON envelope ---
 
+fn pkg_list_with_backend_fixture(
+    stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+    installed: bool,
+) -> Output {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    for program in ["brew", "dnf", "dpkg-query", "zypper"] {
+        let path = directory.path().join(program);
+        std::fs::write(
+            &path,
+            "#!/bin/sh\n\
+             printf '%s' \"$COSH_TEST_PKG_STDOUT\"\n\
+             printf '%s' \"$COSH_TEST_PKG_STDERR\" >&2\n\
+             exit \"$COSH_TEST_PKG_EXIT\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let version = directory.path().join("sw_vers");
+    std::fs::write(&version, "#!/bin/sh\nprintf '15.0\\n'\n").unwrap();
+    std::fs::set_permissions(version, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = cosh_bin();
+    command
+        .args(["pkg", "list"])
+        .env("HOME", directory.path())
+        .env("PATH", directory.path())
+        .env("COSH_TEST_PKG_STDOUT", stdout)
+        .env("COSH_TEST_PKG_STDERR", stderr)
+        .env("COSH_TEST_PKG_EXIT", exit_code.to_string());
+    if installed {
+        command.arg("--installed");
+    }
+    command.output().unwrap()
+}
+
+fn pkg_list_fixture_row() -> &'static str {
+    use cosh_platform::detect::{Distro, PkgManager};
+
+    match Distro::detect().pkg_manager() {
+        PkgManager::Dnf => "Installed Packages\ndemo.x86_64 1.2.3 @fixture\n",
+        PkgManager::Apt => "demo\t1.2.3\tii \n",
+        PkgManager::Zypper => {
+            "S | Name | Type | Version | Arch | Repository\n\
+             --+------+------+---------+------+-----------\n\
+             i | demo | package | 1.2.3 | x86_64 | fixture\n"
+        }
+        PkgManager::Brew => "demo 1.2.3\n",
+        PkgManager::Unknown => panic!("package-list fixtures require a supported distro"),
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_reports_backend_failure() {
+    for installed in [false, true] {
+        for stdout in ["", pkg_list_fixture_row()] {
+            let output = pkg_list_with_backend_fixture(
+                stdout,
+                "fixture package database unavailable",
+                2,
+                installed,
+            );
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{json}");
+            assert_eq!(json["ok"], false);
+            assert_eq!(json["error"]["code"], "PkgBackendError");
+            assert_eq!(json["error"]["subsystem"], "pkg");
+            assert!(json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("fixture package database unavailable"));
+            assert!(json.get("data").is_none());
+            assert_eq!(json["meta"]["subsystem"], "pkg");
+        }
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_reports_exit_status_without_diagnostic() {
+    for stderr in ["", " \t\n"] {
+        let output = pkg_list_with_backend_fixture("", stderr, 42, true);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{json}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "PkgBackendError");
+        assert!(json["error"]["message"].as_str().unwrap().contains("42"));
+        assert!(json.get("data").is_none());
+    }
+}
+
+#[test]
+fn test_pkg_list_fixture_preserves_successful_inventories() {
+    for installed in [false, true] {
+        for stdout in ["", pkg_list_fixture_row()] {
+            let output = pkg_list_with_backend_fixture(stdout, "fixture warning", 0, installed);
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(0), "{json}");
+            assert_eq!(json["ok"], true);
+            let expected_total = usize::from(!stdout.is_empty());
+            assert_eq!(json["data"]["total"], expected_total);
+            let packages = json["data"]["packages"].as_array().unwrap();
+            assert_eq!(packages.len(), expected_total);
+            if expected_total != 0 {
+                assert_eq!(packages[0]["name"], "demo");
+                assert_eq!(packages[0]["version"], "1.2.3");
+            }
+        }
+    }
+}
+
 #[test]
 fn test_pkg_list_json_envelope() {
     let output = cosh_bin()
@@ -1732,6 +2158,133 @@ fn test_pkg_remove_dry_run_nonexistent_fails() {
 }
 
 // --- svc: integration tests ---
+
+fn svc_list_with_systemctl_fixture(
+    stdout: &str,
+    stderr: &str,
+    exit_code: u8,
+    state: Option<&str>,
+) -> (Output, Option<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let systemctl = directory.path().join("systemctl");
+    let arguments = directory.path().join("systemctl-args");
+    std::fs::write(
+        &systemctl,
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > \"$COSH_TEST_SYSTEMCTL_ARGS\"\n\
+         printf '%s' \"$COSH_TEST_SYSTEMCTL_STDOUT\"\n\
+         printf '%s' \"$COSH_TEST_SYSTEMCTL_STDERR\" >&2\n\
+         exit \"$COSH_TEST_SYSTEMCTL_EXIT\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut command = cosh_bin();
+    command
+        .args(["svc", "list"])
+        .env("HOME", directory.path())
+        .env("PATH", directory.path())
+        .env("COSH_TEST_SYSTEMCTL_ARGS", &arguments)
+        .env("COSH_TEST_SYSTEMCTL_STDOUT", stdout)
+        .env("COSH_TEST_SYSTEMCTL_STDERR", stderr)
+        .env("COSH_TEST_SYSTEMCTL_EXIT", exit_code.to_string());
+    if let Some(state) = state {
+        command.args(["--state", state]);
+    }
+    let output = command.output().unwrap();
+    let recorded_arguments = match std::fs::read_to_string(arguments) {
+        Ok(arguments) => Some(arguments),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("could not read systemctl fixture arguments: {error}"),
+    };
+    (output, recorded_arguments)
+}
+
+#[test]
+fn test_svc_list_fixture_reports_command_failure() {
+    let diagnostic = "Failed to connect to bus: fixture unavailable";
+    for stdout in ["", "demo.service loaded active running Fixture Service\n"] {
+        let (output, arguments) = svc_list_with_systemctl_fixture(stdout, diagnostic, 7, None);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "stdout fixture: {stdout:?}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "Unknown");
+        assert_eq!(json["error"]["subsystem"], "svc");
+        assert!(json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(diagnostic));
+        assert!(json.get("data").is_none());
+        assert_eq!(json["meta"]["subsystem"], "svc");
+        assert_eq!(
+            arguments.as_deref(),
+            Some("list-units\n--type=service\n--no-pager\n--no-legend\n")
+        );
+    }
+}
+
+#[test]
+fn test_svc_list_fixture_reports_failure_without_stderr() {
+    for stderr in ["", " \t\n"] {
+        let (output, arguments) = svc_list_with_systemctl_fixture("", stderr, 7, None);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "stderr fixture: {stderr:?}");
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["error"]["code"], "Unknown");
+        assert_eq!(json["error"]["subsystem"], "svc");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains("systemctl"), "{message:?}");
+        assert!(message.contains('7'), "{message:?}");
+        assert!(json.get("data").is_none());
+        assert!(arguments.is_some(), "the systemctl fixture was not invoked");
+    }
+}
+
+#[test]
+fn test_svc_list_fixture_preserves_success_and_state_filter() {
+    let service_line = "demo.service loaded active running Fixture Service\n";
+    let failed_service_line = "demo.service loaded failed failed Fixture Service\n";
+    for (stdout, state, expected_total, expected_state) in [
+        ("", None, 0, ""),
+        (service_line, None, 1, "Running"),
+        (service_line, Some("running"), 1, "Running"),
+        (failed_service_line, Some("failed"), 1, "Failed"),
+    ] {
+        let (output, arguments) = svc_list_with_systemctl_fixture(stdout, "", 0, state);
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["data"]["total"], expected_total);
+        let services = json["data"]["services"].as_array().unwrap();
+        assert_eq!(services.len(), expected_total as usize);
+        if expected_total != 0 {
+            assert_eq!(services[0]["name"], "demo");
+            assert_eq!(services[0]["state"], expected_state);
+            assert_eq!(services[0]["description"], "Fixture Service");
+        }
+        let mut expected_arguments =
+            "list-units\n--type=service\n--no-pager\n--no-legend\n".to_string();
+        if let Some(state) = state {
+            expected_arguments.push_str(&format!("--state\n{state}\n"));
+        }
+        assert_eq!(arguments.as_deref(), Some(expected_arguments.as_str()));
+    }
+
+    let (output, arguments) = svc_list_with_systemctl_fixture("", "", 7, Some("bogus"));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["error"]["code"], "InvalidInput");
+    assert!(
+        arguments.is_none(),
+        "invalid filters must not run systemctl"
+    );
+}
 
 #[test]
 fn test_svc_list_json_envelope() {

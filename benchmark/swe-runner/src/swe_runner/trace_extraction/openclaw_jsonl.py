@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections import Counter
 from collections.abc import Generator, Iterable
@@ -25,12 +26,52 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from swe_runner.trace_extraction.helpers import extract_issue_id, ns_to_iso, parse_time_value
+from swe_runner.trace_extraction.helpers import ExtractionError, extract_issue_id, ns_to_iso, parse_time_value
 from swe_runner.trace_extraction.token_counting import count_tokens
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPENCLAW_PROFILES_DIR = Path("output/run/openclaw-profiles")
+
+# OpenClaw 2026.8.2 keeps transcripts in SQLite and writes no session JSONL at
+# all. A profile that has the SQLite store but no JSONL is not an empty run --
+# it is a run this extractor cannot read, and reporting zero traces for it was
+# indistinguishable from an agent that did nothing.
+_AGENT_SQLITE_GLOB = "agents/*/agent/openclaw-agent.sqlite"
+
+
+_LEGACY_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
+_DECODER = json.JSONDecoder()
+
+
+def _logical_records(physical_line: str) -> Iterable[str]:
+    """Recognize legacy record boundaries only outside a complete JSON value."""
+    text = physical_line.rstrip("\r\n")
+    if not _LEGACY_BREAK.search(text):
+        yield text
+        return
+    start = 0
+    while start < len(text):
+        boundary = _LEGACY_BREAK.search(text, start)
+        if boundary is None:
+            yield text[start:]
+            return
+        # If the separator is quoted string data, a JSON decoder can consume
+        # the whole value. Start past it before looking for a real delimiter.
+        pos = start
+        while pos < len(text) and text[pos] in " \t":
+            pos += 1
+        try:
+            _, end = _DECODER.raw_decode(text, pos)
+        except ValueError:
+            end = start
+        if end > boundary.start():
+            boundary = _LEGACY_BREAK.search(text, end)
+            if boundary is None:
+                yield text[start:]
+                return
+        yield text[start:boundary.start()]
+        start = boundary.end()
 
 
 def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
@@ -38,8 +79,7 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
     line_number = 0
     with path.open("r", encoding="utf-8", errors="surrogateescape") as handle:
         for physical_line in handle:
-            # Preserve legacy splitlines boundaries and diagnostic numbering.
-            for raw_line in physical_line.splitlines():
+            for raw_line in _logical_records(physical_line):
                 line_number += 1
                 try:
                     line = raw_line.encode("utf-8", errors="surrogateescape").decode("utf-8").strip()
@@ -198,9 +238,9 @@ def _entry_usage(entry: dict[str, Any]) -> dict[str, Any]:
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return value
-        if isinstance(value, float):
+        if isinstance(value, float) and math.isfinite(value):
             return int(value)
     return 0
 
@@ -208,8 +248,14 @@ def _usage_int(usage: dict[str, Any], *keys: str) -> int:
 def _usage_float(usage: dict[str, Any], *keys: str) -> float | None:
     for key in keys:
         value = usage.get(key)
-        if isinstance(value, int | float):
-            return float(value)
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        try:
+            number = float(value)
+        except OverflowError:
+            continue
+        if math.isfinite(number):
+            return number
     return None
 
 
@@ -325,24 +371,17 @@ def _is_failed_tool_response(response: dict[str, Any]) -> bool:
     return False
 
 
-def _attach_tool_responses(step: dict[str, Any], responses: list[dict[str, Any]]) -> dict[str, int]:
-    if not responses:
-        metrics = {
-            "tool_response_count": 0,
-            "failed_tool_response_count": 0,
-            "tool_response_chars": 0,
-            "tool_response_lines": 0,
-            "tool_response_tokens_approx": 0,
-        }
-        step.update(metrics)
-        return metrics
-
-    step["tool_responses"] = responses
-    metrics = _tool_response_text_metrics(responses)
-    metrics["tool_response_count"] = len(responses)
-    metrics["failed_tool_response_count"] = sum(1 for response in responses if _is_failed_tool_response(response))
-    step.update(metrics)
-    return metrics
+def _attach_tool_responses(step: dict[str, Any], responses: list[dict[str, Any]], metrics: Counter[str]) -> None:
+    if responses:
+        step.setdefault("tool_responses", []).extend(responses)
+    for field in (
+        "tool_response_count",
+        "failed_tool_response_count",
+        "tool_response_chars",
+        "tool_response_lines",
+        "tool_response_tokens_approx",
+    ):
+        step[field] = int(step.get(field, 0)) + metrics[field]
 
 
 def _exec_command_from_tool_call(part: dict[str, Any]) -> str | None:
@@ -404,6 +443,7 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
     tool_call_counts: Counter[str] = Counter()
     tool_result_counts: Counter[str] = Counter()
     pending_tool_responses: list[dict[str, Any]] = []
+    pending_response_metrics: Counter[str] = Counter()
 
     with closing(_iter_jsonl(path)) as entries:
         for entry in entries:
@@ -429,6 +469,9 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
                 if _is_failed_tool_response(tool_response):
                     failed_tool_result_count += 1
                 response_text_metrics = _tool_response_text_metrics([tool_response])
+                pending_response_metrics.update(response_text_metrics)
+                pending_response_metrics["tool_response_count"] += 1
+                pending_response_metrics["failed_tool_response_count"] += int(_is_failed_tool_response(tool_response))
                 tool_result_chars += response_text_metrics["tool_response_chars"]
                 tool_result_lines += response_text_metrics["tool_response_lines"]
                 tool_result_tokens_approx += response_text_metrics["tool_response_tokens_approx"]
@@ -498,8 +541,9 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
                     git_diff_command_count += 1
                 if _is_search_command(command):
                     search_command_count += 1
-            _attach_tool_responses(step, pending_tool_responses)
+            _attach_tool_responses(step, pending_tool_responses, pending_response_metrics)
             pending_tool_responses = []
+            pending_response_metrics.clear()
 
             if assistant_parts:
                 step["assistant_output"] = assistant_parts
@@ -517,20 +561,7 @@ def reconstruct_openclaw_jsonl_session(path: Path) -> dict[str, Any] | None:
     if not steps:
         return None
     if pending_tool_responses:
-        step = steps[-1]
-        step_tool_responses = step.setdefault("tool_responses", [])
-        if isinstance(step_tool_responses, list):
-            step_tool_responses.extend(pending_tool_responses)
-            metrics = _tool_response_text_metrics(pending_tool_responses)
-            step["tool_response_count"] = int(step.get("tool_response_count", 0)) + len(pending_tool_responses)
-            step["failed_tool_response_count"] = int(step.get("failed_tool_response_count", 0)) + sum(
-                1 for response in pending_tool_responses if _is_failed_tool_response(response)
-            )
-            step["tool_response_chars"] = int(step.get("tool_response_chars", 0)) + metrics["tool_response_chars"]
-            step["tool_response_lines"] = int(step.get("tool_response_lines", 0)) + metrics["tool_response_lines"]
-            step["tool_response_tokens_approx"] = (
-                int(step.get("tool_response_tokens_approx", 0)) + metrics["tool_response_tokens_approx"]
-            )
+        _attach_tool_responses(steps[-1], pending_tool_responses, pending_response_metrics)
 
     issue_id = extract_issue_id(first_user_msg) or _local_agent_id_from_session_file(path)
     session_id = session_id or path.stem
@@ -582,6 +613,25 @@ def _session_files_in_profile(profile_dir: Path) -> list[Path]:
     return sorted(profile_dir.glob("agents/*/sessions/*.jsonl"))
 
 
+def _reject_sqlite_only_profile(profile_dir: Path) -> None:
+    """Fail when a profile stores its transcript somewhere this reader cannot see.
+
+    Raises:
+        ExtractionError: The profile holds an agent SQLite store but no session
+            JSONL, so a silently empty trace set could be mistaken for a run
+            with nothing to record.
+    """
+    stores = sorted(profile_dir.glob(_AGENT_SQLITE_GLOB))
+    if not stores:
+        return
+    raise ExtractionError(
+        f"OpenClaw profile {profile_dir} has no session JSONL but does have "
+        f"{len(stores)} agent SQLite store(s) (first: {stores[0]}); this OpenClaw "
+        "build records transcripts in SQLite, so JSONL trace extraction would "
+        "report an empty run instead of failing. Use the SQLite reader instead."
+    )
+
+
 def _iter_session_files(
     profiles_root: Path | None,
     profile_dirs: Iterable[str | Path] | None,
@@ -594,7 +644,10 @@ def _iter_session_files(
             if not profile_dir.exists():
                 logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
                 continue
-            session_files.extend(_session_files_in_profile(profile_dir))
+            found = _session_files_in_profile(profile_dir)
+            if not found:
+                _reject_sqlite_only_profile(profile_dir)
+            session_files.extend(found)
         return sorted(dict.fromkeys(session_files))
 
     if profiles_root is None:
@@ -604,7 +657,12 @@ def _iter_session_files(
     if not profiles_root.exists():
         logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
         return []
-    return sorted(profiles_root.glob("*/agents/*/sessions/*.jsonl"))
+    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
+        found = _session_files_in_profile(profile_dir)
+        if not found:
+            _reject_sqlite_only_profile(profile_dir)
+        session_files.extend(found)
+    return sorted(session_files)
 
 
 def _trace_started_in_window(trace_data: dict[str, Any], start_ns: int, end_ns: int) -> bool:

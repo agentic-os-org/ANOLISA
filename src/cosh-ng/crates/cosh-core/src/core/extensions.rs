@@ -66,20 +66,77 @@ impl CoshCore {
         workspace: SessionWorkspace,
         execution_profile: ExecutionProfile,
     ) -> Self {
-        let model = config.resolve_provider().model;
         let (loaded_policy, warning) = LoadedPolicy::load();
         if let Some(w) = warning {
             tracing::warn!("{w}");
         }
+        Self::new_with_snapshot_and_public_runtime(
+            config,
+            provider,
+            snapshot,
+            session_id,
+            project_root,
+            workspace,
+            execution_profile,
+            execution_profile
+                .is_public_headless()
+                .then(|| PublicHeadlessRuntime::new(vec![loaded_policy], None)),
+            None,
+        )
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_public_headless(
+        config: CoreConfig,
+        provider: Box<dyn ContentGenerator>,
+        snapshot: RuntimeSnapshot,
+        session_id: String,
+        project_root: PathBuf,
+        workspace: SessionWorkspace,
+        public_runtime: PublicHeadlessRuntime,
+        audit_settings: cosh_types::audit::AuditSettings,
+    ) -> Self {
+        Self::new_with_snapshot_and_public_runtime(
+            config,
+            provider,
+            snapshot,
+            session_id,
+            project_root,
+            workspace,
+            ExecutionProfile::PublicHeadlessV1,
+            Some(public_runtime),
+            Some(audit_settings),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_snapshot_and_public_runtime(
+        config: CoreConfig,
+        provider: Box<dyn ContentGenerator>,
+        snapshot: RuntimeSnapshot,
+        session_id: String,
+        project_root: PathBuf,
+        workspace: SessionWorkspace,
+        execution_profile: ExecutionProfile,
+        public_runtime: Option<PublicHeadlessRuntime>,
+        audit_settings: Option<cosh_types::audit::AuditSettings>,
+    ) -> Self {
+        let model = config.resolve_provider().model;
         let mut hook_system = HookSystem::from_config(&config.hooks);
         hook_system.register_extension_hooks(&snapshot.hooks);
         let extension_context = snapshot.context.rendered().map(str::to_string);
         let tools = Arc::clone(&snapshot.tools);
         let bound_extension_generation = snapshot.generation.id;
         let extension_generation = GenerationController::new(snapshot);
-        let audit_workspace = std::env::current_dir().ok();
-        let audit = CoreAuditRecorder::initialize(&session_id, audit_workspace.as_deref());
+        let audit_workspace = if execution_profile == ExecutionProfile::PublicHeadlessV1 {
+            None
+        } else {
+            std::env::current_dir().ok()
+        };
+        let audit = match audit_settings {
+            Some(settings) => CoreAuditRecorder::initialize_with_settings(&session_id, settings),
+            None => CoreAuditRecorder::initialize(&session_id, audit_workspace.as_deref()),
+        };
         let mut core = Self {
             config,
             provider,
@@ -89,6 +146,8 @@ impl CoshCore {
             compaction: CompactionRuntime::default(),
             model,
             session_resumed: false,
+            session_auth_generation: None,
+            session_auth_domain: None,
             shell_context: None,
             project_root,
             workspace,
@@ -99,16 +158,19 @@ impl CoshCore {
             audit,
             extension_generation,
             bound_extension_generation,
-            loaded_policy,
+            public: public_runtime,
             request_counter: AtomicU32::new(0),
             truncator: OutputTruncator::default(),
-            loop_detector: LoopDetector::new(),
             client_capabilities: crate::protocol::ClientControlCapabilities::default(),
+            trial_access: None,
+            trial_identity_provider: None,
+            oauth_provider: None,
             approval_response_timeout_default: Duration::from_secs(
                 APPROVAL_RESPONSE_TIMEOUT_DEFAULT_SECS,
             ),
             approval_timed_out: std::sync::atomic::AtomicBool::new(false),
             control_transport_failure: std::sync::OnceLock::new(),
+            emit_transport_failure: std::sync::OnceLock::new(),
             execution_profile,
         };
         core.apply_execution_profile_constraints();

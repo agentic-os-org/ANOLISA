@@ -372,7 +372,10 @@ fn collect_recent_logs(
 }
 
 fn take_recent_by_started_at(mut records: Vec<LogRecord>, limit: usize) -> Vec<LogRecord> {
-    records.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+    // Keep undated records inspectable without displacing dated diagnostics.
+    // Cached keys parse once per record and preserve file order for equal instants.
+    records
+        .sort_by_cached_key(|record| chrono::DateTime::parse_from_rfc3339(&record.started_at).ok());
     let skip = records.len().saturating_sub(limit);
     records.into_iter().skip(skip).collect()
 }

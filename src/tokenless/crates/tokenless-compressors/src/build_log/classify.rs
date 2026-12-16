@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use super::BuildLogMode;
 use super::template::generic_progress_template;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,9 @@ pub(crate) enum RoutineFamily {
     UnittestPass,
     NpmFetch,
     NpmSpinner,
+    PnpmProgress,
     JestPass,
+    VitestPass,
     GoDownload,
     GoPass,
     MakeCompile,
@@ -59,7 +62,9 @@ impl RoutineFamily {
             Self::UnittestPass => "passing test",
             Self::NpmFetch => "package fetch",
             Self::NpmSpinner => "spinner progress",
+            Self::PnpmProgress => "package progress",
             Self::JestPass => "passing test suite",
+            Self::VitestPass => "passing test",
             Self::GoDownload => "dependency download",
             Self::GoPass => "passing package",
             Self::MakeCompile => "compiler invocation",
@@ -76,17 +81,18 @@ pub(crate) fn format_evidence(format: BuildLogFormat, line: &str) -> Evidence {
             trimmed.starts_with("error[E")
                 || trimmed.starts_with("test result:")
                 || (trimmed.starts_with("Finished ") && trimmed.contains(" profile [")),
-            starts_any(
-                trimmed,
-                &[
-                    "$ cargo ",
-                    "Compiling ",
-                    "Checking ",
-                    "Downloading ",
-                    "Downloaded ",
-                    "Updating crates.io index",
-                ],
-            ),
+            !super::maven::is_download_line(trimmed)
+                && starts_any(
+                    trimmed,
+                    &[
+                        "$ cargo ",
+                        "Compiling ",
+                        "Checking ",
+                        "Downloading ",
+                        "Downloaded ",
+                        "Updating crates.io index",
+                    ],
+                ),
         ),
         BuildLogFormat::Pytest => (
             trimmed.contains("test session starts")
@@ -112,8 +118,10 @@ pub(crate) fn format_evidence(format: BuildLogFormat, line: &str) -> Evidence {
             starts_any(trimmed, &["Test Suites:", "Snapshots:"])
                 || (trimmed.starts_with("Tests:")
                     && (lower.contains("passed") || lower.contains("failed"))),
-            starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
-                || (trimmed.starts_with('✓') || trimmed.starts_with('✕')),
+            !super::vitest::is_vitest_spec_line(trimmed)
+                && (starts_any(trimmed, &["PASS ", "FAIL ", "RUNS "])
+                    || trimmed.starts_with('✓')
+                    || trimmed.starts_with('✕')),
         ),
         BuildLogFormat::Go => (
             starts_any(trimmed, &["=== RUN", "--- PASS:", "--- FAIL:"])
@@ -143,10 +151,13 @@ pub(crate) fn classify(
     line: &str,
     format: BuildLogFormat,
     generic_templates: &HashSet<String>,
+    mode: BuildLogMode,
 ) -> LineRole {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if is_diagnostic(trimmed, &lower, format) {
+    if is_diagnostic(trimmed, &lower, format)
+        || (mode == BuildLogMode::DiagnosticFailure && is_failure_mode_anchor(trimmed))
+    {
         return LineRole::Diagnostic;
     }
     if is_summary(trimmed, &lower, format) {
@@ -155,10 +166,39 @@ pub(crate) fn classify(
     if is_phase(trimmed, format) {
         return LineRole::Phase;
     }
-    if let Some(family) = routine_family(trimmed, format, generic_templates) {
+    if let Some(family) = routine_family(trimmed, format, generic_templates)
+        && !(mode == BuildLogMode::DiagnosticFailure && family == RoutineFamily::Generic)
+    {
         return LineRole::Routine(family);
     }
     LineRole::Unknown
+}
+
+pub(crate) fn is_failure_mode_anchor(trimmed: &str) -> bool {
+    trimmed.starts_with('^')
+        || trimmed.starts_with('~')
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("-->")
+        || trimmed.starts_with("= note:")
+        || trimmed.starts_with("= help:")
+        || trimmed.starts_with("E   ")
+        || trimmed.starts_with(">   ")
+        || (trimmed.starts_with("--- ") && !trimmed.starts_with("--- PASS:"))
+        || trimmed.starts_with("+++ ")
+        || trimmed.starts_with('●')
+        || trimmed.contains("panicked at ")
+        || trimmed.contains("AssertionError")
+        || trimmed.starts_with("Expected:")
+        || trimmed.starts_with("Received:")
+        || trimmed.starts_with("Actual:")
+        || trimmed.starts_with("left:")
+        || trimmed.starts_with("right:")
+        || trimmed.starts_with("BUILD FAILED")
+        || trimmed.starts_with("BUILD FAILURE")
+        || trimmed.starts_with("FAILED:")
+        || trimmed.starts_with("ninja: build stopped:")
+        || trimmed.starts_with("make: ***")
+        || (trimmed.starts_with("===") && trimmed.contains("short test summary info"))
 }
 
 fn is_diagnostic(trimmed: &str, lower: &str, format: BuildLogFormat) -> bool {
@@ -260,7 +300,9 @@ fn routine_family(
         BuildLogFormat::Cargo => {
             if starts_any(trimmed, &["Compiling ", "Checking ", "Building ", "Fresh "]) {
                 Some(RoutineFamily::CargoCompile)
-            } else if starts_any(trimmed, &["Downloading ", "Downloaded "]) {
+            } else if !super::maven::is_download_line(trimmed)
+                && starts_any(trimmed, &["Downloading ", "Downloaded "])
+            {
                 Some(RoutineFamily::CargoDownload)
             } else if trimmed.starts_with("test ") && trimmed.ends_with(" ... ok") {
                 Some(RoutineFamily::CargoTestPass)
@@ -437,7 +479,4 @@ fn is_c_diagnostic(line: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("../tests/classify_tests.rs");
-}
+mod tests;

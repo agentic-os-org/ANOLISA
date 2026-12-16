@@ -82,7 +82,7 @@ record, so `anolisa adapter enable` does not apply to them.
 
 #### Method B: npm
 
-Requires Node.js 16.7+ — that is the release `fs.cpSync` arrived in, and the package postinstall uses it to place the adapter resources. Automatically installs the prebuilt binaries (`tokenless`, `rtk`) and the framework adapter resources for your platform:
+Requires Node.js 16.7+ — that is the release `fs.cpSync` arrived in, and the package postinstall uses it to place the adapter resources. Automatically installs the prebuilt `tokenless` binary and the framework adapter resources for your platform:
 
 ```bash
 npm install -g anolisa-tokenless
@@ -116,7 +116,7 @@ Release package targets:
 | macOS | aarch64 (Apple Silicon) | `@anolisa/tokenless-darwin-arm64` |
 | Windows | x86_64 | `@anolisa/tokenless-win32-x64` |
 
-Tokenless 0.9.1 builds packages for all five targets. At 0.9.1 release preparation, the npm registry's latest root package and Intel Mac and Windows platform packages are 0.9.0. Generating release assets does not publish them to npm: npm installation requires the root package and the matching platform package at the same version. Check availability with `npm view anolisa-tokenless version` and `npm view @anolisa/tokenless-darwin-x64 version` or `npm view @anolisa/tokenless-win32-x64 version`. See [Platform support](#platform-support) for the available installation routes.
+Since 0.9.0, every Tokenless version on npm includes the root package and all five platform packages. npm publication is a separate step after the GitHub release, so a new version can reach npm later. npm installation requires the root package and the matching platform package at the same version. Check availability with `npm view anolisa-tokenless version` and `npm view @anolisa/tokenless-darwin-x64 version` or `npm view @anolisa/tokenless-win32-x64 version`. See [Platform support](#platform-support) for the available installation routes.
 
 #### Method C: curl standalone install
 
@@ -130,8 +130,8 @@ Prerequisites depend on which path the script takes:
 
 | Path | Taken when | Requires | Installs |
 |------|-----------|----------|----------|
-| npm | npm is present and the platform is glibc Linux or macOS | `curl`, `tar`, Node.js 16.7+ with `npm` | `tokenless`, `rtk`, and the adapter resources |
-| Source build (Linux only) | chosen **before** npm runs: npm is missing, the platform is musl Linux, or `TOKENLESS_FORCE_BUILD=1`. Not selected automatically once `npm install` has been invoked — see the failure note above | `curl`, `tar`, a Rust toolchain (`cargo`) 1.91 or later | the `tokenless` CLI only — no `rtk` and no adapters |
+| npm | npm is present and the platform is glibc Linux or macOS | `curl`, `tar`, Node.js 16.7+ with `npm` | `tokenless` and the adapter resources |
+| Source build (Linux only) | chosen **before** npm runs: npm is missing, the platform is musl Linux, or `TOKENLESS_FORCE_BUILD=1`. Not selected automatically once `npm install` has been invoked — see the failure note above | `curl`, `tar`, a Rust toolchain (`cargo`) 1.91 or later, `git`, `patch` | the `tokenless` CLI only — no adapters |
 
 The script supports Linux and macOS only; on Windows it exits with an error, so use WSL2 there. Its source-build path is Linux-only as well: on macOS the installer either takes the npm path or exits with an error, and never invokes `cargo`.
 
@@ -156,9 +156,11 @@ When an agent framework (cosh-ng, OpenClaw, Hermes, etc.) needs to install and m
 
 The Skill file is at `src/os-skills/ai/install-tokenless/SKILL.md` in the repository. An agent that loads this file can complete installation and configuration automatically.
 
-It is declared in the `os-skills` component manifest (`src/os-skills/component.toml`), so the next `os-skills` release ships it to `/usr/share/anolisa/skills/install-tokenless/` and `anolisa adapter enable os-skills openclaw` (or the `hermes` adapter) deploys it into that framework's skill directory. The distribution contract for the *currently published* `os-skills` artifact does not list it yet, and deliberately so: that contract is pinned by `index.toml` to one immutable artifact with a fixed sha256, so declaring a skill the artifact does not contain would make the bundle copy fail at enable time. It gains the skill together with the next version bump. Until then, load the Skill from its repository path.
+The published `os-skills` 0.8.1 bundle includes this Skill. On Linux, with the anolisa CLI available, install the managed bundle using `anolisa install os-skills --backend raw`. If you installed `os-skills` directly via RPM and have yet to adopt it, first record that installation in ANOLISA with `sudo anolisa --install-mode system adopt os-skills`.
 
-To use it, point your agent framework at the Skill file path, or pass its contents directly to the agent. The Skill contains complete installation, verification, and framework integration guidance.
+With an ANOLISA-managed `os-skills` 0.8.1 or later installed, run `anolisa adapter enable os-skills openclaw` or `anolisa adapter enable os-skills hermes` as the target framework user to deploy the Skill into that framework's skill directory.
+
+Alternatively, point your agent framework at the repository Skill file path, or pass its contents directly to the agent. The Skill contains complete installation, verification, and framework integration guidance.
 
 After installing Tokenless, enable the adapter for the target agent framework. The Skill guides this step automatically and follows whichever method it used, so apply the matching row of [Enable the adapter for your install method](#enable-the-adapter-for-your-install-method).
 
@@ -354,15 +356,16 @@ Source builds are intended for development and debugging. The project currently 
 ```bash
 git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/src/tokenless
+bash packaging/build/setup-rtk.sh
 cargo build --release --locked -p tokenless-cli
 ./target/release/tokenless --version
 ```
 
-The build needs Rust 1.91 or later. This path produces only the standalone `tokenless` CLI. It does not install `rtk` or the agent integration resources. To use the complete feature set in an agent, install through the anolisa CLI, npm, curl, or Skill method as described in the [Quick Start](index.md).
+`packaging/build/setup-rtk.sh` fetches the pinned RTK source with Git and applies the Tokenless patches; the build links RTK into `tokenless` and needs Rust 1.91 or later. This path produces only the standalone `tokenless` CLI. It does not install the agent integration resources. To use the complete feature set in an agent, install through the anolisa CLI, npm, curl, or Skill method as described in the [Quick Start](index.md).
 
 ## Build and install component files from source
 
-From `src/tokenless` on Linux, build and install the CLI, RTK and framework
+From `src/tokenless` on Linux, build and install the CLI and framework
 resources for the current user:
 
 ```bash
@@ -398,10 +401,10 @@ the [Python SDK guide](../../../developer-guide/en/sdk/tokenless/index.md) for b
 | Capability | Behavior implemented in the current code | Important boundary |
 |------------|------------------------------------------|--------------------|
 | Schema compression | Removes `title` and `examples`, removes fenced and inline code from descriptions, collapses whitespace, and truncates descriptions | Common BeforeModel passes lossy transformations through without marker-authorized recovery; OpenCode's per-tool path and the direct CLI still compress (Qwen Code skips the declared event) |
-| Content-aware response compression | Successful PostTool JSON is routed to `JsonCompressor`; recognized successful build/test command output is routed to `BuildLogCompressor`; CSV/TSV is routed to `TabularCompressor`; supported search listings use `SearchResultsCompressor`; only a smaller end-to-end result is accepted | Other content domains and Tool Errors pass through; recoverable reduction requires either Marker-authorized framework retrieval or a supported Marker command path |
-| Search path sharing | Shares consecutive paths in numbered API search records, including native Claude Grep, or a directory prefix in pure path lists from commands and APIs; retains every received record | Enabled by default; requires text replacement and a smaller byte-reversible view; file reads skip the path-list strategy |
+| Content-aware response compression | Successful PostTool JSON is routed to `JsonCompressor`; recognized successful or `exit_code`-opted failing build/test/package-install output is routed to `BuildLogCompressor` for SGR cleanup, pnpm, Maven, Gradle, CTest, CMake/Ninja, and C/C++ compile layout compaction without recovery, and retrievable progress reduction (error status uses `DiagnosticFailure` mode); CSV/TSV is routed to `TabularCompressor`; supported search listings use `SearchResultsCompressor`; standard English `git status` command output is compacted losslessly without recovery by `VcsStatusCompressor`; standard `git log` / `git show --stat` command output is compacted in two stages by `VcsLogCompressor` (Stage 1 lossless without Stash for small/medium logs or hosts without recovery; Stage 2 single-key Stash body folding preserving full SHAs, subjects, key trailers, and all filenames for large logs); HTML pages, Git diffs, and browser accessibility snapshots are handled by their own domains (HTML and browser snapshots exclude error status) with the complete original retrievable through Stash; only a smaller end-to-end result is accepted | Other content domains pass through; Tool Errors also pass through unless the host supplies `exit_code` (opting into Level E1 hard/short-error passthrough or Level E2 compression verified by `FactInvariantGuard`, which fails safe on missing facts or >256 anchors in any category); recoverable reduction requires either Marker-authorized framework retrieval or a supported Marker command path |
+| Search path sharing | Shares consecutive paths in numbered API search records and recognized native shell searches, including native Claude Grep, or a directory prefix in pure path lists from commands and APIs; retains every received record | Enabled by default; requires text replacement and a smaller byte-reversible view; file reads skip the path-list strategy |
 | TOON encoding | Encodes JSON and keeps the JSON input when the estimated token count does not decrease | Replaces the original when the host accepts text replacement; hosts without replacement capability pass through |
-| Command rewriting | Calls `rtk rewrite` and submits the rewritten shell input when a rule is available | Recognized build/test commands and direct or built-in-wrapper `find`, `head`, and `tail` invocations keep the entire command native; disabling search path sharing does not restore rewriting for those calls; custom RTK wrapper prefixes are outside this protection |
+| Command rewriting | Rewrites with RTK and submits shell input that runs through `tokenless rtk` when a rule is available | When the host's `post_tool_replacement` capability allows it, recognized build/test commands (`full_retrievable`, the default) and direct or built-in-wrapper `find`, `head`, `tail`, `grep`, and `rg` invocations (`full_retrievable` or `lossless_only`) keep the entire command native; `none` disables those exemptions so RTK rewriting applies (while disabling search path sharing alone does not restore rewriting); custom RTK wrapper prefixes are outside this protection |
 | Tool Ready | Legacy pre-call checks for declared binaries, versions, configuration, permissions, and optional dependencies | Hard-disabled; it cannot inspect, repair, or block tool execution |
 | Stash | Stores content removed by string, array, depth, or schema-description truncation, complete arrays behind record reduction, omitted Build Log progress intervals | One-hour TTL and 10,000 live entries by default; JSON field names and empty values alone do not trigger Stash writes |
 
@@ -462,7 +465,7 @@ Adapters do not compress every tool result. For response compression, compressed
 2. File-content tools such as Read/Glob/LSP/NotebookRead and their aliases retain their content. Native Claude Code `Grep` results in no-context content mode can use lossless search path sharing. Non-file command and API results can also share pure path lists by content; this does not expand file-read eligibility (see [Controlling search path sharing](#controlling-search-path-sharing)).
 3. The response reaches the minimum length. Core skips responses shorter than 200 characters on the shared response hook, OpenClaw, and Hermes paths. Length is counted in characters, not bytes.
 4. The content matches a supported domain. Threshold-based response compression works on JSON objects and arrays; plain text is compressed only by a matching text compressor, and which compressors can fire depends on the path:
-   - **4a. Shared response hook path:** output that arrives as plain text (not JSON) is routed to the content-aware text compressors (build/test log terminal cleanup and progress reduction, CSV/TSV table compaction, search path sharing for API records and non-file command/API path lists, HTML page rendering, and opt-in Git diff context cropping) described in [Adapter processing rules](framework-integration.md#adapter-processing-rules); the table rules are detailed in [CSV/TSV compaction preserves complete tables](#csvtsv-compaction-preserves-complete-tables) and the search rules in [Controlling search path sharing](#controlling-search-path-sharing). For shell tools, the hook first unwraps the envelope's dominant text field (`stdout` or `stderr`, at least 2,000 characters; a Bash `stdout` that starts with `diff --git` is unwrapped even below that minimum) into the text slot and later re-injects the compressed text into a same-shaped envelope.
+   - **4a. Shared response hook path:** output that arrives as plain text (not JSON) is routed to the content-aware text compressors (build/test log terminal cleanup, diagnostic error-log compression, and progress reduction, CSV/TSV table compaction, search path sharing for API records, recognized shell searches, and non-file command/API path lists, lossless English `git status` compaction, two-stage `git log` compaction, HTML page rendering, Git diff context cropping, and browser-snapshot re-encoding (the latter two enabled by default when recovery is available)) described in [Adapter processing rules](framework-integration.md#adapter-processing-rules); the table rules are detailed in [CSV/TSV compaction preserves complete tables](#csvtsv-compaction-preserves-complete-tables) and the search rules in [Controlling search path sharing](#controlling-search-path-sharing). For shell tools, the hook forwards `exit_code`, first unwraps the envelope's dominant text field (`stdout` or `stderr`, at least 200 characters, or 2,000 for Cosh-NG structured object envelopes; a Bash `stdout` that starts with `diff --git` is unwrapped even below that minimum) into the text slot and later re-injects the compressed text into a same-shaped envelope; replaceable plain-string error results with `exit_code` are also forwarded for diagnostic error compression. Qoder native Bash always selects its string `stdout`, including short or empty values; `stderr` and all other fields remain unchanged. QwenWork forwards `exit_code` and composes any local `stderr`/`stdout` sibling stream and `[exit code: N]` into single-text shell replacements only when net benefit holds. In real Qoder 1.1.78 Bash probes, process stderr was merged into `stdout`; failed commands retained their errors without calling PostToolUse. An empty hook response means no replacement, not an empty tool result.
    - **4b. OpenClaw:** a plain string, or a `toolResult` message whose content is exactly one valid text block, takes the replaceable text path. Any other `toolResult` — multiple text blocks, image blocks, or empty/invalid content — is skipped as-is: the plugin returns before calling Core, so such results are neither compressed nor recorded in statistics. Non-`toolResult` objects and arrays, including a shell envelope such as `{"stdout": ...}`, are passed to Core whole as structured JSON with text replacement disabled, so the envelope keeps its top-level shape and only JSON-domain compression applies.
    - **4c. Hermes:** for shell tools, Hermes unwraps the envelope's `output` field, sends that text to Core with replacement allowed, and restores the compressed text into the same envelope; other tools' results go through directly.
 
@@ -485,12 +488,12 @@ Per-path differences worth noting:
 - Codex and Qwen Code do not run response compression or TOON because their current PostToolUse contracts cannot replace the original model-visible output: Codex keeps the original and adds context only for classified environment failures, while Qwen Code passes through. See the adapter table below for what each integration provides.
 - The OpenClaw plugin reads the same `tool_categories.json` lists to map each tool to a content origin (file content, command output, or API response), falling back to its built-in lists when that file is missing or invalid; Core then applies the matching thresholds. Its former `skip_tools` and `shell_tools` overrides have been removed and no longer control the adapter. See [Configuration and data privacy](configuration-and-privacy.md) for the current options.
 - TOON encoding is a separate trigger decision: it runs only on payloads of at least 500 characters and only when the host slot accepts text, and it is adopted only when the encoded result is smaller than the current content.
-- Git diff context cropping is a separate opt-in decision, disabled by default: with `TOKENLESS_DIFF_COMPRESSION_ENABLED=1` in the agent process environment (or the SDK's `diff_compression_enabled` option), Core crops unchanged context from command-output Git diffs when the slot accepts text; every changed line is preserved, the complete original output is stashed behind a recovery hint, and a candidate is rejected unless it saves at least 16 estimated tokens net of that wrapper text.
+- Git diff compression is enabled by default. Set `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` in the agent process environment (or SDK `diff_compression_enabled=False`) to disable it. For complete Git diffs (`git diff`, `git show`, `git log -p`, standard inline `git format-patch`) and bare unified `diff -u` / `diff -ru` outputs when the slot accepts text, Stage 1 strips only producer-scoped, unambiguous outer presentation ANSI SGR framing losslessly while preserving literal escape bytes and valid `GIT binary patch` blocks in file content (requiring at least 1 estimated token saved, with no Stash write and no file folding, and passing colored Git diffs that retain residual SGR after outer framing cleanup — such as `+` sign-split, custom `color.diff.*`, or trailing-whitespace highlights — through intact); when Stash and recovery are available, Stage 2 cleans framing, colored `commit`/`tag` `--stat` bars, and uniform Git `+` sign-split framing (passing colored Git diffs through unchanged if residual SGR remains on any non-folded section or folded header), crops unchanged context in non-folded code files while preserving every changed line, commit preamble, combined merge section, and submodule, and independently folds eligible Tier-1 lockfiles/codegen/minified assets (`>= 30` body lines, excluding `.snap`/`.svg`/unmatched `vendor/`), `GIT binary patch` base85 streams, top-of-file generated-comment files (`>= 80` body lines), and large whole-file deletions (`deleted file mode`, `> 150` lines) behind per-file Stash keys (writing a top shared Stash for non-folded slices only when non-folded sections changed in Stage 2). Stage 2 is adopted only when it saves at least 16 estimated tokens net of wrapper text (and at least 32 tokens per folded file). When only the final hunk line lacks a trailing newline (such as host-trimmed `Bash` stdout), Stage 1 passes through while retrievable Stage 2 still compresses with the trailing suffix after the last change retained contiguously (or the final eligible file folded with its exact received bytes stashed) and `[End diff]` omitted (colored EOF lines still require a closing SGR reset and non-empty changed-line content).
 - The Python SDK and AgentScope layers do not set these thresholds through Python configuration: compression thresholds, content detection, and TOON selection are Core behavior. Direct `TokenlessRuntime.compress_response` calls can still override the truncation limits per call. See the [Python SDK](../../../developer-guide/en/sdk/tokenless/index.md) and [AgentScope integration](../../../developer-guide/en/sdk/tokenless/agentscope.md) docs.
 
 ### Controlling search path sharing
 
-Search path sharing is enabled by default for numbered API search records and pure path lists from commands or APIs. Set `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0`
+Search path sharing is enabled by default for numbered API search records, recognized native shell searches, and pure path lists from commands or APIs. Set `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0`
 in the agent process environment to disable it through the CLI. When unset it stays enabled;
 `1`, `true`, and `yes` also enable it (case-insensitively); an empty value counts as unset, and
 any other value disables it.
@@ -498,12 +501,12 @@ This setting is independent of `config.json`. Python SDK callers can disable it 
 `TokenlessConfig(search_path_sharing_enabled=False)`; Rust callers set
 `RuntimeConfig.search_path_sharing_enabled` to `false`. All entry points default to enabled.
 
-Disabling this feature returns search listings unchanged. JSON, table, and log compression
-remain available for other tool names. The exact name `Grep` always excludes those compressors
-to preserve received matches, even with path sharing disabled. A custom tool named `Grep`
-therefore cannot restore its pre-feature JSON/table/log compression through this switch.
-Supported no-context Claude Grep results retain all received matches. Numbered search records require
-API origin; pure path lists also accept command output, including Bash without RTK. File content
+The exact tool name `Grep` and shell commands recognized as native `grep` or `rg` use only
+the search compressor, regardless of detected content type or `force_json`. Disabling search
+path sharing, unsupported formats, and candidates without savings return the original output;
+they never fall through to JSON, table, or log compression. Other tools retain their existing routes.
+Numbered search records accept these recognized shell searches as well as API origin;
+pure path lists also accept other command output. File content
 and file reads skip the path-list strategy; existing file-read JSON, table, and log handling remains available.
 Other non-file tool results can use the same Core capability regardless of tool name.
 
@@ -514,12 +517,153 @@ join with `line_ending` and append it only when `trailing_newline` is true. No S
 is needed. Mixed output, blank lines, NUL separators, ambiguous formats, and candidates without net
 byte and estimated-token savings pass through.
 
-Direct native `find` and calls behind the [built-in RTK prefixes](cli-reference.md#shell-rewriting)
+Direct native `find`, `grep`, and `rg` and calls behind the [built-in RTK prefixes](cli-reference.md#shell-rewriting)
 keep the entire command, including compound commands, outside RTK rewriting. Nesting and shell
 backslash-newline continuations are supported; custom `hooks.transparent_prefixes` are not inspected
-and may still allow wrapped `find` to be rewritten. Disabling path sharing retains the built-in protection so complete paths remain
+and may still allow wrapped calls to be rewritten. Disabling path sharing retains the built-in protection so complete matches and paths remain
 available for subsequent reads. Mixed or unprofitable native output may therefore remain uncompressed.
 Whole-task savings depend on the workload; smaller search results do not guarantee lower total token use.
+
+### pnpm install output
+
+For recognized raw pnpm output reaching PostTool, BuildLog reports layout compaction
+and progress reduction under the existing `build_log_reduction` label. Both can apply
+to the same result. Layout compaction requires no recovery: it removes only a complete
+recognized update box's borders/padding, an exact count-matched decorative bar after
+`Packages: +/-N`, and repeated dependency-column wording when the whole category becomes smaller.
+It preserves notification text, versions, links and commands; every dependency's
+category, sign, name, version, available version, order and duplicates; package totals,
+`done`, final duration and pnpm version. A missing `available` column means the input
+printed no such annotation, not that the package has no update. This is semantic
+`lossless` compaction, not byte-reversible reconstruction of the original layout.
+
+Only complete LF records are eligible. After existing SGR color cleanup, any non-SGR
+control, CRLF, bare CR or TAB suppresses the new pnpm transformations. The first
+warning, script header or unknown body preserves the entire remaining suffix;
+blank lines or later progress-looking text do not restart parsing. Incomplete boxes,
+unsupported dependency syntax and ambiguous records stay unchanged.
+
+With a supported recovery path and Stash, progress reduction can also omit the middle
+of a run of at least nine consecutive progress records, keeping the first and last
+two. Results containing omissions report `retrievable` under the same operation label.
+Any counter decrease starts a new run; summaries and layout boundaries split runs
+before rendering. Each omission must save characters and estimated tokens
+including its actual recovery instruction. Retrieve restores the omitted SGR-cleaned
+records. With recovery `none` (including OpenClaw and the AW Provider), only cleanup
+and layout are eligible, with no Stash writes. Overall output must still be smaller.
+
+`pnpm install` is not newly exempted from PreTool RTK rewriting; existing ownership,
+status, origin and adapter size gates still apply. This is not universal pnpm-version
+or script-output coverage, nor evidence of whole-task billing savings. The existing
+Protocol v2 [CLI contract](cli-reference.md#compress) remains unchanged.
+
+### Maven build output
+
+Source builds with Maven BuildLog support compact recognized native Maven output
+through the existing PostTool content route. Default and `--batch-mode` logs are
+recognized independently of the command string and dependency-cache state. The
+existing `build_log_reduction` operation reports `lossless`; this structural
+compaction needs no recovery capability and never writes to Stash.
+
+Detection requires related Maven records in a bounded sample: a plugin phase
+followed by a recognized record, a complete module/test banner, or a build
+outcome with its timing footer. The visible beginning within the head sample
+budget must look like a log, optionally after a `$ ` prompt, a Maven `set -x`
+trace (`mvn`, `mvnw`, `mvnDebug` or `mvnd`), a JVM option or known
+HotSpot/access warning, a `mvn --show-version` header, or `[mvnd] ` startup
+output; line-level timestamps are not stripped. Markdown-fenced lines cannot
+supply Maven evidence, evidence windows never cross fences or sample gaps, and
+tail-only evidence across a sample gap declines if a head fence stays open or a
+tail fence appears; once unfenced strong evidence is present in the head, later
+fences in build output do not disqualify the log. If the beginning falls outside
+the sample budget, Maven detection declines. Downloads alone and isolated
+scanning/outcome markers do not establish Maven context. Maven-style transfers
+and CR redraws also do not count as Cargo or standalone Generic progress
+evidence. Download-only fragments remain unchanged; within confirmed Maven
+output they retain the compaction described below. CR-containing evidence is
+excluded from structural detection, so CRLF-only output uses the other content
+detectors, and Maven structural compaction currently supports LF records only.
+This content heuristic cannot establish which process produced text that is
+otherwise identical to a native log, and it intentionally drops reductions
+previously obtained by treating Maven download-only fragments as Cargo or
+Generic progress.
+
+If no Maven edits can be planned, command/exit-anchored logs can still use the
+existing Generic progress reduction when Stash and Shell/Tool recovery are
+available, including strictly validated Maven transfer and CR redraw records
+that remain inside an active Maven scope before any diagnostic, malformed record
+or unknown text. Malformed CR redraws are never admitted as Generic progress.
+That fallback reports `retrievable` and retains recovery instructions; without
+recovery it preserves the original text after SGR cleanup. A selected Maven
+layout stays lossless and is not combined with Generic omissions.
+
+A compact block starts with `Maven templates` and a JSON header containing literal
+strings and a row count. Each following line contains a zero-based template index
+and TAB-separated fields. Reconstruct each original line by interleaving that
+row's fields with its template literals, then appending LF. Rows retain their
+original order and duplicates. This preserves module/plugin formatting, INFO
+prefixes, test class and method names, counts, skips, durations and Reactor results.
+Consecutive complete download records can also share repository and ordinary
+HTTP(S) URL directory prefixes; every action, URL and completion receipt remains
+present, including the batch-mode `[INFO] ` prefix. Downloads are never paired,
+sorted or deduplicated. Reconstruction is byte-exact after existing SGR cleanup;
+even decorative padding remains represented.
+
+Only complete, recognized records are eligible. Each block is limited to 256
+records and 64 KiB; an oversized block stays whole. At most 256 edits are applied
+per result; once reached, completed edits are retained and the suffix stays intact.
+A record exceeding 64 KiB closes only the current active scope rather than
+suppressing Maven edits for surrounding valid blocks. CR-containing
+records remain byte-for-byte unchanged after SGR cleanup, and compact blocks
+never cross them. Strictly validated transfer redraws keep the current scope open without being compressed. Warnings,
+exceptions, malformed records and unknown text close it; only a complete plugin
+phase, module banner or three-line test banner can reopen it. Download-looking
+text and blank lines cannot reopen an opaque scope. URLs with credentials, queries,
+fragments or percent escapes are outside the initial download grammar and stay
+unchanged. Already compacted results are left alone.
+
+Each block and the complete candidate must save both characters and estimated
+tokens. Runtime and adapter size, status, source and replacement guards still
+apply: Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression). Maven commands retain their current
+PreTool RTK behavior; this feature does not add a command-rewriting exemption or
+invoke RTK from PostTool. Local corpus and adapter replay results are not evidence
+of live-Agent, whole-task or billing savings.
+
+### Gradle build output
+
+Recognized successful Gradle output compacts repeated task headers through the
+existing PostTool content route under `build_log_reduction` (`lossless`), without
+requiring recovery or writing to Stash. A compact block starts with
+`Gradle templates (id<TAB>fields; interleave with literals): ` and a JSON header of
+template literals and row count; interleaving each row's TAB-separated field with its
+template literals restores every task path, duplicate, order, and status (`executed`,
+`UP-TO-DATE`, `FROM-CACHE`, `SKIPPED`, `NO-SOURCE`) after SGR color cleanup.
+
+`> Task :... FAILED` headers, compiler or build warnings, deprecations, and stack
+traces remain plain text in place. CRLF-only output, non-SGR control characters,
+Markdown-fenced snippets, and blocks without net character and estimated-token
+savings stay unchanged; if no Gradle layout edits apply, command/exit-anchored logs
+can still use retrievable Generic progress reduction when Stash and recovery are
+available. Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is
+unchanged.
+
+### CTest output
+
+Recognized successful CTest output compacts contiguous non-failing test-progress runs through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CTest templates (kind<TAB>fields; SP/SK/SD=start+result, P/K/D=result, s/S=start, B=blank): ` and a JSON header of fixed counts, column widths, and shared `/` or `::` test-name prefixes; expanding each row reconstructs serial `Start`/`Result` pairs (`SP`, `SK`, `SD`), `-j` parallel interleaved streams (`s`/`S` plus `P`/`K`/`D`), dot-leader columns, status suffixes (`   Passed`, `***Skipped`, `***Not Run (Disabled)`), and elapsed times after SGR color cleanup.
+
+`***Failed`, `***Timeout`, `***Exception: ...`, `***Not Run`, assertion failures, unpaired `Start` lines, `\t`-indented `The following tests FAILED:` / `did not run:` summaries, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings remain verbatim. If no CTest layout edits apply, command/exit-anchored logs can still use retrievable `Generic` progress reduction when Stash and recovery are available; Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
+
+### CMake and Ninja build output
+
+Recognized successful Ninja (`[k/N] <action>`) and non-verbose CMake Unix Makefiles (`[PPP%] <action>`) build-progress output compacts contiguous compilation, linking, symlink, target-completion, code-generation, and Qt AutoMOC/UIC/RCC lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash. A compact block starts with `CMake/Ninja templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals and row count; interleaving each row's step or percentage field and target stem with its literal template restores every step, dynamic `/total`, space-padded percentage, target path, and extension suffix in order after SGR color cleanup.
+
+`FAILED:`, `ninja: build stopped:`, custom `[k/N]` / `[PPP%]` counter steps, compiler warnings/errors/notes, source snippets, CRLF-only output, non-SGR control characters, Markdown-fenced snippets, and blocks without net character and estimated-token savings stay verbatim in place. Handwritten short `Makefile` output keeps its existing `Make` route, while `VERBOSE=1`, `ninja -v`, and GNU Make `V=1` compiler invocations are compacted by the same unified `BuildSteps` Stage 1 planner across disjoint blocks; when Stash and recovery are active, mixed logs keep retrievable routine omission (scored formats such as `Make` or `Cargo`, plus command/exit-anchored `Generic` progress) outside compacted template blocks, custom counter steps, Markdown fences, and non-SGR control lines, and combined configure-and-build logs whose head declines `BuildSteps` detection likewise retain anchored `Generic` reduction. Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
+
+### C/C++ compiler invocation output
+
+Recognized CMake `VERBOSE=1`, Ninja `-v`, and native GNU Make `V=1` compiler invocation output (matching `cc`, `gcc`, `c++`, `g++`, `gcc-<N>`, `g++-<N>`, `clang`, `clang++`, `clang-<N>`, and `clang++-<N>`, with `-MQ`/`-MT`/`-MF` dependency flags) compacts contiguous `-c` compile commands together with block-paired `[PPP%] Building ...` / `CC` / `CXX` / `AS` label lines through the existing PostTool content route under `build_log_reduction` (`lossless`), without requiring recovery or writing to Stash; leading counter-prefixed custom or codegen steps (such as `[1/N] cd ... && /usr/bin/cmake -E ...`) stay verbatim while allowing subsequent compile invocations to establish detection, and mixed logs carrying both non-verbose Ninja/CMake progress and verbose `-c` blocks are partitioned cleanly by the unified `BuildSteps` Stage 1 planner (`ninja -v` never merges into `[PPP%]` progress, and pure `[PPP%]` progress abutting Make `VERBOSE=1` peels into `CMake/Ninja templates` blocks). For verbose GNU Make `V=1` / `VERBOSE=1` compile logs that previously fell into retrievable (`Stash`) omission on `Make` or `Generic`, this lossless layout path trades slightly higher raw token count for immediate in-place exact reconstruction without Stash writes or retrieval round-trips. A compact block starts with `C/C++ compile templates (id<TAB>fields; interleave with literals): ` and a JSON header of template literals (with cost-aware directory buckets and common path prefixes) and row count; interleaving each row's step or percentage field and varying target/source path segments with its literal template restores every command line in order after SGR color cleanup.
+
+`FAILED:`, `ninja: build stopped:`, `make[N]: ***`, compiler warnings/errors/notes, source snippets, launcher-wrapped invocations (`ccache`, `sccache`), target-triple binaries (such as `x86_64-linux-gnu-gcc`), commands containing shell metacharacters, handwritten short `Makefile` logs (kept on `Make`), non-verbose CMake/Ninja progress (rendered under `CMake/Ninja templates`), CRLF-only output, non-SGR control characters, and Markdown-fenced snippets stay out of compile template compaction; lines exceeding 4 KiB or 64 KiB close only the current active scope rather than disabling Stage 1 template edits for surrounding valid blocks, and blocks without net character and estimated-token savings stay unchanged in lossless mode. When Stash and recovery are active, mixed logs keep retrievable routine omission (scored formats such as `Make` or `Cargo`, plus command/exit-anchored `Generic` progress) outside compacted compile blocks, unhandled counter steps, Markdown fences, and non-SGR control lines, while retaining existing `Make` bare-compiler routine classification (`cd <dir> &&` and absolute-path chained invocations stay unomitted, whereas qualifying runs of bare `cc`/`gcc`/`clang`/`c++`/`g++` lines—including runs exceeding the 4 KiB/64 KiB Stage 1 template limits—still retain existing `Make` retrievable fallback behavior). Tool Errors keep their original output unless the host supplies `exit_code` (opting into Level E1 passthrough or fact-guarded Level E2 compression), and PreTool RTK rewriting is unchanged.
 
 ### CSV/TSV compaction preserves complete tables
 
@@ -553,9 +697,10 @@ A `File="..."` heading supplies the full path for the following `line:text` rows
 file heading. All received records, source text, whitespace and line endings are retained.
 The view is used only when it is smaller; it needs no Stash entry or retrieval command.
 
-This first version supports no-context `path:line:text` listings with at least three records
-and paths without colons. Context queries, count/file-list modes, unsupported listings and
-file reads keep their existing behavior. Bash searches continue through RTK. Grep may already
+The compressor supports no-context `path:line:text` listings with at least three records
+and paths without colons, plus the pure path lists described above. Count, empty, single-file
+`line:text`, and unsupported outputs pass through. Recognized Bash `grep` and `rg` commands
+run natively and share this search-only PostTool route. File-read policy is unchanged. Grep may already
 have applied a host limit before Tokenless receives the result; path sharing does not recover
 those missing matches. Lower first-result size does not guarantee lower total task cost.
 
@@ -589,28 +734,29 @@ JSON response compression retains diagnostic-named fields, `null`, and empty val
 
 ### Processing errors usually fail open
 
-Compression and rewrite hooks normally return no modification when `tokenless` or `rtk` is missing
+Compression and rewrite hooks normally return no modification when `tokenless` is missing
 or compression provides no savings. For Protocol v2 `compress`, normal non-application outcomes
-return a result with exit code `0`; malformed transport exits `2`, while RTK timeout, unauthorized
-Retrieve, Stash failure, and Pipeline failure exit `1` without response JSON. Tool Ready is
-hard-disabled before its legacy check, repair, and blocking logic. Post-tool failure attribution is
-independent and remains unchanged.
+return a result with exit code `0`; malformed transport exits `2`, while a missing RTK launcher, unauthorized
+Retrieve, Stash failure, and Pipeline failure exit `1` without response JSON. A `pre_tool` rewrite
+that exceeds 5 seconds also emits no response JSON; see the [CLI reference](cli-reference.md). Tool Ready is
+hard-disabled before its legacy check, repair, and blocking logic. Post-tool environment-error
+attribution (`[tokenless:env]`) is also retired.
 
-Command rewriting also changes the shell command submitted by the host. Most adapters replace the command input directly; Hermes blocks the first call and tells the agent to retry with the rewritten command. Validate important command workflows as well as compressed output.
+Command rewriting also changes the shell command submitted by the host. Most adapters replace the command input directly; Hermes (`TOKENLESS_HERMES_PRETOOL_RTK=1`) and DSH (`rtkEnabled: true`) default PreTool RTK to off and, when opted in, block the first call to suggest the rewritten command for retry. Validate important command workflows as well as compressed output.
 
 ## Supported Agent adapters
 
 | Agent product | Integration | Current code path |
 |-----------|-------------|-------------------|
 | cosh | Extension | Hard-disabled Tool Ready, rewrite, Schema; Cosh-NG replaces eligible pipeline output and supports Marker command recovery, while legacy Copilot Shell passes post-tool output through |
-| OpenClaw | Plugin | Hard-disabled Tool Ready, `exec` rewrite, persisted-result replacement, optional TOON; no Schema |
-| Hermes | Plugin | Hard-disabled Tool Ready, Core-owned block-and-retry rewrite, result replacement with Core-selected TOON, Marker command recovery; no Schema |
+| OpenClaw | Plugin | Hard-disabled Tool Ready, `exec` rewrite with explicit `post_tool_replacement` reporting, live result replacement (including `exit_code`-backed error logs), optional TOON, static `tokenless_retrieve`; no Schema |
+| Hermes | Plugin | Hard-disabled Tool Ready, opt-in PreTool block-and-retry rewrite (`TOKENLESS_HERMES_PRETOOL_RTK=1`), terminal/error result replacement with Core-selected TOON, Marker command recovery; no Schema |
 | Qoder | Plugin | Hard-disabled Tool Ready, rewrite, response pipeline and Marker command recovery through `updatedToolOutput`; no Schema |
 | Claude Code | Marketplace plugin | Hard-disabled Tool Ready, Bash rewrite, response replacement and Marker command recovery on Claude Code 2.1.121 or later; conditional TOON; no Schema |
-| Codex | Plugin | Hard-disabled Tool Ready, RTK rewrite, environment-failure diagnostics; no response/TOON replacement or Schema |
-| OpenCode | Plugin | Hard-disabled Tool Ready, Bash rewrite, tool-output replacement with response + TOON, Marker command recovery, Schema |
+| Codex | Plugin | Hard-disabled Tool Ready & retired PostTool environment diagnostics, RTK rewrite; no response/TOON replacement or Schema |
+| OpenCode | Plugin | Hard-disabled Tool Ready, Bash rewrite, tool-output replacement with response + TOON, `exit_code` forwarding, Marker command recovery, Schema |
 | Qwen Code | Extension | Hard-disabled Tool Ready, rewrite; current host lacks post-tool replacement and skips the declared BeforeModel event |
-| DeepSeek Harness | Native plugin | Single-text result replacement, Marker command recovery, and environment-error attribution; no Schema or command rewrite |
+| DeepSeek Harness | Native plugin | Opt-in PreTool RTK (`rtkEnabled: true`), single-text & replaceable command-error result replacement, and Marker command recovery; no Schema |
 
 ## Supported Agent development frameworks
 

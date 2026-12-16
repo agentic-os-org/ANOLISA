@@ -9,6 +9,8 @@ Validates the PostToolUse hook output contract:
 - Legacy path for non-replacement adapters.
 - Hardened permissions on the cached `claude --version` probe.
 - A `claude --version` probe that cannot answer fails open.
+- A corrupt or incomplete cached probe reads as a miss and is rebuilt.
+- A version string that cannot be a version parses as none, never raises.
 
 Uses subprocess to invoke the hook with a mock tokenless binary,
 avoiding Python version issues with the hook_utils module.
@@ -74,7 +76,7 @@ def _create_mock_tokenless(tmpdir: str, behavior: str = "compress") -> str:
                                "request.json"), "w") as captured:
             json.dump(operation_input, captured)
 
-        def respond(output, disposition, additional_context=None):
+        def respond(output, disposition, additional_context=None, protocol_version=2):
             result = {
                 "output": output,
                 "disposition": disposition,
@@ -89,7 +91,7 @@ def _create_mock_tokenless(tmpdir: str, behavior: str = "compress") -> str:
             if additional_context:
                 result["additional_context"] = additional_context
             print(json.dumps({
-                "protocol_version": 2,
+                "protocol_version": protocol_version,
                 "operation": "post_tool",
                 "attribution": request["attribution"],
                 "result": result,
@@ -97,7 +99,8 @@ def _create_mock_tokenless(tmpdir: str, behavior: str = "compress") -> str:
 
         if operation_input["status"] == "error":
             context = None
-            if "command not found" in content.lower():
+            diag_text = (content + "\\n" + operation_input.get("stderr", "")).lower()
+            if "command not found" in diag_text:
                 context = "[tokenless:env] tool failed: ENV_DEPENDENCY_MISSING."
             respond(content, "tool_error", context)
             sys.exit(0)
@@ -110,13 +113,24 @@ def _create_mock_tokenless(tmpdir: str, behavior: str = "compress") -> str:
 
     if behavior == "compress":
         script = prologue + textwrap.dedent("""\
+            if operation_input["capabilities"].get("replace_with_text"):
+                try:
+                    json.loads(content)
+                except json.JSONDecodeError:
+                    respond(content[:20], "applied")
+                    sys.exit(0)
             data = json.loads(content)
             if isinstance(data, str):
                 data = json.loads(data)
-            compressed = {
-                k: (v[:20] if isinstance(v, str) and len(v) > 20 else v)
-                for k, v in data.items()
-            }
+            def truncate_strings(val):
+                if isinstance(val, str):
+                    return val[:20] if len(val) > 20 else val
+                if isinstance(val, dict):
+                    return {k: truncate_strings(v) for k, v in val.items()}
+                if isinstance(val, list):
+                    return [truncate_strings(v) for v in val]
+                return val
+            compressed = truncate_strings(data)
             respond(json.dumps(compressed, separators=(",", ":")), "applied")
         """)
     elif behavior == "compress-text":
@@ -132,13 +146,54 @@ def _create_mock_tokenless(tmpdir: str, behavior: str = "compress") -> str:
         script = prologue + 'respond(content, "no_savings")\n'
     elif behavior == "passthrough":
         script = prologue + 'respond(content, "passthrough")\n'
-    elif behavior == "wrong-protocol-version":
-        script = prologue + textwrap.dedent("""\
+    elif behavior in ("wrong-protocol-version", "future-protocol-version"):
+        version = 1 if behavior == "wrong-protocol-version" else 3
+        script = prologue + f'respond(content[:40], "applied", protocol_version={version})\n'
+    elif behavior == "error-applied":
+        # Variant that returns an applied error-log candidate without additive
+        # additional_context (matching retired env attribution in Core).
+        script = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, os, sys
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "spawn_log"), "a") as log:
+                log.write(" ".join(sys.argv[1:]) + "\\n")
+            request = json.loads(sys.stdin.read())
+            operation_input = request["input"]
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "request.json"), "w") as captured:
+                json.dump(operation_input, captured)
+            content = operation_input["content"]
+            result = {
+                "output": content[:40],
+                "disposition": "applied",
+                "content_type": "build_log",
+                "applied_operations": ["build_log_reduction"],
+                "recoverability": "retrievable",
+                "before_tokens": 100,
+                "after_tokens": 20,
+                "stash_keys": [],
+                "tokenizer_id": "heuristic-v1",
+            }
             print(json.dumps({
-                "protocol_version": 1,
+                "protocol_version": 2,
                 "operation": "post_tool",
                 "attribution": request["attribution"],
-                "result": {},
+                "result": result,
+            }))
+        """)
+    elif behavior == "force-applied":
+        script = textwrap.dedent("""\
+            #!/usr/bin/env python3
+            import json, sys
+            json.load(sys.stdin)
+            print(json.dumps({
+                "protocol_version": 2,
+                "operation": "post_tool",
+                "result": {
+                    "disposition": "applied",
+                    "output": json.dumps({"stdout": None, "stderr": "changed"}),
+                },
             }))
         """)
     else:
@@ -211,6 +266,33 @@ def _create_broken_mock_claude(tmpdir: str, mode: str) -> str:
         raise ValueError(f"Unknown mode: {mode}")
     os.chmod(mock_script, os.stat(mock_script).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
     return mock_script
+
+
+def _claude_cache_key(claude_bin: str) -> str:
+    """The key `_cached_claude_version` derives from the claude binary."""
+    st = os.stat(claude_bin)
+    return f"{claude_bin}:{int(st.st_mtime)}:{st.st_size}"
+
+
+def _write_version_cache(isolated_home: str, data: bytes) -> str:
+    """Stage ~/.tokenless/.claude-version with exact bytes, bypassing the hook.
+
+    Lets a test reproduce the state an interrupted `secure_write_text` leaves
+    behind: half a record, or bytes that are not UTF-8 at all.
+    """
+    cache_dir = os.path.join(isolated_home, ".tokenless")
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    cache = os.path.join(cache_dir, ".claude-version")
+    with open(cache, "wb") as f:
+        f.write(data)
+    os.chmod(cache, 0o600)
+    return cache
+
+
+def _read_version_cache(cache: str) -> bytes:
+    """The cache file's exact bytes."""
+    with open(cache, "rb") as f:
+        return f.read()
 
 
 def _run_hook(
@@ -329,36 +411,29 @@ class TestBinaryFallbackPaths(unittest.TestCase):
         return module
 
     def test_supported_install_layouts_are_covered(self) -> None:
-        paths = self._hook_utils()._known_binary_paths("rtk", "/home/alice")
+        paths = self._hook_utils()._known_binary_paths("tokenless", "/home/alice")
         expected = (
-            "/home/alice/.local/bin/rtk",
-            "/home/alice/.local/libexec/tokenless/rtk",
-            "/home/alice/.local/lib/anolisa/libexec/tokenless/rtk",
-            "/home/alice/.local/libexec/anolisa/tokenless/rtk",
-            "/usr/local/bin/rtk",
-            "/usr/local/libexec/tokenless/rtk",
-            "/usr/local/libexec/anolisa/tokenless/rtk",
-            "/usr/bin/rtk",
-            "/usr/libexec/tokenless/rtk",
-            "/usr/libexec/anolisa/tokenless/rtk",
-            "/usr/lib/anolisa/tokenless/rtk",
-            "/home/alice/.local/share/anolisa/tokenless/rtk",
-            "/home/alice/.local/lib/anolisa/tokenless/rtk",
+            "/home/alice/.local/bin/tokenless",
+            "/usr/local/bin/tokenless",
+            "/usr/bin/tokenless",
         )
         self.assertEqual(paths, expected)
 
-    def test_generic_binaries_skip_tokenless_helper_dirs(self) -> None:
-        paths = self._hook_utils()._known_binary_paths("docker", "/home/alice")
-        self.assertIn("/home/alice/.local/bin/docker", paths)
-        self.assertIn("/usr/local/bin/docker", paths)
-        self.assertIn("/usr/bin/docker", paths)
-        self.assertFalse(any("tokenless" in path for path in paths))
+    def test_binaries_skip_retired_tokenless_helper_dirs(self) -> None:
+        # RTK is linked into tokenless; no layout carries a standalone helper.
+        for name in ("docker", "rtk"):
+            with self.subTest(name=name):
+                paths = self._hook_utils()._known_binary_paths(name, "/home/alice")
+                self.assertIn(f"/home/alice/.local/bin/{name}", paths)
+                self.assertIn(f"/usr/local/bin/{name}", paths)
+                self.assertIn(f"/usr/bin/{name}", paths)
+                self.assertFalse(any("tokenless" in path for path in paths))
 
     def test_user_layouts_require_an_absolute_home(self) -> None:
         hook_utils = self._hook_utils()
         for home in ("", "relative/home"):
             with self.subTest(home=home):
-                paths = hook_utils._known_binary_paths("rtk", home)
+                paths = hook_utils._known_binary_paths("tokenless", home)
                 self.assertTrue(all(os.path.isabs(path) for path in paths))
                 self.assertFalse(any(".local" in path for path in paths))
 
@@ -385,24 +460,22 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                     ("/usr/local/bin/tokenless", "/usr/bin/tokenless"),
                 )
 
-    def test_resolver_finds_makefile_user_helper_without_path(self) -> None:
+    def test_resolver_finds_user_install_without_path(self) -> None:
         hook_utils = self._hook_utils()
         with tempfile.TemporaryDirectory() as home:
-            helper_dir = os.path.join(
-                home, ".local", "libexec", "tokenless"
-            )
-            os.makedirs(helper_dir)
-            rtk_path = os.path.join(helper_dir, "rtk")
-            with open(rtk_path, "w", encoding="utf-8") as handle:
+            local_bin = os.path.join(home, ".local", "bin")
+            os.makedirs(local_bin)
+            tokenless_path = os.path.join(local_bin, "tokenless")
+            with open(tokenless_path, "w", encoding="utf-8") as handle:
                 handle.write("#!/bin/sh\n")
-            os.chmod(rtk_path, 0o755)
+            os.chmod(tokenless_path, 0o755)
 
             hook_utils._resolved_cache.clear()
             with (
                 mock.patch.dict(os.environ, {"HOME": home}),
                 mock.patch.object(hook_utils.shutil, "which", return_value=None),
             ):
-                self.assertEqual(hook_utils.resolve_binary("rtk"), rtk_path)
+                self.assertEqual(hook_utils.resolve_binary("tokenless"), tokenless_path)
             hook_utils._resolved_cache.clear()
 
     def test_resolver_prefers_user_layout_to_explicit_legacy_fallback(self) -> None:
@@ -412,9 +485,9 @@ class TestBinaryFallbackPaths(unittest.TestCase):
             legacy_bin = os.path.join(home, "legacy")
             os.makedirs(local_bin)
             os.makedirs(legacy_bin)
-            user_rtk = os.path.join(local_bin, "rtk")
-            legacy_rtk = os.path.join(legacy_bin, "rtk")
-            for path in (user_rtk, legacy_rtk):
+            user_tokenless = os.path.join(local_bin, "tokenless")
+            legacy_tokenless = os.path.join(legacy_bin, "tokenless")
+            for path in (user_tokenless, legacy_tokenless):
                 with open(path, "w", encoding="utf-8") as handle:
                     handle.write("#!/bin/sh\n")
                 os.chmod(path, 0o755)
@@ -425,7 +498,7 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                 mock.patch.object(hook_utils.shutil, "which", return_value=None),
             ):
                 self.assertEqual(
-                    hook_utils.resolve_binary("rtk", legacy_rtk), user_rtk
+                    hook_utils.resolve_binary("tokenless", legacy_tokenless), user_tokenless
                 )
             hook_utils._resolved_cache.clear()
 
@@ -609,6 +682,54 @@ class TestReplacementProtocol(unittest.TestCase):
                     self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
                     self.assertNotIn("updatedToolOutput", specific)
 
+    def test_qwencode_error_status_is_independent_of_wrapper_encoding(self):
+        failure = {"stderr": "sh: rg: command not found", "exitCode": 127}
+        cases = {
+            "returnDisplay exitCode": {"returnDisplay": failure},
+            "outer isError": {
+                "llmContent": failure["stderr"],
+                "returnDisplay": "command failed",
+                "isError": True,
+            },
+        }
+        for name, wrapper in cases.items():
+            for serialized in (False, True):
+                with self.subTest(case=name, serialized=serialized):
+                    result = _run_hook(
+                        {
+                            "tool_name": "run_shell_command",
+                            "tool_response": json.dumps(wrapper) if serialized else wrapper,
+                        },
+                        agent_id="qwencode",
+                        mock_tokenless_path=self.mock_bin,
+                        isolated_home=self.isolated_home,
+                    )
+                    self.assertNotIn("_subprocess_error", result)
+                    with open(os.path.join(self.tmpdir, "request.json")) as f:
+                        request = json.load(f)
+                    self.assertEqual(request["status"], "error")
+                    self.assertEqual(request["content"], failure["stderr"])
+                    specific = result["hookSpecificOutput"]
+                    self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
+                    self.assertNotIn("updatedToolOutput", specific)
+
+    def test_qwencode_bare_serialized_json_keeps_business_is_error_field(self):
+        payload = {"isError": True, "description": "example result " * 25}
+        result = _run_hook(
+            {
+                "tool_name": "mcp__reports__get_report",
+                "tool_response": json.dumps(payload),
+            },
+            agent_id="qwencode",
+            mock_tokenless_path=self.mock_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertNotIn("_subprocess_error", result)
+        with open(os.path.join(self.tmpdir, "request.json")) as f:
+            request = json.load(f)
+        self.assertEqual(request["status"], "success")
+        self.assertEqual(json.loads(request["content"]), payload)
+
     def test_claude_code_uses_updated_tool_output(self):
         """Claude Code adapter should use updatedToolOutput, not additionalContext."""
         large_payload = _make_large_json_payload()
@@ -689,10 +810,13 @@ class TestReplacementProtocol(unittest.TestCase):
                     hso = result["hookSpecificOutput"]
                     self.assertEqual(hso["hookEventName"], "PostToolUse")
                     replacement = hso["updatedToolOutput"]
-                    self.assertIsInstance(replacement, type(response))
-                    if isinstance(replacement, str):
-                        replacement = json.loads(replacement)
-                    self.assertEqual(replacement, {**large_payload, "stdout": "x" * 20})
+                    if tool == "Bash" and isinstance(response, dict):
+                        self.assertEqual(replacement, "x" * 20)
+                    else:
+                        self.assertIsInstance(replacement, type(response))
+                        if isinstance(replacement, str):
+                            replacement = json.loads(replacement)
+                        self.assertEqual(replacement, {**large_payload, "stdout": "x" * 20})
                     self.assertNotIn("additionalContext", hso)
 
     def test_qwenwork_mcp_telemetry_cannot_replace_real_output(self):
@@ -929,6 +1053,79 @@ class TestReplacementProtocol(unittest.TestCase):
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestClaudeMcpSnapshot(unittest.TestCase):
+    tool = "mcp__playwright__browser_snapshot"
+    snapshot = (
+        "### Page\n- Page URL: https://example.test/\n### Snapshot\n```yaml\n"
+        + "".join(f'- link "Link {i}" [ref=e{i}] [cursor=pointer]\n' for i in range(1, 41))
+        + "```\n"
+    )
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = temp.name
+        _create_mock_claude(self.directory)
+
+    def run_snapshot(self, response: list, behavior: str, **event: object) -> tuple:
+        binary = _create_mock_tokenless(self.directory, behavior)
+        result = _run_hook(
+            {"tool_name": self.tool, "tool_response": response, **event},
+            agent_id="claude-code",
+            mock_tokenless_path=binary,
+            isolated_home=self.directory,
+        )
+        self.assertNotIn("_subprocess_error", result)
+        with open(os.path.join(self.directory, "request.json")) as captured:
+            return json.load(captured), result
+
+    def test_single_text_block_round_trips_its_mcp_envelope(self) -> None:
+        original = {"type": "text", "text": self.snapshot, "_meta": {"index": 0}}
+        request, result = self.run_snapshot([original], "compress-text")
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(request["content_origin"], "api_response")
+        self.assertTrue(request["capabilities"]["replace_with_text"])
+        self.assertEqual(
+            result["hookSpecificOutput"]["updatedToolOutput"],
+            [{**original, "text": self.snapshot[:40]}],
+        )
+
+    def test_no_savings_keeps_the_original_output(self) -> None:
+        request, result = self.run_snapshot(
+            [{"type": "text", "text": self.snapshot}], "no-savings",
+        )
+        self.assertEqual(request["content"], self.snapshot)
+        self.assertEqual(result, {})
+
+    def test_multiple_blocks_remain_a_structured_result(self) -> None:
+        blocks = [
+            {"type": "text", "text": self.snapshot},
+            {"type": "image", "data": "abcd", "mimeType": "image/png"},
+        ]
+        request, result = self.run_snapshot(blocks, "no-savings")
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+    def test_error_keeps_original_result_and_disables_replacement(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(blocks, "no-savings", is_error=True)
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertEqual(request["status"], "error")
+        self.assertFalse(request["capabilities"]["replace_output"])
+        self.assertEqual(result, {})
+
+    def test_other_mcp_call_keeps_its_structured_slot(self) -> None:
+        blocks = [{"type": "text", "text": self.snapshot}]
+        request, result = self.run_snapshot(
+            blocks, "no-savings", tool_name="mcp__example__status",
+        )
+        self.assertEqual(json.loads(request["content"]), blocks)
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertEqual(result, {})
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestClaudeVersionCacheHardening(unittest.TestCase):
     """The cached `claude --version` probe is private state under ~/.tokenless.
 
@@ -979,6 +1176,92 @@ class TestClaudeVersionCacheHardening(unittest.TestCase):
             ".claude-version must be owner-only",
         )
 
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes are required")
+    def test_secure_write_text_tightens_existing_file_and_replaces_symlink(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        target = os.path.join(self.isolated_home, ".tokenless", "state.txt")
+        os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("old")
+        os.chmod(target, 0o644)
+
+        observed_modes = []
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            observed_modes.append(stat.S_IMODE(os.stat(src).st_mode))
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=spy_replace):
+            secure_write_text(target, "new-content")
+        self.assertEqual(observed_modes, [0o600])
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new-content")
+
+        victim = os.path.join(self.isolated_home, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as f:
+            f.write("untouched")
+        link_path = os.path.join(self.isolated_home, ".tokenless", "link.txt")
+        os.symlink(victim, link_path)
+
+        secure_write_text(link_path, "replaced")
+        self.assertFalse(os.path.islink(link_path))
+        self.assertEqual(stat.S_IMODE(os.stat(link_path).st_mode), 0o600)
+        with open(victim, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "untouched")
+
+    def test_secure_write_text_relative_bare_filename(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.isolated_home)
+            secure_write_text("bare.txt", "bare-content")
+        finally:
+            os.chdir(prev_cwd)
+
+        bare_path = os.path.join(self.isolated_home, "bare.txt")
+        with open(bare_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "bare-content")
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(bare_path).st_mode), 0o600)
+
+    def test_secure_write_text_cleans_up_temp_file_on_replace_failure(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "keep.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                secure_write_text(target, "partial")
+
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_secure_write_text_cleans_up_when_close_fails(self):
+        secure_write_text = TestBinaryFallbackPaths._hook_utils().secure_write_text
+
+        state_dir = os.path.join(self.isolated_home, ".tokenless")
+        target = os.path.join(state_dir, "state.txt")
+        secure_write_text(target, "original")
+
+        with mock.patch("os.fdopen", side_effect=OSError(28, "No space left on device")), \
+             mock.patch("os.close", side_effect=OSError(4, "Interrupted system call")):
+            with self.assertRaises(OSError) as ctx:
+                secure_write_text(target, "new")
+
+        self.assertEqual(ctx.exception.errno, 28)
+        with open(target, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), "original")
+        leftovers = [n for n in os.listdir(state_dir) if n.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
 class TestClaudeVersionProbeFailure(unittest.TestCase):
@@ -1028,9 +1311,9 @@ class TestClaudeVersionProbeFailure(unittest.TestCase):
                         self.assertFalse(
                             request["capabilities"]["replace_output"],
                             "the probe must still have run: capability stays off")
-                        # The payload is otherwise fully eligible for the text
-                        # slot, so replace_output is the only thing holding it.
-                        self.assertTrue(request["capabilities"]["replace_with_text"])
+                        # When replacement is disabled on the host, the text-replacement
+                        # capability stays off alongside replace_output.
+                        self.assertFalse(request["capabilities"]["replace_with_text"])
                         self.assertEqual(request["content_origin"], "api_response")
                         self.assertEqual(_spawn_log_lines(binary), ["compress"])
                         self.assertIn(
@@ -1042,6 +1325,233 @@ class TestClaudeVersionProbeFailure(unittest.TestCase):
                             "a failed probe must not write the version cache")
                     finally:
                         shutil.rmtree(isolated_home, ignore_errors=True)
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestClaudeVersionCacheCorruption(unittest.TestCase):
+    """A corrupt or incomplete cached probe must read as a cache miss.
+
+    `~/.tokenless/.claude-version` is written by a hook process the host can
+    kill mid-write, and the file itself can be truncated or scribbled on by
+    anything else sharing that HOME, so a damaged record is an ordinary
+    deployment state rather than an exotic one. Every shape below must fall
+    through to the bounded live probe, and a probe that parses must rebuild
+    the cache:
+
+    - a key with no version after it, or a version with no digits — trusting
+      either pins "version unknown" for the lifetime of the claude binary, so
+      every later tool call declares no replacement capability and compression
+      stays off until the CLI changes or the cache is removed by hand;
+    - bytes that are not UTF-8 at all — they raised `UnicodeDecodeError` out
+      of the hook, failing the tool call itself;
+    - a matching key whose *version* bytes are not UTF-8 — lenient decoding
+      keeps the intact prefix, which parses as a plausible but wrong version;
+      below the replacement threshold that is the same pin as above, only
+      silent, because a "hit" never re-probes to correct it;
+    - a matching key whose version is numerically absurd — the integer
+      conversion raised `ValueError` under Python 3.11+'s digit limit, so the
+      hook exited 1 before it could probe or answer.
+
+    A valid hit stays a hit (no probe) whichever line ending the record uses:
+    the cache is read as bytes now, so the file layer no longer folds CRLF into
+    LF, and a record a host rewrote with CRLF is still the same record. And a
+    probe that cannot answer still fails open without pinning a verdict,
+    exactly as `TestClaudeVersionProbeFailure` requires.
+    """
+
+    # Line endings a *valid* record may use. The hook writes LF, but the file
+    # lives in a shared HOME and anything on the host can rewrite it.
+    CACHE_LINE_ENDINGS = (b"\n", b"\r\n")
+
+    # One entry per way a cache write can end up unusable.
+    CORRUPT_CACHE_MODES = (
+        "undecodable",
+        "key-only",
+        "non-version",
+        "key-plus-undecodable-version",
+        "key-plus-oversized-version",
+    )
+
+    # A numeric component past Python 3.11+'s default str→int conversion
+    # limit (4300 digits), so it is unusable whether or not the running
+    # interpreter enforces that limit.
+    OVERSIZED_VERSION = b"2.1." + b"9" * 4301
+
+    @classmethod
+    def _corrupt_bytes(cls, mode: str, cache_key: str) -> bytes:
+        if mode == "undecodable":
+            return b"\xff"
+        if mode == "key-only":
+            return f"{cache_key}\n".encode()
+        if mode == "non-version":
+            return f"{cache_key}\nClaude Code (no version)\n".encode()
+        if mode == "key-plus-undecodable-version":
+            # The key matches, so only the version line is damaged. Decoded
+            # leniently its intact prefix still parses — as 2.1.12, below the
+            # replacement threshold — which reads as a hit and never re-probes.
+            return f"{cache_key}\n".encode() + b"2.1.12\xff"
+        if mode == "key-plus-oversized-version":
+            return f"{cache_key}\n".encode() + cls.OVERSIZED_VERSION
+        raise ValueError(f"Unknown mode: {mode}")
+
+    @staticmethod
+    def _bash_payload() -> dict:
+        return {
+            "tool_name": "Bash",
+            "tool_response": _make_large_json_payload(),
+            "session_id": "test-session",
+            "tool_use_id": "toolu_test",
+        }
+
+    def test_corrupt_cache_is_a_miss_and_a_good_probe_rebuilds_it(self) -> None:
+        for mode in self.CORRUPT_CACHE_MODES:
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as directory:
+                    isolated_home = tempfile.mkdtemp(prefix="test_hook_home_")
+                    try:
+                        binary = _create_mock_tokenless(directory, "compress")
+                        claude = _create_mock_claude(directory, "2.1.210")
+                        key = _claude_cache_key(claude)
+                        cache = _write_version_cache(
+                            isolated_home, self._corrupt_bytes(mode, key))
+                        result = _run_hook(
+                            self._bash_payload(), "claude-code", binary, isolated_home)
+                        self.assertNotIn(
+                            "_subprocess_error", result,
+                            f"a corrupt cache must not fail the tool call: {result}")
+                        self.assertIn(
+                            "updatedToolOutput", result.get("hookSpecificOutput", {}),
+                            "the re-probed version must still replace the output")
+                        with open(os.path.join(directory, "request.json")) as captured:
+                            request = json.load(captured)
+                        self.assertTrue(
+                            request["capabilities"]["replace_output"],
+                            "the live probe must have run and answered")
+                        self.assertEqual(_spawn_log_lines(binary), ["compress"])
+                        self.assertEqual(
+                            _read_version_cache(cache), f"{key}\n2.1.210".encode(),
+                            "a probe that parses must rebuild the cache")
+                        self.assertEqual(
+                            stat.S_IMODE(os.stat(cache).st_mode), 0o600,
+                            "the rebuilt cache keeps the hardened mode")
+                    finally:
+                        shutil.rmtree(isolated_home, ignore_errors=True)
+
+    def test_valid_cache_hit_still_answers_without_a_probe(self) -> None:
+        for newline in self.CACHE_LINE_ENDINGS:
+            with self.subTest(newline=newline):
+                with tempfile.TemporaryDirectory() as directory:
+                    isolated_home = tempfile.mkdtemp(prefix="test_hook_home_")
+                    try:
+                        binary = _create_mock_tokenless(directory, "compress")
+                        # Unspawnable on purpose: only the cached answer can
+                        # enable replacement here, so a regression that drops
+                        # cache hits (or re-probes unconditionally) fails
+                        # instead of passing.
+                        claude = _create_broken_mock_claude(
+                            directory, "unspawnable")
+                        staged = (
+                            _claude_cache_key(claude).encode()
+                            + newline + b"2.1.210")
+                        cache = _write_version_cache(isolated_home, staged)
+                        result = _run_hook(
+                            self._bash_payload(), "claude-code", binary,
+                            isolated_home)
+                        self.assertNotIn("_subprocess_error", result,
+                                         f"Hook subprocess failed: {result}")
+                        self.assertIn(
+                            "updatedToolOutput",
+                            result.get("hookSpecificOutput", {}),
+                            "a valid cached version must keep replacement "
+                            f"enabled for a {newline!r} record")
+                        self.assertEqual(
+                            _read_version_cache(cache), staged,
+                            "a cache hit must not rewrite the cache")
+                    finally:
+                        shutil.rmtree(isolated_home, ignore_errors=True)
+
+    def test_corrupt_cache_with_a_failing_probe_fails_open(self) -> None:
+        for probe_mode in TestClaudeVersionProbeFailure.BROKEN_PROBE_MODES:
+            for cache_mode in self.CORRUPT_CACHE_MODES:
+                with self.subTest(probe=probe_mode, cache=cache_mode):
+                    with tempfile.TemporaryDirectory() as directory:
+                        isolated_home = tempfile.mkdtemp(prefix="test_hook_home_")
+                        try:
+                            binary = _create_mock_tokenless(directory, "compress-text")
+                            claude = _create_broken_mock_claude(directory, probe_mode)
+                            staged = self._corrupt_bytes(
+                                cache_mode, _claude_cache_key(claude))
+                            cache = _write_version_cache(isolated_home, staged)
+                            stderr: list = []
+                            result = _run_hook(
+                                {"tool_name": "Grep", "tool_response": {
+                                    "mode": "content",
+                                    "content": "file.rs:1:match\n" * 20,
+                                }},
+                                "claude-code", binary, isolated_home,
+                                stderr_sink=stderr,
+                            )
+                            self.assertNotIn(
+                                "_subprocess_error", result,
+                                f"a corrupt cache must not fail the tool call: {result}")
+                            self.assertEqual(
+                                result, {},
+                                "an undetectable claude version must fail open")
+                            with open(os.path.join(directory, "request.json")) as captured:
+                                request = json.load(captured)
+                            self.assertFalse(
+                                request["capabilities"]["replace_output"],
+                                "the re-probe answered nothing: capability stays off")
+                            self.assertIn(
+                                "version unknown", "".join(stderr),
+                                f"hook did not report the disabled gate: {stderr}")
+                            self.assertEqual(
+                                _read_version_cache(cache), staged,
+                                "a failed probe must not pin a verdict in the cache")
+                        finally:
+                            shutil.rmtree(isolated_home, ignore_errors=True)
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestVersionStringParsing(unittest.TestCase):
+    """`parse_version` answers a tuple or None — it never raises.
+
+    Its callers are hooks on the tool-call critical path with no error channel
+    of their own, and both inputs they hand it — the version cache and
+    `claude --version` stdout — are bytes a host can truncate or corrupt. A
+    numeric component long enough to trip Python 3.11+'s str→int conversion
+    limit used to raise `ValueError` out of the parser, killing the hook
+    instead of reporting "no version"; a component too long to be a version is
+    now just no version, on every interpreter.
+    """
+
+    ABSURD_COMPONENT = "9" * 5000
+
+    def test_version_strings_still_parse(self) -> None:
+        hook_utils = TestBinaryFallbackPaths._hook_utils()
+        for text, expected in (
+            ("2.1.121", (2, 1, 121)),
+            ("2.1.210", (2, 1, 210)),
+            ("Claude Code 2.1.210 (Claude Code)", (2, 1, 210)),
+            ("0.35.0", (0, 35, 0)),
+            ("1.2.3.4", (1, 2, 3)),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(hook_utils.parse_version(text), expected)
+
+    def test_unusable_version_strings_are_none_not_exceptions(self) -> None:
+        hook_utils = TestBinaryFallbackPaths._hook_utils()
+        absurd = self.ABSURD_COMPONENT
+        for text in (
+            "",
+            "no version here",
+            "2.1.",
+            f"2.1.{absurd}",
+            f"{absurd}.0.0",
+            f"2.{absurd}.0",
+        ):
+            with self.subTest(text=text[:24]):
+                self.assertIsNone(hook_utils.parse_version(text))
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -1123,7 +1633,7 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         with open(os.path.join(self.tmpdir, "request.json")) as captured:
             self.assertEqual(json.load(captured)["content"], diff)
 
-    def test_small_non_diff_and_stderr_keep_json_route(self) -> None:
+    def test_small_shell_streams_reach_core_without_domain_guessing(self) -> None:
         binary = _create_mock_tokenless(self.tmpdir, "passthrough")
         for stdout, stderr in [
             ("ordinary output\n" * 30, ""),
@@ -1140,7 +1650,7 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                 )
                 self.assertEqual(result, {})
                 with open(os.path.join(self.tmpdir, "request.json")) as captured:
-                    self.assertEqual(json.loads(json.load(captured)["content"]), envelope)
+                    self.assertEqual(json.load(captured)["content"], stdout or stderr)
 
     def test_largest_field_wins_and_the_other_stays_verbatim(self):
         stdout = "info: routine progress line\n" * 100
@@ -1180,9 +1690,9 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertIsInstance(updated, dict, "Qoder must retain the structured tool result")
         self.assertEqual(updated, self._bash_envelope(log[:40], ""))
 
-    def test_qoder_uses_text_slot_at_200_chars(self) -> None:
+    def test_qoder_uses_stdout_text_slot_even_below_compression_threshold(self) -> None:
         binary = _create_mock_tokenless(self.tmpdir, "no-savings")
-        for length in (199, 200):
+        for length in (0, 199, 200):
             with self.subTest(length=length):
                 stdout = "x" * length
                 envelope = self._bash_envelope(stdout, "")
@@ -1195,12 +1705,9 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                 self.assertEqual(result, {})
                 with open(os.path.join(self.tmpdir, "request.json")) as captured:
                     request = json.load(captured)
-                expected = stdout if length == 200 else json.dumps(
-                    envelope, separators=(",", ":"), ensure_ascii=False
-                )
-                self.assertEqual(request["content"], expected)
+                self.assertEqual(request["content"], stdout)
 
-    def test_qoder_stderr_rewrap_remains_visible_as_json_text(self) -> None:
+    def test_qoder_stderr_only_output_keeps_the_original_envelope(self) -> None:
         stderr = "error: build failed\n" * 30
         envelope = self._bash_envelope("", stderr)
         result = _run_hook(
@@ -1210,16 +1717,81 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             isolated_home=self.isolated_home,
         )
         with open(os.path.join(self.tmpdir, "request.json")) as captured:
-            self.assertEqual(json.load(captured)["content"], stderr)
-        updated = result["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertIsInstance(updated, str)
-        self.assertEqual(json.loads(updated), self._bash_envelope("", stderr[:40]))
+            self.assertEqual(json.load(captured)["content"], "")
+        self.assertEqual(result, {})
         self.assertEqual(_spawn_log_lines(self.mock_bin), ["compress"])
 
-    def test_qoder_keeps_unselected_stderr_when_both_streams_are_long(self) -> None:
+    def test_qoder_non_string_stdout_cannot_replace_the_envelope(self) -> None:
+        binary = _create_mock_tokenless(self.tmpdir, "compress")
+        for stdout in (
+            {}, {"stdout": None}, {"stdout": {"nested": "value"}},
+            {"stdout": ["value"]}, {"stdout": 0},
+        ):
+            for stderr in ("warning", "warning line\n" * 30):
+                with self.subTest(stdout=stdout, stderr_length=len(stderr)):
+                    envelope = {
+                        **stdout,
+                        "stderr": stderr,
+                        "exit_code": 0,
+                        "metadata": "trace data " * 100,
+                    }
+                    result = _run_hook(
+                        {"tool_name": "Bash", "tool_response": envelope},
+                        agent_id="qoder-cli",
+                        mock_tokenless_path=binary,
+                        isolated_home=self.isolated_home,
+                    )
+                    self.assertEqual(result, {})
+                    with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                        request = json.load(captured)
+                    self.assertFalse(request["capabilities"]["replace_output"])
+                    self.assertEqual(json.loads(request["content"]), envelope)
+
+    def test_qoder_non_string_stdout_keeps_error_diagnostics(self) -> None:
+        stderr = "bash: rg: command not found"
+        result = _run_hook(
+            {"tool_name": "Bash", "tool_response": {
+                "stdout": None, "stderr": stderr, "exit_code": 127,
+            }},
+            agent_id="qoder-cli",
+            mock_tokenless_path=self.mock_bin,
+            isolated_home=self.isolated_home,
+        )
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            request = json.load(captured)
+        self.assertFalse(request["capabilities"]["replace_output"])
+        self.assertFalse(request["capabilities"]["replace_with_text"])
+        self.assertNotIn("stderr", request)
+        self.assertNotIn("cwd", request)
+        self.assertNotIn("original_command", request)
+        self.assertEqual(request["content"], stderr)
+        specific = result["hookSpecificOutput"]
+        self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
+        self.assertNotIn("updatedToolOutput", specific)
+
+    def test_qoder_non_string_stdout_rejects_unexpected_applied_result(self) -> None:
+        binary = _create_mock_tokenless(self.tmpdir, "force-applied")
+        warnings = []
+        result = _run_hook(
+            {"tool_name": "Bash", "tool_response": {
+                "stdout": None, "stderr": "warning", "exit_code": 0,
+            }},
+            agent_id="qoder-cli",
+            mock_tokenless_path=binary,
+            isolated_home=self.isolated_home,
+            stderr_sink=warnings,
+        )
+        self.assertEqual(result, {})
+        self.assertIn("non-replaceable Qoder output", "".join(warnings))
+
+    def test_qoder_compresses_only_stdout_even_when_stderr_is_longer(self) -> None:
         stdout = "build step\n" * 30
-        stderr = "warning\n" * 25
-        envelope = self._bash_envelope(stdout, stderr)
+        stderr = "warning\n" * 100
+        envelope = {
+            **self._bash_envelope(stdout, stderr),
+            "exit_code": 0,
+            "metadata": {"duration_ms": 123, "tags": ["one", "two"]},
+        }
         result = _run_hook(
             {"tool_name": "Bash", "tool_response": envelope},
             agent_id="qoder-cli",
@@ -1229,24 +1801,711 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         with open(os.path.join(self.tmpdir, "request.json")) as captured:
             self.assertEqual(json.load(captured)["content"], stdout)
         updated = result["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertEqual(updated, self._bash_envelope(stdout[:40], stderr))
+        self.assertEqual(updated, {**envelope, "stdout": stdout[:40]})
         self.assertEqual(_spawn_log_lines(self.mock_bin), ["compress"])
 
-    def test_qwenwork_rewrapped_envelope_preserves_metadata(self):
+    def test_qwenwork_shell_envelope_allows_metadata_and_blocks_signal(self):
         log = "npm verbose progress line\n" * 150
-        result = _run_hook(
+        # Non-empty stderr compresses faithfully with explicit [stderr] preservation,
+        # and extra host metadata/telemetry keys (including qwencode's signal: null)
+        # do not disable replacement.
+        with_stderr = _run_hook(
             {
                 "tool_name": "Bash",
                 "tool_response": self._bash_envelope(log, "warning"),
                 "session_id": "s",
-                "tool_use_id": "t",
+                "tool_use_id": "t-stderr",
             },
             agent_id="qwenwork",
             mock_tokenless_path=self.mock_bin,
             isolated_home=self.isolated_home,
         )
-        updated = result["hookSpecificOutput"]["updatedToolOutput"]
-        self.assertEqual(updated, self._bash_envelope(log[:40], "warning"))
+        self.assertEqual(
+            with_stderr["hookSpecificOutput"]["updatedToolOutput"],
+            f"{log[:40]}\n[stderr]\nwarning",
+        )
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            captured_req = json.load(captured)
+            self.assertTrue(captured_req["capabilities"]["replace_output"])
+            self.assertNotIn("stderr", captured_req)
+            self.assertNotIn("cwd", captured_req)
+            self.assertNotIn("original_command", captured_req)
+
+        qwencode_meta = {
+            **self._bash_envelope(log, "warning"),
+            "kind": "completed",
+            "signal": None,
+            "telemetryExecutionId": "exec-12995",
+            "noOutputExpected": False,
+            "metadata": {"keep": True},
+        }
+        with_meta = _run_hook(
+            {
+                "tool_name": "Bash",
+                "tool_response": qwencode_meta,
+                "session_id": "s",
+                "tool_use_id": "t-meta",
+            },
+            agent_id="qwenwork",
+            mock_tokenless_path=self.mock_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertEqual(
+            with_meta["hookSpecificOutput"]["updatedToolOutput"],
+            f"{log[:40]}\n[stderr]\nwarning",
+        )
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            self.assertTrue(json.load(captured)["capabilities"]["replace_output"])
+
+        for bad_signal in ("SIGTERM", 9, "", 0):
+            with self.subTest(signal=bad_signal):
+                signaled = {**self._bash_envelope(log, ""), "signal": bad_signal}
+                result = _run_hook(
+                    {
+                        "tool_name": "Bash",
+                        "tool_response": signaled,
+                        "session_id": "s",
+                        "tool_use_id": "t-signal",
+                    },
+                    agent_id="qwenwork",
+                    mock_tokenless_path=self.mock_bin,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertEqual(result, {})
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    self.assertFalse(json.load(captured)["capabilities"]["replace_output"])
+
+        clean = _run_hook(
+            {
+                "tool_name": "Bash",
+                "tool_response": self._bash_envelope(log, ""),
+                "session_id": "s",
+                "tool_use_id": "t-clean",
+            },
+            agent_id="qwenwork",
+            mock_tokenless_path=self.mock_bin,
+            isolated_home=self.isolated_home,
+        )
+        self.assertEqual(clean["hookSpecificOutput"]["updatedToolOutput"], log[:40])
+
+    def test_qwenwork_bash_text_slot_boundary_and_delivered_savings(self):
+        adapters_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), os.pardir, "adapters", "tokenless")
+        )
+        hooks_dir = os.path.join(adapters_dir, "common", "hooks")
+        sys.path.insert(0, hooks_dir)
+        sys.path.insert(0, adapters_dir)
+        try:
+            import hook_dispatch
+
+            qwenwork = hook_dispatch.load_adapter("qwenwork")
+        finally:
+            sys.path.remove(adapters_dir)
+            sys.path.remove(hooks_dir)
+
+        def host_project(reply):
+            hso = reply.get("hookSpecificOutput")
+            if not isinstance(hso, dict) or "updatedToolOutput" not in hso:
+                return None
+            updated = hso["updatedToolOutput"]
+            if isinstance(updated, str):
+                return updated
+            return json.dumps(updated, separators=(",", ":"), ensure_ascii=False)
+
+        # Issue #10036 deterministic boundary: 237 original chars -> 236 candidate chars
+        # (60 -> 59 heuristic-v1 tokens) must deliver 236 chars of pure text, not 317.
+        original = json.dumps({"message": "x" * 222}, separators=(",", ":")) + "\n"
+        candidate = original[:-1]
+        data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "kind": "completed",
+                "stdout": original,
+                "stderr": "",
+                "exitCode": 0,
+                "interrupted": False,
+            },
+        }
+        tool_result = qwenwork.response(data)
+        reply = qwenwork.response_output(data, tool_result, candidate, "")
+        delivered = host_project(reply)
+        self.assertEqual(delivered, candidate)
+        self.assertEqual(len(delivered), 236)
+        self.assertNotIn("exitCode", delivered)
+
+        # 236 -> 235 ASCII chars saves 1 character but 0 heuristic-v1 tokens (59 -> 59):
+        # complete replacement has no token benefit and must preserve original output.
+        no_token_benefit_orig = json.dumps({"message": "x" * 221}, separators=(",", ":")) + "\n"
+        no_token_benefit_cand = no_token_benefit_orig[:-1]
+        data_no_benefit = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "kind": "completed",
+                "stdout": no_token_benefit_orig,
+                "stderr": "",
+                "exitCode": 0,
+                "interrupted": False,
+            },
+        }
+        res_no_benefit = qwenwork.response(data_no_benefit)
+        self.assertEqual(
+            qwenwork.response_output(data_no_benefit, res_no_benefit, no_token_benefit_cand, ""),
+            {},
+        )
+
+        # Sample 1 arithmetic from #10036: 853 chars / 281 tokens -> 797 chars / 267 tokens.
+        sample_orig = "汉" * 90 + "a" * 763
+        sample_cand = "汉" * 90 + "a" * 707
+        self.assertEqual((len(sample_orig), qwenwork._estimate_tokens(sample_orig)), (853, 281))
+        self.assertEqual((len(sample_cand), qwenwork._estimate_tokens(sample_cand)), (797, 267))
+        sample_data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "kind": "completed",
+                "stdout": sample_orig,
+                "stderr": "",
+                "exitCode": 0,
+                "interrupted": False,
+            },
+        }
+        sample_reply = qwenwork.response_output(
+            sample_data, qwenwork.response(sample_data), sample_cand, ""
+        )
+        self.assertEqual(host_project(sample_reply), sample_cand)
+
+        # If adapter-delivered additionalContext erases the candidate savings, keep original.
+        heavy_context = "[tokenless:env] " + "x" * 60
+        rejected_with_context = qwenwork.response_output(
+            sample_data, qwenwork.response(sample_data), sample_cand, heavy_context
+        )
+        self.assertNotIn("updatedToolOutput", rejected_with_context["hookSpecificOutput"])
+        self.assertEqual(
+            rejected_with_context["hookSpecificOutput"]["additionalContext"], heavy_context
+        )
+
+    def test_qwenwork_unfaithful_envelopes_and_errors_preserve_native_output(self):
+        long_out = "build output line\n" * 30
+        with tempfile.TemporaryDirectory() as force_dir:
+            force_applied = _create_mock_tokenless(force_dir, "force-applied")
+            for envelope, expected_part in (
+                (
+                    {"kind": "completed", "stdout": long_out, "stderr": "warn", "exitCode": 0},
+                    "[stderr]\nwarn",
+                ),
+                (
+                    {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 1},
+                    "[exit code: 1]",
+                ),
+                (
+                    {
+                        "kind": "completed",
+                        "stdout": long_out,
+                        "stderr": "",
+                        "exitCode": 0,
+                        "signal": None,
+                        "interrupted": None,
+                        "isImage": None,
+                        "isError": None,
+                        "telemetryExecutionId": "exec-1",
+                        "noOutputExpected": False,
+                    },
+                    "changed",
+                ),
+            ):
+                with self.subTest(faithful_envelope=envelope):
+                    result = _run_hook(
+                        {"tool_name": "Bash", "tool_response": envelope},
+                        agent_id="qwenwork",
+                        mock_tokenless_path=force_applied,
+                        isolated_home=self.isolated_home,
+                    )
+                    updated = result["hookSpecificOutput"]["updatedToolOutput"]
+                    self.assertIn(expected_part, updated)
+                    self.assertLess(len(updated), len(long_out) + len(expected_part))
+
+            for bad_envelope in (
+                {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": False},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": True},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": 0},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": "SIGTERM"},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": 9},
+                {"kind": "aborted", "stdout": long_out, "stderr": "", "exitCode": 0},
+                {"kind": "timeout", "stdout": long_out, "stderr": "", "exitCode": 0},
+                {"stdout": long_out, "stderr": "", "isImage": True},
+                {"stdout": long_out, "stderr": "", "isImage": 0},
+                {"stdout": long_out, "stderr": "", "error": "execution failed"},
+                {"stdout": long_out, "stderr": "", "isError": True},
+                {"stdout": long_out, "stderr": "", "isError": "false"},
+                {"stdout": None, "stderr": "", "exitCode": 0},
+                {
+                    "stdout": long_out,
+                    "stderr": "",
+                    "exitCode": 0,
+                    "content": [
+                        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+                    ],
+                },
+                {"content": [{"type": "text", "text": long_out}]},
+            ):
+                with self.subTest(envelope=list(bad_envelope.keys())):
+                    warnings = []
+                    result = _run_hook(
+                        {"tool_name": "Bash", "tool_response": bad_envelope},
+                        agent_id="qwenwork",
+                        mock_tokenless_path=force_applied,
+                        isolated_home=self.isolated_home,
+                        stderr_sink=warnings,
+                    )
+                    self.assertEqual(result, {})
+
+            # Multimodal blocks on Bash or MCP tools must pass through untouched.
+            multimodal = [
+                {"type": "text", "text": long_out},
+                {"type": "image", "data": "iVBORw0KGgo=" * 40, "mimeType": "image/png"},
+            ]
+            for tool in ("Bash", "mcp__browser__capture"):
+                with self.subTest(multimodal_tool=tool):
+                    self.assertEqual(
+                        _run_hook(
+                            {"tool_name": tool, "tool_response": multimodal},
+                            agent_id="qwenwork",
+                            mock_tokenless_path=force_applied,
+                            isolated_home=self.isolated_home,
+                            stderr_sink=[],
+                        ),
+                        {},
+                    )
+
+        # Structured MCP records with list/object business `type` fields must not crash
+        # multimodal block detection and must still compress as structured JSON.
+        compress_bin = _create_mock_tokenless(self.tmpdir, "compress")
+        for structured_mcp in (
+            [
+                {"type": ["string", "null"], "description": "schema field " * 25}
+                for _ in range(10)
+            ],
+            {
+                "content": [
+                    {"type": {"kind": "record"}, "description": "schema field " * 25}
+                    for _ in range(10)
+                ]
+            },
+        ):
+            with self.subTest(mcp_shape=type(structured_mcp).__name__):
+                mcp_res = _run_hook(
+                    {
+                        "tool_name": "mcp__schema__inspect",
+                        "tool_response": structured_mcp,
+                        "session_id": "s",
+                        "tool_use_id": "t-mcp-type",
+                    },
+                    agent_id="qwenwork",
+                    mock_tokenless_path=compress_bin,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertNotIn("_subprocess_error", mcp_res)
+                updated_mcp = mcp_res["hookSpecificOutput"]["updatedToolOutput"]
+                self.assertIsInstance(updated_mcp, type(structured_mcp))
+
+        # Failed native Bash commands keep their native output while emitting diagnostics.
+        failed = _run_hook(
+            {
+                "tool_name": "Bash",
+                "tool_response": {
+                    "kind": "completed",
+                    "stdout": "",
+                    "stderr": "bash: rg: command not found\n",
+                    "exitCode": 127,
+                    "interrupted": False,
+                },
+            },
+            agent_id="qwenwork",
+            mock_tokenless_path=compress_bin,
+            isolated_home=self.isolated_home,
+        )
+        specific = failed["hookSpecificOutput"]
+        self.assertIn("ENV_DEPENDENCY_MISSING", specific["additionalContext"])
+        self.assertNotIn("updatedToolOutput", specific)
+
+    def test_error_stream_applied_forwards_exit_code_without_unread_fields(self) -> None:
+        error_applied = _create_mock_tokenless(self.tmpdir, "error-applied")
+        long_out = "Compiling dep v0.1.0\n" * 40
+        stderr = "bash: rg: command not found"
+        for agent_id in ("claude-code", "qoder-cli", "cosh-ng"):
+            with self.subTest(agent_id=agent_id):
+                shell = {"stdout": long_out, "stderr": stderr, "exit_code": 1}
+                response = (
+                    {"llmContent": json.dumps(shell), "returnDisplay": "err"}
+                    if agent_id == "cosh-ng"
+                    else shell
+                )
+                result = _run_hook(
+                    {
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "cargo test"},
+                        "tool_response": response,
+                        "cwd": "/repo/app",
+                    },
+                    agent_id=agent_id,
+                    mock_tokenless_path=error_applied,
+                    isolated_home=self.isolated_home,
+                )
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    request = json.load(captured)
+                self.assertEqual(request["status"], "error")
+                self.assertEqual(request["exit_code"], 1)
+                self.assertNotIn("stderr", request)
+                self.assertNotIn("cwd", request)
+                self.assertNotIn("original_command", request)
+                self.assertTrue(request["capabilities"]["replace_output"])
+                self.assertEqual(request["capabilities"]["recovery"], {"kind": "shell"})
+                specific = result["hookSpecificOutput"]
+                self.assertNotIn("additionalContext", specific)
+                if agent_id == "cosh-ng":
+                    replaced = json.loads(specific["updatedToolResponse"])
+                else:
+                    replaced = specific["updatedToolOutput"]
+                self.assertEqual(replaced, {**shell, "stdout": long_out[:40]})
+
+    def test_qwenwork_error_composition_and_net_benefit(self) -> None:
+        error_applied = _create_mock_tokenless(self.tmpdir, "error-applied")
+        long_out = "x" * 240
+        stderr = "bash: rg: command not found"
+        # Shrunk composition (40 + len("[stderr]\n...") + len("\n[exit code: 2]")) < original (240 + ...)
+        # keeps composed replacement without additionalContext.
+        res = _run_hook(
+            {
+                "tool_name": "Bash",
+                "tool_response": {
+                    "kind": "completed",
+                    "stdout": long_out,
+                    "stderr": stderr,
+                    "exitCode": 2,
+                },
+            },
+            agent_id="qwenwork",
+            mock_tokenless_path=error_applied,
+            isolated_home=self.isolated_home,
+        )
+        specific = res["hookSpecificOutput"]
+        self.assertEqual(
+            specific["updatedToolOutput"],
+            f"{long_out[:40]}\n[stderr]\n{stderr}\n[exit code: 2]",
+        )
+        self.assertNotIn("additionalContext", specific)
+
+        # When replacement offers no net character/token reduction, pass through unchanged.
+        borderline = "x" * 205
+        adapters_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), os.pardir, "adapters", "tokenless")
+        )
+        hooks_dir = os.path.join(adapters_dir, "common", "hooks")
+        sys.path.insert(0, hooks_dir)
+        sys.path.insert(0, adapters_dir)
+        try:
+            import hook_dispatch
+
+            qwenwork = hook_dispatch.load_adapter("qwenwork")
+        finally:
+            sys.path.remove(adapters_dir)
+            sys.path.remove(hooks_dir)
+
+        data = {
+            "tool_name": "Bash",
+            "tool_response": {
+                "kind": "completed",
+                "stdout": borderline,
+                "stderr": stderr,
+                "exitCode": 2,
+            },
+        }
+        tr = qwenwork.response(data)
+        self.assertEqual(
+            qwenwork.response_output(data, tr, "x" * 205, ""),
+            {},
+        )
+
+    def test_text_slot_and_non_envelope_json_errors_stay_replaceable(self) -> None:
+        adapters_dir = os.path.normpath(
+            os.path.join(os.path.dirname(__file__), os.pardir, "adapters", "tokenless")
+        )
+        hooks_dir = os.path.join(adapters_dir, "common", "hooks")
+        sys.path.insert(0, hooks_dir)
+        sys.path.insert(0, adapters_dir)
+        try:
+            import hook_dispatch
+            from result_utils import post_tool_payload_fields
+
+            opencode = hook_dispatch.load_adapter("opencode")
+            claude = hook_dispatch.load_adapter("claude-code")
+        finally:
+            sys.path.remove(adapters_dir)
+            sys.path.remove(hooks_dir)
+
+        json_payload = json.dumps(
+            {
+                "stdout": "command data",
+                "exit_code": 0,
+                "records": [{"id": i, "status": "failed"} for i in range(25)],
+            },
+            indent=2,
+        )
+        oc_data = {
+            "tool_name": "bash",
+            "tool_response": json_payload,
+            "exit_code": 1,
+            "is_error": True,
+        }
+        oc_result = opencode.response(oc_data)
+        self.assertTrue(oc_result.text_slot)
+        self.assertEqual(oc_result.status, "error")
+        content, exit_code, replace_output = post_tool_payload_fields(
+            oc_result, oc_data
+        )
+        self.assertEqual(content, json_payload)
+        self.assertEqual(exit_code, 1)
+        self.assertTrue(replace_output)
+
+        non_env_json = json.dumps(
+            {"records": [{"id": i, "status": "failed"} for i in range(25)]}, indent=2
+        )
+        cc_data = {
+            "tool_name": "Bash",
+            "tool_response": non_env_json,
+            "exit_code": 1,
+            "is_error": True,
+        }
+        with mock.patch.object(claude, "_claude_supports_replacement", return_value=True):
+            cc_result = claude.response(cc_data)
+        content, exit_code, replace_output = post_tool_payload_fields(
+            cc_result, cc_data
+        )
+        self.assertEqual(content, non_env_json)
+        self.assertEqual(exit_code, 1)
+        self.assertTrue(replace_output)
+
+        serialized_env = json.dumps(
+            {"stdout": "", "stderr": "command failed", "exit_code": 1}
+        )
+        env_data = {"tool_name": "Bash", "tool_response": serialized_env}
+        with mock.patch.object(claude, "_claude_supports_replacement", return_value=True):
+            env_result = claude.response(env_data)
+        content, exit_code, replace_output = post_tool_payload_fields(
+            env_result, env_data
+        )
+        self.assertEqual(content, "command failed")
+        self.assertEqual(exit_code, 1)
+        self.assertFalse(replace_output)
+
+
+@unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
+class TestQwenWorkExitCode(unittest.TestCase):
+    def setUp(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        with mock.patch.object(sys, "path", [adapters, hooks, *sys.path]):
+            import hook_dispatch
+            from result_utils import post_tool_payload_fields
+
+            self.adapter = hook_dispatch.load_adapter("qwenwork")
+            self.payload_fields = post_tool_payload_fields
+
+    def test_data_exit_code_for_shell_response_shapes(self) -> None:
+        for key in ("exit_code", "exitCode", "returncode", "return_code"):
+            for raw in ("plain stdout", {"stdout": "ok"}, '{"stdout":"ok"}', ["output"]):
+                for code, expected, status in (
+                    (7, 7, "error"),
+                    (0, 0, "success"),
+                    (True, None, "success"),
+                    (False, None, "success"),
+                ):
+                    with self.subTest(key=key, raw=raw, code=repr(code)):
+                        data = {"tool_name": "Shell", "tool_response": raw, key: code}
+                        result = self.adapter.response(data)
+                        self.assertEqual((result.exit_code, result.status), (expected, status))
+                        self.assertEqual(self.payload_fields(result, data)[1], expected)
+
+    def test_envelope_exit_code_precedence_across_encodings(self) -> None:
+        for envelope, expected, status in (
+            ({"stdout": "ok", "exit_code": 0}, 0, "success"),
+            ({"stderr": "err", "returncode": 3}, 3, "error"),
+            ({"process": {"return_code": 4}}, 4, "error"),
+            ({"exitCode": 5, "exit_code": 0}, 0, "error"),
+            ({"exitCode": True, "return_code": 0}, 0, "error"),
+            ({"error": "failed", "exit_code": 0}, 0, "error"),
+        ):
+            with self.subTest(kind="dict", envelope=envelope):
+                data = {"tool_name": "Shell", "tool_response": envelope, "returncode": 7}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (expected, status))
+                self.assertEqual(self.payload_fields(result, data)[1], expected)
+            encoded = json.dumps(envelope)
+            for raw in (encoded, json.dumps(encoded)):
+                with self.subTest(kind="encoded_without_data_code", raw=raw):
+                    data = {"tool_name": "Shell", "tool_response": raw}
+                    result = self.adapter.response(data)
+                    self.assertEqual((result.exit_code, result.status), (expected, status))
+                    self.assertEqual(self.payload_fields(result, data)[1], expected)
+
+    def test_host_data_exit_code_beats_json_stdout_text(self) -> None:
+        data = {
+            "tool_name": "Shell",
+            "tool_response": json.dumps({"returncode": 0}),
+            "returncode": 7,
+        }
+        result = self.adapter.response(data)
+        self.assertEqual((result.exit_code, result.status), (7, "error"))
+        self.assertEqual(self.payload_fields(result, data)[1], 7)
+
+    def test_non_string_sibling_stream_preserves_native_output(self) -> None:
+        data = {
+            "tool_name": "Shell",
+            "tool_response": {
+                "stdout": "x" * 300,
+                "stderr": {"message": "failed"},
+                "returncode": 7,
+            },
+        }
+        result = self.adapter.response(data)
+        self.assertEqual((result.exit_code, result.status), (7, "error"))
+        self.assertIsNone(result.field)
+        self.assertFalse(result.replace_output)
+
+    def test_string_envelope_exit_codes_keep_error_status(self) -> None:
+        for key in ("exit_code", "exitCode"):
+            with self.subTest(key=key):
+                data = {"tool_name": "Shell", "tool_response": {"stdout": "ok", key: "7"}}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (None, "error"))
+
+    def test_status_precedence_and_non_shell_isolation(self) -> None:
+        for status, expected in (
+            ("interrupted", "interrupted"),
+            ("denied", "denied"),
+            ("ERROR", "error"),
+            ("INTERRUPTED", "interrupted"),
+        ):
+            with self.subTest(status=status):
+                data = {
+                    "tool_name": "Shell",
+                    "tool_response": {"stdout": "x" * 300},
+                    "returncode": 7,
+                    "status": status,
+                }
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (7, expected))
+                self.assertEqual(result.replace_output, expected == "error")
+        for tool in ("Read", "mcp_call"):
+            with self.subTest(tool=tool):
+                result = self.adapter.response(
+                    {"tool_name": tool, "tool_response": "plain text", "returncode": 7}
+                )
+                self.assertEqual((result.exit_code, result.status), (None, "success"))
+
+    def test_shell_slot_preserves_exit_code_aliases(self) -> None:
+        stdout = "x" * 300
+        for key in ("exit_code", "exitCode", "returncode", "return_code"):
+            for code, status, composed in (
+                (0, "success", "short"),
+                (7, "error", "short\n[exit code: 7]"),
+                (-9, "error", "short\n[exit code: -9]"),
+            ):
+                with self.subTest(key=key, code=code):
+                    envelope = {"stdout": stdout, key: code}
+                    data = {"tool_name": "Shell", "tool_response": envelope}
+                    result = self.adapter.response(data)
+                    self.assertEqual(result.field, ("stdout", stdout))
+                    self.assertEqual((result.exit_code, result.status), (code, status))
+                    self.assertEqual(self.payload_fields(result, data), (stdout, code, True))
+                    reply = self.adapter.response_output(data, result, "short", "")
+                    self.assertEqual(reply["hookSpecificOutput"]["updatedToolOutput"], composed)
+            for invalid in (True, False, "7"):
+                with self.subTest(key=key, invalid=invalid):
+                    envelope = {"stdout": stdout, key: invalid}
+                    self.assertIsNone(self.adapter._replaceable_shell_slot(envelope, "success"))
+
+    def test_data_exit_code_is_composed_for_stdout_slot(self) -> None:
+        stdout = "x" * 300
+        for code in (7, -9):
+            with self.subTest(code=code):
+                data = {"tool_name": "Shell", "tool_response": {"stdout": stdout}, "returncode": code}
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", code))
+                self.assertEqual(result.field, ("stdout", stdout))
+                self.assertEqual(self.payload_fields(result, data), (stdout, code, True))
+                reply = self.adapter.response_output(data, result, "short", "")
+                self.assertEqual(
+                    reply["hookSpecificOutput"]["updatedToolOutput"], f"short\n[exit code: {code}]"
+                )
+
+    def test_stderr_slot_preserves_sibling_stdout_and_exit_code(self) -> None:
+        stderr = "e" * 300
+        for key in ("returncode", "return_code"):
+            with self.subTest(key=key):
+                data = {
+                    "tool_name": "Shell",
+                    "tool_response": {"stdout": "ok", "stderr": stderr, key: 7},
+                }
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", 7))
+                self.assertEqual(result.field, ("stderr", stderr))
+                self.assertEqual(self.payload_fields(result, data), (stderr, 7, True))
+                reply = self.adapter.response_output(data, result, "short", "")
+                self.assertEqual(
+                    reply["hookSpecificOutput"]["updatedToolOutput"], "[stdout]\nok\nshort\n[exit code: 7]"
+                )
+
+    def test_short_diff_can_be_replaced_on_error(self) -> None:
+        diff = "diff --git a/file b/file\n-old\n+new\n"
+        data = {"tool_name": "Shell", "tool_response": {"stdout": diff, "returncode": 1}}
+        result = self.adapter.response(data)
+        self.assertEqual((result.status, result.exit_code), ("error", 1))
+        self.assertEqual(result.field, ("stdout", diff))
+        self.assertEqual(self.payload_fields(result, data), (diff, 1, True))
+        reply = self.adapter.response_output(data, result, "short", "")
+        self.assertEqual(reply["hookSpecificOutput"]["updatedToolOutput"], "short\n[exit code: 1]")
+
+    def test_nested_process_exit_code_preserves_native_output(self) -> None:
+        data = {"tool_name": "Shell", "tool_response": {"process": {"returncode": 7}}}
+        result = self.adapter.response(data)
+        self.assertEqual((result.status, result.exit_code), ("error", 7))
+        self.assertIsNone(result.field)
+        self.assertFalse(result.replace_output)
+        self.assertEqual(self.payload_fields(result, data)[1:], (7, False))
+
+    def test_workspace_shell_exit_code_survives_prepare_input(self) -> None:
+        cwd = os.path.dirname(os.path.abspath(__file__))
+        for tool in (
+            "mcp__workspace__bash",
+            "mcp__qw-builtin__mcp_workspace_bash",
+            "mcp__qw-builtin__mcp__workspace__bash",
+        ):
+            with self.subTest(tool=tool), mock.patch.dict(
+                os.environ, {"QODER_PLUGIN_ROOT": "", "TOKENLESS_DATA_DIR": cwd}
+            ), mock.patch.multiple(
+                self.adapter, _QWENWORK_RECOVERY=None, _QWENWORK_SHELL_RECOVERY=False
+            ), mock.patch.object(self.adapter.hook_utils, "_OPTIMIZATION_STATE_DIR"):
+                data = self.adapter.prepare_input(
+                    {
+                        "cwd": cwd,
+                        "tool_name": tool,
+                        "tool_response": [{"type": "text", "text": "ok"}],
+                        "returncode": 7,
+                    }
+                )
+                self.assertEqual((data["tool_name"], data["tool_response"]), ("Bash", "ok"))
+                result = self.adapter.response(data)
+                self.assertEqual((result.status, result.exit_code), ("error", 7))
+                self.assertEqual(self.payload_fields(result, data), ("ok", 7, True))
+
+    def test_conflicting_shell_metadata_preserves_native_output(self) -> None:
+        for other, replaceable in ((0, True), (7, False), (False, False)):
+            with self.subTest(other=repr(other)):
+                envelope = {"stdout": "x" * 300, "returncode": other, "exit_code": 0}
+                data = {"tool_name": "Shell", "tool_response": envelope}
+                result = self.adapter.response(data)
+                self.assertEqual((result.exit_code, result.status), (0, "success"))
+                self.assertEqual(self.payload_fields(result, data)[1:], (0, replaceable))
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -1375,26 +2634,31 @@ class TestPassthrough(unittest.TestCase):
     def test_version_skewed_response_fails_open(self):
         """A response declaring a protocol version this adapter does not
         speak must never replace model-visible output."""
-        mock_dir = tempfile.mkdtemp(dir=self.tmpdir)
-        mock_bin = _create_mock_tokenless(mock_dir, "wrong-protocol-version")
-        _create_mock_claude(mock_dir)
-
-        result = _run_hook(
-            {
-                "tool_name": "Bash",
-                "tool_response": _make_large_json_payload(),
-                "session_id": "s",
-                "tool_use_id": "t",
-            },
-            agent_id="claude-code",
-            mock_tokenless_path=mock_bin,
-            isolated_home=self.isolated_home,
-        )
-
-        self.assertNotIn("_subprocess_error", result,
-                         f"Hook subprocess failed: {result}")
-        self.assertEqual(result, {},
-                         "Version-skewed responses must fail open")
+        for behavior in (
+            "wrong-protocol-version", "future-protocol-version"
+        ):
+            with self.subTest(behavior=behavior):
+                mock_dir = tempfile.mkdtemp(dir=self.tmpdir)
+                mock_bin = _create_mock_tokenless(mock_dir, behavior)
+                _create_mock_claude(mock_dir)
+                payload = _make_large_json_payload()
+                snapshot = json.loads(json.dumps(payload))
+                result = _run_hook(
+                    {
+                        "tool_name": "Bash",
+                        "tool_response": payload,
+                        "session_id": "s",
+                        "tool_use_id": "t",
+                    },
+                    agent_id="claude-code",
+                    mock_tokenless_path=mock_bin,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertNotIn("_subprocess_error", result,
+                                 f"Hook subprocess failed: {result}")
+                self.assertEqual(result, {}, "Version skew must not replace host output")
+                self.assertEqual(payload, snapshot)
+                self.assertEqual(_spawn_log_lines(mock_bin), ["compress"])
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -1517,15 +2781,16 @@ class TestNonReplacementAdapters(unittest.TestCase):
                          "Hosts without true replacement remain passthrough")
         self.assertEqual(_spawn_log_lines(self.mock_bin), ["compress"])
 
-    def test_qwencode_still_receives_env_attribution(self):
-        """Environment attribution is genuinely additive and stays."""
+    def test_qwencode_non_replaceable_error_passes_through_without_unread_fields(self):
+        """Non-replaceable hosts do not inject replacement output or forward unread fields."""
         result = _run_hook(
             {
                 "tool_name": "Bash",
-                "tool_response": {"stdout": "", "stderr": "bash: rg: command not found",
+                "tool_response": {"stdout": "", "stderr": "error: build aborted",
                                   "exit_code": 127},
                 "session_id": "s",
                 "tool_use_id": "t",
+                "cwd": "/repo/app",
             },
             agent_id="qwencode",
             mock_tokenless_path=self.mock_bin,
@@ -1534,23 +2799,32 @@ class TestNonReplacementAdapters(unittest.TestCase):
 
         self.assertNotIn("_subprocess_error", result,
                          f"Hook subprocess failed: {result}")
-        hso = result.get("hookSpecificOutput", {})
-        self.assertIn("[tokenless:env]", hso.get("additionalContext", ""))
-        self.assertNotIn("updatedToolOutput", hso)
+        self.assertEqual(result, {})
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            req = json.load(captured)
+        self.assertEqual(req["status"], "error")
+        self.assertEqual(req["exit_code"], 127)
+        self.assertFalse(req["capabilities"]["replace_output"])
+        self.assertFalse(req["capabilities"]["replace_with_text"])
+        self.assertNotIn("stderr", req)
+        self.assertNotIn("cwd", req)
+        self.assertNotIn("original_command", req)
 
-    def test_shell_diagnostic_uses_short_stderr_not_large_stdout(self):
+    def test_error_stream_omits_stderr_and_cwd_even_with_large_stdout(self):
+        large_stdout = "routine output\n" * 1_000
         result = _run_hook(
             {
                 "tool_name": "Bash",
                 "tool_response": {
-                    "stdout": "routine output\n" * 1_000,
+                    "stdout": large_stdout,
                     "stderr": "bash: rg: command not found",
                     "exit_code": 127,
                 },
                 "session_id": "s",
                 "tool_use_id": "t",
+                "cwd": "/repo/app",
             },
-            agent_id="qwencode",
+            agent_id="qoder-cli",
             mock_tokenless_path=self.mock_bin,
             isolated_home=self.isolated_home,
         )
@@ -1558,8 +2832,15 @@ class TestNonReplacementAdapters(unittest.TestCase):
         self.assertNotIn("_subprocess_error", result,
                          f"Hook subprocess failed: {result}")
         hso = result.get("hookSpecificOutput", {})
-        self.assertIn("ENV_DEPENDENCY_MISSING", hso.get("additionalContext", ""))
+        self.assertNotIn("additionalContext", hso)
         self.assertNotIn("updatedToolOutput", hso)
+        with open(os.path.join(self.tmpdir, "request.json")) as captured:
+            req = json.load(captured)
+        self.assertEqual(req["content"], large_stdout)
+        self.assertEqual(req["exit_code"], 127)
+        self.assertNotIn("stderr", req)
+        self.assertNotIn("cwd", req)
+        self.assertNotIn("original_command", req)
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")

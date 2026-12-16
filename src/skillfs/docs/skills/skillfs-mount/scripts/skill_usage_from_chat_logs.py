@@ -14,6 +14,7 @@ default is ~/.copilot-shell, matching cosh's out-of-the-box location.
 
 import argparse
 import glob
+import heapq
 import json
 import os
 import sys
@@ -23,19 +24,22 @@ from pathlib import Path
 
 def iter_chat_files(logs_dir: Path):
     pattern = os.path.join(glob.escape(str(logs_dir)), "projects", "*", "chats", "*.jsonl")
-    return glob.glob(pattern)
+    return [path for path in glob.glob(pattern) if Path(path).is_file()]
 
 
 def parse_function_calls(file_path):
     """Yield (tool_name, skill_name_or_None, timestamp) from a chat log."""
-    with open(file_path, "r", encoding="utf-8") as f:
+    # Decode each physical line separately so corrupt bytes cannot abort the file.
+    with open(file_path, "rb") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
             try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
+                obj = json.loads(line.decode("utf-8").strip())
+            except (ValueError, RecursionError):
+                # ValueError covers invalid UTF-8, JSON syntax and oversized
+                # integers. Excessive nesting can raise RecursionError.
                 continue
 
             # A non-object line (array/scalar) has no message/parts; skip it
@@ -71,6 +75,11 @@ def parse_function_calls(file_path):
                 yield tool_name, skill_name, ts
 
 
+def top_counts(counts: Counter, limit: int) -> list:
+    """Break ties before the cutoff so glob order cannot decide which names appear."""
+    return heapq.nsmallest(max(0, limit), counts.items(), key=lambda x: (-x[1], x[0]))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Count skill invocations across copilot-shell-format chat logs."
@@ -85,13 +94,13 @@ def main():
     parser.add_argument(
         "--all-tools",
         action="store_true",
-        help="Print every tool call, not only skill invocations",
+        help="Also show a separate top N list of tool call counts",
     )
     parser.add_argument(
         "--top",
         type=int,
         default=50,
-        help="Show only the top N entries (default: 50)",
+        help="Show the top N entries per list, breaking ties by name (default: 50)",
     )
     args = parser.parse_args()
 
@@ -118,7 +127,7 @@ def main():
 
     if args.all_tools:
         print("=== All Tool Call Statistics ===")
-        for name, count in tool_counter.most_common(args.top):
+        for name, count in top_counts(tool_counter, args.top):
             print(f"  {name}: {count}")
         print()
 
@@ -126,7 +135,7 @@ def main():
     if not skill_counter:
         print("  (no skill invocations found)")
     else:
-        for name, count in skill_counter.most_common(args.top):
+        for name, count in top_counts(skill_counter, args.top):
             print(f"  {name}: {count}")
 
     print(f"\nTotal skill invocations: {sum(skill_counter.values())}")

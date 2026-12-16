@@ -67,6 +67,18 @@ const SKILL_FUNCTION_NAMES: &[&str] = &["skill", "skill_view"];
 /// For other agents: parses `system_instructions` JSON (Vec<InputMessage>)
 /// and applies regex to extract skill names from the XML block.
 pub fn extract_skill_downloads(event: &TraceEventDetail) -> Vec<SkillDownloadRecord> {
+    extract_skill_downloads_with_dirs(
+        event,
+        &std::cell::OnceCell::new(),
+        &std::cell::OnceCell::new(),
+    )
+}
+
+pub(super) fn extract_skill_downloads_with_dirs(
+    event: &TraceEventDetail,
+    system_skills: &std::cell::OnceCell<Vec<String>>,
+    qwen_skills: &std::cell::OnceCell<Vec<String>>,
+) -> Vec<SkillDownloadRecord> {
     // conversation_id groups every LLM call of one user query (the task
     // these session records are documented over); trace_id is the per-call
     // response id and only remains as a fallback.
@@ -96,9 +108,9 @@ pub fn extract_skill_downloads(event: &TraceEventDetail) -> Vec<SkillDownloadRec
             .unwrap_or(false);
 
     let skill_names = if is_cosh {
-        scan_system_skills_dir()
+        system_skills.get_or_init(scan_system_skills_dir).clone()
     } else if is_qwencode {
-        scan_qwen_user_skills_dirs()
+        qwen_skills.get_or_init(scan_qwen_user_skills_dirs).clone()
     } else {
         let system_text = extract_system_text(event);
         if system_text.is_empty() {
@@ -288,7 +300,7 @@ fn extract_system_text(event: &TraceEventDetail) -> String {
 /// is considered an installed skill; its directory name is the skill name.
 /// Sub-directories within those (i.e. category folders like `ai/`, `devops/`)
 /// are also scanned one level deep to match the os-skills layout.
-fn scan_system_skills_dir() -> Vec<String> {
+pub(super) fn scan_system_skills_dir() -> Vec<String> {
     scan_skills_dir_recursive(std::path::Path::new(SYSTEM_SKILLS_DIR), 2)
 }
 
@@ -335,7 +347,7 @@ fn scan_skills_dir_recursive(dir: &std::path::Path, depth: u32) -> Vec<String> {
 /// `/root/.qwen/skills/<name>/SKILL.md` or
 /// `/home/<user>/.qwenpaw/skill_pool/<name>/SKILL.md`. AgentSight runs as root
 /// and can read all user homes.
-fn scan_qwen_user_skills_dirs() -> Vec<String> {
+pub(super) fn scan_qwen_user_skills_dirs() -> Vec<String> {
     scan_qwen_user_skills_dirs_in(QWEN_HOME_ROOTS)
 }
 
@@ -449,24 +461,30 @@ fn extract_file_path(args: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn is_skill_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 /// Extract skill name from Skill tool_call arguments.
 /// Supports:
 /// - Cosh: {"skill": "pdf"} or {"skill": "ms-office-suite:pdf"}
 /// - Hermes: {"name": "test-driven-development"}
 fn extract_skill_name_from_args(args: &serde_json::Value) -> Option<String> {
     if let Some(obj) = args.as_object() {
-        // Cosh format: {"skill": "skill-name"}
-        if let Some(name) = obj.get("skill").and_then(|v| v.as_str()) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-        // Hermes format: {"name": "skill-name"}
-        if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        for key in ["skill", "name"] {
+            if let Some(name) = obj.get(key).and_then(|v| v.as_str()).map(str::trim)
+                && !name.is_empty()
+            {
+                if let Some((prefix, leaf)) = name.split_once(':') {
+                    let prefix = prefix.trim();
+                    let leaf = leaf.trim();
+                    if prefix.len() >= 2 && is_skill_token(prefix) && is_skill_token(leaf) {
+                        return Some(leaf.to_owned());
+                    }
+                }
+                return Some(name.to_owned());
             }
         }
     }
@@ -500,6 +518,32 @@ fn extract_skill_name_from_path(path: &str) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn skill_arguments_normalize_namespaces_and_preserve_paths() {
+        for (input, expected) in [
+            ("ms-office-suite:pdf", "pdf"),
+            (" suite: pdf ", "pdf"),
+            ("C:pdf", "C:pdf"),
+            ("mailto:user@example.com", "mailto:user@example.com"),
+            ("urn:foo:bar", "urn:foo:bar"),
+            (r"C:\work:pdf", r"C:\work:pdf"),
+            ("https://site/item:pdf", "https://site/item:pdf"),
+            ("/path:name", "/path:name"),
+            ("a:", "a:"),
+            (":pdf", ":pdf"),
+        ] {
+            assert_eq!(
+                extract_skill_name_from_args(&serde_json::json!({"skill":input})).as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            extract_skill_name_from_args(&serde_json::json!({"skill":"   ","name":"pdf"}))
+                .as_deref(),
+            Some("pdf")
+        );
+    }
 
     #[test]
     fn test_parse_available_skills_basic() {

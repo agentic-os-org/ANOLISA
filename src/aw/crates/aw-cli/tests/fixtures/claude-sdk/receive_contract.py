@@ -1,12 +1,14 @@
 """Deterministic iterator ownership tests without a native CLI or installed SDK."""
 
 import asyncio
+import os
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, str(Path(sys.argv.pop(1))))
 
@@ -100,11 +102,12 @@ sys.modules["aw_claude"] = SimpleNamespace(
 )
 sys.modules["anyio"] = SimpleNamespace()
 sys.modules["aw_scope"] = SimpleNamespace(Scope=object)
-sys.modules["aw_model"] = SimpleNamespace(ModelRelay=object)
+sys.modules["aw_model"] = SimpleNamespace(ModelRelay=object, model_endpoint=None)
 
 from aw_invocations import dispatch
 from aw_transport import ManagedTransport
 from aw_resident import ManagedClient
+import aw_resident
 
 
 class Contracts(unittest.IsolatedAsyncioTestCase):
@@ -114,7 +117,7 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
             mcp_servers=set(),
             failure_reply=lambda *args: self.stops.append("failure"),
             request_stop=lambda: self.stops.append("stop"),
-            invocations=SimpleNamespace(reserve=lambda *args: "ticket"),
+            invocations=SimpleNamespace(direct=False, reserve=lambda *args: "ticket"),
         )
         self.transport = ManagedTransport(Options(), self.bridge)
         self.readers = []
@@ -137,6 +140,32 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
         reader = self.transport.read_messages()
         self.readers.append(reader)
         return reader
+
+    async def test_prompt_hook_identity_does_not_claim_a_tool_invocation(self):
+        from aw_invocations import Invocations
+
+        self.bridge.scope = SimpleNamespace(check=lambda: None, invocation_limit=256)
+        self.bridge.failure = None
+        ledger = self.bridge.invocations = Invocations(self.bridge)
+        ledger.begin()
+        prompt = {"type": "control_request", "request_id": "prompt-request", "request": {
+            "subtype": "hook_callback", "callback_id": "prompt-hook",
+            "tool_use_id": "native-input-id", "input": {"hook_event_name": "UserPromptSubmit"},
+        }}
+        tool = {"type": "control_request", "request_id": "tool-request", "request": {
+            "subtype": "hook_callback", "callback_id": "tool-hook",
+            "tool_use_id": "unissued-tool-id", "input": {"hook_event_name": "PreToolUse"},
+        }}
+        self.transport.delegate.messages = [prompt, tool, {"type": "result"}]
+        reader = self.reader()
+        self.assertEqual(await anext(reader), prompt)
+        async with ledger.callback() as ticket:
+            self.assertIsNone(ticket.call_id)
+        self.assertEqual(self.stops, [])
+        self.assertFalse(ledger.pending or ledger.active)
+        self.assertEqual(await anext(reader), {"type": "result"})
+        self.assertEqual(self.stops, ["failure", "stop"])
+        await self.transport.close()
 
     async def test_closed_transport_rejects_reconnect_before_native_launch(self):
         await self.transport.connect()
@@ -312,6 +341,7 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
                     client._aw_check = lambda: None
                     client._aw_state = "connected"
                     client._aw_receiving = False
+                    client._aw_input_task = None
                     client._aw_task_started = True
                     client._aw_query_finished = False
                     client.sdk_messages = [ResultMessage()]
@@ -330,6 +360,50 @@ class Contracts(unittest.IsolatedAsyncioTestCase):
                             self.assertIsInstance(await anext(messages), ResultMessage)
                     self.assertTrue(client.sdk_closed)
                     self.assertFalse(client._aw_receiving)
+
+
+class NativeReadiness(unittest.IsolatedAsyncioTestCase):
+    async def test_unsupported_python_is_rejected_before_ready(self):
+        with patch.object(aw_resident.sys, "version_info", (3, 10)), \
+                patch.object(aw_resident, "Bridge") as bridge:
+            with self.assertRaisesRegex(RuntimeError, "Python >=3.11"):
+                await aw_resident.prepare_native()
+            bridge.assert_not_called()
+
+    async def test_shared_group_is_rejected_before_ready(self):
+        with patch.object(aw_resident.os, "getpid", return_value=11), \
+                patch.object(aw_resident.os, "getpgrp", return_value=10), \
+                patch.object(aw_resident, "Bridge") as bridge:
+            with self.assertRaisesRegex(RuntimeError, "own process group"):
+                await aw_resident.prepare_native()
+            bridge.assert_not_called()
+
+    async def test_readiness_acknowledgement_precedes_native_receipt(self):
+        order = []
+        scope = SimpleNamespace(ready=AsyncMock(side_effect=lambda: order.append("ack")))
+        bridge = SimpleNamespace(config={"resident_policy_reload": True, "observation_enabled": False},
+                                 ready=Mock(side_effect=lambda: order.append("receipt")))
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(aw_resident.os, "getpid", return_value=11), \
+                patch.object(aw_resident.os, "getpgrp", return_value=11), \
+                patch.object(aw_resident, "Bridge", return_value=bridge), \
+                patch.object(aw_resident, "Scope", return_value=scope):
+            await aw_resident.prepare_native()
+            self.assertEqual(order, ["ack", "receipt"])
+            self.assertEqual(os.environ["AW_CLAUDE_RESIDENT_GROUP"], "11")
+
+    async def test_failed_registration_cannot_publish_native_ready(self):
+        scope = SimpleNamespace(ready=AsyncMock(side_effect=RuntimeError("registration rejected")))
+        bridge = SimpleNamespace(config={"resident_policy_reload": True, "observation_enabled": False},
+                                 ready=Mock())
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(aw_resident.os, "getpid", return_value=11), \
+                patch.object(aw_resident.os, "getpgrp", return_value=11), \
+                patch.object(aw_resident, "Bridge", return_value=bridge), \
+                patch.object(aw_resident, "Scope", return_value=scope):
+            with self.assertRaisesRegex(RuntimeError, "registration rejected"):
+                await aw_resident.prepare_native()
+            bridge.ready.assert_not_called()
 
 
 if __name__ == "__main__":

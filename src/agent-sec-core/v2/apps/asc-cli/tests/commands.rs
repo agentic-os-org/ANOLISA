@@ -60,6 +60,7 @@ fn equals_syntax_option_looking_values_and_awkward_paths_are_preserved() {
         "policy".into(),
         "create".into(),
         "--name=--help".into(),
+        "--language=json".into(),
         "--file".into(),
         file.into_os_string(),
         "--socket=/run/asc.sock".into(),
@@ -143,6 +144,95 @@ fn scan_code_matches_the_v1_parameters_and_rejects_empty_input() {
 }
 
 #[test]
+fn scan_code_reads_a_file_source_and_rejects_conflicting_channels() {
+    let directory = tempfile::tempdir().expect("create the temporary directory");
+    let source = directory.path().join("source.py");
+    let code = format!(
+        "pickle.loads(blob)\n{}",
+        "value = evaluate(expression)\n".repeat(9_000)
+    );
+    std::fs::write(&source, &code).expect("write the source file");
+
+    let cli = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        source.to_str().expect("utf-8 path"),
+        "--language",
+        "python",
+    ])
+    .unwrap();
+    let request = cli.request().unwrap();
+    assert_eq!(request.params["code"], code.as_str());
+    assert_eq!(request.params["language"], "python");
+
+    // A second source is a usage error instead of a silent override.
+    let conflict = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code",
+        "echo hi",
+        "--stdin",
+    ])
+    .unwrap();
+    assert!(matches!(
+        conflict.request(),
+        Err(InputError::CodeSourceConflict)
+    ));
+
+    let missing = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        directory
+            .path()
+            .join("absent.py")
+            .to_str()
+            .expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(missing.request(), Err(InputError::CodeRead(_))));
+
+    // Larger than the daemon frame is rejected locally, naming the limit.
+    let oversized = directory.path().join("huge.py");
+    std::fs::write(
+        &oversized,
+        vec![b'a'; asc_daemon_client::MAX_FRAME_BYTES + 1],
+    )
+    .expect("write the oversized file");
+    let too_large = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        oversized.to_str().expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(too_large.request(), Err(InputError::CodeTooLarge)));
+
+    // Non-UTF-8 bytes are reported, never lossily repaired.
+    let invalid = directory.path().join("invalid.py");
+    std::fs::write(&invalid, [0xff_u8]).expect("write the invalid file");
+    let non_utf8 = Cli::parse_from([
+        "agent-sec-cli",
+        "--socket",
+        "/run/asc.sock",
+        "scan-code",
+        "--code-file",
+        invalid.to_str().expect("utf-8 path"),
+    ])
+    .unwrap();
+    assert!(matches!(non_utf8.request(), Err(InputError::CodeUtf8)));
+}
+
+#[test]
 fn invalid_and_ambiguous_options_are_usage_errors() {
     let cases = [
         vec!["policy", "get", "--policy-id", "p"],
@@ -152,11 +242,6 @@ fn invalid_and_ambiguous_options_are_usage_errors() {
         vec!["policy", "list", "--limit", "0"],
         vec!["scope", "list", "--offset", "4294967296"],
         vec!["scope", "list", "--offset", "-1"],
-        vec!["scope", "create"],
-        vec!["scope", "create", "--pid", "0"],
-        vec!["scope", "create", "--cgroup-id", "0"],
-        vec!["scope", "create", "--pid", "1", "--cgroup-id", "2"],
-        vec!["scope", "create", "--pid", "1", "--pid", "2"],
         vec!["policy", "list", "--timeout-ms", "0"],
         vec!["--timeout-ms", "100", "policy", "list", "--timeout-ms=200"],
         vec!["policy", "list", "--unknown"],
@@ -244,41 +329,36 @@ fn repeated_socket_options_reject_non_utf8_inline_paths_at_every_level() {
 fn file_errors_duplicate_keys_and_oversized_inputs_are_local_failures() {
     let directory = common::Directory::new();
     let path = directory.0.join("template.json");
-    let args = [
-        "agent-sec-cli",
-        "--socket",
-        "/run/absent.sock",
-        "policy",
-        "create",
-        "--name",
-        "test",
-        "--file",
-        path.to_str().unwrap(),
-    ];
-    assert!(matches!(
-        Cli::parse_from(args).unwrap().request(),
-        Err(InputError::Read(_))
-    ));
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &path, &["--language", "json"]).request(),
+            Err(InputError::Read(_))
+        ));
+    }
     for bytes in [
         b"not-json".as_slice(),
         br#"{"specVersion":"0.1","rules":[],"rules":[]}"#,
         br#"{"specVersion":"0.1","specVersion":"0.1","rules":[]}"#,
         br#"{"specVersion":"0.1","rules":[{"effect":"block","category":"file","action":"write","target":{"type":"file","path":"/one","path":"/two"}}]}"#,
         br#"{"specVersion":"0.1","rules":[],"extra":true}"#,
-        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":1},"text":"first","text":"second"}}"#,
-        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":1,"revision":2},"text":"first"}}"#,
+        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":3},"text":"first","text":"second"}}"#,
+        br#"{"language":"cedar","content":{"schema":{"schemaId":"seccore.system","revision":3,"revision":2},"text":"first"}}"#,
     ] {
         std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(
-            Cli::parse_from(args).unwrap().request(),
-            Err(InputError::Json(_))
-        ));
+        for operation in ["create", "update"] {
+            assert!(matches!(
+                policy_file_cli(operation, &path, &["--language", "json"]).request(),
+                Err(InputError::Json(_))
+            ));
+        }
     }
     std::fs::write(&path, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
-    assert!(matches!(
-        Cli::parse_from(args).unwrap().request(),
-        Err(InputError::TooLarge)
-    ));
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &path, &["--language", "json"]).request(),
+            Err(InputError::TooLarge)
+        ));
+    }
 }
 
 #[test]
@@ -303,6 +383,8 @@ fn policy_file_errors_retain_original_line_and_column() {
                 command,
                 "--name",
                 "test",
+                "--language",
+                "json",
                 "--file",
                 path.to_str().unwrap(),
             ];
@@ -414,7 +496,6 @@ fn binary_help_version_and_failures_have_stable_exit_codes() {
         help_cases.push(vec![resource, "--help"]);
         let operations: &[&str] = match resource {
             "policy" => &["create", "get", "list", "update", "delete"],
-            "scope" => &["create", "get", "list", "delete", "retry"],
             _ => &["get", "list"],
         };
         for operation in operations {
@@ -457,7 +538,7 @@ fn binary_help_version_and_failures_have_stable_exit_codes() {
                 "0",
             ],
             2,
-            "invalid value",
+            "unrecognized subcommand",
         ),
         (
             vec![
@@ -510,6 +591,13 @@ fn skillsec_and_legacy_alias_share_requests_and_deadlines() {
         &["show", "/skill"],
         &["export", "/skill", "--output", export.to_str().unwrap()],
         &["activate", "/skill"],
+        &["backups", "/skill"],
+        &[
+            "backups",
+            "/skill",
+            "--remove",
+            "rollback-0000000000000000000000000000000000000000000000000000000000000000",
+        ],
     ];
     for arguments in cases {
         let parse = |name| {
@@ -622,79 +710,378 @@ fn skill_sec_uses_global_trace_context_without_business_fields() {
 }
 
 #[test]
-fn scope_create_excludes_unsupported_cgroup_selector() {
-    for flag in ["-h", "--help"] {
-        let output = common::run(&["scope".into(), "create".into(), flag.into()]);
-        assert!(output.status.success());
-        assert!(output.stderr.is_empty());
-        let help = String::from_utf8(output.stdout).unwrap();
-        for selector in ["--pid", "--process-name", "--executable"] {
-            assert!(help.contains(selector), "{help}");
-        }
-        assert!(!help.contains("--cgroup-id"), "{help}");
-    }
-
-    for selector in [vec!["--cgroup-id", "1"], vec!["--cgroup-id=1"]] {
-        let mut args = vec![
-            "agent-sec-cli",
-            "scope",
-            "create",
-            "--policy-id",
-            "policy-one",
-            "--policy-revision",
-            "2",
-        ];
-        args.extend(selector);
-        let error = Cli::parse_from(args.clone()).unwrap_err();
-        assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
-        let output = common::run(&args[1..].iter().map(OsString::from).collect::<Vec<_>>());
-        assert_eq!(output.status.code(), Some(2));
-        assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("--cgroup-id"));
+fn scope_write_commands_are_not_available() {
+    for op in ["create", "delete", "retry"] {
+        assert!(Cli::parse_from(["agent-sec-cli", "scope", op]).is_err());
     }
 }
 
 #[test]
-fn scope_create_encodes_name_and_path_assignments() {
-    for (flag, matcher) in [
-        ("--process-name", json!({"processName":"scope-agent"})),
-        ("--executable", json!({"executable":"/opt/agent"})),
-    ] {
-        let value = if flag == "--process-name" {
-            "scope-agent"
-        } else {
-            "/opt/agent"
-        };
-        let request = Cli::parse_from([
-            "agent-sec-cli",
-            "scope",
-            "create",
-            flag,
-            value,
-            "--policy-id",
-            "policy-one",
-            "--policy-revision",
-            "2",
-        ])
-        .unwrap()
-        .request()
+fn gateway_transport_failure_never_falls_back_to_local_execution() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("absent.sock");
+    for command in ["status", "ca"] {
+        let args = vec![
+            OsString::from("--socket"),
+            socket.as_os_str().into(),
+            "gateway".into(),
+            command.into(),
+        ];
+        let cli =
+            Cli::parse_from(std::iter::once(OsString::from("agent-sec-cli")).chain(args.clone()))
+                .unwrap();
+        assert!(matches!(cli.request(), Err(InputError::Gateway(_))));
+        let output = common::run(&args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.starts_with("agent-sec-cli: "), "{error}");
+        assert!(error.contains("connection unavailable"), "{error}");
+    }
+    assert!(!socket.exists());
+}
+
+#[test]
+fn inject_credential_fails_locally_before_any_daemon_request() {
+    let directory = common::Directory::new();
+    let socket = directory.0.join("absent.sock");
+    let args: Vec<OsString> = [
+        "--socket",
+        socket.to_str().unwrap(),
+        "inject-credential",
+        "--builtin",
+        "github",
+        "--real-token-file",
+        directory.0.join("missing-real").to_str().unwrap(),
+        "--owner-uid",
+        "4294967294",
+        "--agent-type",
+        "cosh",
+        "--output-dir",
+        directory.0.join("out").to_str().unwrap(),
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    let cli = Cli::parse_from(std::iter::once(OsString::from("agent-sec-cli")).chain(args.clone()))
         .unwrap();
-        assert_eq!(request.method, "policy.scopes.create");
-        assert_eq!(
-            request.params,
-            json!({"selector":{"kind":"process","match":matcher}, "policyTemplates":[{"policyId":"policy-one","policyRevision":2}]})
+    assert!(matches!(cli.request(), Err(InputError::Gateway(_))));
+    // A missing template, non-root caller or unreadable token all stop before transport.
+    let output = common::run(&args);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with("agent-sec-cli: "), "{error}");
+    assert!(!error.contains("connection unavailable"), "{error}");
+    if !cfg!(target_os = "linux") {
+        assert!(
+            error.contains("inject-credential requires Linux"),
+            "{error}"
         );
     }
-    assert!(
-        Cli::parse_from([
-            "agent-sec-cli",
-            "scope",
-            "create",
-            "--process-name",
-            "agent",
-            "--executable",
-            "/bin/agent"
-        ])
-        .is_err()
-    );
+    assert!(!directory.0.join("out").exists());
+    assert!(!socket.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_cli_preserves_minimal_results_and_conflicts() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+    if !cfg!(target_os = "linux")
+        || (rustix::process::geteuid().as_raw() != 0
+            && std::env::var_os("AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK").as_deref()
+                != Some(std::ffi::OsStr::new("1")))
+    {
+        return;
+    }
+    let directory = common::Directory::new();
+    let socket = directory.0.join("gateway.sock");
+    let cases: &[(&[&str], &str, Value, Value)] = &[
+        (&["enable"], "gateway.enable", json!({}), json!({})),
+        (&["disable"], "gateway.disable", json!({}), json!({})),
+        (
+            &["status"],
+            "gateway.status",
+            json!({}),
+            json!({"enabled":true,"ready":true,"scopes":[{"scopeId":"scope-1","bindings":["binding-1"]}]}),
+        ),
+        (
+            &["key", "list"],
+            "gateway.key.list",
+            json!({}),
+            json!({"pairids":["pair-1"]}),
+        ),
+        (
+            &["key", "remove", "pair-1"],
+            "gateway.key.remove",
+            json!({"pairid":"pair-1"}),
+            json!({"pairid":"pair-1"}),
+        ),
+        (
+            &["ca"],
+            "gateway.ca",
+            json!({}),
+            json!({"caBundlePath":"/run/agent-sec-gateway/ca-bundle.pem"}),
+        ),
+        (
+            &["key", "remove", "pair-1"],
+            "gateway.key.remove",
+            json!({"pairid":"pair-1"}),
+            Value::Null,
+        ),
+    ];
+    for (arguments, method, params, result) in cases {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut args: Vec<OsString> = vec![
+            "--socket".into(),
+            socket.as_os_str().into(),
+            "gateway".into(),
+        ];
+        args.extend(arguments.iter().map(OsString::from));
+        let cli = tokio::task::spawn_blocking(move || common::run(&args));
+        let response = if result.is_null() {
+            DaemonResponse::error(
+                RequestId::new("gateway-test").unwrap(),
+                "conflict",
+                "credential pair retirement has a publication conflict",
+            )
+        } else {
+            DaemonResponse::success(RequestId::new("gateway-test").unwrap(), result.clone())
+        };
+        let response = serde_json::to_value(response).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = tokio::io::BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(request["method"], *method);
+            assert_eq!(request["params"], *params);
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            stream.get_mut().write_all(&bytes).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let output = cli.await.unwrap();
+        assert_gateway_output(&output, result, &response);
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+    }
+}
+
+fn assert_gateway_output(output: &std::process::Output, result: &Value, response: &Value) {
+    if result.is_null() {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr).unwrap(),
+            *response
+        );
+    } else {
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            *result
+        );
+    }
+}
+
+fn policy_file_cli(operation: &str, file: &std::path::Path, options: &[&str]) -> Cli {
+    let mut params = json!({"policyName":"sandbox"});
+    if operation == "update" {
+        params["policyId"] = json!("sandbox-baseline");
+    }
+    let row = json!({"method":format!("policy.templates.{operation}"), "params":params});
+    let mut args = vec![OsString::from("agent-sec-cli")];
+    args.extend(common::args_for(
+        &row,
+        file.parent().unwrap(),
+        &file.parent().unwrap().join("absent.sock"),
+    ));
+    args.extend([OsString::from("--file"), file.as_os_str().into()]);
+    args.extend(options.iter().map(OsString::from));
+    Cli::parse_from(args).unwrap()
+}
+
+#[test]
+fn policy_commands_accept_raw_and_tagged_cedar_sources() {
+    let directory = common::Directory::new();
+    let file = directory.0.join("cedar-policy.json");
+    let raw = directory.0.join("policy.cedar");
+    let schema_id = "seccore.system";
+    let revision = 3;
+    let source = json!({"language":"cedar", "content":{
+        "schema":{"schemaId":schema_id, "revision":revision},
+        "text":"// Preserve this comment.\r\npermit(principal, action, resource);\n"
+    }});
+    std::fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+    std::fs::write(&raw, source["content"]["text"].as_str().unwrap()).unwrap();
+    let revision = revision.to_string();
+    for operation in ["create", "update"] {
+        let request = policy_file_cli(operation, &file, &["--language", "json"])
+            .request()
+            .unwrap();
+        let mut params = json!({"policyName":"sandbox", "template":source});
+        if operation == "update" {
+            params["policyId"] = json!("sandbox-baseline");
+        }
+        assert_eq!(request.params, params);
+        assert_eq!(request.method, format!("policy.templates.{operation}"));
+        let raw_request = policy_file_cli(
+            operation,
+            &raw,
+            &[
+                "--language",
+                "cedar",
+                "--schema-id",
+                schema_id,
+                "--schema-revision",
+                &revision,
+            ],
+        )
+        .request()
+        .unwrap();
+        assert_eq!(
+            raw_request, request,
+            "{operation} raw/envelope equivalent wire"
+        );
+    }
+    let mut with_trailing_data = serde_json::to_vec(&source).unwrap();
+    with_trailing_data.extend_from_slice(b" {}");
+    std::fs::write(&file, with_trailing_data).unwrap();
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &file, &["--language", "json"]).request(),
+            Err(InputError::Json(_))
+        ));
+    }
+}
+
+#[test]
+fn raw_cedar_create_and_update_preserve_text_and_schema_selection() {
+    let directory = common::Directory::new();
+    let file = directory.0.join("policy=a b.cedar");
+    let text = "  // Preserve café and line endings.\r\npermit(principal, action, resource);\r\n\t";
+    std::fs::write(&file, text).unwrap();
+    for options in [&["--language", "cedar"], &["--schema-revision", "3"]] {
+        for operation in ["create", "update"] {
+            let request = policy_file_cli(operation, &file, options)
+                .request()
+                .unwrap();
+            let mut params = json!({"policyName":"sandbox", "template":{
+                "language":"cedar", "content":{
+                    "schema":{"schemaId":"seccore.system", "revision":3}, "text":text
+                }
+            }});
+            if operation == "update" {
+                params["policyId"] = json!("sandbox-baseline");
+            }
+            assert_eq!(request.params, params, "{operation} {options:?}");
+            assert_eq!(request.method, format!("policy.templates.{operation}"));
+        }
+    }
+}
+
+#[test]
+fn unsupported_schema_is_rejected_before_building_a_raw_or_json_request() {
+    let directory = common::Directory::new();
+    let raw = directory.0.join("policy.cedar");
+    let envelope = directory.0.join("policy.json");
+    let text = "forbid(principal, action, resource);";
+    std::fs::write(&raw, text).unwrap();
+    for (schema_id, revision) in [
+        ("seccore.system", 1),
+        ("seccore.system", 2),
+        ("seccore.system", 4),
+        ("other.system", 3),
+    ] {
+        let source = json!({"language":"cedar", "content":{
+            "schema":{"schemaId":schema_id, "revision":revision}, "text":text
+        }});
+        std::fs::write(&envelope, serde_json::to_vec(&source).unwrap()).unwrap();
+        let revision = revision.to_string();
+        for operation in ["create", "update"] {
+            let raw_request = policy_file_cli(
+                operation,
+                &raw,
+                &["--schema-id", schema_id, "--schema-revision", &revision],
+            );
+            let json_request = policy_file_cli(operation, &envelope, &["--language", "json"]);
+            for cli in [raw_request, json_request] {
+                assert!(matches!(cli.request(), Err(InputError::CedarSchema(_))));
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_cedar_invalid_utf8_and_oversized_files_fail_locally() {
+    let directory = common::Directory::new();
+    let file = directory.0.join("policy.cedar");
+    std::fs::write(
+        &file,
+        b"// invalid byte: \xff\npermit(principal, action, resource);",
+    )
+    .unwrap();
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &file, &["--language", "cedar"]).request(),
+            Err(InputError::PolicyUtf8)
+        ));
+    }
+    std::fs::write(&file, vec![b' '; asc_daemon_client::MAX_FRAME_BYTES + 1]).unwrap();
+    for operation in ["create", "update"] {
+        assert!(matches!(
+            policy_file_cli(operation, &file, &["--language", "cedar"]).request(),
+            Err(InputError::TooLarge)
+        ));
+    }
+}
+
+#[test]
+fn json_policy_files_reject_raw_schema_options() {
+    let directory = common::Directory::new();
+    let file = directory.0.join("policy.json");
+    let options: &[&[&str]] = &[
+        &["--language", "json", "--schema-id", "seccore.system"],
+        &["--language", "json", "--schema-revision", "2"],
+        &[
+            "--language",
+            "json",
+            "--schema-id",
+            "custom.schema",
+            "--schema-revision",
+            "2",
+        ],
+    ];
+    for source in [
+        json!({"specVersion":"0.1", "rules":[]}),
+        json!({"language":"cedar", "content":{
+            "schema":{"schemaId":"seccore.system", "revision":3},
+            "text":"permit(principal, action, resource);"
+        }}),
+    ] {
+        std::fs::write(&file, serde_json::to_vec(&source).unwrap()).unwrap();
+        for operation in ["create", "update"] {
+            assert_eq!(
+                policy_file_cli(operation, &file, &["--language", "json"])
+                    .request()
+                    .unwrap()
+                    .params["template"],
+                source
+            );
+            for options in options {
+                assert!(
+                    matches!(
+                        policy_file_cli(operation, &file, options).request(),
+                        Err(InputError::SchemaWithJson)
+                    ),
+                    "{operation} {options:?}"
+                );
+            }
+        }
+    }
 }

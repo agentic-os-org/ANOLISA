@@ -16,14 +16,24 @@ fn marker_json_escape_removes_raw_controls_and_preserves_utf8() {
     );
     let scripts = [
         ("bash", include_str!("../../src/shell_host/marker/bash.sh")),
-        ("zsh", include_str!("../../src/shell_host/marker/zsh.rs")),
+        (
+            "zsh",
+            concat!(
+                include_str!("../../src/shell_host/marker/zsh.rs"),
+                include_str!("../../src/shell_host/marker/zsh_throttle.zsh")
+            ),
+        ),
     ];
 
     for (shell, script) in scripts {
         if Command::new(shell).arg("--version").output().is_err() {
             continue;
         }
-        let function = shell_function(script, "_cosh_json_escape");
+        let function = format!(
+            "{}\n{}",
+            shell_function(script, "_cosh_json_escape_var"),
+            shell_function(script, "_cosh_json_escape")
+        );
         let command = format!("{function}\n_cosh_json_escape \"$1\"");
         let output = Command::new(shell)
             .args(["-c", command.as_str(), "cosh-marker-test", input])
@@ -50,6 +60,1088 @@ fn shell_function<'a>(script: &'a str, name: &str) -> &'a str {
         .find("\n}\n")
         .unwrap_or_else(|| panic!("unterminated {name}"));
     &rest[..end + 2]
+}
+
+fn shell_function_span<'a>(script: &'a str, name: &str) -> &'a str {
+    let start_pattern = format!("{name}() {{\n");
+    let start = script
+        .find(&start_pattern)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    let rest = &script[start..];
+    let body = &rest[start_pattern.len()..];
+    let mut end = rest.len();
+    for (offset, _) in body.match_indices("\n_cosh_") {
+        let line_end = body[offset + 1..]
+            .find('\n')
+            .map(|i| offset + 1 + i)
+            .unwrap_or(body.len());
+        if body[offset + 1..line_end].contains("() {") {
+            end = start_pattern.len() + offset;
+            break;
+        }
+    }
+    rest[..end].trim_end()
+}
+
+#[test]
+fn boundary_helpers_run_without_external_binaries() {
+    let empty_path =
+        std::env::temp_dir().join(format!("cosh-10334-empty-path-{}", std::process::id()));
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let bash_script = include_str!("../../src/shell_host/marker/bash.sh");
+    let zsh_script = include_str!("../../src/shell_host/marker/zsh.rs");
+    let resolve_shell = |name: &str| -> Option<String> {
+        let output = Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !path.is_empty() {
+            Some(path)
+        } else {
+            None
+        }
+    };
+    let bash_exe = resolve_shell("bash");
+    let zsh_exe = resolve_shell("zsh");
+
+    if let Some(bash_exe) = bash_exe.as_deref() {
+        let bash_version = Command::new(bash_exe).arg("--version").output().unwrap();
+        let version_text = String::from_utf8_lossy(&bash_version.stdout);
+        let major: u32 = version_text
+            .split_whitespace()
+            .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            .and_then(|word| word.split('.').next())
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0);
+        if major >= 5 {
+            let functions = [
+                shell_function_span(bash_script, "_cosh_now_ms"),
+                shell_function_span(bash_script, "_cosh_capture_history_entry"),
+                shell_function_span(bash_script, "_cosh_history_no_var"),
+                shell_function_span(bash_script, "_cosh_history_no"),
+                shell_function_span(bash_script, "_cosh_history_command_var"),
+                shell_function_span(bash_script, "_cosh_history_command_from_entry"),
+                shell_function_span(bash_script, "_cosh_command_has_secret"),
+            ]
+            .join("\n\n");
+            let command = format!(
+            "{functions}\n\n\
+             ts=\"$(_cosh_now_ms)\"\n\
+             [[ \"$ts\" =~ ^[0-9]{{13}}$ ]] || {{ echo \"bad ts: $ts\" >&2; exit 1; }}\n\
+             no=\"$(_cosh_history_no '  42  echo hi')\"\n\
+             [[ \"$no\" == 42 ]] || {{ echo \"bad no: $no\" >&2; exit 1; }}\n\
+             multiline=\"$(_cosh_history_no $'  42  echo hi\\ncontinued')\"\n\
+             [[ \"$multiline\" == $'42\\ncontinued' ]] || {{ echo \"bad multiline: $multiline\" >&2; exit 1; }}\n\
+             history -s 'echo hi'\n\
+             cmd=\"$(_cosh_history_command_from_entry)\"\n\
+             [[ \"$cmd\" == 'echo hi' ]] || {{ echo \"bad cmd: $cmd\" >&2; exit 1; }}\n\
+             _cosh_command_has_secret 'Bearer abc' || {{ echo 'secret missed' >&2; exit 1; }}\n\
+             if _cosh_command_has_secret 'echo hello'; then echo 'false positive' >&2; exit 1; fi\n"
+        );
+            let output = Command::new(bash_exe)
+                .args(["-c", command.as_str()])
+                .env("PATH", &empty_path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "bash boundary helpers need external binaries: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    if let Some(zsh_exe) = zsh_exe.as_deref() {
+        let zsh_function = shell_function(zsh_script, "_cosh_now_ms");
+        let zsh_command = format!(
+            "{zsh_function}\n\
+             ts=\"$(_cosh_now_ms)\"\n\
+             [[ \"$ts\" =~ ^[0-9]{{13}}$ ]] || {{ echo \"bad ts: $ts\" >&2; exit 1; }}\n"
+        );
+        let output = Command::new(zsh_exe)
+            .args(["-c", zsh_command.as_str()])
+            .env("PATH", &empty_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "zsh _cosh_now_ms needs external binaries: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&empty_path).ok();
+}
+
+#[test]
+fn degraded_path_witness_bash() {
+    let temp_root =
+        std::env::temp_dir().join(format!("cosh-103334-witness-{}", std::process::id()));
+    std::fs::create_dir_all(temp_root.join("home")).unwrap();
+    std::fs::create_dir_all(temp_root.join("cg")).unwrap();
+    std::fs::write(temp_root.join("cg/memory.current"), "200\n").unwrap();
+    std::fs::write(temp_root.join("cg/memory.high"), "100\n").unwrap();
+    let bash_script = include_str!("../../src/shell_host/marker/bash.sh");
+    let prompt_script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    std::fs::write(temp_root.join("bash.sh"), bash_script).unwrap();
+    std::fs::write(temp_root.join("bash_prompt.sh"), prompt_script).unwrap();
+    let resolve_shell = |name: &str| -> Option<String> {
+        let output = Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !path.is_empty() {
+            Some(path)
+        } else {
+            None
+        }
+    };
+    let Some(bash_exe) = resolve_shell("bash") else {
+        return;
+    };
+    let root = temp_root.to_string_lossy();
+    let command = format!(
+        r#"set -u
+set -o history
+export HISTFILE="{root}/home/.bash_history"
+_COSH_SESSION_AI_ENABLED=1
+: > "{root}/recovery.history-file"
+source "{root}/bash.sh"
+source "{root}/bash_prompt.sh"
+_COSH_CGROUP_DIR="{root}/cg"
+S="sk-test-""witness"
+_cosh_bounded_preexec_marker > "{root}/pre.out"
+[[ ! -s "{root}/pre.out" ]] || {{ echo 'degraded preexec emitted a marker' >&2; exit 1; }}
+(( _COSH_ATTEMPT_GENERATION >= 1 )) || {{ echo 'generation not incremented' >&2; exit 1; }}
+{{ builtin history -d "$HISTCMD"; history -s "echo installed --api-key $S-12345"; _cosh_precmd_marker 0 > "{root}/precmd.out"; }}
+grep -q '"e":"p"' "{root}/precmd.out" || {{ echo 'no compact boundary' >&2; exit 1; }}
+if builtin history | grep -q "$S"; then echo 'secret survived degraded scrub' >&2; exit 1; fi
+printf '50\n' > "{root}/cg/memory.current"
+_COSH_ATTEMPT_ACTIVE=1
+_COSH_HANDOFF_ACTIVE=1
+_cosh_bounded_preexec_marker > "{root}/pre2.out"
+grep -q '"event":"preexec"' "{root}/pre2.out" || {{ echo 'normal preexec did not resume' >&2; exit 1; }}
+{{ builtin history -d "$HISTCMD"; history -s "echo another --api-key $S-67890"; _cosh_precmd_marker 0 > "{root}/precmd2.out"; }}
+[[ "${{_COSH_ATTEMPT_ACTIVE:-0}}" == 0 ]] || {{ echo 'stale attempt active' >&2; exit 1; }}
+[[ -z "${{_COSH_HANDOFF_ACTIVE:-}}" ]] || {{ echo 'stale handoff active' >&2; exit 1; }}
+if builtin history | grep -q "$S"; then echo 'secret survived recovery scrub' >&2; exit 1; fi
+printf 'max\n' > "{root}/cg/memory.high"
+if _cosh_memory_overage; then echo 'max high reported overage' >&2; exit 1; fi
+exit 0
+"#
+    );
+    let output = Command::new(&bash_exe)
+        .args(["-i", "-c", command.as_str()])
+        .env("HOME", temp_root.join("home"))
+        .env("COSH_MARKER_TOKEN", "witness-token")
+        .env("COSH_SESSION_ID", "witness-session")
+        .env("COSH_RECOVERY_REQUEST_FILE", temp_root.join("recovery"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "bash degraded witness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn degraded_path_witness_zsh() {
+    let temp_root =
+        std::env::temp_dir().join(format!("cosh-10334-zwitness-{}", std::process::id()));
+    std::fs::create_dir_all(temp_root.join("cg")).unwrap();
+    std::fs::write(temp_root.join("cg/memory.current"), "200\n").unwrap();
+    std::fs::write(temp_root.join("cg/memory.high"), "100\n").unwrap();
+    let zsh_script = concat!(
+        include_str!("../../src/shell_host/marker/zsh.rs"),
+        include_str!("../../src/shell_host/marker/zsh_throttle.zsh")
+    );
+    let functions = [
+        shell_function(zsh_script, "_cosh_json_escape_var"),
+        shell_function(zsh_script, "_cosh_json_escape"),
+        shell_function(zsh_script, "_cosh_memory_overage"),
+        shell_function(zsh_script, "_cosh_emit_throttled_precmd"),
+        shell_function(zsh_script, "_cosh_preexec_marker"),
+        shell_function(zsh_script, "_cosh_precmd_marker"),
+    ]
+    .join("\n\n");
+    let root = temp_root.to_string_lossy();
+    let command = format!(
+        r#"{functions}
+function _cosh_is_handoff_wrapper() {{ return 1; }}
+function _cosh_is_pending_handoff_command() {{ return 1; }}
+function _cosh_command_has_secret() {{ return 1; }}
+function _cosh_should_intercept_unknown() {{ return 1; }}
+function _cosh_begin_attempt() {{ :; }}
+function _cosh_unwrap_handoff_command() {{ print -r -- "$1"; }}
+function _cosh_apply_handoff_pager_policy() {{ :; }}
+function _cosh_load_handoff_token() {{ :; }}
+function _cosh_clear_handoff_request() {{ :; }}
+function _cosh_apply_internal_recovery() {{ :; }}
+function _cosh_add_handoff_history() {{ :; }}
+function _cosh_restore_handoff_pager_policy() {{ :; }}
+function _cosh_emit_marker() {{ print -r -- "MARKER:$1"; }}
+preexec_functions=(_cosh_preexec_marker)
+precmd_functions=(_cosh_precmd_marker)
+_COSH_MARKER_TOKEN=tok
+COSH_SESSION_ID=sess
+_COSH_CGROUP_DIR="{root}/cg"
+_COSH_ATTEMPT_GENERATION=0
+_cosh_preexec_marker 'echo hi' 'echo hi' 'echo hi' > "{root}/pre.out"
+[[ ! -s "{root}/pre.out" ]] || {{ print -r -- 'degraded zsh preexec emitted' >&2; exit 1; }}
+(( _COSH_ATTEMPT_GENERATION == 1 )) || {{ print -r -- 'zsh generation not incremented' >&2; exit 1; }}
+true
+_cosh_precmd_marker > "{root}/precmd.out"
+grep -q '"e":"p"' "{root}/precmd.out" || {{ print -r -- 'no zsh compact boundary' >&2; exit 1; }}
+if grep -q MARKER: "{root}/precmd.out"; then print -r -- 'degraded zsh precmd ran normal path' >&2; exit 1; fi
+printf '50\n' > "{root}/cg/memory.current"
+_cosh_preexec_marker 'echo hi' 'echo hi' 'echo hi' > "{root}/pre2.out"
+grep -q MARKER:preexec "{root}/pre2.out" || {{ print -r -- 'zsh normal preexec did not resume' >&2; exit 1; }}
+true
+_cosh_precmd_marker > "{root}/precmd2.out"
+grep -q MARKER:precmd "{root}/precmd2.out" || {{ print -r -- 'zsh normal precmd did not resume' >&2; exit 1; }}
+printf 'max\n' > "{root}/cg/memory.high"
+if _cosh_memory_overage; then print -r -- 'zsh max high reported overage' >&2; exit 1; fi
+exit 0
+"#
+    );
+    let resolve_shell = |name: &str| -> Option<String> {
+        let output = Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !path.is_empty() {
+            Some(path)
+        } else {
+            None
+        }
+    };
+    let Some(zsh_exe) = resolve_shell("zsh") else {
+        return;
+    };
+    let output = Command::new(&zsh_exe)
+        .args(["-c", command.as_str()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "zsh degraded witness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn handoff_request_multiline_matches() {
+    let temp_root =
+        std::env::temp_dir().join(format!("cosh-10334-multiline-{}", std::process::id()));
+    std::fs::create_dir_all(&temp_root).unwrap();
+    let request_path = temp_root.join("request");
+    std::fs::write(&request_path, "echo one\necho two").unwrap();
+    let bash_script = include_str!("../../src/shell_host/marker/bash.sh");
+    let zsh_script = include_str!("../../src/shell_host/marker/zsh.rs");
+    let resolve_shell = |name: &str| -> Option<String> {
+        let output = Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !path.is_empty() {
+            Some(path)
+        } else {
+            None
+        }
+    };
+    for (shell, script) in [("bash", bash_script), ("zsh", zsh_script)] {
+        let Some(exe) = resolve_shell(shell) else {
+            continue;
+        };
+        let function = shell_function_span(script, "_cosh_is_pending_handoff_command");
+        let request = request_path.to_string_lossy();
+        let command = format!(
+            "{function}\n\
+             COSH_HANDOFF_REQUEST_FILE='{request}'\n\
+             _cosh_is_pending_handoff_command $'echo one\\necho two' || exit 1\n\
+             _cosh_is_pending_handoff_command 'echo one' && exit 1\n\
+             COSH_HANDOFF_REQUEST_FILE='{request}.missing'\n\
+             _cosh_is_pending_handoff_command $'echo one\\necho two' && exit 1\n\
+             exit 0\n"
+        );
+        let output = Command::new(&exe)
+            .args(["-c", command.as_str()])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{shell} multiline handoff match failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn throttled_boundary_marker_is_fork_free() {
+    let empty_path =
+        std::env::temp_dir().join(format!("cosh-10334-throttle-path-{}", std::process::id()));
+    std::fs::create_dir_all(&empty_path).unwrap();
+    let bash_script = include_str!("../../src/shell_host/marker/bash.sh");
+    let resolve_shell = |name: &str| -> Option<String> {
+        let output = Command::new("sh")
+            .args(["-c", &format!("command -v {name}")])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !path.is_empty() {
+            Some(path)
+        } else {
+            None
+        }
+    };
+    if let Some(bash_exe) = resolve_shell("bash").as_deref() {
+        let functions = [
+            shell_function_span(bash_script, "_cosh_json_escape_var"),
+            shell_function_span(bash_script, "_cosh_memory_overage"),
+            shell_function_span(bash_script, "_cosh_emit_throttled_precmd"),
+        ]
+        .join("\n\n");
+        let command = format!(
+            "{functions}\n\n\
+             _COSH_MARKER_TOKEN='tok'\n\
+             COSH_SESSION_ID='sess'\n\
+             _COSH_CGROUP_DIR=none\n\
+             if _cosh_memory_overage; then echo 'overage without cgroup' >&2; exit 1; fi\n\
+             _cosh_emit_throttled_precmd 7\n"
+        );
+        let output = Command::new(bash_exe)
+            .args(["-c", command.as_str()])
+            .env("PATH", &empty_path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "throttled marker path failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"e\":\"p\""),
+            "missing compact boundary: {stdout}"
+        );
+        assert!(stdout.contains("\"s\":7"), "missing status: {stdout}");
+        assert!(stdout.contains("\"t\":\"tok\""), "missing token: {stdout}");
+    }
+    std::fs::remove_dir_all(&empty_path).ok();
+}
+
+#[test]
+fn missing_cgroup_membership_is_quiet() {
+    let directory = tempfile::tempdir().unwrap();
+    let missing = directory.path().join("missing-cgroup");
+    for (shell, script) in [
+        ("bash", include_str!("../../src/shell_host/marker/bash.sh")),
+        (
+            "zsh",
+            include_str!("../../src/shell_host/marker/zsh_throttle.zsh"),
+        ),
+    ] {
+        if shell == "zsh" && Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        let function = shell_function(script, "_cosh_memory_overage")
+            .replace("/proc/self/cgroup", missing.to_str().unwrap());
+        let command = format!(
+            "{function}\nunset _COSH_CGROUP_DIR\n_cosh_memory_overage && exit 1\n\
+             [[ -z ${{_COSH_CGROUP_DIR-}} ]] || exit 1\nexit 0"
+        );
+        let output = Command::new(shell).args(["-c", &command]).output().unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+        assert!(output.stderr.is_empty(), "{shell}: {output:?}");
+    }
+}
+
+#[test]
+fn cgroup_membership_is_reread_after_migration() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let membership = root.join("cgroup");
+    std::fs::create_dir_all(root.join("session.scope")).unwrap();
+    std::fs::create_dir_all(root.join("throttled")).unwrap();
+    std::fs::write(root.join("session.scope/memory.high"), "max\n").unwrap();
+    std::fs::write(root.join("session.scope/memory.current"), "10\n").unwrap();
+    std::fs::write(root.join("throttled/memory.high"), "100\n").unwrap();
+    std::fs::write(root.join("throttled/memory.current"), "200\n").unwrap();
+    for (shell, script) in [
+        ("bash", include_str!("../../src/shell_host/marker/bash.sh")),
+        (
+            "zsh",
+            include_str!("../../src/shell_host/marker/zsh_throttle.zsh"),
+        ),
+    ] {
+        if shell == "zsh" && Command::new(shell).arg("--version").output().is_err() {
+            continue;
+        }
+        std::fs::write(&membership, "0::/session.scope\n").unwrap();
+        let function = shell_function(script, "_cosh_memory_overage")
+            .replace("/proc/self/cgroup", membership.to_str().unwrap())
+            .replace("/sys/fs/cgroup", root.to_str().unwrap());
+        let command = format!(
+            "{function}\nunset _COSH_CGROUP_DIR\n\
+             _cosh_memory_overage && exit 1\n\
+             printf '0::/throttled\\n' > \"{}\"\n\
+             _cosh_memory_overage || exit 1\n\
+             exit 0",
+            membership.display()
+        );
+        let output = Command::new(shell).args(["-c", &command]).output().unwrap();
+        assert!(output.status.success(), "{shell}: {output:?}");
+    }
+}
+
+#[test]
+fn prompt_wrappers_capture_traps_without_command_substitution() {
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let wrappers: Vec<&str> = script
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("PROMPT_COMMAND=") || line.starts_with("PROMPT_COMMAND+="))
+        .filter(|line| line.contains("trap -p"))
+        .collect();
+    assert_eq!(wrappers.len(), 2);
+    for wrapper in wrappers {
+        let fast_path = wrapper
+            .split(" else _COSH_PROMPT_DEBUG_TRAP")
+            .next()
+            .unwrap();
+        assert_eq!(fast_path.matches("trap -p").count(), 1, "{wrapper}");
+        assert!(
+            fast_path.contains("trap -p RETURN ERR DEBUG 2>/dev/null >|"),
+            "{wrapper}"
+        );
+        assert!(
+            !fast_path.contains("$(trap -p"),
+            "prompt trap capture must not fork: {wrapper}"
+        );
+        if wrapper.contains("_cosh_bounded_prompt_marker") {
+            assert!(
+                wrapper.contains(" else _COSH_PROMPT_DEBUG_TRAP=\"$(trap -p DEBUG"),
+                "snapshot failure must retain a marker fallback: {wrapper}"
+            );
+        }
+    }
+}
+
+#[test]
+fn prompt_snapshot_failure_still_emits_marker_and_restores_traps() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let temp_root = std::env::temp_dir().join(format!(
+        "cosh-prompt-snapshot-failure-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_root).expect("temp root");
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let wrapper = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("PROMPT_COMMAND+=") && line.contains("trap -p"))
+        .expect("marker wrapper")
+        .replace("> /dev/tty", &format!("> {}/marker", temp_root.display()));
+    let command = format!(
+        "_COSH_PROMPT_STATUS=7\n\
+         _COSH_PROMPT_TRAP_BASE=/dev/null/cosh-prompt\n\
+         _COSH_PROMPT_UMASK=022\n\
+         _COSH_PROMPT_XTRACE=0\n\
+         trap 'printf \"USER-DEBUG\\n\" >> {root}/debug' DEBUG\n\
+         _cosh_report_startup_environment_once() {{ :; }}\n\
+         _cosh_bounded_prompt_marker() {{ printf '%s\\n' \"$1\"; }}\n\
+         {wrapper}\n\
+         eval \"${{PROMPT_COMMAND[-1]}}\"\n\
+         trap -p DEBUG > {root}/restored",
+        root = temp_root.display()
+    );
+    let output = Command::new("bash")
+        .args(["-c", command.as_str()])
+        .output()
+        .expect("prompt snapshot failure");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        std::fs::read_to_string(temp_root.join("marker")).expect("marker emitted"),
+        "7\n"
+    );
+    let restored = std::fs::read_to_string(temp_root.join("restored")).expect("restored trap");
+    assert!(restored.contains("USER-DEBUG"), "{restored}");
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn prompt_snapshot_file_is_private_and_restores_umask() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "cosh-prompt-snapshot-private-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_root).expect("temp root");
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let initialization = script
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("_COSH_PROMPT_TRAP_BASE="))
+        .take_while(|line| !line.trim_start().starts_with("PROMPT_COMMAND="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let wrapper = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("PROMPT_COMMAND+=") && line.contains("trap -p"))
+        .expect("marker wrapper")
+        .replace("> /dev/tty", &format!("> {}/marker", temp_root.display()));
+    let command = format!(
+        "umask 022\n\
+         COSH_RECOVERY_REQUEST_FILE={root}/recovery\n\
+         {initialization}\n\
+         _COSH_PROMPT_STATUS=0\n\
+         _COSH_PROMPT_XTRACE=0\n\
+         _cosh_report_startup_environment_once() {{ :; }}\n\
+         _cosh_bounded_prompt_marker() {{ :; }}\n\
+         {wrapper}\n\
+         eval \"${{PROMPT_COMMAND[-1]}}\"\n\
+         umask > {root}/umask",
+        root = temp_root.display()
+    );
+    let output = Command::new("bash")
+        .args(["-c", command.as_str()])
+        .output()
+        .expect("prompt snapshot privacy");
+    assert!(output.status.success(), "{output:?}");
+    let mode = std::fs::metadata(temp_root.join("recovery.prompt.traps"))
+        .expect("snapshot file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "snapshot mode={mode:o}");
+    assert_eq!(
+        std::fs::read_to_string(temp_root.join("umask"))
+            .expect("umask")
+            .trim(),
+        "0022"
+    );
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn prompt_snapshot_read_failure_preserves_traps_and_marker() {
+    let temp_root = std::env::temp_dir().join(format!(
+        "cosh-prompt-read-failure-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    std::fs::create_dir_all(&temp_root).expect("temp root");
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let wrappers: Vec<&str> = script
+        .lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with("PROMPT_COMMAND=") || line.starts_with("PROMPT_COMMAND+="))
+        .filter(|line| line.contains("trap -p"))
+        .collect();
+    assert_eq!(wrappers.len(), 2);
+    for (index, wrapper) in wrappers.iter().enumerate() {
+        let marker = temp_root.join(format!("marker-{index}"));
+        let wrapper = wrapper.replace("> /dev/tty", &format!("> {}", shell_arg(&marker)));
+        let fault_trap = r#"trap ': USER_DEBUG; if [[ "$BASH_COMMAND" == _COSH_PROMPT_TRAPS=* && "$BASH_COMMAND" == *"_COSH_PROMPT_TRAP_BASE"* ]]; then command rm -f "${_COSH_PROMPT_TRAP_BASE}.traps"; fi' DEBUG"#;
+        let command = format!(
+            "_COSH_PROMPT_TRAP_BASE={root}/snapshot\n\
+             _COSH_PROMPT_STATUS=7\n\
+             : > \"${{_COSH_PROMPT_TRAP_BASE}}.traps\"\n\
+             {fault_trap}\n\
+             trap ': USER_RETURN' RETURN\n\
+             trap ': USER_ERR' ERR\n\
+             _cosh_report_startup_environment_once() {{ :; }}\n\
+             _cosh_bounded_prompt_marker() {{ printf '%s\\n' \"$1\"; }}\n\
+             {wrapper}\n\
+             eval \"${{PROMPT_COMMAND[${{#PROMPT_COMMAND[@]}}-1]}}\"\n\
+             builtin trap -p DEBUG RETURN ERR",
+            root = temp_root.display()
+        );
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &command])
+            .output()
+            .expect("snapshot read failure");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        for expected in ["USER_DEBUG", "USER_RETURN", "USER_ERR"] {
+            assert!(
+                stdout.contains(expected),
+                "wrapper {index} lost {expected}: {output:?}"
+            );
+        }
+        if index == 1 {
+            assert_eq!(std::fs::read_to_string(&marker).expect("marker"), "7\n");
+        }
+    }
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn ps0_checks_overage_before_full_preexec() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let assignment = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("PS0=") && line.contains("_cosh_bounded_preexec_marker"))
+        .expect("PS0 assignment")
+        .replace("> /dev/tty", "> /dev/null");
+    for (overage, expected_calls) in [(1, 0), (0, 1)] {
+        let command = format!(
+            "_COSH_USER_PS0=\n\
+             _COSH_PS0_PREEXEC_ENABLED=1\n\
+             {assignment}\n\
+             _COSH_TEST_OVERAGE={overage}\n\
+             _cosh_memory_overage() {{ [[ \"$_COSH_TEST_OVERAGE\" == 1 ]]; }}\n\
+             _cosh_bounded_preexec_marker() {{ printf 'FULL_PREEXEC\\n' >&2; }}\n\
+             eval \"$PS0\" >/dev/null"
+        );
+        let output = Command::new("bash")
+            .args(["-c", command.as_str()])
+            .output()
+            .expect("evaluate PS0");
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("FULL_PREEXEC").count(),
+            expected_calls,
+            "overage={overage}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn pressure_boundary_second_probe_still_revokes_prompt_ownership() {
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let function = shell_function(script, "_cosh_bounded_preexec_marker");
+    let assignment = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("PS0=") && line.contains("_cosh_bounded_preexec_marker"))
+        .expect("PS0 assignment")
+        .replace("> /dev/tty", "> /dev/stdout");
+    let command = format!(
+        "_COSH_USER_PS0=\n_COSH_PS0_PREEXEC_ENABLED=1\n_COSH_PS0_PRESSURE_BOUNDARY=\n_COSH_PS0_FALLBACK=__BOUNDARY_ONLY__\n_COSH_ATTEMPT_GENERATION=0\n{assignment}\n{function}\n_probe_count=0\n_cosh_memory_overage() {{ _probe_count=$((_probe_count + 1)); (( _probe_count >= 2 )); }}\neval \"printf '%s' \\\"$PS0\\\"\""
+    );
+    let output = Command::new("bash")
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "__BOUNDARY_ONLY__");
+}
+
+#[test]
+fn pressure_guard_keeps_ps0_storage_stable_during_readline() {
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let function = format!(
+        "{}\n{}",
+        shell_function(
+            include_str!("../../src/shell_host/marker/bash.sh"),
+            "_cosh_json_escape_var"
+        ),
+        shell_function(script, "_cosh_refresh_ps0_for_memory_pressure")
+    );
+    assert!(!function
+        .lines()
+        .any(|line| line.trim_start().starts_with("PS0=")));
+    let assignment = script
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("PS0=") && line.contains("_cosh_bounded_preexec_marker"))
+        .expect("PS0 assignment");
+    assert!(
+        assignment.contains("${_COSH_PS0_PREEXEC_ENABLED:+$("),
+        "{assignment}"
+    );
+}
+
+#[test]
+fn pressure_guard_disables_and_restores_only_cosh_preexec() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let directory = std::env::temp_dir().join(format!("cosh-ps0-state-{}", unique_suffix()));
+    std::fs::create_dir_all(&directory).expect("state dir");
+    let function = format!(
+        "{}\n{}",
+        shell_function(
+            include_str!("../../src/shell_host/marker/bash.sh"),
+            "_cosh_json_escape_var"
+        ),
+        shell_function(script, "_cosh_refresh_ps0_for_memory_pressure")
+    );
+    let bounded_prompt = shell_function(script, "_cosh_bounded_prompt_marker");
+    let command = format!(
+        "COSH_RECOVERY_REQUEST_FILE={state}\n\
+         : > \"${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure\"\n\
+         {function}\n\
+         {bounded_prompt}\n\
+         _cosh_precmd_marker() {{ :; }}\n\
+         _COSH_WRAPPED_PS0='cosh-preexec-user'\n\
+         _COSH_USER_PS0='user'\n\
+         _COSH_PS0_PRESSURE_DISABLED=0\n\
+         _COSH_TEST_OVERAGE=1\n\
+         _cosh_memory_overage() {{ [[ \"$_COSH_TEST_OVERAGE\" == 1 ]]; }}\n\
+         PS0=\"$_COSH_WRAPPED_PS0\"\n\
+         _cosh_refresh_ps0_for_memory_pressure true\n\
+         [[ \"$PS0\" == \"$_COSH_WRAPPED_PS0\" && -z \"$_COSH_PS0_PREEXEC_ENABLED\" && \"$_COSH_PS0_PRESSURE_DISABLED\" == 1 ]] || exit 11\n\
+         _COSH_TEST_OVERAGE=0\n\
+         _cosh_bounded_prompt_marker 0\n\
+         [[ \"$PS0\" == \"$_COSH_WRAPPED_PS0\" && \"$_COSH_PS0_PREEXEC_ENABLED\" == 1 && \"$_COSH_PS0_PRESSURE_DISABLED\" == 0 ]] || exit 12\n\
+         _COSH_TEST_OVERAGE=1\n\
+         _cosh_refresh_ps0_for_memory_pressure true\n\
+         PS0='user-customized'\n\
+         _COSH_TEST_OVERAGE=0\n\
+         _cosh_refresh_ps0_for_memory_pressure true\n\
+         [[ \"$PS0\" == user-customized && \"$_COSH_PS0_PRESSURE_DISABLED\" == 0 ]] || exit 13\n\
+         _COSH_TEST_OVERAGE=1\n\
+         _cosh_refresh_ps0_for_memory_pressure true\n\
+         [[ \"$PS0\" == user-customized && \"$_COSH_PS0_PRESSURE_DISABLED\" == 0 ]] || exit 14",
+        state = shell_arg(&directory.join("recovery"))
+    );
+    let output = Command::new("bash")
+        .args(["-c", command.as_str()])
+        .output()
+        .expect("pressure PS0 guard");
+    assert!(output.status.success(), "{output:?}");
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn pressure_guard_publishes_and_clears_only_owned_recovery_state() {
+    let script = include_str!("../../src/shell_host/marker/bash_prompt.sh");
+    let directory = std::env::temp_dir().join(format!("cosh-ps0-sidecar-{}", unique_suffix()));
+    std::fs::create_dir_all(&directory).expect("state dir");
+    let function = format!(
+        "{}\n{}",
+        shell_function(
+            include_str!("../../src/shell_host/marker/bash.sh"),
+            "_cosh_json_escape_var"
+        ),
+        shell_function(script, "_cosh_refresh_ps0_for_memory_pressure")
+    );
+    let command = format!(
+        r#"COSH_RECOVERY_REQUEST_FILE={state}
+{function}
+_COSH_WRAPPED_PS0='cosh-user'
+_COSH_USER_PS0='user'
+_COSH_PS0_PRESSURE_DISABLED=0
+_COSH_TEST_OVERAGE=1
+_cosh_memory_overage() {{ [[ "$_COSH_TEST_OVERAGE" == 1 ]]; }}
+PS0="$_COSH_WRAPPED_PS0"
+_cosh_refresh_ps0_for_memory_pressure true
+[[ "$PS0" == "$_COSH_WRAPPED_PS0" && "$_COSH_PS0_PRESSURE_DISABLED" == 0 ]] || exit 11
+mkdir "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure"
+_cosh_refresh_ps0_for_memory_pressure true
+[[ "$PS0" == "$_COSH_WRAPPED_PS0" && "$_COSH_PS0_PRESSURE_DISABLED" == 0 ]] || exit 12
+rmdir "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure"
+: > "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure"
+_cosh_refresh_ps0_for_memory_pressure true
+[[ "$PS0" == "$_COSH_WRAPPED_PS0" && -z "$_COSH_PS0_PREEXEC_ENABLED" && -s "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure" ]] || exit 13
+_COSH_TEST_OVERAGE=0
+_cosh_refresh_ps0_for_memory_pressure true
+[[ "$PS0" == "$_COSH_WRAPPED_PS0" && "$_COSH_PS0_PREEXEC_ENABLED" == 1 && ! -s "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure" ]] || exit 14
+_COSH_TEST_OVERAGE=1
+_cosh_refresh_ps0_for_memory_pressure true
+PS0='user-customized'
+_COSH_TEST_OVERAGE=0
+_cosh_refresh_ps0_for_memory_pressure true
+[[ "$PS0" == user-customized && ! -s "${{COSH_RECOVERY_REQUEST_FILE}}.ps0-pressure" ]] || exit 15
+"#,
+        state = shell_arg(&directory.join("recovery"))
+    );
+    let output = Command::new("bash")
+        .args(["-c", &command])
+        .output()
+        .expect("pressure recovery state");
+    assert!(output.status.success(), "{output:?}");
+    std::fs::remove_dir_all(directory).ok();
+}
+
+#[test]
+fn shell_oversized_history_privacy_and_recovery_contracts() {
+    let temp_root = std::env::temp_dir().join(format!("cosh-10317-contracts-{}", unique_suffix()));
+    std::fs::create_dir_all(temp_root.join("home")).unwrap();
+    std::fs::write(
+        temp_root.join("bash.sh"),
+        include_str!("../../src/shell_host/marker/bash.sh"),
+    )
+    .unwrap();
+    std::fs::write(
+        temp_root.join("bash_prompt.sh"),
+        include_str!("../../src/shell_host/marker/bash_prompt.sh"),
+    )
+    .unwrap();
+    let Some(bash_exe) = Command::new("sh")
+        .args(["-c", "command -v bash"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|path| !path.is_empty())
+    else {
+        return;
+    };
+    let root = temp_root.to_string_lossy().to_string();
+    let setup = format!(
+        r#"set -o history
+export HISTFILE="{root}/home/.bash_history"
+HISTIGNORE=''
+COLUMNS=1000000
+_COSH_SESSION_AI_ENABLED=1
+_COSH_CGROUP_DIR=none
+_COSH_BOUNDED_HANDOFF_COMMAND=''
+_COSH_HANDOFF_ACTIVE=0
+source "{root}/bash.sh"
+source "{root}/bash_prompt.sh"
+printf -v PAD '%20000s' ''
+PAD=${{PAD// /P}}
+"#
+    );
+    let run = |body: &str| -> std::process::Output {
+        let command = format!("{setup}\n{body}\nexit 0\n");
+        Command::new(&bash_exe)
+            .args(["-i", "-c", command.as_str()])
+            .env("HOME", temp_root.join("home"))
+            .env("COSH_MARKER_TOKEN", "witness-token")
+            .env("COSH_SESSION_ID", "witness-session")
+            .env("COSH_RECOVERY_REQUEST_FILE", temp_root.join("recovery"))
+            .env(
+                "COSH_HANDOFF_REQUEST_FILE",
+                temp_root.join("handoff-request"),
+            )
+            .env("COSH_TEST_ROOT", &root)
+            .output()
+            .unwrap()
+    };
+    let assert_ok = |label: &str, output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    // [tri-state] The bounded detector returns match / negative / incomplete by
+    // budget, independent of source. Asserted on the result variable: the
+    // `bash -i -c` harness truncates giant `history` display, so giant content
+    // preservation is witnessed by the real-PTY relay tests reading
+    // .bash_history (routing_c3_oversized_benign_* / imported_secret_*).
+    assert_ok(
+        "bounded detector tri-state by budget",
+        run(r#"
+printf -v SMALL '%100s' ''
+SMALL=${SMALL// /P}
+_cosh_detect_secret_bounded "echo $SMALL"
+[[ "$_COSH_SECRET_RESULT" == negative ]] || { echo "small benign expected negative, got $_COSH_SECRET_RESULT" >&2; exit 1; }
+_cosh_detect_secret_bounded "echo sk-detector-witness-123456 $SMALL"
+[[ "$_COSH_SECRET_RESULT" == match ]] || { echo "small secret expected match, got $_COSH_SECRET_RESULT" >&2; exit 1; }
+_cosh_detect_secret_bounded "echo $PAD"
+[[ "$_COSH_SECRET_RESULT" == incomplete ]] || { echo "oversized benign expected incomplete, got $_COSH_SECRET_RESULT" >&2; exit 1; }
+_cosh_detect_secret_bounded "echo ${PAD:0:8000} sk-detector-witness-123456 $PAD"
+[[ "$_COSH_SECRET_RESULT" == match ]] || { echo "oversized head-window secret expected match, got $_COSH_SECRET_RESULT" >&2; exit 1; }
+"#),
+    );
+
+    // [multi-line] A within-budget multi-line secret entry is removable: the
+    // scrub deletes by the leading history number, since the multi-line
+    // identifier (<number>\n<continuation>) is not a valid `history -d`
+    // position. Pre-merge this entry survived the scrub. The entry is captured
+    // into variables (HISTIGNORE is empty so `history -s` lands; the block's own
+    // auto-recorded entry is removed via `history -d "$HISTCMD"`), and asserted
+    // present before the scrub and absent after, so the test fails if the
+    // leading-number strip is reverted.
+    assert_ok(
+        "multiline secret entry scrubbed by leading number",
+        run(r#"
+{ builtin history -d "$HISTCMD" 2>/dev/null || true
+  builtin history -s $'echo sk-multi-witness-123456\ncontinued'
+  hist_before="$(builtin history)"
+  _cosh_precmd_marker 0 > "$COSH_TEST_ROOT/precmd.out"
+  hist_after="$(builtin history)"; }
+printf '%s' "$hist_before" | grep -q "sk-multi-witness-123456" || { echo 'multi-line entry did not land before scrub' >&2; exit 1; }
+if printf '%s' "$hist_after" | grep -q "sk-multi-witness-123456"; then echo 'multi-line secret entry retained by scrub' >&2; exit 1; fi
+"#),
+    );
+
+    // [P1-degraded] Under memory overage the scrub still runs bounded tri-state
+    // detection (fork-free): a within-budget credential is removed, while
+    // benign history is preserved (no unconditional length-based deletion).
+    assert_ok(
+        "degraded overage path removes secret, preserves benign",
+        run(r#"
+{ builtin history -d "$HISTCMD" 2>/dev/null || true
+  mkdir -p "$COSH_TEST_ROOT/cg"
+  printf '200\n' > "$COSH_TEST_ROOT/cg/memory.current"
+  printf '100\n' > "$COSH_TEST_ROOT/cg/memory.high"
+  _COSH_CGROUP_DIR="$COSH_TEST_ROOT/cg"
+  builtin history -s "echo installed --api-key sk-degraded-witness-12345"
+  _cosh_precmd_marker 0 > "$COSH_TEST_ROOT/precmd.out"
+  hist_after="$(builtin history)"; }
+grep -q '"e":"p"' "$COSH_TEST_ROOT/precmd.out" || { echo 'degraded path did not emit compact boundary' >&2; exit 1; }
+if printf '%s' "$hist_after" | grep -q "sk-degraded-witness-12345"; then echo 'degraded overage path retained sensitive entry' >&2; exit 1; fi
+"#),
+    );
+
+    // [P1-3] An oversized handoff command whose secret sits outside the bounded
+    // head+tail window must still emit a redacted preexec marker.
+    assert_ok(
+        "P1-3 oversized handoff redaction",
+        run(r#"
+printf -v HEAD9 '%9000s' ''
+HEAD9=${HEAD9// /A}
+printf -v TAIL9 '%9000s' ''
+TAIL9=${TAIL9// /B}
+printf '%s sk-abcdef123456 %s' "$HEAD9" "$TAIL9" > "$COSH_HANDOFF_REQUEST_FILE"
+_cosh_prepare_staged_handoff > "$COSH_TEST_ROOT/handoff.out"
+grep -q 'redacted sensitive command' "$COSH_TEST_ROOT/handoff.out" || { echo 'oversized handoff marker not redacted' >&2; exit 1; }
+if grep -q 'sk-abcdef123456' "$COSH_TEST_ROOT/handoff.out"; then echo 'oversized handoff secret emitted verbatim' >&2; exit 1; fi
+"#),
+    );
+
+    // [P2-3] A staged handoff with an oversized last history entry must not emit
+    // the untracked preexec placeholder (orphan command-start).
+    assert_ok(
+        "P2-3 staged handoff oversized guard",
+        run(r#"
+{ printf 'echo handoff-target' > "$COSH_HANDOFF_REQUEST_FILE"
+  builtin history -d "$HISTCMD" 2>/dev/null || true
+  builtin history -s "echo $PAD"
+  _cosh_bounded_preexec_marker > "$COSH_TEST_ROOT/pre.out"; }
+[[ ! -s "$COSH_TEST_ROOT/pre.out" ]] || { echo 'orphan oversized placeholder emitted beside staged handoff' >&2; exit 1; }
+"#),
+    );
+
+    std::fs::remove_dir_all(&temp_root).ok();
+}
+
+#[test]
+fn shell_secret_detector_prefilter_precedes_regex_scans() {
+    let script = include_str!("../../src/shell_host/marker/bash.sh");
+    let function = shell_function(script, "_cosh_command_has_secret");
+    let prefilter = function
+        .find("_COSH_SECRET_CANDIDATE")
+        .expect("conservative secret prefilter");
+    let first_regex = function.find("jwt_pattern").expect("JWT regex");
+    assert!(
+        prefilter < first_regex,
+        "cheap prefilter must reject ordinary commands before regex scans"
+    );
+    let lowercase = function.find("lower=").expect("lowercase conversion");
+    assert!(
+        prefilter < lowercase,
+        "prefilter must avoid unconditional locale lowercase conversion"
+    );
+}
+
+#[test]
+fn shell_secret_prefilter_preserves_nocasematch_state() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let function = shell_function(
+        include_str!("../../src/shell_host/marker/bash.sh"),
+        "_cosh_command_has_secret",
+    );
+    for initially_enabled in [false, true] {
+        let setup = if initially_enabled {
+            "shopt -s nocasematch"
+        } else {
+            "shopt -u nocasematch"
+        };
+        let command = format!(
+            "{function}\n\
+             {setup}\n\
+             _cosh_command_has_secret 'echo ordinary' && exit 10\n\
+             if shopt -q nocasematch; then actual=1; else actual=0; fi\n\
+             [[ \"$actual\" == {expected} ]] || exit 11\n\
+             _cosh_command_has_secret 'Bearer abc' || exit 12\n\
+             if shopt -q nocasematch; then actual=1; else actual=0; fi\n\
+             [[ \"$actual\" == {expected} ]] || exit 13",
+            expected = if initially_enabled { 1 } else { 0 }
+        );
+        let output = Command::new("bash")
+            .args(["-c", command.as_str()])
+            .output()
+            .expect("nocasematch state");
+        assert!(output.status.success(), "{output:?}");
+    }
+}
+
+#[test]
+fn shell_secret_constructed_cookie_headers_stay_out_of_native_history() {
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-constructed-cookie-history-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home_dir = work_dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("home dir");
+    let headers = [
+        ": -H Coo'kie:'sid=abc123",
+        r": -H Coo\kie:sid=abc123",
+        r#": -H C"oo"kie:sid=abc123"#,
+        r": -H Set\-Coo\kie:sid=abc123",
+    ];
+    for (index, header) in headers.iter().enumerate() {
+        std::fs::write(
+            home_dir.join(".bashrc"),
+            format!(
+                "set -o history\nHISTCONTROL=ignorespace\nbuiltin history -c\nbuiltin history -s {}\n",
+                shell_arg(std::path::Path::new(header))
+            ),
+        )
+        .expect("bashrc");
+        let direct_history = work_dir.join(format!("direct-{index}.history"));
+        let recovered_history = work_dir.join(format!("recovered-{index}.history"));
+        let config = ShellHostConfig::new(format!("constructed-cookie-{index}"), &work_dir)
+            .with_env("HOME", home_dir.display().to_string());
+        let output = run_scripted_bash(
+            &config,
+            &[
+                ScriptedInput::user_line(format!(
+                    "builtin history -w {}",
+                    shell_arg(&direct_history)
+                )),
+                ScriptedInput::command(format!(" {header}\u{1b}[101~")),
+                ScriptedInput::user_line("echo safe-cookie-control"),
+                ScriptedInput::user_line(format!(
+                    "builtin history -w {}",
+                    shell_arg(&recovered_history)
+                )),
+            ],
+        )
+        .expect("scripted bash pty");
+        let terminal = String::from_utf8_lossy(&output.terminal_output);
+        for history_file in [&direct_history, &recovered_history] {
+            let history = std::fs::read_to_string(history_file).expect("native history");
+            assert!(
+                !history.contains("sid=abc123"),
+                "{header}: {history_file:?}: {history}"
+            );
+        }
+        let recovered = std::fs::read_to_string(&recovered_history).expect("recovered history");
+        assert!(recovered.contains("echo safe-cookie-control"), "{terminal}");
+        assert!(terminal.contains("safe-cookie-control"), "{terminal}");
+    }
+    std::fs::remove_dir_all(&work_dir).ok();
 }
 
 #[test]
@@ -126,6 +1218,10 @@ fn shell_secret_detectors_match_canonical_shapes_and_boundaries() {
         r"curl -H Cookie\:session=quoted-cookie-value-42",
         "curl -H Cookie':'session=quoted-cookie-value-42",
         "curl -H Coo'kie:'session=quoted-cookie-value-42",
+        ": -H Coo'kie:'sid=abc123",
+        r": -H Coo\kie:sid=abc123",
+        r#": -H C"oo"kie:sid=abc123"#,
+        r": -H Set\-Coo\kie:sid=abc123",
         r"curl -H Set\-Cookie\:csrf=quoted-cookie-value-42",
         r#"curl -H"Cookie: session=quoted-cookie-value-42""#,
         "curl -H'Cookie: session=quoted-cookie-value-42'",
@@ -650,8 +1746,8 @@ fn shell_host_bash_missing_natural_language_routes_without_command_block() {
         })
         .unwrap_or_else(|| panic!("natural-language intercept: {:?}", output.events));
 
-    assert!(intercept.command_id.is_none(), "{:?}", output.events);
-    assert!(intercept.routing.is_none(), "{:?}", output.events);
+    assert!(intercept.command_id.is_some(), "{:?}", output.events);
+    assert!(intercept.routing.is_some(), "{:?}", output.events);
     let ledger = build_command_blocks(&output.events);
     assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
     assert!(!ledger
@@ -990,9 +2086,10 @@ fn shell_host_sensitive_natural_language_routes_to_agent_with_flag() {
             .unwrap_or_else(|| panic!("{shell}: sensitive NL intercept: {:?}", output.events));
         assert_eq!(intercept.input.as_deref(), Some("<redacted>"), "{shell}");
         assert!(
-            intercept.routing.as_ref().is_some_and(
-                |routing| routing.sensitive && routing.top_level_missing == (shell == "zsh")
-            ),
+            intercept
+                .routing
+                .as_ref()
+                .is_some_and(|routing| routing.sensitive && routing.top_level_missing),
             "{shell}: {intercept:?}"
         );
         assert!(
@@ -1097,21 +2194,215 @@ fn shell_host_linux_bash_natural_language_routes_directly_to_agent() {
     let mut config = ShellHostConfig::new("bash-who-are-you", &work_dir);
     config.native_mode = false;
 
-    for input in ["Who are you", "Just do it"] {
+    let mut missed = Vec::new();
+    for input in [
+        "Who are you",
+        "Just do it",
+        "What is 6 multiplied by 7? Reply with only the number.",
+        r#""What is 6 multiplied by 7? Reply with only the number.""#,
+        "What is that number multiplied by 2?",
+        "你还好吗?我想问问",
+        "什么是mutex??",
+    ] {
         let output =
             run_scripted_bash(&config, &[ScriptedInput::user_line(input)]).expect("scripted bash");
         let terminal = String::from_utf8_lossy(&output.terminal_output);
-
-        assert!(!terminal.contains("command not found"), "{terminal}");
-        assert!(output.events.iter().any(|event| {
+        let intercepted = output.events.iter().any(|event| {
             event.kind == ShellEventKind::UserInputIntercepted
                 && event.input.as_deref() == Some(input)
-                && event.command_id.is_none()
                 && event.component.as_deref() == Some("natural_language")
-        }));
+        });
         let ledger = build_command_blocks(&output.events);
         assert!(ledger.errors.is_empty(), "{:?}", ledger.errors);
-        assert!(!ledger.blocks.iter().any(|block| block.command == input));
+        if !intercepted
+            || terminal.contains("command not found")
+            || ledger.blocks.iter().any(|block| block.command == input)
+        {
+            missed.push(format!("{input:?}: {terminal}"));
+        }
+    }
+    assert!(missed.is_empty(), "Inputs not routed to Agent: {missed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn routing_question_shapes_retain_native_command_records() {
+    if !bash_supports_command_not_found_handler() {
+        return;
+    }
+    // A whole-line-quoted string that names an existing executable runs in the
+    // shell; the classifier must not suppress its preexec record by judging the
+    // unwrapped text natural language while command-not-found never fires.
+    {
+        let work_dir = std::env::temp_dir().join(format!(
+            "cosh-question-record-exec-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let bin_dir = work_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("bin dir");
+        let executable = bin_dir.join("What is this");
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("executable");
+        make_executable(&executable);
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut config =
+            ShellHostConfig::new("question-record-exec", &work_dir).with_env("PATH", path);
+        config.native_mode = false;
+        let input = "\"What is this\"";
+        let output =
+            run_scripted_bash(&config, &[ScriptedInput::user_line(input)]).expect("scripted bash");
+        assert!(!output.events.iter().any(|event| {
+            event.kind == ShellEventKind::UserInputIntercepted
+                && event.input.as_deref() == Some(input)
+        }));
+        let ledger = build_command_blocks(&output.events);
+        assert!(
+            ledger.blocks.iter().any(|block| block.command == input),
+            "quoted existing command lost its native record: {:?}",
+            ledger.blocks
+        );
+    }
+    // An assignment-shaped word that really globs is rewritten by the shell
+    // before command-not-found; the veto must glob-probe it so the line stays
+    // shell-owned and keeps its failed-command record instead of being judged
+    // natural language and dropped from the ledger.
+    {
+        let work_dir = std::env::temp_dir().join(format!(
+            "cosh-question-record-glob-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        std::fs::create_dir_all(&work_dir).expect("work dir");
+        std::fs::write(work_dir.join("fo=bar"), "x").expect("glob match");
+        let mut config = ShellHostConfig::new("question-record-glob", &work_dir);
+        config.native_mode = false;
+        let cd_input = format!("cd {}", shell_arg(&work_dir));
+        let input = "What f?=bar Reply";
+        let output = run_scripted_bash(
+            &config,
+            &[
+                ScriptedInput::user_line(cd_input),
+                ScriptedInput::user_line(input),
+            ],
+        )
+        .expect("scripted bash");
+        assert!(!output.events.iter().any(|event| {
+            event.kind == ShellEventKind::UserInputIntercepted
+                && event.input.as_deref() == Some(input)
+        }));
+        let ledger = build_command_blocks(&output.events);
+        let block = ledger
+            .blocks
+            .iter()
+            .find(|block| block.command == input)
+            .expect("assignment-shaped glob lost its native record");
+        assert_eq!(block.exit_code, 127);
+    }
+}
+
+#[test]
+fn routing_quoted_command_alias_ownership() {
+    for shell in ["bash", "zsh"] {
+        if shell == "bash" && !bash_supports_command_not_found_handler() {
+            continue;
+        }
+        if shell == "zsh" && Command::new("zsh").arg("--version").output().is_err() {
+            continue;
+        }
+        let run = |config: &ShellHostConfig, input: &str| {
+            if shell == "bash" {
+                run_scripted_bash(config, &[ScriptedInput::user_line(input)])
+            } else {
+                run_scripted_zsh(config, &[ScriptedInput::user_line(input)])
+            }
+            .unwrap_or_else(|error| panic!("{shell}: {error}"))
+        };
+        // Quoting suppresses alias expansion, so an alias-only "why?" is a
+        // missing command and must route to the Agent rather than delegate.
+        {
+            let work_dir = std::env::temp_dir().join(format!(
+                "cosh-quoted-alias-only-{shell}-{}-{}",
+                std::process::id(),
+                unique_suffix()
+            ));
+            let home_dir = work_dir.join("home");
+            std::fs::create_dir_all(&home_dir).expect("home dir");
+            std::fs::write(
+                home_dir.join(if shell == "bash" { ".bashrc" } else { ".zshrc" }),
+                "alias 'why?=echo alias'\n",
+            )
+            .expect("shell rc");
+            let mut config = ShellHostConfig::new(format!("quoted-alias-only-{shell}"), &work_dir)
+                .with_env("HOME", home_dir.display().to_string());
+            if shell == "zsh" {
+                config = config.with_env("COSH_ZDOTDIR_ORIG", home_dir.display().to_string());
+            }
+            let input = "\"why?\"";
+            let output = run(&config, input);
+            assert!(
+                output.events.iter().any(|event| {
+                    event.kind == ShellEventKind::UserInputIntercepted
+                        && event.input.as_deref() == Some(input)
+                        && event.component.as_deref() == Some("natural_language")
+                }),
+                "{shell}: alias-only quoted question must route to Agent: {:?}",
+                output.events
+            );
+        }
+        // When the same name also resolves to an executable, the quoted word
+        // runs it (the alias does not expand), so the line stays shell-owned
+        // and keeps its native command record.
+        {
+            let work_dir = std::env::temp_dir().join(format!(
+                "cosh-quoted-alias-exe-{shell}-{}-{}",
+                std::process::id(),
+                unique_suffix()
+            ));
+            let bin_dir = work_dir.join("bin");
+            let home_dir = work_dir.join("home");
+            std::fs::create_dir_all(&bin_dir).expect("bin dir");
+            std::fs::create_dir_all(&home_dir).expect("home dir");
+            let executable = bin_dir.join("why?");
+            std::fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("executable");
+            make_executable(&executable);
+            std::fs::write(
+                home_dir.join(if shell == "bash" { ".bashrc" } else { ".zshrc" }),
+                "alias 'why?=echo alias'\n",
+            )
+            .expect("shell rc");
+            let path = format!(
+                "{}:{}",
+                bin_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let mut config = ShellHostConfig::new(format!("quoted-alias-exe-{shell}"), &work_dir)
+                .with_env("HOME", home_dir.display().to_string())
+                .with_env("PATH", path);
+            if shell == "zsh" {
+                config = config.with_env("COSH_ZDOTDIR_ORIG", home_dir.display().to_string());
+            }
+            let input = "\"why?\"";
+            let output = run(&config, input);
+            assert!(
+                !output.events.iter().any(|event| {
+                    event.kind == ShellEventKind::UserInputIntercepted
+                        && event.input.as_deref() == Some(input)
+                }),
+                "{shell}: alias+executable quoted word must stay shell-owned: {:?}",
+                output.events
+            );
+            let ledger = build_command_blocks(&output.events);
+            let block = ledger
+                .blocks
+                .iter()
+                .find(|block| block.command == input)
+                .expect("alias+executable quoted command lost its native record");
+            assert_eq!(block.exit_code, 0);
+        }
     }
 }
 
@@ -2381,15 +3672,30 @@ fn shell_host_bash_prompt_hook_observes_only_bounded_capture() {
         let function_stack = fields.next().unwrap_or_default();
         assert!(
             command.starts_with("_COSH_PROMPT_STATUS=")
+                || command.starts_with("_COSH_PROMPT_TRAP_BASE=")
                 || command.starts_with("_COSH_PROMPT_DEBUG_TRAP=")
                 || command.starts_with("_COSH_PROMPT_RETURN_TRAP=")
                 || command.starts_with("_COSH_PROMPT_ERR_TRAP=")
+                || command.starts_with("_COSH_PROMPT_TRAPS=")
+                || command == "_COSH_PROMPT_TRAPS_SAVED=0"
+                || command == "_COSH_PROMPT_TRAPS_SAVED=1"
+                || command == "(( _COSH_PROMPT_TRAPS_SAVED ))"
+                || command == "unset _COSH_PROMPT_TRAPS_SAVED"
+                || command == "[[ -f \"${_COSH_PROMPT_TRAP_BASE}.traps\" ]]"
                 || command == "_COSH_PROMPT_XTRACE=0"
                 || command == "_COSH_PROMPT_XTRACE=1"
                 || command == "(( _COSH_PROMPT_XTRACE == 1 ))"
                 || command == "unset _COSH_PROMPT_XTRACE"
                 || (command.starts_with("trap -p DEBUG >")
-                    && command.contains("COSH_RECOVERY_REQUEST_FILE")),
+                    && command.contains("COSH_RECOVERY_REQUEST_FILE"))
+                || (command.starts_with("trap -p RETURN ERR DEBUG >")
+                    && command.contains("_COSH_PROMPT_TRAP_BASE"))
+                || (command.starts_with("trap -p RETURN ERR DEBUG 2>")
+                    && command.contains("_COSH_PROMPT_TRAP_BASE"))
+                || (["DEBUG", "RETURN", "ERR"]
+                    .iter()
+                    .any(|signal| { command.starts_with(&format!("trap -p {signal} >")) })
+                    && command.contains("_COSH_PROMPT_TRAP_BASE")),
             "unexpected Cosh internals in user trap: {line}\n{trace_log}"
         );
         assert!(
@@ -2398,6 +3704,153 @@ fn shell_host_bash_prompt_hook_observes_only_bounded_capture() {
         );
     }
     assert!(terminal.contains("trace-options-preserved"), "{terminal}");
+}
+
+#[test]
+fn shell_host_bash_prompt_preserves_multiline_traps() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-shell-prompt-multiline-traps-test-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home_dir = work_dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("home dir");
+    std::fs::write(
+        home_dir.join(".bashrc"),
+        r#"trap $'printf "D1\\n"
+printf "D2\\n"' DEBUG
+trap $'printf "R1\\n"
+printf "R2\\n"' RETURN
+trap $'printf "E1\\n"
+printf "E2\\n"' ERR
+"#,
+    )
+    .expect("bashrc");
+
+    let config = ShellHostConfig::new("prompt-multiline-traps-test", &work_dir)
+        .with_env("HOME", home_dir.display().to_string());
+    let output = run_scripted_bash(
+        &config,
+        &[ScriptedInput::user_line("trap -p RETURN ERR DEBUG")],
+    )
+    .expect("scripted bash pty");
+    let terminal = String::from_utf8_lossy(&output.terminal_output);
+    for (action, signal) in [("R2", "RETURN"), ("E2", "ERR"), ("D2", "DEBUG")] {
+        let expected = format!("printf \"{action}\\n\"' {signal}");
+        assert!(
+            terminal.contains(&expected),
+            "missing {expected}: {terminal}"
+        );
+    }
+    assert!(!terminal.contains("unexpected EOF"), "{terminal}");
+    assert!(!terminal.contains("syntax error"), "{terminal}");
+}
+
+#[test]
+fn shell_host_bash_prompt_preserves_runtime_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-prompt-runtime-umask-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home_dir = work_dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("home dir");
+    std::fs::write(
+        home_dir.join(".bashrc"),
+        "umask 022\nPROMPT_COMMAND='if [[ ${USER_CHANGE_MASK:-0} == 1 ]]; then umask 027; unset USER_CHANGE_MASK; fi'\n",
+    )
+    .expect("bashrc");
+    let command_file = work_dir.join("command.file");
+    let hook_file = work_dir.join("hook.file");
+    let config = ShellHostConfig::new("prompt-runtime-umask", &work_dir)
+        .with_env("HOME", home_dir.display().to_string());
+    let output = run_scripted_bash(
+        &config,
+        &[
+            ScriptedInput::user_line("umask 077"),
+            ScriptedInput::user_line(format!(
+                "printf 'COMMAND-MASK='; umask; : > {}",
+                shell_arg(&command_file)
+            )),
+            ScriptedInput::user_line("USER_CHANGE_MASK=1"),
+            ScriptedInput::user_line(format!(
+                "printf 'HOOK-MASK='; umask; : > {}",
+                shell_arg(&hook_file)
+            )),
+        ],
+    )
+    .expect("scripted bash pty");
+    let terminal = String::from_utf8_lossy(&output.terminal_output);
+    assert!(terminal.contains("COMMAND-MASK=0077"), "{terminal}");
+    assert!(terminal.contains("HOOK-MASK=0027"), "{terminal}");
+    for (file, expected_mode) in [(&command_file, 0o600), (&hook_file, 0o640)] {
+        let mode = std::fs::metadata(file)
+            .expect("created file")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, expected_mode, "{file:?}: {terminal}");
+    }
+    let snapshot = work_dir.join("terminal-recovery-request.prompt.traps");
+    assert_eq!(
+        std::fs::metadata(snapshot)
+            .expect("snapshot")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    std::fs::remove_dir_all(&work_dir).ok();
+}
+
+#[test]
+fn shell_host_bash_prompt_snapshot_supports_noclobber() {
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-prompt-noclobber-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let home_dir = work_dir.join("home");
+    std::fs::create_dir_all(&home_dir).expect("home dir");
+    std::fs::write(home_dir.join(".bashrc"), "set -C\ntrap ':' ERR\n").expect("bashrc");
+    let config = ShellHostConfig::new("prompt-noclobber", &work_dir)
+        .with_env("HOME", home_dir.display().to_string());
+    let output = run_scripted_bash(
+        &config,
+        &[
+            ScriptedInput::user_line("set -C"),
+            ScriptedInput::user_line("[[ -o noclobber ]] && printf 'NOCLOBBER-PRESERVED\\n'"),
+            ScriptedInput::user_line("echo prompt-still-ready"),
+        ],
+    )
+    .expect("scripted bash pty");
+    let terminal = String::from_utf8_lossy(&output.terminal_output);
+    assert!(terminal.contains("NOCLOBBER-PRESERVED"), "{terminal}");
+    assert!(
+        !terminal.lines().any(|line| {
+            line.contains(".prompt.traps:") && line.contains("cannot overwrite existing file")
+        }),
+        "{terminal}"
+    );
+    let snapshot = std::fs::read_to_string(work_dir.join("terminal-recovery-request.prompt.traps"))
+        .expect("snapshot");
+    assert!(
+        snapshot.contains("trap -- ':' ERR"),
+        "{snapshot}: {terminal}"
+    );
+    assert!(
+        output.events.iter().any(|event| {
+            event.kind == ShellEventKind::CommandCompleted && event.exit_code == Some(0)
+        }),
+        "{:?}",
+        output.events
+    );
+    std::fs::remove_dir_all(&work_dir).ok();
 }
 
 #[test]

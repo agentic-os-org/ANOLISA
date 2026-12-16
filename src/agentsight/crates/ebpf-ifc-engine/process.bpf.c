@@ -203,6 +203,7 @@ struct {
 #define INODE_GUARD_RENAME  2
 #define INODE_GUARD_WRITE   4
 #define INODE_GUARD_TREE    8
+#define INODE_GUARD_READ    16
 
 /* Returns the guard entry when the inode is guarded for guard_flag in the
  * caller's domain, NULL otherwise. */
@@ -340,6 +341,8 @@ struct te_policy_domain_val {
 	__u64 tree_mask;
 	__u64 delete_mask;
 	__u64 ordinary_write_mask;
+	/* Directory-tree read targets only; exact-file reads use inode guards. */
+	__u64 read_mask;
 	__u64 protection_set_id;
 	struct inode_guard_val guard;
 };
@@ -974,6 +977,12 @@ struct {
 	__type(key, __u32);
 	__type(value, struct fd_scratch);
 } ts_fd_scratch SEC(".maps");
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct fileptr_ref);
+} ts_fptr_scratch SEC(".maps");
 
 static __always_inline struct exec_scratch *exec_scratch_buf(void)
 {
@@ -1001,6 +1010,13 @@ static __always_inline struct fd_scratch *fd_scratch_buf(void)
 	__u32 key = 0;
 
 	return bpf_map_lookup_elem(&ts_fd_scratch, &key);
+}
+
+static __always_inline struct fileptr_ref *fileptr_scratch_buf(void)
+{
+	__u32 key = 0;
+
+	return bpf_map_lookup_elem(&ts_fptr_scratch, &key);
 }
 
 static __always_inline struct mmap_ref *mmap_scratch_buf(void)
@@ -1031,16 +1047,20 @@ static __always_inline int te_file_id_equal(const struct file_id *a,
 static __noinline void te_store_fileptr_ref(struct file *file,
 					    const struct fd_ref *ref)
 {
-	struct fileptr_ref fpref = {};
+	struct fileptr_ref *fpref;
 	__u64 key;
 
 	if (!file)
 		return;
-	if (te_resolve_file_id_from_file(file, &fpref.backing) < 0)
+	fpref = fileptr_scratch_buf();
+	if (!fpref)
 		return;
-	fpref.ref = *ref;
+	__builtin_memset(fpref, 0, sizeof(*fpref));
+	if (te_resolve_file_id_from_file(file, &fpref->backing) < 0)
+		return;
+	fpref->ref = *ref;
 	key = (__u64)file;
-	bpf_map_update_elem(&ts_fileptr, &key, &fpref, BPF_ANY);
+	bpf_map_update_elem(&ts_fileptr, &key, fpref, BPF_ANY);
 }
 
 static __always_inline struct fileptr_ref *te_lookup_fileptr_ref(struct file *file)
@@ -1464,6 +1484,7 @@ static __always_inline void copy_violation_provenance(struct event *v,
 		return;
 	v->prov_label = p->label;
 	v->prov_timestamp_ns = p->timestamp_ns;
+	v->prov_start_boottime = p->start_boottime;
 	v->prov_pid = p->pid;
 	v->prov_op = p->op;
 	v->prov_ip = p->ip;
@@ -1482,6 +1503,7 @@ static __always_inline void fill_violation_provenance(struct event *v, pid_t pid
 	v->matched_label = 0;
 	v->prov_label = 0;
 	v->prov_timestamp_ns = 0;
+	v->prov_start_boottime = 0;
 	v->prov_pid = 0;
 	v->prov_op = 0;
 	v->prov_ip = 0;
@@ -1548,6 +1570,7 @@ static __always_inline void emit_violation(pid_t pid, unsigned int rule_id,
 	v->domain_id = domain_id;
 	v->session_root = te_root(pid);
 	v->timestamp_ns = bpf_ktime_get_ns();
+	v->process_start_boottime = BPF_CORE_READ(task, start_boottime);
 	v->taint_rule_id = rule_id;
 	v->conn_ip = conn_ip;
 	v->taint_label = te_labels_for_domain(pid, domain_id);
@@ -2568,6 +2591,8 @@ static __always_inline void te_inode_guard_violation(
 		      op, /*blocked=*/1, /*killed=*/0, TEFFECT_BLOCK);
 }
 
+#include "file_read_guard.bpf.h"
+
 static __always_inline int te_handle_file_permission(struct file *file,
 						     __u32 access, __u32 mode)
 {
@@ -3025,6 +3050,13 @@ int BPF_PROG(enforce_bprm_check_security, struct linux_binprm *bprm)
 SEC("lsm/file_open")
 int BPF_PROG(enforce_file_open, struct file *file)
 {
+	unsigned int flags = BPF_CORE_READ(file, f_flags);
+	/* O_PATH holds identity only and cannot read file contents. */
+	if (!(flags & 010000000) && (flags & O_ACCMODE) != O_WRONLY) {
+		int rc = te_deny_file_read(file);
+		if (rc)
+			return rc;
+	}
 #ifdef INODE_GUARD_ONLY
 	return te_handle_file_permission(file,
 		te_access_from_open_flags(BPF_CORE_READ(file, f_flags)), TE_MODE_BLOCK);
@@ -3052,6 +3084,14 @@ int BPF_PROG(enforce_mmap_file, struct file *file, unsigned long reqprot,
 	(void)reqprot;
 	if (!file)
 		return 0;
+	int rc = te_deny_file_read(file);
+	if (rc)
+		return rc;
+#ifdef INODE_GUARD_ONLY
+	/* File guards need no taint propagation; credential policies keep existing behavior. */
+	if (!(policy_features & TE_POLICY_FILE_FLOW))
+		return 0;
+#endif
 	return te_handle_file_permission(file, te_access_from_mmap(prot, flags),
 					 TE_MODE_BLOCK);
 }
@@ -3071,6 +3111,13 @@ int BPF_PROG(enforce_file_mprotect, struct vm_area_struct *vma,
 		return 0;
 	vm_flags = BPF_CORE_READ(vma, vm_flags);
 	map_flags = (vm_flags & VM_SHARED) ? MAP_SHARED : MAP_PRIVATE;
+	int rc = te_deny_file_read(file);
+	if (rc)
+		return rc;
+#ifdef INODE_GUARD_ONLY
+	if (!(policy_features & TE_POLICY_FILE_FLOW))
+		return 0;
+#endif
 	return te_handle_file_permission(file,
 					 te_access_from_mmap(prot, map_flags),
 					 TE_MODE_BLOCK);
@@ -3095,7 +3142,10 @@ int BPF_PROG(enforce_file_permission, struct file *file, int mask, int ret)
 {
 	if (ret)
 		return ret;
-	int rc = te_policy_handle_file_permission(file, mask);
+	int rc = (mask & MAY_READ) ? te_deny_file_read(file) : 0;
+	if (rc)
+		return rc;
+	rc = te_policy_handle_file_permission(file, mask);
 	if (rc)
 		return rc;
 	return te_handle_file_permission(file, te_access_from_perm_mask(mask),
@@ -3283,6 +3333,13 @@ static __always_inline int te_guard_rename(const struct path *old_dir,
 				return -EPERM;
 			}
 		}
+		if (policy_domain && policy_domain->read_mask) {
+			int rc = te_guard_tree_read_rename(pid, policy_domain,
+				old_dir, old_dentry, new_dir, new_dentry,
+				flags, flags_valid);
+			if (rc)
+				return rc;
+		}
 	}
 
 	/* Existing path-based rule evaluation */
@@ -3320,6 +3377,15 @@ int BPF_PROG(enforce_path_rename_legacy, const struct path *old_dir,
 	bool valid = value && bpf_ktime_get_ns() - value->entered_ns < 30000000000ULL;
 	unsigned int flags = valid ? value->flags : 0;
 	return te_guard_rename(old_dir, old_dentry, new_dir, new_dentry, flags, valid);
+}
+
+SEC("lsm/path_link")
+int BPF_PROG(enforce_path_link, struct dentry *old_dentry,
+	     const struct path *new_dir, struct dentry *new_dentry, int ret)
+{
+	if (ret)
+		return ret;
+	return te_guard_tree_read_link(old_dentry, new_dir, new_dentry);
 }
 
 SEC("lsm/socket_connect")
@@ -4739,7 +4805,7 @@ int trace_splice_exit(struct trace_event_raw_sys_exit *ctx)
 SEC("tp/syscalls/sys_enter_membarrier")
 int cap_drain_tick(struct trace_event_raw_sys_enter *ctx)
 {
-	(void)ctx;
-	cap_drain_current();
+	cap_drain_current((__u32)ctx->args[0], (__u32)ctx->args[1],
+			  (__u32)ctx->args[2]);
 	return 0;
 }

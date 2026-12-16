@@ -58,13 +58,13 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::ApprovalKeysPrefix => "Keys: ",
         MessageId::ApprovalKeysText => "Left/Right select  Enter confirm  d details  Esc cancel",
         MessageId::ApprovalExecutableToolPolicy => {
-            "Policy: user approval is required before any executable tool request."
+            "This tool request requires your approval."
         }
         MessageId::ApprovalExecutableToolPolicyExtra => {
-            "Only approved read-only Bash/shell tool requests may run in this MVP."
+            "Approved Bash/Shell commands run in the foreground Shell after validation."
         }
         MessageId::ApprovalCommandDefaultPolicy => {
-            "Default: deny. Approved command is rechecked by read-only broker."
+            "Default: deny. Approved commands run in the foreground Shell after validation."
         }
         MessageId::ApprovalRunShellCommandPrompt => "Run shell command?",
         MessageId::ApprovalRunBashCommandPrompt => "Run Bash command?",
@@ -152,6 +152,8 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "Provider-native shell tool allowed"
         }
         MessageId::ApprovalHookHeading => "Hook review",
+        MessageId::ApprovalHookNoticeSummary => "{count} Hook notice(s) · Details",
+        MessageId::ApprovalHookNoticeCompact => "{hook} ({count}) · Details",
         MessageId::ApprovalRiskDetailLabel => "Risk: ",
         MessageId::ApprovalRiskLevelHigh => "high risk",
         MessageId::ApprovalRiskLevelMedium => "medium risk",
@@ -177,6 +179,29 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::ApprovalRiskPhraseCommandSubstitution => "command substitution",
         MessageId::ApprovalRiskPhraseRedirectionWrite => "write redirection",
         MessageId::ApprovalRiskPhraseAwkShellExecution => "awk shell execution",
+        MessageId::ApprovalRiskPhraseGitRepoConfigExecution => "may run repo-embedded scripts",
+        MessageId::ApprovalCommandOutputUnredacted => "Terminal output is not redacted.",
+        MessageId::ApprovalTurnOutputUnredacted => "Approve this. Eligible queued/new shell tools skip prompts this turn; output as-is.",
+        MessageId::ApprovalOutputScrollback => "Output may stay in scrollback.",
+        MessageId::ApprovalOutputEnvironment => "Environment values may expose secrets as-is.",
+        MessageId::ApprovalOutputSensitive => "Sensitive content may be shown as-is.",
+        MessageId::ApprovalOutputArguments => "Full process arguments may expose secrets as-is.",
+        MessageId::ApprovalOutputUnknown => "Unpredictable output; terminal shows it as-is.",
+        MessageId::ApprovalOutputCombined => "{sources}: possible secrets, shown as-is.",
+        MessageId::ApprovalOutputSourceEnvironment => "Env values",
+        MessageId::ApprovalOutputSourceSensitive => "sensitive content",
+        MessageId::ApprovalOutputSourceArguments => "full args",
+        MessageId::ApprovalOutputCombinedCompact => "Env values / sensitive data / full args: secrets may show as-is.",
+        MessageId::ApprovalDetailsPagingKeys => "Up/Down page · Left/Right actions",
+        MessageId::ApprovalDetailsPagePosition => "Page {page}/{pages}",
+        MessageId::ApprovalTerminalBoundaryDetails => "Live terminal output is shown as-is and may stay in scrollback. Redaction of model messages or audit copies does not redact the terminal.",
+        MessageId::ApprovalPreviewBoundaryDetails => "Model previews and audit copies have separate limits. preview_redacted may mean truncation or home-path replacement, not necessarily secrets. preview_included does not prove secrets are absent.",
+        MessageId::ApprovalTurnScopeDetails => "Allow all this turn approves the current request and eligible queued and later shell tools in the same turn. High-risk requests, forced Hooks, local shell requests, missing execution bindings and blocked retries remain excluded.",
+        MessageId::ApprovalHelpBoundaryGroup => "Approval boundaries",
+        MessageId::ApprovalHelpTerminalLabel => "Terminal output",
+        MessageId::ApprovalHelpPreviewLabel => "Model preview / audit",
+        MessageId::ApprovalHelpTurnLabel => "Allow all this turn",
+        MessageId::ApprovalIrrecoverableWarningCompact => "Reboot/halt: SSH drops; unsaved work lost.",
         MessageId::ApprovalRiskLevelUnknown => "unknown risk",
         MessageId::ApprovalTurnExtensionSubject => "Agent turn budget",
         MessageId::ApprovalTurnExtensionPreview => {

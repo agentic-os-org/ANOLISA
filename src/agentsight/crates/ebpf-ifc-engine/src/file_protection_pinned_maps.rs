@@ -23,6 +23,29 @@ pub struct PinnedFileProtectionMaps {
 }
 
 impl PinnedEngine {
+    /// Advertised only when every kernel hook required for read denial is attached.
+    pub fn supports_file_read_guard(&self) -> bool {
+        self.supports_file_permission_guard()
+            && [
+                "enforce_file_open",
+                "enforce_mmap_file",
+                "enforce_file_mprotect",
+            ]
+            .iter()
+            .all(|name| self.paths.link(name).try_exists().unwrap_or(false))
+    }
+
+    /// Adds the link guard that keeps tree-protected inodes from gaining names
+    /// outside the classified scope.
+    pub fn supports_tree_read_guard(&self) -> bool {
+        self.supports_file_read_guard()
+            && self
+                .paths
+                .link("enforce_path_link")
+                .try_exists()
+                .unwrap_or(false)
+    }
+
     /// Begins an inactive generation after checking live map usage and capacities.
     pub fn begin_file_protection_generation(
         &self,
@@ -287,6 +310,7 @@ impl FileProtectionMapWriter for PinnedFileProtectionMaps {
             tree_mask: value.tree_mask,
             delete_mask: value.delete_mask,
             ordinary_write_mask: value.ordinary_write_mask,
+            read_mask: value.read_mask,
             protection_set_id: value.protection_set_id,
             guard: Self::guard(domain, value.guard),
         };

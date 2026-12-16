@@ -22,6 +22,7 @@ pub mod write_file;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -79,12 +80,14 @@ pub enum ToolKind {
     Other,
 }
 
+#[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub session_id: String,
     pub project_root: PathBuf,
     workspace: SessionWorkspace,
     runtime: ToolRuntimeContext,
+    approved_skill: Option<SkillConfig>,
 }
 
 /// Runtime-owned metadata exposed to tools without placing dynamic values in
@@ -98,6 +101,8 @@ pub(crate) struct ToolRuntimeContext {
     pub(crate) compacted_through: Option<usize>,
     pub(crate) tools: Vec<String>,
     pub(crate) active_extensions: Vec<String>,
+    pub(crate) cleanup_failure: Option<Arc<AtomicBool>>,
+    pub(crate) retain_mcp_result: bool,
 }
 
 const WORKSPACE_FILE_TOOLS: &[&str] = &[
@@ -213,6 +218,14 @@ impl SessionWorkspace {
 }
 
 impl ToolContext {
+    pub(crate) fn retain_mcp_result(&self) -> bool {
+        self.runtime.retain_mcp_result
+    }
+
+    pub(crate) fn cleanup_failure(&self) -> Option<Arc<AtomicBool>> {
+        self.runtime.cleanup_failure.clone()
+    }
+
     pub(crate) fn new(cwd: PathBuf, session_id: String, project_root: PathBuf) -> Self {
         let workspace = SessionWorkspace::new(&project_root);
         Self {
@@ -221,6 +234,7 @@ impl ToolContext {
             project_root,
             workspace,
             runtime: ToolRuntimeContext::default(),
+            approved_skill: None,
         }
     }
 
@@ -237,7 +251,20 @@ impl ToolContext {
             project_root,
             workspace,
             runtime,
+            approved_skill: None,
         }
+    }
+
+    pub(crate) fn with_approved_skill(&self, skill: SkillConfig) -> Self {
+        let mut context = self.clone();
+        context.approved_skill = Some(skill);
+        context
+    }
+
+    pub(crate) fn approved_skill(&self, name: &str) -> Option<&SkillConfig> {
+        self.approved_skill
+            .as_ref()
+            .filter(|skill| skill.name == name)
     }
 
     fn workspace(&self) -> Result<Arc<workspace_fs::WorkspaceFs>, String> {
@@ -273,6 +300,9 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
     async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String>;
 }
 
@@ -322,6 +352,7 @@ impl ToolRegistry {
         if selection == "default" {
             return Ok(());
         }
+        let selection = if selection == "empty" { "" } else { selection };
 
         let selected: std::collections::HashSet<_> = selection
             .split(',')
@@ -344,6 +375,23 @@ impl ToolRegistry {
             .retain(|name, _| selected.contains(name.as_str()));
         self.ask_user_question_enabled = selected.contains("ask_user_question");
         Ok(())
+    }
+
+    pub(crate) fn public_headless_files(mode: crate::cli::PublicFileTools) -> Self {
+        let mut registry = Self::new();
+        registry.ask_user_question_enabled = false;
+        if mode == crate::cli::PublicFileTools::None {
+            return registry;
+        }
+        registry.register(Box::new(read_file::ReadFileTool::new()));
+        registry.register(Box::new(grep::GrepTool));
+        registry.register(Box::new(glob::GlobTool));
+        registry.register(Box::new(list_directory::ListDirectoryTool));
+        if mode == crate::cli::PublicFileTools::Write {
+            registry.register(Box::new(write_file::WriteFileTool));
+            registry.register(Box::new(edit::EditTool));
+        }
+        registry
     }
 
     pub fn supports_ask_user_question(&self) -> bool {
@@ -409,7 +457,7 @@ impl ToolRegistry {
     /// Convenience constructor for tests that don't need a real SkillManager.
     #[cfg(test)]
     pub fn with_defaults_for_test() -> Self {
-        let mgr = SkillManager::new(PathBuf::from("/tmp"), vec![], vec![]);
+        let mgr = SkillManager::new(PathBuf::from("/tmp"), vec![], vec![], vec![]);
         Self::with_defaults(mgr)
     }
 
@@ -532,6 +580,18 @@ mod tests {
         registry
             .retain_selected_tools("")
             .expect("empty selection is valid");
+
+        assert!(registry.names().is_empty());
+        assert!(registry.declarations().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_tool_selection_removes_builtin_and_pseudo_tools() {
+        let mut registry = ToolRegistry::with_defaults_for_test();
+
+        registry
+            .retain_selected_tools("empty")
+            .expect("empty keyword is valid");
 
         assert!(registry.names().is_empty());
         assert!(registry.declarations().is_empty());

@@ -1,7 +1,7 @@
 //! Exercise a local Provider through a synthetic Adapter boundary, without an Agent.
 
+use aw_core::admission::AdapterCapabilities;
 use aw_host::{FailureAction, Host, ProcessContext};
-use aw_provider::admission::AdapterCapabilities;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cancelled = AtomicBool::new(false);
     // Synthetic capabilities exercise composition; they certify no Agent version.
     let capabilities = AdapterCapabilities {
+        post_permission: false,
         failure_actions: Default::default(),
         adapter: "qoder".into(),
         version: "host-example".into(),

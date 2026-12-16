@@ -8,7 +8,7 @@ _SEC_CORE_MAKE_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 python-code-pretty: ## Format Python code using black and isort
 	@echo "🎨 Formatting code with black and isort..."
 	@uv run --project agent-sec-cli isort --settings-path ../.. --profile black --line-length 80 --skip-glob "*/backend-skill/templates/*" .
-	@uv run --project agent-sec-cli black --force-exclude "backend-skill/templates/" .
+	@uv run --project agent-sec-cli black --config agent-sec-cli/pyproject.toml --force-exclude "backend-skill/templates/" .
 
 .PHONY: python-lint
 python-lint: ## Run ruff lint check on all Python code (no fix)
@@ -42,22 +42,28 @@ rust-code-pretty: ## Format Rust code with cargo fmt (agent-sec-cli + V2 + linux
 	cd linux-sandbox && cargo fmt
 
 .PHONY: rust-fmt-check
-rust-fmt-check: ## Check Rust formatting without modifying files
+rust-fmt-check: rust-fmt-check-legacy ## Check Rust formatting without modifying files
 	@echo "🔍 Checking Rust formatting..."
-	cd agent-sec-cli && cargo fmt --all -- --check
 	cd v2 && cargo fmt --all -- --check
 	cd linux-sandbox && cargo fmt -- --check
 
+.PHONY: rust-fmt-check-legacy
+rust-fmt-check-legacy: ## Check formatting in the legacy Rust workspace
+	cd agent-sec-cli && cargo fmt --all -- --check
+
 .PHONY: rust-lint
-rust-lint: ## Run cargo clippy on Rust crates (linux-sandbox on Linux only)
+rust-lint: rust-lint-legacy ## Run cargo clippy on Rust crates (linux-sandbox on Linux only)
 	@echo "🔍 Running cargo clippy..."
-	cd agent-sec-cli && { $(PYO3_PIN); cargo clippy --workspace --all-targets -- -D warnings; }
 	cd v2 && cargo clippy --workspace --all-targets --locked -- -D warnings
 	@if [ "$$(uname -s)" = "Linux" ]; then \
 		cd linux-sandbox && cargo clippy --all-targets -- -D warnings; \
 	else \
 		echo "  (linux-sandbox clippy skipped: requires Linux)"; \
 	fi
+
+.PHONY: rust-lint-legacy
+rust-lint-legacy: ## Run Clippy for the legacy Rust workspace
+	cd agent-sec-cli && { $(PYO3_PIN); cargo clippy --workspace --all-targets -- -D warnings; }
 
 # =============================================================================
 # TEST
@@ -67,7 +73,7 @@ rust-lint: ## Run cargo clippy on Rust crates (linux-sandbox on Linux only)
 test-python: ## Run Python unit and integration tests
 	@echo "🧪 Running Python tests..."
 	cd agent-sec-cli && uv sync
-	uv run --project agent-sec-cli pytest tests/ --ignore=tests/e2e/ --ignore=tests/v2 -v
+	uv run --project agent-sec-cli pytest -o "pythonpath=$(CURDIR)/skill-score-runtime/src" tests/ --ignore=tests/e2e/ --ignore=tests/v2 -v
 	uv run --project agent-sec-cli pytest tests/e2e/cli -v
 	uv run --project agent-sec-cli pytest tests/e2e/daemon -v
 	uv run --project agent-sec-cli pytest tests/e2e/prompt-scanner -v
@@ -113,8 +119,10 @@ test-e2e-rpm-v2: ## Run E2E tests against V2 RPM-installed binaries
 	@# The shared code-scanner E2E imports rule metadata before it can decide
 	@# whether source-only inventory assertions apply to this installed V2 RPM.
 	@python3 -c 'import yaml' >/dev/null 2>&1 || pip3 install --quiet pyyaml
-	CODE_SCANNER_E2E_SKIP_TELEMETRY=1 PII_E2E_RUNTIME=v2 OBS_E2E_RUNTIME=v2 SEC_EVENTS_E2E_RUNTIME=v2 PII_HOOK_LAYOUT=$(PII_HOOK_LAYOUT) SKILLSEC_HOOK_LAYOUT=$(SKILLSEC_HOOK_LAYOUT) python3 -m pytest tests/e2e/ tests/v2/ \
+	CODE_SCANNER_E2E_SKIP_TELEMETRY=1 PII_E2E_RUNTIME=v2 OBS_E2E_RUNTIME=v2 SEC_EVENTS_E2E_RUNTIME=v2 PROMPT_SCANNER_E2E_RUNTIME=v2 PII_HOOK_LAYOUT=$(PII_HOOK_LAYOUT) SKILLSEC_HOOK_LAYOUT=$(SKILLSEC_HOOK_LAYOUT) python3 -m pytest tests/e2e/ tests/v2/ \
 		--import-mode=importlib -ra \
+		--ignore=tests/v2/systemd/test_gateway.py \
+		--ignore=tests/v2/gateway/test_addon_blackbox.py \
 		--ignore=tests/e2e/cli/test_observability_record_jsonl_e2e.py \
 		--ignore=tests/e2e/cli/test_observability_record_sqlite_e2e.py \
 		--ignore=tests/e2e/cli/test_skill_ledger_analyze_e2e.py \
@@ -153,12 +161,17 @@ test-e2e-source-build: test-e2e-source-build-v2 ## Run V2 E2E tests against sour
 test-python-coverage: ## Run Python tests with coverage report
 	@echo "🧪 Running Python tests with coverage..."
 	cd agent-sec-cli && uv sync
-	uv run --project agent-sec-cli pytest tests/ \
+	uv run --project agent-sec-cli pytest -o "pythonpath=$(CURDIR)/skill-score-runtime/src" tests/ \
 		--ignore=tests/e2e/linux-sandbox \
 		--ignore=tests/e2e/skill-ledger \
 		--ignore=tests/e2e/skill-signing \
 		--ignore=tests/v2 \
+		-n auto --dist loadgroup \
 		-v --cov --cov-config=agent-sec-cli/pyproject.toml --cov-report=xml --cov-report=term-missing
+
+.PHONY: test-gateway-addon
+test-gateway-addon: ## Run secret gateway addon tests (black-box suite needs MITMDUMP=<standalone mitmdump>)
+	cd tests/v2/gateway && python3 -m unittest -v test_policy test_addon_blackbox
 
 .PHONY: test-rust
 test-rust: ## Run Rust tests (agent-sec-cli + V2; linux-sandbox on Linux only)
@@ -179,11 +192,78 @@ test-rust-v2: ## Run V2 Rust tests and verify daemon server identity separately
 	cd v2 && cargo test --locked -p asc-daemon-client --test transport untrusted_server_is_rejected_before_request_bytes_are_sent -- --exact
 
 .PHONY: test-rust-v2-sandbox-coverage
-test-rust-v2-sandbox-coverage: ## Cover V2 sandbox contracts, execution and CLI tests
-	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov --locked --no-fail-fast \
-		--cobertura --output-path ../rust-v2-coverage.xml \
+test-rust-v2-sandbox-coverage: ## Cover all V2 workspace members, including sandbox integration tests
+	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov --workspace --locked --no-fail-fast \
+		--no-report \
 		--features asc-daemon-client/testing \
-		-p asc-policy-types -p asc-pep-runtime -p asc-cli
+		-- --skip untrusted_server_is_rejected_before_request_bytes_are_sent
+ifeq ($(ASC_SANDBOX_INTEGRATION),1)
+	$(MAKE) test-authorized-sandbox-coverage
+endif
+	cd v2 && cargo llvm-cov report --cobertura --output-path ../rust-v2-coverage.xml
+
+.PHONY: test-rust-v2-coverage
+test-rust-v2-coverage: ## Cover every V2 crate; VM-only cases run in the Linux E2E job
+	cd v2 && cargo llvm-cov clean --workspace
+	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov nextest --workspace --locked --no-fail-fast \
+		--no-report --features asc-daemon-client/testing \
+		-E 'not test(/untrusted_server_is_rejected_before_request_bytes_are_sent|sandbox_terminal_and_nonterminal_lifecycle|cedar_permissions_are_enforced_by_the_real_linux_helper|hook_rereads_cedar_for_each_authorization_request|scope_snapshot_survives_members_exiting_mid_enumeration|token_file_reads_private_bounded_values_trims_one_line_ending_and_never_echoes_errors|token_helpers_refuse_untrusted_paths_permissions_links_and_nonregular_files|fake_file_is_create_new_private_and_validation_or_generation_failure_creates_nothing/)'
+
+.PHONY: test-sandbox-cli-coverage
+test-sandbox-cli-coverage: ## Run the VM-only CLI cases, including the root Hook case
+	@test "$(ASC_SANDBOX_INTEGRATION)" = 1
+	@test -x "$(ASC_SANDBOX_HELPER)"
+	cd v2 && cargo llvm-cov clean --workspace
+	cd v2 && AGENT_SEC_TEST_SKIP_SERVER_UID_CHECK=1 cargo llvm-cov --locked --no-report \
+		-p asc-cli --features asc-daemon-client/testing --test sandbox --test sandbox_permissions \
+		-- --skip json_and_cedar_reach_the_direct_backend_without_a_daemon \
+		--skip hook_rereads_cedar_for_each_authorization_request
+	set -eu; cd v2; \
+		eval "$$(CARGO_TARGET_DIR="$$PWD/target/llvm-cov-target" cargo llvm-cov show-env --sh)"; \
+		binary=$$(cargo test --locked -p asc-cli --features asc-daemon-client/testing \
+			--target-dir "$$CARGO_LLVM_COV_TARGET_DIR" --test sandbox_permissions --no-run --message-format=json | \
+			jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
+		test -n "$$binary"; \
+		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --exact hook_rereads_cedar_for_each_authorization_request; \
+		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" --ignored --exact shell_denial::blocked_shell_reports_unconfirmed_receipt_and_never_returns_a_launcher; \
+		sudo chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
+		cp "$(abspath $(ASC_SANDBOX_HELPER))" "$$CARGO_LLVM_COV_TARGET_DIR/debug/linux-sandbox"; \
+		python3 ../tests/e2e/linux-sandbox/strict_cli.py "$$CARGO_LLVM_COV_TARGET_DIR/debug/agent-sec-cli"
+	$(MAKE) test-landlock-coverage
+
+.PHONY: test-landlock-coverage
+test-landlock-coverage: ## Add standalone Landlock kernel samples to the V2 profiles
+	@if [ "$(ASC_TASK_LANDLOCK_INTEGRATION)" = 1 ] || sudo -n grep -qw landlock /sys/kernel/security/lsm; then \
+		cd v2 && export ASC_TASK_LANDLOCK_INTEGRATION=1 && \
+		cargo llvm-cov --locked --no-report -p asc-landlock --lib && \
+		cargo llvm-cov --locked --no-report -p asc-cli --test landlock_task && \
+		if sudo -n true; then \
+			set -eu; \
+			eval "$$(CARGO_TARGET_DIR="$$PWD/target/llvm-cov-target" cargo llvm-cov show-env --sh)"; \
+			binary=$$(cargo test --locked -p asc-cli --target-dir "$$CARGO_LLVM_COV_TARGET_DIR" \
+				--test landlock_task --no-run --message-format=json | \
+				jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'); \
+			test -n "$$binary"; \
+			sudo -n env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" "$$binary" \
+				--ignored --exact reports::launch_reports_to_a_cross_uid_supervisor; \
+			sudo -n chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw; \
+		fi; \
+	fi
+
+.PHONY: test-authorized-sandbox-coverage
+test-authorized-sandbox-coverage: ## Add real authorization and Cosh samples to the V2 profiles
+	@test "$(ASC_SANDBOX_INTEGRATION)" = 1
+	@test -x "$(ASC_SANDBOX_HELPER)"
+	cargo build --locked --manifest-path ../cosh-ng/Cargo.toml -p cosh-core --bin cosh-core --target-dir ../cosh-ng/target
+	set -eu; cd v2; \
+		eval "$$(CARGO_TARGET_DIR="$$PWD/target/llvm-cov-target" cargo llvm-cov show-env --sh)"; \
+		bin="$$CARGO_LLVM_COV_TARGET_DIR/debug"; \
+		cargo build --locked --target-dir "$$CARGO_LLVM_COV_TARGET_DIR" -p asc-cli -p asc-daemon; \
+		cargo build --locked --target-dir "$$CARGO_LLVM_COV_TARGET_DIR" -p asc-pep-runtime --example authorized_sandbox; \
+		cp "$(abspath $(ASC_SANDBOX_HELPER))" "$$bin/linux-sandbox"; \
+		sudo env LLVM_PROFILE_FILE="$$LLVM_PROFILE_FILE" ASC_COSH_CORE="$(abspath ../cosh-ng/target/debug/cosh-core)" \
+			python3 ../tests/e2e/linux-sandbox/authorized_cli.py "$$bin/agent-sec-daemon" "$$bin/examples/authorized_sandbox" "$$bin/linux-sandbox"; \
+		sudo chown "$$(id -u):$$(id -g)" "$$CARGO_LLVM_COV_TARGET_DIR"/*.profraw
 
 # One report per workspace: cargo-llvm-cov cannot merge across workspaces, and
 # CI unions them via diff-cover.  `-p` skips the untested PyO3 cdylib root.
@@ -191,18 +271,20 @@ test-rust-v2-sandbox-coverage: ## Cover V2 sandbox contracts, execution and CLI 
 # Exclude `src/bin/`: build-time tools (sync_atr) that ship in no artifact, so
 # their main()/git/IO glue would skew the gate. Their logic is unit-tested.
 .PHONY: test-rust-coverage
-test-rust-coverage: ## Run Rust tests with coverage (agent-sec-cli crates; linux-sandbox on Linux only)
-	@echo "🧪 Running agent-sec-cli Rust tests with coverage..."
-	cd agent-sec-cli && cargo llvm-cov --cobertura \
-		--ignore-filename-regex '/src/bin/' \
-		--output-path ../rust-cli-coverage.xml \
-		-p prompt-scanner -p model-service
+test-rust-coverage: test-rust-legacy-coverage ## Cover legacy Rust and linux-sandbox on Linux
 	@echo "🧪 Running linux-sandbox Rust tests with coverage (Linux only)..."
 	@if [ "$$(uname -s)" = "Linux" ]; then \
 		cd linux-sandbox && cargo llvm-cov --cobertura --output-path ../rust-coverage.xml -- --skip bwrap_seccomp; \
 	else \
 		echo "  (linux-sandbox coverage skipped: requires Linux)"; \
 	fi
+
+.PHONY: test-rust-legacy-coverage
+test-rust-legacy-coverage: ## Cover the legacy Rust library crates
+	cd agent-sec-cli && cargo llvm-cov --cobertura \
+		--ignore-filename-regex '/src/bin/' \
+		--output-path ../rust-cli-coverage.xml \
+		-p prompt-scanner -p model-service
 
 .PHONY: test-openclaw-plugin
 test-openclaw-plugin: ## Run openclaw-plugin tests

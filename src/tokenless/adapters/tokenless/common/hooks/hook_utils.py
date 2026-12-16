@@ -4,29 +4,33 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 # -- Binary fallback paths ----------------------------------------------------
 #
-# Tokenless has three supported installers whose layouts differ:
+# Tokenless has three supported installers whose binary directories differ:
 #
-# - Makefile:     ~/.local/{bin,libexec} or /usr/{bin,libexec}
-# - Anolisa CLI:  ~/.local/{bin,lib/anolisa/libexec} or /usr/local/{bin,libexec}
-# - RPM:          /usr/{bin,libexec}
+# - Makefile:     ~/.local/bin or /usr/bin
+# - Anolisa CLI:  ~/.local/bin or /usr/local/bin
+# - RPM:          /usr/bin
 #
-# Keep the legacy lib/share paths until installations made by older releases
-# have aged out.
+# Callers keep passing the legacy lib/share paths as explicit fallbacks until
+# installations made by older releases have aged out.
 #
 # KEEP IN SYNC with tool_ready_hook.sh::resolve_binary,
 # env_check.rs::binary_fallback_paths, OpenClaw's fallback constants, and the
 # Codex standalone scripts. Makefile and the Anolisa component manifest define
-# the supported layouts; the canonical order is user, /usr/local, /usr, legacy.
+# the supported layouts; the canonical order is user, /usr/local, then /usr.
 
 _USER_HOME = os.path.expanduser("~")
 if not _USER_HOME or not os.path.isabs(_USER_HOME):
@@ -40,11 +44,6 @@ def _user_path(*parts: str) -> str:
 _TOKENLESS_FALLBACK = "/usr/bin/tokenless"
 _TOKENLESS_LOCAL_SHARE = _user_path(".local", "share", "anolisa", "tokenless", "tokenless")
 _TOKENLESS_LOCAL_LIB = _user_path(".local", "lib", "anolisa", "tokenless", "tokenless")
-_RTK_FALLBACK = "/usr/libexec/anolisa/tokenless/rtk"
-_RTK_LOCAL_SHARE = _user_path(".local", "share", "anolisa", "tokenless", "rtk")
-_RTK_LOCAL_LIB = _user_path(".local", "lib", "anolisa", "tokenless", "rtk")
-
-_TOKENLESS_HELPER_BINARIES = frozenset({"rtk"})
 
 
 def _known_binary_paths(name: str, home: str | None = None) -> tuple[str, ...]:
@@ -56,55 +55,8 @@ def _known_binary_paths(name: str, home: str | None = None) -> tuple[str, ...]:
     paths = []
     if user_home:
         paths.append(os.path.join(user_home, ".local", "bin", name))
-    if name in _TOKENLESS_HELPER_BINARIES:
-        if user_home:
-            paths.extend(
-                [
-                    os.path.join(user_home, ".local", "libexec", "tokenless", name),
-                    # Anolisa CLI user mode.
-                    os.path.join(
-                        user_home,
-                        ".local",
-                        "lib",
-                        "anolisa",
-                        "libexec",
-                        "tokenless",
-                        name,
-                    ),
-                    # Makefile user mode.
-                    os.path.join(
-                        user_home,
-                        ".local",
-                        "libexec",
-                        "anolisa",
-                        "tokenless",
-                        name,
-                    ),
-                ]
-            )
     paths.append(os.path.join("/usr/local/bin", name))
-    if name in _TOKENLESS_HELPER_BINARIES:
-        # Anolisa CLI system mode.
-        paths.append(os.path.join("/usr/local/libexec/tokenless", name))
-        paths.append(os.path.join("/usr/local/libexec/anolisa/tokenless", name))
     paths.append(os.path.join("/usr/bin", name))
-    if name in _TOKENLESS_HELPER_BINARIES:
-        paths.extend(
-            [
-                os.path.join("/usr/libexec/tokenless", name),
-                # Makefile system mode and RPM.
-                os.path.join("/usr/libexec/anolisa/tokenless", name),
-                # Debian and pre-layout-migration compatibility.
-                os.path.join("/usr/lib/anolisa/tokenless", name),
-            ]
-        )
-        if user_home:
-            paths.extend(
-                [
-                    os.path.join(user_home, ".local", "share", "anolisa", "tokenless", name),
-                    os.path.join(user_home, ".local", "lib", "anolisa", "tokenless", name),
-                ]
-            )
     return tuple(paths)
 
 
@@ -158,37 +110,121 @@ _FALLBACK_SHELL_TOOLS = [
 ]
 
 
+# Shapes consumed at module import. Unknown keys are ignored so a newer
+# tool_categories.json can carry extra tunables without invalidating an older
+# hook_utils.py.
+_REQUIRED_LAYERS = ("layer_1_skip", "layer_2_shell", "layer_3_api")
+_TOOL_LIST_LAYERS = ("layer_1_skip", "layer_2_shell")
+_THRESHOLD_LAYERS = ("layer_2_shell", "layer_3_api")
+_THRESHOLD_KEYS = ("truncate_strings_at", "truncate_arrays_at", "max_depth")
+
+
+def _safe_tool_categories() -> dict:
+    """Return the built-in categories used when the JSON is unusable.
+
+    Content-retrieval tools keep their skip classification, and the threshold
+    readers below fall back to their hardcoded defaults, so a broken
+    tool_categories.json degrades compression instead of breaking hooks.
+    """
+    return {
+        "layer_1_skip": {"tools": list(_FALLBACK_SKIP_TOOLS)},
+        "layer_2_shell": {"tools": list(_FALLBACK_SHELL_TOOLS)},
+        "layer_3_api": {},
+    }
+
+
+def _validate_tool_names(layer: str, value: object) -> None:
+    """Reject a ``tools`` list whose entries cannot become a set of names."""
+    if not isinstance(value, list):
+        raise ValueError(f"Layer {layer}.tools must be a list")
+    for entry in value:
+        # set() over a non-string entry raises TypeError -- dicts and lists are
+        # unhashable -- which aborted the import of every hook sharing this
+        # module.
+        if not isinstance(entry, str):
+            raise ValueError(
+                f"Layer {layer}.tools entries must be strings, "
+                f"got {type(entry).__name__}"
+            )
+
+
+def _validate_thresholds(layer: str, value: object) -> None:
+    """Reject a ``thresholds`` mapping this module cannot read at import."""
+    if not isinstance(value, dict):
+        raise ValueError(f"Layer {layer}.thresholds must be a dict")
+    for key in _THRESHOLD_KEYS:
+        if key not in value:
+            continue
+        number = value[key]
+        # bool is an int subclass, and a flag is never a usable threshold.
+        if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+            raise ValueError(
+                f"Layer {layer}.thresholds.{key} must be a positive integer"
+            )
+
+
+def _validate_tool_categories(data: object) -> dict:
+    """Validate every tool_categories.json shape consumed at module import."""
+    if not isinstance(data, dict):
+        raise ValueError(f"Top level must be a dict, got {type(data).__name__}")
+    categories: dict = data
+
+    for layer in _REQUIRED_LAYERS:
+        if layer not in categories:
+            raise ValueError(f"Missing required layer: {layer}")
+        if not isinstance(categories[layer], dict):
+            raise ValueError(f"Layer {layer} must be a dict")
+
+    # layer_1 and layer_2 require a "tools" list; layer_3 is implicit
+    for layer in _TOOL_LIST_LAYERS:
+        if "tools" not in categories[layer]:
+            raise ValueError(f"Layer {layer} missing 'tools' field")
+        _validate_tool_names(layer, categories[layer]["tools"])
+
+    for layer in _THRESHOLD_LAYERS:
+        if "thresholds" in categories[layer]:
+            _validate_thresholds(layer, categories[layer]["thresholds"])
+
+    return categories
+
+
 def _load_tool_categories() -> dict:
-    """Load tool categories from unified JSON file with validation."""
+    """Load tool categories from the unified JSON file, validating its shapes.
+
+    Anything unusable -- an unreadable path, malformed JSON, nesting deeper than
+    the interpreter recursion limit, or a shape this module cannot consume --
+    falls back to the built-in safe categories. The loader runs while a host
+    agent imports a lifecycle hook, so it must never raise: an escaping
+    exception aborts every hook that shares this module rather than one
+    malformed request.
+    """
     try:
-        with open(_TOOL_CATEGORIES_PATH, "r") as f:
+        # The encoding is pinned so the JSON's non-ASCII prose decodes the same
+        # way under a POSIX/C locale as under a UTF-8 one; undecodable bytes
+        # still raise ValueError and reach the fallback below.
+        with open(_TOOL_CATEGORIES_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-
-        # Validate required structure
-        required_layers = ["layer_1_skip", "layer_2_shell", "layer_3_api"]
-        for layer in required_layers:
-            if layer not in data:
-                raise ValueError(f"Missing required layer: {layer}")
-            if not isinstance(data[layer], dict):
-                raise ValueError(f"Layer {layer} must be a dict")
-
-        # layer_1 and layer_2 require a "tools" list; layer_3 is implicit
-        for layer in ("layer_1_skip", "layer_2_shell"):
-            if "tools" not in data[layer]:
-                raise ValueError(f"Layer {layer} missing 'tools' field")
-            if not isinstance(data[layer]["tools"], list):
-                raise ValueError(f"Layer {layer}.tools must be a list")
-
-        return data
-    except (FileNotFoundError, json.JSONDecodeError, ValueError) as e:
+        return _validate_tool_categories(data)
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError) as e:
+        # OSError covers every read failure (missing file, a directory sitting
+        # at the path, permissions), ValueError covers malformed JSON, invalid
+        # UTF-8 and the rejected shapes above; TypeError and AttributeError stay
+        # in the net for shapes the validator does not yet describe.
+        # RecursionError is what json.load's recursive scanner raises once the
+        # nesting depth passes the interpreter recursion limit. It subclasses
+        # RuntimeError, so it is not a ValueError and has to be named here.
         print(f"Warning: Failed to load tool_categories.json: {e}", file=sys.stderr)
-        # Fallback to hardcoded safe sets so content-retrieval tools are
-        # never accidentally compressed even if the JSON is unavailable.
-        return {
-            "layer_1_skip": {"tools": list(_FALLBACK_SKIP_TOOLS)},
-            "layer_2_shell": {"tools": list(_FALLBACK_SHELL_TOOLS)},
-            "layer_3_api": {},
-        }
+        return _safe_tool_categories()
+    except Exception as e:
+        # Last-resort net for the contract above: an unforeseen failure while
+        # reading this one file degrades compression instead of aborting every
+        # hook that imports this module. The class name joins the diagnostic
+        # because str() alone is empty for some exceptions.
+        print(
+            f"Warning: Failed to load tool_categories.json: {type(e).__name__}: {e}",
+            file=sys.stderr,
+        )
+        return _safe_tool_categories()
 
 
 _tool_categories = _load_tool_categories()
@@ -216,7 +252,13 @@ _TOKENLESS_RETRIEVE_COMMAND_RE = re.compile(
 
 def tokenless_retrieve_command_available() -> bool:
     """Return whether a Marker command can invoke bare ``tokenless``."""
-    return not _QWENWORK_PRIVATE_RUNTIME and shutil.which("tokenless") is not None
+    return shutil.which("tokenless") is not None
+
+
+def _bare_retrieve_hash(command: str) -> str | None:
+    if not _TOKENLESS_RETRIEVE_COMMAND_RE.fullmatch(command):
+        return None
+    return re.search(r"[0-9a-fA-F]{24}", shlex.split(command)[2]).group().lower()
 
 
 def is_tokenless_retrieve_command(tool_name: str, arguments: object) -> bool:
@@ -266,124 +308,9 @@ def get_thresholds(tool_name: str) -> tuple[int, int, int]:
     return (_TRUNCATE_STRINGS_AT, _TRUNCATE_ARRAYS_AT, _MAX_DEPTH)
 
 
-# -- Shared environment error patterns ----------------------------------------
-#
-# Superset of patterns from both the Codex diagnostics and shared hook adapters. Uses regex
-# matching (case-insensitive) so patterns like "/bin/sh:.*: not found" work
-# correctly. Both codex/scripts/response-diagnostics and compress_response_hook
-# import this list and the classify_env_error() function below.
+# -- Hook state directory --
 
-ENV_PATTERNS: list[tuple[list[str], str, str]] = [
-    (
-        [
-            "command not found",
-            "not installed",
-            "which: no",
-            r"No command\s",
-            "cannot execute",
-            "is not recognized",
-            "Could not find",
-            "unable to locate",
-            "Package not found",
-            r"/bin/sh:.*: not found",
-            "command not found:",
-        ],
-        "ENV_DEPENDENCY_MISSING",
-        "Missing dependency detected. Install it or ask the user for guidance.",
-    ),
-    (
-        [
-            "Permission denied",
-            "permission denied",
-            "Operation not permitted",
-            "EACCES",
-            "Access denied",
-            r"cannot open .* for writing",
-        ],
-        "ENV_PERMISSION",
-        "Permission denied. Check file/directory permissions or run with appropriate access.",
-    ),
-    (
-        [
-            "No such file or directory",
-            "ENOENT",
-            "cannot find",
-            "File not found",
-            "does not exist",
-        ],
-        "ENV_FILE_MISSING",
-        "Required file or directory not found. Verify the path or create it.",
-    ),
-    (
-        [
-            "Connection refused",
-            "Could not resolve host",
-            "Network is unreachable",
-            r"curl: \(7\)",
-            r"curl: \(6\)",
-            "Failed to connect",
-            "Name or service not known",
-            "Couldn't resolve host",
-            "Temporary failure in name resolution",
-            "ECONNREFUSED",
-            "ETIMEDOUT",
-            "Connection timed out",
-        ],
-        "ENV_NETWORK",
-        "Network connectivity issue. Check DNS, proxy, and firewall settings.",
-    ),
-    (
-        [
-            "ModuleNotFoundError",
-            "ImportError",
-            "No module named",
-            "cannot import name",
-            "npm ERR! 404",
-        ],
-        "ENV_PACKAGE_MISSING",
-        "Required package or module is missing. Install the needed dependency.",
-    ),
-]
-
-
-def classify_env_error(tool_response) -> tuple[str | None, str | None]:
-    """Detect environment errors in tool output.
-
-    Accepts either a parsed dict (with stderr/error/exit_code fields) or a
-    plain string. Returns (category_tag, fix_hint) or (None, None).
-
-    Shared by codex/scripts/response-diagnostics and compress_response_hook.
-    """
-    if isinstance(tool_response, dict):
-        text = str(tool_response.get("stderr", "")) + str(tool_response.get("error", ""))
-        # Use `is None` — `or` would treat exit_code=0 (success) as falsy and
-        # incorrectly fall through to exitCode.
-        exit_code = tool_response.get("exit_code")
-        if exit_code is None:
-            exit_code = tool_response.get("exitCode")
-        if exit_code is not None and exit_code == 0 and not text:
-            return None, None
-    elif isinstance(tool_response, str):
-        text = tool_response
-    else:
-        return None, None
-
-    if not text:
-        return None, None
-
-    for patterns, category, hint in ENV_PATTERNS:
-        for pat in patterns:
-            if re.search(pat, text, re.IGNORECASE):
-                return category, hint
-
-    return None, None
-
-
-# -- Context file for rewrite session tracking --
-
-_CONTEXT_DIR = os.path.join(os.path.expanduser("~"), ".tokenless")
-_CONTEXT_FILE = os.path.join(_CONTEXT_DIR, ".rewrite-context")
-_OPTIMIZATION_STATE_DIR = os.path.join(_CONTEXT_DIR, "hook-state")
+_OPTIMIZATION_STATE_DIR = os.path.join(os.path.expanduser("~"), ".tokenless", "hook-state")
 _OPTIMIZATION_STATE_TTL_SECONDS = 24 * 60 * 60
 # This bound is shared by all sessions using the same state directory. Under
 # pressure an in-flight marker can be evicted, losing PostTool deduplication.
@@ -392,14 +319,6 @@ _OPTIMIZATION_STATE_MAX_FILES = 1024
 # -- Binary resolution (cached) -----------------------------------------------
 
 _resolved_cache: dict[tuple, str | None] = {}
-
-_QWENWORK_WORKSPACE_SHELLS = frozenset(
-    {
-        "mcp__workspace__bash",
-        "mcp__qw-builtin__mcp_workspace_bash",
-    }
-)
-_QWENWORK_PRIVATE_RUNTIME = False
 
 
 def _windows_profile_directory() -> str:
@@ -443,7 +362,7 @@ def _windows_profile_directory() -> str:
 
 
 def resolve_data_directory() -> str:
-    """Resolve QwenWork state without writes or environment-based home fallbacks.
+    """Resolve runtime state without writes or environment-based home fallbacks.
 
     Keep the default and validation aligned with tokenless-stats/home.rs and
     path_policy.rs, which the CLI and patched RTK also share.
@@ -490,57 +409,6 @@ def resolve_data_directory() -> str:
     if normalized == normalized.parent:
         raise ValueError("TOKENLESS_DATA_DIR must not be the filesystem root")
     return str(normalized)
-
-
-def prepare_hook_input(input_data: dict, agent_id: str) -> dict:
-    """Map QwenWork workspace shell events to the shared Bash contract."""
-    global _CONTEXT_DIR, _CONTEXT_FILE, _OPTIMIZATION_STATE_DIR, _QWENWORK_PRIVATE_RUNTIME
-    if agent_id != "qwenwork":
-        return input_data
-
-    plugin_root = os.environ.get("QODER_PLUGIN_ROOT", "")
-    private_bin = os.path.join(plugin_root, "bin")
-    if os.path.isabs(plugin_root) and os.path.isdir(private_bin):
-        os.environ["PATH"] = private_bin + os.pathsep + os.environ.get("PATH", "")
-        _resolved_cache.clear()
-        # The hook's private PATH is not the model's shell PATH.
-        _QWENWORK_PRIVATE_RUNTIME = True
-
-    tool_name = input_data.get("tool_name")
-    if not isinstance(tool_name, str) or tool_name not in _QWENWORK_WORKSPACE_SHELLS:
-        return input_data
-
-    cwd = input_data.get("cwd")
-    if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
-        warn("workspace shell hook has no valid cwd. Passing through unchanged.")
-        skip()
-    # Let Tokenless resolve its default database directory and carry it into
-    # RTK commands. Hook state must not default to the workspace either.
-    try:
-        data_dir = resolve_data_directory()
-    except (OSError, ValueError, RuntimeError) as error:
-        warn(f"{error}. Passing through unchanged.")
-        skip()
-    _CONTEXT_DIR = data_dir
-    _CONTEXT_FILE = os.path.join(data_dir, ".rewrite-context")
-    _OPTIMIZATION_STATE_DIR = os.path.join(data_dir, "hook-state")
-    # Bare retrieval commands do not inherit the hook's runtime environment.
-    _QWENWORK_PRIVATE_RUNTIME = True
-
-    normalized = {**input_data, "tool_name": "Bash"}
-    response = input_data.get("tool_response")
-    if isinstance(response, list):
-        if not (
-            len(response) == 1
-            and isinstance(response[0], dict)
-            and set(response[0]) == {"type", "text"}
-            and response[0]["type"] == "text"
-            and isinstance(response[0]["text"], str)
-        ):
-            # Preserve multimodal blocks and metadata we cannot round-trip.
-            skip()
-        normalized["tool_response"] = response[0]["text"]
-    return normalized
 
 
 def resolve_binary(name: str, *fallback_paths: str) -> str | None:
@@ -619,48 +487,46 @@ def is_skill_file(text: str) -> bool:
     return False
 
 
-def resolve_tool_call_id(agent_id: str, input_data: dict) -> str:
-    """Resolve the tool call identifier to record for a hook invocation.
-
-    Qwen Code's serialized hook input carries two identifiers: the internal
-    ``tool_use_id`` (``toolu_<ts>_<rand>``, always present) and
-    ``tool_call_id`` (the LLM provider's original call ID, e.g. ``call_xxx``,
-    snake_case — Qwen Code's TS uses camelCase ``toolCallId`` internally but
-    normalizes to ``tool_call_id`` on the wire). For the qwencode agent,
-    prefer the provider call ID and fall back to the internal one; for other
-    agents, keep the existing priority (``tool_use_id`` first).
-    """
-    if agent_id == "qwencode":
-        return (
-            input_data.get("tool_call_id")
-            or input_data.get("toolCallId")
-            or input_data.get("tool_use_id", "")
-        )
-    return input_data.get("tool_use_id") or input_data.get("toolCallId", "")
-
-
 def secure_write_text(path: str, content: str) -> None:
-    """Write a private hook state file (0o600, symlink-safe).
+    """Write a private hook state file atomically (0o600, symlink-safe).
 
-    Shared hardening for state files under ~/.tokenless: the parent directory
-    is created 0o700, symlinks are refused (unlink + O_NOFOLLOW) and the file
-    stays owner-readable only, so hook state never leaks through a shared or
-    mounted HOME.
+    Shared hardening for state files under ~/.tokenless: the immediate parent
+    directory is created 0o700, writes are flushed and fsynced to a 0o600
+    temporary file in the same directory, and os.replace() swaps it into place
+    without following any pre-existing symlink or leaving partially written or
+    world-readable state. On Windows, os.replace() may raise OSError if another
+    process holds the destination open; callers fail open on OSError.
     """
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    if os.path.islink(path):
-        os.unlink(path)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(content)
-
-
-def write_context(agent_id: str, session_id: str, tool_use_id: str) -> None:
-    """Write context file for rtk rewrite session tracking."""
-    secure_write_text(_CONTEXT_FILE, f"{agent_id}\n{session_id}\n{tool_use_id}\n")
+    abs_path = os.path.abspath(path)
+    parent = os.path.dirname(abs_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    fd_owned = True
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, abs_path)
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _optimization_state_path(agent_id: str, session_id: str, tool_use_id: str) -> str:
@@ -740,16 +606,50 @@ def forward_stderr(proc: subprocess.CompletedProcess) -> None:
         warn(proc.stderr.rstrip())
 
 
-def run(args: list[str], input_data: str, timeout: int = 3) -> subprocess.CompletedProcess | None:
+def _run_in_group(
+    args: list[str], input_data: str, timeout: int | float
+) -> subprocess.CompletedProcess:
+    # The rewrite child requires its own group. Its watchdog survives a killed
+    # Hook; if our outer timeout fires first, we must end that entire group.
+    with subprocess.Popen(
+        args,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    ) as child:
+        try:
+            stdout, stderr = child.communicate(input_data, timeout=timeout)
+        except BaseException:
+            # communicate has not reaped a timed-out child, so its PID still
+            # reserves the group. Never signal a group after reaping its leader.
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            # An escaped descendant may retain a pipe; reap without awaiting EOF.
+            child.wait()
+            raise
+        return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+
+
+def run(
+    args: list[str], input_data: str, timeout: int | float = 3, *, isolated: bool = False
+) -> subprocess.CompletedProcess | None:
     """Run a subprocess with input data, returning None on failure."""
     try:
-        proc = subprocess.run(
-            args,
-            input=input_data,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        if isolated:
+            proc = _run_in_group(args, input_data, timeout)
+        else:
+            proc = subprocess.run(
+                args,
+                input=input_data,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         forward_stderr(proc)
         return proc
     except Exception:
@@ -803,8 +703,15 @@ def build_pre_tool_request(
     tool_use_id: str = "",
     replace_arguments: bool = True,
     block_and_suggest: bool = False,
+    post_tool_replacement: str | None = None,
 ) -> dict:
     """Build a Protocol v2 PreTool transport request."""
+    capabilities: dict[str, object] = {
+        "replace_arguments": replace_arguments,
+        "block_and_suggest": block_and_suggest,
+    }
+    if post_tool_replacement is not None and post_tool_replacement != "full_retrievable":
+        capabilities["post_tool_replacement"] = post_tool_replacement
     return {
         "protocol_version": 2,
         "operation": "pre_tool",
@@ -813,10 +720,7 @@ def build_pre_tool_request(
             "tool_name": tool_name,
             "arguments": arguments,
             "command_field": command_field,
-            "capabilities": {
-                "replace_arguments": replace_arguments,
-                "block_and_suggest": block_and_suggest,
-            },
+            "capabilities": capabilities,
         },
     }
 
@@ -836,6 +740,7 @@ def build_post_tool_request(
     replace_output: bool = False,
     replace_with_text: bool = False,
     command: str | None = None,
+    exit_code: int | None = None,
 ) -> dict:
     """Build a Protocol v2 PostTool transport request.
 
@@ -862,11 +767,26 @@ def build_post_tool_request(
     }
     if command is not None:
         request["input"]["command"] = command
+    if exit_code is not None and not isinstance(exit_code, bool):
+        request["input"]["exit_code"] = int(exit_code)
     return request
 
 
+def _effective_compress_timeout(default: int | float) -> float:
+    raw = os.environ.get("TOKENLESS_HOOK_TIMEOUT_SECS")
+    if not raw:
+        return float(default)
+    try:
+        parsed = float(raw)
+    except ValueError:
+        return float(default)
+    if math.isfinite(parsed) and 0 < parsed <= default:
+        return parsed
+    return float(default)
+
+
 def run_compress(
-    tokenless_bin: str, request: dict, timeout: int, expected_operation: str
+    tokenless_bin: str, request: dict, timeout: int | float, expected_operation: str
 ) -> dict | None:
     """Run ``tokenless compress`` on one request; None on any failure.
 
@@ -874,10 +794,18 @@ def run_compress(
     Fail-open: a dead binary, non-zero exit, or malformed stdout all
     return None so the caller passes the original through.
     """
+    # Python already collects the complete response before emitting a Hook
+    # result. On POSIX it can supervise the isolated rewrite directly, avoiding
+    # the CLI's additional relay process. Windows keeps the CLI's job ownership.
+    isolated = os.name == "posix" and expected_operation == "pre_tool"
+    args = [tokenless_bin, "compress"]
+    if isolated:
+        args.append("--rewrite-child")
     proc = run(
-        [tokenless_bin, "compress"],
+        args,
         json.dumps(request, ensure_ascii=False),
-        timeout=timeout,
+        timeout=_effective_compress_timeout(timeout),
+        isolated=isolated,
     )
     if proc is None or proc.returncode != 0 or not proc.stdout.strip():
         if proc is not None and proc.returncode != 0:
@@ -902,91 +830,24 @@ def run_compress(
     return result
 
 
-def detect_cosh_ng_runtime() -> tuple | None:
-    """Detect if we are running under Cosh-NG and return its version.
-
-    Returns:
-        A (major, minor, patch) version tuple if Cosh-NG is detected,
-        or (0, 0, 0) if Cosh-NG is detected but version is unknown
-        (unsupported), or None if not running under Cosh-NG.
-
-    Detection checks (in order):
-      1. ``COSH_NG_VERSION`` environment variable — set by Cosh-NG when
-         launching hook processes.
-      2. ``COSH_RUNTIME`` environment variable set to ``cosh-ng``.
-
-    The ``(0, 0, 0)`` sentinel means "Cosh-NG detected but version unknown" —
-    callers should treat this as "unsupported version" and fail open (disable
-    compression) rather than falling back to duplicate injection.
-    """
-    version_str = os.environ.get("COSH_NG_VERSION", "")
-    if version_str:
-        ver = parse_version(version_str)
-        if ver:
-            return ver
-        # Detected Cosh-NG but can't parse version — unsupported
-        return (0, 0, 0)
-
-    runtime = os.environ.get("COSH_RUNTIME", "")
-    if runtime == "cosh-ng":
-        # Cosh-NG detected via runtime env var but no version available
-        return (0, 0, 0)
-
-    return None
-
-
-def _agent_id_from_argv(argv: list[str] | None) -> str | None:
-    """Return an explicit ``--agent-id`` value from hook command arguments.
-
-    Adapters declare the agent id in ``hooks.json``. The host always honours
-    the hook ``command`` string, but does not reliably propagate the declared
-    ``env`` map to every hook execution context — PreToolUse rewrite and
-    sub-agent task runs have been observed dropping it, collapsing attribution
-    to the fallback. An id passed as a command argument is therefore the robust
-    channel. Accepts both ``--agent-id VALUE`` and ``--agent-id=VALUE``;
-    unrelated arguments are ignored so hooks that take no other options are
-    unaffected.
-    """
-    args = sys.argv[1:] if argv is None else argv
-    for index, arg in enumerate(args):
-        if arg == "--agent-id":
-            following = args[index + 1] if index + 1 < len(args) else ""
-            return following or None
-        if arg.startswith("--agent-id="):
-            return arg[len("--agent-id=") :] or None
-    return None
-
-
-def resolve_agent_id(default: str = "unknown", argv: list[str] | None = None) -> str:
-    """Resolve the agent ID used for stats attribution.
-
-    Precedence, highest first:
-
-    1. **Cosh-NG runtime detection.** The shared extension manifest sets
-       ``TOKENLESS_AGENT_ID=copilot-shell``, and since Cosh-NG honours hook
-       ``env`` (#1617) an unconditional read would attribute Cosh-NG sessions
-       to copilot-shell. ``COSH_RUNTIME`` / ``COSH_NG_VERSION`` are injected by
-       the host after the manifest env, so they win.
-    2. **``--agent-id`` command argument** — the robust declared channel, since
-       the host always honours the hook ``command`` string.
-    3. **``TOKENLESS_AGENT_ID`` environment variable** — the legacy declared
-       channel, kept for backward compatibility but not always propagated.
-    4. **``default``** — a visible ``"unknown"`` sentinel rather than the tool's
-       own name, so an attribution gap is observable in stats instead of
-       masquerading as a real ``tokenless`` agent.
-
-    This is attribution only. The signal is cooperative — a manifest controls
-    its own ``command`` and env and could reassign these — so it must never
-    gate anything security-relevant.
-    """
-    if detect_cosh_ng_runtime() is not None:
-        return "cosh-ng"
-    return _agent_id_from_argv(argv) or os.environ.get("TOKENLESS_AGENT_ID") or default
+# A component longer than this is damaged input, not a version: real
+# major/minor/patch numbers are a handful of digits. The bound also keeps
+# int() clear of Python 3.11+'s str→int conversion limit (4300 digits by
+# default), which raises ValueError rather than returning a number.
+_MAX_VERSION_DIGITS = 9
 
 
 def parse_version(version_str: str) -> tuple | None:
-    """Parse a version string like '0.35.0' into a (major, minor, patch) tuple."""
+    """Parse a version string like '0.35.0' into a (major, minor, patch) tuple.
+
+    Returns None when the string holds no such triple, and when it holds one
+    with a component too long to be a version. Callers treat None as "version
+    unknown" and fail open, so an unusable string is an answer here rather
+    than an exception: the inputs are a version cache file and a subprocess's
+    stdout, both of which a host can truncate or corrupt, and the callers are
+    hooks on the tool-call critical path with no error channel of their own.
+    """
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", version_str)
-    if m:
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    return None
+    if not m or any(len(group) > _MAX_VERSION_DIGITS for group in m.groups()):
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))

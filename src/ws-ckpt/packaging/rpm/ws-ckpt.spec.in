@@ -13,8 +13,8 @@ URL:            https://github.com/alibaba/anolisa
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 
-BuildRequires:  cargo >= 1.70
-BuildRequires:  rust >= 1.70
+BuildRequires:  cargo >= 1.91
+BuildRequires:  rust >= 1.91
 BuildRequires:  gcc
 BuildRequires:  make
 BuildRequires:  pkgconfig
@@ -39,6 +39,8 @@ Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
 Requires(postun): util-linux
+Requires:       rpm coreutils grep
+Requires(postun): rpm coreutils grep
 Conflicts:      %{name} < %{version}
 Conflicts:      anolisa < 0.3.21
 
@@ -149,6 +151,34 @@ echo "Run 'ws-ckpt --help' for usage."
 # This obsolete directory is not part of the current per-framework inventory.
 rm -rf %{_datadir}/anolisa/adapters/ws-ckpt/scripts 2>/dev/null || true
 
+# A rollback installs the old service owner before erasing the new core.
+# Save policy before the old package enables/restarts the service.
+%triggerprein core -- ws-ckpt < 0.6.1
+owner=$(rpm -qf %{_unitdir}/ws-ckpt.service --qf '%%{NAME}\n') || exit 1
+printf '%s\n' "$owner" | grep -Fxq ws-ckpt-core || exit 0
+[ -d /run/systemd/system ] || exit 0
+set -eu
+state_dir=/run/ws-ckpt-rpm-rollback
+if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && { [ ! -d "$state_dir" ] || [ ! -O "$state_dir" ]; }; }; then
+    echo 'ERROR: unsafe ws-ckpt RPM rollback state directory' >&2
+    exit 1
+fi
+install -d -m 0700 "$state_dir"
+rm -f "$state_dir/state" "$state_dir/state.tmp"
+umask 077
+enabled=$(systemctl is-enabled ws-ckpt.service) || :
+active=$(systemctl is-active ws-ckpt.service) || :
+case "$enabled" in
+    enabled|enabled-runtime|disabled|masked|masked-runtime) ;;
+    *) echo 'ERROR: cannot capture ws-ckpt enablement for rollback' >&2; exit 1 ;;
+esac
+case "$active" in
+    active|reloading|activating|inactive|failed|deactivating) ;;
+    *) echo 'ERROR: cannot capture ws-ckpt activity for rollback' >&2; exit 1 ;;
+esac
+printf '%s\n' "$enabled" "$active" > "$state_dir/state.tmp"
+mv -f "$state_dir/state.tmp" "$state_dir/state"
+
 %preun core
 if [ $1 -eq 0 ]; then
     # Recover workspaces before stopping the daemon. A sentinel file carries
@@ -197,7 +227,149 @@ if [ $1 -eq 0 ]; then
     systemctl daemon-reload
 fi
 
+# Final erase of core can be a handoff to the legacy monolith, not an uninstall.
+state_dir=/run/ws-ckpt-rpm-rollback
+if [ -f "$state_dir/state" ]; then
+    if [ -L "$state_dir" ] || [ ! -O "$state_dir" ] || [ -L "$state_dir/state" ] || [ ! -O "$state_dir/state" ]; then
+        echo 'ERROR: unsafe ws-ckpt RPM rollback state' >&2
+        exit 1
+    fi
+    set -eu
+    remask_required=0
+    runtime=
+    cleanup_rollback() {
+        if [ "$remask_required" -eq 1 ]; then
+            systemctl mask $runtime ws-ckpt.service || echo 'WARNING: ws-ckpt rollback could not restore mask' >&2
+        fi
+        rm -f "$state_dir/state"
+        rmdir "$state_dir"
+    }
+    trap cleanup_rollback EXIT
+    trap 'exit 1' HUP INT TERM
+    owner=$(rpm -qf %{_unitdir}/ws-ckpt.service --qf '%%{NAME}\n')
+    if ! printf '%s\n' "$owner" | grep -Fxq ws-ckpt; then
+        echo 'ERROR: legacy ws-ckpt did not take over; rollback state was not restored' >&2
+        exit 1
+    fi
+    { IFS= read -r enabled; IFS= read -r active; } < "$state_dir/state"
+    case "$active" in
+        active|reloading|activating) action=start ;;
+        inactive|failed|deactivating) action=stop ;;
+        *) echo 'ERROR: invalid ws-ckpt rollback activity' >&2; exit 1 ;;
+    esac
+    case "$enabled" in
+        masked|masked-runtime)
+            # A unit can be masked while still running. Restore both dimensions.
+            remask_required=1
+            [ "$enabled" != masked-runtime ] || runtime=--runtime
+            if [ "$action" = start ]; then
+                systemctl unmask $runtime ws-ckpt.service
+            fi
+            systemctl "$action" ws-ckpt.service
+            systemctl mask $runtime ws-ckpt.service
+            remask_required=0
+            ;;
+        enabled|enabled-runtime|disabled)
+            systemctl disable --runtime ws-ckpt.service
+            systemctl disable ws-ckpt.service
+            case "$enabled" in
+                enabled) systemctl enable ws-ckpt.service ;;
+                enabled-runtime) systemctl enable --runtime ws-ckpt.service ;;
+            esac
+            systemctl "$action" ws-ckpt.service
+            ;;
+        *) echo 'ERROR: invalid ws-ckpt rollback enablement' >&2; exit 1 ;;
+    esac
+fi
+
 %changelog
+* Wed Dec 09 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.6-1
+- Required OpenClaw >= 2026.4.24 for plugin installation; granted conversation hook access and verified the running gateway before restart
+- Rejected workspace recovery through symlinked parents or when parent paths or staging directories change during recovery
+- Reclaimed superseded successful guarded rollback receipts at capacity, protecting pending, unknown and current-generation receipts. Missing evidence does not prove a rollback never ran
+- Applied the daemon's seccomp restrictions to all existing daemon threads
+- Resolved standalone `-w .` and `-w ..` relative to the CLI caller's physical working directory
+- Included files overwritten by reflink copies in diff and rollback previews; guarded rollback rejects a changed diff when such a write occurs after preview
+- Rejected OpenClaw default checkpoint, rollback, preview and deletion requests while the configured workspace is unready, and skipped automatic checkpoints. Workspace setup supports registered IDs; concurrent configuration updates report retryable errors instead of using a stale workspace
+- Cleared the previous OpenClaw workspace binding and snapshot cache during a switch; list, diff and status report an unready default workspace when setup fails or is still running
+- Preserved the active OpenClaw snapshot cache when deleting a snapshot in another workspace; a later cache lookup failure no longer turns a successful deletion into an error
+- Preserved custom checkpoint cron jobs for the same workspace when synchronizing or removing OpenClaw and Hermes schedules
+- Applied OpenClaw cron updates in request order so a workspace move cannot overwrite newer schedules or recreate disabled jobs
+- Escaped `%` in scheduled workspace paths. Paths containing a backslash immediately before `%` reject new schedules but still allow removal; schedules containing line breaks or `%` are rejected. Previously installed unescaped `%` jobs remain for manual cleanup
+- Preserved the existing OpenClaw configuration file on permission and I/O read errors
+- Honored quoted Hermes `autoCheckpoint` opt-outs such as `"false"`
+- Scoped Hermes turn-end checkpoint messages to their originating session; missing or consumed messages use the existing default turn note
+
+* Thu Dec 03 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.5-1
+- fix(ckpt): guard auto-cleanup sleep overflow
+- fix(ckpt): include subpath bind-mount aliases
+- fix(ckpt): fail on unexpected rollback preview replies
+- fix(ckpt): report recover manifest failure
+- fix(ckpt): fail closed if loop reconcile unmounts
+- fix(ckpt): keep workspace images sparse
+- fix(ckpt): drain snapshot diff diagnostics
+- fix(ckpt): stage recovery before publishing
+- fix(ckpt): preserve config on failed writes
+- fix(ckpt): persist index before updating head
+- fix(ckpt): use effective mounts for device points
+- fix(ckpt): stop daemon when listener fails
+- fix(ckpt): prune stale recovered_orphans entries
+- fix(ckpt): require a confirmed global reload
+
+* Thu Nov 26 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.4-1
+- fix(ckpt): pass through identity rejection codes
+- fix(ckpt): defer legacy index removal
+- fix(ckpt): unlink stale tmp before create
+- fix(ckpt): preserve quoted cron workspace paths
+- fix(ckpt): raise Rust build requirement to 1.91
+
+* Fri Nov 20 2026 Yuanhong Peng <yummypeng@linux.alibaba.com> - 0.7.3-1
+- feat(ckpt): expose guarded rollback in the CLI
+- feat(ckpt): add JSON output for file diffs
+- fix(ckpt): escape status and command receipts
+- fix(ckpt): escape list fields and guard new IDs
+
+* Fri Nov 13 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.2-1
+- Recursive watching no longer follows directory symlinks inside a workspace; writes under a symlink target are detected only by a workspace registered on that target directory
+- Fixed rollback leaking one inotify watch per watched directory; rollback now releases the retired tree's watches before swapping and fails before the swap if they cannot be detached
+
+* Wed Nov 11 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.1-1
+- Documentation: Documented that switching `btrfs-base.btrfs_mount` back to a previous root does not recover pruned snapshot records; subvolumes still on that root are re-adopted as pinned recovered orphans to review with `list --orphans` and delete explicitly
+- Documentation: Updated the RPM packaging guide for split-package ownership and `/usr/bin` executables, distinguishing RPM installation from the default `/usr/local/bin` source-install layout
+- Fixed OpenClaw cron snapshots to use the installed `ws-ckpt` executable discovered from the plugin's PATH, including RPM's `/usr/bin/ws-ckpt`, instead of hardcoded `/usr/local/bin/ws-ckpt`; launcher symlinks remain stable across upgrades
+- Fixed Hermes plugin initialization with non-mapping `plugins.ws-ckpt` sections; invalid sections now fall back to defaults and environment overrides
+- Scoped Hermes rollback auto-checkpoint suppression to the originating session; hosts without session identity no longer arm suppression
+- Rejected blank or null Hermes rollback `preview` values and non-boolean OpenClaw `preview` values before executing rollback
+- Rejected fractional, boolean and string rollback depths in both plugins; positive integer-valued JSON numbers remain accepted
+- Removed Hermes `tests/` and `.coverage` from `make install` and `make install-plugins` outputs
+- Fixed overlapping writers being reported as quiet when one file closes; required a fresh 200 ms quiet interval after observed activity or watcher re-arming
+- Rejected quiet-window observations affected by recursive watcher registration instead of treating delayed file events as silence
+- Preserved Hermes checkpoint message truncation markers within the existing 80-character limit
+
+* Fri Nov 06 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.7.0-1
+- Added `limit` and `cursor` pagination to Hermes `ws-ckpt-list`
+- Added cached health advisory sampling; `health-check-interval=0` disables periodic diagnostics but retains advisory sampling; warnings are omitted when samples are incomplete or stale
+- Added skill-only per-turn snapshots, cron schedules and retention management without host plugins; orchestration is model-driven, not a guaranteed lifecycle hook
+- **BREAKING** Changed `make install` to install prebuilt files without building or activation; added selective `install-core`, `install-plugins` and `install-skills` targets
+- **BREAKING** Defaulted `make install` to `AWPRJ=anolisa`; use `AWPRJ=` for the independent layout
+- Moved RPM executables from `/usr/local/bin` to `/usr/bin`
+- Removed ANOLISA discovery contracts from standalone packages; new raw packages require ANOLISA ≥ 0.3.21
+- Improved cursor paging performance on long snapshot histories
+- Shared one inotify instance across workspaces; exposed missing watcher coverage and queue overflows in ws-ckpt and cosh checkpoint status
+- Preserved service enablement and activity when rolling back to the legacy unsplit RPM
+- Rejected unsafe snapshot IDs at the legacy IPC boundary
+- Detached idle loop associations before remount, with bounded retries for transient device holders
+- Enforced a 5 GiB minimum for btrfs-loop `img_size`; invalid configuration now fails startup instead of falling back to defaults; repair legacy values with `ws-ckpt config -g --img-size <GiB>`
+- Fixed out-of-range `auto_cleanup_keep` ages stopping periodic cleanup; such retentions now keep all snapshots
+- Honored `btrfs-base.btrfs_mount` and reused persisted native storage roots across restarts; mount changes require restart without data migration
+- Correctly parsed stringified Hermes rollback `preview`, preventing unintended rollback
+- Scoped rollback auto-checkpoint suppression to the target workspace and session
+- Bounded Hermes plugin activation and deactivation commands; failures or timeouts no longer block local installation or cleanup
+- Persisted Hermes workspace and cron configuration before activation
+- Resolved symlinked workspace paths in OpenClaw cwd checks
+- Corrected the skill's rollback parent-chain guidance: `-n 1` selects HEAD and `-n 2` its parent; undoing a completed turn selects that turn snapshot's parent
+- Corrected ws-ckpt IPC enum indices, payload fields and client-mirror compatibility in the cosh-ng reference; wire encoding is unchanged
+
 * Fri Oct 23 2026 ziqi02 <ziqi02@alibaba-inc.com> - 0.6.0-1
 - Added CI prebuilt packages for ws-ckpt
 - Added pagination to snapshot listings

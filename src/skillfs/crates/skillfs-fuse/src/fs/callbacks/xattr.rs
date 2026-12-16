@@ -8,8 +8,9 @@ use super::super::SkillFs;
 use crate::path::PathType;
 use crate::security::{SkillEventAction, SkillEventKind};
 use crate::xattr::{
-    XattrNamespace, filter_user_xattr_list, path_type_supports_xattr_passthrough, xattr_lget,
-    xattr_llist, xattr_lremove, xattr_lset, xattr_namespace,
+    XattrNamespace, filter_user_xattr_list, is_protected_security_xattr,
+    path_type_supports_xattr_passthrough, xattr_lget, xattr_llist, xattr_lremove, xattr_lset,
+    xattr_namespace,
 };
 
 impl SkillFs {
@@ -252,6 +253,18 @@ impl SkillFs {
             );
             return reply.error(libc::EOPNOTSUPP);
         }
+        if is_protected_security_xattr(name) && !self.evaluate_trusted_writer(req).is_allowed() {
+            self.emit_xattr_event(
+                req,
+                &path_type,
+                "set",
+                name,
+                SkillEventAction::Rejected,
+                Some(libc::EACCES),
+                Some("protected_activation_xattr"),
+            );
+            return reply.error(libc::EACCES);
+        }
         if self.reject_hidden_xattr_write(&path_type) {
             self.emit_xattr_event(
                 req,
@@ -354,6 +367,18 @@ impl SkillFs {
                 Some("unsupported_xattr_namespace"),
             );
             return reply.error(libc::EOPNOTSUPP);
+        }
+        if is_protected_security_xattr(name) && !self.evaluate_trusted_writer(req).is_allowed() {
+            self.emit_xattr_event(
+                req,
+                &path_type,
+                "remove",
+                name,
+                SkillEventAction::Rejected,
+                Some(libc::EACCES),
+                Some("protected_activation_xattr"),
+            );
+            return reply.error(libc::EACCES);
         }
         if self.reject_hidden_xattr_write(&path_type) {
             self.emit_xattr_event(

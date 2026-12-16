@@ -1,6 +1,6 @@
 //! Cross-field constraints for desired configuration; no capability discovery.
 
-use crate::Error;
+use crate::{requirements::step_enabled, Error};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -20,7 +20,10 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     // visible error if the bundled shape and semantic validator ever diverge.
     let spec = &document["spec"];
     let mut adapters = BTreeSet::new();
-    for (name, agent) in spec["agents"].as_object().ok_or(Error::InvalidSchema)? {
+    let agents = spec["agents"].as_object().ok_or(Error::InvalidSchema)?;
+    for (name, agent) in agents {
+        crate::http_hosts::validate(name, agent)?;
+        crate::instrumentation::profiles(name, agent)?;
         adapters.insert(agent["adapter"].as_str().ok_or(Error::InvalidSchema)?);
         require(
             agent.get("qoder_sdk").is_none() || agent["adapter"] == "qoder-sdk",
@@ -36,6 +39,12 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
     let providers = spec["providers"].as_object().ok_or(Error::InvalidSchema)?;
     let events = spec["events"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, provider) in providers {
+        require(
+            provider.get("include_compaction_context").is_none()
+                || provider["protocol"] == crate::PROVIDER_PROTOCOL,
+            &format!("/spec/providers/{name}/include_compaction_context"),
+            "compaction context requires a structured Provider",
+        )?;
         if let Some(view) = provider.get("view") {
             require(
                 view["transport"]["argv"][0]
@@ -64,12 +73,22 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             &format!("{path}/required"),
             "a disabled event cannot be required",
         )?;
-        require(
-            name != "input.submit" || event.get("match").is_none(),
+        let runtime_non_tool = matches!(
+            name.as_str(),
+            "session.start"
+                | "turn.stop"
+                | "session.end"
+                | "model.before_request"
+                | "compact.before"
+                | "compact.after"
+        );
+        validate_match(
+            event,
             &path,
-            "input.submit has no tool selectors",
+            agents,
+            &adapters,
+            name != "input.submit" && !(enabled && runtime_non_tool),
         )?;
-        validate_tools(event, &path, &adapters)?;
         let mut ids = BTreeSet::new();
         for (index, step) in event["steps"]
             .as_array()
@@ -78,12 +97,14 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
             .enumerate()
         {
             let path = format!("{path}/steps/{index}");
-            require(
-                name != "input.submit" || step.get("match").is_none(),
+            let active = enabled && step_enabled(step);
+            validate_match(
+                step,
                 &path,
-                "input.submit has no tool selectors",
+                agents,
+                &adapters,
+                name != "input.submit" && !(active && runtime_non_tool),
             )?;
-            validate_tools(step, &path, &adapters)?;
             let id = step["id"].as_str().ok_or(Error::InvalidSchema)?;
             require(ids.insert(id), &format!("{path}/id"), "duplicate step ID")?;
             let provider = step["provider"].as_str().ok_or(Error::InvalidSchema)?;
@@ -102,7 +123,7 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 "step shape must match the referenced Provider protocol",
             )?;
             require(
-                protocol != "aw-provider/v1alpha1" || step.get("operation").is_some(),
+                protocol != crate::PROVIDER_PROTOCOL || step.get("operation").is_some(),
                 &format!("{path}/operation"),
                 "structured Providers require an explicit operation",
             )?;
@@ -118,6 +139,19 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 &format!("{path}/reason_code"),
                 "configured reason codes belong only to boolean hooks",
             )?;
+            validate_step_mode(name, step, protocol, providers, &path)?;
+            if step["assurance"] == "best_effort" {
+                require(
+                    step["on_error"] == "report"
+                        && !step["effects"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e == "block" || e == "ask" || e == "replace_input"),
+                    &path,
+                    "best-effort steps require report and non-blocking effects",
+                )?;
+            }
             require(
                 !native || matches!(name.as_str(), "tool.before" | "tool.after"),
                 &path,
@@ -128,7 +162,6 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                 &format!("{path}/on_error"),
                 "native hooks support report or block failure actions",
             )?;
-            let active = enabled && step["enabled"] != false;
             for (index, effect) in step
                 .get("effects")
                 .and_then(Value::as_array)
@@ -142,25 +175,20 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
                     "tool.before" => {
                         matches!(effect, "observe" | "block" | "replace_input" | "ask")
                     }
+                    "permission.request" => matches!(effect, "observe" | "block" | "ask"),
                     "tool.after" => matches!(effect, "observe" | "replace_result"),
-                    "input.submit" | "security.violation" => matches!(effect, "observe" | "block"),
+                    name if decision_event(name) => {
+                        matches!(effect, "observe" | "block")
+                    }
                     _ => effect == "observe",
                 };
                 require(allowed, &path, "effect is not defined for this event")?;
-                require(
-                    !(active && effect == "ask"),
-                    &path,
-                    "ask is reserved; active approval steps are not supported in this revision",
-                )?;
             }
             let on_error = step["on_error"].as_str().ok_or(Error::InvalidSchema)?;
             require(
                 match on_error {
                     "report" => true,
-                    "block" => matches!(
-                        name.as_str(),
-                        "input.submit" | "tool.before" | "security.violation"
-                    ),
+                    "block" => name == "tool.before" || decision_event(name),
                     "withhold_result" => name == "tool.after",
                     _ => false,
                 },
@@ -182,15 +210,100 @@ pub(super) fn validate(document: &Value) -> Result<(), Error> {
         "/spec/events/tool.before/guard",
         "an active tool.before guard cannot reference a disabled event",
     )?;
-    require(
-        guard["enabled"] != true || (linked && before["enabled"] == true),
-        "/spec/events/security.violation/enabled",
-        "security.violation runs only as the guard of an active tool.before event",
+    Ok(())
+}
+
+pub(crate) fn decision_event(name: &str) -> bool {
+    matches!(
+        name,
+        "input.submit"
+            | "permission.request"
+            | "turn.stop"
+            | "security.violation"
+            | "model.before_request"
+            | "compact.before"
     )
 }
 
-fn validate_tools(value: &Value, path: &str, adapters: &BTreeSet<&str>) -> Result<(), Error> {
+fn validate_step_mode(
+    event: &str,
+    step: &Value,
+    protocol: &str,
+    providers: &serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<(), Error> {
+    let shadow = step["mode"] == "shadow";
+    let decision = step["decision"] == true;
+    require(
+        !(shadow || decision) || protocol == crate::PROVIDER_PROTOCOL,
+        path,
+        "shadow and decisions require a structured Provider",
+    )?;
+    require(
+        decision || step.get("obligations").is_none(),
+        &format!("{path}/obligations"),
+        "obligation routes require a decision step",
+    )?;
+    if decision {
+        require(
+            (event == "tool.before" || decision_event(event))
+                && step["effects"].as_array().is_some_and(|effects| {
+                    effects
+                        .iter()
+                        .all(|effect| effect == "observe" || effect == "block" || effect == "ask")
+                }),
+            path,
+            "Provider decisions require a blocking gate and observe or block effects",
+        )?;
+        require(
+            shadow
+                || step["mode"] == "off"
+                || (step["on_error"] == "block"
+                    && step["effects"]
+                        .as_array()
+                        .is_some_and(|effects| effects.iter().any(|effect| effect == "block"))),
+            path,
+            "enforced Provider decisions require block effect and block on_error",
+        )?;
+    }
+    if let Some(routes) = step["obligations"].as_object() {
+        for (kind, route) in routes {
+            let provider = route["provider"].as_str().ok_or(Error::InvalidSchema)?;
+            require(
+                step["provider"] != provider
+                    && providers
+                        .get(provider)
+                        .is_some_and(|value| value["protocol"] == crate::PROVIDER_PROTOCOL),
+                &format!("{path}/obligations/{kind}/provider"),
+                "an obligation must route to a different configured structured Provider",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_match(
+    value: &Value,
+    path: &str,
+    agents: &serde_json::Map<String, Value>,
+    adapters: &BTreeSet<&str>,
+    tools_allowed: bool,
+) -> Result<(), Error> {
+    if let Some(names) = value["match"]["agents"].as_array() {
+        for (index, name) in names.iter().enumerate() {
+            require(
+                agents.contains_key(name.as_str().ok_or(Error::InvalidSchema)?),
+                &format!("{path}/match/agents/{index}"),
+                "target must be declared in spec.agents",
+            )?;
+        }
+    }
     if let Some(tools) = value["match"]["tools"].as_array() {
+        require(
+            tools_allowed,
+            &format!("{path}/match/tools"),
+            "non-tool events have no tool selectors",
+        )?;
         require(
             tools.len() == 1 || !tools.iter().any(|tool| tool == "*"),
             &format!("{path}/match/tools"),
@@ -209,19 +322,25 @@ fn validate_tools(value: &Value, path: &str, adapters: &BTreeSet<&str>) -> Resul
                         "pi" | "qwenpaw"
                             | "qoder"
                             | "openclaw"
+                            | "deepseek-harness"
                             | "hermes"
                             | "claude-sdk"
                             | "qoder-sdk"
                             | "agentscope"
+                            | "codex"
+                            | "sdk"
                     )
                 )
                 && parts.next().is_some_and(|name| {
-                    !name.is_empty() && !name.contains('*') && !name.chars().any(char::is_control)
+                    name == "*"
+                        || (!name.is_empty()
+                            && !name.contains('*')
+                            && !name.chars().any(char::is_control))
                 });
             require(
                 standard || native,
                 &format!("{path}/match/tools/{index}"),
-                "expected all tools, a standard tool or an exact native:<adapter>:<name>",
+                "expected all tools, a standard tool, native:<adapter>:<name> or native:<adapter>:*",
             )?;
             require(
                 !native || adapter.is_some_and(|adapter| adapters.contains(adapter)),

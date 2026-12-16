@@ -24,16 +24,18 @@ use crate::path::SkillLayout;
 use crate::security::{
     ActiveSkillResolver, InstallerStagingController, NoopEventSink, NotifyController,
     PendingInstallController, PostPublishGraceController, ProcessIdentityResolver,
-    QuietTimeoutController, RefreshController, RuntimeMetricsSink, SecurityPolicy, SkillEventSink,
-    SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig, default_identity_resolver,
-    lifecycle::is_reserved_lifecycle_name,
+    QuietTimeoutController, RefreshController, RuntimeMetricsSink, SecurityPolicy, SkillEventKind,
+    SkillEventSink, SkillMetaProtectionPolicy, StagingMatcher, TrustedWriterConfig,
+    default_identity_resolver, lifecycle::is_reserved_lifecycle_name,
 };
-use crate::sync::{SourceAlias, SyncEvent, spawn_sync_worker};
+use crate::sync::{SyncEvent, spawn_sync_worker};
 
 mod callbacks;
 mod discover;
 mod events;
+mod packages;
 mod paths;
+pub(crate) use paths::source_root_for_path;
 mod policy;
 mod read_resolution;
 mod transform_cache;
@@ -49,6 +51,8 @@ pub struct SkillFs {
     /// Physical source directory (where skillfs-views.toml lives).
     source: PathBuf,
     store: SharedSkillStore,
+    packages: Arc<skillfs_core::plugin::PackageStore>,
+    package_only: bool,
     handles: HandleManager,
     inodes: InodeManager,
     /// Ordered read-time transform pipeline applied to `SKILL.md` bytes.
@@ -73,13 +77,21 @@ pub struct SkillFs {
     skill_discover_root: Option<PathBuf>,
     /// Pre-opened fd to source dir (in-place mode). Bypasses the FUSE mount
     /// layer so file reads still reach the real inode after over-mounting.
-    source_dirfd: Option<std::fs::File>,
+    source_dirfd: Option<Arc<std::fs::File>>,
     /// Whether we are mounted in-place (source == mountpoint).
     in_place: bool,
     /// Skill directory layout mode (flat or hermes).
     skill_layout: SkillLayout,
     /// Channel to send sync events to the background sync worker.
     sync_tx: Option<std::sync::mpsc::Sender<SyncEvent>>,
+    /// Written by the [`Filesystem::init`](fuser::Filesystem::init) callback
+    /// (the kernel's FUSE_INIT) when `Some`: this session's readiness and
+    /// mount identity, which the background mount entry waits on. `None` on
+    /// filesystems mounted through the blocking entries, which have no
+    /// waiter.
+    session_signal: Option<Arc<crate::mount::SessionSignal>>,
+    /// Consumed at INIT so observations are bound to this kernel mount.
+    pub(crate) mounted_listing_observer: Option<crate::MountedListingObserver>,
     /// Skill Security policy. The S1 default is
     /// [`SkillMetaProtectionPolicy`], which denies mutating operations
     /// under `.skill-meta/**`. Embedders/tests can swap it for
@@ -189,6 +201,7 @@ impl SkillFs {
             in_place,
             transform_pipeline,
             None,
+            Default::default(),
         )
     }
 
@@ -203,9 +216,16 @@ impl SkillFs {
         in_place: bool,
         transform_pipeline: TransformPipeline,
         staging_matcher: Option<Arc<StagingMatcher>>,
+        packages: Arc<skillfs_core::plugin::PackageStore>,
     ) -> Self {
-        // Load views config from the source directory if present.
-        let views_config = ViewsConfig::load(&source);
+        // Disjoint roots make the first package an unambiguous identity
+        // for a mount without a writable source or legacy views.
+        let package_only = packages.iter().any(|(_, pkg)| pkg.root == source);
+        let views_config = if package_only {
+            None
+        } else {
+            ViewsConfig::load(&source)
+        };
         if views_config.is_some() {
             info!("loaded skillfs-views.toml from {}", source.display());
         }
@@ -219,7 +239,7 @@ impl SkillFs {
                         "opened source dirfd for in-place mount: {}",
                         source.display()
                     );
-                    Some(f)
+                    Some(Arc::new(f))
                 }
                 Err(e) => {
                     warn!("failed to open source dirfd ({}): {}", source.display(), e);
@@ -233,22 +253,23 @@ impl SkillFs {
         // Spawn the background sync worker. In in-place mode the
         // worker's re-parse I/O keeps addressing the source through the
         // fd alias, while the entries it inserts carry the canonical
-        // source-root spelling (see `SourceAlias`).
+        // source-root spelling. The worker keeps the fd alive until it drains the queue.
         let (sync_tx, sync_rx) = std::sync::mpsc::channel();
         let sync_store = store.clone();
-        let sync_alias = source_dirfd.as_ref().map(|fd| {
-            use std::os::unix::io::AsRawFd;
-            SourceAlias::new(
-                PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd())),
-                source.clone(),
-            )
-        });
-        spawn_sync_worker(sync_rx, sync_store, sync_alias, staging_matcher.clone());
+        spawn_sync_worker(
+            sync_rx,
+            sync_store,
+            source.clone(),
+            source_dirfd.clone(),
+            staging_matcher.clone(),
+        );
 
         let fs = Self {
             mountpoint,
             source,
             store,
+            packages,
+            package_only,
             handles: HandleManager::new(),
             inodes: InodeManager::new(),
             transform_pipeline,
@@ -260,6 +281,8 @@ impl SkillFs {
             in_place,
             skill_layout: SkillLayout::Flat,
             sync_tx: Some(sync_tx),
+            session_signal: None,
+            mounted_listing_observer: None,
             policy: Arc::new(SkillMetaProtectionPolicy),
             event_sink: Arc::new(NoopEventSink),
             active_resolver: None,
@@ -282,12 +305,10 @@ impl SkillFs {
                 .allocate("/skills", FileType::Directory, FUSE_ROOT_ID);
         }
 
-        // L1: pre-allocate the inbox virtual root in both modes so
-        // root readdir/opendir snapshots include a stable inode for
-        // it. The inbox is always visible regardless of in-place vs
-        // normal layout.
-        fs.inodes
-            .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID);
+        if !package_only {
+            fs.inodes
+                .allocate("/.skillfs-inbox", FileType::Directory, FUSE_ROOT_ID);
+        }
 
         fs
     }
@@ -428,6 +449,30 @@ impl SkillFs {
     pub fn with_staging_matcher(mut self, matcher: Arc<StagingMatcher>) -> Self {
         self.staging_matcher = Some(matcher);
         self
+    }
+
+    /// Attach this session's signal: written once the kernel delivers
+    /// FUSE_INIT, i.e. the session is serving. The background mount entry's
+    /// wait loop polls it instead of inferring the session's identity from
+    /// mount-table presence.
+    pub(crate) fn with_session_signal(mut self, signal: Arc<crate::mount::SessionSignal>) -> Self {
+        self.session_signal = Some(signal);
+        self
+    }
+
+    /// The mount ID this session owns, read from the mount table while
+    /// FUSE_INIT is handled: the mount exists by then, so the entry at this
+    /// mountpoint is this session's. `None` where no mount table identifies
+    /// it, which leaves teardown unable to claim any mount.
+    fn session_mount_id(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::MountHandle::path_mount_id(&self.mountpoint)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     pub fn with_staging_controller(mut self, controller: Arc<InstallerStagingController>) -> Self {
@@ -602,7 +647,9 @@ impl SkillFs {
             PathType::NestedSkillDir {
                 category,
                 skill_name,
-            } if self.hermes_is_top_level_skill(&category) => {
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
                 if skill_name == "SKILL.md" {
                     PathType::SkillMd {
                         skill_name: category,
@@ -617,18 +664,26 @@ impl SkillFs {
             PathType::NestedSkillMd {
                 category,
                 skill_name,
-            } if self.hermes_is_top_level_skill(&category) => PathType::Passthrough {
-                skill_name: category,
-                relative_path: std::path::Path::new(&skill_name).join("SKILL.md"),
-            },
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
+                PathType::Passthrough {
+                    skill_name: category,
+                    relative_path: std::path::Path::new(&skill_name).join("SKILL.md"),
+                }
+            }
             PathType::NestedPassthrough {
                 category,
                 skill_name,
                 relative_path,
-            } if self.hermes_is_top_level_skill(&category) => PathType::Passthrough {
-                skill_name: category,
-                relative_path: std::path::Path::new(&skill_name).join(relative_path),
-            },
+            } if self.hermes_is_top_level_skill(&category)
+                || skill_name == crate::security::SKILL_META_DIR =>
+            {
+                PathType::Passthrough {
+                    skill_name: category,
+                    relative_path: std::path::Path::new(&skill_name).join(relative_path),
+                }
+            }
             // A plain *file* directly under a category (e.g.
             // `apple/README.md`) is lexically labelled `NestedSkillDir`
             // even though it is not a directory. Rewrite it to
@@ -753,6 +808,27 @@ impl SkillFs {
 }
 
 impl Filesystem for SkillFs {
+    /// The kernel delivers FUSE_INIT as soon as this session serves the
+    /// mountpoint — the authoritative per-session readiness signal. The
+    /// background mount entry's wait loop polls it rather than inferring
+    /// this session's identity from mount-table presence, which a stale
+    /// mount on the same mountpoint (or a session that completed before
+    /// the first probe) makes ambiguous.
+    fn init(
+        &mut self,
+        _req: &Request<'_>,
+        _config: &mut fuser::KernelConfig,
+    ) -> Result<(), std::os::raw::c_int> {
+        let mount_id = self.session_mount_id();
+        if let (Some(observe), Some(id)) = (self.mounted_listing_observer.take(), mount_id) {
+            observe(id, self.listed_skill_names(false));
+        }
+        if let Some(signal) = &self.session_signal {
+            signal.mark_ready(mount_id);
+        }
+        Ok(())
+    }
+
     fn forget(&mut self, _req: &Request, ino: u64, nlookup: u64) {
         self.inodes.forget(ino, nlookup);
     }
@@ -840,6 +916,9 @@ impl Filesystem for SkillFs {
         _lock_owner: Option<u64>,
         reply: fuser::ReplyWrite,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.write_impl(
             req,
             ino,
@@ -863,6 +942,9 @@ impl Filesystem for SkillFs {
         flags: i32,
         reply: fuser::ReplyCreate,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.create_impl(req, parent, name, mode, umask, flags, reply)
     }
 
@@ -875,6 +957,9 @@ impl Filesystem for SkillFs {
         umask: u32,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.mkdir_impl(req, parent, name, mode, umask, reply)
     }
 
@@ -888,14 +973,23 @@ impl Filesystem for SkillFs {
         _rdev: u32,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Create, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.mknod_impl(req, parent, name, mode, umask, _rdev, reply)
     }
 
     fn unlink(&mut self, req: &Request, parent: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Delete, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.unlink_impl(req, parent, name, reply)
     }
 
     fn rmdir(&mut self, req: &Request, parent: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_mutation(req, SkillEventKind::Delete, &[(parent, name)]) {
+            return reply.error(err);
+        }
         self.rmdir_impl(req, parent, name, reply)
     }
 
@@ -909,6 +1003,13 @@ impl Filesystem for SkillFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        if let Some(err) = self.package_mutation(
+            req,
+            SkillEventKind::Rename,
+            &[(parent, name), (newparent, newname)],
+        ) {
+            return reply.error(err);
+        }
         self.rename_impl(req, parent, name, newparent, newname, flags, reply)
     }
 
@@ -930,6 +1031,9 @@ impl Filesystem for SkillFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.setattr_impl(
             req, ino, mode, uid, gid, size, atime, mtime, _ctime, _fh, _crtime, _chgtime,
             _bkuptime, _flags, reply,
@@ -948,6 +1052,11 @@ impl Filesystem for SkillFs {
         target: &std::path::Path,
         reply: ReplyEntry,
     ) {
+        if let Some(err) =
+            self.package_mutation(req, SkillEventKind::SymlinkAttempt, &[(parent, link_name)])
+        {
+            return reply.error(err);
+        }
         self.symlink_impl(req, parent, link_name, target, reply)
     }
 
@@ -959,6 +1068,16 @@ impl Filesystem for SkillFs {
         newname: &std::ffi::OsStr,
         reply: ReplyEntry,
     ) {
+        if let Some(err) = self.package_mutation(
+            req,
+            SkillEventKind::HardlinkAttempt,
+            &[(newparent, newname)],
+        ) {
+            return reply.error(err);
+        }
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.link_impl(req, ino, newparent, newname, reply)
     }
 
@@ -1010,10 +1129,16 @@ impl Filesystem for SkillFs {
         size: u32,
         reply: ReplyXattr,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
+        }
         self.getxattr_impl(req, ino, name, size, reply)
     }
 
     fn listxattr(&mut self, req: &Request, ino: u64, size: u32, reply: ReplyXattr) {
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
+        }
         self.listxattr_impl(req, ino, size, reply)
     }
 
@@ -1027,10 +1152,68 @@ impl Filesystem for SkillFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.setxattr_impl(req, ino, name, value, flags, _position, reply)
     }
 
     fn removexattr(&mut self, req: &Request, ino: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
+        }
         self.removexattr_impl(req, ino, name, reply)
+    }
+}
+
+#[cfg(test)]
+mod hermes_skill_meta_parse_tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use parking_lot::RwLock;
+    use skillfs_core::store::SkillStore;
+
+    use super::SkillFs;
+    use crate::path::{PathType, SkillLayout};
+
+    #[test]
+    fn hermes_parse_fuse_path_keeps_skill_meta_protected_without_skill_md() {
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join(".bundled_manifest"), "{}").unwrap();
+        let skill_dir = source.path().join("my-skill");
+        std::fs::create_dir_all(skill_dir.join(".skill-meta")).unwrap();
+        std::fs::write(skill_dir.join(".skill-meta/activation.json"), "{}").unwrap();
+        // Deliberately omit `my-skill/SKILL.md` (simulating `mv SKILL.md SKILL.md.bak`).
+
+        let fs = SkillFs::new(
+            source.path().join("mount"),
+            source.path().to_path_buf(),
+            Arc::new(RwLock::new(SkillStore::new())),
+            true,
+        )
+        .with_skill_layout(SkillLayout::Hermes);
+
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta"),
+            }
+        );
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta/activation.json")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta/activation.json"),
+            }
+        );
+        assert_eq!(
+            fs.parse_fuse_path(Path::new("/my-skill/.skill-meta/SKILL.md")),
+            PathType::Passthrough {
+                skill_name: "my-skill".to_string(),
+                relative_path: PathBuf::from(".skill-meta/SKILL.md"),
+            }
+        );
     }
 }

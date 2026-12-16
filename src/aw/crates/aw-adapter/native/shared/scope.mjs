@@ -1,6 +1,6 @@
 /** Acknowledged task handles remain private to one managed session. */
 import { readFileSync, realpathSync } from "node:fs";
-import { run } from "./transport.mjs";
+import { NativeInputLimit, run } from "./transport.mjs";
 import { randomUUID } from "node:crypto";
 
 export class Scope {
@@ -15,6 +15,7 @@ export class Scope {
     this.environment = undefined;
     this.releaseError = null;
     this.sequence = 0;
+    this.submissionSequence = null;
     this.invocations = new Map();
     this.issuing = Promise.resolve();
     this.invocationLimit = 0;
@@ -28,6 +29,7 @@ export class Scope {
   async command(action, value, timeout, hook, signal) {
     const args = ["scope", "--adapter", this.adapter, "--binding", this.config.binding, "--action", action];
     if (hook) args.push("--event", hook.event, "--step", hook.step, "--on-error", hook.on_error);
+    if (hook?.close_event) args.push("--close-event", "true");
     return await run(this.config.executable, args, Buffer.from(JSON.stringify(value)), timeout, signal, this.environment);
   }
 
@@ -101,13 +103,12 @@ export class Scope {
   async acknowledge() {
     this.check();
     try {
-      const reply = await this.command("acknowledge", this.handle, 6000);
+      const reply = await this.command("activate", this.handle, 6000);
       if (reply.code !== 0) throw new Error("AW task handoff acknowledgement failed");
       this.check();
-      const enabled = await this.command("enable", this.handle, 6000);
-      if (enabled.code !== 0) throw new Error("AW invocation protocol admission failed");
-      this.invocationLimit = JSON.parse(enabled.stdout).invocations_per_binding;
-      await this.watch();
+      const activation = JSON.parse(reply.stdout);
+      this.invocationLimit = activation.invocations.invocations_per_binding;
+      await this.watch(activation.watch);
     } catch (error) {
       await this.close();
       throw error;
@@ -120,11 +121,8 @@ export class Scope {
     this.onFailure?.(error);
   }
 
-  async watch() {
+  async watch(watch) {
     this.check();
-    const reply = await this.command("watch", this.handle, 6000);
-    if (reply.code !== 0) throw new Error("AW scope watch admission failed");
-    const watch = JSON.parse(reply.stdout);
     if (typeof watch.policy_revision !== "string" || !/^[a-f0-9]{64}$/.test(watch.policy_revision) ||
         watch.interval_ms !== 2000)
       throw new Error("AW scope watch response is invalid");
@@ -157,6 +155,18 @@ export class Scope {
     }
   }
 
+  async nextSubmission() {
+    this.checkExecution();
+    if (this.submissionSequence === null) {
+      const reply = await this.command("enable-input", this.handle, 6000);
+      if (reply.code !== 0) throw new Error("AW submission protocol admission failed");
+      this.submissionSequence = 0;
+    }
+    if (this.submissionSequence >= Number.MAX_SAFE_INTEGER)
+      throw new Error("AW submission sequence exhausted");
+    return String(++this.submissionSequence);
+  }
+
   async invoke(hook, payload, signal) {
     await this.validate();
     return await this.command("invoke", {
@@ -173,9 +183,17 @@ export class Scope {
       if (this.invocations.size >= this.invocationLimit || this.sequence >= Number.MAX_SAFE_INTEGER)
         throw new Error("AW invocation admission capacity exceeded");
       const sequence = ++this.sequence;
-      const reply = await this.command("register", {
-        scope: this.handle, sequence, call_id: callId, tool_name: name, input,
-      }, 6000);
+      let reply;
+      try {
+        reply = await this.command("register", {
+          scope: this.handle, sequence, call_id: callId, tool_name: name, input,
+        }, 6000);
+      } catch (error) {
+        // Registration is serialized. Only a locally rejected envelope can
+        // safely return its sequence number to the next caller.
+        if (error instanceof NativeInputLimit) this.sequence--;
+        throw error;
+      }
       if (reply.code !== 0) throw new Error("AW invocation registration rejected");
       this.invocations.set(callId, sequence);
     });

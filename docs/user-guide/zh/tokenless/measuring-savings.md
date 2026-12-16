@@ -71,6 +71,19 @@ tokenless stats summary --limit 1000
 
 `--limit` 必须为正整数。`--limit 0` 会在解析阶段以非零退出码被拒绝，行为与 `stats diff --limit` 一致。
 
+普通摘要（`--compare` 使用独立统计口径）基于窗口内成功解码的记录计算压缩节省量，
+并从节省总量中排除 dry-run 记录。只有窗口覆盖全部已存压缩记录时，才纳入完整历史的
+恢复成本和净节省量。否则，文本输出追加 `Summary window` 提示，JSON 省略可选的
+恢复成本及净节省字段，不会将未知成本当作零。
+
+JSON 新增 `summary_scope`：`records_selected` 是排除 dry-run 前成功解码的记录数；
+`records_total` 是同一数据库快照内全部已存压缩记录数；`complete` 表示两者相等。
+读取器跳过无法解码的记录也会使窗口不完整，即使查询上限已覆盖全部记录。若所有记录
+均能解码，将 `--limit` 提高到至少 `records_total` 可覆盖全部保留记录。增大上限会
+将更多记录及其负载载入内存。
+
+覆盖字段描述数据库仍保留的压缩记录。自动清理积压时，压缩记录与取回事件的删除进度可能不同。
+
 ## 节省率字段定义
 
 Tokenless 的节省率统一遵循“节省量 ÷ 原始未压缩量”的定义，各字段的差别只在统计口径和负值处理。`tokenless stats` 输出的全部百分比字段定义如下：
@@ -157,7 +170,7 @@ anolisa adapter status tokenless
 进入 ANOLISA 源码中的 `src/tokenless/benchmark/l1-compressor` 后运行：
 
 ```bash
-cargo run --release --bin compression_rate -- --json
+cargo run --release --locked --bin compression_rate -- --json
 ```
 
 报告使用仓库内置的
@@ -172,14 +185,27 @@ canonical 响应做 TOON 编码的节省率从 17.0% 升到 17.6%，full_stack �
 19.5%。另一个压缩率回归用例将同一组值格式化后输入，验证真正的格式压缩且无遗漏；
 专项测试覆盖记录缩减以及字符串、数组和深度限制。
 
+当前源码报告的主指标位于 `component_domains`，使用 `o200k_base`。
+历史 bytes/4 快照只是 `legacy_estimates` 下的辅助估算；路径调整不会重新测量
+或将原快照数值重标为新口径。
+
+可选的 Headroom 单组件比较先导出私有样本：
+`cargo run --release --locked --bin component_cases -- --output reports/components.json`。
+`assets/worker/headroom_components.py` 可通过 `--fact-checker` 指定该
+`component_cases` 二进制，或自动查找 `target/release/component_cases`。
+它通过私有 stdin 调用 `--check-facts-stdin`，共用包括 Unicode 属性在内的
+Rust 正则规则，stdout 只输出检查成绩。缺少检查器支持时，受影响行明确记为未验证，
+不归咎于比较产品。搜索检查保留文件路径/行号身份，仅规范化命中正文。
+仅 Token 数相等不能证明候选与 Runtime 的输出相同。
+
 | JSON 字段 | 独立测试阶段与输入 | 节省率 |
 |---|---|---:|
-| `canonical.response.savings_pct` | 对 canonical 响应执行响应压缩 | 0.0% |
-| `canonical.schema.savings_pct` | 对 canonical Schema 执行 Schema 压缩 | 47.3% |
-| `canonical.response.toon_only_savings_pct` | 对未压缩的 canonical 响应执行 TOON 编码 | 17.6% |
-| `canonical.schema.toon_only_savings_pct` | 对未压缩的 canonical Schema 执行 TOON 编码 | -2.3% |
+| `legacy_estimates.canonical.response.savings_pct` | 对 canonical 响应执行响应压缩 | 0.0% |
+| `legacy_estimates.canonical.schema.savings_pct` | 对 canonical Schema 执行 Schema 压缩 | 47.3% |
+| `legacy_estimates.canonical.response.toon_only_savings_pct` | 对未压缩的 canonical 响应执行 TOON 编码 | 17.6% |
+| `legacy_estimates.canonical.schema.toon_only_savings_pct` | 对未压缩的 canonical Schema 执行 TOON 编码 | -2.3% |
 
-同一份报告还会在两个 canonical fixture 上度量混合负载的叠加配置（`stacking.configs`），
+同一份报告还保留两个 canonical fixture 的叠加估算（`legacy_estimates.stacking.configs`），
 分母是二者合并后的基线（5,551 估算 Token），因此单项行会低于上面的独立节省率：
 
 | 配置 | 运行内容 | 节省率 |
@@ -201,8 +227,9 @@ Runtime 只在 TOON 能减少估算 Token 数时才采用它，因此部署结�
 目录运行 `./run-benchmarks.sh --quick`。
 
 这是一组回归参考负载，不是承诺的生产压缩率范围。响应 fixture 是特意构造的、已经
-紧凑序列化的合成数据；报告只使用一个响应和一个 Schema，并以近似 `ceil(bytes / 4)` 规则
-估算 Token，而不调用模型 Tokenizer。测试也不包含 Adapter 行为以及工具数据在完整
+紧凑序列化的合成数据。`legacy_estimates` 快照只使用一个响应和一个 Schema，
+以近似 `ceil(bytes / 4)` 规则估算；当前 `component_domains` 使用真实 Tokenizer
+覆盖多个内容域。两者都不认证 Adapter 行为以及工具数据在完整
 会话中的占比。因此，这组结果只用于确认同一源码版本的行为是否相近；评估真实工作
 负载时，应使用有代表性的自有 Payload，并执行下文的 dry-run 双跑。详细口径见
 [benchmark 方法与限制](../../../../src/tokenless/benchmark/l1-compressor/README.md#methodology)。
@@ -259,7 +286,7 @@ tokenless stats summary \
 - **收益高**：返回大量统一结构记录的工具（列表、表格、搜索结果），含大量格式空白或重复结构开销的 JSON，或描述冗长的 Schema。
 - **收益中等**：Shell 输出只有超过 Layer 2 阈值（字符串 65,536 字符、数组头部窗口 128 项、深度 8）的部分才会被截断；未超过时，改变 Payload 的主要是无损格式压紧和记录缩减（至少 33 条记录的对象数组）。
 - **收益接近零**：短于 200 字符最小门禁的响应；已足够紧凑、没有冗余的 JSON；任何没有变小的输入（尺寸保护会保留原文）。
-- **不参与压缩**：内容读取类工具输出（Read/Glob/Grep 及别名，原生 Grep 的搜索路径共享窄例外除外）和文件内容类结果。构建/测试日志、CSV/TSV 表格和受支持的 API 搜索结果列表有各自的压缩器；Git Diff 默认原样透传，显式开启 `TOKENLESS_DIFF_COMPRESSION_ENABLED` 后才做上下文裁剪；来自命令输出或 API 响应的完整 HTML 文档默认转写为 Markdown，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭；其他纯文本、Stack Trace 和源码目前原样透传。
+- **不参与压缩**：内容读取类工具输出（Read/Glob/Grep 及别名，原生 Grep 的搜索路径共享窄例外除外）和文件内容类结果。构建/测试日志、CSV/TSV 表格和受支持的 API 搜索结果列表有各自的压缩器；Git Diff 压缩在输出可文本替换时默认开启（`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭）：Stage 1 无需恢复即可无损剥离无歧义外围展示 ANSI（外围清理后仍含残余 SGR 的带色 Git Diff——含默认 `+` sign-split 帧——在无恢复时整份原样透传），Stage 2 则需 Stash 恢复能力以裁剪未变更上下文并清理全 hunk 一致的 Git `+` sign-split；来自命令输出的标准英文 `git status` 默认启用 Stage 1 无损压紧且无需 Stash 与恢复能力（`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`）；来自命令输出的标准 `git log` / `git show --stat` 默认启用两阶段压缩（`TOKENLESS_VCS_LOG_ENABLED=0` 关闭并将 wire 标签回退为 `plain_text`）：中小型日志（`<= 10` 条 commit 或 Stage 1 `< 1,500` Token）或无恢复宿主走零 Stash 无损 Stage 1，大型日志且相对 Stage 1 净多省 `>= 500` Token 时进单 Key Stash Stage 2 折叠散文正文并保留完整 SHA、`Merge:` 父提交、主题、关键 trailer 与全部文件名；来自命令输出或 API 响应的完整 HTML 文档默认转写为 Markdown，`TOKENLESS_HTML_EXTRACTION_ENABLED=0` 关闭；来自命令输出或 API 响应的 Playwright MCP 无障碍快照默认无损重编码为 TSV 记录表，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭（chrome-devtools-mcp uid 快照仅识别、原文直通）；混合工具输出通过 `TOKENLESS_MIXED_CONTENT_ENABLED` 显式开启 typed-region 压缩；其他纯文本、Stack Trace 和源码目前原样透传。
 
 参考数字总是属于测量时的确切 commit——可复现负载、当前快照及其限制见上文[运行仓库参考负载](#运行仓库参考负载)。实际会话收益还需乘以工具 Payload 占会话总 Token 的比例，见[正确解释节省率](#正确解释节省率)。完整触发规则见[用户手册 · 压缩的触发条件与阈值](index.md#压缩的触发条件与阈值)。
 

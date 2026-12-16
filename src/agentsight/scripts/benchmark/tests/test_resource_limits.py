@@ -41,9 +41,7 @@ def summary() -> dict[str, Any]:
                 "measurement_window": {"start": 10, "end": 310},
                 "rss_average_mib": 265,
                 "rss_peak_mib": 300,
-                "cpu_average_pct": 23.5,
-                "cpu_p95_pct": 34,
-                "cpu_peak_pct": 42,
+                "cpu_average_pct": 25,
             }
         },
     }
@@ -52,9 +50,14 @@ def summary() -> dict[str, Any]:
 def test_exact_limits_pass(summary: dict[str, Any]) -> None:
     passed, text = check_resource_limits.evaluate(summary)
     assert passed
-    assert text.count("| PASS |") == 5
+    assert set(check_resource_limits.LIMITS) == {
+        "rss_average_mib",
+        "rss_peak_mib",
+        "cpu_average_pct",
+    }
+    assert text.count("| PASS |") == 3
     assert "265 MiB" in text
-    assert "23.5 %" in text
+    assert "25 %" in text
     assert "Result: PASS" in text
 
 
@@ -63,9 +66,7 @@ def test_exact_limits_pass(summary: dict[str, Any]) -> None:
     [
         ("rss_average_mib", 265.000001),
         ("rss_peak_mib", 300.000001),
-        ("cpu_average_pct", 23.500001),
-        ("cpu_p95_pct", 34.000001),
-        ("cpu_peak_pct", 42.000001),
+        ("cpu_average_pct", 25.000001),
     ],
 )
 def test_each_limit_fails_without_rounding(
@@ -173,6 +174,28 @@ def test_generated_resource_report_is_accepted(tmp_path: Path, summary: dict[str
     assert check_resource_limits.evaluate(generated)[0]
 
 
+@pytest.mark.parametrize("rss", ["", "nan", "-1"])
+def test_missing_rss_evidence_cannot_pass_the_resource_gate(
+    tmp_path: Path, summary: dict[str, Any], rss: str
+) -> None:
+    # Establish a fully valid, below-limit report before corrupting only RSS.
+    test_generated_resource_report_is_accepted(tmp_path, summary)
+    metrics = tmp_path / "run/metrics.csv"
+    with metrics.open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    rows[1]["rss_mb"] = rss
+    with metrics.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    assert not resource_report.report(tmp_path, {"run": {}})
+    generated = json.loads((tmp_path / "resource-summary.json").read_text())
+    assert generated["runs"]["run"]["rss_peak_mib"] == 260
+    passed, reason = check_resource_limits.evaluate(generated)
+    assert not passed
+    assert "Benchmark is INVALID" in reason
+
+
 @pytest.mark.parametrize("case", ["pass", "exceeded", "missing", "malformed", "invalid"])
 def test_cli_exit_status_and_job_summary(
     tmp_path: Path, summary: dict[str, Any], case: str
@@ -181,7 +204,7 @@ def test_cli_exit_status_and_job_summary(
     job_summary = tmp_path / "job-summary.md"
     job_summary.write_text("Existing summary\n", encoding="utf-8")
     if case == "exceeded":
-        summary["runs"]["run"]["cpu_peak_pct"] = 43
+        summary["runs"]["run"]["cpu_average_pct"] = 25.1
     if case == "invalid":
         summary["valid"] = False
     if case != "missing":

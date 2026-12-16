@@ -1,6 +1,6 @@
 # Token-Less Unified Build System
 # Builds tokenless (schema/response compression, TOON encoding via the
-# toon-format library) and rtk (command rewriting)
+# toon-format library, and command rewriting through the embedded RTK library)
 
 # Public entrypoint; implementation modules never select a default goal.
 .DEFAULT_GOAL := all
@@ -28,7 +28,7 @@ VERSION := $(shell grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1
 .PHONY: build build-tokenless build-openclaw-plugin build-dsh-plugin \
         stamp-adapter-templates stamp-python-packages generate-component-contract \
         install uninstall test lint clean package-raw stage-raw \
-        test-raw-package test-npm-package test-toon-cleanup \
+        test-raw-package test-npm-package test-stale-helper-cleanup \
         install-binaries install-helpers install-adapter-resources install-cosh-extension \
         adapter-install adapter-uninstall adapter-scan \
         cosh-extension-install cosh-extension-uninstall \
@@ -52,6 +52,8 @@ VERSION := $(shell grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1
 .PHONY: test-install-methods test-install-script test-install-docs \
         test-npm-postinstall test-npm-postinstall-strict
 
+.PHONY: test-openclaw-host-contract
+
 .PHONY: qwenwork-install qwenwork-uninstall test-qwenwork \
         test-qwenwork-install test-qwenwork-hooks
 
@@ -62,10 +64,9 @@ all: build
 build: build-tokenless build-openclaw-plugin build-dsh-plugin
 
 build-tokenless:
-	@echo "==> Building tokenless + rtk..."
+	@echo "==> Building tokenless..."
 	just setup-rtk
 	cargo build --release
-	cargo build --release --locked --manifest-path third_party/rtk/Cargo.toml
 
 # ANOLISA integration metadata is generated only by distribution entrypoints.
 COMPONENT_CONTRACT_TEMPLATE := packaging/anolisa/component.toml.in
@@ -182,11 +183,14 @@ build-dsh-plugin: stamp-adapter-templates
 # Run tests
 test: test-tokenless test-hooks test-integration test-rtk-integration test-hook-parity \
       test-adapters test-claude-code-detect test-raw-package \
-      test-npm-package test-toon-cleanup test-benchmark-rtk-probe
+      test-npm-package test-stale-helper-cleanup test-benchmark-rtk-probe test-benchmark-l4 test-benchmark-reporting
 
 test-tokenless:
 	@echo "==> Testing tokenless..."
-	cargo test --workspace -- --test-threads=1
+	cargo test --workspace --lib --bins -- --test-threads=1
+	cargo test --workspace --test '*'
+	cargo test --workspace --examples --no-run
+	cargo test --workspace --doc
 
 # Declared separately from the .PHONY list at the top of this file on purpose:
 # that list is extended by other components' targets as well, and a shared line
@@ -207,16 +211,43 @@ test-tokenless:
 # network, verified by running them under a PATH that holds only bash and
 # coreutils -- so they cost well under a second. They ride on
 # `test-integration` for the same reason test-claude-code-detect and
-# test-toon-cleanup do: that is the hook-contract target the Test tokenless job
+# test-stale-helper-cleanup do: that is the hook-contract target the Test tokenless job
 # already calls, so the pair reaches CI with no workflow edit and no new setup.
 test-hook-scripts:
 	@echo "==> Testing tokenless hook scripts (no external dependencies)..."
 	bash tests/test-run-hook-install-scope.sh
 	bash tests/test-tool-ready-readable-fixer.sh
+	bash tests/test-codex-install-home-unset.sh
 
 test-hooks: test-hook-scripts
 	@echo "==> Testing copilot-shell hooks..."
 	bash tests/run-all-tests.sh
+
+# Declared separately from the .PHONY list at the top of this file on purpose:
+# that list is extended by other components' targets as well, and a shared line
+# is a merge conflict waiting to happen.
+.PHONY: test-detect-scripts
+
+# The adapter detectors run under `set -u`, and each of them derives its
+# user-scope paths from HOME: the ~/.local/bin PATH prefix, the agent's own
+# config or state directory, and the ~/.local/share hook fallback. A host that
+# invokes detection without HOME (a minimal runner, a service manager, `env -i`)
+# therefore aborted the detector on an unbound variable -- with exit 1, which is
+# also the status these scripts document as "not installed but installable", so
+# the crash reached the caller dressed as a verdict. This suite pins the
+# contract: HOME-less detection must land on the same status as detection with
+# an empty HOME, must not print bash's unbound-variable diagnostic, and must
+# still report a real user-scope directory when HOME is set. Plain bash over
+# the checked-out adapter tree with every agent CLI pinned to a path that does
+# not exist -- no cargo build output, node, jq, rtk, python3 or network, and no
+# host agent is ever executed -- so it costs well under a second. It rides on
+# `test-integration` for the same reason test-hook-scripts does: that is the
+# target the Test tokenless job already calls, so the suite reaches CI with no
+# workflow edit and no new setup.
+test-detect-scripts:
+	@echo "==> Testing tokenless adapter detectors (no external dependencies)..."
+	bash tests/test-detect-unset-home.sh
+	bash tests/test-openclaw-adapter-detect.sh
 
 test-claude-code-detect:
 	@echo "==> Testing claude-code detect.sh first-run retry..."
@@ -232,14 +263,14 @@ test-claude-code-detect:
 # The shell suites ride along for the same reason: they are members of the
 # `make test` aggregate that no workflow ever called (grepping .github/ for the
 # targets and for the script names behind them returns nothing), so detect.sh's
-# first-run plugin re-list retry, the stale-toon ownership rules in
+# first-run plugin re-list retry, the stale-helper ownership rules in
 # install-helpers/uninstall and the hook-script pair above only ran on developer
 # machines. All of them are plain bash over a mktemp sandbox with stub binaries
 # (the two older ones also recurse into make) -- no cargo, node or jq, and no
 # rtk build -- so they cost about a second and are safe to run ahead of the
 # Python contract below. They cannot
 # go on `test-rtk-integration` instead: that target's own recipe is what fetches
-# and builds the vendored rtk, and this one runs earlier in the CI job.
+# the vendored rtk, and this one runs earlier in the CI job.
 # tests/test_verify_release_versions.py guards the PEP 440 wheel-version
 # contract of packaging/raw/verify-release.py: a normalized wheel filename
 # (0.9.0rc1) must match a Cargo 0.9.0-rc.1, a filename keeping the
@@ -254,44 +285,88 @@ test-claude-code-detect:
 # Keep the worker protocol suite as a prerequisite so test-integration and
 # its aggregate callers cannot omit it. It is stdlib-only: the subprocess
 # fixture supplies Headroom stubs on PYTHONPATH, without a Headroom venv.
-test-integration: test-hook-parity test-claude-code-detect test-toon-cleanup test-hook-scripts \
-                  test-qwenwork-hooks test-headroom-pipeline-worker
+#
+# tests/test_hook_utils_categories.py guards the import of the shared
+# hook_utils: tool_categories.json is read at module import time, so a shape
+# the loader cannot consume -- a JSON null, a non-string "tools" entry, a null
+# "thresholds" mapping, a directory sitting at the JSON path, a document
+# nested past the interpreter recursion limit -- used to abort every lifecycle
+# hook importing the module instead of falling back to the built-in safe
+# categories. The suite is stdlib-only: it copies hook_utils.py into a mktemp
+# sandbox beside a generated JSON and imports it in a fresh interpreter, so it
+# needs no build output and finishes in about a second.
+#
+# tests/test_codex_detect_json.py pins the JSON contract of the codex
+# adapter's detect.sh. jq is optional at runtime, so the script carries a
+# no-jq fallback that builds the JSON itself, and interpolating the selected
+# binary path into it verbatim produced output json.loads rejects for a path
+# holding a double quote or a control character -- and, worse, output that
+# parsed to a different path for one holding a backslash (a directory named
+# a\tb came back as a<TAB>b). The suite is stdlib-only: it runs the detector
+# in a mktemp sandbox whose PATH holds a stub tokenless plus grep/head/cat and
+# deliberately no jq, which is what selects the fallback, then asserts the
+# decoded path is byte-for-byte the one selected. The jq-backed branch is the
+# control, so a regression there cannot hide behind the fallback's fix.
+test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cleanup test-hook-scripts \
+                  test-qwenwork-hooks test-headroom-pipeline-worker \
+                  test-detect-scripts
 	@echo "==> Testing hook integration (Python)..."
-	python3 tests/test_codex_response_diagnostics.py
-	python3 tests/test_codex_rewrite_hook.py
-	python3 tests/test_hermes_lifecycle.py
-	python3 tests/test_compress_schema_hook.py
-	python3 tests/test_hook_payload_shapes.py
-	python3 tests/test_hermes_plugin_import.py
-	python3 tests/test_agentscope_middleware.py
-	python3 tests/test_agentscope_v1.py
-	python3 tests/test_cosh_extension_matcher.py
-	python3 tests/test_release_regression_probe.py
-	python3 tests/test_verify_release_versions.py
-	python3 tests/test_qwenpaw_plugin.py
-	python3 tests/test_cosh_ng_compat.py
-	python3 tests/test_stats_http.py
+	python3 tests/run-parallel.py -- \
+		'python3 tests/test_codex_response_diagnostics.py' \
+		'python3 tests/test_codex_rewrite_hook.py' \
+		'python3 tests/test_codex_detect_json.py' \
+		'python3 tests/test_hermes_lifecycle.py' \
+		'python3 tests/test_compress_schema_hook.py' \
+		'python3 tests/test_hook_payload_shapes.py' \
+		'python3 tests/test_hermes_plugin_import.py' \
+		'python3 tests/test_hook_utils_categories.py' \
+		'python3 tests/test_agentscope_middleware.py' \
+		'python3 tests/test_agentscope_v1.py' \
+		'python3 tests/test_cosh_extension_matcher.py' \
+		'python3 tests/test_release_regression_probe.py' \
+		'python3 tests/test_verify_release_versions.py' \
+		'python3 tests/test_qwenpaw_plugin.py' \
+		'python3 tests/test_cosh_ng_compat.py' \
+		'python3 tests/test_host_adapter_isolation.py' \
+		'python3 tests/test_stats_http.py' \
+		'python3 tests/test_capture_ctest.py'
 
 .PHONY: test-headroom-pipeline-worker
 test-headroom-pipeline-worker:
 	python3 tests/test_headroom_pipeline_worker_protocol.py
+
+.PHONY: test-benchmark-l3-worker
+L3_TEST_PYTHON ?= python3
+test-benchmark-l3-worker:
+	$(L3_TEST_PYTHON) benchmark/l3-scenario/tests/test_headroom_ccr_evidence.py
+
+test-integration: test-benchmark-l3-worker
 
 # Keep this standalone entry free of Rust/plugin builds. CI runs the shared
 # suites through test-integration and only the installer through test-adapters.
 test-qwenwork: test-qwenwork-hooks test-qwenwork-install
 
 test-qwenwork-hooks:
-	python3 tests/test_compress_response_hook.py
-	python3 tests/test_hook_contract.py
-	python3 tests/test_rewrite_hook.py
-	python3 tests/test_resolve_agent_id.py
+	python3 tests/run-parallel.py -- \
+		'python3 tests/test_compress_response_hook.py' \
+		'python3 tests/test_hook_contract.py' \
+		'python3 tests/test_rewrite_hook.py' \
+		'python3 tests/test_rewrite_benchmark.py' \
+		'python3 tests/test_resolve_agent_id.py'
 
 test-qwenwork-install:
 	@echo "==> Testing QwenWork sideloading..."
 	python3 tests/test_qwenwork_install.py
 
+.PHONY: test-benchmark-l1-worker
+L1_TEST_PYTHON ?= python3
+test-benchmark-l1-worker:
+	$(L1_TEST_PYTHON) benchmark/l1-compressor/tests/test_headroom_components.py
+
+test-integration: test-benchmark-l1-worker
+
 # The L1 runner records an `rtk_version` in benchmark_identity.json through a
-# best-effort probe that must never stall the suite: a bare `$RTK_BIN` is
+# best-effort probe that must never stall the suite: a bare `$TOKENLESS_BIN` is
 # resolved through PATH, the probe runs under a timeout(1) deadline whose child
 # is reaped, and only a successful probe records a version (everything else
 # collapses to "unavailable"). tests/test-benchmark-rtk-version-probe.sh guards
@@ -305,19 +380,32 @@ test-benchmark-rtk-probe:
 	@echo "==> Testing benchmark RTK version probe..."
 	bash tests/test-benchmark-rtk-version-probe.sh
 
-# Hook counterfactuals need both real binaries to rule out fail-open success.
+# L4 离线测试仅使用临时夹具，不启动 Docker 或模型调用。
+.PHONY: test-benchmark-l4
+L4_TEST_PYTHON ?= python3
+test-benchmark-l4:
+	PYTHONPATH="$(abspath ../../benchmark/swe-runner/src)" $(L4_TEST_PYTHON) -m pytest -q \
+	    benchmark/l4-end-to-end/tests ../../benchmark/swe-runner/tests/unit/trace_extraction/test_openclaw_sqlite.py
+	@for script in benchmark/l4-end-to-end/assets/scripts/*.sh; do bash -n "$$script" || exit 1; done
+
+# 报告生成器测试只读取临时测量文件，不启动模型、Docker 或压缩器。
+.PHONY: test-benchmark-reporting
+REPORT_TEST_PYTHON ?= python3
+test-benchmark-reporting:
+	@$(REPORT_TEST_PYTHON) -c 'import sys; sys.exit("report tests require Python >= 3.12" if sys.version_info < (3, 12) else 0)'
+	$(REPORT_TEST_PYTHON) -m pytest -q benchmark/reporting/tests
+
+# Hook counterfactuals need the real binary to rule out fail-open success.
 test-rtk-integration: test-benchmark-rtk-probe
-	cargo build --locked -p tokenless-cli
 	bash packaging/build/setup-rtk.sh
-	cargo build --release --locked --manifest-path third_party/rtk/Cargo.toml
-	TOKENLESS_TEST_RTK_BINARY="$(CURDIR)/third_party/rtk/target/release/rtk" \
-		python3 tests/test_rtk_integration.py
+	cargo build --locked -p tokenless-cli
+	python3 tests/test_rtk_integration.py
 
 # Protocol v2 Common Hook parity: replay the contract corpus through the
 # current hooks and real debug binary, then compare with the v2 goldens.
 test-hook-parity:
 	@echo "==> Testing hook golden parity (real binary)..."
-	cargo build -p tokenless-cli
+	cargo build --locked -p tokenless-cli
 	python3 tests/test_hook_parity.py
 
 # The npm channel's packaging contract suite is a member of the `test`
@@ -357,27 +445,30 @@ test-hook-parity:
 # directories it rewrites through its own recursive make; test-npm-package
 # declares them as prerequisites for exactly that reason.
 test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
-	@echo "==> Testing OpenClaw adapter installer..."
-	bash tests/test-openclaw-adapter-install.sh
-	@echo "==> Testing openclaw Protocol v2 lifecycle..."
-	node --test tests/test-openclaw-lifecycle-v2.mjs
-	@echo "==> Testing native dsh adapter bundle..."
-	bash tests/test-dsh-adapter.sh
-	@echo "==> Testing qoder adapter installer..."
-	bash tests/test-qoder-adapter-install.sh
-	@echo "==> Testing Claude Code adapter installer..."
-	bash tests/test-claude-code-adapter-install.sh
-	@echo "==> Testing Codex adapter installer..."
-	bash tests/test-codex-adapter-install.sh
-	@echo "==> Testing Qwen Code adapter installer..."
-	python3 tests/test_qwencode_install.py
-	@echo "==> Testing OpenCode adapter..."
-	bash tests/test-opencode-adapter-install.sh
-	node tests/test-opencode-plugin.mjs
-	@echo "==> Testing QwenPaw adapter installer..."
-	bash tests/test-qwenpaw-adapter-install.sh
-	# Run after npm packaging has restored its stale-version fixture.
-	$(MAKE) test-qwenwork-install
+	@echo "==> Testing adapter installers and lifecycle suites..."
+	cargo build --locked -p tokenless-cli
+	python3 tests/run-parallel.py -- \
+		'bash tests/test-openclaw-adapter-install.sh' \
+		'node --test tests/test-openclaw-lifecycle-v2.mjs' \
+		'node --test tests/test-adapter-core-integration.mjs' \
+		'bash tests/test-dsh-adapter.sh' \
+		'bash tests/test-hermes-adapter-install.sh' \
+		'bash tests/test-qoder-adapter-install.sh' \
+		'bash tests/test-claude-code-adapter-install.sh' \
+		'bash tests/test-codex-adapter-install.sh' \
+		'python3 tests/test_uninstall_path.py' \
+		'python3 tests/test_qwencode_install.py' \
+		'bash tests/test-opencode-adapter-install.sh' \
+		'node tests/test-opencode-plugin.mjs' \
+		'bash tests/test-qwenpaw-adapter-install.sh' \
+		'python3 tests/test_qwenwork_install.py'
+
+test-openclaw-host-contract: stamp-adapter-templates
+	@test -n "$(OPENCLAW_TEST_DIST)" && test -d "$(OPENCLAW_TEST_DIST)" \
+	    || { echo "ERROR: set OPENCLAW_TEST_DIST to the installed OpenClaw dist directory" >&2; exit 1; }
+	@test -x target/debug/tokenless && test -f "$(OPENCLAW_PLUGIN_SRC_DIR)/dist/index.js" \
+	    || { echo "ERROR: run make test-adapters to build the CLI and plugin first" >&2; exit 1; }
+	OPENCLAW_TEST_DIST="$(OPENCLAW_TEST_DIST)" node --test tests/test-adapter-core-integration.mjs
 
 test-python-runtime: python-wheel
 	@bash tests/test-python-runtime.sh
@@ -408,10 +499,10 @@ test-raw-package:
 # also protects the `test` aggregate, where the suite and test-adapters share a
 # single deduplicated instance. Keep it if the suite is attached elsewhere.
 test-npm-package: build-openclaw-plugin build-dsh-plugin
-	@bash tests/test-package-npm-prebuilt.sh
+	@TOKENLESS_SKIP_ADAPTER_BUILD=1 bash tests/test-package-npm-prebuilt.sh
 
-test-toon-cleanup:
-	@bash tests/test-toon-cleanup.sh
+test-stale-helper-cleanup:
+	@bash tests/test-stale-helper-cleanup.sh
 
 # Standalone curl installer/uninstaller behaviour plus the install-method docs
 # that describe it. Offline: curl, npm and cargo are stubbed by the test.
@@ -427,6 +518,7 @@ test: test-install-methods
 
 test-install-script:
 	@echo "==> Testing standalone install/uninstall scripts..."
+	@python3 tests/test_uninstall_path.py
 	@bash tests/test-install-script.sh
 
 test-install-docs:
@@ -457,18 +549,17 @@ fmt:
 	@echo "==> Formatting..."
 	cargo fmt --all
 
-# Clean (rtk excluded from workspace — needs explicit clean)
+# Clean
 clean:
 	@echo "==> Cleaning..."
 	cargo clean
-	cargo clean --release --manifest-path third_party/rtk/Cargo.toml 2>/dev/null || true
 	rm -rf $(OPENCLAW_PLUGIN_SRC_DIR)/dist $(OPENCLAW_PLUGIN_SRC_DIR)/node_modules
 	rm -rf $(ADAPTER_SRC_DIR)/agentscope
 	rm -f  $(ADAPTER_TEMPLATES) $(COMPONENT_CONTRACT)
 	rm -f  $(AGENTSCOPE_PACKAGE_DIR)/pyproject.toml
 
 # Raw and source packaging
-# These targets only assemble the prebuilt BIN_DIR/{tokenless,rtk} files
+# These targets only assemble the prebuilt BIN_DIR/tokenless file
 # into the portable raw-package contract maintained by this component.
 package-raw:
 	@$(MAKE) -B stamp-adapter-templates generate-component-contract
@@ -530,10 +621,7 @@ cosh-extension-install: validate-adapter-layout
 	@echo "==> Installing tokenless cosh extension..."
 	@rm -rf "$(TOKENLESS_COSH_EXTENSION_DIR)"
 	@install -d -m 0755 "$(TOKENLESS_COSH_EXTENSION_DIR)/hooks" "$(TOKENLESS_COSH_EXTENSION_DIR)/commands"
-	cp -pr "$(TOKENLESS_ADAPTER_DIR)/common/hooks/." "$(TOKENLESS_COSH_EXTENSION_DIR)/hooks/"
-	cp -pr "$(TOKENLESS_ADAPTER_DIR)/common/commands/." "$(TOKENLESS_COSH_EXTENSION_DIR)/commands/"
-	install -p -m 0644 "$(TOKENLESS_ADAPTER_DIR)/common/cosh-extension.json" "$(TOKENLESS_COSH_EXTENSION_DIR)"/
-	find "$(TOKENLESS_COSH_EXTENSION_DIR)" -type f \( -name '*.py' -o -name '*.sh' \) -exec chmod 0755 {} +
+	bash packaging/payload.sh extension "$(TOKENLESS_ADAPTER_DIR)" "$(TOKENLESS_COSH_EXTENSION_DIR)" legacy
 	@echo "==> tokenless cosh extension installed to $(TOKENLESS_COSH_EXTENSION_DIR)"
 
 cosh-extension-uninstall: validate-adapter-layout
@@ -545,7 +633,7 @@ cosh-extension-uninstall: validate-adapter-layout
 
 openclaw-install: validate-adapter-layout
 	@echo "==> Installing tokenless OpenClaw plugin..."
-	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh"
+	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/detect.sh" || test $$? -eq 1
 	@$(ADAPTER_ENV) ANOLISA_TARGET=openclaw bash "$(TOKENLESS_ADAPTER_DIR)/openclaw/scripts/install.sh"
 
 openclaw-uninstall: validate-adapter-layout
@@ -664,7 +752,6 @@ setup:
 	@echo "============================================"
 	@echo "  Binaries (FHS):"
 	@echo "    tokenless -> $(TOKENLESS_BINDIR)/tokenless"
-	@echo "    rtk       -> $(TOKENLESS_LIBEXECDIR)/rtk"
 	@echo "  Extension (cosh):"
 	@echo "    $(TOKENLESS_COSH_EXTENSION_DIR)/"
 	@echo "  Adapter (FHS):"
@@ -674,7 +761,7 @@ setup:
 	@echo ""
 	@echo "Verify:"
 	@echo "  tokenless --version"
-	@echo "  rtk --version"
+	@echo "  tokenless rtk --version"
 	@echo "  make adapter-scan"
 
 # Help
@@ -682,8 +769,8 @@ help:
 	@echo "Token-Less Build System"
 	@echo ""
 	@echo "Targets:"
-	@echo "  build             Build tokenless + rtk + openclaw plugin"
-	@echo "  build-tokenless   Build tokenless + rtk (via justfile)"
+	@echo "  build             Build tokenless + openclaw plugin"
+	@echo "  build-tokenless   Build tokenless with the embedded RTK (via justfile)"
 	@echo "  build-core        Build core binaries using build-tokenless"
 	@echo "  build-plugin      Build OpenClaw and DSH plugins"
 	@echo "  layout            Show resolved installation paths"
@@ -693,9 +780,11 @@ help:
 	@echo "  install-legacy    Build and install using the legacy user/system profile"
 	@echo "  uninstall         Remove files installed by make install"
 	@echo "  test              Run all tests"
-	@echo "  test-rtk-integration  Build pinned RTK and test its Tokenless patches"
+	@echo "  test-rtk-integration  Test the embedded RTK's Tokenless patches"
 	@echo "  test-benchmark-rtk-probe  Test the L1 runner's bounded rtk --version probe"
+	@echo "  test-benchmark-l4  Test the offline L4 harness and SQLite billing (L4_TEST_PYTHON)"
 	@echo "  test-hook-scripts  Test the dependency-free hook bash suites (run in CI)"
+	@echo "  test-openclaw-host-contract  Replay the installed host contract (OPENCLAW_TEST_DIST required)"
 	@echo "  lint              Run clippy checks"
 	@echo "  fmt               Format code"
 	@echo "  clean             Clean build artifacts"
@@ -736,14 +825,14 @@ help:
 	@echo ""
 	@echo "Variables:"
 	@echo "  INSTALL_PROFILE  UID selects system/user by default; explicit values override"
-	@echo "  AWPRJ            Optional install namespace (default: empty)"
+	@echo "  AWPRJ            Install namespace (default: anolisa; empty for independent layout)"
 	@echo "  DESTDIR          Optional temporary root (default: direct file installation)"
 	@echo "  PREFIX           Install prefix (system: /usr/local; user: owned HOME/.local)"
 	@echo "  BINDIR           Binary install path"
-	@echo "  LIBEXECDIR       Helper binary install path"
+	@echo "  LIBEXECDIR       Legacy helper path cleaned on install"
 	@echo "  SHARE_DIR        Override adapter resources for framework registration"
 	@echo "  COSH_EXTENSION_DIR  Override the Cosh registration directory"
-	@echo "  BIN_DIR          Prebuilt tokenless directory (raw packages also require rtk)"
+	@echo "  BIN_DIR          Prebuilt tokenless directory"
 	@echo "  TARGET_OS        Raw target OS: linux or macos"
 	@echo "  TARGET_ARCH      Raw target arch: x86_64 or aarch64"
 	@echo "  OUTPUT_DIR       Raw artifact output directory (default: target/raw)"
@@ -756,7 +845,7 @@ build-plugin: build-openclaw-plugin build-dsh-plugin
 DELIVERY_COMPONENT_ROOT := $(abspath $(dir $(firstword $(MAKEFILE_LIST))))
 delivery_quote = '$(subst ','"'"',$(1))'
 # Clear legacy file-origin defaults; the file installer resolves paths once.
-DELIVERY_INPUTS := AWPRJ PREFIX INSTALL_PROFILE BINDIR LIBDIR LIBEXECDIR DATADIR ADAPTERDIR EXTENSIONDIR UNITDIR BIN_DIR RTK_BIN DESTDIR
+DELIVERY_INPUTS := AWPRJ PREFIX INSTALL_PROFILE BINDIR LIBDIR LIBEXECDIR DATADIR ADAPTERDIR EXTENSIONDIR UNITDIR BIN_DIR DESTDIR
 DELIVERY_ENV = env $(foreach name,$(DELIVERY_INPUTS) COMPONENT_ROOT,-u $(name)) \
 	$(call delivery_quote,COMPONENT_ROOT=$(DELIVERY_COMPONENT_ROOT)) \
 	$(foreach name,$(DELIVERY_INPUTS),$(if $(filter command line environment,$(origin $(name))),$(call delivery_quote,$(name)=$($(name)))))
@@ -775,7 +864,7 @@ TOKENLESS_COSH_EXTENSION_DIR = $(if $(filter command line environment,$(origin C
 validate-adapter-layout:
 	@$(DELIVERY_ENV) bash "$(DELIVERY_COMPONENT_ROOT)/packaging/install.sh" --print-layout >/dev/null
 
-.PHONY: layout install install-core install-plugins test-packaging
+.PHONY: layout install install-core install-core-with-cosh install-plugins test-packaging
 layout:
 	@$(DELIVERY_ENV) bash "$(DELIVERY_COMPONENT_ROOT)/packaging/install.sh" --print-layout
 
@@ -784,6 +873,9 @@ install:
 
 install-core:
 	@$(DELIVERY_ENV) bash "$(DELIVERY_COMPONENT_ROOT)/packaging/install.sh" core
+
+install-core-with-cosh:
+	@$(DELIVERY_ENV) bash "$(DELIVERY_COMPONENT_ROOT)/packaging/install.sh" core-with-cosh
 
 install-plugins:
 	@$(DELIVERY_ENV) bash "$(DELIVERY_COMPONENT_ROOT)/packaging/install.sh" plugins

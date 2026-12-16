@@ -7,15 +7,17 @@ use crate::tools::{is_shell_tool_name, known_provider_tool, KnownProviderTool};
 use crate::types::{AgentEvent, QuestionSelectionMode};
 
 mod auth;
+pub(crate) mod ecs_trial;
 mod serialization;
 
 use auth::parse_auth_provider;
 pub(crate) use serialization::serialize_approval_receipt;
 pub use serialization::{
     serialize_answer, serialize_auth_response, serialize_claude_allow, serialize_co_allow,
-    serialize_cosh_core_initialize, serialize_deny, serialize_host_executed_shell_result,
-    serialize_initialize, serialize_shell_evidence_result, serialize_user_message,
-    HostExecutedInputWait, HostExecutedShellMetadata, HostExecutedShellResult,
+    serialize_co_allow_always, serialize_cosh_core_initialize, serialize_deny,
+    serialize_host_executed_shell_result, serialize_initialize, serialize_shell_evidence_result,
+    serialize_user_message, HostExecutedInputWait, HostExecutedShellMetadata,
+    HostExecutedShellResult,
 };
 pub(crate) use serialization::{
     serialize_cosh_core_user_message, serialize_initialize_without_session_start,
@@ -154,6 +156,8 @@ pub struct ControlProtocolCapabilities {
     /// an ordinary response, and losing the receipt only means the core keeps
     /// its last-resort approval guard armed (the designed degradation).
     pub can_handle_approval_receipt: bool,
+    pub can_handle_ecs_trial_v1: bool,
+    pub oauth_login_task_v1: bool,
 }
 
 /// Shared writer-thread check for the #1940 receipt gate: a poisoned or
@@ -651,6 +655,8 @@ pub(crate) fn parse_initialize_response_value(
             "can_handle_shell_evidence_tool",
         ),
         can_handle_approval_receipt: bool_capability(capabilities, "can_handle_approval_receipt"),
+        can_handle_ecs_trial_v1: bool_capability(capabilities, "can_handle_ecs_trial_v1"),
+        oauth_login_task_v1: bool_capability(capabilities, "oauth_login_task_v1"),
     }))
 }
 
@@ -675,13 +681,20 @@ pub struct ApprovalResponse {
 /// disarm its residual timeout) and never resolves anything.
 #[derive(Debug, Clone)]
 pub(crate) enum ApprovalChannelMessage {
+    EcsTrialControl {
+        progress: crate::types::EcsTrialProgress,
+        action: crate::types::EcsTrialAction,
+    },
     Response(ApprovalResponse),
-    Receipt { request_id: String },
+    Receipt {
+        request_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ApprovalDecision {
     Allow,
+    AllowAlways,
     Deny {
         message: String,
     },

@@ -100,8 +100,14 @@ cd anolisa/benchmark/terminal-runner
 `setup.sh` 做了什么：
 1. 检查 Python 版本 — 若 < 3.12，自动检测 conda（Miniconda/Anaconda）并创建 3.12 环境（环境名可通过 `CONDA_ENV_NAME` 配置，默认 `terminal-runner-py312`）
 2. 创建 Python 虚拟环境 `.venv/`
-3. `git clone` harbor 上游 → `harbor/`，**checkout 到锁定的 release tag**（`v0.15.0`），然后在 venv 中 `pip install -e`
-4. 通过 Git LFS 从 HuggingFace 克隆数据集 → `dataset/`
+3. 按需克隆 harbor 上游 → `harbor/`，并选择 `HARBOR_REF`（默认 `v0.15.0`）
+4. 按需通过 Git LFS 从 HuggingFace 克隆数据集 → `dataset/`，并选择 `DATASET_REF`（默认 `main`）
+5. 两个 checkout 均成功后，在 venv 中通过 `pip install -e` 安装 harbor
+
+重新执行 setup 也会为已有仓库选择这两个 ref。已有 clone 会在 origin 可访问时
+fetch tags；fetch 失败时仍可使用本地缓存的 ref。ref 不存在或本地修改阻止 checkout
+时，setup 会在 pip 安装前停止并显示 checkout 错误。处理本地修改或选择可用的 ref
+后重新执行；checkout 不会强制丢弃你的修改。
 
 > **注意：** Harbor 锁定到特定 release（`v0.15.0`）以保证稳定性。如有需要可通过 `HARBOR_REF` 覆盖。
 
@@ -111,6 +117,7 @@ cd anolisa/benchmark/terminal-runner
 HARBOR_URL=git@github.com:your-fork/harbor.git \
 HARBOR_REF=v0.15.0 \
 DATASET_URL=https://huggingface.co/datasets/<org>/<dataset> \
+DATASET_REF=main \
   ./scripts/setup.sh
 ```
 
@@ -131,6 +138,14 @@ harbor run \
   --agent-env OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
+
+External agent 将 `-m` 指定的模型写入本次试验的配置。宿主机的
+`agents.defaults.model` 可以是模型名称，也可以是带有 `primary` 和
+`fallbacks` 的对象。对于对象形式，试验会替换 `primary`，并保留原有的备用模型。
+
+External agent 按 OpenClaw 返回的会话 ID 统计每轮 token 用量。已知 ID 时，
+只有对应的会话 JSONL 存在才会在试验元数据中写入 `session_tokens`。
+OpenClaw 未返回 ID 时，运行器读取本次试验配置目录中最新的会话 JSONL。
 
 ### Installed mode（harbor 内置）
 
@@ -163,7 +178,7 @@ OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout
 
 ### 每次试验隔离
 
-每次试验获得独立的 `~/.openclaw-<profile>` 目录（profile 名称源自 harbor session id），并发试验互不冲突。
+每次试验都使用新建的 `~/.openclaw-<profile>` 目录。如果根据 Harbor 会话 ID 生成的路径已被占用，运行器会保留原路径，为本次试验分配独立的配置目录。运行结束后，可在试验元数据的 `openclaw_profile_dir` 字段中查看实际路径。
 
 ### 自动 skill 提示
 

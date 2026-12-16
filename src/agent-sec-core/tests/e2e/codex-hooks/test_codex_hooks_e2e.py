@@ -167,19 +167,21 @@ class TestPIICheckerE2E:
         )
         assert output == {}
 
-    def test_phone_in_prompt_warns_deny(self):
+    def test_phone_in_prompt_warns_under_block_policy(self):
+        # phone_cn is personal data (warn), so block policy must warn, not block.
         output = _run_hook(
             "pii_checker_hook.py",
             {
                 "hook_event_name": "UserPromptSubmit",
                 "prompt": "我的手机号是13800138000",
             },
-            env_extra={"PII_CHECKER_MODE": "deny"},
+            env_extra={"PII_CHECKER_MODE": "block"},
         )
         assert set(output) == {"systemMessage"}
         assert "1 项一般风险敏感信息" in output["systemMessage"]
         assert "本次仅提醒，未触发确认或阻断。" in output["systemMessage"]
         assert "phone_cn" not in output["systemMessage"]
+        assert "decision" not in output
 
     def test_phone_in_prompt_passes_observe(self):
         output = _run_hook(
@@ -242,16 +244,19 @@ class TestPIICheckerE2E:
         assert "1 项一般风险敏感信息" in output["systemMessage"]
         assert "phone_cn" not in output["systemMessage"]
 
-    def test_api_key_in_prompt_blocks_deny(self):
+    def test_credential_in_prompt_blocks_under_block_policy(self):
+        # A deny-level sample (credential) blocks; assert the hook's own
+        # structured decision, never free text such as a model reply.
         output = _run_hook(
             "pii_checker_hook.py",
             {
                 "hook_event_name": "UserPromptSubmit",
                 "prompt": "API key: sk-00000000000000000000000000000000",
             },
-            env_extra={"PII_CHECKER_MODE": "deny"},
+            env_extra={"PII_CHECKER_MODE": "block"},
         )
         assert output.get("decision") == "block"
+        assert output.get("reason", "").startswith("[pii-checker]")
         assert "1 项高风险敏感信息" in output.get("reason", "")
         assert "当前策略已阻断本次请求。" in output.get("reason", "")
         assert "api_key" not in output.get("reason", "")

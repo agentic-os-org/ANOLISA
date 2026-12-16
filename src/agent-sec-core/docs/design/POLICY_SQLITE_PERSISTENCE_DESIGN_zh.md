@@ -34,7 +34,7 @@ Policy、Scope、Binding 意图，以及仍需确认或清理的远端目标；�
 | route | 保留单个 `agentsight` route；cleanup 保存非敏感 endpoint，调用前与当前配置校验 |
 
 Policy、Scope 和 Binding 中的完整 Policy 快照仅保存 ID、名称、revision 和 authored template。
-恢复后的 Apply 由 Adapter 将 Binding 中的模板直接编译成目标 DSL。
+恢复后的 Apply 由 Translator 将 Binding 中的原生 JSON 翻译为 DSL，或将 Cedar 翻译为结构化文件防护配置。
 
 本阶段不解决：PEP 重启后对所有 Ready Binding 重新审计、跨 daemon 的远端 fencing、
 远端请求在 daemon 退出后延迟执行的排序，以及硬件不兑现同步写承诺时的数据可靠性。
@@ -54,7 +54,7 @@ PCP reconcile 和 Runtime 扫描，不应叫 PAP 专属后端。
 | `asc-policy-repository-sqlite` | 实现上述端口，负责 schema、事务、编码、约束、严格打开与存储错误分类 |
 | `asc-pcp` | 状态转换、认领、UNKNOWN 登记、观察合并、中断恢复；不写 SQL |
 | `asc-policy-runtime` | 单 Binding 执行所有权、队列补扫、重试和异常收尾；不决定存储布局 |
-| `asc-policy-adapter-agentsight` | 从 Binding 的模板快照直接编译 AgentSight DSL；不读取模板库或数据库 |
+| `asc-policy-translator-agentsight` | 从 Binding 快照翻译原生 JSON/DSL 或 Cedar 结构化文件防护配置；不读取模板库或数据库 |
 | `asc-agentsight-client` | 在版本化 cleanup 中保存 endpoint，远端调用前校验配置一致；每次执行重新读取凭据 |
 | `asc-daemon` | 连接、数据目录租约、启动恢复与 shutdown 装配；生产使用 SQLite |
 
@@ -84,7 +84,7 @@ Policy 数据库候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
 先只读检查 A/B 是否已有数据库，再逐级验证祖先，将 daemon 自己拥有的已有叶目录修复为 `0700`。
 优先选择 A；仅 A 的祖先不安全时检查 B，叶目录属主错误或权限修复失败均直接报错。
 两处都有数据库，或选址会绕过另一处已有数据库时拒绝启动，不静默换库；A 权限恢复后也不绕过 B。
-仅在没有冲突时打开所选库或初始化新库。检查不可读取不能当成不存在，仅有 WAL/SHM 残留也报错。
+仅在没有冲突时打开所选库或初始化新库。检查不可读取不能当成不存在，仅有 WAL/SHM/journal 残留也报错，主库存在时的 journal 由 SQLite 回滚恢复。
 目录检查与最终打开复用同一套逐级验证，预检查不创建文件、不修改祖先权限；数据库损坏、锁占用、
 schema 或 I/O 失败不会回退。不引入 HOME 或临时目录 fallback。沿用 system daemon 身份和授权，
 CLI 通过 PAP 访问，不能直接打开数据库。数据库及其辅助文件包含完整策略和 cleanup 数据，
@@ -131,12 +131,14 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 
 ### 3.3 schema 版本与错误
 
-当前 `PRAGMA user_version=1`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
+当前 `PRAGMA user_version=3`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
 表定义位于 [table.rs](../../v2/crates/asc-policy-repository-sqlite/src/table.rs)，
 使用与事件存储一致的声明方式，由共享生成器生成建表和索引 SQL。
 迁移入口为 [migration.rs](../../v2/crates/asc-policy-repository-sqlite/src/migration.rs)，
 `Migration` 函数接收当前事务，有序 `MIGRATIONS` 列表中的第 N 项负责 N→N+1。
-当前只注册 0→1 初始化，不导入旧 Policy 数据库，也不提供生产 v2 迁移。
+0→1 初始化三个业务表。1→2 创建单行 `policy_generation` 表并从 0 开始计数，保留已有策略、Scope 和 Binding。每次提交策略新增、变更或删除都在同一事务递增计数。PEP 可以单独读取此值检查缓存，重建时在一个读事务中取得计数和源策略。
+
+2→3 迁移旧 Cedar 策略及固定的策略快照，并建立 Cedar 源码历史表。v3 在 `deployments_json` 的 `results` 和 `targets` 中保存路由 Apply 结果和远端清理记录。已有的目标数组可直接读取，其历史路由结果为空。
 
 runner 在同一个 `BEGIN IMMEDIATE` 事务中读取版本、顺序执行缺失步骤并更新 `user_version`；
 DDL、数据转换及版本号一并提交，失败回滚。步骤可以执行 SQL 或转换持久 JSON，但不得自行
@@ -145,7 +147,7 @@ DDL、数据转换及版本号一并提交，失败回滚。步骤可以执行 S
 
 以后发生真实 schema 变化时，在列表末尾添加升级函数及所需 SQL，保持已发布的
 v1 `TableSpec` 和迁移步骤不变；同步更新数据解码和旧版本 fixture。
-例如新增字段通过 1→2 步骤执行 `ALTER TABLE` 及必要的数据回填；仅修改 Rust 表声明
+例如新增字段通过后续升级步骤执行 `ALTER TABLE` 及必要的数据回填；仅修改 Rust 表声明
 不会升级已有数据库。Policy 不使用事件存储的 `extra_columns` 自动补列机制。
 schema 校验的预期结构由同一迁移链在内存空库中生成，随新增迁移步骤推进，
 不再单独使用 v1 DDL 代表所有后续版本。
@@ -167,7 +169,7 @@ SQLite 的部分错误可能终止语句或整个事务，处理须核对连接�
 此次已决定不兼容旧开发期 Policy 数据库，不实现旧模板 JSON 转换；这是本次变更的明确边界，
 不取消后续版本的迁移入口。
 
-按首版交付处理，保持 `PRAGMA user_version=1` 及既有三个业务表。
+首版通用规则改造沿用当时的 `PRAGMA user_version=1` 和三个业务表。
 物理表/列无需变化；首版 JSON 编码统一使用通用规则。全新空 version 0 数据库经既有
 初始化入口事务创建，后续真实版本升级继续使用第 3.3 节的有序事务迁移入口。
 本次不增加格式升级步骤，不导入旧开发期模板，不提供自动降级。

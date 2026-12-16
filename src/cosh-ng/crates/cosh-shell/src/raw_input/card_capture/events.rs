@@ -1,10 +1,14 @@
 use crate::question::choices::question_choice_count as shared_question_choice_count;
 use crate::ui::{ApprovalActionSet, ApprovalPanelAction};
 
-use super::{RawInputCapture, RawInputEvent};
+use super::{CardInputState, RawInputCapture, RawInputEvent};
 
 pub(super) fn cancel_event(capture: &RawInputCapture) -> RawInputEvent {
     match capture {
+        RawInputCapture::TrialWaiting { id, .. } => RawInputEvent::TrialControl {
+            id: id.clone(),
+            action: "cancel".into(),
+        },
         RawInputCapture::Approval { id, .. } | RawInputCapture::Consultation { id } => {
             RawInputEvent::CardCancel(id.clone())
         }
@@ -25,9 +29,13 @@ pub(super) fn cancel_event(capture: &RawInputCapture) -> RawInputEvent {
 }
 
 pub(in crate::raw_input) fn releases_capture(event: &RawInputEvent) -> bool {
+    if let RawInputEvent::TrialControl { action, .. } = event {
+        return !action.starts_with("focus_");
+    }
     matches!(
         event,
-        RawInputEvent::CardApprove(_)
+        RawInputEvent::TrialControl { .. }
+            | RawInputEvent::CardApprove(_)
             | RawInputEvent::CardApproveTurn(_)
             | RawInputEvent::CardAlwaysTrust(_)
             | RawInputEvent::CardDeny(_)
@@ -117,7 +125,7 @@ pub(super) fn question_choice_count(capture: &RawInputCapture) -> usize {
             allow_free_text,
             ..
         } => shared_question_choice_count(*option_count, *allow_free_text),
-        RawInputCapture::TextQuestion { .. } => 0,
+        RawInputCapture::TextQuestion { .. } | RawInputCapture::TrialWaiting { .. } => 0,
         RawInputCapture::Approval { .. }
         | RawInputCapture::Consultation { .. }
         | RawInputCapture::Evidence { .. }
@@ -155,5 +163,45 @@ pub(super) fn capture_initial_selection(capture: &RawInputCapture) -> usize {
             ..
         } => (*selected).min(option_count.saturating_sub(1)),
         _ => 0,
+    }
+}
+
+impl CardInputState {
+    pub(super) fn input_event(&self, capture: &RawInputCapture) -> Option<RawInputEvent> {
+        match capture {
+            RawInputCapture::Question {
+                id,
+                allow_free_text,
+                secret,
+                ..
+            } if *allow_free_text => {
+                if is_removed_question_answer_slash_fragment(&self.free_text) {
+                    return None;
+                }
+                if *secret {
+                    Some(RawInputEvent::CardSecretInput(
+                        id.clone(),
+                        self.free_text.clone(),
+                    ))
+                } else {
+                    Some(RawInputEvent::CardInput(id.clone(), self.free_text.clone()))
+                }
+            }
+            RawInputCapture::TextQuestion { id, secret, .. } => {
+                if is_removed_question_answer_slash_fragment(&self.free_text) {
+                    return None;
+                }
+                if *secret {
+                    Some(RawInputEvent::CardSecretInput(
+                        id.clone(),
+                        self.free_text.clone(),
+                    ))
+                } else {
+                    Some(RawInputEvent::CardInput(id.clone(), self.free_text.clone()))
+                }
+            }
+            RawInputCapture::PromptDraft { id, .. } => Some(self.draft_changed_event(id)),
+            _ => None,
+        }
     }
 }

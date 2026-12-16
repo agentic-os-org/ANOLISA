@@ -7,11 +7,11 @@
 
 use std::collections::HashMap;
 
-use super::provider_management::ExistingProvider;
+use super::provider_management::{CoreEcsTrialState, ExistingProvider};
 
 /// Label of the SysOM free-trial row, reused for a saved RAM-role provider promoted to the
 /// first slot so both spellings of "already on ECS" read the same.
-const SYSOM_ENTRY_LABEL: &str = "SysOM (free trial, uses this ECS instance's RAM role)";
+const SYSOM_ENTRY_LABEL: &str = "OS Console (ECS RAM role)";
 
 const ADD_NEW_PROVIDER_LABEL: &str = "  + Add new provider";
 
@@ -46,6 +46,12 @@ pub(super) struct SysomMenu {
     prepare: Option<PrefetchedAliyunPrepare>,
     /// A saved RAM-role provider holds the first slot, so no shortcut row is added.
     promoted: bool,
+    trial_auto_use: Option<bool>,
+    trial_active: bool,
+    trial_model: Option<String>,
+    retry_trial_disable: bool,
+    oauth_active: bool,
+    oauth_needs_login: bool,
 }
 
 impl SysomMenu {
@@ -54,6 +60,12 @@ impl SysomMenu {
         Self {
             prepare: Some(PrefetchedAliyunPrepare::EcsRamRole(prepare)),
             promoted: false,
+            trial_auto_use: None,
+            trial_active: false,
+            trial_model: None,
+            retry_trial_disable: false,
+            oauth_active: false,
+            oauth_needs_login: false,
         }
     }
 
@@ -62,7 +74,24 @@ impl SysomMenu {
         Self {
             prepare: Some(PrefetchedAliyunPrepare::Manual),
             promoted: false,
+            trial_auto_use: None,
+            trial_active: false,
+            trial_model: None,
+            retry_trial_disable: false,
+            oauth_active: false,
+            oauth_needs_login: false,
         }
+    }
+
+    pub(super) fn refresh_oauth(&mut self, source: &str) {
+        self.oauth_active = source == "oauth_active";
+        self.oauth_needs_login = source == "oauth_needs_login";
+    }
+
+    pub(super) fn preserve_oauth_from(mut self, previous: &Self) -> Self {
+        self.oauth_active = previous.oauth_active;
+        self.oauth_needs_login = previous.oauth_needs_login;
+        self
     }
 
     /// The prefetched result, so Aliyun preparation runs once per `/auth`.
@@ -73,6 +102,45 @@ impl SysomMenu {
     /// Whether the first saved provider is an already-configured SysOM setup.
     pub(super) fn promoted(&self) -> bool {
         self.promoted
+    }
+
+    pub(super) fn with_trial(auto_use: bool) -> Self {
+        Self {
+            trial_auto_use: Some(auto_use),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn with_ecs_trial(auto_use: bool, active: bool, model: String) -> Self {
+        Self {
+            trial_active: active && auto_use,
+            trial_model: Some(model),
+            ..Self::with_trial(auto_use)
+        }
+    }
+
+    pub(super) fn with_disable_retry(mut self, retry: bool) -> Self {
+        self.retry_trial_disable = retry;
+        self
+    }
+
+    pub(super) fn retry_trial_disable(&self) -> bool {
+        self.retry_trial_disable
+    }
+
+    pub(super) fn trial_active(&self) -> bool {
+        self.trial_active
+    }
+
+    pub(super) fn refresh_trial(&mut self, trial: &CoreEcsTrialState, auto_use: bool) {
+        let replacement = if trial.available {
+            Self::with_ecs_trial(auto_use, trial.active, trial.model.clone())
+        } else {
+            Self::default()
+        };
+        *self = replacement
+            .with_disable_retry(self.retry_trial_disable)
+            .preserve_oauth_from(self);
     }
 
     fn shows_shortcut(&self) -> bool {
@@ -112,12 +180,20 @@ fn is_ecs_ram_role_provider(provider: &ExistingProvider) -> bool {
 /// A selectable row of the top-level `/auth` management panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthManagementEntry {
+    RetryTrialDisable,
+    EcsTrialShortcut,
     /// Configure SysOM through this instance's RAM role (ECS hosts without one saved).
     SysomShortcut,
+    /// Browser-based Alibaba Cloud account login (non-ECS OAuth source).
+    AlibabaCloudLogin,
+    /// Log out of the active Alibaba Cloud account login.
+    AlibabaCloudLogout,
     /// Act on `existing_providers[index]`.
     Existing(usize),
     /// Start the template picker for a brand-new provider.
     AddNew,
+    /// Guide-only: leave management and return to the wizard.
+    GuideExit,
 }
 
 /// Rows of the management panel, in display order.
@@ -126,8 +202,18 @@ pub(super) fn management_entries(
     existing_count: usize,
 ) -> Vec<AuthManagementEntry> {
     let mut entries = Vec::with_capacity(existing_count + 2);
+    if sysom.retry_trial_disable {
+        entries.push(AuthManagementEntry::RetryTrialDisable);
+    }
+    if sysom.trial_auto_use.is_some() {
+        entries.push(AuthManagementEntry::EcsTrialShortcut);
+    }
     if sysom.shows_shortcut() {
         entries.push(AuthManagementEntry::SysomShortcut);
+    }
+    entries.push(AuthManagementEntry::AlibabaCloudLogin);
+    if sysom.oauth_active {
+        entries.push(AuthManagementEntry::AlibabaCloudLogout);
     }
     entries.extend((0..existing_count).map(AuthManagementEntry::Existing));
     entries.push(AuthManagementEntry::AddNew);
@@ -138,7 +224,82 @@ pub(super) fn management_entry_count(sysom: &SysomMenu, existing_count: usize) -
     management_entries(sysom, existing_count).len()
 }
 
+/// Rows for the surface that hosts the flow. The guide always keeps an explicit
+/// exit row so an empty configuration still has a way back to the wizard.
+pub(super) fn hosted_entries(
+    host: super::host::AuthHost,
+    sysom: &SysomMenu,
+    existing_count: usize,
+) -> Vec<AuthManagementEntry> {
+    let mut entries = management_entries(sysom, existing_count);
+    if host.is_guide() {
+        entries.push(AuthManagementEntry::GuideExit);
+    }
+    entries
+}
+
+/// Row of `entry` on the hosting surface, which for the guide includes the
+/// explicit exit row that `management_entries` does not carry.
+pub(super) fn hosted_entry_index(
+    host: super::host::AuthHost,
+    sysom: &SysomMenu,
+    existing_count: usize,
+    entry: AuthManagementEntry,
+) -> usize {
+    hosted_entries(host, sysom, existing_count)
+        .iter()
+        .position(|candidate| *candidate == entry)
+        .unwrap_or_else(|| management_entry_index(sysom, existing_count, entry))
+}
+
+pub(super) fn hosted_entry_count(
+    host: super::host::AuthHost,
+    sysom: &SysomMenu,
+    existing_count: usize,
+) -> usize {
+    hosted_entries(host, sysom, existing_count).len()
+}
+
+pub(super) fn hosted_entry(
+    host: super::host::AuthHost,
+    sysom: &SysomMenu,
+    existing_count: usize,
+    selected: usize,
+) -> AuthManagementEntry {
+    hosted_entries(host, sysom, existing_count)
+        .get(selected)
+        .copied()
+        .unwrap_or(if host.is_guide() {
+            AuthManagementEntry::GuideExit
+        } else {
+            AuthManagementEntry::AddNew
+        })
+}
+
+pub(super) fn hosted_options(
+    host: super::host::AuthHost,
+    sysom: &SysomMenu,
+    providers: &[ExistingProvider],
+    i18n: crate::i18n::I18n,
+) -> Vec<String> {
+    let mut options = management_options(sysom, providers);
+    if host.is_guide() {
+        if let Some(last) = options.last_mut() {
+            *last = format!(
+                "  {}",
+                i18n.t(crate::i18n::MessageId::GuideWizardAiAddService)
+            );
+        }
+        options.push(format!(
+            "  {}",
+            i18n.t(crate::i18n::MessageId::GuideWizardAiExit)
+        ));
+    }
+    options
+}
+
 /// The row at `selected`, falling back to `AddNew` for an out-of-range selection.
+#[cfg(test)]
 pub(super) fn management_entry(
     sysom: &SysomMenu,
     existing_count: usize,
@@ -175,11 +336,44 @@ pub(super) fn management_options(sysom: &SysomMenu, providers: &[ExistingProvide
     management_entries(sysom, providers.len())
         .into_iter()
         .map(|entry| match entry {
+            AuthManagementEntry::RetryTrialDisable => "  重试保存免配置接入设置".into(),
+            AuthManagementEntry::EcsTrialShortcut => format!(
+                "{}操作系统控制台（免配置接入）{}{}",
+                if sysom.trial_active {
+                    "* [active] "
+                } else {
+                    "  "
+                },
+                if sysom.trial_auto_use == Some(false) {
+                    "（自动接入已关闭）"
+                } else {
+                    ""
+                },
+                sysom
+                    .trial_model
+                    .as_ref()
+                    .filter(|model| !model.is_empty())
+                    .map(|model| format!(" - {model}"))
+                    .unwrap_or_default()
+            ),
             AuthManagementEntry::SysomShortcut => format!("  {SYSOM_ENTRY_LABEL}"),
+            AuthManagementEntry::AlibabaCloudLogin => format!(
+                "  阿里云账号登录（浏览器）{}",
+                if sysom.oauth_active {
+                    " * [active]"
+                } else if sysom.oauth_needs_login {
+                    "（需重新登录）"
+                } else {
+                    ""
+                }
+            ),
+            AuthManagementEntry::AlibabaCloudLogout => "  退出阿里云账号登录".into(),
             AuthManagementEntry::Existing(index) => {
                 existing_provider_option(sysom, providers, index)
             }
             AuthManagementEntry::AddNew => ADD_NEW_PROVIDER_LABEL.to_string(),
+            // Guide-only row; `hosted_options` appends its localized label.
+            AuthManagementEntry::GuideExit => String::new(),
         })
         .collect()
 }
@@ -273,6 +467,27 @@ mod tests {
     }
 
     #[test]
+    fn oauth_login_row_always_present_and_logout_only_when_active() {
+        let mut sysom = SysomMenu::default();
+        let entries = management_entries(&sysom, 0);
+        assert!(entries.contains(&AuthManagementEntry::AlibabaCloudLogin));
+        assert!(!entries.contains(&AuthManagementEntry::AlibabaCloudLogout));
+        sysom.refresh_oauth("oauth_active");
+        let entries = management_entries(&sysom, 0);
+        let login = entries
+            .iter()
+            .position(|entry| *entry == AuthManagementEntry::AlibabaCloudLogin)
+            .unwrap();
+        assert_eq!(entries[login + 1], AuthManagementEntry::AlibabaCloudLogout);
+        let options = management_options(&sysom, &[]);
+        assert!(options[login].contains("[active]"));
+        sysom.refresh_oauth("oauth_needs_login");
+        let options = management_options(&sysom, &[]);
+        assert!(options[login].contains("需重新登录"));
+        assert!(!management_entries(&sysom, 0).contains(&AuthManagementEntry::AlibabaCloudLogout));
+    }
+
+    #[test]
     fn ecs_without_saved_providers_offers_sysom_first() {
         let sysom = on_ecs();
 
@@ -281,12 +496,14 @@ mod tests {
             management_entries(&sysom, 0),
             vec![
                 AuthManagementEntry::SysomShortcut,
+                AuthManagementEntry::AlibabaCloudLogin,
                 AuthManagementEntry::AddNew
             ]
         );
         let options = management_options(&sysom, &[]);
         assert!(options[0].contains(SYSOM_ENTRY_LABEL), "{options:?}");
-        assert!(options[1].contains("+ Add new provider"), "{options:?}");
+        assert!(options[1].contains("阿里云账号登录"), "{options:?}");
+        assert!(options[2].contains("+ Add new provider"), "{options:?}");
     }
 
     #[test]
@@ -298,6 +515,7 @@ mod tests {
             management_entries(&sysom, providers.len()),
             vec![
                 AuthManagementEntry::SysomShortcut,
+                AuthManagementEntry::AlibabaCloudLogin,
                 AuthManagementEntry::Existing(0),
                 AuthManagementEntry::AddNew,
             ]
@@ -308,19 +526,23 @@ mod tests {
         );
         assert_eq!(
             management_entry(&sysom, providers.len(), 1),
-            AuthManagementEntry::Existing(0)
+            AuthManagementEntry::AlibabaCloudLogin
         );
         assert_eq!(
             management_entry(&sysom, providers.len(), 2),
+            AuthManagementEntry::Existing(0)
+        );
+        assert_eq!(
+            management_entry(&sysom, providers.len(), 3),
             AuthManagementEntry::AddNew
         );
         // Returning from the action menu must land back on the same saved provider.
         assert_eq!(
             management_entry_index(&sysom, providers.len(), AuthManagementEntry::Existing(0)),
-            1
+            2
         );
         let options = management_options(&sysom, &providers);
-        assert!(options[1].contains("qwen-prod"), "{options:?}");
+        assert!(options[2].contains("qwen-prod"), "{options:?}");
     }
 
     #[test]
@@ -338,18 +560,19 @@ mod tests {
         assert_eq!(
             management_entries(&sysom, providers.len()),
             vec![
+                AuthManagementEntry::AlibabaCloudLogin,
                 AuthManagementEntry::Existing(0),
                 AuthManagementEntry::Existing(1),
                 AuthManagementEntry::AddNew,
             ]
         );
         let options = management_options(&sysom, &providers);
-        assert!(options[0].contains(SYSOM_ENTRY_LABEL), "{options:?}");
-        assert!(options[0].contains("sysom-trial"), "{options:?}");
+        assert!(options[1].contains(SYSOM_ENTRY_LABEL), "{options:?}");
+        assert!(options[1].contains("sysom-trial"), "{options:?}");
         assert!(
             !options
                 .iter()
-                .skip(1)
+                .skip(2)
                 .any(|o| o.contains(SYSOM_ENTRY_LABEL)),
             "{options:?}"
         );
@@ -370,15 +593,16 @@ mod tests {
         assert_eq!(
             management_entries(&sysom, providers.len()),
             vec![
+                AuthManagementEntry::AlibabaCloudLogin,
                 AuthManagementEntry::Existing(0),
                 AuthManagementEntry::AddNew
             ]
         );
-        assert_eq!(management_entry_count(&sysom, providers.len()), 2);
+        assert_eq!(management_entry_count(&sysom, providers.len()), 3);
         let options = management_options(&sysom, &providers);
         assert!(!options.iter().any(|o| o.contains("SysOM")), "{options:?}");
         assert_eq!(
-            options[0],
+            options[1],
             "* [active] DashScope (\u{767e}\u{70bc}) - \"qwen-prod\" - qwen3.7-plus"
         );
     }
@@ -400,7 +624,38 @@ mod tests {
     }
 
     #[test]
-    fn non_ecs_without_saved_providers_has_nothing_to_manage() {
-        assert!(!has_manageable_entries(&SysomMenu::default(), 0));
+    fn non_ecs_without_saved_providers_offers_login_and_add_new() {
+        assert!(has_manageable_entries(&SysomMenu::default(), 0));
+        assert_eq!(
+            management_entries(&SysomMenu::default(), 0),
+            vec![
+                AuthManagementEntry::AlibabaCloudLogin,
+                AuthManagementEntry::AddNew
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+    #[test]
+    fn explicit_trial_entry_shows_disabled_state_and_preserves_custom_models() {
+        let menu = SysomMenu::with_trial(false);
+        let options = management_options(&menu, &[]);
+        assert!(options[0].contains("操作系统控制台（免配置接入）"));
+        assert!(options[0].contains("已关闭"));
+        assert!(options.last().unwrap().contains("Add new provider"));
+        assert!(!options[0].contains("SysOM"));
+    }
+}
+
+#[cfg(test)]
+mod access_copy_tests {
+    #[test]
+    fn access_copy_provider_label_has_no_free_service_promise() {
+        assert!(!super::SYSOM_ENTRY_LABEL
+            .to_ascii_lowercase()
+            .contains("free"));
     }
 }

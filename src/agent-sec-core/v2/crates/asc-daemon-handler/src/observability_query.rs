@@ -11,7 +11,9 @@ use asc_daemon_protocol::{
     method::ObservabilityQueryMethod,
 };
 use asc_daemon_service::DispatchControl;
-use asc_security_events::timestamp::{NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch};
+use asc_security_events::timestamp::{
+    NaivePolicy, normalize_iso_to_utc_iso, utc_iso_to_epoch_and_rank,
+};
 use serde_json::Value;
 
 impl crate::QueryHandler {
@@ -60,11 +62,22 @@ fn execute(
     if !(1..=1000).contains(&page.limit) || page.offset < 0 {
         return Err(QueryError::InvalidArgument);
     }
+    // Sub-microsecond input truncates to the stored precision in `bound`, so
+    // an inverted nanosecond pair would otherwise collapse onto one point.
+    if let (Some(start), Some(end)) = (params.start_ns, params.end_ns)
+        && start > end
+    {
+        return Err(QueryError::InvalidArgument);
+    }
+    let since = bound(params.since.as_deref(), params.start_ns)?;
+    let until = bound(params.until.as_deref(), params.end_ns)?;
     let window = QueryWindow {
-        since: bound(params.since.as_deref(), params.start_ns)?,
-        until: bound(params.until.as_deref(), params.end_ns)?,
+        since: since.map(|(epoch, _)| epoch),
+        since_rank: since.map(|(_, rank)| rank),
+        until: until.map(|(epoch, _)| epoch),
+        until_rank: until.map(|(_, rank)| rank),
     };
-    if window.since.zip(window.until).is_some_and(|(a, b)| a > b) {
+    if window.is_inverted() {
         return Err(QueryError::InvalidArgument);
     }
     if !timeline && (params.run_id.is_some() || params.include_security.is_some()) {
@@ -115,20 +128,36 @@ fn required(value: Option<&str>) -> Result<&str, QueryError> {
         .ok_or(QueryError::InvalidArgument)
 }
 
-fn bound(iso: Option<&str>, nanos: Option<u64>) -> Result<Option<f64>, QueryError> {
+fn bound(iso: Option<&str>, nanos: Option<u64>) -> Result<Option<(f64, i64)>, QueryError> {
     if iso.is_some() && nanos.is_some() {
         return Err(QueryError::InvalidArgument);
     }
     if let Some(iso) = iso {
         let value = normalize_iso_to_utc_iso(iso, "time", NaivePolicy::Local)
             .map_err(|_| QueryError::InvalidArgument)?;
-        return utc_iso_to_epoch(&value, "time")
+        return utc_iso_to_epoch_and_rank(&value, "time")
             .map(Some)
             .map_err(|_| QueryError::InvalidArgument);
     }
-    // Each split operand is exactly representable; epoch seconds retain SQLite's f64 precision.
-    #[allow(clippy::cast_precision_loss)]
-    Ok(nanos.map(|n| (n / 1_000_000_000) as f64 + (n % 1_000_000_000) as f64 / 1e9))
+    // A sub-microsecond remainder rounds its rank up while the epoch keeps the
+    // floored microsecond, so a start bound excludes an earlier stored value
+    // and an exclusive end keeps it, matching the absolute nanosecond input.
+    Ok(nanos.map(|n| {
+        let seconds = n / 1_000_000_000;
+        let remainder = n % 1_000_000_000;
+        let micros = remainder / 1_000;
+        let rank = if remainder.is_multiple_of(1_000) {
+            micros
+        } else {
+            micros + 1
+        };
+        #[allow(clippy::cast_precision_loss)] // Both operands are below 2^53.
+        let epoch = seconds as f64 + micros as f64 / 1e6;
+        (
+            epoch,
+            i64::try_from(rank).expect("remainder is at most one second"),
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -223,7 +252,29 @@ mod tests {
         let iso = bound(Some("2030-01-01T00:00:00.123Z"), None)
             .unwrap()
             .unwrap();
-        assert!((nanos - iso).abs() < 0.000_001);
+        assert_eq!(nanos, iso);
+        assert_eq!(nanos, (1_893_456_000.123, 123_000));
         assert_eq!(required(Some(" s ")).unwrap(), " s ");
+    }
+
+    #[test]
+    fn a_sub_microsecond_bound_preserves_absolute_inclusion() {
+        let (epoch, rank) = bound(None, Some(1_893_456_000_123_456_900))
+            .unwrap()
+            .unwrap();
+        let (stored_epoch, stored_rank) = bound(None, Some(1_893_456_000_123_456_000))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            epoch.to_bits(),
+            stored_epoch.to_bits(),
+            "the epoch keeps the floored microsecond"
+        );
+        assert_eq!(stored_rank, 123_456);
+        assert_eq!(rank, 123_457, "the rank rounds the remainder up");
+        assert!(
+            (stored_epoch, stored_rank) < (epoch, rank),
+            "a stored earlier microsecond stays below the absolute boundary"
+        );
     }
 }

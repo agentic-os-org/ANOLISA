@@ -5,9 +5,8 @@ use std::sync::Arc;
 use asc_daemon_core::{PolicyAdministration, PolicyAdministrationError, Principal, ResourcePage};
 use asc_daemon_protocol::method::{BindingMethod, PapMethod, PolicyMethod, ScopeMethod};
 use asc_daemon_protocol::{
-    CreatePolicyParams, CreateScopeParams, DaemonResponse, ListParams, ListResult,
-    MAX_DAEMON_ERROR_MESSAGE_BYTES, RequestId, ResourceParams, RevisionParams, UpdatePolicyParams,
-    error_code,
+    CreatePolicyParams, DaemonResponse, ListParams, ListResult, MAX_DAEMON_ERROR_MESSAGE_BYTES,
+    RequestId, ResourceParams, RevisionParams, UpdatePolicyParams, error_code, next_list_offset,
 };
 
 const INVALID_PARAMETER_MESSAGE: &str = "request parameters are invalid";
@@ -92,7 +91,10 @@ fn dispatch_policy(
         }
         PolicyMethod::List => {
             let input: ListParams = decode(params)?;
-            encode_page(application.list_policies(principal, input.limit, input.offset)?)
+            encode_page(
+                input.offset,
+                application.list_policies(principal, input.limit, input.offset)?,
+            )
         }
         PolicyMethod::Delete => {
             let input: RevisionParams = decode(params)?;
@@ -108,29 +110,16 @@ fn dispatch_scope(
     principal: &Principal,
 ) -> Result<serde_json::Value, PapDispatchError> {
     match method {
-        ScopeMethod::Create => {
-            let input: CreateScopeParams = decode(params)?;
-            encode(application.create_scope_assignment(
-                principal,
-                &input.selector,
-                &input.policy_templates,
-            )?)
-        }
-        ScopeMethod::Retry => {
-            let input: ResourceParams = decode(params)?;
-            encode(application.retry_scope(principal, &input.id)?)
-        }
         ScopeMethod::Get => {
             let input: ResourceParams = decode(params)?;
             encode(application.get_scope(principal, &input.id)?)
         }
         ScopeMethod::List => {
             let input: ListParams = decode(params)?;
-            encode_page(application.list_scopes(principal, input.limit, input.offset)?)
-        }
-        ScopeMethod::Delete => {
-            let input: ResourceParams = decode(params)?;
-            encode(application.delete_scope(principal, &input.id)?)
+            encode_page(
+                input.offset,
+                application.list_scopes(principal, input.limit, input.offset)?,
+            )
         }
     }
 }
@@ -148,7 +137,10 @@ fn dispatch_binding(
         }
         BindingMethod::List => {
             let input: ListParams = decode(params)?;
-            encode_page(application.list_bindings(principal, input.limit, input.offset)?)
+            encode_page(
+                input.offset,
+                application.list_bindings(principal, input.limit, input.offset)?,
+            )
         }
     }
 }
@@ -174,14 +166,18 @@ fn encode<T: serde::Serialize>(value: T) -> Result<serde_json::Value, PapDispatc
 }
 
 fn encode_page<T: serde::Serialize>(
+    offset: u32,
     page: ResourcePage<T>,
 ) -> Result<serde_json::Value, PapDispatchError> {
+    let next_offset = next_list_offset(offset, page.items.len(), page.total);
     encode(ListResult {
         items: page.items,
         total: page.total,
+        next_offset,
     })
 }
 
+#[derive(Debug)]
 enum PapDispatchError {
     BadRequest(String),
     Application(PolicyAdministrationError),
@@ -276,5 +272,43 @@ mod tests {
             assert!(message.contains("background reconciliation may still run"));
             assert!(!message.contains("request failed"));
         }
+    }
+
+    #[test]
+    fn encode_page_emits_next_offset_only_when_more_items_remain() {
+        let truncated = encode_page(
+            0,
+            ResourcePage {
+                items: vec!["a", "b", "c"],
+                total: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            truncated,
+            serde_json::json!({"items": ["a", "b", "c"], "total": 5, "nextOffset": 3})
+        );
+
+        let last = encode_page(
+            3,
+            ResourcePage {
+                items: vec!["d", "e"],
+                total: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(last, serde_json::json!({"items": ["d", "e"], "total": 5}));
+        assert!(last.get("nextOffset").is_none());
+
+        let empty = encode_page(
+            0,
+            ResourcePage::<&str> {
+                items: vec![],
+                total: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(empty, serde_json::json!({"items": [], "total": 5}));
+        assert!(empty.get("nextOffset").is_none());
     }
 }

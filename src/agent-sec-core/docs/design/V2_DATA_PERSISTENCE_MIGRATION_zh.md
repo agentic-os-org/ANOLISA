@@ -513,6 +513,14 @@ systemd/DaemonSet 显式设置的 `AGENT_SEC_DATA_DIR`；未设置时固定使�
 为 `0700`；主 JSONL 与 SQLite 文件为 `0600`，SQLite 的 WAL/SHM sidecar 也受该私有目录
 保护，因此生产 root daemon 的事件仅 root 可读写。
 
+JSONL 追加打开使用 `O_NOFOLLOW | O_NONBLOCK`，并从根目录逐级用目录描述符解析父目录，
+最终组件或任一祖先为符号链接时拒绝写入，无读端 FIFO 在 open 阶段快速失败。解析只要求
+中间目录可搜索（Linux 用 `O_PATH` 描述符），不要求目录可读。因此把日志路径做成符号链接
+的旧部署从「静默跟随目标」变为「拒绝」，与 skillfs 和 migrator journal 的 `O_NOFOLLOW`
+修复保持同一姿态；该拒绝发生在首次解析时。解析成功后 writer 缓存已验证的目录描述符，
+之后即使路径被替换为符号链接也继续在原目录追加，不会按新路径转向；备份枚举需要目录读
+权限，读不到只影响 best-effort 的保留数量与权限收紧，不影响日志追加本身。
+
 在绑定 UDS 前，daemon 必须实际创建并打开 JSONL、打开并初始化 SQLite。SQLite 不可用就
 以非零状态退出，不使用 `NoopEventSink` 掩盖主审计库失效；JSONL 不可用只输出告警，仍绑定
 UDS 并以 best-effort 方式继续尝试该副本。启动成功后，运行时任一侧的瞬时写入失败仍不阻断

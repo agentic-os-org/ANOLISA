@@ -58,7 +58,9 @@ def create_runtime(
     version: str = VERSION,
     platform: str | None = None,
     binary_architecture: str | None = None,
-    rtk_name: str | None = None,
+    executables: tuple[str, ...] | None = None,
+    extension: str | None = None,
+    extra_extensions: tuple[str, ...] = (),
 ) -> Path:
     platform = platform or PLATFORMS[(os_name, architecture)]
     path = directory / f"anolisa_tokenless-{version}-cp311-abi3-{platform}.whl"
@@ -82,10 +84,15 @@ def create_runtime(
                 + "\n"
             ).encode(),
         )
-        extension = "_native.pyd" if os_name == "windows" else "_native.abi3.so"
+        extension = extension or ("_native.pyd" if os_name == "windows" else "_native.abi3.so")
         add_member(archive, f"anolisa_tokenless/{extension}", payload, 0o100755)
-        rtk_name = rtk_name or ("rtk.exe" if os_name == "windows" else "rtk")
-        add_member(archive, f"anolisa_tokenless/_bin/{rtk_name}", payload, 0o100755)
+        for extra_extension in extra_extensions:
+            add_member(archive, f"anolisa_tokenless/{extra_extension}", payload, 0o100755)
+        add_member(archive, "anolisa_tokenless/_bin/__init__.py", b"")
+        if executables is None:
+            executables = ("tokenless.exe",) if os_name == "windows" else ("tokenless",)
+        for executable in executables:
+            add_member(archive, f"anolisa_tokenless/_bin/{executable}", payload, 0o100755)
     return path
 
 
@@ -123,6 +130,7 @@ def run_verifier(
     *arguments: str,
     version: str = VERSION,
     expect_success: bool = True,
+    expect_error: str | None = None,
 ) -> None:
     result = subprocess.run(
         [
@@ -144,6 +152,10 @@ def run_verifier(
             f"verifier returned {result.returncode}, expected success={expect_success}:\n"
             f"{result.stdout}"
         )
+    if expect_error is not None and expect_error not in result.stdout:
+        raise AssertionError(
+            f"verifier did not report {expect_error!r}:\n{result.stdout}"
+        )
 
 
 def populate_aggregate(directory: Path) -> None:
@@ -162,6 +174,61 @@ def main() -> int:
             if (os_name, architecture) == ("linux", "x86_64"):
                 create_agentscope(flat)
             run_verifier(flat, "--layout", "flat", "--os", os_name, "--arch", architecture)
+
+            # The SDK imports `anolisa_tokenless._native`; a renamed module must
+            # not clear the gate even when it carries the same native bytes.
+            bad_name = root / f"bad-extension-{os_name}-{architecture}"
+            bad_name.mkdir()
+            wrong_suffix = "_native_extra.pyd" if os_name == "windows" else "_native_extra.abi3.so"
+            create_runtime(bad_name, os_name, architecture, extension=wrong_suffix)
+            # Linux x86_64 also requires the AgentScope wheel; without it the
+            # verifier exits on wheel count before reaching the native check.
+            if (os_name, architecture) == ("linux", "x86_64"):
+                create_agentscope(bad_name)
+            run_verifier(
+                bad_name,
+                "--layout", "flat", "--os", os_name, "--arch", architecture,
+                expect_success=False,
+                expect_error="has an unexpected native extension name",
+            )
+
+        # A CPython-tagged module can shadow the checked ABI3 extension on that
+        # interpreter; FileFinder prefers it, so a second native candidate must
+        # not clear the gate even though one allowed module is present.
+        shadowed = root / "native-shadow"
+        shadowed.mkdir()
+        create_runtime(
+            shadowed, "linux", "aarch64",
+            extra_extensions=("_native.cpython-312-aarch64-linux-gnu.so",),
+        )
+        run_verifier(
+            shadowed,
+            "--layout", "flat", "--os", "linux", "--arch", "aarch64",
+            expect_success=False,
+            expect_error="must contain exactly one native extension",
+        )
+
+        # Two allowed basenames in one wheel are still rejected: the SDK
+        # imports a single `anolisa_tokenless._native` module.
+        two_native = root / "two-native"
+        two_native.mkdir()
+        create_runtime(
+            two_native, "linux", "aarch64",
+            extra_extensions=("_native.so",),
+        )
+        run_verifier(
+            two_native,
+            "--layout", "flat", "--os", "linux", "--arch", "aarch64",
+            expect_success=False,
+            expect_error="must contain exactly one native extension",
+        )
+
+        # A generic `_native.so` remains a valid stable-ABI extension on POSIX.
+        generic = root / "generic-so"
+        generic.mkdir()
+        create_runtime(generic, "linux", "x86_64", extension="_native.so")
+        create_agentscope(generic)
+        run_verifier(generic, "--layout", "flat", "--os", "linux", "--arch", "x86_64")
 
         aggregate = root / "aggregate"
         aggregate.mkdir()
@@ -223,25 +290,57 @@ def main() -> int:
         run_verifier(missing_windows, "--layout", "aggregate", expect_success=False)
 
         next(missing_intel.glob("*win_amd64.whl")).unlink()
+        # Historical trees predate both the shared matrix and the linked RTK library.
         historical_source = root / "historical-source"
         source_manifest = historical_source / "src/tokenless/Cargo.toml"
         source_manifest.parent.mkdir(parents=True)
-        source_manifest.touch()
+        source_manifest.write_text('[workspace]\nmembers = ["crates/tokenless-cli"]\n')
+        historical = root / "historical"
+        historical.mkdir()
+        for os_name, architecture in (("linux", "x86_64"), ("linux", "aarch64"), ("macos", "aarch64")):
+            create_runtime(historical, os_name, architecture, executables=("rtk",))
+        create_agentscope(historical)
         run_verifier(
-            missing_intel,
+            historical,
             "--layout",
             "aggregate",
             "--tokenless-source-root",
             str(historical_source),
         )
+        for wheels in (missing_intel, aggregate):
+            run_verifier(
+                wheels,
+                "--layout",
+                "aggregate",
+                "--tokenless-source-root",
+                str(historical_source),
+                expect_success=False,
+            )
+        historical_flat = root / "historical-flat"
+        historical_flat.mkdir()
+        create_runtime(historical_flat, "macos", "aarch64", executables=("rtk",))
+        flat_macos = ("--layout", "flat", "--os", "macos", "--arch", "aarch64")
+        run_verifier(historical_flat, *flat_macos, expect_success=False)
         run_verifier(
-            aggregate,
-            "--layout",
-            "aggregate",
+            historical_flat, *flat_macos, "--tokenless-source-root", str(historical_source)
+        )
+        linked_source = root / "linked-source"
+        source_manifest = linked_source / "src/tokenless/Cargo.toml"
+        source_manifest.parent.mkdir(parents=True)
+        source_manifest.write_text(
+            '[workspace.dependencies]\nrtk = { path = "third_party/rtk" }\n'
+        )
+        run_verifier(
+            historical_flat,
+            *flat_macos,
             "--tokenless-source-root",
-            str(historical_source),
+            str(linked_source),
             expect_success=False,
         )
+        linked_flat = root / "linked-flat"
+        linked_flat.mkdir()
+        create_runtime(linked_flat, "macos", "aarch64")
+        run_verifier(linked_flat, *flat_macos, "--tokenless-source-root", str(linked_source))
 
         duplicate = root / "duplicate"
         duplicate.mkdir()
@@ -282,12 +381,17 @@ def main() -> int:
         create_runtime(bad_windows, "windows", "x86_64", binary_architecture="aarch64")
         run_verifier(bad_windows, "--layout", "flat", "--os", "windows", "--arch", "x86_64", expect_success=False)
 
-        for os_name, wrong_name in (("windows", "rtk"), ("macos", "rtk.exe")):
-            wrong_rtk_name = root / f"wrong-rtk-name-{os_name}"
-            wrong_rtk_name.mkdir()
-            create_runtime(wrong_rtk_name, os_name, "x86_64", rtk_name=wrong_name)
+        for os_name, executables in (
+            ("windows", ("tokenless",)),
+            ("macos", ("tokenless.exe",)),
+            # A binary left over from the separate RTK layout is stale.
+            ("macos", ("tokenless", "rtk")),
+        ):
+            wrong_executables = root / f"wrong-executables-{os_name}-{len(executables)}"
+            wrong_executables.mkdir()
+            create_runtime(wrong_executables, os_name, "x86_64", executables=executables)
             run_verifier(
-                wrong_rtk_name,
+                wrong_executables,
                 "--layout",
                 "flat",
                 "--os",

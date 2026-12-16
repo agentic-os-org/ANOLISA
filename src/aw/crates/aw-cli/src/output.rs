@@ -44,12 +44,28 @@ pub(crate) enum Outcome {
         config: PathBuf,
         provider_template: String,
     },
-    Uninstalled,
+    Uninstalled {
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        preserved: Vec<aw_package::plan::PreservedFile>,
+    },
     ConfigurationEdited {
         changed: bool,
     },
     ConfigurationChecked {
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        schema_only: bool,
         policy_update_scope: bool,
+        config_revision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate_config_revision: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline_config_revision: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy_source_sha256: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        policy_mapping_sha256: Option<String>,
+        #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        provider_versions: std::collections::BTreeMap<String, String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         projected_out_steps: Vec<projection::ProjectedOutStep>,
     },
@@ -174,9 +190,19 @@ enum ResultView<'a> {
 mod mutation;
 
 pub(crate) enum ValidationError {
-    Io(std::io::Error),
-    Configuration(aw_config::Error),
-    Projection(aw_provider::Error),
+    Io {
+        source: std::io::Error,
+        input: Option<&'static str>,
+    },
+    Configuration {
+        source: aw_config::Error,
+        input: Option<&'static str>,
+    },
+    Deployment {
+        source: Box<dyn std::error::Error>,
+        input: Option<&'static str>,
+    },
+    Projection(projection::Error),
 }
 
 struct Failure {
@@ -228,6 +254,20 @@ pub(crate) fn unconfirmed(
     Ok(crate::cli::Exit::Code(exit))
 }
 
+fn kept_paths(outcome: &Outcome, stdout: &mut impl Write) -> std::io::Result<()> {
+    if let Outcome::Uninstalled { preserved } = outcome {
+        for file in preserved {
+            writeln!(
+                stdout,
+                "KEPT PATH {}: {}",
+                terminal::escape(&file.path),
+                terminal::escape(&file.reason)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     if matches!(
         outcome,
@@ -241,10 +281,10 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     ) {
         return queries::human(outcome, options);
     }
-    if options.quiet {
-        return Ok(());
-    }
     let mut stdout = std::io::stdout().lock();
+    if options.quiet {
+        return kept_paths(outcome, &mut stdout);
+    }
     let summary = match outcome {
         Outcome::Installed { prefix } => format!(
             "Installed verified packages in {}",
@@ -258,11 +298,15 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
             terminal::escape(&config.to_string_lossy()),
             terminal::escape(provider_template)
         ),
-        Outcome::Uninstalled => {
-            "Removed package files; external configuration and state retained".into()
+        Outcome::Uninstalled { .. } => {
+            "Removed package records and verified files; external configuration and state retained"
+                .into()
         }
         Outcome::ConfigurationEdited { changed: true } => "Updated configuration".into(),
         Outcome::ConfigurationEdited { changed: false } => "Configuration unchanged".into(),
+        Outcome::ConfigurationChecked {
+            schema_only: true, ..
+        } => "schema-only check passed (missing deployment binding). Cross-references and capabilities were not checked.".into(),
         Outcome::ConfigurationChecked {
             policy_update_scope: false,
             ..
@@ -280,6 +324,7 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
     };
     let colored = terminal::use_color(options.color, stdout.is_terminal());
     writeln!(stdout, "{}", terminal::styled(&summary, colored, false))?;
+    kept_paths(outcome, &mut stdout)?;
     if let Outcome::ConfigurationChecked {
         projected_out_steps,
         ..
@@ -295,8 +340,8 @@ fn human_with(outcome: &Outcome, options: &Options) -> std::io::Result<()> {
             Outcome::Configured { .. } => {
                 "Configuration was created offline; no service reload was requested."
             }
-            Outcome::Uninstalled => {
-                "Owned package files were removed; external configuration and state were retained."
+            Outcome::Uninstalled { .. } => {
+                "Verified selected files were removed; retained paths are no longer package-owned."
             }
             Outcome::ConfigurationEdited { changed: true } => {
                 "A validated configuration was published; no runtime reload was requested."
@@ -360,25 +405,43 @@ pub(crate) fn complete_validation(
     result: Result<Outcome, ValidationError>,
 ) -> crate::cli::Result<crate::cli::Exit> {
     let result = result.map_err(|error| {
-        let (code, message, human) = match error {
-            ValidationError::Io(error) => (
+        let (code, message, human, input) = match error {
+            ValidationError::Io { source, input } => (
                 ErrorCode::Io,
                 "A configuration file could not be read",
-                error.to_string(),
+                source.to_string(),
+                input,
             ),
-            ValidationError::Configuration(error) => (
+            ValidationError::Configuration { source, input } => (
                 ErrorCode::InvalidConfiguration,
                 "Configuration validation failed",
-                error.to_string(),
+                source.to_string(),
+                input,
+            ),
+            ValidationError::Deployment { source, input } => (
+                ErrorCode::InvalidConfiguration,
+                "Configuration deployment expansion failed",
+                source.to_string(),
+                input,
             ),
             ValidationError::Projection(error) => (
                 ErrorCode::InvalidConfiguration,
-                "Configuration projection failed",
+                match error {
+                    projection::Error::StepLimit { .. } => {
+                        "Configured target exceeds the service step limit"
+                    }
+                    projection::Error::Admission(_) => "Configuration projection failed",
+                },
                 error.to_string(),
+                None,
             ),
         };
         Failure {
-            human,
+            // Comparison roles only annotate human output; JSON retains its fixed diagnostic.
+            human: match input {
+                Some(input) => format!("{input}: {human}"),
+                None => human,
+            },
             diagnostic: Diagnostic {
                 code,
                 message,
@@ -584,7 +647,9 @@ mod tests {
             format: 1,
             command: "uninstall",
             result: ResultView::Succeeded {
-                result: &Outcome::Uninstalled,
+                result: &Outcome::Uninstalled {
+                    preserved: Vec::new(),
+                },
             },
             mutation: Some(mutation::Summary::from(&report)),
             warnings: mutation::warnings(&report),

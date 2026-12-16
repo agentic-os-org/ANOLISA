@@ -1545,6 +1545,90 @@ exit 1"#,
 }
 
 #[test]
+fn cosh_core_pending_question_cancel_allows_next_request() {
+    let script = mock_provider_script(
+        "cosh-core-cancel-question",
+        r#"IFS= read -r init
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{"subtype":"initialize","capabilities":{}}}}'
+while IFS= read -r prompt; do
+  case "$prompt" in
+    *'ask then cancel'*|*'ask then complete'*)
+      printf '%s\n' '{"type":"control_request","request_id":"ask-pending","request":{"subtype":"ask_user","question":"Choose","options":[{"label":"One"}]}}'
+      ;;
+  esac
+  case "$prompt" in
+    *'ask then cancel'*)
+      IFS= read -r interrupt
+      case "$interrupt" in
+        *'"subtype":"interrupt"'*) ;;
+        *) exit 1 ;;
+      esac
+      ;;
+  esac
+  case "$prompt" in
+    *'ask then cancel with EOF'*) exit 0 ;;
+    *'ask then cancel with explicit result'*)
+      printf '%s\n' '{"type":"result","subtype":"error","is_error":true,"error_code":"turn_cancelled","errors":["user requested cancellation"]}'
+      ;;
+    *) printf '%s\n' '{"type":"result","subtype":"success","is_error":false}' ;;
+  esac
+done"#,
+    );
+    let adapter = cosh_core_active_adapter(&script);
+    for prompt in [
+        "ask then cancel",
+        "ask then cancel with EOF",
+        "ask then cancel with explicit result",
+    ] {
+        let mut request = make_request(prompt);
+        request.user_input = Some(prompt.into());
+        let handle = adapter.start_cancellable(request, CoshApprovalMode::Auto);
+        let events = collect_events_until(&handle, Duration::from_secs(3), |event| {
+            matches!(event, AgentEvent::UserQuestion { .. })
+        });
+        assert!(matches!(
+            events.last(),
+            Some(AgentEvent::UserQuestion { .. })
+        ));
+
+        handle.cancel();
+        let events = collect_events_until_finished(&handle, Duration::from_secs(3));
+        assert!(
+            matches!(&events[..], [AgentEvent::AgentCancelled { .. }]),
+            "{events:?}"
+        );
+    }
+
+    let next = adapter.start_cancellable(make_request("after-cancel"), CoshApprovalMode::Auto);
+    let events = collect_events_until_finished(&next, Duration::from_secs(3));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::AgentCompleted { .. })),
+        "{events:?}"
+    );
+
+    let mut request = make_request("premature-completion");
+    request.user_input = Some("ask then complete".into());
+    let premature = adapter.start_cancellable(request, CoshApprovalMode::Auto);
+    let events = collect_events_until(&premature, Duration::from_secs(3), |event| {
+        matches!(event, AgentEvent::UserQuestion { .. })
+    });
+    assert!(
+        matches!(events.last(), Some(AgentEvent::UserQuestion { .. })),
+        "{events:?}"
+    );
+    match premature.poll_event_timeout(Duration::from_secs(3)) {
+        Err(error) => assert_eq!(
+            error.message,
+            "cosh-core-question-protocol:premature-completion"
+        ),
+        _ => panic!("unanswered question must reject an uncancelled success result"),
+    }
+    let _ = fs::remove_file(script);
+}
+
+#[test]
 fn cosh_core_pending_question_nonzero_exit_reports_only_protocol_failure() {
     let script = mock_provider_script(
         "cosh-core-question-then-nonzero",
@@ -2268,6 +2352,17 @@ impl SharedDriverProvider {
         }
     }
 
+    fn terminal_script(self, mode: CoshApprovalMode, name: &str, body: &str) -> PathBuf {
+        // Keep stdin open until the driver has sent both lines for make_request's nonempty prompt.
+        let prelude = match self {
+            Self::Claude | Self::Qwen if mode.uses_control_protocol() => {
+                "IFS= read -r initialize || exit 1\nIFS= read -r user_message || exit 1\n"
+            }
+            _ => "",
+        };
+        mock_provider_script(name, &format!("{prelude}{body}"))
+    }
+
     fn start(self, program: &Path, mode: CoshApprovalMode, request_id: &str) -> AgentRunHandle {
         match self {
             Self::Claude => {
@@ -2346,7 +2441,8 @@ fn assert_single_terminal(events: &[AgentEvent], expected: ExpectedTerminal, con
 fn provider_drivers_emit_one_completed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-completed-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","is_error":false,"result":"done"}'"#,
@@ -2363,7 +2459,8 @@ printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","
 fn provider_drivers_emit_one_failed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-failed-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"error","session_id":"sess-shared","is_error":true,"errors":["provider failed"]}'"#,
@@ -2380,7 +2477,8 @@ printf '%s\n' '{"type":"result","subtype":"error","session_id":"sess-shared","is
 fn provider_drivers_nonzero_exit_emits_one_failed_terminal() {
     for (provider, mode) in shared_driver_cases() {
         let context = format!("{}-{}", provider.label(), approval_mode_label(mode));
-        let script = mock_provider_script(
+        let script = provider.terminal_script(
+            mode,
             &format!("shared-nonzero-{context}"),
             r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-shared","model":"mock"}'
 printf '%s\n' '{"type":"result","subtype":"success","session_id":"sess-shared","is_error":false,"result":"must be replaced"}'

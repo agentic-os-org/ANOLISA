@@ -3,7 +3,7 @@
 # Supports both SRPM method (Alinux4 official) and Upstream method (kernel.org)
 # Usage: ./build-kernel.sh [srpm|upstream] [options]
 
-set -e
+set -eo pipefail
 
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -92,15 +92,21 @@ install_deps() {
 # Get latest stable kernel version from kernel.org
 get_latest_kernel() {
     local version
-    version=$(curl -sL https://kernel.org/ 2>/dev/null | grep -o 'linux-[0-9.]*\.tar\.xz' | head -1 | sed 's/linux-//;s/\.tar\.xz//')
-    
+    version=$(
+        curl -sL https://kernel.org/ 2>/dev/null \
+            | grep -o 'linux-[0-9.]*\.tar\.xz' \
+            | head -1 \
+            | sed 's/linux-//;s/\.tar\.xz//' \
+            || true
+    )
+
     if [ -z "$version" ]; then
         version="6.12.9"  # Fallback version
-        warn "Could not fetch latest version, using fallback: $version"
+        warn "Could not fetch latest version, using fallback: $version" >&2
     else
-        success "Latest stable kernel: $version"
+        success "Latest stable kernel: $version" >&2
     fi
-    
+
     echo "$version"
 }
 
@@ -108,7 +114,10 @@ get_latest_kernel() {
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     
-    local kernel_ver="${KERNEL_VERSION:-$(uname -r)}"
+    local kernel_ver="$KERNEL_VERSION"
+    if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
+        kernel_ver="$(uname -r)"
+    fi
     local spec_file="$OUTPUT_DIR/SPECS/kernel.spec"
     
     info "Building kernel: $kernel_ver"
@@ -140,13 +149,16 @@ build_srpm() {
     info "Starting kernel compilation (this may take 1-3 hours)..."
     info "Build log: $LOG_FILE"
     
-    rpmbuild -bc kernel.spec \
-        --define "_topdir $OUTPUT_DIR" \
-        --define "with_debug 0" \
-        --define "with_doc 0" \
-        --define "with_headers 1" \
-        --define "with_perf 1" \
-        2>&1 | tee -a "$LOG_FILE" &
+    (
+        set -o pipefail
+        rpmbuild -bc kernel.spec \
+            --define "_topdir $OUTPUT_DIR" \
+            --define "with_debug 0" \
+            --define "with_doc 0" \
+            --define "with_headers 1" \
+            --define "with_perf 1" \
+            2>&1 | tee -a "$LOG_FILE"
+    ) &
     
     local build_pid=$!
     info "Build started in background (PID: $build_pid)"
@@ -164,11 +176,17 @@ build_upstream() {
     step "Upstream Method - Latest from kernel.org"
     
     local kernel_ver
-    if [ "$KERNEL_VERSION" = "latest" ]; then
+    if [ -z "$KERNEL_VERSION" ] || [ "$KERNEL_VERSION" = "latest" ]; then
         kernel_ver=$(get_latest_kernel)
     else
         kernel_ver="$KERNEL_VERSION"
     fi
+    local major_ver="${kernel_ver%%.*}"
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
+    local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
     local tarball="$WORK_DIR/linux-$kernel_ver.tar.xz"
@@ -182,21 +200,27 @@ build_upstream() {
     cd "$WORK_DIR"
     
     # Download kernel source if not exists
-    if [ ! -f "$tarball" ]; then
+    if [ ! -s "$tarball" ]; then
+        rm -f "$tarball"
         info "Downloading kernel source..."
-        wget -q "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$kernel_ver.tar.xz" || {
+        wget -q "$download_url" || {
+            rm -f "$tarball"
             error "Failed to download kernel $kernel_ver"
             exit 1
         }
-        success "Downloaded: $tarball ($(ls -lh $tarball | awk '{print $5}'))"
+        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
     else
         success "Source tarball exists: $tarball"
     fi
-    
+
     # Extract if not already extracted
     if [ ! -d "$src_dir" ]; then
         info "Extracting source..."
-        tar -xf "$tarball"
+        if ! tar -xf "$tarball"; then
+            rm -rf "$src_dir"
+            error "Failed to extract kernel archive: $tarball"
+            exit 1
+        fi
         success "Extracted to: $src_dir"
     else
         success "Source directory exists: $src_dir"
@@ -244,7 +268,10 @@ build_upstream() {
     info "Starting kernel compilation (estimated: 30-60 minutes)..."
     info "Build log: $LOG_FILE"
     
-    make -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE" &
+    (
+        set -o pipefail
+        make -j"$PARALLEL_JOBS" "$IMAGE_TARGET" 2>&1 | tee -a "$LOG_FILE"
+    ) &
     local build_pid=$!
     info "Build started in background (PID: $build_pid)"
     info "Monitor progress: tail -f $LOG_FILE"
@@ -277,7 +304,13 @@ install_kernel() {
         success "SRPM kernel installed"
         
     elif [ "$method" = "upstream" ]; then
-        local kernel_ver="${KERNEL_VERSION:-$(get_latest_kernel)}"
+        local requested_ver="${2:-latest}"
+        local kernel_ver
+        if [ "$requested_ver" = "latest" ] || [ -z "$requested_ver" ]; then
+            kernel_ver=$(get_latest_kernel)
+        else
+            kernel_ver="$requested_ver"
+        fi
         local src_dir="$WORK_DIR/linux-$kernel_ver"
         
         cd "$src_dir"
@@ -372,7 +405,7 @@ main() {
             build_upstream
             ;;
         install)
-            install_kernel "${2:-upstream}"
+            install_kernel "${2:-upstream}" "${3:-latest}"
             ;;
         status)
             show_status
@@ -389,4 +422,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

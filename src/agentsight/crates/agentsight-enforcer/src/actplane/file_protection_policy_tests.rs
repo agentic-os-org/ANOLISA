@@ -17,6 +17,7 @@ fn target(
         protections: FileProtections {
             delete,
             ordinary_write,
+            read: false,
         },
         exclusions,
     }
@@ -35,6 +36,38 @@ fn policy(targets: Vec<FileProtectionTarget>) -> FileProtectionPolicy {
         topology_mode: FileProtectionTopologyMode::StaticAtApply,
         targets,
     }
+}
+
+#[test]
+fn read_only_targets_normalize_and_merge_without_affecting_write_semantics() {
+    let mut read = target(
+        "/srv/secret.key",
+        FileProtectionTargetKind::ExactFile,
+        false,
+        false,
+        vec![],
+    );
+    read.protections.read = true;
+    let write = target(
+        "/srv/secret.key",
+        FileProtectionTargetKind::ExactFile,
+        false,
+        true,
+        vec![],
+    );
+    let normalized = normalize(&policy(vec![read.clone(), write])).expect("merged protection");
+    assert!(normalized.targets[0].read);
+    assert!(normalized.targets[0].ordinary_write);
+    read.kind = FileProtectionTargetKind::DirectoryTree;
+    read.exclusions = vec![exclusion(
+        "/srv/secret.key/public",
+        FileProtectionExclusionKind::DirectorySubtree,
+    )];
+    let tree = normalize(&policy(vec![read])).expect("tree read target");
+    let tree = &tree.targets[0];
+    assert_eq!(tree.kind, FileProtectionTargetKind::DirectoryTree);
+    assert!(tree.read && !tree.delete && !tree.ordinary_write);
+    assert_eq!(tree.exclusions[0].path, "/srv/secret.key/public");
 }
 
 #[test]

@@ -10,6 +10,18 @@ bash or zsh must own the session without Cosh hooks, observation, or insights.
 Structured JSON and JSONL interfaces remain available for automation and
 Agent integration.
 
+Run `cosh --help` for launch options and command entry points, including without a terminal.
+Inside an enhanced Cosh session, `/help` keeps the existing session command reference.
+`cosh guide on|off|status` controls usage guidance only; it is not an AI master switch.
+Use `cosh --shell bash --help` for the inner Bash help.
+
+Bash-default images can preinstall Cosh without changing users' login shells.
+Run `cosh` for an AI Shell or `cosh --ask 'your question'` to start with a question.
+`--ask` explicitly enables AI for that initial question even with `COSH_SHELL_AI=off`; authentication and approvals still apply, and later input retains its disabled state.
+Optional Bash startup integration belongs to the image's system package;
+installing the Cosh RPM alone does not enable it. See
+[Bash guidance and login-shell controls](../../docs/user-guide/en/cosh-ng/shell/bash-guidance.md).
+
 By default a login shell (for example `cosh --login`) launches Bash with a real
 login identity on Bash 4+; set `shell.login_identity = false` to keep the previous
 non-login (`--rcfile`) startup. Cosh falls back automatically when the bounded
@@ -77,6 +89,13 @@ On Alibaba Cloud Linux 4, the RPM is also available directly:
 sudo yum install cosh-ng
 ```
 
+The [portable RPM build](../../contribute/en/cosh-ng/getting-started.md#build-the-portable-rpm)
+produces `cosh-ng-portable` for legacy RPM systems. Its payload supports
+interactive Cosh, headless Cosh, and `cosh-cli`. The standard `cosh-ng` package
+provides the Gateway service and managed login integration. The portable RPM
+conflicts with `cosh-ng` and `copilot-shell`. Before erasing it, restore the
+previous login shell for accounts assigned to a packaged Cosh path.
+
 The published Linux raw contract is not currently portable across all routed
 distributions, so it is not the recommended Linux installation path. The raw
 package supports macOS 11+ (arm64 / x86_64), where Linux-only package and service operations
@@ -135,9 +154,16 @@ $ hello
 bash: hello: command not found
 ```
 
+The ECS automatic model-access candidate can guide activation on the first model
+request and resume automatically without `/auth`; existing providers take
+precedence. The service must support ECS identity exchange. See [providers and authentication](../../docs/user-guide/en/cosh-ng/core/providers.md#automatic-model-access-on-ecs).
+
 Use `/auth` to choose a supported provider plan, `/help` to list current slash
-commands, and `/mode approval recommend` when every Agent tool call should wait
-for confirmation. Approval settings use `recommend`, `auto`, or `trust` across
+commands, and `/mode approval recommend` to keep the Agent explaining and
+suggesting with no side-effecting tool running automatically by default
+(read-only inspection may still run; explicit `allowed_tools` entries
+excepted — see [Tool Approval](../../docs/user-guide/en/cosh-ng/shell/approval.md)).
+Approval settings use `recommend`, `auto`, or `trust` across
 the shell and Core. In enhanced integration, the cosh-core runtime makes
 `/agent` open a one-shot
 Composer that accepts a leading `/skill:<name>` and validated workspace-local

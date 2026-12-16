@@ -9,10 +9,9 @@ description = "Application runtime for Tokenless compression and retrieval"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-regex.workspace = true
 thiserror.workspace = true
 toon-format.workspace = true
-libc.workspace = true
+rtk.workspace = true
 tokenless-ccr = { path = "../tokenless-ccr" }
 tokenless-compressors = { path = "../tokenless-compressors" }
 tokenless-protocol = { path = "../tokenless-protocol" }
@@ -23,6 +22,3 @@ tokenless-stats = { path = "../tokenless-stats" }
 libc.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true

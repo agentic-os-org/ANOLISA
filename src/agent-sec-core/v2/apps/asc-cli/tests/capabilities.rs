@@ -49,6 +49,8 @@ fn the_default_view_covers_every_agent_capability_pair_in_stable_order() {
                 .map(move |capability| ((*agent).to_owned(), (*capability).to_owned()))
         })
         .collect();
+    expected.push(("cosh".to_owned(), "sandbox".to_owned()));
+    expected.push(("cosh".to_owned(), "intent-drift".to_owned()));
     expected.sort_unstable();
     assert_eq!(pairs, expected);
 }
@@ -64,6 +66,58 @@ fn every_pair_can_be_selected_individually() {
             assert!(rendered.starts_with(&format!("[{agent}]")), "{rendered}");
             assert!(rendered.contains(capability), "{rendered}");
         }
+    }
+}
+
+#[test]
+fn sandbox_view_is_cosh_only_and_rejects_ambiguous_switches() {
+    for (raw, effective, mode) in [
+        ("true", serde_json::json!(true), "all-shell"),
+        (" TRUE ", serde_json::json!(true), "all-shell"),
+        ("1", serde_json::json!(true), "all-shell"),
+        ("0", serde_json::json!(false), "dangerous"),
+        ("false", serde_json::json!(false), "dangerous"),
+        ("invalid", serde_json::json!("invalid"), "blocked"),
+    ] {
+        let env = environment(&[("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", raw)]);
+        let records = query(&env, None, Some("sandbox")).expect("sandbox filter");
+        let payload: serde_json::Value =
+            serde_json::from_str(&render_json(&records).expect("serializes")).expect("valid JSON");
+        assert_eq!(payload.as_array().expect("array").len(), 1);
+        let record = &payload[0];
+        assert_eq!(record["agent"], "cosh");
+        assert_eq!(record["mode"], mode);
+        assert_eq!(record["env"].as_object().unwrap().len(), 3);
+        assert_eq!(
+            record["env"]["AGENT_SEC_COSH_SANDBOX_ALL_SHELL"]["effective"],
+            effective
+        );
+        assert_eq!(
+            record["env"]["AGENT_SEC_COSH_SANDBOX_ALL_SHELL"]["default"],
+            false
+        );
+    }
+}
+
+#[test]
+fn command_permission_inputs_keep_literal_values() {
+    let source = "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE";
+    let preset = "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS";
+    for raw in [None, Some("command"), Some(" COMMAND "), Some("")] {
+        let mut env = environment(&[(preset, "/Run time/Runtime.Cedar")]);
+        if let Some(value) = raw {
+            env.insert(source.into(), value.into());
+        }
+        let records = query(&env, Some("cosh"), Some("sandbox")).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json(&records).unwrap()).unwrap();
+        assert_eq!(value[0]["env"][source]["effective"], raw.unwrap_or("fixed"));
+        assert_eq!(value[0]["env"][source]["default"], "fixed");
+        assert_eq!(
+            value[0]["env"][preset]["effective"],
+            "/Run time/Runtime.Cedar"
+        );
+        assert_eq!(value[0]["env"][preset]["default"], "");
     }
 }
 
@@ -169,4 +223,40 @@ fn a_non_utf8_environment_never_aborts_the_view_or_echoes_its_value() {
         "{rendered}"
     );
     assert!(!rendered.contains("secret-prefix"), "{rendered}");
+}
+
+#[test]
+fn cosh_intent_switches_match_literal_hook_values() {
+    for (mode, audit, content, enabled, reported) in [
+        ("", "", "1", "disabled", "-"),
+        ("observe", "0", "0", "enabled", "observe"),
+        ("block", "1", "1", "enabled", "block"),
+        ("", "1", "1", "enabled", "-"),
+        (" BLOCK ", "true", " 1", "disabled", "-"),
+        ("deny", "1", "true", "enabled", "-"),
+    ] {
+        let env = environment(&[
+            ("ASC_INTENT_DRIFT_MODE", mode),
+            ("ASC_INTENT_DRIFT_AUDIT", audit),
+            ("ASC_INTENT_DRIFT_INCLUDE_CONTENT", content),
+        ]);
+        let records = query(&env, None, Some("intent-drift")).unwrap();
+        let payload: serde_json::Value =
+            serde_json::from_str(&render_json(&records).unwrap()).unwrap();
+        assert_eq!(records.len(), 1);
+        let row = &payload[0];
+        assert_eq!(row["agent"], "cosh");
+        assert_eq!(row["enabled"], enabled);
+        assert_eq!(row["mode"], reported);
+        assert_eq!(row["timeout"], "5");
+        assert_eq!(row["env"]["ASC_INTENT_DRIFT_MODE"]["effective"], reported);
+        assert_eq!(
+            row["env"]["ASC_INTENT_DRIFT_AUDIT"]["effective"],
+            audit == "1"
+        );
+        assert_eq!(
+            row["env"]["ASC_INTENT_DRIFT_INCLUDE_CONTENT"]["effective"],
+            content == "1"
+        );
+    }
 }

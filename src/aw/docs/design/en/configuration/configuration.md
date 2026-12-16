@@ -15,6 +15,11 @@ declarative object shape without introducing Kubernetes APIs or dependencies.
 Provider instances are named objects referenced by ordered event steps; one
 implementation can have multiple instances with different private configuration.
 
+The compiled immutable configuration schema is shared within each process.
+Every document still passes parsing, shape and cross-field validation; no
+configuration or admission result is cached. Independent service processes
+continue to validate their own input.
+
 The schema is the authoritative field shape. A reusable offline validator parses
 bounded YAML or JSON documents into the JSON data model, validates that shape,
 then checks static relationships. JSON travels the same bounded path as a
@@ -24,6 +29,21 @@ public Rust field model or implicit default insertion. Provider-owned objects
 preserve finite JSON decimals and Unicode keys; existing wire encoding remains
 unchanged. The Host and service derive their revision from the complete original
 configuration bytes, so even formatting changes select a different revision.
+
+## Short policy and deployment binding
+
+`aw/v1alpha2` contains only capability intent. `aw-deployment/v1alpha1` binds an
+existing `AWConfiguration` with empty events, versioned capability Providers and
+optional application-specific Shell mappings. `ShortPolicy::expand` combines that
+binding with `aw_adapter::policies()` and validates deterministic v1alpha1 JSON
+through the existing `Validator`.
+
+The source, mapping and effective configuration digests are independent. Legacy
+Host and Service revisions retain exact original bytes; short-policy runtime
+snapshots use expanded JSON bytes. Expansion belongs to CLI configuration and
+instance-preparation boundaries, so callbacks do not read YAML or reconstruct
+Provider mappings. Custom Provider and native/boolean Hook forms remain v1alpha1
+inputs and are not inferred from capability names.
 
 ## Provider and native step forms
 
@@ -35,10 +55,12 @@ admits effects against Adapter capabilities without executing discovery or
 private-validation methods. True projects all configured step effects, false
 projects none; execution and decoding errors retain the step's failure action.
 
-A structured Provider uses `protocol: aw-provider/v1alpha1`; its step declares
+A structured Provider uses `protocol: aw-provider/v1alpha2`; its step declares
 `operation` and `effects`. Preparation performs `describe` and `validate_config`
 then checks requested effects against trusted Adapter capabilities. The current
-runtime admits before-tool `observe`/`block` and after-tool `observe`.
+runtime admits submission `observe`/`block`, before-tool `observe`/`block`/
+`replace_input`, after-tool `observe`/`replace_result`, and DeepSeek Harness
+final-result `observe`/`block`.
 
 An existing native Hook command uses `protocol: native-hook/v1alpha1`, an empty
 `config` object and steps with `native: {}`. Those steps omit `operation` and
@@ -55,9 +77,12 @@ when another group requests sequential execution.
 
 Static checks reject unknown public fields, duplicate keys and step IDs,
 unresolved Provider/guard references, invalid tool selectors, mismatched event
-effects/failure actions, mismatched step protocols and active structured `ask`
-steps. `security.violation` remains a reserved active-final-check design; the
-current runtime rejects guards and does not establish global Hook ordering.
+effects/failure actions and mismatched step protocols. Active `tool.before` and
+`permission.request` steps can declare `ask` when the target admits a presenter.
+On these events, `approval_timeout_ms` sets the human response window from
+100 to 300000 ms (default 60000 ms), independent of Provider `budget_ms`. DeepSeek Harness admits an independent `security.violation` final-result
+step at its verified Agent-loop commit boundary. The runtime still rejects
+`tool.before.guard` and does not establish global Hook ordering.
 
 Control effects and their failure actions cannot be discarded via
 `required: false`. Runtime admission and native adoption are separate stages.

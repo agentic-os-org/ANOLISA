@@ -1,4 +1,5 @@
 use super::{GenericSpec, PathMode, ReadonlySpec, Validator};
+use crate::tools::readonly_rules::validators;
 
 // ── Bare commands (no args) ──
 pub(super) const PWD: ReadonlySpec = ReadonlySpec {
@@ -322,14 +323,7 @@ pub(super) const SORT: ReadonlySpec = ReadonlySpec {
 
 pub(super) const UNIQ: ReadonlySpec = ReadonlySpec {
     command: "uniq",
-    validator: Validator::Generic(GenericSpec {
-        short_flags: "cduifszw",
-        long_flags: &["--count", "--repeated", "--unique", "--ignore-case"],
-        value_flags: &[],
-        deny_flags: &[],
-        path_mode: PathMode::Optional,
-        bare_number_max: 0,
-    }),
+    validator: Validator::Custom(validators::is_readonly_uniq),
 };
 
 pub(super) const CUT: ReadonlySpec = ReadonlySpec {
@@ -420,18 +414,6 @@ pub(super) const BASENAME: ReadonlySpec = ReadonlySpec {
         short_flags: "az",
         long_flags: &["--multiple", "--zero"],
         value_flags: &[("-s", None), ("--suffix", None)],
-        deny_flags: &[],
-        path_mode: PathMode::Unchecked,
-        bare_number_max: 0,
-    }),
-};
-
-pub(super) const PRINTENV: ReadonlySpec = ReadonlySpec {
-    command: "printenv",
-    validator: Validator::Generic(GenericSpec {
-        short_flags: "0",
-        long_flags: &["--null"],
-        value_flags: &[],
         deny_flags: &[],
         path_mode: PathMode::Unchecked,
         bare_number_max: 0,

@@ -4,8 +4,8 @@ use asc_pap::{Page, PapError, PapRepository, PapService};
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::BindingView;
 use asc_policy_types::error::ValidationError;
-use asc_policy_types::policy::PreparedPolicy;
-use asc_policy_types::scope::{PolicyReference, PreparedScope, ScopeDeletion, ScopeSelector};
+use asc_policy_types::policy::{PolicyDetails, PreparedPolicy};
+use asc_policy_types::scope::PreparedScope;
 
 use crate::{Principal, PrincipalRole};
 
@@ -107,12 +107,23 @@ fn project_pap_error(
         ),
         PapError::InvalidScope(error) => project_validation_error(
             &error,
-            &["selector", "pid", "cgroupId", "policyTemplates"],
+            &[
+                "selector",
+                "pid",
+                "cgroupId",
+                "policyTemplates",
+                "ownerUid",
+                "scopeId",
+            ],
             "invalid scope",
         ),
+        PapError::AutomaticPolicyCapacity | PapError::LegacyAgentType { .. } => {
+            PolicyAdministrationError::InvalidArgument(PolicyInputError::new(error.to_string()))
+        }
         PapError::InvalidPagination => PolicyAdministrationError::InvalidArgument(
             PolicyInputError::new("invalid pagination: limit must be between 1 and 1000"),
         ),
+        PapError::CredentialAuthorityRequired => PolicyAdministrationError::Forbidden,
         PapError::Conflict => PolicyAdministrationError::Conflict,
         PapError::OperationInProgress => PolicyAdministrationError::OperationInProgress,
         PapError::NotFound => missing_resource.map_or(
@@ -209,7 +220,7 @@ pub trait PolicyAdministration: Send + Sync {
         principal: &Principal,
         id: &ResourceId,
         revision: Revision,
-    ) -> Result<PreparedPolicy, PolicyAdministrationError>;
+    ) -> Result<PolicyDetails, PolicyAdministrationError>;
 
     /// Lists current Policies.
     ///
@@ -233,16 +244,6 @@ pub trait PolicyAdministration: Send + Sync {
         revision: Revision,
     ) -> Result<PreparedPolicy, PolicyAdministrationError>;
 
-    /// Creates an assignment with exact policy references.
-    /// # Errors
-    /// Returns validation, admission, authorization or reference errors.
-    fn create_scope_assignment(
-        &self,
-        principal: &Principal,
-        selector: &ScopeSelector,
-        policies: &[PolicyReference],
-    ) -> Result<PreparedScope, PolicyAdministrationError>;
-
     /// Reads an immutable assignment and its lifecycle status.
     ///
     /// # Errors
@@ -264,16 +265,6 @@ pub trait PolicyAdministration: Send + Sync {
         offset: u32,
     ) -> Result<ResourcePage<PreparedScope>, PolicyAdministrationError>;
 
-    /// Requests discovery termination and cleanup of owned Bindings.
-    ///
-    /// # Errors
-    /// Returns authorization, conflict, not-found, or internal failures.
-    fn delete_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<ScopeDeletion, PolicyAdministrationError>;
-
     /// Reads one current Binding spec and lifecycle status.
     ///
     /// # Errors
@@ -294,15 +285,6 @@ pub trait PolicyAdministration: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<ResourcePage<BindingView>, PolicyAdministrationError>;
-
-    /// Explicitly retries failed work owned by a Scope.
-    /// # Errors
-    /// Returns authorization, not-found, admission, or internal failures.
-    fn retry_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<PreparedScope, PolicyAdministrationError>;
 }
 
 impl<R> PolicyAdministration for PapService<R>
@@ -316,6 +298,11 @@ where
         template: &PolicySource,
     ) -> Result<PreparedPolicy, PolicyAdministrationError> {
         require_policy_administrator(principal)?;
+        require_credential_authority(
+            principal,
+            PapService::<R>::source_uses_credentials(template)
+                .map_err(|error| project_pap_error(error, None))?,
+        )?;
         PapService::create_policy(self, policy_name, template)
             .map_err(|error| project_pap_error(error, None))
     }
@@ -328,8 +315,18 @@ where
         template: &PolicySource,
     ) -> Result<PreparedPolicy, PolicyAdministrationError> {
         require_policy_administrator(principal)?;
-        PapService::update_policy(self, policy_id, policy_name, template)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Policy)))
+        require_credential_authority(
+            principal,
+            PapService::<R>::source_uses_credentials(template)
+                .map_err(|error| project_pap_error(error, None))?,
+        )?;
+        let result = if principal.peer().uid() == 0 {
+            PapService::update_policy(self, policy_id, policy_name, template)
+        } else {
+            // PAP rechecks old and new content on every optimistic revision attempt.
+            PapService::update_file_policy(self, policy_id, policy_name, template)
+        };
+        result.map_err(|error| project_pap_error(error, Some(NotFoundResource::Policy)))
     }
 
     fn get_policy(
@@ -337,9 +334,9 @@ where
         principal: &Principal,
         id: &ResourceId,
         revision: Revision,
-    ) -> Result<PreparedPolicy, PolicyAdministrationError> {
+    ) -> Result<PolicyDetails, PolicyAdministrationError> {
         require_policy_administrator(principal)?;
-        PapService::get_policy(self, id, revision)
+        PapService::policy_details(self, id, revision)
             .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))
     }
 
@@ -362,19 +359,11 @@ where
         revision: Revision,
     ) -> Result<PreparedPolicy, PolicyAdministrationError> {
         require_policy_administrator(principal)?;
+        let policy = PapService::get_policy(self, id, revision)
+            .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))?;
+        require_credential_authority(principal, policy.uses_credentials())?;
         PapService::delete_policy_revision(self, id, revision)
             .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))
-    }
-
-    fn create_scope_assignment(
-        &self,
-        principal: &Principal,
-        selector: &ScopeSelector,
-        policies: &[PolicyReference],
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        PapService::create_scope_assignment(self, selector, policies)
-            .map_err(|error| project_pap_error(error, None))
     }
 
     fn get_scope(
@@ -399,16 +388,6 @@ where
             .map_err(|error| project_pap_error(error, None))
     }
 
-    fn delete_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<ScopeDeletion, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        PapService::delete_scope(self, id)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Scope)))
-    }
-
     fn get_binding(
         &self,
         principal: &Principal,
@@ -430,15 +409,16 @@ where
             .map(Into::into)
             .map_err(|error| project_pap_error(error, None))
     }
+}
 
-    fn retry_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        PapService::retry_scope(self, id)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Scope)))
+fn require_credential_authority(
+    principal: &Principal,
+    credentials: bool,
+) -> Result<(), PolicyAdministrationError> {
+    if credentials && principal.peer().uid() != 0 {
+        Err(PolicyAdministrationError::Forbidden)
+    } else {
+        Ok(())
     }
 }
 

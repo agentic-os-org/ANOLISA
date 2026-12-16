@@ -1036,6 +1036,92 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     }
 
+    #[test]
+    fn parse_proc_status_credentials_extracts_uid_gid_and_groups() {
+        let status = "Name:\tclaude\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t4 27 1000 \n";
+        let creds = super::parse_proc_status_credentials(
+            status,
+            Some(std::path::PathBuf::from("/home/alice")),
+        )
+        .expect("valid status must parse");
+        assert_eq!(creds.uid, 1000);
+        assert_eq!(creds.gid, 1000);
+        assert_eq!(creds.supplementary_gids, vec![4, 27, 1000]);
+        assert_eq!(creds.cwd, Some(std::path::PathBuf::from("/home/alice")));
+    }
+
+    #[test]
+    fn parse_proc_status_credentials_rejects_setuid_and_malformed_status() {
+        let setuid_status = "Uid:\t1000\t0\t0\t0\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000\n";
+        let err = super::parse_proc_status_credentials(setuid_status, None)
+            .expect_err("setuid mismatch must be rejected");
+        assert!(err.contains("setuid/setgid"), "{err}");
+
+        let missing_uid = "Gid:\t1000\t1000\t1000\t1000\n";
+        assert!(super::parse_proc_status_credentials(missing_uid, None).is_err());
+    }
+
+    #[test]
+    fn plan_restart_privileges_drops_from_root_and_rejects_cross_user_non_root() {
+        let alice = super::ProcessRestartCredentials {
+            uid: 1000,
+            gid: 1000,
+            supplementary_gids: vec![1000],
+            cwd: None,
+        };
+        assert_eq!(
+            super::plan_restart_privileges(0, 0, &alice).unwrap(),
+            super::RestartPrivilegePlan::DropTo(alice.clone())
+        );
+        assert_eq!(
+            super::plan_restart_privileges(1000, 1000, &alice).unwrap(),
+            super::RestartPrivilegePlan::KeepCurrent
+        );
+        assert!(super::plan_restart_privileges(1001, 1001, &alice).is_err());
+    }
+
+    #[test]
+    fn parse_proc_environ_extracts_key_values_and_skips_invalid() {
+        let raw = b"HOME=/home/alice\0PATH=/usr/bin:/bin\0=broken\0NOEQUALS\0EMPTY=\0";
+        let parsed = super::parse_proc_environ(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    std::ffi::OsString::from("HOME"),
+                    std::ffi::OsString::from("/home/alice"),
+                ),
+                (
+                    std::ffi::OsString::from("PATH"),
+                    std::ffi::OsString::from("/usr/bin:/bin"),
+                ),
+                (
+                    std::ffi::OsString::from("EMPTY"),
+                    std::ffi::OsString::from("")
+                ),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_restarted_agent_rejects_cross_user_when_non_root() {
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            return;
+        }
+        let other = super::ProcessRestartCredentials {
+            uid: euid.saturating_add(1),
+            gid: unsafe { libc::getegid() },
+            supplementary_gids: vec![],
+            cwd: None,
+        };
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()];
+        let err = super::spawn_restarted_agent_with_credentials(&cmd, Some(&other), None)
+            .expect_err("non-root server must refuse cross-user restart");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
     use actix_web::App;
     use actix_web::body::to_bytes;
     use actix_web::test as awtest;
@@ -2160,6 +2246,107 @@ mod tests {
         assert_eq!(arr[0]["session_id"], "s-1");
     }
 
+    /// Collection time controls which summaries SQLite returns for an
+    /// unbounded request, but it is not the activity time shown by the
+    /// dashboard. A historical backfill collected after a recent session must
+    /// therefore not consume the 1,000-row activity window and hide that
+    /// recent session.
+    #[actix_web::test]
+    async fn trajectory_activity_window_is_applied_before_collection_order_limit() {
+        let db = unique_handler_db("trajectory-activity-window");
+        let tstore = TrajectoryStore::new_with_path(&db).unwrap();
+        let recent_end = "2026-11-30T23:00:00Z";
+        let old_end = "2026-11-20T12:00:00Z";
+
+        let mut recent = trajectory_record("recent", "proj-a", "codex");
+        recent.start_time = Some("2026-11-30T22:59:00Z".into());
+        recent.end_time = Some(recent_end.into());
+        tstore.upsert_trajectory(&recent).unwrap();
+
+        // Backfills land later in collection order even though their source
+        // activity is ten days older.
+        for i in 0..1_000 {
+            let mut old = trajectory_record(&format!("backfill-{i}"), "proj-a", "codex");
+            old.start_time = Some("2026-11-20T11:59:00Z".into());
+            old.end_time = Some(old_end.into());
+            tstore.upsert_trajectory(&old).unwrap();
+        }
+
+        let data = test_app_state_with_trajectory_store(Some(Arc::new(tstore)));
+        let app = awtest::init_service(
+            App::new()
+                .app_data(data)
+                .configure(crate::server::configure_routes),
+        )
+        .await;
+
+        let limited_resp = awtest::call_service(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/api/trajectories?limit=1000")
+                .to_request(),
+        )
+        .await;
+        let limited: serde_json::Value = awtest::read_body_json(limited_resp).await;
+        let limited_ids: Vec<&str> = limited
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(limited_ids.len(), 1_000);
+        assert!(
+            !limited_ids.contains(&"recent"),
+            "control: collection-time limit alone hides the recent row"
+        );
+
+        let range_start = chrono::DateTime::parse_from_rfc3339("2026-11-29T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let range_end = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .timestamp_nanos_opt()
+            .unwrap();
+        let uri = format!("/api/trajectories?limit=1000&start_ns={range_start}&end_ns={range_end}");
+        let ranged_resp =
+            awtest::call_service(&app, awtest::TestRequest::get().uri(&uri).to_request()).await;
+        let ranged: serde_json::Value = awtest::read_body_json(ranged_resp).await;
+        let ranged_ids: Vec<&str> = ranged
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ranged_ids,
+            vec!["recent"],
+            "activity filtering must happen before the limit is applied"
+        );
+    }
+
+    #[actix_web::test]
+    async fn trajectory_activity_window_rejects_an_inverted_range() {
+        let data = test_app_state_with_trajectory_store(None);
+        let app = awtest::init_service(
+            App::new()
+                .app_data(data)
+                .configure(crate::server::configure_routes),
+        )
+        .await;
+
+        let resp = awtest::call_service(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/api/trajectories?start_ns=2000&end_ns=1000")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = awtest::read_body_json(resp).await;
+        assert_eq!(body["error"], "start_ns must not exceed end_ns");
+    }
+
     fn test_app_state_with_trajectory_and_reuse(
         trajectory_store: Option<Arc<TrajectoryStore>>,
         reuse_store: Option<Arc<crate::reuse::ReuseStore>>,
@@ -2605,6 +2792,40 @@ mod tests {
         )
         .await;
         assert_eq!(filters.status(), StatusCode::OK);
+    }
+
+    /// A label typo is a request error even when trajectory collection never
+    /// ran. Validation lived in the row filter behind the store-availability
+    /// early return, so `?label=goodd` answered `200 []` and read as "no such
+    /// trajectories"; `exclude_label` failed open the same way.
+    #[actix_web::test]
+    async fn trajectory_label_typos_are_rejected_without_a_store() {
+        let data = test_app_state_with_trajectory_store(None);
+        let app = awtest::init_service(
+            App::new()
+                .app_data(data)
+                .configure(crate::server::configure_routes),
+        )
+        .await;
+
+        for uri in [
+            "/api/trajectories?label=goodd",
+            "/api/trajectories?exclude_label=uselesss",
+        ] {
+            let response =
+                awtest::call_service(&app, awtest::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+
+        // A valid filter over the absent store still degrades to an empty
+        // list, and an empty value is the UI clearing the filter.
+        for uri in ["/api/trajectories?label=good", "/api/trajectories?label="] {
+            let response =
+                awtest::call_service(&app, awtest::TestRequest::get().uri(uri).to_request()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            let rows: serde_json::Value = awtest::read_body_json(response).await;
+            assert_eq!(rows, serde_json::json!([]), "{uri}");
+        }
     }
 
     // ─── Trajectory step query tests ───────────────────────────────────
@@ -5064,6 +5285,153 @@ pub async fn delete_agent_health(
     }
 }
 
+/// Credentials and working directory captured from `/proc/<pid>` before killing
+/// a live agent process, used to re-spawn the restarted agent under the exact
+/// same unprivileged identity instead of inheriting `agentsight serve`'s root
+/// privileges.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcessRestartCredentials {
+    uid: u32,
+    gid: u32,
+    supplementary_gids: Vec<u32>,
+    cwd: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestartPrivilegePlan {
+    KeepCurrent,
+    DropTo(ProcessRestartCredentials),
+}
+
+const MAX_PROC_ENVIRON_BYTES: usize = 256 * 1024;
+const SAFE_RESTART_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// Parse `Uid:`, `Gid:`, and `Groups:` fields from Linux `/proc/<pid>/status`.
+///
+/// Fails closed if `Uid:` or `Gid:` is missing, malformed, or indicates a
+/// setuid/setgid mismatch (`real != effective`), so a restarted process can
+/// never be silently escalated.
+fn parse_proc_status_credentials(
+    status: &str,
+    cwd: Option<std::path::PathBuf>,
+) -> Result<ProcessRestartCredentials, String> {
+    let mut uid_pair: Option<(u32, u32)> = None;
+    let mut gid_pair: Option<(u32, u32)> = None;
+    let mut supplementary_gids: Vec<u32> = Vec::new();
+
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut nums = rest.split_whitespace();
+            let real = nums
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| "malformed Uid line in /proc status".to_string())?;
+            let eff = nums
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| "malformed Uid line in /proc status".to_string())?;
+            uid_pair = Some((real, eff));
+        } else if let Some(rest) = line.strip_prefix("Gid:") {
+            let mut nums = rest.split_whitespace();
+            let real = nums
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| "malformed Gid line in /proc status".to_string())?;
+            let eff = nums
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or_else(|| "malformed Gid line in /proc status".to_string())?;
+            gid_pair = Some((real, eff));
+        } else if let Some(rest) = line.strip_prefix("Groups:") {
+            for token in rest.split_whitespace() {
+                let g = token
+                    .parse::<u32>()
+                    .map_err(|_| "malformed Groups line in /proc status".to_string())?;
+                supplementary_gids.push(g);
+            }
+        }
+    }
+
+    let (real_uid, eff_uid) =
+        uid_pair.ok_or_else(|| "missing Uid line in /proc status".to_string())?;
+    let (real_gid, eff_gid) =
+        gid_pair.ok_or_else(|| "missing Gid line in /proc status".to_string())?;
+
+    if real_uid != eff_uid || real_gid != eff_gid {
+        return Err(format!(
+            "refusing to restart setuid/setgid process (uid={real_uid}/{eff_uid}, gid={real_gid}/{eff_gid})"
+        ));
+    }
+
+    Ok(ProcessRestartCredentials {
+        uid: real_uid,
+        gid: real_gid,
+        supplementary_gids,
+        cwd,
+    })
+}
+
+fn read_process_restart_credentials(pid: u32) -> Result<ProcessRestartCredentials, String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("failed to read /proc/{pid}/status: {e}"))?;
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    parse_proc_status_credentials(&status, cwd)
+}
+
+fn parse_proc_environ(bytes: &[u8]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        bytes
+            .split(|&b| b == 0)
+            .filter_map(|entry| {
+                let eq = entry.iter().position(|&b| b == b'=')?;
+                if eq == 0 {
+                    return None;
+                }
+                let key = std::ffi::OsStr::from_bytes(&entry[..eq]).to_os_string();
+                let val = std::ffi::OsStr::from_bytes(&entry[eq + 1..]).to_os_string();
+                Some((key, val))
+            })
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        Vec::new()
+    }
+}
+
+fn read_process_environ(pid: u32) -> Option<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    use std::io::Read;
+    let file = std::fs::File::open(format!("/proc/{pid}/environ")).ok()?;
+    let mut buf = Vec::new();
+    file.take((MAX_PROC_ENVIRON_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_PROC_ENVIRON_BYTES {
+        return None;
+    }
+    Some(parse_proc_environ(&buf))
+}
+
+fn plan_restart_privileges(
+    server_euid: u32,
+    server_egid: u32,
+    creds: &ProcessRestartCredentials,
+) -> Result<RestartPrivilegePlan, String> {
+    if creds.uid == server_euid && creds.gid == server_egid {
+        Ok(RestartPrivilegePlan::KeepCurrent)
+    } else if server_euid == 0 {
+        Ok(RestartPrivilegePlan::DropTo(creds.clone()))
+    } else {
+        Err(format!(
+            "cannot restart process owned by uid={} gid={} while server runs as uid={} gid={}",
+            creds.uid, creds.gid, server_euid, server_egid
+        ))
+    }
+}
+
 /// POST /api/agent-health/{pid}/restart
 ///
 /// Kill the hung process and re-launch it with its original command line.
@@ -5075,11 +5443,86 @@ pub async fn delete_agent_health(
 /// as a zombie for the rest of the server's life. Agents restart repeatedly, so
 /// those zombies accumulated one per restart until the container's `pid_max`
 /// ran out and every later `spawn` failed.
+#[cfg(test)]
 fn spawn_restarted_agent(cmd: &[String]) -> std::io::Result<u32> {
+    spawn_restarted_agent_with_credentials(cmd, None, None)
+}
+
+fn spawn_restarted_agent_with_credentials(
+    cmd: &[String],
+    creds: Option<&ProcessRestartCredentials>,
+    child_env: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+) -> std::io::Result<u32> {
     let (exe, args) = cmd.split_first().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty restart command")
     })?;
-    let mut child = std::process::Command::new(exe).args(args).spawn()?;
+    let mut command = std::process::Command::new(exe);
+    command.args(args);
+
+    #[cfg(unix)]
+    if let Some(target) = creds {
+        use std::os::unix::process::CommandExt;
+
+        let server_euid = unsafe { libc::geteuid() };
+        let server_egid = unsafe { libc::getegid() };
+        let plan = plan_restart_privileges(server_euid, server_egid, target)
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))?;
+
+        if let Some(cwd) = target.cwd.as_deref().filter(|p| p.is_dir()) {
+            command.current_dir(cwd);
+        }
+
+        if let RestartPrivilegePlan::DropTo(drop_creds) = plan {
+            // Never leak root's environment (HOME=/root, tokens, etc.) to a
+            // non-root restarted child. Prefer the target process's own
+            // captured environment, or fall back to a minimal safe PATH.
+            command.env_clear();
+            if let Some(env_pairs) = child_env {
+                for (k, v) in env_pairs {
+                    command.env(k, v);
+                }
+            } else {
+                command.env("PATH", SAFE_RESTART_PATH);
+            }
+
+            let target_uid = drop_creds.uid as libc::uid_t;
+            let target_gid = drop_creds.gid as libc::gid_t;
+            let gids: Vec<libc::gid_t> = drop_creds
+                .supplementary_gids
+                .iter()
+                .map(|&g| g as libc::gid_t)
+                .collect();
+
+            // SAFETY: The closure runs in the forked child before `exec` and
+            // invokes only async-signal-safe libc syscalls on pre-allocated
+            // data (`setgroups`, `setgid`, `setuid`, `geteuid`, `getegid`).
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setgroups(gids.len() as _, gids.as_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setgid(target_gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(target_uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::geteuid() != target_uid || libc::getegid() != target_gid {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "failed to drop privileges to original agent uid/gid",
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    let _ = (creds, child_env);
+
+    let mut child = command.spawn()?;
     let new_pid = child.id();
     // Detached by design: the handler answers as soon as the agent is started,
     // so the wait has to happen somewhere that outlives the request.
@@ -5126,6 +5569,33 @@ pub async fn restart_agent_health(
         }));
     }
 
+    // Capture the live process's credentials and environment before killing it
+    // so the restarted process drops privileges to the original owner rather
+    // than inheriting `agentsight serve`'s root UID/GID and environment.
+    let target_creds = match read_process_restart_credentials(pid) {
+        Ok(creds) => creds,
+        Err(reason) => {
+            return HttpResponse::Conflict().json(serde_json::json!({
+                "error": format!(
+                    "cannot verify owner credentials for pid {pid}: {reason}; refusing to restart"
+                ),
+            }));
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let server_euid = unsafe { libc::geteuid() };
+        let server_egid = unsafe { libc::getegid() };
+        if let Err(reason) = plan_restart_privileges(server_euid, server_egid, &target_creds) {
+            return HttpResponse::Forbidden().json(serde_json::json!({
+                "error": reason,
+            }));
+        }
+    }
+
+    let child_env = read_process_environ(pid);
+
     // Step 1: kill -9
     use std::process::Command;
     let kill_result = Command::new("kill").args(["-9", &pid.to_string()]).output();
@@ -5148,10 +5618,14 @@ pub async fn restart_agent_health(
     // Step 2: short wait for process to exit
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // Step 3: re-exec (background, don't wait for it to finish)
-    match spawn_restarted_agent(&cmd) {
+    // Step 3: re-exec under the original process's credentials (background)
+    match spawn_restarted_agent_with_credentials(&cmd, Some(&target_creds), child_env.as_deref()) {
         Ok(new_pid) => {
-            log::info!("Restarted agent pid={pid} -> new pid={new_pid}, cmd={cmd:?}");
+            log::info!(
+                "Restarted agent pid={pid} -> new pid={new_pid} (uid={}, gid={}), cmd={cmd:?}",
+                target_creds.uid,
+                target_creds.gid
+            );
             data.health_store
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5843,6 +6317,12 @@ pub struct TrajectoryQuery {
     pub agent_name: Option<String>,
     /// Max rows returned (default 200).
     pub limit: Option<i64>,
+    /// Inclusive effective-activity window in nanoseconds.
+    ///
+    /// Either bound may be supplied alone. When present, the window is
+    /// applied before `limit`; collection-time ordering is otherwise kept.
+    pub start_ns: Option<i64>,
+    pub end_ns: Option<i64>,
     /// Keep only trajectories whose effective reuse label is one of these
     /// (comma-separated: `good,bad`). Sessions never triaged match nothing —
     /// an agent asking for `good` history must not be served unassessed work.
@@ -5867,6 +6347,12 @@ pub async fn list_trajectories(
     data: web::Data<AppState>,
     query: web::Query<TrajectoryQuery>,
 ) -> impl Responder {
+    if let Err(response) = validate_reuse_label_filters(&query) {
+        return response;
+    }
+    if let Some(response) = reject_inverted_window(query.start_ns, query.end_ns) {
+        return response;
+    }
     let Some(tstore) = data.trajectory_store() else {
         return HttpResponse::Ok().json(Vec::<serde_json::Value>::new());
     };
@@ -5887,12 +6373,24 @@ pub async fn list_trajectories(
     } else {
         limit
     };
-    match tstore.list_summaries(
-        query.project.as_deref(),
-        query.source.as_deref(),
-        query.agent_name.as_deref(),
-        fetch_limit,
-    ) {
+    let rows = if activity_window_requested(&query) {
+        tstore.list_summaries_in_activity_window(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            query.start_ns,
+            query.end_ns,
+            fetch_limit,
+        )
+    } else {
+        tstore.list_summaries(
+            query.project.as_deref(),
+            query.source.as_deref(),
+            query.agent_name.as_deref(),
+            fetch_limit,
+        )
+    };
+    match rows {
         Ok(mut rows) => {
             if let Err(response) = filter_rows_by_reuse_labels(&data, &query, &mut rows) {
                 return response;
@@ -5904,6 +6402,11 @@ pub async fn list_trajectories(
             HttpResponse::InternalServerError().json(serde_json::json!({"error": e.to_string()}))
         }
     }
+}
+
+/// Whether the query asks for an effective-activity window.
+fn activity_window_requested(query: &TrajectoryQuery) -> bool {
+    query.start_ns.is_some() || query.end_ns.is_some()
 }
 
 /// Whether the query asks for any `reuse.db`-backed filtering.
@@ -5923,6 +6426,43 @@ fn reuse_label_filter_requested(query: &TrajectoryQuery) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
     };
     present(&query.label) || present(&query.exclude_label) || query.human_backed.is_some()
+}
+
+/// Parse one comma-separated reuse-label query value, rejecting unknown
+/// tokens.
+///
+/// Shared by the handler's early validation and the row filter so a typo is
+/// answered the same way whether or not the trajectory store exists.
+fn parse_reuse_label_tokens(
+    field: &str,
+    raw: &str,
+) -> Result<Vec<crate::reuse::TrajectoryLabel>, HttpResponse> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|token| {
+            crate::reuse::TrajectoryLabel::parse(token).ok_or_else(|| {
+                bad_request_response(format!("{field} '{token}' is not a known trajectory label"))
+            })
+        })
+        .collect()
+}
+
+/// Validate `label`/`exclude_label` before touching any store.
+///
+/// The filters are applied after the trajectory rows are read, but a malformed
+/// token is a request error independent of data availability: validating only
+/// inside the row filter made a typo answer `200 []` whenever `trajectories.db`
+/// was absent, which reads as "no such trajectories" for `label` and fails
+/// open for `exclude_label`.
+fn validate_reuse_label_filters(query: &TrajectoryQuery) -> Result<(), HttpResponse> {
+    if let Some(raw) = query.label.as_deref() {
+        parse_reuse_label_tokens("label", raw)?;
+    }
+    if let Some(raw) = query.exclude_label.as_deref() {
+        parse_reuse_label_tokens("exclude_label", raw)?;
+    }
+    Ok(())
 }
 
 /// A `reuse.db` read failure while resolving label filters.
@@ -5954,30 +6494,16 @@ fn filter_rows_by_reuse_labels(
     // Reject unknown tokens up front, like the reuse API: a typo used to be
     // dropped silently, which read as "no such trajectories" for `label` and
     // failed open (nothing excluded) for `exclude_label`.
-    let parse =
-        |field: &str, raw: &str| -> Result<Vec<crate::reuse::TrajectoryLabel>, HttpResponse> {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|token| {
-                    crate::reuse::TrajectoryLabel::parse(token).ok_or_else(|| {
-                        bad_request_response(format!(
-                            "{field} '{token}' is not a known trajectory label"
-                        ))
-                    })
-                })
-                .collect()
-        };
     let requested = query
         .label
         .as_deref()
-        .map(|raw| parse("label", raw))
+        .map(|raw| parse_reuse_label_tokens("label", raw))
         .transpose()?
         .filter(|labels| !labels.is_empty());
     let excluded = query
         .exclude_label
         .as_deref()
-        .map(|raw| parse("exclude_label", raw))
+        .map(|raw| parse_reuse_label_tokens("exclude_label", raw))
         .transpose()?
         .filter(|labels| !labels.is_empty());
 
@@ -6188,8 +6714,8 @@ pub async fn list_trajectory_steps(
 /// `subagent_trajectories`, and re-serialize.
 fn inject_subagents(parent_json: &str, sub_jsons: &[String]) -> String {
     let mut doc: serde_json::Value = match serde_json::from_str(parent_json) {
-        Ok(v) => v,
-        Err(_) => return parent_json.to_string(),
+        Ok(v @ serde_json::Value::Object(_)) => v,
+        _ => return parent_json.to_string(),
     };
     let subs: Vec<serde_json::Value> = sub_jsons
         .iter()
@@ -6200,6 +6726,32 @@ fn inject_subagents(parent_json: &str, sub_jsons: &[String]) -> String {
     }
     doc["subagent_trajectories"] = serde_json::Value::Array(subs);
     serde_json::to_string(&doc).unwrap_or_else(|_| parent_json.to_string())
+}
+
+#[cfg(test)]
+mod inject_subagents_tests {
+    use super::inject_subagents;
+
+    #[test]
+    fn non_object_parent_document_is_returned_unchanged() {
+        for parent in ["[]", "true", "null", "\"text\"", "42"] {
+            let sub = r#"{"session_id":"child"}"#.to_string();
+            assert_eq!(inject_subagents(parent, std::slice::from_ref(&sub)), parent);
+        }
+    }
+
+    #[test]
+    fn object_parent_still_embeds_the_subagent_documents() {
+        let parent = r#"{"schema_version":"ATIF-v1.7","session_id":"root"}"#;
+        let sub = r#"{"session_id":"child"}"#.to_string();
+        let enriched = inject_subagents(parent, &[sub]);
+        let doc: serde_json::Value = serde_json::from_str(&enriched).expect("valid JSON");
+        assert_eq!(
+            doc["subagent_trajectories"][0]["session_id"],
+            serde_json::json!("child")
+        );
+        assert_eq!(doc["session_id"], serde_json::json!("root"));
+    }
 }
 
 // ─── Skill Metrics endpoints ─────────────────────────────────────────────────

@@ -2,11 +2,12 @@
 
 import json
 import math
+import re
 from pathlib import Path
 
 from native_reports import validate_case, verify_case
 
-BINARIES = {"aw", "aw-provider-tokenless", "tokenless", "rtk"}
+BINARIES = {"aw", "aw-provider-tokenless", "tokenless"}
 
 
 def shards(manifest: dict) -> dict:
@@ -73,6 +74,23 @@ def verify_shard(directory: Path, manifest: dict, expected: str, shard: str) -> 
     for agent, row in selected.items():
         for case in row["cases"]:
             verify_case(case, "", directory / agent)
+            if case["name"] == "resident-cooperative-attach":
+                evidence = json.loads(
+                    (directory / agent / case["results"][0]["file"]).read_text()
+                )["wheel"]
+                if (
+                    evidence.get("installation") != "image"
+                    or not isinstance(evidence.get("sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence["sha256"])
+                    or not isinstance(evidence.get("adapter_name"), str)
+                    or not re.fullmatch(
+                        r"anolisa_aw_sdk_claude-[0-9A-Za-z._+-]+-py3-none-any\.whl",
+                        evidence["adapter_name"],
+                    )
+                    or not isinstance(evidence.get("adapter_sha256"), str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence["adapter_sha256"])
+                ):
+                    raise ValueError("resident Claude requires the image-installed SDK wheels")
     runtime = report["runtime"]
     if runtime["python"] != next(iter(selected.values()))["python"]:
         raise ValueError("resident Python version differs from the native inventory")
@@ -85,7 +103,7 @@ def verify_shard(directory: Path, manifest: dict, expected: str, shard: str) -> 
     for name, version in manifest["agents"]["claude-sdk"]["versions"].items():
         if runtime["python_packages"].get(name) != version:
             raise ValueError(f"resident dependency version mismatch: {name}")
-    if runtime["pi"] != "0.84.2":
+    if runtime["pi"] != "1.3.0":
         raise ValueError("resident Pi version changed")
     cleanup = json.loads((directory / "container.json").read_text())
     if (

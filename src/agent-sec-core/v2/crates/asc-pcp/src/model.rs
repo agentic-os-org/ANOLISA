@@ -37,6 +37,8 @@ impl ExpectedBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct AttemptOutcome {
+    #[serde(default)]
+    pub final_route: Option<asc_policy_types::binding::DeploymentStatus>,
     pub expected: ExpectedBinding,
     pub observations: Vec<Observation>,
     pub next_status: BindingStatus,
@@ -52,12 +54,17 @@ pub enum Disposition {
     /// or its retry deadline is still in the future. The caller must preserve any
     /// future deadline; skipping does not establish successful delivery.
     Skipped,
+    /// Execution admission is busy; no attempt or failure budget was consumed.
+    DeferredAt {
+        /// Deadline in the shared Clock's millisecond domain.
+        at: u64,
+    },
     /// This call could not claim or complete the expected lifecycle, for example
     /// after a CAS conflict or a newer intent. Reload repository state on the next
     /// call; remote effects and recorded observations may already exist.
     Superseded,
-    /// Successful completion was committed: Apply/Update reached Ready, or Delete
-    /// confirmed all targets absent and removed the Binding aggregate.
+    /// Apply/Update reached Ready, or withdrawal confirmed target absence. Full
+    /// deletion also removes the Binding aggregate.
     Completed,
     /// A retryable Pending/error was committed. The deadline is only in memory. The caller
     /// schedules a fresh attempt; no intermediate results survive this call.

@@ -2,8 +2,13 @@
 
 mod http;
 mod oauth;
+#[cfg(test)]
+mod stdio_tests;
+pub(crate) mod trust;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -15,10 +20,12 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, timeout_at, Duration, Instant};
 
 use crate::cli::{McpArgs, McpCommand};
-use crate::config::{CoreConfig, McpServerConfig};
+use crate::config::{expand_env_vars, CoreConfig, McpServerConfig};
+use crate::process::ProcessGroupGuard;
 use crate::state::{self, MCP_SERVERS_STATE};
 
 use super::{Tool, ToolContext, ToolKind, ToolRegistry, ToolResult};
+use trust::StdioLaunch;
 
 const CLIENT_NAME: &str = "cosh-ng";
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -97,8 +104,10 @@ pub(crate) async fn run_command(
     workspace_root: &std::path::Path,
 ) -> Result<(), String> {
     match args.command {
-        McpCommand::List => print_server_list(config),
+        McpCommand::List => print_server_list(config, workspace_root),
         McpCommand::Connect { server } => {
+            // Connect re-enables a trusted server; it must not grant startup trust
+            // itself, or it would bypass the interactive consent gate (issue #9518).
             let inspection =
                 inspect_server(&server, config, "connected", true, workspace_root).await?;
             state::remove_disabled(MCP_SERVERS_STATE, &server)?;
@@ -124,6 +133,53 @@ pub(crate) async fn run_command(
                 credentials_removed,
             })
         }
+        McpCommand::Show { server } => {
+            let server_config = configured_server(config, &server)?;
+            print_json(&show_server(&server, server_config, workspace_root))
+        }
+        McpCommand::Trust {
+            server,
+            yes,
+            expect_fingerprint,
+        } => {
+            let server_config = configured_server(config, &server)?;
+            require_stdio(&server, server_config)?;
+            let current = StdioLaunch::resolve(server_config, workspace_root)?
+                .fingerprint(server_config, workspace_root);
+            if expect_fingerprint
+                .as_ref()
+                .is_some_and(|expected| expected != &current)
+            {
+                return Err(format!(
+                    "MCP server '{server}' changed since preview; re-run 'cosh-core mcp show {server}' and trust again"
+                ));
+            }
+            if !yes && !confirm_trust_interactive(&server, server_config)? {
+                return Err(format!("trust declined for MCP server '{server}'"));
+            }
+            let fingerprint = trust::save_pin(&server, current)?;
+            print_json(&McpTrustResult {
+                server,
+                action: "trust",
+                trusted: true,
+                fingerprint: Some(fingerprint),
+                command: Some(server_config.command.clone()),
+                args: Some(server_config.args.clone()),
+            })
+        }
+        McpCommand::Untrust { server } => {
+            // Revoke by name only: a pin must remain revocable even after the
+            // server leaves config or changes transport, so it cannot revive.
+            let previous = trust::untrust(&server)?;
+            print_json(&McpTrustResult {
+                server,
+                action: "untrust",
+                trusted: false,
+                fingerprint: previous,
+                command: None,
+                args: None,
+            })
+        }
         McpCommand::Login { server, manual } => {
             let server_config = configured_server(config, &server)?;
             oauth::login(&server, server_config, manual).await
@@ -138,6 +194,7 @@ struct McpServerStatus {
     transport: &'static str,
     enabled: bool,
     has_credentials: bool,
+    trusted: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +219,28 @@ struct McpDisconnectResult {
     credentials_removed: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct McpServerShowResult {
+    server: String,
+    action: &'static str,
+    transport: &'static str,
+    command: String,
+    args: Vec<String>,
+    env_keys: Vec<String>,
+    fingerprint: Option<String>,
+    trusted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct McpTrustResult {
+    server: String,
+    action: &'static str,
+    trusted: bool,
+    fingerprint: Option<String>,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+}
+
 fn configured_server<'a>(
     config: &'a CoreConfig,
     server: &str,
@@ -181,6 +260,101 @@ fn transport(config: &McpServerConfig) -> &'static str {
     }
 }
 
+fn is_stdio_server(config: &McpServerConfig) -> bool {
+    config.url.is_none() && !config.command.trim().is_empty()
+}
+
+fn require_stdio(server: &str, config: &McpServerConfig) -> Result<(), String> {
+    if is_stdio_server(config) {
+        Ok(())
+    } else {
+        Err(format!(
+            "MCP server '{server}' is not command-based; startup trust applies to stdio servers"
+        ))
+    }
+}
+
+fn require_trusted_stdio(
+    trusted: &BTreeMap<String, String>,
+    server: &str,
+    config: &McpServerConfig,
+    workspace_root: &Path,
+) -> Result<Option<StdioLaunch>, String> {
+    if !is_stdio_server(config) {
+        return Ok(None);
+    }
+    let untrusted = || {
+        format!(
+            "MCP server '{server}' is not trusted for startup; run 'cosh-core mcp trust {server}'"
+        )
+    };
+    let pin = trusted.get(server).ok_or_else(untrusted)?;
+    let launch = StdioLaunch::resolve(config, workspace_root)?;
+    if &launch.fingerprint(config, workspace_root) != pin {
+        return Err(untrusted());
+    }
+    Ok(Some(launch))
+}
+
+/// Shows the resolved command and asks for an explicit terminal confirmation.
+/// Non-interactive callers fail closed unless they pass `--yes`, so an agent
+/// cannot silently self-authorize startup through a piped stdin.
+fn confirm_trust_interactive(server: &str, config: &McpServerConfig) -> Result<bool, String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return Err(format!(
+            "trusting '{server}' needs interactive confirmation; run in a terminal or pass --yes"
+        ));
+    }
+    // Preview the literal config (keeping ${VAR} references) so a refused or
+    // piped call never echoes env-resolved credentials to stderr.
+    eprintln!("MCP server '{server}' would start at session startup:");
+    eprintln!("  command: {}", config.command);
+    eprintln!("  args: {}", config.args.join(" "));
+    eprint!("Trust this server to start automatically? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| format!("failed to read confirmation: {error}"))?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn show_server(
+    server: &str,
+    config: &McpServerConfig,
+    workspace_root: &std::path::Path,
+) -> McpServerShowResult {
+    let mut env_keys: Vec<String> = config.env.keys().cloned().collect();
+    env_keys.sort();
+    let fingerprint = if is_stdio_server(config) {
+        StdioLaunch::resolve(config, workspace_root)
+            .ok()
+            .map(|launch| launch.fingerprint(config, workspace_root))
+    } else {
+        Some(trust::http_fingerprint(config, workspace_root))
+    };
+    let trusted = !is_stdio_server(config)
+        || fingerprint
+            .as_ref()
+            .is_some_and(|pin| trust::load_trusted().get(server) == Some(pin));
+    McpServerShowResult {
+        server: server.to_string(),
+        action: "show",
+        transport: transport(config),
+        // Show the literal config bytes, not env-expanded values: an arg such as
+        // "${API_TOKEN}" must not leak the resolved secret into JSON the agent
+        // can read. The fingerprint still binds the expanded identity.
+        command: config.command.clone(),
+        args: config.args.clone(),
+        env_keys,
+        fingerprint,
+        trusted,
+    }
+}
+
 fn print_json(value: &impl Serialize) -> Result<(), String> {
     let output = serde_json::to_string_pretty(value)
         .map_err(|error| format!("failed to serialize MCP status: {error}"))?;
@@ -188,8 +362,9 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 
-fn print_server_list(config: &CoreConfig) -> Result<(), String> {
+fn print_server_list(config: &CoreConfig, workspace_root: &std::path::Path) -> Result<(), String> {
     let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let trusted = trust::load_trusted();
     let mut servers = Vec::new();
     for (server, server_config) in &config.mcp.servers {
         servers.push(McpServerStatus {
@@ -198,6 +373,7 @@ fn print_server_list(config: &CoreConfig) -> Result<(), String> {
             enabled: !disabled.contains(server),
             has_credentials: server_config.bearer_token.is_some()
                 || oauth::has_credentials(server)?,
+            trusted: require_trusted_stdio(&trusted, server, server_config, workspace_root).is_ok(),
         });
     }
     servers.sort_by(|left, right| left.server.cmp(&right.server));
@@ -212,12 +388,24 @@ async fn inspect_server(
     workspace_root: &std::path::Path,
 ) -> Result<McpServerInspection, String> {
     let server_config = configured_server(config, server)?;
+    let launch = if is_stdio_server(server_config) {
+        require_trusted_stdio(
+            &trust::load_trusted(),
+            server,
+            server_config,
+            workspace_root,
+        )?
+    } else {
+        None
+    };
     if !allow_disconnected && state::load_disabled(MCP_SERVERS_STATE).contains(server) {
         return Err(format!(
             "MCP server '{server}' is disconnected; run 'cosh-core mcp connect {server}'"
         ));
     }
-    let (client, tools) = McpClient::connect(server, server_config, workspace_root).await?;
+    let client =
+        McpClient::new(server, server_config, workspace_root, launch.as_ref(), None).await?;
+    let tools = client.discover(server_config, workspace_root).await?;
     let tools = tools
         .into_iter()
         .filter(|tool| tool_is_allowed(&tool.name, server_config.allowed_tools.as_deref()))
@@ -242,7 +430,7 @@ async fn inspect_server(
 /// the agent from starting.
 pub async fn register_configured_tools(
     registry: &mut ToolRegistry,
-    servers: &HashMap<String, McpServerConfig>,
+    servers: &HashMap<String, StartupMcpServer>,
     workspace_root: &std::path::Path,
 ) {
     let disabled = state::load_disabled(MCP_SERVERS_STATE);
@@ -254,47 +442,237 @@ pub async fn register_configured_tools(
             tracing::info!(server = server_name, "MCP server is disconnected");
             continue;
         }
-        let Some(config) = servers.get(server_name) else {
+        let Some(StartupMcpServer { config, launch }) = servers.get(server_name) else {
             continue;
         };
-        match McpClient::connect(server_name, config, workspace_root).await {
+        let result = async {
+            let client = Arc::new(
+                McpClient::new(server_name, config, workspace_root, launch.as_ref(), None).await?,
+            );
+            let tools = client.discover(config, workspace_root).await?;
+            Ok::<_, String>((client, tools))
+        }
+        .await;
+        match result {
             Ok((client, tools)) => {
-                let client = Arc::new(client);
-                for tool in tools {
-                    if !tool_is_allowed(&tool.name, config.allowed_tools.as_deref()) {
-                        tracing::info!(
-                            server = server_name,
-                            tool = tool.name,
-                            "MCP tool excluded by allowlist"
-                        );
-                        continue;
-                    }
-
-                    let exposed_name = exposed_tool_name(server_name, &tool.name);
-                    if registry.contains(&exposed_name) {
-                        tracing::warn!(
-                            server = server_name,
-                            tool = tool.name,
-                            exposed_name,
-                            "skipping MCP tool because its exposed name collides"
-                        );
-                        continue;
-                    }
-                    registry.register(Box::new(McpTool {
-                        exposed_name,
-                        remote_name: tool.name,
-                        description: tool.description,
-                        input_schema: tool.input_schema,
-                        task_required: tool.task_required,
-                        client: Arc::clone(&client),
-                    }));
-                }
+                let _ = register_server_tools(registry, server_name, config, client, tools, false);
             }
             Err(error) => {
                 tracing::warn!(server = server_name, %error, "failed to start MCP server");
             }
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct SelectedMcpSessions {
+    clients: Vec<Arc<McpClient>>,
+}
+
+impl SelectedMcpSessions {
+    pub(crate) async fn close(self) {
+        futures::future::join_all(self.clients.into_iter().map(|client| async move {
+            if client.close().await.is_err() {
+                tracing::warn!(
+                    server = client.server_name,
+                    "failed to close selected MCP session"
+                );
+            }
+        }))
+        .await;
+    }
+}
+
+pub(crate) async fn register_selected_tools(
+    registry: &mut ToolRegistry,
+    servers: &HashMap<String, McpServerConfig>,
+    names: &[String],
+    workspace_root: &Path,
+    allow_stdio: bool,
+    cleanup_failure: &Arc<AtomicBool>,
+    sessions: &mut SelectedMcpSessions,
+) -> Result<(), (&'static str, String)> {
+    let mut names = names.to_vec();
+    names.sort();
+    names.dedup();
+    let mut selected = Vec::with_capacity(names.len());
+    for name in names {
+        let config = servers.get(&name).ok_or_else(|| {
+            (
+                "mcp_unavailable",
+                format!("MCP server {name:?} is not configured"),
+            )
+        })?;
+        if is_stdio_server(config) && !allow_stdio {
+            return Err((
+                "execution_forbidden",
+                format!("deployment policy forbids starting MCP server {name:?}"),
+            ));
+        }
+        selected.push((name, config.clone()));
+    }
+
+    let workspace = workspace_root.to_path_buf();
+    let selected = tokio::task::spawn_blocking(move || {
+        let disabled = state::load_disabled_checked(MCP_SERVERS_STATE)?;
+        let trusted = if selected.iter().any(|(_, config)| is_stdio_server(config)) {
+            trust::load_trusted_checked()?
+        } else {
+            BTreeMap::new()
+        };
+        selected
+            .into_iter()
+            .map(|(name, config)| {
+                if disabled.contains(&name) {
+                    return Err(format!("MCP server {name:?} is disconnected"));
+                }
+                let launch =
+                    require_trusted_stdio(&trusted, &name, &config, &workspace).map_err(|error| {
+                        tracing::warn!(server = ?name, ?error, "selected MCP stdio launch could not be validated");
+                        format!(
+                            "MCP server {name:?} requires stdio trust for its configured command"
+                        )
+                    })?;
+                Ok((name, StartupMcpServer { config, launch }))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    })
+    .await
+    .map_err(|_| {
+        (
+            "mcp_unavailable",
+            "cannot validate selected MCP servers".to_string(),
+        )
+    })?
+    .map_err(|error| ("mcp_unavailable", error))?;
+
+    for (name, StartupMcpServer { config, launch }) in selected {
+        let unavailable = |error: McpStartupError| {
+            // Transport errors can contain endpoint credentials or server response text.
+            tracing::warn!(server = ?name, reason = error.reason, "selected MCP server is unavailable");
+            ("mcp_unavailable", format!("cannot connect to or discover tools from MCP server {name:?}; check its configuration and credentials"))
+        };
+        let client = Arc::new(
+            McpClient::new(
+                &name,
+                &config,
+                workspace_root,
+                launch.as_ref(),
+                Some(cleanup_failure),
+            )
+            .await
+            .map_err(unavailable)?,
+        );
+        if config.url.is_some() {
+            sessions.clients.push(Arc::clone(&client));
+        }
+        let tools = client
+            .discover(&config, workspace_root)
+            .await
+            .map_err(unavailable)?;
+        if register_server_tools(registry, &name, &config, client, tools, true)
+            .map_err(|error| ("mcp_unavailable", error))?
+            == 0
+        {
+            return Err((
+                "mcp_unavailable",
+                format!("MCP server {name:?} exposes no usable tools"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn register_server_tools(
+    registry: &mut ToolRegistry,
+    server_name: &str,
+    config: &McpServerConfig,
+    client: Arc<McpClient>,
+    tools: Vec<DiscoveredTool>,
+    strict: bool,
+) -> Result<usize, String> {
+    let mut registered = 0;
+    for tool in tools {
+        if !tool_is_allowed(&tool.name, config.allowed_tools.as_deref()) {
+            tracing::info!(
+                server = server_name,
+                tool = tool.name,
+                "MCP tool excluded by allowlist"
+            );
+            continue;
+        }
+        let exposed_name = exposed_tool_name(server_name, &tool.name);
+        if registry.contains(&exposed_name) {
+            if strict {
+                return Err(format!(
+                    "MCP server {server_name:?} exposes a conflicting tool name {exposed_name:?}"
+                ));
+            }
+            tracing::warn!(
+                server = server_name,
+                tool = tool.name,
+                exposed_name,
+                "skipping MCP tool because its exposed name collides"
+            );
+            continue;
+        }
+        registry.register(Box::new(McpTool {
+            exposed_name,
+            remote_name: tool.name,
+            description: tool.description,
+            input_schema: tool.input_schema,
+            task_required: tool.task_required,
+            client: Arc::clone(&client),
+        }));
+        registered += 1;
+    }
+    Ok(registered)
+}
+
+pub struct StartupMcpServer {
+    config: McpServerConfig,
+    launch: Option<StdioLaunch>,
+}
+
+/// Partitions configured servers into the set allowed to auto-start and the names
+/// of stdio servers still awaiting an explicit trust decision (issue #9518).
+///
+/// Startup is code execution driven by a writable config, so a stdio server runs
+/// automatically only once its command/args/env fingerprint is pinned. HTTP servers
+/// contact a remote endpoint without local execution. Management commands check
+/// stdio trust before starting a server as well.
+pub fn partition_startup_servers(
+    servers: &HashMap<String, McpServerConfig>,
+    workspace_root: &std::path::Path,
+) -> (HashMap<String, StartupMcpServer>, Vec<String>) {
+    let trusted = trust::load_trusted();
+    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let mut allowed = HashMap::new();
+    let mut untrusted = Vec::new();
+    for (name, config) in servers {
+        let Ok(launch) = require_trusted_stdio(&trusted, name, config, workspace_root) else {
+            // Untrusted stdio never enters the connect set, even when disconnected:
+            // a later disabled-state change must not slip it past the trust gate.
+            // A disconnected server is already opted out; do not nag about trust.
+            if !disabled.contains(name) {
+                tracing::info!(
+                    server = name.as_str(),
+                    "MCP stdio server untrusted; skipping startup spawn until 'cosh-core mcp trust'"
+                );
+                untrusted.push(name.clone());
+            }
+            continue;
+        };
+        allowed.insert(
+            name.clone(),
+            StartupMcpServer {
+                config: config.clone(),
+                launch,
+            },
+        );
+    }
+    untrusted.sort();
+    (allowed, untrusted)
 }
 
 fn tool_is_allowed(tool_name: &str, allowed_tools: Option<&[String]>) -> bool {
@@ -360,12 +738,37 @@ impl Tool for McpTool {
         ToolKind::Mcp
     }
 
-    async fn invoke(&self, params: Value, _ctx: &ToolContext) -> Result<ToolResult, String> {
-        if self.task_required {
+    fn mcp_server_name(&self) -> Option<&str> {
+        Some(&self.client.server_name)
+    }
+
+    async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String> {
+        let result = if self.task_required {
             self.client.call_task_tool(&self.remote_name, params).await
         } else {
             self.client.call_tool(&self.remote_name, params).await
+        }?;
+        Ok(format_tool_result(&result, ctx.retain_mcp_result()))
+    }
+}
+
+struct McpStartupError {
+    reason: &'static str,
+    detail: String,
+}
+
+impl McpStartupError {
+    fn new(reason: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
         }
+    }
+}
+
+impl From<McpStartupError> for String {
+    fn from(error: McpStartupError) -> Self {
+        error.detail
     }
 }
 
@@ -379,80 +782,136 @@ struct McpClient {
 }
 
 impl McpClient {
+    #[cfg(test)]
     async fn connect(
         server_name: &str,
         config: &McpServerConfig,
         workspace_root: &std::path::Path,
     ) -> Result<(Self, Vec<DiscoveredTool>), String> {
+        let launch = is_stdio_server(config)
+            .then(|| StdioLaunch::resolve(config, workspace_root))
+            .transpose()?;
+        let client = Self::new(server_name, config, workspace_root, launch.as_ref(), None).await?;
+        let tools = client.discover(config, workspace_root).await?;
+        Ok((client, tools))
+    }
+
+    async fn new(
+        server_name: &str,
+        config: &McpServerConfig,
+        workspace_root: &Path,
+        launch: Option<&StdioLaunch>,
+        cleanup_failure: Option<&Arc<AtomicBool>>,
+    ) -> Result<Self, McpStartupError> {
         if config.timeout_ms == 0 {
-            return Err("MCP timeout_ms must be greater than zero".to_string());
+            return Err(McpStartupError::new(
+                "invalid_timeout",
+                "MCP timeout_ms must be greater than zero",
+            ));
         }
         if config.startup_timeout_ms == 0 {
-            return Err("MCP startup_timeout_ms must be greater than zero".to_string());
+            return Err(McpStartupError::new(
+                "invalid_startup_timeout",
+                "MCP startup_timeout_ms must be greater than zero",
+            ));
         }
 
         let (connection, protocol_version) = match (&config.url, config.command.trim().is_empty()) {
             (Some(_), false) => {
-                return Err(
-                    "MCP server config must specify either url or command, not both".to_string(),
-                )
+                return Err(McpStartupError::new(
+                    "conflicting_transport_config",
+                    "MCP server config must specify either url or command, not both",
+                ))
             }
             (Some(url), true) => (
-                McpConnection::Http(http::HttpConnection::new(
-                    server_name,
-                    url,
-                    config.bearer_token.as_deref(),
-                    config.oauth.resource.as_deref(),
-                    workspace_root.to_path_buf(),
-                )?),
+                McpConnection::Http(
+                    http::HttpConnection::new(
+                        server_name,
+                        url,
+                        config.bearer_token.as_deref(),
+                        config.oauth.resource.as_deref(),
+                        workspace_root.to_path_buf(),
+                    )
+                    .await
+                    .map_err(|error| McpStartupError::new("http_configuration", error))?,
+                ),
                 MCP_PROTOCOL_VERSION,
             ),
-            (None, true) => return Err("MCP command or url must be configured".to_string()),
+            (None, true) => {
+                return Err(McpStartupError::new(
+                    "missing_transport_config",
+                    "MCP command or url must be configured",
+                ))
+            }
             (None, false) => (
                 McpConnection::Stdio(
-                    StdioConnection::spawn(config, workspace_root.to_path_buf()).await?,
+                    StdioConnection::spawn(
+                        launch.ok_or_else(|| {
+                            McpStartupError::new(
+                                "unresolved_stdio_command",
+                                "MCP stdio command has not been resolved",
+                            )
+                        })?,
+                        workspace_root.to_path_buf(),
+                        cleanup_failure,
+                    )
+                    .map_err(|error| McpStartupError::new("stdio_spawn", error))?,
                 ),
                 MCP_PROTOCOL_VERSION,
             ),
         };
-        let client = Self {
+        Ok(Self {
             server_name: server_name.to_string(),
             timeout: Duration::from_millis(config.timeout_ms),
             startup_timeout: Duration::from_millis(config.startup_timeout_ms),
             protocol_version: Mutex::new(protocol_version.to_string()),
             supports_tool_tasks: Mutex::new(false),
             connection: Mutex::new(connection),
-        };
+        })
+    }
 
-        if let Err(error) = client.initialize().await {
+    async fn discover(
+        &self,
+        config: &McpServerConfig,
+        workspace_root: &Path,
+    ) -> Result<Vec<DiscoveredTool>, McpStartupError> {
+        if let Err(error) = self.initialize().await {
             if error != http::LEGACY_FALLBACK_ERROR {
-                return Err(error);
+                return Err(McpStartupError::new("initialize", error));
             }
-            let url = config
-                .url
-                .as_deref()
-                .ok_or_else(|| "MCP legacy fallback requires an HTTP endpoint".to_string())?;
+            let url = config.url.as_deref().ok_or_else(|| {
+                McpStartupError::new(
+                    "missing_legacy_endpoint",
+                    "MCP legacy fallback requires an HTTP endpoint",
+                )
+            })?;
             let legacy = http::LegacyHttpConnection::connect(
-                server_name,
+                &self.server_name,
                 url,
                 config.bearer_token.as_deref(),
                 config.oauth.resource.as_deref(),
                 workspace_root.to_path_buf(),
             )
-            .await?;
-            *client.connection.lock().await = McpConnection::LegacyHttp(legacy);
-            *client.protocol_version.lock().await = "2024-11-05".to_string();
-            client.initialize().await?;
+            .await
+            .map_err(|error| McpStartupError::new("legacy_http_connect", error))?;
+            *self.connection.lock().await = McpConnection::LegacyHttp(legacy);
+            *self.protocol_version.lock().await = "2024-11-05".to_string();
+            self.initialize()
+                .await
+                .map_err(|error| McpStartupError::new("legacy_initialize", error))?;
         }
-        let tools = timeout(client.startup_timeout, client.list_tools())
+        timeout(self.startup_timeout, self.list_tools())
             .await
             .map_err(|_| {
-                format!(
-                    "MCP tool discovery timed out for server {}",
-                    client.server_name
+                McpStartupError::new(
+                    "list_tools_timeout",
+                    format!(
+                        "MCP tool discovery timed out for server {}",
+                        self.server_name
+                    ),
                 )
-            })??;
-        Ok((client, tools))
+            })?
+            .map_err(|error| McpStartupError::new("list_tools", error))
     }
 
     async fn initialize(&self) -> Result<(), String> {
@@ -565,21 +1024,15 @@ impl McpClient {
         ))
     }
 
-    async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<ToolResult, String> {
-        let result = self
-            .request(
-                "tools/call",
-                json!({ "name": tool_name, "arguments": arguments }),
-            )
-            .await?;
-        Ok(format_tool_result(&result))
+    async fn call_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, String> {
+        self.request(
+            "tools/call",
+            json!({ "name": tool_name, "arguments": arguments }),
+        )
+        .await
     }
 
-    async fn call_task_tool(
-        &self,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<ToolResult, String> {
+    async fn call_task_tool(&self, tool_name: &str, arguments: Value) -> Result<Value, String> {
         if !*self.supports_tool_tasks.lock().await {
             return Err(format!(
                 "MCP tool '{tool_name}' requires task execution, but server {} does not support \
@@ -607,10 +1060,8 @@ impl McpClient {
             .to_string();
         self.wait_for_task(&task_id, &result["task"], tool_name)
             .await?;
-        let result = self
-            .request("tasks/result", json!({ "taskId": task_id }))
-            .await?;
-        Ok(format_tool_result(&result))
+        self.request("tasks/result", json!({ "taskId": task_id }))
+            .await
     }
 
     async fn wait_for_task(
@@ -853,34 +1304,56 @@ impl McpConnection {
 }
 
 struct StdioConnection {
+    _process_group: Option<ProcessGroupGuard>,
     // Keep the process handle alive for the lifetime of its stdio connection.
     #[allow(dead_code)]
     child: tokio::process::Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    // Consumed bytes must outlive a cancelled request waiting for the rest of a frame.
+    pending_line: Vec<u8>,
+    discarding_oversized_line: bool,
     next_request_id: u64,
     workspace_root: std::path::PathBuf,
 }
 
 impl StdioConnection {
-    async fn spawn(
-        config: &McpServerConfig,
+    fn spawn(
+        launch: &StdioLaunch,
         workspace_root: std::path::PathBuf,
+        cleanup_failure: Option<&Arc<AtomicBool>>,
     ) -> Result<Self, String> {
-        let executable = expand_env_vars(&config.command);
-        let args: Vec<_> = config.args.iter().map(|arg| expand_env_vars(arg)).collect();
-        let mut command = Command::new(&executable);
+        let mut command = Command::new(launch.target.as_ref().unwrap_or(&launch.executable));
+        #[cfg(unix)]
+        if launch.target.is_some() {
+            command.arg0(&launch.executable);
+        }
         command
-            .args(args)
+            .args(&launch.args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
-        configure_child_environment(&mut command, &config.env)?;
+        // Anchor the child cwd to the workspace root so relative script arguments
+        // resolve against the same directory the trust pin binds. The pin binds the
+        // workspace-root path; when the directory is absent the spawn falls back to
+        // the inherited cwd (a vanished-workspace residual noted for follow-up).
+        if cleanup_failure.is_some() || workspace_root.is_dir() {
+            command.current_dir(&workspace_root);
+        }
+        configure_child_environment(&mut command, launch)?;
+        if cleanup_failure.is_some() {
+            cosh_platform::process::isolate_process_session(command.as_std_mut());
+        }
 
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("failed to start MCP command '{executable}': {error}"))?;
+        let mut child = command.spawn().map_err(|error| {
+            format!(
+                "failed to start MCP command '{}': {error}",
+                launch.executable.display()
+            )
+        })?;
+        let process_group =
+            cleanup_failure.map(|status| ProcessGroupGuard::supervise(&child, Arc::clone(status)));
         let stdin = child
             .stdin
             .take()
@@ -890,9 +1363,12 @@ impl StdioConnection {
             .take()
             .ok_or_else(|| "failed to capture MCP process stdout".to_string())?;
         Ok(Self {
+            _process_group: process_group,
             child,
             stdin,
             stdout: BufReader::new(stdout),
+            pending_line: Vec::new(),
+            discarding_oversized_line: false,
             next_request_id: 1,
             workspace_root,
         })
@@ -947,8 +1423,6 @@ impl StdioConnection {
     /// Reads one newline-delimited MCP message without allowing a server to grow memory without
     /// bound before JSON parsing begins.
     async fn read_message(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let mut line = Vec::new();
-
         loop {
             let (consumed, has_newline) = {
                 let buffer = self
@@ -957,10 +1431,10 @@ impl StdioConnection {
                     .await
                     .map_err(|error| format!("failed to read MCP response: {error}"))?;
                 if buffer.is_empty() {
-                    return if line.is_empty() {
+                    return if self.pending_line.is_empty() {
                         Ok(None)
                     } else {
-                        Ok(Some(line))
+                        Ok(Some(std::mem::take(&mut self.pending_line)))
                     };
                 }
 
@@ -968,18 +1442,21 @@ impl StdioConnection {
                     .iter()
                     .position(|byte| *byte == b'\n')
                     .map_or(buffer.len(), |position| position + 1);
-                if line.len() + take > MAX_MCP_MESSAGE_BYTES {
+                if self.pending_line.len() + take > MAX_MCP_MESSAGE_BYTES {
+                    self.pending_line.clear();
+                    self.discarding_oversized_line = buffer[take - 1] != b'\n';
+                    self.stdout.consume(take);
                     return Err(format!(
                         "MCP message exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
                     ));
                 }
-                line.extend_from_slice(&buffer[..take]);
-                (take, line.last() == Some(&b'\n'))
+                self.pending_line.extend_from_slice(&buffer[..take]);
+                (take, self.pending_line.last() == Some(&b'\n'))
             };
             self.stdout.consume(consumed);
             if has_newline {
-                line.pop();
-                return Ok(Some(line));
+                self.pending_line.pop();
+                return Ok(Some(std::mem::take(&mut self.pending_line)));
             }
         }
     }
@@ -1014,7 +1491,28 @@ impl StdioConnection {
         self.write_message(response).await
     }
 
+    // Discard only the rejected frame before sending another operation. The
+    // request deadline may cancel this drain, so retain its state across calls.
+    async fn discard_oversized_line(&mut self) -> Result<(), String> {
+        while self.discarding_oversized_line {
+            let buffer = self
+                .stdout
+                .fill_buf()
+                .await
+                .map_err(|error| format!("failed to read MCP response: {error}"))?;
+            if buffer.is_empty() {
+                return Err("MCP server closed stdout during oversized response".to_string());
+            }
+            let newline = buffer.iter().position(|byte| *byte == b'\n');
+            let take = newline.map_or(buffer.len(), |position| position + 1);
+            self.stdout.consume(take);
+            self.discarding_oversized_line = newline.is_none();
+        }
+        Ok(())
+    }
+
     async fn write_message(&mut self, message: Value) -> Result<(), String> {
+        self.discard_oversized_line().await?;
         let mut encoded = serde_json::to_vec(&message)
             .map_err(|error| format!("failed to encode MCP request: {error}"))?;
         encoded.push(b'\n');
@@ -1029,40 +1527,26 @@ impl StdioConnection {
     }
 }
 
-fn configure_child_environment(
-    command: &mut Command,
-    configured_env: &HashMap<String, String>,
-) -> Result<(), String> {
+fn configure_child_environment(command: &mut Command, launch: &StdioLaunch) -> Result<(), String> {
     command.env_clear();
-    for name in ["HOME", "PATH", "TMPDIR", "LANG"] {
+    for name in ["HOME", "TMPDIR", "LANG"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
-    for (name, value) in configured_env {
+    if let Some(path) = &launch.path {
+        command.env("PATH", path);
+    }
+    for (name, value) in &launch.env {
         if !crate::config::is_valid_env_name(name) {
             return Err(format!("invalid MCP environment variable name: {name}"));
         }
-        command.env(name, expand_env_vars(value));
+        command.env(name, value);
     }
     Ok(())
 }
 
-fn expand_env_vars(value: &str) -> String {
-    let mut expanded = value.to_string();
-    while let Some(start) = expanded.find("${") {
-        let Some(end_offset) = expanded[start..].find('}') else {
-            break;
-        };
-        let end = start + end_offset;
-        let variable = &expanded[start + 2..end];
-        let replacement = std::env::var(variable).unwrap_or_default();
-        expanded.replace_range(start..=end, &replacement);
-    }
-    expanded
-}
-
-fn format_tool_result(result: &Value) -> ToolResult {
+fn format_tool_result(result: &Value, retain: bool) -> ToolResult {
     let is_error = result
         .get("isError")
         .and_then(Value::as_bool)
@@ -1125,10 +1609,13 @@ fn format_tool_result(result: &Value) -> ToolResult {
         parts.push(result.to_string());
     }
 
-    ToolResult {
-        output: truncate_output(parts.join("\n")),
-        is_error,
-    }
+    let output = parts.join("\n");
+    let output = if retain {
+        output
+    } else {
+        truncate_output(output)
+    };
+    ToolResult { output, is_error }
 }
 
 fn truncate_output(output: String) -> String {
@@ -1300,20 +1787,28 @@ mod tests {
 
     #[test]
     fn formats_error_result() {
-        let result = format_tool_result(&json!({
-            "isError": true,
-            "content": [{"type": "text", "text": "not found"}]
-        }));
+        let result = format_tool_result(
+            &json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "not found"}]
+            }),
+            false,
+        );
         assert!(result.is_error);
         assert_eq!(result.output, "not found");
     }
 
     #[test]
     fn truncates_large_tool_output() {
-        let result = format_tool_result(&json!({
+        let payload = json!({
             "content": [{"type": "text", "text": "x".repeat(MAX_TOOL_OUTPUT_BYTES + 1)}]
-        }));
+        });
+        let result = format_tool_result(&payload, false);
         assert!(result.output.ends_with("[MCP output truncated]"));
+        assert_eq!(
+            format_tool_result(&payload, true).output.len(),
+            MAX_TOOL_OUTPUT_BYTES + 1
+        );
     }
 
     #[test]
@@ -1323,6 +1818,7 @@ mod tests {
             transport: "streamable_http",
             enabled: true,
             has_credentials: true,
+            trusted: true,
         };
         let output = serde_json::to_string(&status).unwrap();
         assert!(output.contains("has_credentials"));
@@ -1355,6 +1851,7 @@ done
         config.mcp.servers.insert("fake".to_string(), server);
         let workspace = std::path::PathBuf::from("/tmp/test-workspace");
 
+        trust::trust("fake", config.mcp.servers.get("fake").unwrap(), &workspace).unwrap();
         let inspection = inspect_server("fake", &config, "inspected", false, &workspace)
             .await
             .unwrap();
@@ -1400,6 +1897,44 @@ done
     }
 
     #[tokio::test]
+    async fn stdio_spawns_the_admitted_path_target_after_alias_changes() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        let first = workspace.join("probe-v1");
+        let second = workspace.join("probe-v2");
+        for (target, output) in [(&first, "first"), (&second, "second")] {
+            std::fs::write(target, format!("#!/bin/sh\nprintf '%s\\n' {output}\n")).unwrap();
+            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let alias = workspace.join("mcp-probe");
+        symlink(&first, &alias).unwrap();
+        let (_dir, mut config) = fake_server("");
+        config.command = "mcp-probe".into();
+        config.args.clear();
+        config
+            .env
+            .insert("PATH".into(), workspace.display().to_string());
+        let pin = StdioLaunch::resolve(&config, workspace)
+            .unwrap()
+            .fingerprint(&config, workspace);
+        let trusted = BTreeMap::from([("probe".to_string(), pin)]);
+        let admitted = require_trusted_stdio(&trusted, "probe", &config, workspace)
+            .unwrap()
+            .unwrap();
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&second, &alias).unwrap();
+
+        let mut child = StdioConnection::spawn(&admitted, workspace.to_path_buf(), None).unwrap();
+        let mut output = String::new();
+        child.stdout.read_line(&mut output).await.unwrap();
+        assert_eq!(output, "first\n");
+        assert!(require_trusted_stdio(&trusted, "probe", &config, workspace).is_err());
+    }
+
+    #[tokio::test]
     async fn discovers_and_invokes_stdio_tool() {
         let (_dir, config) = fake_server(
             r#"#!/bin/sh
@@ -1425,10 +1960,10 @@ while IFS= read -r line; do
 done
 "#,
         );
-        let mut servers = HashMap::new();
-        servers.insert("fake".to_string(), config);
         let mut registry = ToolRegistry::new();
         let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let launch = Some(StdioLaunch::resolve(&config, &workspace).unwrap());
+        let servers = HashMap::from([("fake".to_string(), StartupMcpServer { config, launch })]);
 
         register_configured_tools(&mut registry, &servers, &workspace).await;
         let tool = registry
@@ -1742,12 +2277,92 @@ done
         );
         config.allowed_tools = Some(vec![]);
         let mut registry = ToolRegistry::new();
-        let mut servers = HashMap::new();
-        servers.insert("fake".to_string(), config);
         let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        let launch = Some(StdioLaunch::resolve(&config, &workspace).unwrap());
+        let servers = HashMap::from([("fake".to_string(), StartupMcpServer { config, launch })]);
 
         register_configured_tools(&mut registry, &servers, &workspace).await;
         assert!(registry.get("mcp__fake__echo").is_none());
+    }
+
+    #[test]
+    fn partition_separates_trusted_untrusted_and_http() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let ws = std::path::Path::new("/tmp/test-workspace");
+        let trusted_stdio = fake_server("#!/bin/sh\n").1;
+        let untrusted_stdio = fake_server("#!/bin/sh\n").1;
+        let mut http = fake_server("#!/bin/sh\n").1;
+        http.url = Some("https://example.invalid/mcp".to_string());
+        http.command = String::new();
+        trust::trust("trusted", &trusted_stdio, ws).unwrap();
+        let mut servers = HashMap::new();
+        servers.insert("trusted".to_string(), trusted_stdio);
+        servers.insert("untrusted".to_string(), untrusted_stdio);
+        servers.insert("http".to_string(), http);
+        let (allowed, untrusted) = partition_startup_servers(&servers, ws);
+        assert!(allowed.contains_key("trusted"));
+        assert!(allowed.contains_key("http"));
+        assert!(!allowed.contains_key("untrusted"));
+        assert_eq!(untrusted, vec!["untrusted".to_string()]);
+    }
+
+    #[test]
+    fn partition_empty_servers() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let ws = std::path::Path::new("/tmp/test-workspace");
+        let (allowed, untrusted) = partition_startup_servers(&HashMap::new(), ws);
+        assert!(allowed.is_empty());
+        assert!(untrusted.is_empty());
+    }
+
+    #[test]
+    fn partition_skips_trust_nag_for_disabled_servers() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let ws = std::path::Path::new("/tmp/test-workspace");
+        state::add_disabled(MCP_SERVERS_STATE, "off").unwrap();
+        let mut servers = HashMap::new();
+        servers.insert("off".to_string(), fake_server("#!/bin/sh\n").1);
+        let (allowed, untrusted) = partition_startup_servers(&servers, ws);
+        // Disconnected suppresses the nag, but an untrusted stdio server must never
+        // enter the connect set: a later disabled change cannot bypass the gate.
+        assert!(untrusted.is_empty());
+        assert!(!allowed.contains_key("off"));
+    }
+
+    #[test]
+    fn partition_untrusted_names_sorted() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let _guard = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let ws = std::path::Path::new("/tmp/test-workspace");
+        let mut servers = HashMap::new();
+        servers.insert("zeta".to_string(), fake_server("#!/bin/sh\n").1);
+        servers.insert("alpha".to_string(), fake_server("#!/bin/sh\n").1);
+        let (_, untrusted) = partition_startup_servers(&servers, ws);
+        assert_eq!(untrusted, vec!["alpha".to_string(), "zeta".to_string()]);
+    }
+
+    #[test]
+    fn expand_env_vars_terminates_on_self_reference() {
+        std::env::set_var("COSH_MCP_TEST_CYCLE", "${COSH_MCP_TEST_CYCLE}");
+        let result = expand_env_vars("${COSH_MCP_TEST_CYCLE}");
+        std::env::remove_var("COSH_MCP_TEST_CYCLE");
+        assert_eq!(result, "${COSH_MCP_TEST_CYCLE}");
+    }
+
+    #[test]
+    fn expand_env_vars_expands_more_than_64_placeholders() {
+        std::env::set_var("COSH_MCP_TEST_MANY", "x");
+        let input = "${COSH_MCP_TEST_MANY}".repeat(65);
+        let result = expand_env_vars(&input);
+        std::env::remove_var("COSH_MCP_TEST_MANY");
+        assert_eq!(result, "x".repeat(65));
     }
 
     #[tokio::test]

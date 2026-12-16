@@ -47,16 +47,16 @@ impl BindingStateRepository for Fault {
     ) -> Result<WriteResult, StoreError> {
         let selected = match (&self.boundary, &write.next) {
             (Boundary::Removal, None) => true,
-            (Boundary::Claim, Some(patch)) => patch
-                .status
-                .as_ref()
-                .is_some_and(|s| s.phase == BindingStatus::Applying),
+            (Boundary::Claim, Some(patch)) => patch.status.as_ref().is_some_and(|s| {
+                expected.binding.status.phase == BindingStatus::PendingApply
+                    && s.phase == BindingStatus::Applying
+            }),
             (Boundary::Result, Some(patch)) => patch
                 .status
                 .as_ref()
                 .is_some_and(|s| s.phase == BindingStatus::Ready),
             (Boundary::Registration, Some(patch)) => {
-                patch.status.is_none()
+                expected.binding.status.phase.is_reconciling()
                     && patch
                         .deployments
                         .as_ref()
@@ -161,7 +161,7 @@ where
     let core = BindingReconciler::new(
         repository.clone(),
         Arc::new(|binding: &PreparedBinding| {
-            asc_policy_adapter_agentsight::AgentSightAdapter.translate(binding)
+            asc_policy_translator_agentsight::AgentSightTranslator.translate(binding)
         }),
         BTreeMap::from([(
             "agentsight".into(),
@@ -230,6 +230,7 @@ fn scenario(
                     policy_id: fixture.policy.policy_id.clone(),
                     policy_revision: fixture.policy.revision,
                 }],
+                None,
             )
             .unwrap();
         let accepted = repo

@@ -21,6 +21,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
+use url::Host;
 use url::Url;
 
 const PROXY_ENV_KEYS: &[&str] = &[
@@ -68,7 +69,7 @@ struct ProxyRoutePlan {
 }
 
 pub(crate) fn prepare_host_proxy_route_spec() -> io::Result<String> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = collect_utf8_environment();
     let plan = plan_proxy_routes(&env);
 
     if plan.routes.is_empty() {
@@ -197,6 +198,14 @@ fn plan_proxy_routes(env: &HashMap<String, String>) -> ProxyRoutePlan {
     }
 }
 
+// `vars()` panics on non-Unicode entries; snapshot through `vars_os()` and skip
+// unreadable ones so an unrelated inherited variable cannot abort planning.
+fn collect_utf8_environment() -> HashMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
 fn is_proxy_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     PROXY_ENV_KEYS.contains(&upper.as_str())
@@ -210,10 +219,7 @@ fn parse_loopback_proxy_endpoint(proxy_url: &str) -> Option<SocketAddr> {
     };
 
     let parsed = Url::parse(&candidate).ok()?;
-    let host = parsed.host_str()?;
-    if !is_loopback_host(host) {
-        return None;
-    }
+    let ip = loopback_ip(parsed.host()?)?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
     let port = parsed
@@ -223,20 +229,25 @@ fn parse_loopback_proxy_endpoint(proxy_url: &str) -> Option<SocketAddr> {
         return None;
     }
 
-    let ip = if host.eq_ignore_ascii_case("localhost") {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    } else {
-        host.parse::<IpAddr>().ok()?
-    };
-    if ip.is_loopback() {
-        Some(SocketAddr::new(ip, port))
-    } else {
-        None
-    }
+    Some(SocketAddr::new(ip, port))
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+/// Resolves a parsed proxy host to the loopback address the host bridge dials.
+fn loopback_ip(host: Host<&str>) -> Option<IpAddr> {
+    match host {
+        // Names stay pinned to IPv4 loopback because the in-netns bridge only
+        // listens on 127.0.0.1.
+        Host::Domain(domain) if domain.eq_ignore_ascii_case("localhost") => {
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        }
+        // Non-special schemes (socks4/4a/5/5h) keep numeric literals as
+        // opaque domain hosts, so parse them instead of dropping them. Only
+        // IP literals are considered; no name resolution is performed.
+        Host::Domain(domain) => domain.parse::<IpAddr>().ok().filter(IpAddr::is_loopback),
+        Host::Ipv4(ip) if ip.is_loopback() => Some(IpAddr::V4(ip)),
+        Host::Ipv6(ip) if ip.is_loopback() => Some(IpAddr::V6(ip)),
+        _ => None,
+    }
 }
 
 fn default_proxy_port(scheme: &str) -> u16 {
@@ -656,6 +667,7 @@ mod tests {
     use super::parse_loopback_proxy_endpoint;
     use super::parse_proxy_socket_dir_owner_pid;
     use super::plan_proxy_routes;
+    use super::prepare_host_proxy_route_spec;
     use super::rewrite_proxy_env_value;
     use pretty_assertions::assert_eq;
     use std::collections::HashMap;
@@ -691,6 +703,136 @@ mod tests {
     }
 
     #[test]
+    fn parses_ipv6_loopback_proxy_endpoint() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://[::1]:43128"),
+            Some("[::1]:43128".parse::<SocketAddr>().expect("valid socket"))
+        );
+    }
+
+    #[test]
+    fn parses_ipv6_loopback_proxy_endpoint_without_explicit_port() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5h://[::1]"),
+            Some("[::1]:1080".parse::<SocketAddr>().expect("valid socket"))
+        );
+    }
+
+    #[test]
+    fn loopback_ipv4_aliases_are_accepted() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://127.0.0.2:8080"),
+            Some(
+                "127.0.0.2:8080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://127.1:8080"),
+            Some(
+                "127.0.0.1:8080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+    }
+
+    #[test]
+    fn parses_socks_ipv4_loopback_endpoints() {
+        // Non-special URL schemes keep numeric literals as opaque domain
+        // hosts, so they must still resolve to the same loopback address.
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5h://127.0.0.1:1080"),
+            Some(
+                "127.0.0.1:1080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5://127.0.0.1"),
+            Some(
+                "127.0.0.1:1080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks4://127.0.0.1:9050"),
+            Some(
+                "127.0.0.1:9050"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks4a://127.0.0.1"),
+            Some(
+                "127.0.0.1:1080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5://user:pass@127.0.0.1:1080"),
+            Some(
+                "127.0.0.1:1080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+    }
+
+    #[test]
+    fn localhost_is_matched_case_insensitively() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://LOCALHOST:3128"),
+            Some(
+                "127.0.0.1:3128"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5h://LocalHost:1080"),
+            Some(
+                "127.0.0.1:1080"
+                    .parse::<SocketAddr>()
+                    .expect("valid socket")
+            )
+        );
+    }
+
+    #[test]
+    fn non_loopback_numeric_hosts_are_still_rejected() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5h://10.0.0.1:1080"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://192.168.1.1:3128"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("socks5h://127.0.0.1.example.com:1080"),
+            None
+        );
+    }
+
+    #[test]
+    fn non_loopback_ipv6_proxy_endpoints_are_still_rejected() {
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://[2001:db8::1]:8080"),
+            None
+        );
+        assert_eq!(
+            parse_loopback_proxy_endpoint("http://[::ffff:127.0.0.1]:8080"),
+            None
+        );
+    }
+
+    #[test]
     fn plan_proxy_routes_only_includes_valid_loopback_endpoints() {
         let mut env = HashMap::new();
         env.insert(
@@ -712,6 +854,64 @@ mod tests {
             "127.0.0.1:43128"
                 .parse::<SocketAddr>()
                 .expect("valid socket")
+        );
+    }
+
+    #[test]
+    fn plan_proxy_routes_keeps_ipv4_and_ipv6_loopback_endpoints() {
+        let mut env = HashMap::new();
+        env.insert(
+            "HTTP_PROXY".to_string(),
+            "http://127.0.0.1:3128".to_string(),
+        );
+        env.insert(
+            "ALL_PROXY".to_string(),
+            "socks5h://127.0.0.1:1080".to_string(),
+        );
+        env.insert("HTTPS_PROXY".to_string(), "http://[::1]:3128".to_string());
+
+        let plan = plan_proxy_routes(&env);
+        assert_eq!(plan.has_proxy_config, true);
+        assert_eq!(plan.routes.len(), 3);
+        assert_eq!(plan.routes[0].env_key, "ALL_PROXY");
+        assert_eq!(
+            plan.routes[0].endpoint,
+            "127.0.0.1:1080"
+                .parse::<SocketAddr>()
+                .expect("valid socket")
+        );
+        assert_eq!(plan.routes[1].env_key, "HTTPS_PROXY");
+        assert_eq!(
+            plan.routes[1].endpoint,
+            "[::1]:3128".parse::<SocketAddr>().expect("valid socket")
+        );
+        assert_eq!(plan.routes[2].env_key, "HTTP_PROXY");
+        assert_eq!(
+            plan.routes[2].endpoint,
+            "127.0.0.1:3128"
+                .parse::<SocketAddr>()
+                .expect("valid socket")
+        );
+    }
+
+    #[test]
+    fn plan_proxy_routes_includes_ipv6_loopback_endpoints() {
+        let mut env = HashMap::new();
+        env.insert("HTTPS_PROXY".to_string(), "http://[::1]:3128".to_string());
+        env.insert("ALL_PROXY".to_string(), "socks5://[::1]:1080".to_string());
+
+        let plan = plan_proxy_routes(&env);
+        assert_eq!(plan.has_proxy_config, true);
+        assert_eq!(plan.routes.len(), 2);
+        assert_eq!(plan.routes[0].env_key, "ALL_PROXY");
+        assert_eq!(
+            plan.routes[0].endpoint,
+            "[::1]:1080".parse::<SocketAddr>().expect("valid socket")
+        );
+        assert_eq!(plan.routes[1].env_key, "HTTPS_PROXY");
+        assert_eq!(
+            plan.routes[1].endpoint,
+            "[::1]:3128".parse::<SocketAddr>().expect("valid socket")
         );
     }
 
@@ -792,5 +992,46 @@ mod tests {
         assert_eq!(dead_dir.exists(), false);
         assert_eq!(alive_dir.exists(), true);
         assert_eq!(unrelated_dir.exists(), true);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn non_utf8_environment_variable_does_not_abort_route_preparation() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        // Clear proxy keys first so planning reaches the fail-closed early
+        // return instead of spawning bridge processes.
+        let saved: Vec<(OsString, OsString)> = std::env::vars_os()
+            .filter(|(key, _)| key.to_str().is_some_and(is_proxy_env_key))
+            .collect();
+        for (key, _) in &saved {
+            // SAFETY: no test in this crate reads these keys concurrently.
+            unsafe { std::env::remove_var(key) };
+        }
+
+        let poison_key = OsString::from("ANOLISA_TEST_NON_UTF8_ENV");
+        let poison_value = OsString::from_vec(vec![0xff, 0xfe, 0x80]);
+        // SAFETY: unique test-only key, restored below.
+        unsafe { std::env::set_var(&poison_key, &poison_value) };
+
+        let result = std::panic::catch_unwind(prepare_host_proxy_route_spec);
+
+        // SAFETY: restoring the test-only mutation.
+        unsafe { std::env::remove_var(&poison_key) };
+        for (key, value) in &saved {
+            unsafe { std::env::set_var(key, value) };
+        }
+
+        let error = result
+            .expect("route preparation must not panic on a non-UTF-8 environment variable")
+            .expect_err("no proxy variables remain, so planning must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            error
+                .to_string()
+                .contains("managed proxy mode requires proxy environment variables"),
+            "unexpected error: {error}"
+        );
     }
 }

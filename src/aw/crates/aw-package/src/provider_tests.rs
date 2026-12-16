@@ -27,7 +27,7 @@ impl Fixture {
             "schema_version":1,"package_id":"external.provider","version":"3.2.1",
             "os":"linux","arch":std::env::consts::ARCH,
             "files":{"bin/provider":{"sha256":digest(&file).unwrap(),"mode":493}},
-            "dependencies":[],"provider":{"protocol":"aw-provider/v1alpha1"}
+            "dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}
         });
         fs::write(
             bundle.join("package.json"),
@@ -151,7 +151,7 @@ fn previous_manifest_bundles_are_rejected_before_any_writes() {
         let manifest = json!({"format":1,"components":[{
             "format":1,"component":id,"version":"0.1.0",
             "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-            "provider_protocol":"aw-provider/v1alpha1","requires":{},
+            "provider_protocol":"aw-provider/v1alpha2","requires":{},
             "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
         }]});
         fs::remove_file(path).unwrap();
@@ -175,7 +175,7 @@ fn historical_receipts_cannot_be_queried_configured_migrated_or_removed_by_aw() 
     let manifest = json!({"format":1,"components":[{
         "format":1,"component":"aw-core","version":"0.1.0",
         "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-        "provider_protocol":"aw-provider/v1alpha1","requires":{},
+        "provider_protocol":"aw-provider/v1alpha2","requires":{},
         "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
     }]});
     fs::write(
@@ -230,6 +230,60 @@ fn unmanaged_configuration_needs_no_raw_registration_or_installed_core() {
     .unwrap();
     assert!(config.is_file());
     fixture.absent();
+}
+
+#[test]
+fn configuration_rejects_symlinked_state_spellings_before_publication() {
+    let fixture = Fixture::new();
+    let root = fixture.directory.path().canonicalize().unwrap();
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&state, &link).unwrap();
+    let config = root.join("aw.yaml");
+    for suffix in ["", "/", "///", "/.", "/missing"] {
+        let selected = PathBuf::from(format!("{}{suffix}", link.display()));
+        let error = crate::configure(&Settings {
+            prefix: &fixture.prefix,
+            config: &config,
+            state: &selected,
+            policy: Policy::None,
+            qoder: Some(std::path::Path::new("/bin/true")),
+            node: None,
+            openclaw: None,
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("symlink in installation path"));
+        assert!(!config.exists());
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+    }
+    crate::configure(&Settings {
+        prefix: &fixture.prefix,
+        config: &config,
+        state: &state,
+        policy: Policy::None,
+        qoder: Some(std::path::Path::new("/bin/true")),
+        node: None,
+        openclaw: None,
+    })
+    .unwrap();
+    assert!(config.is_file());
+}
+
+#[test]
+fn provider_plans_reject_symlinked_prefix_spellings_without_mutation() {
+    let fixture = Fixture::new();
+    fs::create_dir(&fixture.prefix).unwrap();
+    let link = fixture.directory.path().join("link");
+    std::os::unix::fs::symlink(&fixture.prefix, &link).unwrap();
+    for suffix in ["", "/", "///", "/.", "/missing"] {
+        let selected = PathBuf::from(format!("{}{suffix}", link.display()));
+        assert!(plan::install(&fixture.paths, &fixture.bundle, &selected).is_err());
+        assert!(plan::uninstall(&fixture.paths, &selected, &[]).is_err());
+        assert!(!fixture.paths.root.exists());
+        assert_eq!(fs::read_dir(&fixture.prefix).unwrap().count(), 0);
+    }
 }
 
 #[test]

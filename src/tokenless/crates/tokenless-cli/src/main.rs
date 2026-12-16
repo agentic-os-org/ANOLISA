@@ -1,7 +1,9 @@
 //! Tokenless CLI - LLM token optimization via schema and response compression.
 mod env_check;
+mod rewrite_deadline;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,18 +13,19 @@ use tokenless_ccr::{SqliteStore, StashStore};
 use tokenless_protocol::{Disposition, Request, RequestEnvelope, Response};
 use tokenless_runtime::{
     CompressOptions, CompressResult, EntryOptions, MAX_INPUT_BYTES, MIN_TOON_CHARS,
-    compress_response_with_store, compress_toon, dispatch_with_store, record_compression,
-    retrieve_recorded,
+    compress_response_with_store, compress_toon, dispatch_with_store, normalize_hash,
+    record_compression, retrieve_recorded,
 };
 use tokenless_schema::SchemaCompressor;
+use tokenless_stats::config::{parse_env_bool, parse_retention_env_override};
 use tokenless_stats::{
-    CompressionMode, DiffSort, OperationType, StatsRecord, StatsRecorder, TokenlessConfig,
-    estimate_tokens,
+    CompressionMode, DiffSort, OperationType, PruneReport, ReclaimReport, RetentionPolicy,
+    StatsRecord, StatsRecorder, TokenlessConfig, estimate_tokens,
 };
 use tokenless_stats::{
     ensure_state_dir, format_compare, format_compare_json, format_diff_report, format_list,
-    format_show, format_summary, record_report, resolve_data_dir, session_report, tool_use_report,
-    validate_database_path,
+    format_show, format_summary_window, record_report, resolve_data_dir, session_report,
+    tool_use_report, validate_database_path,
 };
 
 #[derive(Parser)]
@@ -47,6 +50,10 @@ enum Commands {
         /// Must remain under the real home or selected data directory.
         #[arg(long)]
         stash_db: Option<String>,
+        /// Set by `compress` or a POSIX Hook supervising a PreTool rewrite;
+        /// the caller must start this process in a group of its own.
+        #[arg(long = rewrite_deadline::CHILD_FLAG, hide = true)]
+        rewrite_child: bool,
     },
     /// Compress OpenAI Function Calling tool schemas
     CompressSchema {
@@ -178,6 +185,49 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Run the embedded RTK command line (see `tokenless rtk --help`)
+    ///
+    /// Commands rewritten by PreTool run RTK through this subcommand.
+    #[command(disable_help_flag = true)]
+    Rtk {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
+    },
+}
+
+/// Subcommand that hands the remaining arguments to the embedded RTK.
+const RTK_SUBCOMMAND: &str = "rtk";
+/// Program name RTK prints in usage and recovery hints.
+const RTK_PROGRAM: &str = "tokenless rtk";
+
+/// Returns the arguments to hand to RTK, without the end-of-options marker
+/// before the command name.
+///
+/// RTK v0.49.0 parses its own command line and rejects a `--` before the
+/// command: clap fails the parse, then RTK's fallback executes `--` as a
+/// program and exits 127. POSIX.1-2017 XCU Guideline 10 makes the first `--`
+/// that is not an option-argument the end-of-options delimiter, and RTK's
+/// pre-command options take no values, so consume it at this hand-off. The RTK
+/// source is upstream code fetched by packaging/build/setup-rtk.sh, so
+/// Tokenless owns this argument normalization instead of patching the vendored
+/// parser; the standalone `rtk` target keeps upstream behavior and is not
+/// shipped. Markers after the command stay untouched, so
+/// `tokenless rtk run -- <command>` still forwards `--` to `run`.
+fn rtk_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    let mut args = args.into_iter();
+    let mut forwarded = Vec::new();
+    for arg in args.by_ref() {
+        if arg == "--" {
+            break;
+        }
+        let is_option = arg.to_string_lossy().starts_with('-');
+        forwarded.push(arg);
+        if !is_option {
+            break;
+        }
+    }
+    forwarded.extend(args);
+    forwarded
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -266,7 +316,31 @@ enum StatsCommands {
         /// Disable ANSI colors even when stdout is a terminal
         #[arg(long)]
         no_color: bool,
-        /// Output machine-readable JSON with structured diff hunks
+        /// Output machine-readable JSON for the selected report
+        ///
+        /// Session overviews omit the `diff` object. Record and tool-use reports can
+        /// include hunks when source content is available.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune old statistics rows or stored text payloads
+    Prune {
+        /// Delete records older than this many days (or clear text when --trim-text is set)
+        #[arg(long, value_name = "DAYS", value_parser = parse_positive_u32)]
+        older_than: Option<u32>,
+        /// Clear old before/after text payloads while keeping numeric metrics and summaries
+        #[arg(long)]
+        trim_text: bool,
+        /// Reclaim freed database space (VACUUM + WAL checkpoint) after pruning
+        #[arg(long)]
+        compact: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reclaim freed database space and truncate the WAL file
+    Compact {
+        /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
     },
@@ -283,23 +357,28 @@ enum StatsCommands {
     Disable,
 }
 
-/// Boolean switch from the environment: `1`, `true`, or `yes` (case-insensitive)
-/// enable it; any other non-empty value disables it; unset or empty keeps
-/// `default`.
-// Empty counts as unset so that the recording toggles in `tokenless-stats`
-// and these switches follow one rule.
+/// Read a boolean environment override, treating blank values as unset.
+fn env_bool_override(name: &str) -> Option<bool> {
+    std::env::var(name).ok().as_deref().and_then(parse_env_bool)
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.is_empty())
-        .map_or(default, |value| {
-            value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-        })
+    env_bool_override(name).unwrap_or(default)
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
     let parsed = value
         .parse::<usize>()
+        .map_err(|_| format!("invalid positive integer: {value}"))?;
+    if parsed == 0 {
+        return Err("value must be greater than zero".to_string());
+    }
+    Ok(parsed)
+}
+
+fn parse_positive_u32(value: &str) -> Result<u32, String> {
+    let parsed = value
+        .parse::<u32>()
         .map_err(|_| format!("invalid positive integer: {value}"))?;
     if parsed == 0 {
         return Err("value must be greater than zero".to_string());
@@ -418,15 +497,19 @@ impl DatabasePathResolver {
 /// is validated against the user's home and selected data directory;
 /// otherwise `TOKENLESS_DATA_DIR` and then the default data directory are
 /// used.
-fn get_db_path_with(paths: &DatabasePathResolver) -> Result<PathBuf, String> {
+fn get_db_path_with(
+    paths: &DatabasePathResolver,
+    warn_on_rejected_override: bool,
+) -> Result<PathBuf, String> {
     let home = paths.home();
     let data_dir = paths.data_dir();
     if let Some(env_path) = state_path_override("TOKENLESS_STATS_DB", "DSH_TOKENLESS_STATS_DB") {
         match validate_db_path(Path::new(&env_path), home, data_dir.ok()) {
             Ok(path) => return Ok(path),
-            Err(reason) => warn_soft(&format!(
+            Err(reason) if warn_on_rejected_override => warn_soft(&format!(
                 "[tokenless] ignoring TOKENLESS_STATS_DB: {reason}"
             )),
+            Err(_) => {}
         }
     }
     let data_dir = data_dir.map_err(str::to_string)?;
@@ -455,18 +538,40 @@ fn ensure_db_dir(db_path: &Path) -> Result<(), (String, i32)> {
 }
 
 fn open_recorder() -> Result<StatsRecorder, (String, i32)> {
-    open_recorder_with(&DatabasePathResolver::default())
+    open_recorder_with(&DatabasePathResolver::default(), true)
 }
 
-fn open_recorder_with(paths: &DatabasePathResolver) -> Result<StatsRecorder, (String, i32)> {
-    let db_path = get_db_path_with(paths)
+fn open_recorder_with(
+    paths: &DatabasePathResolver,
+    warn_on_rejected_override: bool,
+) -> Result<StatsRecorder, (String, i32)> {
+    let db_path = get_db_path_with(paths, warn_on_rejected_override)
         .map_err(|error| (format!("Stats database unavailable: {error}"), 1))?;
     ensure_db_dir(&db_path)?;
     StatsRecorder::new(db_path).map_err(|e| (format!("Failed to open database: {e}"), 1))
 }
 
+fn open_recorder_with_retention(
+    paths: &DatabasePathResolver,
+    warn_on_rejected_override: bool,
+    retention: RetentionPolicy,
+) -> Result<StatsRecorder, (String, i32)> {
+    let db_path = get_db_path_with(paths, warn_on_rejected_override)
+        .map_err(|error| (format!("Stats database unavailable: {error}"), 1))?;
+    ensure_db_dir(&db_path)?;
+    StatsRecorder::with_retention(db_path, retention)
+        .map_err(|e| (format!("Failed to open database: {e}"), 1))
+}
+
 fn try_open_recorder(paths: &DatabasePathResolver) -> Option<StatsRecorder> {
-    match open_recorder_with(paths) {
+    try_open_recorder_with_retention(paths, RetentionPolicy::default())
+}
+
+fn try_open_recorder_with_retention(
+    paths: &DatabasePathResolver,
+    retention: RetentionPolicy,
+) -> Option<StatsRecorder> {
+    match open_recorder_with_retention(paths, true, retention) {
         Ok(recorder) => Some(recorder),
         Err((message, _)) => {
             warn_soft(&format!(
@@ -605,9 +710,21 @@ fn get_stash_db_path_with(
     validate_db_path(&path, home, Some(data_dir))
 }
 
-/// Open a stash store, returning the specific failure cause. Used by
-/// user-initiated paths (`retrieve`) where a generic "unavailable" message
-/// would hide the real reason (invalid data dir, path rejected, corrupt DB, …).
+/// Open an existing stash for retrieval without creating state.
+fn open_stash_reader(
+    paths: &DatabasePathResolver,
+    override_path: Option<&str>,
+) -> Result<Arc<dyn StashStore>, String> {
+    let path = get_stash_db_path_with(paths, override_path)?;
+    if matches!(path.try_exists(), Ok(false)) {
+        return Err(format!("stash database not found at {}", path.display()));
+    }
+    SqliteStore::open_read_only(&path)
+        .map(|store| Arc::new(store) as Arc<dyn StashStore>)
+        .map_err(|e| format!("cannot open stash db at {}: {e}", path.display()))
+}
+
+#[cfg(test)]
 fn open_stash_store_or_err(override_path: Option<&str>) -> Result<Arc<dyn StashStore>, String> {
     open_stash_store_or_err_with(&DatabasePathResolver::default(), override_path)
 }
@@ -623,9 +740,8 @@ fn open_stash_store_or_err_with(
         .map(|s| Arc::new(s) as Arc<dyn StashStore>)
 }
 
-/// Open a stash store, failing open to `None` on any error. Compression
-/// proceeds without stash (lossy truncation) when no valid data directory is
-/// available, the parent cannot be created, or the database cannot be opened.
+/// Open the stash store or warn and return `None` so the caller can
+/// fall back to lossless output.
 fn open_stash_store_with(
     paths: &DatabasePathResolver,
     override_path: Option<&str>,
@@ -646,17 +762,49 @@ fn run() -> Result<(), (String, i32)> {
 
 fn run_command(command: Commands) -> Result<(), (String, i32)> {
     match command {
-        Commands::Compress { file, stash_db } => {
+        Commands::Compress {
+            file,
+            stash_db,
+            rewrite_child,
+        } => {
             let input = read_input(&file).map_err(|e| (e, 2))?;
             // Undecodable or version-mismatched requests carry no content to
             // echo, so no fail-open response can be built: exit 2.
             let request = RequestEnvelope::from_json(&input).map_err(|e| (e.to_string(), 2))?;
+            let pre_tool = matches!(request.request, Request::PreTool(_));
+            let start_deadline = || {
+                rewrite_deadline::start()
+                    .map_err(|error| (format!("cannot bound the RTK rewrite: {error}"), 1))
+            };
+            #[cfg(unix)]
+            if !rewrite_child && pre_tool {
+                // The child reports its own errors; its status becomes this one's.
+                match rewrite_deadline::run_in_child(&input).map_err(|error| (error, 1))? {
+                    0 => return Ok(()),
+                    code => process::exit(code),
+                }
+            }
+            // A Windows job holds only this process and what it starts, never
+            // the caller's other processes, so the rewrite stays in this process.
+            #[cfg(not(unix))]
+            let _ = rewrite_child;
+            // Here a Unix PreTool runs in the rewrite child, which leads a group
+            // that the caller's cleanup never reaches. Its deadline therefore
+            // covers all it does: started before the configuration and stores
+            // are opened, and declared first so that it drops after they close.
+            // A response that the timeout cuts short is never relayed, as
+            // `compress` relays only a child that exits 0.
+            let _child_deadline = (cfg!(unix) && pre_tool).then(start_deadline).transpose()?;
 
             // PostTool dry-runs still open the configured store to verify that
             // recovery is available. The pipeline substitutes an in-memory
             // store for candidate generation, so the persistent store receives
             // no Stash entries while the original result is emitted.
-            let config = TokenlessConfig::load();
+            let config = match &request.request {
+                Request::PreTool(_) => TokenlessConfig::load_with_policy(),
+                Request::PostTool(_) => TokenlessConfig::load_for_post_tool(),
+                Request::BeforeModel(_) | Request::Retrieve(_) => TokenlessConfig::load(),
+            };
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
             let needs_stash = match &request.request {
@@ -667,7 +815,13 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                             tokenless_protocol::RecoveryMethod::Tool { .. }
                         )
                 }
-                Request::PostTool(value) => value.capabilities.recovery.is_available(),
+                Request::PostTool(value) => {
+                    value.capabilities.recovery.is_available()
+                        && !tokenless_runtime::post_tool_command_is_excluded(
+                            value,
+                            &config.exclude_commands,
+                        )
+                }
                 Request::Retrieve(_) => true,
                 Request::PreTool(_) => false,
             };
@@ -676,14 +830,27 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 .transpose()
                 .map_err(|error| (error, 1))?;
             let recorder = if config.is_stats_enabled() {
-                try_open_recorder(&database_paths)
+                try_open_recorder_with_retention(&database_paths, config.retention_policy())
             } else {
                 None
             };
-            let rtk_path = matches!(&request.request, Request::PreTool(_))
-                .then(env_check::resolve_rtk_path)
-                .flatten()
-                .map(PathBuf::from);
+            // The rewritten command runs later from the agent's working directory,
+            // so it names this executable by absolute path.
+            let rtk_launcher = match &request.request {
+                Request::PreTool(_) => Some(
+                    std::env::current_exe()
+                        .and_then(std::path::absolute)
+                        .map_err(|error| {
+                            (
+                                format!(
+                                    "cannot locate the tokenless executable for RTK commands: {error}"
+                                ),
+                                1,
+                            )
+                        })?,
+                ),
+                _ => None,
+            };
             let rtk_data_dir = match &request.request {
                 Request::PreTool(_) => Some(
                     database_paths
@@ -706,6 +873,11 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 }
                 _ => None,
             };
+            // In this process the deadline covers only the rewrite, so a
+            // response being written is never cut short. A caller that ends
+            // this process when anything else stalls also ends what RTK
+            // started, as the job ends with this process.
+            let deadline = (!cfg!(unix) && pre_tool).then(start_deadline).transpose()?;
             let outcome = dispatch_with_store(
                 &request,
                 &EntryOptions {
@@ -714,16 +886,23 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         "TOKENLESS_SEARCH_PATH_SHARING_ENABLED",
                         true,
                     ),
-                    diff_compression_enabled: env_flag("TOKENLESS_DIFF_COMPRESSION_ENABLED", false),
+                    diff_compression_enabled: env_flag("TOKENLESS_DIFF_COMPRESSION_ENABLED", true),
+                    vcs_status_enabled: env_flag("TOKENLESS_VCS_STATUS_ENABLED", true),
+                    vcs_log_enabled: env_flag("TOKENLESS_VCS_LOG_ENABLED", true),
                     html_extraction_enabled: env_flag("TOKENLESS_HTML_EXTRACTION_ENABLED", true),
+                    browser_snapshot_enabled: env_flag("TOKENLESS_BROWSER_SNAPSHOT_ENABLED", true),
+                    mixed_content_enabled: env_flag("TOKENLESS_MIXED_CONTENT_ENABLED", false),
                     stash_enabled: true,
-                    rtk_path,
+                    rtk_launcher,
                     rtk_data_dir,
+                    rtk_rollout: config.rtk_rollout.clone(),
+                    exclude_commands: config.exclude_commands.clone(),
                 },
                 stash.as_ref(),
                 recorder.as_ref(),
-            )
-            .map_err(|error| (error.to_string(), 1))?;
+            );
+            drop(deadline);
+            let outcome = outcome.map_err(|error| (error.to_string(), 1))?;
             if let Response::PostTool(response) = &outcome.response.response
                 && response.disposition == Disposition::NoSavings
             {
@@ -761,26 +940,35 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let config = TokenlessConfig::load();
             let database_paths = DatabasePathResolver::default();
             let compression_on = config.is_compression_enabled();
-            let stash = if no_stash || !compression_on {
-                None
-            } else {
-                open_stash_store_with(&database_paths, stash_db.as_deref())
-            };
+            let expect_stash = compression_on && !no_stash;
+            let stash = expect_stash
+                .then(|| open_stash_store_with(&database_paths, stash_db.as_deref()))
+                .flatten();
             let mut compressor = SchemaCompressor::new();
             if let Some(ref store) = stash {
                 compressor = compressor.with_stash_store(store.clone());
             }
 
-            let after_compact = if batch || value.is_array() {
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| ("Expected a JSON array for --batch mode".to_string(), 1))?;
-                let results: Vec<serde_json::Value> =
-                    arr.iter().map(|item| compressor.compress(item)).collect();
-                serde_json::to_string(&results).unwrap_or_default()
+            if batch && !value.is_array() {
+                return Err(("Expected a JSON array for --batch mode".to_string(), 1));
+            }
+            let after_compact = if expect_stash && stash.is_none() {
+                compact_schema_json(&input)
             } else {
-                let result = compressor.compress(&value);
-                serde_json::to_string(&result).unwrap_or_default()
+                let result = match &value {
+                    serde_json::Value::Array(items) => serde_json::Value::Array(
+                        items.iter().map(|item| compressor.compress(item)).collect(),
+                    ),
+                    _ => compressor.compress(&value),
+                };
+                if expect_stash && compressor.stash_errors() > 0 {
+                    // The batch leaves stdout together. Discard every tentative
+                    // schema and remove the stash keys this invocation owns.
+                    compressor.rollback_stash_writes();
+                    compact_schema_json(&input)
+                } else {
+                    serde_json::to_string(&result).unwrap_or_default()
+                }
             };
 
             let before_tokens = estimate_tokens(&input);
@@ -803,7 +991,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             let stash_size = stash.as_ref().map(|s| s.len());
             if matches!(stash_errors, Some(e) if e > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     stash_errors.expect("checked Some above")
                 ));
             }
@@ -877,10 +1065,7 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     array_tail_preserve,
                     max_depth,
                     stash_enabled: !no_stash,
-                    // Preserve the existing CLI contract: stash failure is
-                    // visible but does not block lossy compression. Embedded
-                    // frontends can require reversible output instead.
-                    require_reversible: false,
+                    require_reversible: !no_stash,
                 },
                 compression_on,
                 stash.as_ref(),
@@ -900,11 +1085,11 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             // Surface persistent stash backend failures (disk full, locked DB,
             // I/O, rollback delete) so they aren't invisible. `stash_errors`
             // counts both compress-time stash writes and no-savings rollback
-            // deletes; a non-zero count means the stash path is broken and
-            // retrievals will miss.
+            // deletes. Keep the diagnostic when reversibility rejects the
+            // truncated candidate.
             if matches!(result.stash_errors, Some(errors) if errors > 0) {
                 warn_soft(&format!(
-                    "[tokenless] stash: {} stash operation(s) failed; truncated entries are not retrievable (check stash db health)",
+                    "[tokenless] stash: {} stash operation(s) failed (check stash db health)",
                     result.stash_errors.expect("checked Some above")
                 ));
             }
@@ -948,18 +1133,18 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
             );
         }
         Commands::Retrieve { hash, stash_db } => {
-            let store = match open_stash_store_or_err(stash_db.as_deref()) {
-                Ok(s) => s,
-                Err(e) => {
-                    return Err((format!("stash unavailable: {e}"), 1));
-                }
-            };
-            // Retrieve events are attribution, never a gate: a recorder that
-            // fails to open degrades to unrecorded retrieval.
-            let recorder = if TokenlessConfig::load().is_stats_enabled() {
-                try_open_recorder(&DatabasePathResolver::default())
-            } else {
+            let hash = normalize_hash(&hash).map_err(|error| (error.to_string(), 1))?;
+            let paths = DatabasePathResolver::default();
+            let store = open_stash_reader(&paths, stash_db.as_deref())
+                .map_err(|error| (format!("stash unavailable: {error}"), 1))?;
+            // Keep interactive diagnostics without adding stats setup warnings
+            // to the output of a model's recovery tool.
+            let recorder = if !TokenlessConfig::load().is_stats_enabled() {
                 None
+            } else if io::stderr().is_terminal() {
+                try_open_recorder(&paths)
+            } else {
+                open_recorder_with(&paths, false).ok()
             };
             let payload = retrieve_recorded(store.as_ref(), &hash, recorder.as_ref(), "cli")
                 .map_err(|error| (error.to_string(), 1))?;
@@ -1015,24 +1200,19 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         }
                         return Ok(());
                     }
-                    let records = recorder
-                        .all_records(limit)
+                    let window = recorder
+                        .summary_window(limit)
                         .map_err(|e| (format!("Failed to query records: {e}"), 1))?;
-                    let retrieve = recorder
-                        .retrieve_totals()
+                    window
+                        .retrieve_totals
+                        .as_ref()
                         .map_err(|e| (format!("Failed to query retrieve events: {e}"), 1))?;
                     if json {
-                        write_stdout(&tokenless_stats::format_summary_json(
-                            &records,
-                            None,
-                            Some(&retrieve),
-                        ))?;
+                        write_stdout(&tokenless_stats::format_summary_window_json(&window))?;
                     } else {
-                        write_stdout(&format_summary(
-                            &records,
+                        write_stdout(&format_summary_window(
+                            &window,
                             Some("Tokenless Statistics Summary"),
-                            None,
-                            Some(&retrieve),
                         ))?;
                     }
                 }
@@ -1110,12 +1290,80 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                         write_stdout(&format_diff_report(&report, color))?;
                     }
                 }
+                StatsCommands::Prune {
+                    older_than,
+                    trim_text,
+                    compact,
+                    json,
+                } => {
+                    enum PruneAction {
+                        Rows(u32),
+                        TrimText(u32),
+                        Policy(RetentionPolicy),
+                    }
+                    let action = match (older_than, trim_text) {
+                        (Some(days), false) => PruneAction::Rows(days),
+                        (Some(days), true) => PruneAction::TrimText(days),
+                        (None, false) => {
+                            let policy = TokenlessConfig::load().retention_policy();
+                            if !policy.is_enabled() {
+                                return Err((
+                                    "Specify --older-than <DAYS>, or configure stats_retention_days / stats_text_retention_days."
+                                        .to_string(),
+                                    2,
+                                ));
+                            }
+                            PruneAction::Policy(policy)
+                        }
+                        (None, true) => {
+                            let Some(days) = TokenlessConfig::load().stats_text_retention_days()
+                            else {
+                                return Err((
+                                    "Specify --older-than <DAYS> with --trim-text, or configure stats_text_retention_days."
+                                        .to_string(),
+                                    2,
+                                ));
+                            };
+                            PruneAction::TrimText(days)
+                        }
+                    };
+                    let recorder = open_recorder()?;
+                    let report = match action {
+                        PruneAction::Rows(days) => recorder.prune_older_than(days),
+                        PruneAction::TrimText(days) => recorder.trim_text_older_than(days),
+                        PruneAction::Policy(policy) => recorder.apply_retention(policy),
+                    }
+                    .map_err(|e| (format!("Failed to prune statistics: {e}"), 1))?;
+                    let reclaim = compact
+                        .then(|| {
+                            recorder.compact().map_err(|e| {
+                                (format!("Failed to compact statistics database: {e}"), 1)
+                            })
+                        })
+                        .transpose()?;
+                    write_prune_output(&report, reclaim.as_ref(), json)?;
+                }
+                StatsCommands::Compact { json } => {
+                    let recorder = open_recorder()?;
+                    let reclaim = recorder
+                        .compact()
+                        .map_err(|e| (format!("Failed to compact statistics database: {e}"), 1))?;
+                    write_compact_output(&reclaim, json)?;
+                }
                 StatsCommands::Clear { yes } => {
                     let recorder = open_recorder()?;
                     if !yes {
                         // The prompt gates the destructive clear below, so an
                         // undelivered one fails here instead of waiting on stdin.
                         write_prompt_raw("Are you sure you want to clear all statistics? [y/N] ")?;
+                        // A successful write can still have gone to a sink such as /dev/null.
+                        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                            return Err((
+                                "Interactive confirmation requires terminal stdin and stdout; use --yes for automation."
+                                    .to_string(),
+                                1,
+                            ));
+                        }
                         let mut input = String::new();
                         if io::stdin().read_line(&mut input).unwrap_or(0) == 0 {
                             write_stdout("Cancelled.")?;
@@ -1132,27 +1380,25 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     write_stdout("Statistics cleared.")?;
                 }
                 StatsCommands::Status => {
-                    let stats_env_set = std::env::var("TOKENLESS_STATS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
-                    let sls_env_set = std::env::var("TOKENLESS_SLS_ENABLED")
-                        .ok()
-                        .filter(|v| !v.is_empty());
+                    let stats_env_set = env_bool_override("TOKENLESS_STATS_ENABLED");
+                    let sls_env_set = env_bool_override("TOKENLESS_SLS_ENABLED");
+                    let retention_env_raw = std::env::var("TOKENLESS_STATS_RETENTION_DAYS").ok();
+                    let text_retention_env_raw =
+                        std::env::var("TOKENLESS_STATS_TEXT_RETENTION_DAYS").ok();
+                    let retention_env_set =
+                        parse_retention_env_override(retention_env_raw.as_deref());
+                    let text_retention_env_set =
+                        parse_retention_env_override(text_retention_env_raw.as_deref());
                     let config = TokenlessConfig::load();
-                    let file_exists = TokenlessConfig::config_file_exists();
+                    let file_keys = TokenlessConfig::file_status_keys_present();
 
                     let stats_state = if config.is_stats_enabled() {
                         "ENABLED"
                     } else {
                         "DISABLED"
                     };
-                    let stats_source = if stats_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let stats_source =
+                        config_source(stats_env_set.is_some(), file_keys.has_stats_enabled);
                     write_stdout(&format!(
                         "Stats recording: {stats_state} (via {stats_source})"
                     ))?;
@@ -1162,14 +1408,29 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                     } else {
                         "DISABLED"
                     };
-                    let sls_source = if sls_env_set.is_some() {
-                        "env override"
-                    } else if file_exists {
-                        "config file"
-                    } else {
-                        "default"
-                    };
+                    let sls_source =
+                        config_source(sls_env_set.is_some(), file_keys.has_sls_enabled);
                     write_stdout(&format!("SLS recording:   {sls_state} (via {sls_source})"))?;
+
+                    let stats_retention_state =
+                        format_retention_days(config.stats_retention_days());
+                    let stats_retention_source = config_source(
+                        retention_env_set.is_some(),
+                        file_keys.has_stats_retention_days,
+                    );
+                    write_stdout(&format!(
+                        "Stats retention: {stats_retention_state} (via {stats_retention_source})"
+                    ))?;
+
+                    let text_retention_state =
+                        format_retention_days(config.stats_text_retention_days());
+                    let text_retention_source = config_source(
+                        text_retention_env_set.is_some(),
+                        file_keys.has_stats_text_retention_days,
+                    );
+                    write_stdout(&format!(
+                        "Text retention:  {text_retention_state} (via {text_retention_source})"
+                    ))?;
                 }
                 StatsCommands::Enable => {
                     persist_stats_enabled(true)?;
@@ -1287,9 +1548,37 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
         } => {
             env_check::run(tool.as_deref(), all, fix, checklist, json)?;
         }
+        // Defensive: main() hands `rtk` to RTK before the Tokenless parser
+        // sees it, so this arm normally does not run.
+        Commands::Rtk { args } => process::exit(run_rtk_subcommand(args)),
     }
 
     Ok(())
+}
+
+/// Strip formatting whitespace from an already validated schema without
+/// reserializing its strings or rounding number literals.
+fn compact_schema_json(input: &str) -> String {
+    let mut compact = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in input.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+        } else if matches!(character, ' ' | '\t' | '\r' | '\n') {
+            continue;
+        }
+        compact.push(character);
+    }
+    compact
 }
 
 /// Text recorded as the statistics "after" side for one compression result.
@@ -1391,6 +1680,91 @@ fn stats_persist_snapshot(file_config: TokenlessConfig, enabled: bool) -> Tokenl
     config
 }
 
+fn format_retention_days(days: Option<u32>) -> String {
+    match days {
+        Some(1) => "1 day".to_string(),
+        Some(n) => format!("{n} days"),
+        None => "unlimited".to_string(),
+    }
+}
+
+fn config_source(in_env: bool, in_file: bool) -> &'static str {
+    if in_env {
+        "env override"
+    } else if in_file {
+        "config file"
+    } else {
+        "default"
+    }
+}
+
+fn format_reclaim_line(reclaim: &ReclaimReport) -> String {
+    if reclaim.vacuum_completed {
+        format!(
+            "Compacted statistics database: {} -> {} bytes.",
+            reclaim.bytes_before, reclaim.bytes_after
+        )
+    } else {
+        format!(
+            "Compaction deferred (database busy): {} -> {} bytes.",
+            reclaim.bytes_before, reclaim.bytes_after
+        )
+    }
+}
+
+fn write_prune_output(
+    report: &PruneReport,
+    reclaim: Option<&ReclaimReport>,
+    json: bool,
+) -> Result<(), (String, i32)> {
+    if json {
+        let mut payload = serde_json::json!({
+            "schema_version": "1.0",
+            "stats_rows_deleted": report.stats_rows_deleted,
+            "text_rows_trimmed": report.text_rows_trimmed,
+            "artifacts_deleted": report.artifacts_deleted,
+            "retrieve_events_deleted": report.retrieve_events_deleted,
+            "compacted": reclaim.is_some_and(|r| r.vacuum_completed),
+        });
+        if let Some(reclaim) = reclaim
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "reclaim".to_string(),
+                serde_json::to_value(reclaim).unwrap_or_default(),
+            );
+        }
+        let formatted = serde_json::to_string_pretty(&payload)
+            .map_err(|e| (format!("Failed to serialize prune report: {e}"), 1))?;
+        return write_stdout(&formatted);
+    }
+    let mut lines = vec![format!(
+        "Pruned statistics: {} row(s) deleted, {} row(s) text-trimmed, {} orphaned artifact(s) deleted, {} retrieve event(s) deleted.",
+        report.stats_rows_deleted,
+        report.text_rows_trimmed,
+        report.artifacts_deleted,
+        report.retrieve_events_deleted
+    )];
+    if let Some(reclaim) = reclaim {
+        lines.push(format_reclaim_line(reclaim));
+    }
+    write_stdout(&lines.join("\n"))
+}
+
+fn write_compact_output(reclaim: &ReclaimReport, json: bool) -> Result<(), (String, i32)> {
+    if json {
+        let mut payload = serde_json::to_value(reclaim)
+            .map_err(|e| (format!("Failed to serialize compact report: {e}"), 1))?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("schema_version".to_string(), serde_json::json!("1.0"));
+        }
+        let formatted = serde_json::to_string_pretty(&payload)
+            .map_err(|e| (format!("Failed to serialize compact report: {e}"), 1))?;
+        return write_stdout(&formatted);
+    }
+    write_stdout(&format_reclaim_line(reclaim))
+}
+
 /// Record compression stats — best-effort so compression output
 /// is never blocked by database errors.
 ///
@@ -1457,7 +1831,8 @@ fn record_compression_stats(
     // redirected logs) must not turn a fail-soft stats miss into a
     // failed compression command.
     if config.is_stats_enabled()
-        && let Some(recorder) = try_open_recorder(database_paths)
+        && let Some(recorder) =
+            try_open_recorder_with_retention(database_paths, config.retention_policy())
         && let Err(e) = recorder.record(&record)
     {
         warn_soft(&format!(
@@ -1487,7 +1862,54 @@ fn report_fatal(message: &str) {
     let _ = stderr.flush();
 }
 
+struct PostRtkRetentionContext {
+    db_path: PathBuf,
+    policy: RetentionPolicy,
+    before_snapshot: tokenless_stats::RetentionSnapshot,
+}
+
+fn prepare_post_rtk_retention() -> Option<PostRtkRetentionContext> {
+    let config = TokenlessConfig::load();
+    if !config.is_stats_enabled() {
+        return None;
+    }
+    let policy = config.retention_policy();
+    if !policy.is_enabled() {
+        return None;
+    }
+    let resolver = DatabasePathResolver::default();
+    let db_path = get_db_path_with(&resolver, false).ok()?;
+    let before_snapshot = StatsRecorder::read_retention_snapshot(&db_path).ok()?;
+    Some(PostRtkRetentionContext {
+        db_path,
+        policy,
+        before_snapshot,
+    })
+}
+
+fn run_rtk_subcommand(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let retention_ctx = prepare_post_rtk_retention();
+    let status = rtk::run(RTK_PROGRAM, rtk_args(args));
+    if let Some(ctx) = retention_ctx {
+        let _ = StatsRecorder::maybe_run_periodic_retention(
+            &ctx.db_path,
+            ctx.policy,
+            ctx.before_snapshot,
+            i64::from(std::process::id()),
+        );
+    }
+    status
+}
+
 fn main() {
+    // RTK parses its own arguments, including help flags, so they bypass the
+    // Tokenless parser. The end-of-options marker before the command is
+    // consumed first: RTK would run it as a program instead of treating it as
+    // a delimiter.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == RTK_SUBCOMMAND) {
+        process::exit(run_rtk_subcommand(args));
+    }
     if let Err((msg, code)) = run() {
         report_fatal(&msg);
         process::exit(code);
@@ -1495,7 +1917,4 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("tests/main_tests.rs");
-}
+mod tests;

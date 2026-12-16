@@ -8,7 +8,7 @@ use super::*;
 use crate::compaction::projection::source_digest;
 use crate::config::CoreConfig;
 use crate::provider::mock::MockProvider;
-use crate::provider::Message;
+use crate::provider::{Message, ToolCallFunction, ToolCallInfo};
 
 /// Runtime prefix used by every scenario; small enough to leave the window to
 /// the transcript.
@@ -27,7 +27,7 @@ fn config(preserve_recent_runs: usize) -> CoreConfig {
 fn budget_for(config: &CoreConfig) -> ContextBudget {
     let policy = &config.session.compaction;
     let capability =
-        ModelCapability::resolve(policy, config.agent.session_token_limit, "mock-model");
+        ModelCapability::resolve(policy, config.agent.session_token_limit, "mock-model", None);
     ContextBudget::compute(capability, PREFIX_TOKENS, policy)
 }
 
@@ -57,6 +57,133 @@ fn active_run(label: &str, tokens: u64) -> Vec<Message> {
 fn summarizer() -> MockProvider {
     // `repeat_text` never exhausts, so one provider can serve every rung.
     MockProvider::repeat_text("## Objective and constraints\n- keep diagnosing")
+}
+
+#[tokio::test]
+async fn task_result_trim_reprices_before_emergency_check() {
+    use crate::provider::{ToolCallFunction, ToolCallInfo};
+
+    let config = config(1);
+    let budget = budget_for(&config);
+    let mut runtime = CompactionRuntime::default();
+    runtime.enable_task_results();
+    let mut messages = vec![Message::user("diagnose")];
+    for id in ["first", "second"] {
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(vec![ToolCallInfo {
+            id: id.to_owned(),
+            call_type: "function".to_owned(),
+            function: ToolCallFunction {
+                name: "lookup".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        }]);
+        messages.push(assistant);
+        runtime.record_task_result(messages.len(), "lookup", &serde_json::json!({}));
+        messages.push(Message::tool_result(id, &sized_text(id, 4000), false));
+    }
+    runtime.note_provider_usage(PREFIX_TOKENS + budget.emergency_tokens + 1000);
+    assert!(budget.over_emergency(runtime.effective_history_tokens(&messages, PREFIX_TOKENS)));
+    let mut writer = Vec::new();
+    run_context_preflight(
+        &mut runtime,
+        &messages,
+        &summarizer(),
+        "mock-model",
+        &config,
+        PREFIX_TOKENS,
+        &mut writer,
+    )
+    .await
+    .expect("the trimmed request fits");
+    let projected = runtime.effective_messages(&messages);
+    assert!(projected[2].content.as_text().contains("read_tool_result"));
+    assert_eq!(
+        projected[4].content.as_text(),
+        messages[4].content.as_text()
+    );
+    assert_eq!(
+        runtime.effective_history_tokens(&messages, PREFIX_TOKENS),
+        estimate_messages_tokens(&projected),
+    );
+    assert!(writer.is_empty(), "an emergency summary was not needed");
+}
+
+struct AccessFailureProvider {
+    failure: crate::provider::ProviderFailure,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl ContentGenerator for AccessFailureProvider {
+    async fn generate(
+        &self,
+        _messages: &[Message],
+        _tools: &[crate::provider::ToolDeclaration],
+        _config: &crate::provider::GenerateConfig,
+    ) -> Result<crate::provider::GenerateStream, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::pin(futures::stream::iter(vec![
+            crate::provider::GenerateEvent::ProviderFailure(self.failure.clone()),
+        ])))
+    }
+
+    fn cancel(&self) {}
+}
+
+#[tokio::test]
+async fn access_failure_stops_preflight_without_recovery_or_projection_change() {
+    use crate::provider::{DispatchState, ProviderFailure, ProviderFailureKind};
+
+    let mut messages = complete_run("previously summarized", 5_000);
+    messages.extend(complete_run("large completed run", 31_000));
+    messages.extend(active_run("current question", 400));
+    let state = crate::compaction::CompactionState {
+        revision: 3,
+        compacted_through: 2,
+        summary: "prior context".to_string(),
+        model: "mock-model".to_string(),
+        prompt_version: super::super::projection::COMPACTION_PROMPT_VERSION,
+        source_digest: source_digest(&messages[..2]),
+        tokens_before: None,
+        tokens_after: None,
+        created_at_ms: 0,
+    };
+    let transcript = serde_json::to_value(&messages).unwrap();
+    for (code, kind) in [
+        (
+            "Sysom.ServiceNotActivated",
+            ProviderFailureKind::ActivationRequired,
+        ),
+        (
+            "Sysom.CreditsExhausted",
+            ProviderFailureKind::QuotaExhausted,
+        ),
+    ] {
+        let provider = AccessFailureProvider {
+            failure: ProviderFailure {
+                code: code.to_string(),
+                kind,
+                dispatch: DispatchState::NotDispatched,
+                request_id: Some("summary-request".to_string()),
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let result =
+            preflight_resuming(&messages, &config(2), &provider, Some(state.clone())).await;
+        assert_eq!(result.error(), format!("provider_access:{code}"));
+        assert_eq!(result.runtime.state(), Some(&state));
+        assert_eq!(result.runtime.revision(), state.revision);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), transcript);
+        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            result.status_codes(),
+            vec![
+                "compaction_emergency_started",
+                &format!("compaction_emergency_failed:{code}")
+            ]
+        );
+    }
 }
 
 struct Preflight {
@@ -659,4 +786,43 @@ async fn disabled_compaction_skips_the_guard_entirely() {
         .as_ref()
         .expect("a disabled policy must not block the request");
     assert!(preflight.statuses.is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_earlier_run_does_not_block_the_last_rung() {
+    let call = ToolCallInfo {
+        id: "call-0".to_string(),
+        call_type: "function".to_string(),
+        function: ToolCallFunction {
+            name: "shell".to_string(),
+            arguments: "{}".to_string(),
+        },
+    };
+    let mut messages = vec![
+        Message::user("interrupted"),
+        Message::assistant_with_tool_calls("", vec![call]),
+        Message::tool_result("call-0", "partial", false),
+    ];
+    messages.extend(complete_run("only", 33_000));
+    let config = config(2);
+    let budget = budget_for(&config);
+    assert!(
+        budget.over_emergency(crate::compaction::budget::estimate_messages_tokens(
+            &messages
+        ))
+    );
+
+    let preflight = preflight(&messages, &config, &summarizer()).await;
+    preflight
+        .result
+        .as_ref()
+        .expect("last rung must summarize past an interrupted earlier run");
+    let state = preflight.runtime.state().expect("projection");
+    assert_eq!(state.compacted_through, messages.len());
+    assert!(
+        state.revision >= 1 && state.revision <= 2,
+        "unexpected revision {}",
+        state.revision
+    );
+    assert_projection_is_consistent(&preflight.runtime, &messages, state.revision);
 }

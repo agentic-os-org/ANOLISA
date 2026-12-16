@@ -2,7 +2,6 @@
 %global debug_package %{nil}
 # Distribution defaults remain compatible; independent builders may override
 # these role directories using the component-owned packaging layout.
-%{!?_libexecdir_tokenless:%global _libexecdir_tokenless %{_libexecdir}/anolisa/tokenless}
 %{!?_adapterdir_tokenless:%global _adapterdir_tokenless %{_datadir}/anolisa/adapters/tokenless}
 %{!?_extensiondir_tokenless:%global _extensiondir_tokenless %{_datadir}/anolisa/extensions/tokenless}
 
@@ -18,7 +17,7 @@ URL:            https://github.com/alibaba/anolisa
 Source0:        %{name}-%{version}.tar.gz
 
 # Build dependencies
-# Tokenless and the separately built RTK require Rust 1.91.
+# Tokenless and its embedded RTK library require Rust 1.91.
 # Vendored RTK source is included in the tarball.
 # Workspace deps (including the toon-format library) come from crates.io, so
 # RPM build environments must configure a crates.io mirror (e.g. sparse+https://mirrors.aliyun.com/crates.io-index/).
@@ -58,8 +57,8 @@ Core Features:
 
 The package includes:
 - tokenless: CLI tool for schema/response compression and TOON encoding
-  (TOON is linked in via the crates.io toon-format library)
-- rtk: High-performance CLI proxy for command rewriting (vendored source, Apache-2.0, excluded from workspace)
+  (TOON is linked in via the crates.io toon-format library), with the
+  vendored RTK command proxy (Apache-2.0) linked in as `tokenless rtk`
 
 Note: OpenClaw plugin is available under /usr/share/anolisa/adapters/tokenless/openclaw/.
 Native DeepSeek Harness (dsh) plugin bundle is available under
@@ -92,8 +91,8 @@ Conflicts:      %{name} < %{version}
 Conflicts:      anolisa < 0.3.21
 
 %description core
-Tokenless native CLI and private RTK helper for token compression, command
-rewriting, environment checks, and statistics. Host integrations are delivered
+Tokenless native CLI for token compression, command rewriting through its
+embedded RTK (`tokenless rtk`), environment checks, and statistics. Host integrations are delivered
 separately by tokenless-plugins.
 
 %package plugins
@@ -113,16 +112,15 @@ framework registration scripts. Registration remains a separate user action.
 %prep
 %setup -q -n %{name}-%{version}
 
-# rtk source in tarball is already patched (rtk-tokenless-stats.patch
-# applied during tarball creation via justfile setup-rtk).
+# rtk source in tarball is already patched (third_party/patches applied
+# during tarball creation via justfile setup-rtk).
 
 # Clean any stale build artifacts from the tarball
 cargo clean --release
 
 %build
-# Build tokenless (rtk excluded from workspace — built separately)
+# Build tokenless with the vendored RTK library linked in
 cargo build --release
-cargo build --release --locked --manifest-path third_party/rtk/Cargo.toml
 
 # Compile the OpenClaw TS plugin via the project Makefile.
 # Produces adapters/tokenless/openclaw/dist/index.js, which package.json
@@ -133,15 +131,13 @@ make build-openclaw-plugin build-dsh-plugin
 %install
 rm -rf "%{buildroot}"
 bindir="%{buildroot}%{_bindir}"
-libexecdir="%{buildroot}%{_libexecdir_tokenless}"
 docdir="%{buildroot}%{_docdir}/tokenless"
 adapters="%{buildroot}%{_adapterdir_tokenless}"
 extension="%{buildroot}%{_extensiondir_tokenless}"
 
-install -d -m 0755 "$bindir" "$libexecdir" "$docdir"
+install -d -m 0755 "$bindir" "$docdir"
+# RTK commands run as `tokenless rtk`; no separate rtk is installed.
 install -m 0755 target/release/tokenless "$bindir/tokenless"
-install -m 0755 third_party/rtk/target/release/rtk "$libexecdir/rtk"
-ln -sf %{_libexecdir_tokenless}/rtk "$bindir/rtk"
 install -m 0644 LICENSE docs/response-compression.md "$docdir/"
 
 # Keep the runtime whitelist explicit; source and development files stay out.
@@ -161,6 +157,11 @@ for framework in openclaw hermes qwenpaw qoder qwenwork claude-code codex openco
         "$adapters/$framework/scripts/"
 done
 install -m 0644 adapters/tokenless/manifest.json "$adapters/"
+install -m 0644 adapters/tokenless/hook_dispatch.py "$adapters/"
+for host in claude-code qoder qwenwork opencode cosh-ng copilot-shell codex qwencode unknown; do
+    install -d -m 0755 "$adapters/$host"
+    install -m 0644 "adapters/tokenless/$host/hook_adapter.py" "$adapters/$host/"
+done
 install -m 0644 adapters/tokenless/common/tool-ready-spec.json \
     adapters/tokenless/common/cosh-extension.json "$adapters/common/"
 install -m 0755 adapters/tokenless/common/tokenless-env-fix.sh "$adapters/common/"
@@ -218,6 +219,12 @@ install -m 0755 adapters/tokenless/common/tokenless-env-fix.sh "$extension/"
 install -m 0755 adapters/tokenless/common/hooks/*.py adapters/tokenless/common/hooks/*.sh \
     "$extension/hooks/"
 install -m 0644 adapters/tokenless/common/hooks/tool_categories.json "$extension/hooks/"
+install -d -m 0755 "$extension/hooks/adapters"
+install -m 0644 adapters/tokenless/hook_dispatch.py "$extension/hooks/adapters/"
+for host in cosh-ng copilot-shell unknown; do
+    install -d -m 0755 "$extension/hooks/adapters/$host"
+    install -m 0644 "adapters/tokenless/$host/hook_adapter.py" "$extension/hooks/adapters/$host/"
+done
 install -m 0644 adapters/tokenless/common/commands/tokenless-stats.toml "$extension/commands/"
 
 # Capture intended modes before RPM build-root processing strips executable bits
@@ -238,9 +245,6 @@ done > tokenless-plugins.files
 %files core
 %defattr(0644,root,root,0755)
 %attr(0755,root,root) %{_bindir}/tokenless
-%attr(0755,root,root) %{_bindir}/rtk
-%dir %attr(0755,root,root) %{_libexecdir_tokenless}
-%attr(0755,root,root) %{_libexecdir_tokenless}/rtk
 %license %{_docdir}/tokenless/LICENSE
 %doc %{_docdir}/tokenless/response-compression.md
 
@@ -396,6 +400,51 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
+* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Expand diff and Playwright browser_find compression
+- Compress structured results from additional QwenPaw tools
+- Preserve original data when Stash storage fails
+- Correct statistics attribution and adapter lifecycle handling
+- Improve Selective Claw context assembly and benchmark reporting
+
+* Fri Nov 27 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.8-1
+- Add statistics retention, manual pruning, and database compaction
+- Add per-domain RTK routing and command exclusions
+- Compact verbose C/C++ build output and eligible failed command output
+- Fix macOS diagnostic path handling and interactive statistics confirmation
+
+* Sun Nov 22 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.7-1
+- Compact recognized CTest, CMake Unix Makefiles, and Ninja output in PostTool
+- Compact Playwright MCP snapshots with element refs and Stash recovery
+- Read literal run directory paths in the L4 reproducibility report
+
+* Thu Nov 19 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.6-1
+- Compact recognized Maven and Gradle build output in PostTool
+- Add opt-in mixed-content compression and hybrid HTML views inside JSON
+- Refine QwenWork output replacement and limit macOS PreTool to recovery
+- Open Stash read-only for retrieval and report undecodable packaging metadata
+
+* Thu Nov 12 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.5-1
+- Render recoverable HTML inside JSON values and compact recognized pnpm output
+- Enable recoverable diff compression by default and extend host recovery support
+- Reduce POSIX rewrite process overhead and preserve Qoder result envelopes
+- Correct HTML list rendering, RTK delimiters and concurrent Stash initialization
+- Roll back failed Selective-Claw imports and handle Codex installs without HOME
+
+* Fri Nov 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.4-1
+- Preserve scalar JSON types beyond the depth limit without stashing them
+- Preserve native grep/rg matches and Qoder Bash result metadata
+- Restore QwenWork private-runtime retrieval and retain AgentScope results on errors
+- Default source installs to ANOLISA paths while retaining explicit independent layouts
+
+* Thu Nov 05 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.3-1
+- Link RTK into tokenless as tokenless rtk and stop shipping a separate rtk
+- Require Rust 1.91, git and patch for source builds
+- Bound HTML code fence scanning and accept the QwenWork workspace shell alias
+
+* Thu Nov 05 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.2-1
+- Split the CLI and framework integrations into tokenless-core and tokenless-plugins
+
 * Thu Oct 29 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.1-1
 - Preserve Qoder result envelopes and native head/tail line windows
 - Honor QwenWork data directories and report sandbox persistence limits

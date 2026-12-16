@@ -60,6 +60,70 @@ pub struct SubagentTrajectoryRef {
 /// merely mentions "error".
 pub const EXTRA_IS_ERROR: &str = "is_error";
 
+/// Marks a system step as the complete prompt for the next request, replacing
+/// prior system instructions. Unmarked system steps remain additive messages.
+pub const EXTRA_SYSTEM_PROMPT_SNAPSHOT: &str = "system_prompt_snapshot";
+
+/// Marks the start of a complete request's non-system context in [`Step::extra`].
+/// Clear accumulated user, assistant and tool-result history before this step;
+/// system instructions follow their separate snapshot convention. Replayed
+/// messages carry [`Step::is_copied_context`] and do not represent new executions.
+/// Without this marker, documents retain incremental conversation semantics.
+pub const EXTRA_REQUEST_CONTEXT_SNAPSHOT: &str = "request_context_snapshot";
+
+/// The outcome a tool-result envelope declares, when it declares one.
+///
+/// Providers disagree about how to spell the out-of-band failure flag: Anthropic
+/// writes `is_error`, real agent traces carry the camelCase `isError`, and some
+/// tools report `success` or an `error` status instead. Reading only one
+/// spelling leaves the others indistinguishable from "declared nothing", which
+/// [`ObservationResult::is_error`] documents as *unknown* — not as success — so
+/// every consumer falls back to scanning free text for error words and a
+/// successful call whose output merely mentions "no such file or directory"
+/// turns into a reported failure.
+///
+/// Precedence: an explicit flag first, then `success`, and an `error` status
+/// wins over either polarity — a payload that says `is_error: false` and
+/// `status: error` contradicts itself, and both directions resolve towards the
+/// failure. The interruption detector and the grader still hold their own
+/// inline copies of this precedence and agree with it today; routing them
+/// through this function is left to a follow-up so this change stays additive.
+///
+/// Returns `None` when the envelope declares nothing.
+pub fn declared_tool_failure(envelope: &serde_json::Value) -> Option<bool> {
+    let status_is_error = envelope
+        .get("status")
+        .and_then(|value| value.as_str())
+        .is_some_and(|status| status.eq_ignore_ascii_case("error"));
+
+    if let Some(is_error) = envelope
+        .get(EXTRA_IS_ERROR)
+        .or_else(|| envelope.get("isError"))
+        .and_then(|value| value.as_bool())
+    {
+        return Some(is_error || status_is_error);
+    }
+
+    if let Some(success) = envelope.get("success").and_then(|value| value.as_bool()) {
+        return Some(!success || status_is_error);
+    }
+
+    status_is_error.then_some(true)
+}
+
+/// The `extra` map carrying a declared outcome, both polarities.
+///
+/// `false` is written as well as `true`: [`ObservationResult::is_error`] reads an
+/// absent key as unknown, so dropping the negative polarity hands consumers a
+/// flag-less payload and lets the text heuristic re-judge a call the provider
+/// already declared successful.
+pub fn is_error_extra(is_error: bool) -> HashMap<String, serde_json::Value> {
+    HashMap::from([(
+        EXTRA_IS_ERROR.to_string(),
+        serde_json::Value::Bool(is_error),
+    )])
+}
+
 /// Whether two identifiers name the same tool call.
 ///
 /// Comparison first accepts the original identifiers case-insensitively. It
@@ -307,24 +371,27 @@ impl StepCategory {
 /// An explicit `null` message means the producer recorded no text, not the
 /// four-character string "null"; flatten it to the empty string, which is what
 /// the analyzer-side reader's `None` conveys.
-fn de_message<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(text) => text,
-        other => other.to_string(),
-    })
+fn flatten_message(value: serde_json::Value) -> (String, bool) {
+    match value {
+        serde_json::Value::Null => (String::new(), false),
+        serde_json::Value::String(text) => (text, false),
+        other @ serde_json::Value::Array(_) => (other.to_string(), true),
+        other => (other.to_string(), false),
+    }
 }
 
 /// A single step in an ATIF trajectory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Step {
     pub step_id: usize,
     pub source: StepSource,
-    #[serde(default, deserialize_with = "de_message")]
     pub message: String,
+    /// `true` when `message` was deserialized from a JSON array (ATIF v1.6+
+    /// `Array<ContentPart>`), so callers can distinguish an empty or
+    /// injected-only structured array (`[]`, `[{"type":"text",...}]`) from a
+    /// literal user string containing `"[]"`.
+    #[serde(skip)]
+    pub message_is_content_parts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -345,6 +412,50 @@ pub struct Step {
     pub llm_call_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_copied_context: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for Step {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RawStep {
+            step_id: usize,
+            source: StepSource,
+            #[serde(default)]
+            message: serde_json::Value,
+            timestamp: Option<String>,
+            model_name: Option<String>,
+            reasoning_effort: Option<serde_json::Value>,
+            reasoning_content: Option<String>,
+            tool_calls: Option<Vec<ToolCall>>,
+            observation: Option<Observation>,
+            metrics: Option<Metrics>,
+            extra: Option<HashMap<String, serde_json::Value>>,
+            llm_call_count: Option<u64>,
+            is_copied_context: Option<bool>,
+        }
+
+        let raw = RawStep::deserialize(deserializer)?;
+        let (message, message_is_content_parts) = flatten_message(raw.message);
+        Ok(Self {
+            step_id: raw.step_id,
+            source: raw.source,
+            message,
+            message_is_content_parts,
+            timestamp: raw.timestamp,
+            model_name: raw.model_name,
+            reasoning_effort: raw.reasoning_effort,
+            reasoning_content: raw.reasoning_content,
+            tool_calls: raw.tool_calls,
+            observation: raw.observation,
+            metrics: raw.metrics,
+            extra: raw.extra,
+            llm_call_count: raw.llm_call_count,
+            is_copied_context: raw.is_copied_context,
+        })
+    }
 }
 
 impl Step {
@@ -453,20 +564,36 @@ impl AtifTrajectory {
         serde_json::to_value(self)
     }
 
-    /// Validate step_id sequence (1-based, contiguous).
+    /// Validate step_id sequences (1-based, contiguous) in this trajectory and
+    /// in every embedded subagent trajectory.
+    ///
+    /// Each trajectory numbers its own steps from 1, so a child is validated
+    /// independently of its parent and siblings.
     ///
     /// # Errors
-    /// Returns a message describing the first out-of-sequence step.
+    /// Returns a message describing the first out-of-sequence step. Nested
+    /// failures name the trajectory that owns the step.
     pub fn validate_step_ids(&self) -> Result<(), String> {
+        self.validate_step_ids_in("")
+    }
+
+    fn validate_step_ids_in(&self, context: &str) -> Result<(), String> {
         for (i, step) in self.steps.iter().enumerate() {
             if step.step_id != i + 1 {
                 return Err(format!(
-                    "Step at index {} has step_id={}, expected {}",
+                    "{context}Step at index {} has step_id={}, expected {}",
                     i,
                     step.step_id,
                     i + 1
                 ));
             }
+        }
+        for (index, child) in self.subagent_trajectories.iter().flatten().enumerate() {
+            let label = match child.trajectory_id.as_deref() {
+                Some(id) if !id.trim().is_empty() => id.to_string(),
+                _ => format!("#{index}"),
+            };
+            child.validate_step_ids_in(&format!("{context}Subagent trajectory {label}: "))?;
         }
         Ok(())
     }
@@ -516,6 +643,7 @@ mod tests {
                 extra: None,
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             }],
             session_id: Some("s-1".into()),
             trajectory_id: None,
@@ -525,6 +653,56 @@ mod tests {
             subagent_trajectories: None,
             extra: None,
         }
+    }
+
+    #[test]
+    fn declared_failure_reads_every_spelling_and_lets_error_status_win() {
+        // The three spellings the pipeline serves, both polarities. A missing
+        // answer is None (unknown), never an implicit success.
+        let cases = [
+            (serde_json::json!({"is_error": true}), Some(true)),
+            (serde_json::json!({"is_error": false}), Some(false)),
+            (serde_json::json!({"isError": true}), Some(true)),
+            (serde_json::json!({"isError": false}), Some(false)),
+            (serde_json::json!({"success": false}), Some(true)),
+            (serde_json::json!({"success": true}), Some(false)),
+            (serde_json::json!({"status": "error"}), Some(true)),
+            (serde_json::json!({"status": "ERROR"}), Some(true)),
+            (serde_json::json!({"status": "complete"}), None),
+            (serde_json::json!({"content": "done"}), None),
+        ];
+        for (payload, expected) in cases {
+            assert_eq!(
+                declared_tool_failure(&payload),
+                expected,
+                "payload {payload}"
+            );
+        }
+
+        // An explicit success contradicted by an error status resolves towards
+        // the failure, matching the detector and the grader.
+        assert_eq!(
+            declared_tool_failure(&serde_json::json!({"is_error": false, "status": "error"})),
+            Some(true)
+        );
+        assert_eq!(
+            declared_tool_failure(&serde_json::json!({"success": true, "status": "error"})),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn is_error_extra_keeps_the_success_polarity() {
+        for flag in [true, false] {
+            let extra = is_error_extra(flag);
+            assert_eq!(
+                extra.get(EXTRA_IS_ERROR),
+                Some(&serde_json::Value::Bool(flag))
+            );
+        }
+        // `false` must be written rather than omitted: absent means unknown,
+        // and the text heuristic would re-judge a declared success.
+        assert!(is_error_extra(false).contains_key(EXTRA_IS_ERROR));
     }
 
     #[test]
@@ -629,6 +807,81 @@ mod tests {
         assert!(traj.validate_step_ids().is_err());
     }
 
+    fn atif_json(trajectory_id: &str, step_ids: &[u64], subagents: &[String]) -> String {
+        let steps = step_ids
+            .iter()
+            .map(|id| format!(r#"{{"step_id": {id}, "source": "user", "message": "synthetic"}}"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let children = if subagents.is_empty() {
+            String::new()
+        } else {
+            format!(r#", "subagent_trajectories": [{}]"#, subagents.join(", "))
+        };
+        format!(
+            r#"{{"schema_version": "ATIF-v1.7", "session_id": "synthetic-run",
+                "trajectory_id": "{trajectory_id}",
+                "agent": {{"name": "fixture", "version": "fixture"}},
+                "steps": [{steps}]{children}}}"#
+        )
+    }
+
+    /// A root sequence that is valid says nothing about the sequences embedded
+    /// under it: the SDK imports and consumes subagent trajectories as ordinary
+    /// trajectories, so a child that starts at 2 has to be rejected too.
+    #[test]
+    fn validate_rejects_a_child_that_does_not_start_at_one() {
+        let json = atif_json("parent", &[1], &[atif_json("child", &[2], &[])]);
+        let error = validate_trajectory_str(&json).expect_err("a child starting at 2 must fail");
+        assert!(
+            error.contains("child"),
+            "the error must name the offending trajectory: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_a_grandchild_gap() {
+        let grandchild = atif_json("grandchild", &[1, 3], &[]);
+        let child = atif_json("child", &[1], &[grandchild]);
+        let json = atif_json("parent", &[1], &[child]);
+        let error = validate_trajectory_str(&json).expect_err("a grandchild gap must fail");
+        assert!(
+            error.contains("grandchild"),
+            "the error must name the offending trajectory: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_an_invalid_later_sibling() {
+        let json = atif_json(
+            "parent",
+            &[1],
+            &[
+                atif_json("first", &[1], &[]),
+                atif_json("second", &[1, 2, 4], &[]),
+            ],
+        );
+        let error = validate_trajectory_str(&json).expect_err("the later sibling must fail");
+        assert!(
+            error.contains("second"),
+            "the error must name the offending trajectory: {error}"
+        );
+    }
+
+    #[test]
+    fn validate_accepts_nested_and_independently_numbered_trajectories() {
+        let grandchild = atif_json("grandchild", &[1], &[]);
+        let json = atif_json(
+            "parent",
+            &[1, 2],
+            &[
+                atif_json("child", &[1, 2], &[grandchild]),
+                atif_json("sibling", &[1, 2, 3], &[]),
+            ],
+        );
+        validate_trajectory_str(&json).expect("each trajectory numbers its own steps from 1");
+    }
+
     #[test]
     fn json_value_omits_unset_metadata_and_roundtrips() {
         let value = minimal_trajectory().to_json_value().unwrap();
@@ -658,6 +911,7 @@ mod tests {
             extra: None,
             llm_call_count: None,
             is_copied_context: None,
+            message_is_content_parts: false,
         }
     }
 
@@ -825,5 +1079,29 @@ mod resolution_tests {
         );
         assert_eq!(resolve_call_id("", [""]), None);
         assert_eq!(resolve_call_id("unknown", ["call_x"]), None);
+    }
+
+    #[test]
+    fn message_is_content_parts_distinguishes_array_from_literal_json_string() {
+        let literal_empty_array: super::Step =
+            serde_json::from_str(r#"{"step_id": 1, "source": "user", "message": "[]"}"#).unwrap();
+        assert_eq!(literal_empty_array.message, "[]");
+        assert!(!literal_empty_array.message_is_content_parts);
+
+        let actual_empty_array: super::Step =
+            serde_json::from_str(r#"{"step_id": 2, "source": "user", "message": []}"#).unwrap();
+        assert_eq!(actual_empty_array.message, "[]");
+        assert!(actual_empty_array.message_is_content_parts);
+
+        let structured_parts: super::Step = serde_json::from_str(
+            r#"{"step_id": 3, "source": "user", "message": [{"type":"text","text":"hi"}]}"#,
+        )
+        .unwrap();
+        assert!(structured_parts.message_is_content_parts);
+        let serialized = serde_json::to_string(&structured_parts).unwrap();
+        assert!(
+            !serialized.contains("message_is_content_parts"),
+            "runtime flag must stay skipped on serialization: {serialized}"
+        );
     }
 }

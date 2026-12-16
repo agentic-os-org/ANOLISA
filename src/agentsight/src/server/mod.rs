@@ -4,6 +4,7 @@
 //! AgentSight storage data, and optionally serves the embedded frontend.
 
 pub mod auth;
+mod cache;
 mod capabilities;
 mod causal;
 pub(crate) mod causal_store;
@@ -18,6 +19,7 @@ pub(crate) mod storage_status;
 mod system_audit;
 mod token_savings;
 mod tokenless;
+mod ws_ckpt;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,6 +167,46 @@ impl AppState {
             }
         }
     }
+
+    /// Return a memoized read-write handle to `trajectories.db`, opening
+    /// (creating or migrating if needed) only when no writable handle is
+    /// already cached.
+    ///
+    /// [`Self::trajectory_store`] stays read-only and non-creating for browse
+    /// paths so Dashboard traffic never creates or mutates `trajectories.db`.
+    /// Callers that persist optimization trajectories (`opt:<session>`) must
+    /// use this accessor instead of writing through a read-only handle.
+    pub fn writable_trajectory_store(&self) -> Option<Arc<TrajectoryStore>> {
+        if let Some(store) = self
+            .trajectory_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|store| !store.is_read_only())
+        {
+            return Some(Arc::clone(store));
+        }
+
+        let db_path = storage_data_dir(&self.storage_path).join(TRAJECTORY_DB_NAME);
+        match TrajectoryStore::new_with_path(&db_path) {
+            Ok(store) => {
+                let arc = Arc::new(store);
+                let mut guard = self
+                    .trajectory_store
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = guard.as_ref().filter(|store| !store.is_read_only()) {
+                    return Some(Arc::clone(existing));
+                }
+                *guard = Some(Arc::clone(&arc));
+                Some(arc)
+            }
+            Err(e) => {
+                log::warn!("Failed to open writable trajectory store at {db_path:?}: {e}");
+                None
+            }
+        }
+    }
 }
 
 // ─── Static file handler ─────────────────────────────────────────────────────
@@ -260,9 +302,16 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .service(handlers::list_agent_names)
                 .service(handlers::get_timeseries)
                 .service(handlers::get_latency_metrics)
+                .service(cache::get_cache_diagnosis)
                 .service(handlers::export_atif_trace)
                 .service(handlers::export_atif_session)
                 .service(handlers::export_atif_conversation)
+                .service(ws_ckpt::get_snapshots)
+                .service(ws_ckpt::snapshot_availability)
+                .service(ws_ckpt::diff)
+                .service(ws_ckpt::prepare)
+                .service(ws_ckpt::execute)
+                .service(ws_ckpt::restore_result)
                 .service(handlers::get_agent_health)
                 .service(handlers::get_agent_process_health)
                 .service(
@@ -309,6 +358,7 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .service(enforcement::health)
                 .service(enforcement::apply_binding)
                 .service(enforcement::apply_file_binding)
+                .service(enforcement::apply_file_read_binding)
                 .service(enforcement::apply_credential_binding)
                 .service(enforcement::preview_agent_protection)
                 .service(enforcement::list_bindings)
@@ -364,6 +414,36 @@ fn configure_routes(cfg: &mut web::ServiceConfig) {
 /// Keep in sync with `configure_routes` above — the doc test in this module
 /// spot-checks a few entries but cannot detect every drift.
 const API_ROUTES: &[(&str, &str, &str)] = &[
+    (
+        "GET",
+        "/api/ws-ckpt/{kind}/{id}/snapshots",
+        "ATIF steps and workspace snapshots",
+    ),
+    (
+        "HEAD",
+        "/api/ws-ckpt/{kind}/{id}/snapshots",
+        "Whether a registered workspace is available for the trajectory",
+    ),
+    (
+        "POST",
+        "/api/ws-ckpt/diff",
+        "File changes against the current workspace",
+    ),
+    (
+        "POST",
+        "/api/ws-ckpt/restore/prepare",
+        "Verify file changes and prepare rollback confirmation",
+    ),
+    (
+        "POST",
+        "/api/ws-ckpt/restore/execute",
+        "Confirm an exact guarded restore",
+    ),
+    (
+        "POST",
+        "/api/ws-ckpt/restore/result",
+        "Query durable restore evidence",
+    ),
     ("GET", "/health", "Liveness probe (localhost only)"),
     ("GET", "/metrics", "Prometheus metrics (localhost only)"),
     (
@@ -403,6 +483,11 @@ const API_ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/api/agent-names", "Distinct agent names"),
     ("GET", "/api/timeseries", "Token/call time series"),
     ("GET", "/api/metrics/latency", "LLM latency metrics"),
+    (
+        "GET",
+        "/api/metrics/cache",
+        "Prompt-cache hit rate and low-hit diagnosis",
+    ),
     ("POST", "/api/grader/evaluate", "Run grader on a session"),
     ("GET", "/api/grader/latest", "Latest grader result"),
     (
@@ -537,6 +622,11 @@ const API_ROUTES: &[(&str, &str, &str)] = &[
         "POST",
         "/api/enforcement/file-bindings",
         "Apply file binding (token required)",
+    ),
+    (
+        "POST",
+        "/api/enforcement/file-read-bindings",
+        "Apply file or directory-tree read-denial binding (token required)",
     ),
     (
         "POST",
@@ -681,8 +771,25 @@ async fn api_not_found() -> impl Responder {
 fn json_extractor_config() -> web::JsonConfig {
     // Generic prefix keeps Rust type names out of the leading text while
     // preserving the serde detail (field/variant names are public API states).
-    web::JsonConfig::default()
-        .error_handler(|error, _req| extractor_error(format!("invalid request body: {error}")))
+    web::JsonConfig::default().error_handler(|error, _req| {
+        // Actix maps an oversized body to 413. Rewriting every failure as 400
+        // told clients a valid-but-large body was malformed and made "body too
+        // big" indistinguishable from a serde error.
+        let oversized = matches!(
+            error,
+            actix_web::error::JsonPayloadError::Overflow { .. }
+                | actix_web::error::JsonPayloadError::OverflowKnownLength { .. }
+        );
+        let (status, code) = if oversized {
+            (
+                actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+            )
+        } else {
+            (actix_web::http::StatusCode::BAD_REQUEST, "bad_request")
+        };
+        extractor_error_with_status(status, code, format!("invalid request body: {error}"))
+    })
 }
 
 /// Builds the typed path extractor config registered on the server `App`.
@@ -708,12 +815,20 @@ fn query_extractor_config() -> web::QueryConfig {
 
 /// Wraps an extractor failure into a 400 response with the shared envelope.
 fn extractor_error(message: String) -> actix_web::Error {
-    let response = system_audit::error_response(
+    extractor_error_with_status(
         actix_web::http::StatusCode::BAD_REQUEST,
         "bad_request",
-        &message,
-        false,
-    );
+        message,
+    )
+}
+
+/// Wraps an extractor failure into the shared error envelope at `status`.
+fn extractor_error_with_status(
+    status: actix_web::http::StatusCode,
+    code: &'static str,
+    message: String,
+) -> actix_web::Error {
+    let response = system_audit::error_response(status, code, &message, false);
     actix_web::error::InternalError::from_response(message, response).into()
 }
 
@@ -757,7 +872,10 @@ fn server_database_specs(storage_path: &Path) -> Vec<DatabaseSpec> {
         DatabaseSpec::new(
             DatabaseId::Trajectories,
             base.join(TRAJECTORY_DB_NAME),
-            DatabaseAccess::ReadOnly,
+            // `serve` reads collected trajectories and also persists
+            // optimization LLM trajectories (`opt:<session>`), while `trace`
+            // remains the owner of scheduled trajectory maintenance.
+            DatabaseAccess::ReadWrite,
             DatabaseCoverage::Partial,
         ),
         DatabaseSpec::new(
@@ -914,7 +1032,10 @@ fn server_maintenance_jobs(
                         .map_err(|error| LifecycleError::MaintenanceJobFailed(error.to_string()))
                 }))
             }
-            DatabaseId::Primary | DatabaseId::Trajectories | DatabaseId::Tokenless => None,
+            DatabaseId::Primary
+            | DatabaseId::Trajectories
+            | DatabaseId::Tokenless
+            | DatabaseId::AwAudit => None,
         };
         if let Some(job) = job {
             jobs.push(job?);
@@ -1084,24 +1205,31 @@ pub async fn run_server(
         checker = checker.with_genai_store(Arc::clone(gstore));
     }
 
-    // Initialize read-only trajectory store (collector writes it in `trace` mode;
-    // serve only consumes). Path follows `--db` through storage_data_dir so
-    // reader and writer always resolve the same file. A missing DB simply
-    // yields an empty table → empty API results (graceful degradation).
-    // Only open when the file already exists to avoid creating an empty DB as a
-    // persistent side-effect in serve mode when collection was never enabled.
-    let trajectory_store: Option<Arc<TrajectoryStore>> = match database_manager.open_read_only(
+    // Initialize trajectory store only when the file already exists using
+    // `open_read_write_existing` (no TOCTOU create-on-rotation risk, and no
+    // empty-DB side-effect in serve mode before collection or optimization runs).
+    // Falls back to read-only if an existing file is not writable.
+    let trajectory_db_path = storage_data_dir(&storage_path).join(TRAJECTORY_DB_NAME);
+    let trajectory_store: Option<Arc<TrajectoryStore>> = match database_manager.open_read_write(
         DatabaseId::Trajectories,
-        TrajectoryStore::open_read_only_existing,
+        TrajectoryStore::open_read_write_existing,
     ) {
         Ok(store) => {
             log::info!("Trajectory store initialized");
             Some(Arc::new(store))
         }
-        Err(error) => {
-            log::debug!("Trajectory store unavailable; endpoints degrade to empty: {error}");
-            None
-        }
+        Err(error) => match TrajectoryStore::open_read_only_existing(&trajectory_db_path) {
+            Ok(store) => {
+                log::warn!(
+                    "Trajectory store opened read-only after read-write open failed: {error}"
+                );
+                Some(Arc::new(store))
+            }
+            Err(ro_error) => {
+                log::debug!("Trajectory store unavailable; endpoints degrade to empty: {ro_error}");
+                None
+            }
+        },
     };
 
     let optimization_store = match database_manager.open_read_write(
@@ -1202,8 +1330,13 @@ pub async fn run_server(
     }
 
     let server = match HttpServer::new(move || {
+        // Same-origin only: the dashboard is embedded and served by this very
+        // server, so no legitimate consumer needs a foreign origin — while
+        // `allow_any_origin` let any visited web page read every response
+        // (combined with the loopback bypass, the whole API was
+        // cross-origin-readable without a token).
         let cors = Cors::default()
-            .allow_any_origin()
+            .allowed_origin_fn(crate::http_origin::cors_allows_origin)
             .allowed_methods(vec!["GET", "DELETE", "POST", "OPTIONS"])
             .allowed_headers(vec!["Content-Type", "Authorization"])
             .max_age(3600);
@@ -1406,6 +1539,76 @@ mod tests {
         }
 
         assert!(state.trajectory_store().is_none());
+    }
+
+    #[test]
+    fn writable_trajectory_store_upgrades_lazy_read_only_handle_and_creates_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(super::TRAJECTORY_DB_NAME);
+
+        // 1) Starting without trajectories.db: browse stays non-creating, while
+        // writable_trajectory_store creates and memoizes the store.
+        let state = test_app_state_at(dir.path().join("genai.db"));
+        assert!(state.trajectory_store().is_none());
+        assert!(!db_path.exists());
+
+        let writable = state
+            .writable_trajectory_store()
+            .expect("writable open should create trajectories.db");
+        assert!(db_path.exists());
+        assert!(state.trajectory_store().is_some());
+        drop(writable);
+
+        // 2) Starting with an existing DB opened lazily read-only first:
+        // writable_trajectory_store upgrades the handle so writes succeed.
+        let state = test_app_state_at(dir.path().join("genai.db"));
+        let ro = state
+            .trajectory_store()
+            .expect("lazy read-only open should succeed on existing trajectories.db");
+        let rec = agentsight_trajectory_collector::TrajectoryRecord {
+            session_id: "opt:probe".to_string(),
+            schema_version: "ATIF-v1.7".to_string(),
+            agent_name: "agentsight-opt".to_string(),
+            model_name: None,
+            num_steps: 0,
+            total_prompt_tokens: None,
+            total_completion_tokens: None,
+            start_time: None,
+            end_time: None,
+            first_user_message: None,
+            last_user_message: None,
+            atif_json: "{}".to_string(),
+            project: "probe".to_string(),
+            source: "agentsight-opt".to_string(),
+            is_subagent: false,
+            file_path: String::new(),
+            file_size: 0,
+            file_mtime_ns: 0,
+        };
+        assert!(
+            ro.upsert_trajectory(&rec).is_err(),
+            "lazy trajectory_store() stays read-only"
+        );
+        let rw = state
+            .writable_trajectory_store()
+            .expect("writable open should succeed on existing DB");
+        let rw_cached = state
+            .writable_trajectory_store()
+            .expect("subsequent writable_trajectory_store should reuse cached handle");
+        assert!(
+            Arc::ptr_eq(&rw, &rw_cached),
+            "writable_trajectory_store must memoize the upgraded handle instead of reopening"
+        );
+        rw.upsert_trajectory(&rec)
+            .expect("writable handle must persist trajectory rows");
+        assert!(
+            state
+                .trajectory_store()
+                .unwrap()
+                .get("opt:probe")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[actix_web::test]
@@ -1642,6 +1845,26 @@ mod tests {
         let response = awtest::call_service(&app, request).await;
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let binding = r#"{"agent_id":"qoder","root_pid":1,"path":"/tmp/secret","deny_read":true}"#;
+        let request = awtest::TestRequest::post()
+            .uri("/api/enforcement/file-bindings")
+            .insert_header(("content-type", "application/json"))
+            .set_payload(binding)
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = awtest::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "file_read_route_required");
+
+        // Without an enforcer the registered read route reports 503, never 404.
+        let request = awtest::TestRequest::post()
+            .uri("/api/enforcement/file-read-bindings")
+            .insert_header(("content-type", "application/json"))
+            .set_payload(binding)
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Asserts the response is a 400 carrying the structured error envelope
@@ -1697,6 +1920,37 @@ mod tests {
             .to_request();
         let response = awtest::call_service(&app, invalid_variant).await;
         assert_bad_request_envelope(response, "unknown variant").await;
+    }
+
+    /// Actix rejects a JSON body above the configured limit with 413, but the
+    /// shared error handler rewrote every JSON failure as 400. A client could
+    /// not tell "body too large" from malformed JSON.
+    #[actix_web::test]
+    async fn oversized_json_bodies_return_payload_too_large() {
+        let app = awtest::init_service(
+            App::new()
+                .app_data(test_app_state(0))
+                .app_data(json_extractor_config())
+                .app_data(path_extractor_config())
+                .configure(configure_routes),
+        )
+        .await;
+        let uri = "/api/audit/cases/00000000-0000-0000-0000-000000000000/review";
+        let payload = "x".repeat(2 * 1024 * 1024 + 1);
+
+        let request = awtest::TestRequest::post()
+            .uri(uri)
+            .insert_header(("content-type", "application/json"))
+            .set_payload(payload.into_bytes())
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+
+        assert_eq!(
+            response.status(),
+            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let body: serde_json::Value = awtest::read_body_json(response).await;
+        assert_eq!(body["error"]["code"], "payload_too_large");
     }
 
     #[actix_web::test]
@@ -1785,14 +2039,22 @@ mod tests {
         assert!(tail.status().is_success() || tail.status() == StatusCode::NOT_FOUND);
     }
 
-    fn test_app_state(timeout_ms: u64) -> web::Data<AppState> {
+    pub(super) fn test_app_state(timeout_ms: u64) -> web::Data<AppState> {
+        test_app_state_with_path(PathBuf::from(":memory:"), timeout_ms)
+    }
+
+    fn test_app_state_at(storage_path: PathBuf) -> web::Data<AppState> {
+        test_app_state_with_path(storage_path, 0)
+    }
+
+    fn test_app_state_with_path(storage_path: PathBuf, timeout_ms: u64) -> web::Data<AppState> {
         let auth_config = ServerAuthConfig { enabled: false };
         let auth = Arc::new(DashboardAuth::init(
             &auth_config,
             std::path::Path::new("/tmp"),
         ));
         web::Data::new(AppState {
-            storage_path: PathBuf::from(":memory:"),
+            storage_path,
             genai_store: None,
             start_time: Instant::now(),
             health_store: Arc::new(RwLock::new(HealthStore::new())),
@@ -1820,6 +2082,121 @@ mod tests {
             )),
             trajectory_store: Arc::new(RwLock::new(None)),
         })
+    }
+
+    #[test]
+    fn concurrent_storage_config_requests_keep_the_config_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({"storage": {}, "fixture": "x".repeat(16 * 1024)}).to_string(),
+        )
+        .unwrap();
+        let mut state = test_app_state(0).into_inner();
+        Arc::get_mut(&mut state).unwrap().config_path = Some(config_path.clone());
+        let data = web::Data::from(state);
+        let barrier = std::sync::Barrier::new(4);
+
+        // Each in-process app models one worker with the same production
+        // application data. No listener, socket or background service starts.
+        let statuses = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|worker_index| {
+                    let data = data.clone();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        actix_web::rt::System::new().block_on(async move {
+                            let app = awtest::init_service(
+                                App::new()
+                                    .app_data(data)
+                                    .service(super::storage_status::post_storage_config),
+                            )
+                            .await;
+                            barrier.wait();
+                            let mut statuses = Vec::new();
+                            for index in 0..16 {
+                                let request = awtest::TestRequest::post()
+                                    .uri("/storage/config")
+                                    .set_json(serde_json::json!({
+                                        "max_total_size_mb": 900 + worker_index * 100 + index % 4
+                                    }))
+                                    .to_request();
+                                statuses.push(awtest::call_service(&app, request).await.status());
+                            }
+                            statuses
+                        })
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert!(
+            statuses.iter().all(|status| *status == StatusCode::OK),
+            "valid concurrent settings requests must succeed: {statuses:?}"
+        );
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        assert!(
+            [903, 1003, 1103, 1203]
+                .contains(&saved["storage"]["max_total_size_mb"].as_u64().unwrap()),
+            "the last complete worker write must win"
+        );
+        assert_eq!(saved["fixture"], "x".repeat(16 * 1024));
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn storage_config_request_preserves_symlink_target_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let target_path = directory.path().join("real.json");
+        let config_path = directory.path().join("config.json");
+        std::fs::write(
+            &target_path,
+            r#"{"storage":{"max_total_size_mb":2200},"keep":1}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&target_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target_path, &config_path).unwrap();
+
+        let mut state = test_app_state(0).into_inner();
+        Arc::get_mut(&mut state).unwrap().config_path = Some(config_path.clone());
+        let data = web::Data::from(state);
+        actix_web::rt::System::new().block_on(async move {
+            let app = awtest::init_service(
+                App::new()
+                    .app_data(data)
+                    .service(super::storage_status::post_storage_config),
+            )
+            .await;
+            let request = awtest::TestRequest::post()
+                .uri("/storage/config")
+                .set_json(serde_json::json!({"max_total_size_mb": 2000}))
+                .to_request();
+            let response = awtest::call_service(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+        });
+
+        assert_eq!(std::fs::read_link(&config_path).unwrap(), target_path);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&target_path).unwrap()).unwrap();
+        assert_eq!(saved["storage"]["max_total_size_mb"], 2000);
+        assert_eq!(saved["keep"], 1);
+        assert_eq!(
+            std::fs::metadata(&target_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     fn test_app_state_with_trajectory_store(store: TrajectoryStore) -> web::Data<AppState> {

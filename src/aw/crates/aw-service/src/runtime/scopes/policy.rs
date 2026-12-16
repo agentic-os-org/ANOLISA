@@ -2,7 +2,28 @@
 
 use super::*;
 
+impl Instance {
+    pub(in crate::runtime) fn hermes_gateway(&self) -> bool {
+        let capabilities = self.host.capabilities();
+        capabilities.adapter == "hermes" && capabilities.entrypoint == "gateway"
+    }
+}
+
 impl Runtime {
+    pub(in crate::runtime) fn gateway_scope(&self, id: &str) -> Result<bool> {
+        let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        Ok(owners
+            .get(id)
+            .and_then(|child| child.parent.as_ref())
+            .and_then(|parent| owners.get(parent))
+            .is_some_and(|parent| parent.native))
+    }
+
+    pub(in crate::runtime) fn native_root(&self, id: &str) -> Result<bool> {
+        let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
+        Ok(owners.get(id).is_some_and(|owner| owner.native))
+    }
+
     pub(in crate::runtime) fn resident_root(&self, id: &str) -> Result<bool> {
         let owners = self.owners.lock().map_err(|_| rejected("state_poisoned"))?;
         match owners.get(id) {
@@ -12,7 +33,7 @@ impl Runtime {
                     return Err(rejected("scope_closing"));
                 }
                 owner.process.check()?;
-                Ok(true)
+                Ok(!owner.native)
             }
             None => Ok(false),
         }
@@ -75,18 +96,20 @@ impl Runtime {
             .get(parent)
             .and_then(Option::as_ref)
             .is_some_and(|root| {
-                !root.closing && root.reload.as_ref().is_some_and(|reload| reload.resident)
+                !root.closing
+                    && (root.reload.as_ref().is_some_and(|reload| reload.resident)
+                        || owners.get(parent).is_some_and(|owner| {
+                            owner.independent && owner.acknowledge_by.is_none()
+                        }))
             })
         {
             return Err(rejected("scope_reload_unsupported"));
         }
-        let mut snapshot = aw_adapter::reload::scope_policy(
-            instance.host.configuration().as_value(),
-            instance.host.target(),
-            instance.host.steps(),
-            instance.host.capabilities(),
-        )
-        .map_err(|_| rejected("native_policy_unsupported"))?;
+        let mut snapshot = instance
+            .routes
+            .as_ref()
+            .ok_or_else(|| rejected("native_policy_unsupported"))?
+            .to_policy_value();
         snapshot["policy_revision"] = json!(instance.host.revision());
         owners
             .get_mut(id)

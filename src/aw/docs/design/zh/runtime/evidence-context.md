@@ -14,7 +14,12 @@
 查询兼容性，上限一秒。`report_run` 记录真实启动/退出或启动失败，PID 仍只是 launcher
 报告的数据。`status.observations` 只展示元数据。
 
-事件没有已准入动作时，原生注册包含内部 `$aw.observe` 回调。`observe_hook_event`
+已准备的原生根实例在 Ready 和进程关联完成后启动观测。resident 任务 Scope 在确认后
+启动观测，未确认的任务不能探测来源。每个子实例独立持有采集任务、缓冲区和来源关联，
+释放时先排空采集任务，再释放关联。并行任务不能认领同一来源会话，冲突保留在覆盖缺口中。
+这沿用 Adapter 已有的关联规则，原生准备不新增已验证的来源类型。
+
+启用默认观察且事件没有已准入动作时，原生注册包含内部 `$aw.observe` 回调。`observe_hook_event`
 核对原始输入，不创建 Host 动作事件，并拒绝用这条路径代替已配置动作步骤。已有
 动作回调在事件首次打开时安排一次观测。两条路径的应答均不等待外部 HTTP，保留
 #7411 的调度。
@@ -203,7 +208,7 @@ AW 来源范围为服务 generation。AgentSight 来源范围为配置
 
 本地 RPC 升为 `aw-service/v1alpha3`：事件句柄增加 `candidate_revision`，新增
 `freeze_context`。Client、callback 二进制和 daemon 必须一起升级，旧 daemon
-由其 owner 重启。Provider stdio 仍为 `aw-provider/v1alpha1`。未配置
+由其 owner 重启。Provider stdio 仍为 `aw-provider/v1alpha2`。未配置
 `agents.<target>.evidence` 的旧配置继续有效。来源配置、限额和回退操作见
 [用户参考](../../../../../../docs/user-guide/zh/aw/observability.md)。
 

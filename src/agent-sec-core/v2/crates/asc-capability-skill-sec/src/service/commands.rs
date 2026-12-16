@@ -256,6 +256,7 @@ mod tests {
                 &SkillSecRequest {
                     command,
                     caller_uid: 0,
+                    caller_gid: 0,
                 },
             );
             assert!(!outcome.success);
@@ -309,6 +310,7 @@ mod tests {
                     },
 
                     caller_uid: 0,
+                    caller_gid: 0,
                 },
             );
             assert!(!outcome.success);

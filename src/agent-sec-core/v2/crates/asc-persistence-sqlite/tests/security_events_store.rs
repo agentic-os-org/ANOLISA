@@ -9,11 +9,13 @@ use asc_persistence_sqlite::security_events::{
     SecurityEventsMigrator, StderrDropSink, VALID_GROUP_FIELDS, repository::CorrelationRequest,
 };
 use asc_security_events::{
-    EventResult, SECURITY_EVENTS_SQLITE_SCHEMA_VERSION, SecurityEvent, timestamp::utc_iso_to_epoch,
+    EventResult, SECURITY_EVENTS_SQLITE_SCHEMA_VERSION, SecurityEvent,
+    timestamp::{LEAP_RANK_BASE, leap_index_epoch, utc_iso_to_epoch, utc_iso_to_epoch_and_rank},
 };
 use asc_sqlite_kernel::{
     KernelError, ReadOnlySource, RecordRepository, SqliteSink, SqliteStore, schema,
 };
+use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
@@ -279,6 +281,193 @@ fn a_filtered_summary_repeats_the_bound_parameters_per_branch() {
     let summary = source.query_or_default(|repo, conn| repo.summary(conn, &filters, &owner(), 5));
     assert_eq!(summary.total, 2);
     assert_eq!(summary.by_category, vec![(Some("exec".to_owned()), 2)]);
+}
+
+/// A ranked bound repeats its epoch placeholder inside the predicate, and the
+/// summary repeats the parameter list per UNION branch. Every branch must keep
+/// repeated references intact instead of renumbering each occurrence.
+#[test]
+fn a_time_filtered_summary_binds_every_branch_for_both_scopes() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    seed(&path);
+    let source = read(&path);
+
+    let cases = [
+        (
+            EventFilters::default()
+                .since("2026-01-02T00:00:00+00:00")
+                .expect("since"),
+            2,
+        ),
+        (
+            EventFilters::default()
+                .until("2026-01-03T00:00:00+00:00")
+                .expect("until"),
+            2,
+        ),
+        (
+            EventFilters::default()
+                .since("2026-01-01T00:00:00+00:00")
+                .expect("since")
+                .until("2026-01-03T00:00:00+00:00")
+                .expect("until"),
+            2,
+        ),
+    ];
+    for (filters, expected) in cases {
+        for scope in [owner(), QueryScope::All] {
+            let summary =
+                source.query_or_default(|repo, conn| repo.summary(conn, &filters, &scope, 5));
+            assert_eq!(
+                summary.total, expected,
+                "time-filtered summary must bind all five branches"
+            );
+            assert_eq!(
+                summary.by_result,
+                vec![(Some("succeeded".to_owned()), expected)]
+            );
+        }
+    }
+}
+
+/// The same binding path must hold when the bounds are leap seconds, whose
+/// rank is what makes the epoch placeholder appear twice.
+#[test]
+fn a_leap_second_summary_binds_ranked_bounds() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let writer = sink(&path);
+    for (id, timestamp) in [
+        ("l1", "2016-12-31T23:59:59.999999+00:00"),
+        ("l2", "2016-12-31T23:59:60+00:00"),
+        ("l3", "2016-12-31T23:59:60.500000+00:00"),
+        ("m1", "2017-01-01T00:00:00+00:00"),
+    ] {
+        writer.write(&event(id, "exec", timestamp, Map::new()));
+    }
+    writer.close(1000.0);
+    let source = read(&path);
+
+    let since = EventFilters::default()
+        .since("2016-12-31T23:59:60+00:00")
+        .expect("leap since");
+    assert_eq!(
+        source
+            .query_or_default(|repo, conn| repo.summary(conn, &since, &owner(), 5))
+            .total,
+        3,
+        "the leap lower bound still admits :60, :60.5 and the following midnight"
+    );
+
+    let until = EventFilters::default()
+        .until("2016-12-31T23:59:60.500000+00:00")
+        .expect("leap until");
+    assert_eq!(
+        source
+            .query_or_default(|repo, conn| repo.summary(conn, &until, &owner(), 5))
+            .total,
+        2,
+        "the exclusive leap upper bound keeps :60 but drops :60.5 and midnight"
+    );
+
+    let both = EventFilters::default()
+        .since("2016-12-31T23:59:60+00:00")
+        .expect("leap since")
+        .until("2017-01-01T00:00:00+00:00")
+        .expect("midnight until");
+    let summary = source.query_or_default(|repo, conn| repo.summary(conn, &both, &owner(), 5));
+    assert_eq!(summary.total, 2);
+    assert_eq!(summary.by_category, vec![(Some("exec".to_owned()), 2)]);
+}
+
+/// The correlation repository keeps its inclusive upper endpoint for legacy
+/// final-fraction rows, whose raw epoch sits exactly on the prefilter cutoff.
+#[test]
+fn an_inclusive_correlation_endpoint_keeps_legacy_final_fraction_rows() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let writer = sink(&path);
+    writer.write(&event(
+        "bootstrap",
+        "exec",
+        "2016-12-31T23:59:00+00:00",
+        Map::new(),
+    ));
+    writer.close(1000.0);
+
+    let scope = owner();
+    let QueryScope::Owner(uid) = scope else {
+        panic!("owner scope");
+    };
+    let conn = Connection::open(&path).expect("raw connection");
+    for (id, row_uid, timestamp, epoch) in [
+        (
+            "ordinary-last",
+            i64::from(uid),
+            "2016-12-31T23:59:59.999999Z",
+            1_483_228_799.999_999,
+        ),
+        (
+            "new-last",
+            i64::from(uid),
+            "2016-12-31T23:59:60.999999Z",
+            1_483_228_799.999_999,
+        ),
+        (
+            "old-last",
+            i64::from(uid),
+            "2016-12-31T23:59:60.999999Z",
+            1_483_228_800.999_999,
+        ),
+        (
+            "midnight",
+            i64::from(uid),
+            "2017-01-01T00:00:00Z",
+            1_483_228_800.0,
+        ),
+        (
+            "foreign-last",
+            999_999,
+            "2016-12-31T23:59:60.999999Z",
+            1_483_228_800.999_999,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+             timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+             VALUES (?1,'scan','code_scan','succeeded',?2,?3,'',1,?4,'leap-endpoint','',\
+             NULL,'{}')",
+            rusqlite::params![id, timestamp, epoch, row_uid],
+        )
+        .expect("insert");
+    }
+    drop(conn);
+
+    let source = read(&path);
+    let categories = vec!["code_scan".to_owned()];
+    let request = CorrelationRequest {
+        session_id: "leap-endpoint",
+        categories: &categories,
+        run_id: None,
+        tool_call_ids: None,
+        since_epoch: Some(leap_index_epoch(1_483_228_799)),
+        since_rank: None,
+        until_epoch: Some(leap_index_epoch(1_483_228_799)),
+        until_rank: Some(LEAP_RANK_BASE + 999_999),
+        instant_micros: None,
+    };
+    let candidates = source
+        .query_or_default(|repo, conn| repo.query_correlation_candidates(conn, &request, &scope));
+    let ids: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.event.event_id.clone())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["ordinary-last", "new-last", "old-last"],
+        "both encodings of the final leap fraction must reach the inclusive endpoint"
+    );
 }
 
 #[test]
@@ -668,6 +857,152 @@ fn a_revision_two_database_is_backfilled_by_the_migrator() {
     );
 }
 
+/// A published leap second persists, reads back verbatim, shares the final
+/// microsecond's bucket, and orders, paginates and bounds by its stored
+/// fraction without ever crossing into the next day.
+#[test]
+fn a_leap_second_round_trips_orders_paginates_and_bounds_in_its_bucket() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let sink = sink(&path);
+    let timeline = [
+        ("before", "2016-12-31T23:59:59.999900+00:00"),
+        ("last", "2016-12-31T23:59:59.999999+00:00"),
+        ("leap", "2016-12-31T23:59:60Z"),
+        ("leap-half", "2016-12-31T23:59:60.500000Z"),
+        ("leap-last", "2016-12-31T23:59:60.999999Z"),
+        ("after", "2017-01-01T00:00:00Z"),
+    ];
+    for (id, timestamp) in timeline {
+        sink.write(&event(id, "leap", timestamp, Map::new()));
+    }
+    sink.close(1000.0);
+
+    let source = read(&path);
+    let full_order = ["after", "leap-last", "leap-half", "leap", "last", "before"];
+    let events = source.query_or_default(|repo, conn| {
+        repo.query(conn, &EventFilters::default(), &owner(), 100, 0)
+    });
+    assert_eq!(
+        events
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect::<Vec<_>>(),
+        full_order,
+        "newest first: the leap group follows the final ordinary microsecond"
+    );
+
+    let stored = |id: &str| {
+        events
+            .iter()
+            .find(|e| e.event_id == id)
+            .expect("written event")
+            .timestamp
+            .clone()
+    };
+    assert_eq!(stored("leap"), "2016-12-31T23:59:60+00:00");
+    assert_eq!(stored("leap-half"), "2016-12-31T23:59:60.500000+00:00");
+    assert_eq!(stored("leap-last"), "2016-12-31T23:59:60.999999+00:00");
+
+    let index: Vec<(f64, i64)> = ["before", "last", "leap", "leap-half", "leap-last", "after"]
+        .iter()
+        .map(|id| utc_iso_to_epoch_and_rank(&stored(id), "ts").expect("index"))
+        .collect();
+    assert_eq!(
+        index[1].0.to_bits(),
+        index[2].0.to_bits(),
+        "the final ordinary microsecond and every leap instant share one bucket"
+    );
+    assert!(
+        index.windows(2).all(|pair| pair[0] < pair[1]),
+        "the rank must order the shared bucket: {index:?}"
+    );
+
+    // Pagination walks the bucket tie group without loss or duplication.
+    let mut paged = Vec::new();
+    for offset in [0, 2, 4] {
+        let slice = source.query_or_default(|repo, conn| {
+            repo.query(conn, &EventFilters::default(), &owner(), 2, offset)
+        });
+        paged.extend(slice.into_iter().map(|event| event.event_id));
+    }
+    assert_eq!(paged, full_order);
+
+    let read = |filters: &EventFilters| {
+        source.query_or_default(|repo, conn| repo.query(conn, filters, &owner(), 100, 0))
+    };
+    // `since :59.999999` includes the final ordinary microsecond and every
+    // leap instant; `until :60.5` (exclusive) stops before the half second.
+    let filters = EventFilters::default()
+        .since("2016-12-31T23:59:59.999999+00:00")
+        .expect("since")
+        .until("2016-12-31T23:59:60.500000+00:00")
+        .expect("until");
+    assert_eq!(
+        read(&filters)
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["leap", "last"],
+        "the last ordinary microsecond precedes the leap, and :59.999900 stays out"
+    );
+    // `since :60` starts at the leap group, so the final ordinary microsecond
+    // is excluded while the whole leap group is included.
+    let filters = EventFilters::default()
+        .since("2016-12-31T23:59:60Z")
+        .expect("since")
+        .until("2017-01-01T00:00:00Z")
+        .expect("until");
+    assert_eq!(
+        read(&filters)
+            .iter()
+            .map(|e| e.event_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["leap-last", "leap-half", "leap"],
+        "since includes the leap, until excludes midnight, and :59.999999 stays out"
+    );
+
+    // An ordinary date ending in `:60` is not a leap second and never stores.
+    let mut ordinary = SecurityEvent::new("sandbox_prehook", "leap", Map::new());
+    assert!(
+        ordinary.set_timestamp("2016-06-30T23:59:60Z").is_err(),
+        "2016-06-30 never carried a leap second"
+    );
+}
+
+/// An equivalent explicit offset normalizes onto the UTC leap index.
+#[test]
+fn an_equivalent_leap_offset_normalizes_onto_the_utc_index() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let sink = sink(&path);
+    sink.write(&event("utc", "leap", "2016-12-31T23:59:60Z", Map::new()));
+    sink.write(&event(
+        "offset",
+        "leap",
+        "2017-01-01T07:59:60+08:00",
+        Map::new(),
+    ));
+    sink.close(1000.0);
+
+    let events = read(&path).query_or_default(|repo, conn| {
+        repo.query(conn, &EventFilters::default(), &owner(), 100, 0)
+    });
+    let stored = |id: &str| {
+        events
+            .iter()
+            .find(|e| e.event_id == id)
+            .expect("written event")
+            .timestamp
+            .clone()
+    };
+    assert_eq!(stored("offset"), "2016-12-31T23:59:60+00:00");
+    assert_eq!(
+        utc_iso_to_epoch_and_rank(&stored("utc"), "ts").unwrap(),
+        utc_iso_to_epoch_and_rank(&stored("offset"), "ts").unwrap()
+    );
+}
+
 /// Ten threads sharing one sink lose nothing.
 ///
 /// v1 guards this stream with a `threading.Lock`; v2 sets `serializes_writes`
@@ -813,4 +1148,205 @@ fn a_cold_bootstrap_race_keeps_the_database_usable() {
         "the database must still accept writes after the race"
     );
     assert!(ids.len() <= 4 * 5 + 1);
+}
+
+/// Builds the candidate request the timed adapter sends: a widened +/-11 s
+/// index prefilter plus the exact +/-10 s membership instant.
+fn dense_request<'a>(
+    categories: &'a [String],
+    session: &'a str,
+    centre_micros: i64,
+) -> CorrelationRequest<'a> {
+    #[allow(clippy::cast_precision_loss)] // POSIX microseconds fit an f64 second.
+    let centre = centre_micros as f64 / 1_000_000.0;
+    CorrelationRequest {
+        session_id: session,
+        categories,
+        run_id: None,
+        tool_call_ids: None,
+        since_epoch: Some(centre - 11.0),
+        since_rank: None,
+        until_epoch: Some(centre + 11.0),
+        until_rank: None,
+        instant_micros: Some(centre_micros),
+    }
+}
+
+fn insert_dense_row(
+    conn: &Connection,
+    id: &str,
+    uid: i64,
+    session: &str,
+    timestamp: &str,
+    epoch: f64,
+    details: &str,
+) {
+    conn.execute(
+        "INSERT INTO security_events(event_id,event_type,category,result,timestamp,\
+         timestamp_epoch,trace_id,pid,uid,session_id,run_id,tool_call_id,details) \
+         VALUES (?1,'scan','code_scan','succeeded',?2,?3,'',1,?4,?5,'timed-run','',?6)",
+        rusqlite::params![id, timestamp, epoch, uid, session, details],
+    )
+    .expect("insert");
+}
+
+/// A dense band of rows just outside the exact window must not consume the
+/// candidate cap or the payload budget ahead of a valid in-window row.
+///
+/// The slack rows sit 10.5 s away: inside the widened retrieval prefilter,
+/// outside the inclusive 10 s membership test. Each carries 5 KB, so the band
+/// also exceeds the 4 MiB payload budget. With the exact projection applied in
+/// SQL only the valid row is seen; without it the pre-fix query would fill the
+/// 1000-row cap and trip the budget.
+#[test]
+fn a_dense_out_of_window_band_cannot_displace_a_valid_candidate() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let writer = sink(&path);
+    writer.write(&event(
+        "bootstrap",
+        "exec",
+        "2030-01-01T00:00:00+00:00",
+        Map::new(),
+    ));
+    writer.close(1000.0);
+
+    let scope = owner();
+    let QueryScope::Owner(uid) = scope else {
+        panic!("owner scope");
+    };
+    let observation = "2030-01-01T00:00:00Z";
+    let centre_micros =
+        asc_security_events::timestamp::stored_timestamp_micros(observation, "timestamp")
+            .expect("observation instant");
+    let slack_timestamp = "2029-12-31T23:59:49.500000Z";
+    let slack_epoch = utc_iso_to_epoch(slack_timestamp, "timestamp").expect("slack epoch");
+    let payload = json!({"padding": "x".repeat(5000)}).to_string();
+
+    let conn = Connection::open(&path).expect("raw connection");
+    for index in 0..1000 {
+        insert_dense_row(
+            &conn,
+            &format!("slack-{index:04}"),
+            i64::from(uid),
+            "dense-ordinary",
+            slack_timestamp,
+            slack_epoch,
+            &payload,
+        );
+    }
+    insert_dense_row(
+        &conn,
+        "candidate-inside",
+        i64::from(uid),
+        "dense-ordinary",
+        observation,
+        utc_iso_to_epoch(observation, "timestamp").expect("observation epoch"),
+        "{}",
+    );
+    drop(conn);
+
+    let source = read(&path);
+    let categories = vec!["code_scan".to_owned()];
+    let request = dense_request(&categories, "dense-ordinary", centre_micros);
+    let ids: Vec<String> = source
+        .query_or_default(|repo, conn| repo.query_correlation_candidates(conn, &request, &scope))
+        .into_iter()
+        .map(|candidate| candidate.event.event_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["candidate-inside"],
+        "the slack band must be filtered out before the cap and budget"
+    );
+
+    // The same window without the exact instant reproduces the pre-fix hazard:
+    // the band fills the cap and its payloads breach the 4 MiB budget.
+    let unguarded = CorrelationRequest {
+        instant_micros: None,
+        ..request
+    };
+    let error = source
+        .try_query(|repo, conn| repo.query_correlation_candidates(conn, &unguarded, &scope))
+        .expect_err("the slack band alone exceeds the payload budget");
+    assert!(
+        matches!(error, KernelError::Malformed(_)),
+        "expected a budget error, got {error:?}"
+    );
+}
+
+/// The same crowding hazard next to a leap second, where the coarse bucket
+/// compresses a whole second and a legacy leap row stores its epoch at the
+/// following midnight.
+#[test]
+fn a_dense_band_beside_a_leap_cannot_displace_the_matching_instants() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("events.db");
+    let writer = sink(&path);
+    writer.write(&event(
+        "bootstrap",
+        "exec",
+        "2016-12-31T23:59:00+00:00",
+        Map::new(),
+    ));
+    writer.close(1000.0);
+
+    let scope = owner();
+    let QueryScope::Owner(uid) = scope else {
+        panic!("owner scope");
+    };
+    let observation = "2016-12-31T23:59:60.500000Z";
+    let centre_micros =
+        asc_security_events::timestamp::stored_timestamp_micros(observation, "timestamp")
+            .expect("observation instant");
+    let slack_timestamp = "2016-12-31T23:59:50.000000Z";
+    let slack_epoch = utc_iso_to_epoch(slack_timestamp, "timestamp").expect("slack epoch");
+
+    let conn = Connection::open(&path).expect("raw connection");
+    for index in 0..1000 {
+        insert_dense_row(
+            &conn,
+            &format!("slack-{index:04}"),
+            i64::from(uid),
+            "dense-leap",
+            slack_timestamp,
+            slack_epoch,
+            "{}",
+        );
+    }
+    // One new-encoding leap row coincident with the observation and one legacy
+    // row whose raw epoch sits at midnight, both inside the exact window.
+    insert_dense_row(
+        &conn,
+        "leap-new",
+        i64::from(uid),
+        "dense-leap",
+        "2016-12-31T23:59:60.500000Z",
+        1_483_228_799.999_999,
+        "{}",
+    );
+    insert_dense_row(
+        &conn,
+        "leap-legacy",
+        i64::from(uid),
+        "dense-leap",
+        "2016-12-31T23:59:60.750000Z",
+        1_483_228_800.75,
+        "{}",
+    );
+    drop(conn);
+
+    let source = read(&path);
+    let categories = vec!["code_scan".to_owned()];
+    let request = dense_request(&categories, "dense-leap", centre_micros);
+    let ids: Vec<String> = source
+        .query_or_default(|repo, conn| repo.query_correlation_candidates(conn, &request, &scope))
+        .into_iter()
+        .map(|candidate| candidate.event.event_id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["leap-new", "leap-legacy"],
+        "both leap encodings stay reachable past a dense out-of-window band"
+    );
 }

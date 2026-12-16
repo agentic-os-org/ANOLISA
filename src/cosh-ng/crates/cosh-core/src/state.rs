@@ -62,6 +62,23 @@ pub fn load_disabled(filename: &str) -> HashSet<String> {
     }
 }
 
+pub(crate) fn load_disabled_checked(filename: &str) -> Result<HashSet<String>, String> {
+    const MAX_STATE_BYTES: u64 = 1024 * 1024;
+    let Some(dir) = states_dir() else {
+        return Ok(HashSet::new());
+    };
+    let path = dir.join(filename);
+    let read = || -> std::io::Result<_> {
+        let Some(file) = crate::paths::open_optional_regular_file(&path)? else {
+            return Ok(HashSet::new());
+        };
+        let bytes = crate::paths::read_bounded_file(file, MAX_STATE_BYTES)?;
+        let state: ComponentState = serde_json::from_slice(&bytes)?;
+        Ok(state.disabled.into_iter().collect())
+    };
+    read().map_err(|error| format!("cannot read component state {filename}: {error}"))
+}
+
 /// Atomically save the disabled set to a state file.
 /// Creates the states directory if it does not exist.
 pub fn save_disabled(filename: &str, disabled: &HashSet<String>) -> Result<(), String> {

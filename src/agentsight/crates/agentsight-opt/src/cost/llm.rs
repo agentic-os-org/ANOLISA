@@ -29,6 +29,55 @@ enum RawVerdict {
     Detour(DetourVerdict),
 }
 
+struct Arbitrated {
+    save_tokens: usize,
+    evidence_note: Option<String>,
+    below_noise_line: bool,
+}
+
+/// Discount context edits on cache-warm trajectories and dismiss noise-level net savings.
+fn arbitrate_cache_priority(
+    cand_id: &str,
+    save_tokens: usize,
+    cache_hit: Option<f64>,
+    total_billed: usize,
+) -> Arbitrated {
+    let Some(m3) = cache_hit else {
+        return Arbitrated {
+            save_tokens,
+            evidence_note: None,
+            below_noise_line: false,
+        };
+    };
+    // Prompt compression also edits replayed context and invalidates the cached prefix.
+    if m3 > 0.5 && matches!(cand_id, "history" | "tool_output" | "user_prompt") {
+        let factor = 1.0 - m3 * (1.0 - CACHED_PRICE_RATIO);
+        let adjusted = (save_tokens as f64 * factor).round() as usize;
+        tracing::info!(
+            "Cost: 缓存优先仲裁 '{cand_id}' — M3={:.0}%，净收益 {save_tokens} → {adjusted} tok",
+            m3 * 100.0
+        );
+        if (adjusted as f64 / total_billed.max(1) as f64) < NOISE_LINE {
+            tracing::info!("Cost: strategy '{cand_id}' ✗ 缓存折算后低于噪声线，不报");
+            return Arbitrated {
+                save_tokens: adjusted,
+                evidence_note: None,
+                below_noise_line: true,
+            };
+        }
+        return Arbitrated {
+            save_tokens: adjusted,
+            evidence_note: Some(format!("（已按 M3={:.0}% 缓存命中折算净收益）", m3 * 100.0)),
+            below_noise_line: false,
+        };
+    }
+    Arbitrated {
+        save_tokens,
+        evidence_note: None,
+        below_noise_line: false,
+    }
+}
+
 /// Run full cost-waste identification: Rust candidate extraction → parallel per-candidate LLM eval → merge.
 /// Parses events only once and reuses them for both cost computation and candidate extraction.
 pub async fn identify_waste(
@@ -132,7 +181,7 @@ pub async fn identify_waste(
                 continue;
             }
             Err(err) => {
-                tracing::warn!("Cost: strategy '{}' LLM call failed: {}", cand.id, err);
+                tracing::warn!("Cost: strategy '{}' LLM call failed: {:#}", cand.id, err);
                 failed += 1;
                 last_err = Some(err);
                 continue;
@@ -152,35 +201,15 @@ pub async fn identify_waste(
             v.evidence.clone()
         };
 
-        // 仲裁——缓存优先原则 (playbook 规则 1): when the cache hit rate is high,
-        // history-editing strategies invalidate the KV cache from the edit point
-        // on, so their net benefit is the full-price share of the saved tokens.
-        // Below the noise line after discounting → dismissed deterministically.
-        // (主手段去重——playbook 规则 2——needs no code: candidate sources are
-        // disjoint by construction: assistant history vs tool results vs inputs.)
-        if let Some(m3) = cache_hit {
-            if m3 > 0.5 && matches!(cand.id.as_str(), "history" | "tool_output") {
-                let factor = 1.0 - m3 * (1.0 - CACHED_PRICE_RATIO);
-                let adjusted = (save_tokens as f64 * factor).round() as usize;
-                tracing::info!(
-                    "Cost: 缓存优先仲裁 '{}' — M3={:.0}%，净收益 {} → {} tok",
-                    cand.id,
-                    m3 * 100.0,
-                    save_tokens,
-                    adjusted
-                );
-                if (adjusted as f64 / total_billed as f64) < NOISE_LINE {
-                    tracing::info!("Cost: strategy '{}' ✗ 缓存折算后低于噪声线，不报", cand.id);
-                    dismissed += 1;
-                    continue;
-                }
-                save_tokens = adjusted;
-                evidence = format!(
-                    "{}（已按 M3={:.0}% 缓存命中折算净收益）",
-                    evidence,
-                    m3 * 100.0
-                );
-            }
+        // Candidate sources are disjoint, so primary-strategy deduplication needs no code.
+        let arbitrated = arbitrate_cache_priority(&cand.id, save_tokens, cache_hit, total_billed);
+        if arbitrated.below_noise_line {
+            dismissed += 1;
+            continue;
+        }
+        save_tokens = arbitrated.save_tokens;
+        if let Some(note) = arbitrated.evidence_note {
+            evidence = format!("{evidence}{note}");
         }
 
         items.push(WasteItem {
@@ -221,10 +250,12 @@ pub async fn identify_waste(
     // waste" verdict downstream (it is persisted and rendered as such), so an
     // all-failed run must surface its error instead.
     if judged > 0 && failed == judged {
-        let err = last_err.expect("failed count implies an error");
-        return Err(anyhow::anyhow!(
-            "all {failed} cost-waste LLM judgments failed: {err:#}"
-        ));
+        return Err(match last_err {
+            Some(err) => {
+                anyhow::anyhow!("all {failed} cost-waste LLM judgments failed: {err:#}")
+            }
+            None => anyhow::anyhow!("all {failed} cost-waste LLM judgments failed"),
+        });
     }
 
     Ok(WasteReport {
@@ -499,6 +530,93 @@ mod tests {
         assert!(rows.is_empty());
     }
 
+    async fn spawn_mock_llm_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let url = format!("http://{}/v1", listener.local_addr().expect("local addr"));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let received = Arc::clone(&requests);
+        let handler = Arc::new(handler);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let received = Arc::clone(&received);
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let body_start = loop {
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&req[..pos]).to_lowercase();
+                            let len: usize = headers
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if req.len() >= pos + 4 + len {
+                                break pos + 4;
+                            }
+                        }
+                    };
+                    received.fetch_add(1, Ordering::SeqCst);
+                    let body_str = String::from_utf8_lossy(&req[body_start..]);
+                    let (status, resp_body) = handler(&body_str);
+                    let reason = if status == 200 {
+                        "OK"
+                    } else {
+                        "Internal Server Error"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        (url, requests, handle)
+    }
+
+    fn large_prompt_trajectory() -> AtifTrajectory {
+        let big = "x ".repeat(4000); // ~2k tokens: fires the user_prompt candidate
+        AtifTrajectory::from_json(&format!(
+            r#"{{"schema_version":"ATIF-v1.6","session_id":"s1",
+                "agent":{{"name":"a","version":"1","model_name":"m"}},"steps":[
+                {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"{big}"}},
+                {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"ok"}}
+            ]}}"#
+        ))
+        .unwrap()
+    }
+
     /// When every per-candidate judgment call fails (endpoint down, bad key),
     /// the run must surface an error instead of returning a report: an empty
     /// report is persisted and rendered as "evaluated N candidates, no waste
@@ -506,19 +624,127 @@ mod tests {
     #[tokio::test]
     async fn all_failed_judgments_error_instead_of_a_clean_report() {
         let client = LlmClient::with_config("http://127.0.0.1:1/v1", "key", "test-model");
-        let big = "x ".repeat(4000); // ~2k tokens: fires the user_prompt candidate
-        let t = AtifTrajectory::from_json(&format!(
-            r#"{{"schema_version":"ATIF-v1.6","session_id":"s1",
-                "agent":{{"name":"a","version":"1","model_name":"m"}},"steps":[
-                {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"{big}"}},
-                {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"ok"}}
-            ]}}"#
-        ))
-        .unwrap();
+        let t = large_prompt_trajectory();
         let report = identify_waste(&client, &t).await;
         assert!(
             report.is_err(),
             "all judgments failed against a dead endpoint; expected Err, got {report:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn all_failed_http_responses_return_err_cleanly() {
+        use std::sync::atomic::Ordering;
+
+        let t = large_prompt_trajectory();
+        let (url, requests, server) = spawn_mock_llm_server(|_| {
+            (
+                500,
+                serde_json::json!({"error": {"message": "upstream outage"}}).to_string(),
+            )
+        })
+        .await;
+        let client = LlmClient::with_config(url, "key", "test-model");
+        let err = identify_waste(&client, &t)
+            .await
+            .expect_err("all 500 responses must surface Err without panicking");
+        server.abort();
+        assert!(requests.load(Ordering::SeqCst) > 0);
+        assert!(
+            err.to_string().contains("cost-waste LLM judgments failed"),
+            "unexpected error message: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluated_not_worth_candidates_count_toward_dismissed() {
+        use std::sync::atomic::Ordering;
+
+        let t = large_prompt_trajectory();
+        let (url, requests, server) = spawn_mock_llm_server(|_| {
+            let content = serde_json::json!({
+                "worth_optimizing": false,
+                "save_ratio": 0.0,
+                "symptom": "",
+                "evidence": "",
+                "confidence": "低"
+            })
+            .to_string();
+            let body = serde_json::json!({
+                "id": "fixture",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": content}
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            })
+            .to_string();
+            (200, body)
+        })
+        .await;
+        let client = LlmClient::with_config(url, "key", "test-model");
+        let report = identify_waste(&client, &t).await.unwrap();
+        server.abort();
+        assert_eq!(requests.load(Ordering::SeqCst), report.considered);
+        assert!(report.considered >= 1);
+        assert!(report.items.is_empty());
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.dismissed, report.considered);
+    }
+
+    #[test]
+    fn history_arbitration_follows_the_playbook_formula() {
+        let arbitrated = arbitrate_cache_priority("history", 100_000, Some(0.8), 1_000_000);
+        assert_eq!(arbitrated.save_tokens, 40_000);
+        assert!(!arbitrated.below_noise_line);
+        assert!(arbitrated.evidence_note.is_some());
+    }
+
+    #[test]
+    fn prompt_compression_is_discounted_like_other_history_edits() {
+        let history = arbitrate_cache_priority("history", 100_000, Some(0.8), 1_000_000);
+        let prompt = arbitrate_cache_priority("user_prompt", 100_000, Some(0.8), 1_000_000);
+        assert_eq!(prompt.save_tokens, history.save_tokens);
+        assert!(!prompt.below_noise_line);
+        assert!(prompt.evidence_note.is_some());
+    }
+
+    #[test]
+    fn prompt_compression_below_the_noise_line_is_dismissed() {
+        let prompt = arbitrate_cache_priority("user_prompt", 2_000, Some(0.9), 200_000);
+        assert_eq!(prompt.save_tokens, 650);
+        assert!(prompt.below_noise_line);
+        assert!(prompt.evidence_note.is_none());
+    }
+
+    #[test]
+    fn cold_cache_and_non_history_candidates_keep_full_savings() {
+        for id in ["user_prompt", "history", "tool_output"] {
+            let cold = arbitrate_cache_priority(id, 10_000, Some(0.2), 1_000_000);
+            assert_eq!(
+                cold.save_tokens, 10_000,
+                "{id} cold cache keeps full savings"
+            );
+            assert!(cold.evidence_note.is_none());
+            assert!(!cold.below_noise_line);
+
+            let no_usage = arbitrate_cache_priority(id, 10_000, None, 1_000_000);
+            assert_eq!(
+                no_usage.save_tokens, 10_000,
+                "{id} without usage keeps full savings"
+            );
+            assert!(no_usage.evidence_note.is_none());
+            assert!(!no_usage.below_noise_line);
+        }
+        for id in ["fixed_overhead", "detour"] {
+            let warm = arbitrate_cache_priority(id, 10_000, Some(0.9), 1_000_000);
+            assert_eq!(warm.save_tokens, 10_000, "{id} is not a history edit");
+            assert!(warm.evidence_note.is_none());
+            assert!(!warm.below_noise_line);
+        }
     }
 }

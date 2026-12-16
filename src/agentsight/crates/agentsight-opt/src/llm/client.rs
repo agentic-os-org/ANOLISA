@@ -10,6 +10,10 @@ use tokio::sync::Semaphore;
 use super::recorder::{RecordParams, TrajectoryRecorder};
 use super::types::*;
 
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const REQUEST_TIMEOUT_ENV: &str = "AGENTSIGHT_LLM_REQUEST_TIMEOUT_SECS";
+
 /// One raw completion: the visible answer, the hidden reasoning some models
 /// return on a separate field, and the usage counters. Reasoning is billed
 /// inside `output_tokens`, so it has to travel with them to keep a recorded
@@ -34,6 +38,7 @@ pub struct LlmClient {
     temperature: Option<f64>,
     semaphore: Arc<Semaphore>,
     max_retries: u32,
+    request_timeout: std::time::Duration,
     recorder: Option<Arc<TrajectoryRecorder>>,
 }
 
@@ -43,6 +48,22 @@ impl LlmClient {
         &self.model
     }
 
+    fn request_timeout_from_env() -> std::time::Duration {
+        let Ok(value) = std::env::var(REQUEST_TIMEOUT_ENV) else {
+            return DEFAULT_REQUEST_TIMEOUT;
+        };
+        match value.parse::<u64>() {
+            Ok(seconds) if seconds > 0 => std::time::Duration::from_secs(seconds),
+            _ => {
+                tracing::warn!(
+                    "Ignoring {REQUEST_TIMEOUT_ENV}={value:?}: expected a positive integer number of seconds"
+                );
+                DEFAULT_REQUEST_TIMEOUT
+            }
+        }
+    }
+
+    /// Build from OpenAI environment variables and `AGENTSIGHT_LLM_REQUEST_TIMEOUT_SECS`.
     pub fn from_env() -> Result<Self> {
         let base_url =
             std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1".into());
@@ -56,10 +77,12 @@ impl LlmClient {
             temperature: None,
             semaphore: Arc::new(Semaphore::new(5)),
             max_retries: 3,
+            request_timeout: Self::request_timeout_from_env(),
             recorder: None,
         })
     }
 
+    /// Use explicit provider settings and `AGENTSIGHT_LLM_REQUEST_TIMEOUT_SECS` when set.
     pub fn with_config(
         base_url: impl Into<String>,
         api_key: impl Into<String>,
@@ -72,6 +95,7 @@ impl LlmClient {
             temperature: None,
             semaphore: Arc::new(Semaphore::new(5)),
             max_retries: 3,
+            request_timeout: Self::request_timeout_from_env(),
             recorder: None,
         }
     }
@@ -108,9 +132,15 @@ impl LlmClient {
 
     /// Build a rig-core OpenAI Completions API client from current config.
     fn build_rig_client(&self) -> Result<openai::CompletionsClient> {
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(self.request_timeout)
+            .build()
+            .context("Failed to build LLM HTTP client")?;
         openai::Client::builder()
             .api_key(&self.api_key)
             .base_url(&self.base_url)
+            .http_client(http_client)
             .build()
             .map(|c| c.completions_api())
             .map_err(|e| anyhow::anyhow!("Failed to build rig client: {e}"))
@@ -220,66 +250,252 @@ impl LlmClient {
     fn extract_json(raw: &str) -> String {
         let trimmed = raw.trim();
 
-        // Strip markdown code fences: ```json ... ``` or ``` ... ```
-        let stripped = if trimmed.starts_with("```") {
-            let without_fence = trimmed
-                .trim_start_matches("```json")
-                .trim_start_matches("```JSON")
-                .trim_start_matches("```");
-            without_fence.trim_end_matches("```").trim()
+        // Extract an explicit fenced ```json ... ``` block anywhere in the
+        // response (multi-line Markdown fences never occur inside valid JSON
+        // strings, where newlines must be escaped).
+        fn extract_json_fence(raw: &str) -> Option<&str> {
+            let mut line_start = 0;
+            while line_start < raw.len() {
+                let line_end = raw[line_start..]
+                    .find('\n')
+                    .map(|idx| line_start + idx)
+                    .unwrap_or(raw.len());
+                let trimmed_line = raw[line_start..line_end].trim();
+                if let Some(tag) = trimmed_line.strip_prefix("```") {
+                    if tag.trim().eq_ignore_ascii_case("json") && line_end < raw.len() {
+                        let body_start = line_end + 1;
+                        let mut cursor = body_start;
+                        while cursor <= raw.len() {
+                            let end = raw[cursor..]
+                                .find('\n')
+                                .map(|idx| cursor + idx)
+                                .unwrap_or(raw.len());
+                            if raw[cursor..end].trim() == "```" {
+                                return Some(raw[body_start..cursor].trim());
+                            }
+                            if end == raw.len() {
+                                break;
+                            }
+                            cursor = end + 1;
+                        }
+                    }
+                }
+                if line_end == raw.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+            }
+            None
+        }
+
+        // Strip a leading markdown code fence (` ```json ... ``` ` or ` ``` ... ``` `).
+        let stripped = if let Some(rest) = trimmed.strip_prefix("```") {
+            let after_tag = if let Some((first_line, tail)) = rest.split_once('\n') {
+                if first_line
+                    .trim()
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+                {
+                    tail
+                } else {
+                    rest
+                }
+            } else {
+                rest.trim_start_matches("json").trim_start_matches("JSON")
+            };
+            after_tag.trim_end_matches("```").trim()
+        } else if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            extract_json_fence(trimmed).unwrap_or(trimmed)
         } else {
             trimmed
         };
 
-        // Array-rooted responses (e.g. semantic search ranking): the outer
-        // bracket pair is the JSON document itself. The object path below
-        // would otherwise drop the brackets and produce an unparseable
-        // comma-separated list of objects.
-        if stripped.starts_with('[') {
-            if let Some(end) = stripped.rfind(']') {
-                if end > 0 {
-                    return stripped[..=end].to_string();
-                }
+        // Stream decoding identifies the end of the first complete value,
+        // respecting nesting and escaped delimiters inside JSON strings.
+        fn parse_prefix(raw: &str) -> Result<(&str, serde_json::Value), serde_json::Error> {
+            let mut values =
+                serde_json::Deserializer::from_str(raw).into_iter::<serde_json::Value>();
+            match values.next() {
+                Some(Ok(value)) => Ok((&raw[..values.byte_offset()], value)),
+                Some(Err(err)) => Err(err),
+                None => Err(serde::de::Error::custom("empty input")),
             }
-            return stripped.to_string();
         }
 
-        // A text wrapper may precede an array of objects. Keep its outer
-        // array before considering an inner object, but do not mistake
-        // incidental bracketed prose for JSON.
-        if let Some(start) = stripped.find('[') {
-            if let Some(end) = stripped.rfind(']') {
-                let contains_first_object = stripped
-                    .find('{')
-                    .is_none_or(|object| start < object && object < end);
-                if end > start && contains_first_object {
-                    let candidate = &stripped[start..=end];
-                    if serde_json::from_str::<Vec<serde_json::Value>>(candidate).is_ok() {
-                        return candidate.to_string();
+        fn contains_object(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Object(_) => true,
+                serde_json::Value::Array(items) => items.iter().any(contains_object),
+                _ => false,
+            }
+        }
+
+        fn looks_like_unquoted_object_key(inner: &str) -> bool {
+            let Some(&first) = inner.as_bytes().first() else {
+                return false;
+            };
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                return false;
+            }
+            let key_len = inner
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            inner[key_len..].trim_start().starts_with(':')
+        }
+
+        fn looks_like_json_container(tail: &str, err: &serde_json::Error) -> bool {
+            if err.is_eof() {
+                return true;
+            }
+            let first = tail.as_bytes()[0];
+            let inner = tail[1..].trim_start();
+            match first {
+                b'{' => {
+                    matches!(inner.as_bytes().first(), Some(b'"' | b'}'))
+                        || looks_like_unquoted_object_key(inner)
+                }
+                b'[' => {
+                    let mut cur = inner;
+                    while cur.starts_with('[') {
+                        match parse_prefix(cur) {
+                            Ok((elem, value)) => {
+                                if contains_object(&value) {
+                                    return true;
+                                }
+                                return matches!(
+                                    cur[elem.len()..].trim_start().as_bytes().first(),
+                                    Some(b',' | b']') | None
+                                );
+                            }
+                            Err(inner_err) if inner_err.is_eof() => return true,
+                            Err(_) => cur = cur[1..].trim_start(),
+                        }
+                    }
+                    if cur.starts_with('{') {
+                        return true;
+                    }
+                    if let Ok((elem, _)) = parse_prefix(cur) {
+                        return matches!(
+                            cur[elem.len()..].trim_start().as_bytes().first(),
+                            Some(b',' | b']') | None
+                        );
+                    }
+                    false
+                }
+                _ => false,
+            }
+        }
+
+        /// If `raw` begins with a balanced bracketed prose label such as
+        /// `[Analysis]` or `[See [1]]` (containing no `{` before the outermost
+        /// `]` closes), return the byte offset right after that closing `]`.
+        fn leading_prose_bracket_end(raw: &str) -> Option<usize> {
+            let mut depth = 0usize;
+            for (idx, ch) in raw.char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(idx + 1);
+                        }
+                    }
+                    '{' => return None,
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        /// If `raw` begins with a complete single-line Markdown link such as
+        /// `[1, 2 and 3](#references)`, return the byte offset after `)`.
+        fn markdown_link_end(raw: &str) -> Option<usize> {
+            let label_end = leading_prose_bracket_end(raw)?;
+            let rest = raw[label_end..].strip_prefix('(')?;
+            let mut depth = 1usize;
+            for (idx, ch) in rest.char_indices() {
+                match ch {
+                    '\n' => return None,
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return (idx > 0).then_some(label_end + 1 + idx + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+
+        if stripped.starts_with('{') {
+            // An invalid root goes to the repair path; never silently promote
+            // a valid nested object out of an incomplete outer document.
+            return parse_prefix(stripped)
+                .map(|(slice, _)| slice)
+                .unwrap_or(stripped)
+                .to_string();
+        }
+        let mut offset = 0;
+        if stripped.starts_with('[') {
+            match parse_prefix(stripped) {
+                Ok((slice, _)) => return slice.to_string(),
+                Err(err) => {
+                    // A closed prose label (e.g. `[Analysis] {...}` or
+                    // `[See [1]] {...}`) can precede the actual JSON payload,
+                    // while a malformed JSON array root goes to repair.
+                    if looks_like_json_container(stripped, &err) {
+                        return stripped.to_string();
+                    }
+                    let Some(label_end) = leading_prose_bracket_end(stripped) else {
+                        return stripped.to_string();
+                    };
+                    offset = label_end;
+                    if let Some(fenced) = extract_json_fence(stripped[offset..].trim_start()) {
+                        return parse_prefix(fenced)
+                            .map(|(slice, _)| slice)
+                            .unwrap_or(fenced)
+                            .to_string();
                     }
                 }
             }
         }
 
-        // Object-rooted responses (or free text containing an object): use
-        // the outermost { ... } span.
-        if let Some(start) = stripped.find('{') {
-            if let Some(end) = stripped.rfind('}') {
-                if end > start {
-                    return stripped[start..=end].to_string();
+        let mut fallback_array: Option<&str> = None;
+        while let Some(rel) = stripped[offset..].find(['{', '[']) {
+            let start = offset + rel;
+            let tail = &stripped[start..];
+            if tail.starts_with('[') {
+                if let Some(link_len) = markdown_link_end(tail) {
+                    offset = start + link_len;
+                    continue;
+                }
+            }
+            match parse_prefix(tail) {
+                Ok((slice, value)) => {
+                    if value.is_object() || contains_object(&value) {
+                        return slice.to_string();
+                    }
+                    // Keep incidental primitive arrays (e.g. "Result [1,2]: {...}"
+                    // or "Analysis [1]: [{...}]") only as a fallback when no
+                    // object or object-array follows.
+                    fallback_array.get_or_insert(slice);
+                    offset = start + slice.len();
+                }
+                Err(err) => {
+                    if looks_like_json_container(tail, &err) {
+                        // Do not skip past an incomplete or malformed JSON
+                        // container and promote an inner value out of it.
+                        return tail.to_string();
+                    }
+                    offset = start + 1;
                 }
             }
         }
 
-        // Embedded array in otherwise text-only content (e.g. "text [1,2]").
-        if let Some(start) = stripped.find('[') {
-            if let Some(end) = stripped.rfind(']') {
-                if end > start {
-                    return stripped[start..=end].to_string();
-                }
-            }
-        }
-        stripped.to_string()
+        fallback_array.unwrap_or(stripped).to_string()
     }
 
     /// Call the LLM with retry on empty/truncated responses.
@@ -344,7 +560,7 @@ impl LlmClient {
                     ));
                 }
                 Err(e) => {
-                    tracing::warn!("[{tag}] LLM call attempt {attempt} failed: {e}");
+                    tracing::warn!("[{tag}] LLM call attempt {attempt} failed: {e:#}");
                     last_err = Some(e);
                 }
             }
@@ -423,7 +639,7 @@ impl LlmClient {
         let response = builder
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("Completion failed: {e}"))?;
+            .map_err(|e| anyhow::Error::new(e).context("Completion failed"))?;
 
         let input_tokens = response.usage.input_tokens as u32;
         let output_tokens = response.usage.output_tokens as u32;
@@ -592,6 +808,81 @@ mod tests {
     }
 
     #[test]
+    fn prose_citations_and_braces_before_arrays_or_objects_preserve_payload() {
+        for raw in [
+            r#"Analysis [1]: [{"a":1},{"b":2}]"#,
+            r#"Analysis [section]: [{"a":1},{"b":2}]"#,
+            r#"[Analysis] [{"a":1},{"b":2}]"#,
+            r#"[See [1]] [{"a":1},{"b":2}]"#,
+            r#"Note {v1}: [{"a":1},{"b":2}]"#,
+            "Schema {v1} [step 1]:\n```json\n[{\"a\":1},{\"b\":2}]\n```\nTrailing [3].",
+        ] {
+            let items: Vec<serde_json::Value> = serde_json::from_str(&LlmClient::extract_json(raw))
+                .unwrap_or_else(|e| panic!("failed for `{raw}`: {e}"));
+            assert_eq!(
+                items,
+                vec![serde_json::json!({"a": 1}), serde_json::json!({"b": 2})]
+            );
+        }
+
+        for raw in [
+            r#"Note {v1}: {"ok":true}"#,
+            r#"The schema uses {braces} and [[links]]: {"ok":true}"#,
+            r#"[See [1]] {"ok":true}"#,
+            r#"Note [1 step]: {"ok":true}"#,
+            "See [1, 2 and 3](#references).\n{\"ok\":true}",
+            "Schema {v1}:\n```Json\n{\"ok\":true}\n```",
+        ] {
+            let object: serde_json::Value = serde_json::from_str(&LlmClient::extract_json(raw))
+                .unwrap_or_else(|e| panic!("failed for `{raw}`: {e}"));
+            assert_eq!(object, serde_json::json!({"ok": true}));
+        }
+
+        // A valid leading JSON array (including `[]`) or explicit ```json```
+        // fenced empty array is the root document and must not be replaced by
+        // citations or trailing example objects.
+        for empty_array_raw in [
+            "[]\nExample: {\"results\":[{\"session_id\":\"a\",\"relevance\":\"high\"}]}",
+            "Result [See [1]]:\n```json\n[]\n```",
+            "Results:\n```json\n[]\n```\nExample: {\"results\":[{\"session_id\":\"a\"}]}",
+        ] {
+            assert_eq!(
+                LlmClient::extract_json(empty_array_raw),
+                "[]",
+                "failed for `{empty_array_raw}`"
+            );
+        }
+
+        // Prose labels before a primitive JSON array no longer hide the array.
+        assert_eq!(
+            LlmClient::extract_json("Summary [step 1]: [1, 2, 3]\nReferences: [4]."),
+            "[1, 2, 3]"
+        );
+
+        // Incomplete or malformed wrapped JSON documents must still fail
+        // parsing so the repair loop runs instead of promoting an inner value
+        // or an earlier incidental citation like `[1]`.
+        for malformed in [
+            r#"Result: {"items":[{"id":1}]"#,
+            r#"Result: [{"id":1}"#,
+            r#"Note [1]: {"items":[{"id":1}]"#,
+            r#"Result [1]: [{"id":1}, {"id":2}"#,
+            r#"Result: {"a": 1, "b": invalid, "c": {"d": 2}}"#,
+            r#"Result: {summary: {"goal":"Use the example"}, "outcome":"Done"}"#,
+            r#"Result: [[{"id":1}] {"id":2}]"#,
+            r#"Result: [[{"session_id":"a","relevance":"high"}], invalid]"#,
+            r#"Result: [[[{"id":1}], invalid], {"ok":true}]"#,
+            r#"[[1, 2], invalid] {"ok":true}"#,
+        ] {
+            let cleaned = LlmClient::extract_json(malformed);
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&cleaned).is_err(),
+                "malformed input `{malformed}` must not extract as valid JSON: `{cleaned}`"
+            );
+        }
+    }
+
+    #[test]
     fn splits_system_history_and_prompt() {
         let messages = vec![
             Message::System {
@@ -636,5 +927,65 @@ mod tests {
         let recorder = Arc::new(TrajectoryRecorder::new("new-model", "session-1"));
         client.set_recorder(Arc::clone(&recorder));
         assert!(client.recorder().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_provider_body_times_out_and_a_fresh_retry_succeeds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let body = serde_json::json!({
+            "id":"fixture-completion", "object":"chat.completion", "created":0, "model":"fixture-model",
+            "choices":[{"index":0, "finish_reason":"stop", "message":{"role":"assistant", "content":"late answer"}}],
+            "usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}
+        })
+        .to_string();
+        let headers = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let attempt = server_attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let headers = headers.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                    let mut request = [0; 8192];
+                    let bytes_read = stream.read(&mut request).await.unwrap();
+                    assert!(bytes_read > 0, "the provider request must arrive");
+                    stream.write_all(headers.as_bytes()).await.unwrap();
+                    if attempt == 0 {
+                        let split = body.len() / 2;
+                        stream.write_all(&body.as_bytes()[..split]).await.unwrap();
+                        // Without a body deadline, the outer test timeout must fail.
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        stream.write_all(body.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let mut client = LlmClient::with_config(url, "fixture-placeholder", "fixture-model");
+        client.max_retries = 1;
+        client.request_timeout = std::time::Duration::from_millis(100);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.chat(vec![ChatMessage::user(
+                "Answer after a stalled first response",
+            )]),
+        )
+        .await;
+        server.abort();
+        let text = result
+            .expect("the stalled body and retry must stay within separate request timeouts")
+            .expect("the fresh retry must complete");
+        assert_eq!(text, "late answer");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 }

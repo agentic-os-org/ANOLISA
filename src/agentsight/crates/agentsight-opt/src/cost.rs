@@ -83,6 +83,8 @@ const DEGRADED_EMPTY_AGENT_RATIO: f64 = 0.8;
 /// Compute cost statistics from an ATIF trajectory (pure computation, no LLM).
 pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
     if trajectory.steps.is_empty() {
+        let (total_real_input_tok, total_real_output_tok, total_real_cached_tok) =
+            session_usage_totals(trajectory, &[]);
         return Ok(CostStats {
             total_events: 0,
             total_chars: 0,
@@ -93,21 +95,9 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
             model: String::new(),
             token_ratio_version: String::new(),
             usage_steps: 0,
-            total_real_input_tok: trajectory
-                .final_metrics
-                .as_ref()
-                .and_then(|metrics| metrics.total_prompt_tokens)
-                .unwrap_or(0),
-            total_real_output_tok: trajectory
-                .final_metrics
-                .as_ref()
-                .and_then(|metrics| metrics.total_completion_tokens)
-                .unwrap_or(0),
-            total_real_cached_tok: trajectory
-                .final_metrics
-                .as_ref()
-                .and_then(|metrics| metrics.total_cached_tokens)
-                .unwrap_or(0),
+            total_real_input_tok,
+            total_real_output_tok,
+            total_real_cached_tok,
             headroom: CostHeadroom::default(),
         });
     }
@@ -116,6 +106,8 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
 
     // Accumulators for content categories.
     let mut tool_result_chars: usize = 0;
+    // Replayed user context is content, but is not a captured call's result.
+    let mut agent_result_chars: usize = 0;
     let mut tool_input_chars: usize = 0;
     let mut thinking_chars: usize = 0;
     let mut text_chars: usize = 0;
@@ -147,14 +139,11 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
                     // Summaries are for display: different long paths or
                     // arguments can share the same truncated prefix.
                     let sig = call.command_summary(usize::MAX);
-                    *tool_sig_counts
-                        .entry((call.function_name.clone(), sig))
-                        .or_insert(0) += 1;
-                }
-                for result in step.results() {
-                    let chars = result.content.as_deref().unwrap_or("").chars().count();
-                    tool_result_chars += chars;
-                    total_chars += chars;
+                    if step.is_agent() {
+                        *tool_sig_counts
+                            .entry((call.function_name.clone(), sig))
+                            .or_insert(0) += 1;
+                    }
                 }
             }
             "user" => {
@@ -168,6 +157,14 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
                 total_chars += chars;
             }
             _ => {}
+        }
+        for result in step.results() {
+            let chars = result.content.as_deref().unwrap_or("").chars().count();
+            tool_result_chars += chars;
+            if step.is_agent() {
+                agent_result_chars += chars;
+            }
+            total_chars += chars;
         }
     }
 
@@ -200,8 +197,8 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
         .iter()
         .filter(|(_, &count)| count >= REDUNDANT_MIN_COUNT)
         .map(|((name, sig), &count)| {
-            let avg_result_chars = if tool_result_chars > 0 && !tool_sig_counts.is_empty() {
-                tool_result_chars / tool_sig_counts.values().sum::<usize>().max(1)
+            let avg_result_chars = if agent_result_chars > 0 && !tool_sig_counts.is_empty() {
+                agent_result_chars / tool_sig_counts.values().sum::<usize>().max(1)
             } else {
                 0
             };
@@ -241,8 +238,7 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
     let mut findings = Vec::new();
 
     // Per-step replay model: the token flame chart data.
-    let system_tokens = estimate_tokens_from_chars(system_chars);
-    let mut calls = compute_llm_calls(trajectory, system_tokens);
+    let mut calls = compute_llm_calls(trajectory);
     let model = trajectory.model_name();
 
     // Degraded capture: the replay model is built from user/system bytes only,
@@ -280,6 +276,8 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
         compute_headroom(&calls)
     };
 
+    let (total_real_input_tok, total_real_output_tok, total_real_cached_tok) =
+        session_usage_totals(trajectory, &calls);
     Ok(CostStats {
         total_events,
         total_chars,
@@ -290,21 +288,9 @@ pub fn compute_cost(trajectory: &AtifTrajectory) -> Result<CostStats> {
             .iter()
             .filter(|c| c.real_prompt_tokens.is_some())
             .count(),
-        total_real_input_tok: trajectory
-            .final_metrics
-            .as_ref()
-            .and_then(|metrics| metrics.total_prompt_tokens)
-            .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_prompt_tokens).sum()),
-        total_real_output_tok: trajectory
-            .final_metrics
-            .as_ref()
-            .and_then(|metrics| metrics.total_completion_tokens)
-            .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_completion_tokens).sum()),
-        total_real_cached_tok: trajectory
-            .final_metrics
-            .as_ref()
-            .and_then(|metrics| metrics.total_cached_tokens)
-            .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_cached_tokens).sum()),
+        total_real_input_tok,
+        total_real_output_tok,
+        total_real_cached_tok,
         calls,
         model,
         token_ratio_version: TOKEN_RATIO_VERSION.to_string(),
@@ -355,7 +341,42 @@ pub(crate) struct UsageBlock {
     cached: Option<u64>,
 }
 
+fn normalize_prompt_total(prompt: u64, cached: Option<u64>) -> u64 {
+    match cached {
+        Some(c) if c > prompt => prompt.saturating_add(c),
+        _ => prompt,
+    }
+}
+
+/// Resolve session-level `(input, output, cached)` totals, preferring ATIF
+/// `final_metrics` and normalizing Anthropic-style exclusive `cached > prompt`.
+///
+/// When `final_metrics.total_prompt_tokens` is present without
+/// `total_cached_tokens`, fall back to `total_cached` (the summed per-step
+/// cached count) solely as the `cached > prompt` normalization hint so
+/// session totals preserve `input >= cached` instead of reporting `m3 > 1`.
+fn session_usage_totals(trajectory: &AtifTrajectory, calls: &[LlmCall]) -> (u64, u64, u64) {
+    let final_metrics = trajectory.final_metrics.as_ref();
+    let total_cached = final_metrics
+        .and_then(|metrics| metrics.total_cached_tokens)
+        .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_cached_tokens).sum());
+    let cached_hint = final_metrics
+        .and_then(|metrics| metrics.total_cached_tokens)
+        .or(Some(total_cached).filter(|&c| c > 0));
+    let total_input = final_metrics
+        .and_then(|metrics| metrics.total_prompt_tokens)
+        .map(|prompt| normalize_prompt_total(prompt, cached_hint))
+        .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_prompt_tokens).sum());
+    let total_output = final_metrics
+        .and_then(|metrics| metrics.total_completion_tokens)
+        .unwrap_or_else(|| calls.iter().filter_map(|c| c.real_completion_tokens).sum());
+    (total_input, total_output, total_cached)
+}
+
 fn parse_usage(step: &AtifStep) -> Option<UsageBlock> {
+    if step.is_copied_context == Some(true) {
+        return None;
+    }
     let m = step.metrics.as_ref()?;
     let prompt = m.prompt_tokens.map(u64::from);
     let completion = m.completion_tokens.map(u64::from);
@@ -363,10 +384,7 @@ fn parse_usage(step: &AtifStep) -> Option<UsageBlock> {
     if prompt.is_none() && completion.is_none() {
         return None;
     }
-    let prompt_total = prompt.map(|p| match cached {
-        Some(c) if c > p => p + c,
-        _ => p,
-    });
+    let prompt_total = prompt.map(|p| normalize_prompt_total(p, cached));
     Some(UsageBlock {
         prompt_total,
         completion,
@@ -381,7 +399,7 @@ fn empty_agent_stats(traj: &AtifTrajectory) -> (usize, usize) {
     let mut total = 0usize;
     let mut empty = 0usize;
     for step in &traj.steps {
-        if step.source.as_str() != "agent" {
+        if !step.is_agent() {
             continue;
         }
         total += 1;
@@ -418,9 +436,8 @@ struct CallBuilder {
     calls: Vec<LlmCall>,
     metas: Vec<TurnMeta>,
     origin: DateTime<Utc>,
-    /// Static region (system prompt + skill/tool definitions) in tokens.
-    /// Replayed every turn; drives Prefix-Caching candidate.
-    static_region: usize,
+    system_prompt: usize,
+    tool_definitions: usize,
     // history accumulated *before* the current step (the replayed context)
     hist_user: usize,
     hist_assistant: usize,
@@ -429,12 +446,13 @@ struct CallBuilder {
 }
 
 impl CallBuilder {
-    fn new(origin: DateTime<Utc>, static_region: usize) -> Self {
+    fn new(origin: DateTime<Utc>, tool_definitions: usize) -> Self {
         Self {
             calls: Vec::new(),
             metas: Vec::new(),
             origin,
-            static_region,
+            system_prompt: 0,
+            tool_definitions,
             hist_user: 0,
             hist_assistant: 0,
             hist_tool: 0,
@@ -454,9 +472,9 @@ impl CallBuilder {
         let step_id = self.calls.len();
 
         // Static region: system prompt + skill/tool definitions (injected by caller).
-        let system_prompt = self.static_region;
+        let system_prompt = self.system_prompt;
         let skill_definitions = 0;
-        let tool_definitions = 0;
+        let tool_definitions = self.tool_definitions;
         let static_region = system_prompt + skill_definitions + tool_definitions;
         let injected_context = 0;
 
@@ -514,16 +532,55 @@ impl CallBuilder {
     }
 }
 
-/// Walk ATIF steps and compute the replay breakdown. Each agent step is one
-/// LLM call; its observation (tool results) becomes replayed tool history for
+fn estimate_tool_definitions(traj: &AtifTrajectory) -> usize {
+    let defs = traj
+        .agent
+        .as_ref()
+        .and_then(|a| a.tool_definitions.as_deref());
+    match defs {
+        None | Some([]) => 0,
+        Some(defs) => serde_json::to_string(defs).map_or(0, |json| estimate_tokens(&json)),
+    }
+}
+
+/// Walk ATIF steps and compute the replay breakdown. Each non-copied agent
+/// step is one LLM call; its observation becomes replayed tool history for
 /// the following steps.
-fn compute_llm_calls(traj: &AtifTrajectory, static_region: usize) -> Vec<LlmCall> {
+fn compute_llm_calls(traj: &AtifTrajectory) -> Vec<LlmCall> {
     let origin = traj.origin_ts().unwrap_or_default();
-    let mut b = CallBuilder::new(origin, static_region);
+    let mut b = CallBuilder::new(origin, estimate_tool_definitions(traj));
     let mut user_turn = 0usize;
+    let mut system_chars = 0usize;
 
     for step in &traj.steps {
+        if step
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.get(agentsight_atif::EXTRA_REQUEST_CONTEXT_SNAPSHOT))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            b.hist_user = 0;
+            b.hist_assistant = 0;
+            b.hist_tool = 0;
+            b.hist_trimmable = 0;
+        }
         match step.source.as_str() {
+            "system" => {
+                // Only producer-declared snapshots replace earlier messages.
+                // Plain ATIF system messages can add instructions mid-session.
+                if step
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.get(agentsight_atif::EXTRA_SYSTEM_PROMPT_SNAPSHOT))
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    system_chars = 0;
+                }
+                system_chars += step.message.as_deref().unwrap_or("").chars().count();
+                b.system_prompt = estimate_tokens_from_chars(system_chars);
+            }
             "agent" => {
                 let mut turn_output = 0usize;
                 if let Some(r) = step.reasoning_content.as_deref() {
@@ -562,33 +619,39 @@ fn compute_llm_calls(traj: &AtifTrajectory, static_region: usize) -> Vec<LlmCall
                     });
 
                 let turn_ts = step.end_ts().unwrap_or(origin);
-                b.finalize(
-                    turn_ts,
-                    turn_output,
-                    label,
-                    TurnMeta {
-                        actions,
-                        user_turn,
-                        all_calls_errored,
-                        has_tool,
-                    },
-                    parse_usage(step),
-                );
-
-                // Tool results become replayed history for subsequent steps.
-                for result in step.results() {
-                    let toks = estimate_tokens(result.content.as_deref().unwrap_or(""));
-                    b.hist_tool += toks;
-                    if toks > TOOL_TRIM_MIN {
-                        b.hist_trimmable += (toks as f64 * TOOL_TRIM_FRAC).round() as usize;
-                    }
+                if step.is_copied_context == Some(true) {
+                    b.hist_assistant += turn_output;
+                } else {
+                    b.finalize(
+                        turn_ts,
+                        turn_output,
+                        label,
+                        TurnMeta {
+                            actions,
+                            user_turn,
+                            all_calls_errored,
+                            has_tool,
+                        },
+                        parse_usage(step),
+                    );
                 }
             }
             "user" => {
-                user_turn += 1;
+                if step.is_user() {
+                    user_turn += 1;
+                }
                 b.hist_user += estimate_tokens(step.message.as_deref().unwrap_or(""));
             }
-            _ => {} // system steps feed the static region, already injected
+            _ => {}
+        }
+        // Replayed context can carry observations on a user step when the
+        // issuing call predates the captured conversation.
+        for result in step.results() {
+            let toks = estimate_tokens(result.content.as_deref().unwrap_or(""));
+            b.hist_tool += toks;
+            if toks > TOOL_TRIM_MIN {
+                b.hist_trimmable += (toks as f64 * TOOL_TRIM_FRAC).round() as usize;
+            }
         }
     }
 
@@ -614,8 +677,8 @@ fn compute_llm_calls(traj: &AtifTrajectory, static_region: usize) -> Vec<LlmCall
 /// Calibrate estimated context categories against real usage (真值定总量、估算定比例).
 ///
 /// 1. The minimum surplus of (real prompt − estimated context) across usage-carrying
-///    steps is constant per step → attributed to the unmeasured static region
-///    (system prompt / tool definitions).
+///    steps is constant per step → added to `system_prompt` as unmeasured static
+///    overhead (unrecorded system prompt, skill definitions, or injected context).
 /// 2. Each usage-carrying step's categories are then scaled so their sum equals
 ///    `real_prompt_tokens`; threshold-derived amounts are re-derived on calibrated
 ///    values. Steps without usage keep pure estimates.
@@ -661,12 +724,13 @@ fn calibrate_calls(calls: &mut [LlmCall]) {
                 *f = (*f as f64 * scale).round() as usize;
             }
             c.trimmable = (c.trimmable as f64 * scale).round() as usize;
-            // Absorb rounding drift into the largest dynamic category.
+            // Absorb rounding drift into the largest context category.
             let drift = rp as i64 - est_sum(c) as i64;
             let largest = [
                 &mut c.assistant_messages,
                 &mut c.tool_results,
                 &mut c.user_messages,
+                &mut c.tool_definitions,
                 &mut c.system_prompt,
             ]
             .into_iter()
@@ -901,7 +965,7 @@ fn is_backtrack_cmd(cmd: &str) -> bool {
 /// Tools whose target file identifies the artifact a turn produced.
 ///
 /// The single write-tool set for the crate: the turn ledger's rework targets
-/// (`write_target`) and the accuracy coverage evidence
+/// (`write_targets`) and the accuracy coverage evidence
 /// (`requirement_check::aggregate_files_touched`) must agree, or edits made with
 /// a name one of them misses vanish from that consumer.
 const WRITE_TOOLS: &[&str] = &[
@@ -928,15 +992,12 @@ pub(crate) fn is_write_tool(name: &str) -> bool {
     WRITE_TOOLS.contains(&name.to_lowercase().as_str())
 }
 
-/// The file a call writes to, if it is a write-like tool.
-fn write_target(call: &crate::atif::AtifToolCall) -> Option<String> {
-    if !is_write_tool(&call.function_name) {
-        return None;
+/// The files a call writes to, if it is a write-like tool.
+fn write_targets(call: &crate::atif::AtifToolCall) -> Vec<String> {
+    if !is_write_tool(&call.display_name()) {
+        return Vec::new();
     }
-    ["file_path", "path", "notebook_path", "filePath"]
-        .iter()
-        .find_map(|k| call.arguments.get(k).and_then(|v| v.as_str()))
-        .map(|p| p.to_string())
+    crate::trace::file_targets(call)
 }
 
 /// Collapse digit runs to `N` so that line numbers, ports, timestamps and
@@ -1008,12 +1069,19 @@ fn normalize_cmd(cmd: &str) -> String {
 pub(crate) fn normalize_action_sig(call: &crate::atif::AtifToolCall) -> String {
     let tool = call.display_name();
     let args = &call.arguments;
-    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-        return format!("{tool}:{}", normalize_cmd(cmd));
+    if let Some(cmd) = crate::tool_command::from_arguments(args) {
+        return format!("{tool}:{}", normalize_cmd(&cmd));
     }
-    let target = ["file_path", "path", "notebook_path", "pattern", "url"]
-        .iter()
-        .find_map(|k| args.get(k).and_then(|v| v.as_str()));
+    let target = [
+        "file_path",
+        "filePath",
+        "path",
+        "notebook_path",
+        "pattern",
+        "url",
+    ]
+    .iter()
+    .find_map(|k| args.get(k).and_then(|v| v.as_str()));
     match target {
         Some(t) => format!("{tool}:{}", trunc(&mask_digits(t), 60)),
         None => tool,
@@ -1048,6 +1116,9 @@ pub(crate) fn build_turn_ledger(
     let mut turn: usize = 0;
 
     for step in &trajectory.steps {
+        if step.is_copied_context == Some(true) {
+            continue;
+        }
         match step.source.as_str() {
             "agent" => {
                 let tokens = cost
@@ -1061,11 +1132,12 @@ pub(crate) fn build_turn_ledger(
                     .results()
                     .iter()
                     .find(|r| observation_result_is_error(r));
-                let files: Vec<String> = step.calls().iter().filter_map(write_target).collect();
-                let backtrack = step
-                    .calls()
-                    .iter()
-                    .any(|c| c.command().is_some_and(is_backtrack_cmd));
+                let files: Vec<String> = step.calls().iter().flat_map(write_targets).collect();
+                let backtrack = step.calls().iter().any(|c| {
+                    crate::tool_command::from_arguments(&c.arguments)
+                        .as_deref()
+                        .is_some_and(is_backtrack_cmd)
+                });
                 let action_sig = step
                     .calls()
                     .first()
@@ -1219,12 +1291,16 @@ pub(crate) fn extract_waste_candidates_from(
     // Second pass over ATIF steps for evidence: tool outputs and large user
     // inputs. The agent-step ordinal is the replay step index. (Backtrack
     // signals live in the turn ledger, keyed by the same ordinal.)
-    let mut tool_outputs: Vec<(usize, String, usize, String)> = Vec::new(); // step, name, tokens, snippet
-                                                                            // (first replay turn, replays, tokens, snippet)
+    // (step, name, tokens, snippet, replays)
+    let mut tool_outputs: Vec<(usize, String, usize, String, usize)> = Vec::new();
+    // (first replay turn, replays, tokens, snippet)
     let mut user_inputs: Vec<(usize, usize, usize, String)> = Vec::new();
 
     let mut turn_idx: i64 = -1;
     for step in &trajectory.steps {
+        if step.is_copied_context == Some(true) {
+            continue;
+        }
         match step.source.as_str() {
             "agent" => {
                 turn_idx += 1;
@@ -1261,7 +1337,13 @@ pub(crate) fn extract_waste_candidates_from(
                                     .map(|c| c.function_name.clone())
                             })
                             .unwrap_or_else(|| "unknown".to_string());
-                        tool_outputs.push((step_no, name, toks, trunc(text, SNIPPET_CHARS)));
+                        tool_outputs.push((
+                            step_no,
+                            name,
+                            toks,
+                            trunc(text, SNIPPET_CHARS),
+                            total_steps.saturating_sub(step_no + 1),
+                        ));
                     }
                 }
             }
@@ -1275,19 +1357,37 @@ pub(crate) fn extract_waste_candidates_from(
                     // sent. turn_idx is -1 before the first agent step, hence
                     // the +1: a leading message is replayed by every turn.
                     let first_replay_turn = (turn_idx + 1) as usize;
-                    let replays = total_steps.saturating_sub(first_replay_turn);
-                    user_inputs.push((
-                        first_replay_turn,
-                        replays,
-                        toks,
-                        trunc(text, SNIPPET_CHARS),
-                    ));
+                    if first_replay_turn < total_steps {
+                        let replays = total_steps - first_replay_turn;
+                        user_inputs.push((
+                            first_replay_turn,
+                            replays,
+                            toks,
+                            trunc(text, SNIPPET_CHARS),
+                        ));
+                    }
                 }
             }
             _ => {}
         }
+        if !step.is_agent() {
+            let first_replay = (turn_idx + 1) as usize;
+            for result in step.results() {
+                let text = result.content.as_deref().unwrap_or("");
+                let tokens = estimate_tokens(text);
+                if tokens >= TOOL_TRIM_MIN && first_replay < total_steps {
+                    tool_outputs.push((
+                        first_replay,
+                        "replayed context".into(),
+                        tokens,
+                        trunc(text, SNIPPET_CHARS),
+                        total_steps - first_replay,
+                    ));
+                }
+            }
+        }
     }
-    tool_outputs.sort_by_key(|out| std::cmp::Reverse(out.2));
+    tool_outputs.sort_by_key(|out| std::cmp::Reverse((out.2 * out.4, out.2)));
 
     // Agent-first: Rust only computes ratio metrics as evidence; every candidate
     // with underlying data goes to the LLM, which checks the admission criteria
@@ -1405,12 +1505,12 @@ pub(crate) fn extract_waste_candidates_from(
         let facts = tool_outputs
             .iter()
             .take(EVIDENCE_TOP_N)
-            .map(|(s, n, tk, _)| format!("step {} {} {} tok", s, n, fmt_k(*tk)))
+            .map(|(s, n, tk, _, _)| format!("step {} {} {} tok", s, n, fmt_k(*tk)))
             .collect::<Vec<_>>()
             .join("；");
         let top_m9 = tool_outputs
             .first()
-            .map(|(step, _, toks, _)| bill_share(toks * total_steps.saturating_sub(*step + 1)))
+            .map(|(_, _, toks, _, replays)| bill_share(toks * replays))
             .unwrap_or(0.0);
         candidates.push(WasteCandidate {
             id: "tool_output".into(),
@@ -1951,6 +2051,36 @@ mod tests {
     fn action_sig_uses_file_target_for_write_tools() {
         let sig = normalize_action_sig(&call("Edit", json!({"file_path": "src/p.rs"})));
         assert_eq!(sig, "Edit:src/p.rs");
+        let camel = normalize_action_sig(&call("Edit", json!({"filePath": "src/q.rs"})));
+        assert_eq!(camel, "Edit:src/q.rs");
+    }
+
+    #[test]
+    fn action_sig_reuses_command_extractor_for_aliases_and_argv() {
+        for key in ["command", "cmd", "script"] {
+            assert_eq!(
+                normalize_action_sig(&call(
+                    "exec_command",
+                    json!({key: "cd /repo && cargo test"})
+                )),
+                "exec_command:cargo test"
+            );
+            assert_eq!(
+                normalize_action_sig(&call(
+                    "shell",
+                    json!({key: ["cargo", "test", "--workspace"]})
+                )),
+                "shell:cargo test --workspace"
+            );
+        }
+        // Malformed argv or blank commands fall back to target/tool name without panicking.
+        for bad in [
+            json!({"command": ["cargo", null]}),
+            json!({"command": []}),
+            json!({"command": "   "}),
+        ] {
+            assert_eq!(normalize_action_sig(&call("shell", bad)), "shell");
+        }
     }
 
     /// The ledger must cover every agent turn (no filtering), carry the canonical
@@ -2329,6 +2459,40 @@ mod tests {
         assert_eq!(up.potential_save_tokens, 10_800);
     }
 
+    #[test]
+    fn trailing_unreplayed_user_prompt_is_not_emitted_as_waste_candidate() {
+        let big = "x ".repeat(4000); // ~2k tokens, over USER_LARGE_MIN
+        let t = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"hi"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"hello"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let set = extract_waste_candidates(&t).unwrap();
+        assert!(
+            set.candidates.iter().all(|c| c.id != "user_prompt"),
+            "trailing unreplayed user prompt must not emit a 0-token candidate: {:?}",
+            set.candidates
+        );
+
+        let mixed = traj(&format!(
+            r#"[
+            {{"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"{big}"}},
+            {{"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:01.000Z","message":"a1"}},
+            {{"step_id":3,"source":"user","timestamp":"2026-07-02T06:30:02.000Z","message":"{big}"}}
+        ]"#
+        ));
+        let mixed_set = extract_waste_candidates(&mixed).unwrap();
+        let up = mixed_set
+            .candidates
+            .iter()
+            .find(|c| c.id == "user_prompt")
+            .expect("earlier replayed user prompt should still emit candidate");
+        assert_eq!(up.steps, vec![0]);
+        assert!(up.facts.starts_with("1 段超长用户输入"), "{}", up.facts);
+    }
+
     /// `git checkout -b/-B` creates a branch: nothing is discarded, so it is
     /// forward progress, not a reversal. Flagging it BACKTRACK feeds a false
     /// 回退 count into the detour prompt and pads the prevention ceiling
@@ -2545,6 +2709,93 @@ mod tests {
             set.ledger.iter().any(|r| r.backtrack),
             "the branch-move row must carry the BACKTRACK flag: {:?}",
             set.ledger
+        );
+    }
+
+    #[test]
+    fn final_metrics_normalize_exclusive_cached_prompt_tokens() {
+        let mut with_steps = traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"go"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:02.000Z",
+             "metrics":{"prompt_tokens":100,"completion_tokens":50,"cached_tokens":8000},
+             "message":"a"},
+            {"step_id":3,"source":"agent","timestamp":"2026-07-02T06:30:04.000Z",
+             "metrics":{"prompt_tokens":200,"completion_tokens":30,"cached_tokens":8000},
+             "message":"b"}
+        ]"#,
+        );
+        with_steps.final_metrics = Some(crate::atif::AtifFinalMetrics {
+            total_prompt_tokens: Some(300),
+            total_completion_tokens: Some(80),
+            total_cached_tokens: Some(16_000),
+            total_steps: None,
+            extra: None,
+        });
+
+        let cost = compute_cost(&with_steps).expect("compute_cost");
+        assert_eq!(cost.total_real_input_tok, 16_300);
+        assert_eq!(cost.total_real_cached_tok, 16_000);
+        let metrics = compute_ratio_metrics(&cost);
+        let m3 = metrics.m3_cache_hit_rate.expect("m3");
+        assert!(m3 <= 1.0, "m3_cache_hit_rate must stay in [0, 1], got {m3}");
+
+        let mut empty_steps = traj("[]");
+        empty_steps.final_metrics = with_steps.final_metrics.clone();
+        let empty_cost = compute_cost(&empty_steps).expect("empty compute_cost");
+        assert_eq!(empty_cost.total_real_input_tok, 16_300);
+        assert_eq!(empty_cost.total_real_cached_tok, 16_000);
+    }
+
+    #[test]
+    fn final_prompt_without_final_cached_uses_step_cached_hint_to_preserve_input_ge_cached() {
+        let mut t = traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"go"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:02.000Z",
+             "metrics":{"prompt_tokens":100,"completion_tokens":50,"cached_tokens":8000},
+             "message":"a"}
+        ]"#,
+        );
+        // final_metrics omits total_cached_tokens; total_prompt_tokens (100) < step cached sum (8000).
+        t.final_metrics = Some(crate::atif::AtifFinalMetrics {
+            total_prompt_tokens: Some(100),
+            total_completion_tokens: Some(50),
+            total_cached_tokens: None,
+            total_steps: None,
+            extra: None,
+        });
+
+        let cost = compute_cost(&t).expect("compute_cost");
+        assert_eq!(cost.total_real_cached_tok, 8_000);
+        assert_eq!(cost.total_real_input_tok, 8_100);
+        let m3 = compute_ratio_metrics(&cost).m3_cache_hit_rate.expect("m3");
+        assert!(m3 <= 1.0, "m3_cache_hit_rate must stay in [0, 1], got {m3}");
+    }
+
+    #[test]
+    fn turn_ledger_records_multi_file_apply_patch_targets() {
+        let t = traj(
+            r#"[
+            {"step_id":1,"source":"user","timestamp":"2026-07-02T06:30:00.000Z","message":"patch"},
+            {"step_id":2,"source":"agent","timestamp":"2026-07-02T06:30:02.000Z",
+             "metrics":{"prompt_tokens":100,"completion_tokens":50},
+             "tool_calls":[
+               {"tool_call_id":"c1","function_name":"apply_patch","arguments":{"raw":"*** Begin Patch\n*** Update File: src/a.rs\n*** Move to: src/b.rs\n@@\n*** Add File: src/c.rs\n+fn c() {}\n*** Delete File: src/d.rs\n*** End Patch"}}
+             ],
+             "observation":{"results":[{"source_call_id":"c1","content":"ok"}]}}
+        ]"#,
+        );
+        let cost = compute_cost(&t).expect("compute_cost");
+        let ledger = build_turn_ledger(&cost, &t);
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[0].files,
+            vec![
+                "src/b.rs".to_string(),
+                "src/c.rs".to_string(),
+                "src/d.rs".to_string(),
+            ]
         );
     }
 }

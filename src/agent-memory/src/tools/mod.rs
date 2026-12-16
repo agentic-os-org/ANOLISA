@@ -24,6 +24,7 @@ pub mod memory_observe;
 pub mod memory_search;
 pub mod memory_sovereignty;
 pub mod memory_task;
+mod memory_timestamp;
 pub mod mkdir;
 pub mod promote;
 pub mod read;

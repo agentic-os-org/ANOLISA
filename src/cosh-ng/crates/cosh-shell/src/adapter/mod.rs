@@ -17,6 +17,7 @@ mod control_protocol;
 mod control_protocol_tests;
 mod cosh_core;
 mod cosh_core_auth;
+pub(crate) use cosh_core_auth::{GuideAuthSummary, StartupAuthHint};
 mod cosh_core_process;
 mod cosh_core_registry;
 #[cfg(test)]
@@ -173,6 +174,29 @@ pub enum AgentRunPoll {
 }
 
 impl AgentRunHandle {
+    pub(crate) fn send_trial_control(
+        &self,
+        progress: &crate::types::EcsTrialProgress,
+        action: crate::types::EcsTrialAction,
+    ) -> bool {
+        if !self
+            .control_capabilities
+            .lock()
+            .map(|caps| caps.can_handle_ecs_trial_v1)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        self.approval_sender.as_ref().is_some_and(|sender| {
+            sender
+                .send(ApprovalChannelMessage::EcsTrialControl {
+                    progress: progress.clone(),
+                    action,
+                })
+                .is_ok()
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn test_with_approval_sender(
         approval_sender: mpsc::Sender<ApprovalChannelMessage>,
@@ -188,6 +212,18 @@ impl AgentRunHandle {
             pending_provider_session: None,
             cancellation_artifacts: ProviderCancellationArtifactStore::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_with_events(events: Vec<AgentEvent>) -> Self {
+        let (approval_sender, _approval_receiver) = mpsc::channel();
+        let mut handle = Self::test_with_approval_sender(approval_sender);
+        let (sender, receiver) = mpsc::channel();
+        for event in events {
+            sender.send(Ok(event)).expect("seed test event");
+        }
+        handle.receiver = receiver;
+        handle
     }
 
     #[cfg(test)]

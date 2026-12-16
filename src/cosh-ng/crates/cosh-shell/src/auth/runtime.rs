@@ -11,15 +11,12 @@ use crate::auth::default_id::{
     begin_new_provider, begin_provider_fields, begin_sysom_shortcut,
     providers_with_provider_id_field,
 };
-use crate::auth::delete_confirm::{
-    begin_delete_confirmation, focus_delete_confirmation, render_delete_outcome,
-    submit_delete_confirmation, DeleteConfirmationOutcome,
-};
+use crate::auth::delete_confirm::{begin_delete_confirmation, DeleteConfirmationOutcome};
 use crate::auth::menu::{
-    has_manageable_entries, management_entry, management_entry_count, management_entry_index,
-    AuthManagementEntry, EcsRamRolePrepare, PrefetchedAliyunPrepare, SysomMenu,
+    has_manageable_entries, hosted_entry, management_entry_index, AuthManagementEntry,
+    EcsRamRolePrepare, PrefetchedAliyunPrepare, SysomMenu,
 };
-use crate::auth::navigation::{step_back, BackOutcome};
+use crate::auth::navigation::{step_back_for_host, BackOutcome};
 use crate::auth::prompt::{clear_active_auth_panel, render_current_auth_panel};
 use crate::auth::provider_display::auth_providers_for_display;
 use crate::auth::provider_management::{
@@ -28,10 +25,9 @@ use crate::auth::provider_management::{
 };
 use crate::auth::retry::restore_after_failed_submission_at;
 use crate::auth::validation::{record_field_edit, record_field_submission, FieldSubmission};
-use crate::runtime::dispatcher::stable_event_key;
 use crate::runtime::prelude::{
     AuthFieldInfo, AuthProviderInfo, AuthResponse, NoticePanelModel, RatatuiInlineRenderer,
-    ShellEvent, ShellEventKind,
+    ShellEvent,
 };
 use crate::runtime::state::InlineState;
 
@@ -123,13 +119,59 @@ impl RuntimeAuthState {
 #[derive(Debug, Default)]
 pub(crate) struct AuthState {
     pub(crate) state: Option<RuntimeAuthState>,
+    /// Guide-lifetime write gate: an action whose result stayed unknown must
+    /// not be re-submitted by a later management task in the same wizard.
+    pub(crate) blocked_writes:
+        std::collections::BTreeSet<crate::runtime::guide::result::ActionKind>,
+    pub(crate) ecs_trial: super::trial::TrialSession,
     pub(super) ecs: Option<super::ecs_poll::EcsFlow>,
+    pub(super) oauth_task: Option<super::oauth_task::Task>,
+    pub(super) oauth_panel_size: Option<(u16, u16)>,
+    pub(super) oauth_login_task_v1: bool,
     pub(crate) handled_card_events: HashSet<String>,
     pub(crate) completed_ids: HashSet<String>,
+    /// Which surface owns the flow; the guide runs it as a finite task.
+    pub(crate) host: super::host::AuthHost,
+    /// Guide-only: a business endpoint finished, so the management list must be
+    /// re-read instead of handing control back to a shell prompt.
+    pub(crate) menu_reload: bool,
+    /// Guide-only: the user asked to leave management.
+    pub(crate) exit_requested: bool,
+    pub(crate) outcome: crate::runtime::guide::result::TaskOutcome,
+    pub(super) guide_drafts: HashMap<usize, String>,
+    pub(super) guide_edited: bool,
+    pub(super) guide_submitted: bool,
+}
+
+impl AuthState {
+    /// Whether this action kind is still waiting on an unconfirmed result.
+    pub(crate) fn write_blocked(&self, kind: crate::runtime::guide::result::ActionKind) -> bool {
+        self.host.is_guide() && self.blocked_writes.contains(&kind)
+    }
+
+    pub(crate) fn record_fact(
+        &mut self,
+        kind: crate::runtime::guide::result::ActionKind,
+        change: crate::runtime::guide::result::ChangeFact,
+        verification: crate::runtime::guide::result::Verification,
+    ) {
+        if self.host.is_guide() {
+            self.outcome.record(kind, change, verification);
+            if change == crate::runtime::guide::result::ChangeFact::Unknown {
+                self.blocked_writes.insert(kind);
+            }
+        }
+    }
 }
 
 pub(crate) fn has_pending_auth(state: &InlineState) -> bool {
     state.auth.state.is_some()
+        || state.auth.ecs_trial.flow.is_some()
+        || state.auth.ecs_trial.preference_job.is_some()
+}
+
+pub(crate) fn has_auth_operation(state: &InlineState) -> bool {
+    has_pending_auth(state) || state.auth.ecs.is_some()
 }
 
 /// Trigger auth panel from `/auth` slash command.
@@ -139,7 +181,7 @@ pub(crate) fn trigger_auth_from_slash<W: std::io::Write>(
     state: &mut InlineState,
     output: &mut W,
 ) -> std::io::Result<()> {
-    if state.auth.state.is_some() {
+    if has_auth_operation(state) {
         return Ok(());
     }
     let AdapterInstance::CoshCore(cosh_core) = adapter else {
@@ -161,6 +203,7 @@ pub(crate) fn trigger_auth_from_slash<W: std::io::Write>(
     let core_state = match load_core_auth_state(cosh_core) {
         Ok(state) => state,
         Err(message) => {
+            super::standalone::record_open_failure(state, &message);
             let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
             renderer.write_notice_panel(
                 output,
@@ -179,6 +222,10 @@ pub(crate) fn trigger_auth_from_slash<W: std::io::Write>(
 
     let providers =
         auth_providers_for_display(&providers_with_provider_id_field(core_state.templates));
+    super::oauth_task::resolve_pending_commit(cosh_core, state);
+    if state.auth.host.is_guide() && !core_state.guarded_writes {
+        return super::standalone::refuse_unsafe_core(state, output);
+    }
     let request_id = format!(
         "slash-auth-{}",
         std::time::SystemTime::now()
@@ -187,11 +234,33 @@ pub(crate) fn trigger_auth_from_slash<W: std::io::Write>(
             .as_millis()
     );
     let id = format!("auth-{request_id}");
+    let trial_auto_use =
+        core_state.trial_auto_use.unwrap_or(true) && state.auth.ecs_trial.auto_use_allowed;
+    let mut sysom =
+        SysomMenu::default().with_disable_retry(state.auth.ecs_trial.disable_save_failed);
+    sysom.refresh_oauth(&core_state.oauth_source);
+    state.auth.oauth_login_task_v1 = core_state.oauth_login_task_v1;
+    if let Some(trial) = core_state.ecs_trial.as_ref() {
+        sysom.refresh_trial(trial, trial_auto_use);
+    }
+    let phase = if state.auth.host.is_guide() {
+        // The guide always opens a management root that can be left, even with
+        // no saved provider and no ECS entry.
+        AuthPhase::ManagingProviders
+    } else if core_state.ecs_trial.is_some() {
+        if has_manageable_entries(&sysom, core_state.existing_providers.len()) {
+            AuthPhase::ManagingProviders
+        } else {
+            AuthPhase::SelectingProvider
+        }
+    } else {
+        AuthPhase::PreparingMenu
+    };
 
     state.auth.state = Some(RuntimeAuthState {
         id: id.clone(),
         request_id,
-        phase: AuthPhase::PreparingMenu,
+        phase,
         providers,
         selected_provider: 0,
         current_field: 0,
@@ -205,7 +274,7 @@ pub(crate) fn trigger_auth_from_slash<W: std::io::Write>(
         from_sysom_shortcut: false,
         error_message: None,
         backend: AuthBackend::CoreRegistry,
-        sysom: SysomMenu::default(),
+        sysom,
     });
 
     render_current_auth_panel(state, output)?;
@@ -220,9 +289,10 @@ pub(super) fn clear_observed_model_after_provider_change(state: &mut InlineState
     // recommendation disclosure for the rest of the session).
     state.startup_auth.pending = None;
     state.startup_auth.resolved = None;
+    state.startup_auth.hint = Default::default();
 }
 
-fn clear_observed_model_after_provider_delete(
+pub(super) fn clear_observed_model_after_provider_delete(
     state: &mut InlineState,
     deleted_provider_was_active: bool,
     outcome: &DeleteConfirmationOutcome,
@@ -243,6 +313,7 @@ struct CoreAuthPrepare {
 
 pub(super) fn finish_sysom_menu_prepare(
     auth: &mut RuntimeAuthState,
+    host: super::host::AuthHost,
     result: Result<Value, String>,
 ) {
     let prepare = result.and_then(|value| {
@@ -259,13 +330,16 @@ pub(super) fn finish_sysom_menu_prepare(
             tracing::debug!("auth prepare for the SysOM menu entry failed: {error}");
             SysomMenu::default()
         }
-    };
+    }
+    .with_disable_retry(auth.sysom.retry_trial_disable())
+    .preserve_oauth_from(&auth.sysom);
     auth.sysom.sync(&mut auth.existing_providers);
-    auth.phase = if has_manageable_entries(&auth.sysom, auth.existing_providers.len()) {
-        AuthPhase::ManagingProviders
-    } else {
-        AuthPhase::SelectingProvider
-    };
+    auth.phase =
+        if host.is_guide() || has_manageable_entries(&auth.sysom, auth.existing_providers.len()) {
+            AuthPhase::ManagingProviders
+        } else {
+            AuthPhase::SelectingProvider
+        };
 }
 
 fn ecs_ram_role_prepare(prepare: CoreAuthPrepare) -> Option<EcsRamRolePrepare> {
@@ -276,46 +350,16 @@ fn ecs_ram_role_prepare(prepare: CoreAuthPrepare) -> Option<EcsRamRolePrepare> {
     })
 }
 
-fn handle_auth_focus<W: std::io::Write>(
+pub(super) fn handle_auth_focus<W: std::io::Write>(
     state: &mut InlineState,
     id: &str,
     selected: usize,
     output: &mut W,
 ) -> std::io::Result<bool> {
-    let Some(auth) = state.auth.state.as_mut() else {
-        return Ok(false);
-    };
-    if !matches_auth_capture(auth, id) {
-        return Ok(false);
-    }
-    match auth.phase {
-        AuthPhase::ManagingProviders => {
-            let entries = management_entry_count(&auth.sysom, auth.existing_providers.len());
-            auth.selected_provider = selected.min(entries.saturating_sub(1));
-            clear_active_auth_panel(state, output)?;
-            render_current_auth_panel(state, output)?;
-        }
-        AuthPhase::ProviderAction { .. } => {
-            auth.selected_provider = selected;
-            clear_active_auth_panel(state, output)?;
-            render_current_auth_panel(state, output)?;
-        }
-        AuthPhase::ConfirmDelete { .. } => {
-            focus_delete_confirmation(auth, selected);
-            clear_active_auth_panel(state, output)?;
-            render_current_auth_panel(state, output)?;
-        }
-        AuthPhase::SelectingProvider => {
-            auth.selected_provider = selected.min(auth.providers.len().saturating_sub(1));
-            clear_active_auth_panel(state, output)?;
-            render_current_auth_panel(state, output)?;
-        }
-        _ => {}
-    }
-    Ok(true)
+    super::navigation::focus(state, id, selected, output)
 }
 
-fn handle_auth_input<W: std::io::Write>(
+pub(super) fn handle_auth_input<W: std::io::Write>(
     state: &mut InlineState,
     id: &str,
     text: &str,
@@ -328,6 +372,7 @@ fn handle_auth_input<W: std::io::Write>(
         return Ok(false);
     }
     if auth.phase == AuthPhase::FillingField {
+        state.auth.guide_edited |= state.auth.host.is_guide() && auth.field_input != text;
         record_field_edit(auth, text);
         clear_active_auth_panel(state, output)?;
         render_current_auth_panel(state, output)?;
@@ -335,13 +380,32 @@ fn handle_auth_input<W: std::io::Write>(
     Ok(true)
 }
 
-fn handle_auth_answer<W: std::io::Write>(
+pub(super) fn handle_auth_answer<W: std::io::Write>(
     adapter: &AdapterInstance,
     state: &mut InlineState,
     id: &str,
     raw_answer: &str,
     output: &mut W,
 ) -> std::io::Result<bool> {
+    if super::first_use::handles(state) {
+        return super::first_use::answer(adapter, state, id, output);
+    }
+    if matches!(
+        state.auth.state.as_ref().map(|auth| &auth.phase),
+        Some(AuthPhase::ConfirmDelete { .. })
+    ) && state
+        .auth
+        .state
+        .as_ref()
+        .is_some_and(|auth| matches_auth_capture(auth, id) && auth.selected_provider == 1)
+        && super::standalone::refuse_unconfirmed_write(
+            state,
+            crate::runtime::guide::result::ActionKind::Delete,
+            output,
+        )?
+    {
+        return Ok(true);
+    }
     let Some(auth) = state.auth.state.as_mut() else {
         return Ok(false);
     };
@@ -351,12 +415,17 @@ fn handle_auth_answer<W: std::io::Write>(
 
     match auth.phase {
         AuthPhase::ManagingProviders => {
-            let entry = management_entry(
+            let entry = hosted_entry(
+                state.auth.host,
                 &auth.sysom,
                 auth.existing_providers.len(),
                 auth.selected_provider,
             );
             match entry {
+                AuthManagementEntry::GuideExit => {
+                    state.auth.exit_requested = true;
+                    return Ok(true);
+                }
                 AuthManagementEntry::Existing(provider_idx) => {
                     // Selected an existing provider -> show action menu
                     auth.phase = AuthPhase::ProviderAction { provider_idx };
@@ -364,12 +433,26 @@ fn handle_auth_answer<W: std::io::Write>(
                 }
                 // The SysOM shortcut is the aliyun template with the ECS challenge already
                 // in hand; a template list without `aliyun` falls back to the picker.
+                AuthManagementEntry::EcsTrialShortcut => {
+                    return super::trial::set_preference_from_auth(adapter, state, output, true)
+                        .map(|_| true);
+                }
+                AuthManagementEntry::RetryTrialDisable => {
+                    return super::trial::set_preference_from_auth(adapter, state, output, false)
+                        .map(|_| true);
+                }
                 AuthManagementEntry::SysomShortcut => {
                     if !begin_sysom_shortcut(auth) {
                         begin_new_provider(auth);
                     } else if auth.default_provider_id {
                         apply_aliyun_prepare(auth);
                     }
+                }
+                AuthManagementEntry::AlibabaCloudLogin => {
+                    return super::first_use::begin_login(adapter, state, output).map(|_| true);
+                }
+                AuthManagementEntry::AlibabaCloudLogout => {
+                    return super::oauth_flow::logout(adapter, state, output).map(|_| true);
                 }
                 AuthManagementEntry::AddNew => begin_new_provider(auth),
             }
@@ -387,6 +470,13 @@ fn handle_auth_answer<W: std::io::Write>(
 
             match action {
                 ProviderAction::Activate => {
+                    if super::standalone::refuse_unconfirmed_write(
+                        state,
+                        crate::runtime::guide::result::ActionKind::Activate,
+                        output,
+                    )? {
+                        return Ok(true);
+                    }
                     super::activation::activate_provider(adapter, state, &existing, output)?;
                 }
                 ProviderAction::Edit => {
@@ -408,6 +498,9 @@ fn handle_auth_answer<W: std::io::Write>(
                     auth.default_provider_id = false;
                     auth.from_sysom_shortcut = false;
 
+                    if state.auth.host.is_guide() {
+                        auth.collected_values.clear();
+                    }
                     auth.collected_values
                         .insert("provider_id".to_string(), existing.name.clone());
                     if let Some(ref v) = existing.api_key_mask {
@@ -439,17 +532,16 @@ fn handle_auth_answer<W: std::io::Write>(
                             .insert("auth_source".to_string(), v.clone());
                     }
 
-                    if should_apply_aliyun_prepare_for_edit(&existing) {
-                        if apply_aliyun_prepare(auth) {
-                            clear_active_auth_panel(state, output)?;
-                            render_current_auth_panel(state, output)?;
-                            return Ok(true);
-                        }
-                        clear_ecs_auth_source_for_manual_aliyun_edit(
-                            &existing,
-                            &mut auth.collected_values,
-                        );
+                    if should_apply_aliyun_prepare_for_edit(&existing) && apply_aliyun_prepare(auth)
+                    {
+                        clear_active_auth_panel(state, output)?;
+                        render_current_auth_panel(state, output)?;
+                        return Ok(true);
                     }
+                    clear_ecs_auth_source_for_manual_aliyun_edit(
+                        &existing,
+                        &mut auth.collected_values,
+                    );
 
                     auth.phase = AuthPhase::FillingField;
                     auth.current_field = auth.first_editable_field();
@@ -476,22 +568,7 @@ fn handle_auth_answer<W: std::io::Write>(
             Ok(true)
         }
         AuthPhase::ConfirmDelete { provider_idx } => {
-            let deleted_provider_was_active = auth
-                .existing_providers
-                .get(provider_idx)
-                .is_some_and(|provider| provider.is_active);
-            let outcome = submit_delete_confirmation(adapter, auth, provider_idx)
-                .map_err(std::io::Error::other)?;
-            clear_observed_model_after_provider_delete(
-                state,
-                deleted_provider_was_active,
-                &outcome,
-            );
-            clear_active_auth_panel(state, output)?;
-            let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
-            render_delete_outcome(&outcome, &renderer, output)?;
-            render_current_auth_panel(state, output)?;
-            Ok(true)
+            super::delete_confirm::handle_delete_confirmation(adapter, state, provider_idx, output)
         }
         AuthPhase::SelectingProvider => {
             begin_provider_fields(auth);
@@ -530,6 +607,9 @@ fn handle_auth_answer<W: std::io::Write>(
             }
             auth.current_field = auth.editable_field_at_or_after(auth.current_field + 1);
             auth.load_current_field_input();
+            if let Some(draft) = state.auth.guide_drafts.remove(&auth.current_field) {
+                auth.field_input = draft;
+            }
             render_or_submit_auth(adapter, state, output)?;
             Ok(true)
         }
@@ -584,7 +664,12 @@ fn clear_ecs_auth_source_for_manual_aliyun_edit(
     existing: &ExistingProvider,
     values: &mut HashMap<String, String>,
 ) {
-    if should_apply_aliyun_prepare_for_edit(existing) {
+    if existing.provider_type == "aliyun"
+        && matches!(
+            existing.auth_source.as_deref(),
+            Some("ecs_ram_role" | "ecs_identity")
+        )
+    {
         values.remove("auth_source");
     }
 }
@@ -609,6 +694,22 @@ pub(super) fn send_auth_response<W: std::io::Write>(
     state: &mut InlineState,
     output: &mut W,
 ) -> std::io::Result<()> {
+    if state
+        .auth
+        .write_blocked(crate::runtime::guide::result::ActionKind::Configure)
+    {
+        // Restore first so the refusal repaints the retry card instead of the
+        // spent submission card; the repaint writes the notice and the card.
+        if let Some(auth) = state.auth.state.as_mut() {
+            restore_after_failed_submission_at(auth, None);
+        }
+        super::standalone::refuse_unconfirmed_write(
+            state,
+            crate::runtime::guide::result::ActionKind::Configure,
+            output,
+        )?;
+        return Ok(());
+    }
     if state.agent_run.active.is_none()
         && state.auth.state.as_ref().is_some_and(|auth| {
             auth.backend == AuthBackend::CoreRegistry
@@ -637,14 +738,23 @@ pub(super) fn send_auth_response<W: std::io::Write>(
     };
 
     let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
-    let validation_body = auth_validation_body(
-        &provider.id,
-        response.values.get("auth_source").map(String::as_str),
-    );
+    let source = response.values.get("auth_source").map(String::as_str);
+    let validation_body = if state.auth.host.is_guide() {
+        super::prompt::guide_validation_body(state.i18n(), &provider.id, source)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        super::prompt::auth_validation_body(&provider.id, source)
+    };
     renderer.write_notice_panel(
         output,
         NoticePanelModel {
-            title: "Validating configuration...",
+            title: if state.auth.host.is_guide() {
+                state.i18n().t(crate::i18n::MessageId::GuideAuthPending)
+            } else {
+                "Validating configuration..."
+            },
             body: validation_body,
             footer: None,
         },
@@ -666,23 +776,60 @@ pub(super) fn send_auth_response<W: std::io::Write>(
     } else {
         match auth.backend {
             AuthBackend::CoreRegistry => {
+                state.auth.guide_submitted |= state.auth.host.is_guide();
                 let adapter = adapter.ok_or_else(|| {
                     std::io::Error::other("missing adapter for cosh-core auth registry")
                 })?;
-                if let Err(error) = core_auth_configure(adapter, &response) {
+                let result = core_auth_configure(adapter, &response);
+                if result.is_ok() || result.as_ref().is_err_and(|error| error.provider_updated) {
+                    state.auth.guide_drafts.clear();
+                    state.auth.guide_edited = false;
+                }
+                if let Err(error) = result {
+                    if error.provider_updated {
+                        state.auth.completed_ids.insert(auth.id);
+                        return super::completion::finish_partial_configuration(
+                            state,
+                            output,
+                            crate::runtime::guide::result::ActionKind::Configure,
+                        );
+                    }
+                    super::standalone::record_write_result(
+                        state,
+                        crate::runtime::guide::result::ActionKind::Configure,
+                        &Err(error.clone()),
+                    );
                     restore_after_configure_failure(
                         &mut auth,
                         error.code.as_deref(),
                         error.focus_field(&provider_template_id),
                     );
+                    let fields = &auth.current_provider().fields;
+                    state
+                        .auth
+                        .guide_drafts
+                        .retain(|index, _| fields.get(*index).is_some_and(|field| !field.secret));
                     state.auth.state = Some(auth);
                     renderer.write_notice_panel(
                         output,
                         NoticePanelModel {
-                            title: "Credentials were not saved",
+                            title: if error.unconfirmed {
+                                "Change unconfirmed"
+                            } else {
+                                "Credentials were not saved"
+                            },
                             body: vec![
                                 error.message,
-                                "Review the highlighted value and try again.".to_string(),
+                                if error.unconfirmed && state.auth.host.is_guide() {
+                                    state
+                                        .i18n()
+                                        .t(crate::i18n::MessageId::GuideWizardAiWritesHeld)
+                                        .to_string()
+                                } else if error.unconfirmed {
+                                    "Check the current configuration before retrying.".to_string()
+                                } else {
+                                    "Review the highlighted value and try again.".to_string()
+                                },
                             ],
                             footer: None,
                         },
@@ -714,26 +861,11 @@ fn restore_after_configure_failure(
     restore_after_failed_submission_at(auth, field_name);
 }
 
-pub(super) fn auth_validation_body(provider_id: &str, auth_source: Option<&str>) -> Vec<String> {
-    let mut body = vec!["Checking endpoint, credentials, and model.".to_string()];
-    if matches!(
-        provider_id,
-        "dashscope" | "openai_compat" | "coding_plan" | "token_plan"
-    ) || (provider_id == "aliyun" && auth_source != Some("ecs_ram_role"))
-    {
-        body.push(
-            "If read-only model validation is unavailable or cannot verify credentials, validation may make a minimal chat request (max_tokens=1) that consumes a very small amount of quota or incurs a very small charge."
-                .to_string(),
-        );
-    }
-    body
-}
-
 /// Reports whether `event` carries the capture id the auth panel is currently listening on.
 ///
 /// The scoped id is what keeps a keystroke left over from an earlier field from acting on
 /// whichever field is live now.
-fn event_targets_pending_auth(state: &InlineState, event: &ShellEvent) -> bool {
+pub(super) fn event_targets_pending_auth(state: &InlineState, event: &ShellEvent) -> bool {
     let Some(target_id) = event.input.as_deref() else {
         return false;
     };
@@ -745,15 +877,45 @@ fn event_targets_pending_auth(state: &InlineState, event: &ShellEvent) -> bool {
 }
 
 /// Applies ESC to the pending auth panel: one step back, or cancel at the first step.
-fn handle_auth_back<W: std::io::Write>(
+pub(super) fn handle_auth_back<W: std::io::Write>(
     state: &mut InlineState,
     output: &mut W,
 ) -> std::io::Result<()> {
+    if state.auth.host.is_guide() {
+        if state.auth.exit_requested {
+            return Ok(());
+        }
+        let ecs_page = state
+            .auth
+            .state
+            .as_ref()
+            .is_some_and(|a| a.phase != AuthPhase::FillingField);
+        if ecs_page && state.auth.ecs.is_some() {
+            if state
+                .auth
+                .ecs
+                .as_ref()
+                .is_some_and(super::ecs_poll::EcsFlow::is_saving)
+            {
+                return Ok(());
+            }
+            state.auth.menu_reload = true;
+            super::ecs_poll::shutdown(state);
+            clear_active_auth_panel(state, output)?;
+            state.auth.state = None;
+            return Ok(());
+        }
+    }
     let Some(auth) = state.auth.state.as_mut() else {
         return Ok(());
     };
-    match step_back(auth) {
+    match step_back_for_host(auth, state.auth.host) {
         BackOutcome::Redraw => {
+            if auth.phase == AuthPhase::FillingField {
+                if let Some(draft) = state.auth.guide_drafts.remove(&auth.current_field) {
+                    auth.field_input = draft;
+                }
+            }
             clear_active_auth_panel(state, output)?;
             render_current_auth_panel(state, output)
         }
@@ -765,14 +927,67 @@ pub(super) fn cancel_auth_panel<W: std::io::Write>(
     state: &mut InlineState,
     output: &mut W,
 ) -> std::io::Result<()> {
-    if super::ecs_poll::cancel(state, output)? {
+    let retained_question = super::first_use::handles(state)
+        .then(|| {
+            state
+                .agent_run
+                .active
+                .as_ref()
+                .and_then(|run| run.request.user_input.clone())
+        })
+        .flatten();
+    let committed = super::oauth_task::shutdown(state);
+    if state.auth.host.is_guide() {
+        state.auth.outcome.reason = crate::runtime::guide::result::EndReason::Cancelled;
+        state.auth.exit_requested = true;
+    }
+    crate::runtime::startup::session::cancel_initial_question(state);
+    let cancel_run = state.auth.state.as_ref().is_some_and(|auth| {
+        auth.backend == AuthBackend::ActiveRun
+            && state.agent_run.active.as_ref().is_some_and(|run| {
+                run.governed_events.iter().any(|event| {
+                    matches!(
+                        &event.event,
+                        crate::runtime::prelude::AgentEvent::AuthRequired {
+                            run_id, request_id, ..
+                        } if run_id == &run.request.id && request_id == &auth.request_id
+                    )
+                })
+            })
+    });
+    if super::ecs_poll::cancel(state, output)? && !cancel_run {
         return Ok(());
     }
     clear_active_auth_panel(state, output)?;
+    super::oauth_task::show_cancel_result(state, output, committed)?;
     if let Some(auth) = state.auth.state.as_ref() {
         state.auth.completed_ids.insert(auth.id.clone());
     }
     state.auth.state = None;
+    if cancel_run {
+        crate::runtime::cancel::cancel_active_agent_run(state, output)?;
+        if let Some(question) = retained_question {
+            let message = if state.language == crate::config::Language::ZhCn {
+                "已取消，原问题未发送。请用 ?? 重新提问；不会自动执行或重播。"
+            } else {
+                "The question was not sent. Ask it again with ??; nothing runs or replays automatically."
+            };
+            RatatuiInlineRenderer::for_terminal()
+                .with_language(state.language)
+                .write_notice_panel(
+                    output,
+                    NoticePanelModel {
+                        title: "Auth cancelled",
+                        body: vec![
+                            message.into(),
+                            crate::evidence::clean_terminal_control_sequences(&question),
+                        ],
+                        footer: None,
+                    },
+                )?;
+        }
+        return output.flush();
+    }
 
     let renderer = RatatuiInlineRenderer::for_terminal().with_language(state.language);
     renderer.write_notice_panel(
@@ -784,96 +999,11 @@ pub(super) fn cancel_auth_panel<W: std::io::Write>(
         },
     )?;
 
-    crate::slash::prompt::write_shell_prompt(state, output)?;
+    if !state.auth.host.is_guide() {
+        crate::slash::prompt::write_shell_prompt(state, output)?;
+    }
     output.flush()?;
     Ok(())
-}
-
-pub(crate) fn render_auth_card_actions<W: std::io::Write>(
-    events: &[ShellEvent],
-    adapter: &AdapterInstance,
-    state: &mut InlineState,
-    output: &mut W,
-    event_index_base: usize,
-) -> std::io::Result<()> {
-    if !has_pending_auth(state) {
-        return Ok(());
-    }
-    for (idx, event) in events.iter().enumerate() {
-        let event_index = event_index_base + idx;
-        if event.kind != ShellEventKind::UserInputIntercepted {
-            continue;
-        }
-        if !is_auth_card_component(event.component.as_deref()) {
-            continue;
-        }
-        let dedup_key = stable_event_key("auth-card", event_index, event);
-        if !state.auth.handled_card_events.insert(dedup_key) {
-            continue;
-        }
-        match event.message.as_deref() {
-            Some("focus") => {
-                if let Some((id, selected)) = parse_card_id_usize(event) {
-                    handle_auth_focus(state, &id, selected, output)?;
-                }
-            }
-            Some("input") => {
-                if let Some((id, text)) = parse_card_id_text(event) {
-                    handle_auth_input(state, &id, &text, output)?;
-                }
-            }
-            Some("answer") => {
-                if let Some(answer) = event.input.as_deref() {
-                    let auth_id = state.auth.state.as_ref().map(|a| a.id.clone());
-                    if let Some(id) = auth_id {
-                        handle_auth_answer(adapter, state, &id, answer, output)?;
-                        let key = stable_event_key("question-answer", event_index, event);
-                        state.questions.handled_answers.insert(key);
-                    }
-                }
-            }
-            // An empty Enter on a non-secret field arrives as `question_submit_empty`, not
-            // `answer` (secret fields send an empty `answer` instead). Without this arm the
-            // keystroke is dropped, so "Enter to keep current value" never advances an edit.
-            // The event carries the scoped capture id, and routing it through the same
-            // matches_auth_capture check is what keeps a stale `field-N` submission from
-            // advancing whichever field is live now.
-            Some("question_submit_empty") => {
-                if let Some(capture_id) = event.input.as_deref() {
-                    if handle_auth_answer(adapter, state, capture_id.trim(), "", output)? {
-                        let key = stable_event_key("question-answer", event_index, event);
-                        state.questions.handled_answers.insert(key);
-                    }
-                }
-            }
-            // ESC steps back through the form one prompt at a time; Ctrl+C
-            // (`question_abort`) keeps abandoning `/auth` outright, so the multi-step flow
-            // never costs the user their usual interrupt.
-            Some("question_cancel") if event_targets_pending_auth(state, event) => {
-                handle_auth_back(state, output)?;
-            }
-            Some("cancel") | Some("question_abort") if event_targets_pending_auth(state, event) => {
-                cancel_auth_panel(state, output)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn is_auth_card_component(component: Option<&str>) -> bool {
-    matches!(component, Some("card") | Some("card_secret"))
-}
-
-fn parse_card_id_usize(event: &ShellEvent) -> Option<(String, usize)> {
-    let (id, val) = event.input.as_deref()?.split_once(':')?;
-    let val = val.trim().parse::<usize>().ok()?;
-    Some((id.trim().to_string(), val))
-}
-
-fn parse_card_id_text(event: &ShellEvent) -> Option<(String, String)> {
-    let (id, text) = event.input.as_deref()?.split_once(':')?;
-    Some((id.trim().to_string(), text.to_string()))
 }
 
 #[cfg(test)]

@@ -7,7 +7,9 @@
 //! `None` or safe defaults.
 
 use std::path::PathBuf;
-use std::process::Command;
+
+#[cfg(unix)]
+mod probe;
 
 use serde::{Deserialize, Serialize};
 
@@ -135,10 +137,7 @@ fn detect_libc(target_os: &str) -> Option<String> {
     if target_os != "linux" {
         return None;
     }
-    // TODO(owner: env-detection, when: external command probes are centralized):
-    // Run `ldd --version` and `uname -r` through a Rust-side timeout so
-    // `EnvService::detect` cannot hang behind a stuck PATH entry or probe binary.
-    if let Ok(out) = Command::new("ldd").arg("--version").output() {
+    if let Some(out) = run_probe("ldd", "--version") {
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -157,12 +156,25 @@ fn detect_libc(target_os: &str) -> Option<String> {
 }
 
 fn detect_kernel() -> Option<String> {
-    let out = Command::new("uname").arg("-r").output().ok()?;
+    let out = run_probe("uname", "-r")?;
     if !out.status.success() {
         return None;
     }
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+#[cfg(unix)]
+fn run_probe(program: &str, argument: &str) -> Option<std::process::Output> {
+    probe::run(program, argument)
+}
+
+#[cfg(not(unix))]
+fn run_probe(program: &str, argument: &str) -> Option<std::process::Output> {
+    std::process::Command::new(program)
+        .arg(argument)
+        .output()
+        .ok()
 }
 
 /// Parse an `os-release(5)` document into an [`OsReleaseInfo`].

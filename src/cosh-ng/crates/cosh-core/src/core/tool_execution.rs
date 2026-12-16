@@ -24,10 +24,10 @@ use crate::tool::ask_user_question::{
 };
 use crate::tool::ToolResult;
 
-use super::{CoshCore, PendingToolCall};
+use super::{ControlWaitResult, CoshCore, PendingToolCall};
 
 /// Marker introducing an in-band question inside assistant text.
-const IN_BAND_MARKER: &str = "COSH_QUESTION:";
+pub(super) const IN_BAND_MARKER: &str = "COSH_QUESTION:";
 
 /// What the assistant's plain text carries on the in-band question route.
 ///
@@ -342,7 +342,8 @@ impl CoshCore {
     ///
     /// # Errors
     ///
-    /// Propagates audit-recording failures, which abort the turn.
+    /// Pairs audit-recording failures with an unexecuted result before returning
+    /// the error, so the caller can close the remaining batch and abort the turn.
     pub(super) async fn dispatch_ask_user_tool_call<W, R>(
         &mut self,
         scope: CoreAuditScope<'_>,
@@ -351,7 +352,7 @@ impl CoshCore {
         tool_kind: &str,
         reader: &mut tokio::io::Lines<R>,
         writer: &mut W,
-    ) -> Result<Option<ToolResult>, String>
+    ) -> Result<Option<ControlWaitResult>, String>
     where
         W: Write,
         R: AsyncBufReadExt + Unpin,
@@ -408,12 +409,18 @@ impl CoshCore {
             }
         };
 
-        self.audit
-            .record_tool_execution_started(scope, &call.name, &tool_data)?;
+        if let Err(error) = self
+            .audit
+            .record_tool_execution_started(scope, &call.name, &tool_data)
+        {
+            self.reject_tool_audit_failure(scope, writer, call, &tool_data, &error);
+            return Err(error);
+        }
         let tool_start = Instant::now();
-        let result = self
+        let wait = self
             .handle_ask_user(&params, Some(&call.id), reader, writer)
             .await;
+        let result = &wait.result;
         let duration_ms = tool_start.elapsed().as_millis() as u64;
         self.audit.record_tool_terminal(
             scope,
@@ -426,7 +433,7 @@ impl CoshCore {
         // Counted like any other tool call so a single rejection cannot make the
         // question tool look like it always fails.
         self.note_tool_call_metrics(result.is_error, duration_ms);
-        Ok(Some(result))
+        Ok(Some(wait))
     }
 
     /// Record one completed tool call in the per-turn metrics.
@@ -490,6 +497,27 @@ impl CoshCore {
         result
     }
 
+    /// Close a requested call whose required audit barrier prevented execution.
+    pub(super) fn reject_tool_audit_failure<W: Write>(
+        &mut self,
+        scope: CoreAuditScope<'_>,
+        writer: &mut W,
+        call: &PendingToolCall,
+        tool_data: &AuditToolData,
+        error: &str,
+    ) {
+        let result = self.reject_tool_arguments(
+            scope,
+            &call.name,
+            &call.id,
+            tool_data,
+            format!("Tool call not executed: required audit record failed: {error}"),
+        );
+        if !(call.name == ask_user_question::TOOL_NAME && self.tools.supports_ask_user_question()) {
+            self.emit_provider_native_tool_result(writer, &call.id, &result);
+        }
+    }
+
     /// Fail a tool call whose arguments were rejected before execution.
     ///
     /// Audits the call as failed without a `tool.execution.started` record and
@@ -536,7 +564,7 @@ impl CoshCore {
         tool_use_id: Option<&str>,
         reader: &mut tokio::io::Lines<R>,
         writer: &mut W,
-    ) -> ToolResult
+    ) -> ControlWaitResult
     where
         W: Write,
         R: AsyncBufReadExt + Unpin,
@@ -574,13 +602,11 @@ impl CoshCore {
             return ToolResult::error(format!(
                 "question was not answered: delivery could not be confirmed ({})",
                 error.class()
-            ));
+            ))
+            .into();
         }
 
-        match self.wait_for_answer(&request_id, reader).await {
-            Some(answer) => ToolResult::success(answer),
-            None => ToolResult::error("User did not answer (interrupted or disconnected)"),
-        }
+        self.wait_for_answer(&request_id, reader).await
     }
 }
 

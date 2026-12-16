@@ -30,12 +30,22 @@ fn render_raw_inline_event_view<W: Write>(
     shell_label: &str,
     inline_state: &mut InlineState,
 ) -> std::io::Result<RawObserverAction> {
+    if inline_state.startup_session.compact && !inline_state.rendered_startup_banner {
+        if let Some(prompt) = view.prompt_snapshot() {
+            inline_state.startup_session.prompt_snapshot = Some(prompt.clone());
+        }
+    }
+    inline_state
+        .startup_session
+        .login_invitation
+        .observe_prompt(view.prompt_snapshot());
     let snapshot = ShellEventSnapshot::with_base(view.base(), view.events());
     if let Some(audit) = inline_state.audit.as_mut() {
         let batch = snapshot.batch_since(inline_state.control.event_cursor());
         audit.observe_shell_event_batch(batch.events);
     }
     let mut terminal_output = CrLfWriter::new(output);
+    crate::approval::panel::redraw_approval_if_size_changed(inline_state, &mut terminal_output)?;
     if inline_state.questions.active_panel_id.is_some() {
         redraw_active_question_if_width_changed(
             inline_state,
@@ -58,6 +68,9 @@ fn render_raw_inline_event_view<W: Write>(
     {
         return Ok(RawObserverAction::InvalidateApprovalCapture(id));
     }
+    if let Some(id) = inline_state.auth.ecs_trial.take_invalidation() {
+        return Ok(RawObserverAction::InvalidateTrialCapture(id));
+    }
     if let Some(request) = inline_state
         .control
         .shell_handoff_mut()
@@ -72,14 +85,36 @@ fn render_raw_inline_event_view<W: Write>(
         }
         return Ok(RawObserverAction::EmitToPty(request));
     }
+    sync_pending_question_panel(inline_state, &mut terminal_output)?;
     if let Some(capture) = pending_card_capture(inline_state) {
         return Ok(RawObserverAction::CaptureInput(capture));
     }
+    if inline_state.auth.ecs_trial.preference_job.is_some() {
+        return Ok(RawObserverAction::HoldShellOutput);
+    }
     if inline_state.trigger_pty_prompt {
         inline_state.trigger_pty_prompt = false;
+        let ghost_route = std::mem::take(&mut inline_state.pending_input_ghost_route);
+        let suggestion_surface = match &ghost_route {
+            crate::raw_input::PromptGhostRoute::AgentSelection { candidates, .. } => {
+                let items = candidates
+                    .iter()
+                    .map(|candidate| crate::ui::guidance::SuggestionItem {
+                        id: candidate.suggestion_id.clone(),
+                        question: candidate.text.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                let (width, height) = ratatui::crossterm::terminal::size().unwrap_or((80, 0));
+                Some(crate::ui::guidance::suggestion_surface_payload(
+                    &items, width, height,
+                ))
+            }
+            _ => None,
+        };
         return Ok(RawObserverAction::RestorePrompt {
             ghost_text: inline_state.pending_input_ghost.take(),
-            ghost_route: std::mem::take(&mut inline_state.pending_input_ghost_route),
+            ghost_route,
+            suggestion_surface,
         });
     }
     let shell_busy = inline_state.control.shell_busy();
@@ -155,6 +190,7 @@ fn shell_handoff_timeout_recovery_action_with_timeout<W: Write>(
             return Ok(Some(RawObserverAction::RestorePrompt {
                 ghost_text: None,
                 ghost_route: Default::default(),
+                suggestion_surface: None,
             }));
         }
         return Ok(None);
@@ -229,6 +265,9 @@ pub(crate) fn render_inline_guidance<W: Write>(
 }
 
 pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCapture> {
+    if let Some(capture) = crate::auth::trial::pending_capture(state) {
+        return Some(capture);
+    }
     // #1721 D13: an open draft card owns every keystroke until submit/cancel.
     if let Some(draft) = state.prompt_draft.as_ref() {
         return Some(draft.capture());
@@ -295,11 +334,16 @@ pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCaptur
         return Some(capture);
     }
 
-    if let Some(capture) = pending_question_capture(state) {
+    // #6717: an active auth flow owns the capture even when an agent question
+    // is pending. A question card renders free text in the clear and its
+    // Enter goes to the question answer path, so letting it preempt a masked
+    // secret field echoes the secret and leaks it to the agent. The question
+    // stays pending and takes the capture once auth ends.
+    if let Some(capture) = crate::auth::runtime::pending_auth_capture(state) {
         return Some(capture);
     }
 
-    if let Some(capture) = crate::auth::runtime::pending_auth_capture(state) {
+    if let Some(capture) = pending_question_capture(state) {
         return Some(capture);
     }
 
@@ -319,6 +363,34 @@ pub(crate) fn pending_card_capture(state: &InlineState) -> Option<RawInputCaptur
                 &state.approvals.requests,
             ),
         })
+        .or_else(|| crate::runtime::startup::session::initial_question_capture(state))
+}
+
+/// Shows the pending question when it owns the raw-input capture but its card
+/// is not on screen. A question recorded while an auth flow held the capture
+/// stays pending yet unpainted (see `pending_card_capture`); once any auth
+/// path releases the capture, this repaints the card so the visible panel
+/// matches where keystrokes actually go.
+fn sync_pending_question_panel<W: Write>(
+    state: &mut InlineState,
+    output: &mut W,
+) -> std::io::Result<()> {
+    let Some(RawInputCapture::Question { id, .. }) = pending_card_capture(state) else {
+        return Ok(());
+    };
+    if state.questions.active_panel_id.as_deref() == Some(id.as_str()) {
+        return Ok(());
+    }
+    let still_pending = state
+        .questions
+        .items
+        .iter()
+        .any(|question| question.id == id && question.answer.is_none());
+    if !still_pending {
+        return Ok(());
+    }
+    crate::runtime::question_terminal::clear_active_question_panel(state, output)?;
+    crate::question::runtime::render_user_questions(state, std::slice::from_ref(&id), output)
 }
 
 pub(crate) fn shell_has_active_foreground_command(events: &[ShellEvent]) -> bool {

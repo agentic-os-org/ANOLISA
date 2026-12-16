@@ -278,6 +278,30 @@ def test_remote_identity_emails_are_low_confidence(text):
     assert finding["metadata"]["context"] == "remote_identity"
 
 
+@pytest.mark.parametrize(
+    "text",
+    (
+        "ssh://\nalice@company.cn",
+        "rsync://\nbob@securecorp.cn",
+        "sftp://\n\nalice@company.cn",
+        "scp:// alice@company.cn",
+    ),
+)
+def test_uri_prefix_ending_at_a_line_break_is_not_remote_identity(text):
+    # The remote-identity URI prefix must end immediately before the address.
+    # A `$` anchor also matches before one trailing newline, which made the
+    # single-newline case classify as a remote identity while a space or a
+    # blank line in the same position did not.
+    hidden = _scan(text)
+    shown = _scan(text, include_low_confidence=True)
+
+    assert _types(hidden) == {"email"}
+    assert _types(shown) == {"email"}
+    finding = shown["findings"][0]
+    assert finding["confidence"] >= 0.82
+    assert "context" not in finding["metadata"]
+
+
 def test_mailto_and_ambiguous_email_shapes_remain_detected():
     result = _scan(
         "mailto:alice@securecorp.cn, literal git@github.com, and lhs@module.py"
@@ -353,9 +377,10 @@ def test_scp_style_git_repository_without_slash_is_low_confidence():
 def test_many_emails_do_not_trigger_quadratic_remote_context_scans():
     text = "alice@securecorp.cn " * 15_000
 
-    started = time.perf_counter()
+    # CPU time stays stable when pytest-xdist runs workers in parallel.
+    started = time.process_time()
     findings = RegexPiiDetector().detect(text)
-    elapsed = time.perf_counter() - started
+    elapsed = time.process_time() - started
 
     assert len(findings) == 15_000
     assert elapsed < 2.0

@@ -65,11 +65,12 @@ build-cli: ## Build agent-sec-cli wheel with maturin (Rust + Python)
 
 .PHONY: build-cli-v2
 build-cli-v2: ## Build V2 Rust CLI and daemon binaries
-	cd v2 && $(CARGO_BUILD_ENV) CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))" $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace
+	cd v2 && $(CARGO_BUILD_ENV) ASC_GATEWAY_DATADIR="$(BUILD_GATEWAY_DATADIR)" CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))" $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace
 	install -d -m 0755 $(V2_BIN_BUILD_DIR)
 	cp -p "$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-cli" \
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon" \
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon-health" \
+		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/asc-sandbox-docker-guard" \
 		$(V2_BIN_BUILD_DIR)/
 
 .PHONY: setup
@@ -143,13 +144,30 @@ build-all: build-all-v2 ## Build all components with the V2 Rust CLI/daemon
 build-all-v1: $(call component_build_targets,build-cli) ## Build all components with the V1 Python CLI
 	@echo "📦 All artifacts collected to $(BUILD_DIR)/"
 
+.PHONY: stage-gateway
+stage-gateway: ## Stage static secret gateway assets without installing mitmproxy
+	install -d -m 0755 "$(BUILD_DIR)/gateway"
+	install -m 0644 v2/gateway/addon/asc_gateway_addon.py \
+		v2/gateway/addon/asc_gateway_policy.py v2/gateway/mitmproxy.provenance \
+		packaging/gateway/agent-sec-gateway.service.in packaging/gateway/gateway.conf \
+		"$(BUILD_DIR)/gateway/"
+	install -m 0644 v2/crates/asc-gateway-plan/policies/github.cedar \
+		"$(BUILD_DIR)/gateway/github.cedar"
+	install -m 0755 packaging/gateway/install-mitmproxy.sh "$(BUILD_DIR)/gateway/"
+
 .PHONY: build-all-v2
-build-all-v2: $(call component_build_targets,build-cli-v2) ## Build all components with the V2 Rust CLI/daemon
+build-all-v2: $(call component_build_targets,build-cli-v2) stage-gateway ## Build all components with the V2 Rust CLI/daemon
 	@echo "📦 All artifacts collected to $(BUILD_DIR)/"
+
+.PHONY: build-core
+build-core: build-sandbox build-cli-v2 stage-gateway stage-skills stage-component-manifest ## Prepare V2 core and skills without framework plugins
+
+.PHONY: build-core-with-cosh
+build-core-with-cosh: build-core stage-cosh-extension ## Prepare V2 core, skills and the Cosh extension
 
 .PHONY: build-all-v2-offline
 build-all-v2-offline: OFFLINE_BUILD := 1
-build-all-v2-offline: $(call component_build_targets,build-cli-v2) ## Build V2 components from vendored dependencies only
+build-all-v2-offline: $(call component_build_targets,build-cli-v2) stage-gateway ## Build V2 components from vendored dependencies only
 	@echo "📦 Offline V2 artifacts collected to $(BUILD_DIR)/"
 
 .PHONY: build-all-source-v2

@@ -4,12 +4,12 @@ use agentsight_audit::{
     AuditError as SecurityStoreError, AuditEventFilter as SecurityEventFilter,
     AuditMaintenancePolicy, AuditStore as SecurityStore, ContainmentAction,
     ContainmentActivationResult, ContainmentClaimResult, ContainmentFailureStage,
-    ContainmentLifecycle, RiskCase, RiskCaseStatus, RiskSeverity,
+    ContainmentLifecycle, RiskCase, RiskCaseStatus, RiskSeverity, event_result,
 };
 use agentsight_enforcement_protocol::{
-    DestinationClass, Effect, EventIdentity, FileAction, NetworkAction, NetworkDirection,
-    PolicyDecision, PolicyMode, SecurityEvent, SecurityEventKind, TaintTransition,
-    TaintTransitionKind,
+    DestinationClass, Effect, EnforcementStateEvent, EventIdentity, FileAction, NetworkAction,
+    NetworkDirection, PolicyDecision, PolicyMode, SecurityEvent, SecurityEventKind,
+    TaintTransition, TaintTransitionKind,
 };
 use agentsight_sqlite_lifecycle::MaintenanceStatus;
 use uuid::Uuid;
@@ -139,6 +139,24 @@ fn fixture_taint_transition(occurred_at_ns: u64) -> SecurityEvent {
         target_pid: 4242,
         target_process_start_time: 99,
         reason: "credential source read".into(),
+    });
+    event
+}
+
+fn fixture_enforcement_state(
+    occurred_at_ns: u64,
+    code: &str,
+    ready: bool,
+    dropped_events: Option<u64>,
+) -> SecurityEvent {
+    let mut event = fixture_file_action("~/.ssh/id_rsa", occurred_at_ns);
+    event.kind = SecurityEventKind::EnforcementState(EnforcementStateEvent {
+        policy_id: Some("credential-exfiltration".into()),
+        policy_revision: Some(3),
+        code: code.into(),
+        ready,
+        message: "enforcement state fixture".into(),
+        dropped_events,
     });
     event
 }
@@ -878,6 +896,110 @@ fn summary_counts_one_blocked_decision_for_a_full_blocked_chain() {
 }
 
 #[test]
+fn summary_ignores_an_agent_display_name_that_reads_evidence_loss() {
+    // The loss aggregate reads the serialized event as text, so identity and
+    // policy metadata carrying the state code spelled a ready subscription as
+    // lost evidence. Only the enforcement state code may decide the count.
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+    let mut restored = fixture_enforcement_state(100, "subscription_restored", true, None);
+    restored.identity.agent_name = Some("evidence_loss".into());
+    store
+        .insert_event(&restored)
+        .expect("state event should insert");
+
+    let summary = store.summary().expect("summary should load");
+
+    assert_eq!(summary.total_events, 1);
+    assert_eq!(summary.evidence_loss_events, 0);
+}
+
+#[test]
+fn filtered_summary_ignores_a_policy_identifier_that_reads_evidence_loss() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+    let mut restored = fixture_enforcement_state(100, "subscription_restored", true, None);
+    let SecurityEventKind::EnforcementState(state) = &mut restored.kind else {
+        panic!("fixture must be an enforcement state event");
+    };
+    state.policy_id = Some("evidence_loss".into());
+    store
+        .insert_event(&restored)
+        .expect("state event should insert");
+
+    let summary = store
+        .summary_filtered(&SecurityEventFilter {
+            event_type: Some("enforcement_state".into()),
+            result: Some("ready".into()),
+            ..SecurityEventFilter::default()
+        })
+        .expect("filtered summary should load");
+
+    assert_eq!(summary.total_events, 1);
+    assert_eq!(summary.evidence_loss_events, 0);
+}
+
+#[test]
+fn summary_counts_one_evidence_loss_state_event_reporting_many_drops() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+    let lost = fixture_enforcement_state(100, "evidence_loss", false, Some(7));
+    store
+        .insert_event(&lost)
+        .expect("state event should insert");
+    store
+        .insert_event(&fixture_enforcement_state(
+            200,
+            "subscription_restored",
+            true,
+            None,
+        ))
+        .expect("recovery event should insert");
+
+    let summary = store.summary().expect("summary should load");
+
+    assert_eq!(summary.total_events, 2);
+    assert_eq!(summary.evidence_loss_events, 1);
+}
+
+#[test]
+fn summary_survives_malformed_persisted_event_json() {
+    let path = security_db_path("summary-malformed-event-json");
+    {
+        let store = SecurityStore::open(&path).expect("fixture store should open");
+        store
+            .insert_event(&fixture_enforcement_state(
+                100,
+                "evidence_loss",
+                false,
+                Some(1),
+            ))
+            .expect("state event should insert");
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).expect("fixture database should open");
+        conn.execute(
+            "INSERT INTO security_events (
+                event_id, event_type, occurred_at_ns, observed_at_ns, agent_id, agent_name,
+                session_id, pid, process_start_time, binding_id, policy_id, policy_revision,
+                result, destination_class, event_json
+             ) VALUES ('malformed', 'enforcement_state', 200, 200, 'hermes-test', NULL,
+                       NULL, 4242, 99, '00000000-0000-0000-0000-000000000001', NULL, NULL,
+                       'degraded', NULL, '{truncated')",
+            [],
+        )
+        .expect("malformed fixture row should insert");
+    }
+
+    let store = SecurityStore::open(&path).expect("fixture store should reopen");
+    let summary = store
+        .summary()
+        .expect("malformed JSON must not fail the aggregate");
+
+    assert_eq!(summary.total_events, 2);
+    assert_eq!(summary.evidence_loss_events, 1);
+    drop(store);
+    fs::remove_file(path).expect("fixture database should be removed");
+}
+
+#[test]
 fn session_pages_group_the_complete_event_set_before_pagination() {
     let store = SecurityStore::open_in_memory().expect("fixture store should open");
     for index in 0..1_005_u64 {
@@ -1532,4 +1654,390 @@ fn case_index_maps_agent_policy_revision_triplet_to_latest_case() {
         )),
         Some(&other_id)
     );
+}
+
+fn result_fixture(event_id: Uuid, succeeded: bool, errno: Option<i32>, at: u64) -> SecurityEvent {
+    SecurityEvent {
+        event_id,
+        occurred_at_ns: at,
+        observed_at_ns: at,
+        identity: EventIdentity {
+            binding_id: Uuid::new_v4(),
+            agent_id: "agent".into(),
+            agent_name: None,
+            session_id: None,
+            conversation_id: None,
+            tool_call_id: None,
+            pid: 42,
+            process_start_time: 420,
+            ppid: Some(1),
+            cgroup_id: None,
+            protocol_version: 1,
+            enforcer_version: "test".into(),
+            actplane_revision: "test".into(),
+        },
+        kind: SecurityEventKind::FileAction(FileAction {
+            policy_id: "file-deletion-policy".into(),
+            policy_revision: 1,
+            operation: "unlink".into(),
+            path: "~/reports".into(),
+            resource_class: "protected_path".into(),
+            succeeded,
+            errno,
+            rule_id: Some("deny-delete".into()),
+        }),
+    }
+}
+
+#[test]
+fn a_policy_denied_file_operation_is_stored_as_blocked() {
+    // The backend reports a policy denial as `EPERM` on the file action itself.
+    // Labelling that `failed` kept denied deletions out of the blocked filter
+    // and out of the blocked totals, so an operator looking for blocked file
+    // operations never saw them.
+    let store = SecurityStore::open_in_memory().expect("in-memory store should open");
+    let denied = result_fixture(Uuid::new_v4(), false, Some(1), 100);
+    let io_error = result_fixture(Uuid::new_v4(), false, Some(2), 200);
+    let allowed = result_fixture(Uuid::new_v4(), true, None, 300);
+    for event in [&denied, &io_error, &allowed] {
+        store.insert_event(event).expect("event should persist");
+    }
+
+    let blocked = store
+        .list_events(&SecurityEventFilter {
+            result: Some("blocked".into()),
+            ..SecurityEventFilter::default()
+        })
+        .expect("filtered query should work");
+    assert_eq!(
+        blocked
+            .items
+            .iter()
+            .map(|item| item.event_id)
+            .collect::<Vec<_>>(),
+        vec![denied.event_id],
+        "a denied file operation must be filterable as blocked"
+    );
+
+    // A genuine I/O failure is not a policy denial and must stay distinct.
+    let failed = store
+        .list_events(&SecurityEventFilter {
+            result: Some("failed".into()),
+            ..SecurityEventFilter::default()
+        })
+        .expect("filtered query should work");
+    assert_eq!(
+        failed
+            .items
+            .iter()
+            .map(|item| item.event_id)
+            .collect::<Vec<_>>(),
+        vec![io_error.event_id],
+        "an ordinary file error must not masquerade as a policy denial"
+    );
+
+    // The label the API returns is the label the filter matched, so the two
+    // cannot drift apart the way two separate derivations would.
+    assert_eq!(event_result(&denied), "blocked");
+    assert_eq!(event_result(&io_error), "failed");
+    assert_eq!(event_result(&allowed), "allowed");
+}
+
+#[test]
+fn blocked_evidence_does_not_steal_pending_activation_claim() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+    let action = containment_action(ContainmentLifecycle::Pending);
+    store
+        .upsert_case(&fixture_case(action.case_id, RiskCaseStatus::Open), &[])
+        .expect("case should persist");
+    store
+        .claim_containment_action(&action)
+        .expect("action should be claimed");
+
+    store
+        .append_containment_evidence(action.case_id, action.binding_id, &[], 95, true, 500)
+        .expect("blocked evidence should append");
+
+    assert_eq!(
+        store
+            .activate_containment_action(action.action_id, action.updated_at_ns, 600)
+            .expect("activation should succeed"),
+        ContainmentActivationResult::Activated,
+        "blocked evidence must not overwrite the action's CAS generation timestamp"
+    );
+    let stored = store
+        .containment_action(action.action_id)
+        .expect("action query should work")
+        .expect("action should exist");
+    assert_eq!(stored.lifecycle_state, ContainmentLifecycle::Active);
+    assert_eq!(stored.blocked_at_ns, Some(500));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mark_containment_blocked_does_not_steal_reconciliation_claim() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+    let action = containment_action(ContainmentLifecycle::Active);
+    store
+        .upsert_case(&fixture_case(action.case_id, RiskCaseStatus::Open), &[])
+        .expect("case should persist");
+    store
+        .insert_containment_action(&action)
+        .expect("action should insert");
+
+    let mut claimed = store
+        .claim_containment_reconciliation(&action, 1_000)
+        .expect("claim should query")
+        .expect("due active action should be claimed");
+    let claimed_at_ns = claimed.updated_at_ns;
+
+    store
+        .mark_containment_blocked(action.binding_id, 2_000)
+        .expect("late block during detach should succeed");
+
+    claimed.lifecycle_state = ContainmentLifecycle::Expired;
+    claimed.next_retry_at_ns = None;
+    claimed.updated_at_ns = 2_500;
+    assert!(
+        store
+            .finish_containment_reconciliation(
+                &claimed,
+                ContainmentLifecycle::Expiring,
+                claimed_at_ns,
+            )
+            .expect("finish should execute"),
+        "mark_containment_blocked must not invalidate an active reconciliation claim"
+    );
+    let stored = store
+        .containment_action(action.action_id)
+        .expect("action query should work")
+        .expect("action should exist");
+    assert_eq!(stored.lifecycle_state, ContainmentLifecycle::Expired);
+    assert_eq!(stored.blocked_at_ns, Some(2_000));
+}
+
+#[test]
+fn retention_preserves_latest_unexpired_and_referenced_policy_revisions() {
+    let store = SecurityStore::open_in_memory().expect("fixture store should open");
+
+    // Superseded and older than cutoff (10): eligible for age purge.
+    store
+        .register_policy_revision("credential-exfiltration", 1, r#"{"rev":1}"#, 5)
+        .expect("rev 1 should persist");
+    // Superseded but created at or after cutoff (10): must survive purge_before(10).
+    store
+        .register_policy_revision("credential-exfiltration", 2, r#"{"rev":2}"#, 15)
+        .expect("rev 2 should persist");
+    // Latest revision for its policy even though created_at_ns < 10: must survive.
+    store
+        .register_policy_revision("credential-exfiltration", 3, r#"{"rev":3}"#, 5)
+        .expect("rev 3 should persist");
+
+    // Brand-new active policy with zero events or cases: must survive.
+    store
+        .register_policy_revision("file-deletion", 1, r#"{"mode":"enforce"}"#, 20)
+        .expect("active policy should persist");
+
+    // Superseded expired revision still referenced by an open risk case: must survive.
+    store
+        .register_policy_revision("case-referenced", 1, r#"{"rev":1}"#, 1)
+        .expect("case-referenced rev 1 should persist");
+    store
+        .register_policy_revision("case-referenced", 2, r#"{"rev":2}"#, 2)
+        .expect("case-referenced rev 2 should persist");
+    let mut open_case = fixture_case(Uuid::new_v4(), RiskCaseStatus::Open);
+    open_case.policy_id = "case-referenced".into();
+    open_case.policy_revision = 1;
+    open_case.updated_at_ns = 1;
+    store
+        .upsert_case(&open_case, &[])
+        .expect("open case should persist");
+
+    // Superseded expired revision still referenced by a retained security event: must survive
+    // until that event itself expires.
+    store
+        .register_policy_revision("event-referenced", 1, r#"{"rev":1}"#, 1)
+        .expect("event-referenced rev 1 should persist");
+    store
+        .register_policy_revision("event-referenced", 2, r#"{"rev":2}"#, 2)
+        .expect("event-referenced rev 2 should persist");
+    let mut retained_event = fixture_file_action("~/.ssh/id_rsa", 25);
+    let SecurityEventKind::FileAction(action) = &mut retained_event.kind else {
+        panic!("fixture must be a file action");
+    };
+    action.policy_id = "event-referenced".into();
+    action.policy_revision = 1;
+    store
+        .insert_event(&retained_event)
+        .expect("retained event should insert");
+
+    let deleted_first = store.purge_before(10).expect("first purge should succeed");
+    assert_eq!(
+        deleted_first, 1,
+        "only expired, superseded, unreferenced revision should be deleted"
+    );
+
+    // Every preserved revision must still enforce immutability against conflicting contents.
+    for (policy_id, revision) in [
+        ("credential-exfiltration", 2),
+        ("credential-exfiltration", 3),
+        ("file-deletion", 1),
+        ("case-referenced", 1),
+        ("case-referenced", 2),
+        ("event-referenced", 1),
+        ("event-referenced", 2),
+    ] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 50)
+            .expect_err("preserved revision must still reject conflicting contents");
+        assert!(
+            matches!(
+                err,
+                SecurityStoreError::PolicyRevisionConflict {
+                    policy_id: ref id,
+                    revision: rev,
+                } if id == policy_id && rev == revision
+            ),
+            "unexpected error for {policy_id}@{revision}: {err:?}"
+        );
+    }
+
+    // The expired superseded revision was removed, so its slot is no longer retained.
+    store
+        .register_policy_revision("credential-exfiltration", 1, r#"{"reused":true}"#, 50)
+        .expect("purged superseded revision should no longer block registration");
+
+    // Once cutoff advances past 25, the referencing event and rev 2 both become eligible,
+    // while latest revisions and case-referenced rev 1 remain protected.
+    let deleted_second = store.purge_before(30).expect("second purge should succeed");
+    assert_eq!(
+        deleted_second, 3,
+        "expected expired event + event-referenced@1 + credential-exfiltration@2"
+    );
+    for (policy_id, revision) in [
+        ("credential-exfiltration", 3),
+        ("file-deletion", 1),
+        ("case-referenced", 1),
+        ("case-referenced", 2),
+        ("event-referenced", 2),
+    ] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 60)
+            .expect_err("active or referenced revision must survive second purge");
+        assert!(matches!(
+            err,
+            SecurityStoreError::PolicyRevisionConflict { .. }
+        ));
+    }
+}
+
+#[test]
+fn maintenance_retention_keeps_newly_registered_unreferenced_policy_revision() {
+    let path = security_db_path("maintenance-policy-revision-age");
+    let store = SecurityStore::open(&path).expect("fixture store should open");
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("wall clock after epoch")
+        .as_nanos()
+        .min(u128::from(u64::MAX)) as u64;
+
+    store
+        .register_policy_revision("credential-egress", 1, r#"{"mode":"enforce"}"#, now_ns)
+        .expect("fresh policy revision should persist");
+    store
+        .insert_event(&fixture_file_action("~/.ssh/id_rsa", 1))
+        .expect("old event should insert");
+
+    let report = store
+        .maintain(AuditMaintenancePolicy {
+            retention_days: 1,
+            max_db_size_mb: 0,
+        })
+        .expect("maintenance should succeed");
+    assert_eq!(
+        report.expired_rows, 1,
+        "only the expired event should be purged"
+    );
+
+    let err = store
+        .register_policy_revision("credential-egress", 1, r#"{"mode":"observe"}"#, now_ns + 1)
+        .expect_err("newly registered policy revision must remain protected after maintenance");
+    assert!(matches!(
+        err,
+        SecurityStoreError::PolicyRevisionConflict { revision: 1, .. }
+    ));
+
+    drop(store);
+    fs::remove_file(path).expect("fixture database should be removed");
+}
+
+#[test]
+fn maintenance_size_pruning_keeps_latest_revisions_and_prunes_superseded_oldest_first() {
+    let path = security_db_path("maintenance-policy-revision-size");
+    let store = SecurityStore::open(&path).expect("fixture store should open");
+
+    // Brand-new active policy with zero events must survive size enforcement.
+    store
+        .register_policy_revision(
+            "active-policy",
+            1,
+            r#"{"mode":"enforce"}"#,
+            1_800_000_000_000_000_000,
+        )
+        .expect("active policy should persist");
+
+    // Large superseded revisions push the database past the 1 MiB limit.
+    let payload = format!(r#"{{"padding":"{}"}}"#, "p".repeat(160 * 1024));
+    for revision in 1..=20_u64 {
+        store
+            .register_policy_revision("bulk-policy", revision, &payload, revision * 100)
+            .expect("superseded revision should persist");
+    }
+    // Latest revision carries an older timestamp than the superseded revisions to verify
+    // latest-revision protection keys off revision order rather than created_at_ns.
+    store
+        .register_policy_revision("bulk-policy", 21, r#"{"mode":"enforce"}"#, 1)
+        .expect("latest revision should persist");
+
+    let report = store
+        .maintain(AuditMaintenancePolicy {
+            retention_days: 0,
+            max_db_size_mb: 1,
+        })
+        .expect("size maintenance should succeed");
+    assert!(
+        report.size.deleted_rows > 0,
+        "size maintenance must reclaim superseded policy revisions"
+    );
+    assert!(matches!(
+        report.size.status,
+        MaintenanceStatus::TargetReached | MaintenanceStatus::MaxRounds
+    ));
+
+    // Latest revisions for both policies must still be intact.
+    for (policy_id, revision) in [("active-policy", 1), ("bulk-policy", 21)] {
+        let err = store
+            .register_policy_revision(policy_id, revision, r#"{"tampered":true}"#, 9_999)
+            .expect_err("latest policy revision must survive size maintenance");
+        assert!(matches!(
+            err,
+            SecurityStoreError::PolicyRevisionConflict { .. }
+        ));
+    }
+
+    // Oldest superseded revision was pruned first, while newest superseded revision survives
+    // once the target database size is reached.
+    store
+        .register_policy_revision("bulk-policy", 1, r#"{"reused":true}"#, 9_999)
+        .expect("oldest superseded revision should have been pruned");
+    let newest_superseded_err = store
+        .register_policy_revision("bulk-policy", 20, r#"{"tampered":true}"#, 9_999)
+        .expect_err("newest superseded revision should be pruned last");
+    assert!(matches!(
+        newest_superseded_err,
+        SecurityStoreError::PolicyRevisionConflict { revision: 20, .. }
+    ));
+
+    drop(store);
+    fs::remove_file(path).expect("fixture database should be removed");
 }

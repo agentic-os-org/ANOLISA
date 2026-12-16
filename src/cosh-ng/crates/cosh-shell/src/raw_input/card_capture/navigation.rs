@@ -2,8 +2,8 @@
 
 use super::super::event_parser::is_csi_u_backspace_params;
 use super::{
-    capture_action_set, is_csi_final_byte, question_choice_count, CardInputState, RawInputCapture,
-    RawInputEvent,
+    capture_action_set, is_csi_final_byte, paste, question_choice_count, CardInputState,
+    RawInputCapture, RawInputEvent,
 };
 
 impl CardInputState {
@@ -18,6 +18,14 @@ impl CardInputState {
         let params = &input[idx + 2..final_idx];
         let final_byte = input[final_idx];
 
+        if self.guide {
+            match (params, final_byte) {
+                (b"200", b'~') => self.pasting = true,
+                (b"201", b'~') => self.pasting = false,
+                _ if !self.pasting => {}
+                _ => return Some(final_idx + 1),
+            }
+        }
         match (params, final_byte) {
             (b"", b'A' | b'B' | b'C' | b'D') => {
                 if let Some(event) = self.apply_arrow(capture, final_byte) {
@@ -71,11 +79,11 @@ impl CardInputState {
                 self.draft.move_line_end();
                 events.extend(self.input_event(capture));
             }
-            (b"200", b'~') if matches!(capture, RawInputCapture::PromptDraft { .. }) => {
-                self.draft_paste = true;
+            (b"200", b'~') if paste::tracks_paste(capture) => {
+                self.pasting = true;
             }
-            (b"201", b'~') if matches!(capture, RawInputCapture::PromptDraft { .. }) => {
-                self.draft_paste = false;
+            (b"201", b'~') if paste::tracks_paste(capture) => {
+                self.pasting = false;
             }
             (_, b'~') => {
                 // Bracketed paste and keypad sequences such as Delete end with
@@ -94,6 +102,7 @@ impl CardInputState {
         code: u8,
     ) -> Option<RawInputEvent> {
         match capture {
+            RawInputCapture::TrialWaiting { .. } => None,
             RawInputCapture::Question { id, .. } => {
                 let choice_count = question_choice_count(capture);
                 if choice_count == 0 {
@@ -117,14 +126,24 @@ impl CardInputState {
             }
             RawInputCapture::TextQuestion { .. } => None,
             RawInputCapture::Approval { id, .. } | RawInputCapture::Consultation { id } => {
-                let max_idx = capture_action_set(capture).max_index();
+                let actions = capture_action_set(capture);
+                let details_focused = actions.action_at(self.selected)
+                    == Some(crate::ui::ApprovalPanelAction::Details);
+                if details_focused && matches!(code, b'A' | b'B') {
+                    self.approval_details_open = true;
+                    return Some(RawInputEvent::CardDetailsScroll(id.clone(), code == b'B'));
+                }
                 let previous = self.selected;
                 match code {
                     b'D' => self.selected = self.selected.saturating_sub(1),
-                    b'C' => self.selected = (self.selected + 1).min(max_idx),
+                    b'C' if details_focused && self.approval_details_open => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                    b'C' => self.selected = (self.selected + 1).min(actions.max_index()),
                     _ => {}
                 }
                 if self.selected != previous {
+                    self.approval_details_open = false;
                     Some(RawInputEvent::CardFocus(id.clone(), self.selected))
                 } else {
                     None
@@ -155,6 +174,7 @@ impl CardInputState {
                 }
                 if self.selected != previous {
                     match capture {
+                        RawInputCapture::TrialWaiting { .. } => None,
                         RawInputCapture::Mode { .. } => {
                             Some(RawInputEvent::ModeFocus(id.clone(), self.selected))
                         }
@@ -192,6 +212,7 @@ impl CardInputState {
 
     pub(super) fn apply_tab(&mut self, capture: &RawInputCapture) -> Option<RawInputEvent> {
         match capture {
+            RawInputCapture::TrialWaiting { .. } => None,
             RawInputCapture::Question { id, .. } => {
                 let choice_count = question_choice_count(capture);
                 let previous = self.selected;
@@ -227,6 +248,7 @@ impl CardInputState {
                 }
                 self.selected = (self.selected + 1).min(option_count.saturating_sub(1));
                 match capture {
+                    RawInputCapture::TrialWaiting { .. } => None,
                     RawInputCapture::Mode { .. } => {
                         Some(RawInputEvent::ModeFocus(id.clone(), self.selected))
                     }
@@ -249,6 +271,7 @@ impl CardInputState {
 
     fn apply_shift_tab(&mut self, capture: &RawInputCapture) -> Option<RawInputEvent> {
         match capture {
+            RawInputCapture::TrialWaiting { .. } => None,
             RawInputCapture::Question { id, .. } => {
                 let previous = self.selected;
                 self.selected = self.selected.saturating_sub(1);

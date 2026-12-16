@@ -33,6 +33,23 @@ fn events(fixture: &Fixture) -> Vec<Value> {
 }
 
 #[test]
+fn first_reply_observes_session_before_any_tool() {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    document["spec"]["events"]["session.start"] = json!({"enabled":true, "required":true,
+        "steps":[{"id":"start","provider":"policy","operation":"record",
+                  "effects":["observe"],"on_error":"report"}]});
+    let service = Service::start(&fixture, &document);
+    fixture.successful(launch(&fixture));
+    let events = events(&fixture);
+    assert_eq!(events[0]["name"], "session.start");
+    assert_eq!(events[0]["session_id"], "resident-session");
+    assert_eq!(events[0]["native"]["seam"], "on_reply");
+    assert_eq!(events[1]["name"], "tool.before");
+    service.released(&fixture);
+}
+
+#[test]
 fn withhold_failure_blocks_result_and_next_dispatch_through_launcher() {
     check_withhold_failure(false);
 }
@@ -84,6 +101,14 @@ fn check_withhold_failure(boolean: bool) {
     assert_eq!(after["failure"], if boolean { "protocol" } else { "exit" });
     let durable_withhold = fs::read_dir(fixture.root.join("state/journal"))
         .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .any(|entry| {
             fs::read_to_string(entry.unwrap().path())
                 .unwrap()
@@ -95,6 +120,38 @@ fn check_withhold_failure(boolean: bool) {
         durable_withhold,
         "strict failure must reach the durable audit"
     );
+    preserved(&fixture);
+    service.released(&fixture);
+}
+
+#[test]
+fn checked_after_only_publishes_one_chunk_per_tool() {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "withhold_result");
+    document["spec"]["events"]
+        .as_object_mut()
+        .unwrap()
+        .remove("tool.before");
+    let service = Service::start(&fixture, &document);
+    let result = fixture.successful(launch(&fixture));
+    assert_eq!(result["failure"], Value::Null);
+    let output = result["results"].as_array().unwrap();
+    assert_eq!(output.len(), 4);
+    for pair in output.chunks_exact(2) {
+        assert_eq!(pair[0]["is_last"], true);
+        assert_eq!(pair[0]["content"], pair[1]["content"]);
+        assert_eq!(pair[0]["state"], pair[1]["state"]);
+        assert_eq!(pair[0]["content"][0]["text"], "protected tool output");
+        assert!(pair[1].get("is_last").is_none());
+    }
+    let callbacks = events(&fixture);
+    assert_eq!(callbacks.len(), 2);
+    assert!(callbacks.iter().all(|event| event["name"] == "tool.after"));
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("tool-executed")).unwrap(),
+        "call-0\ncall-1\n"
+    );
+    assert!(!fixture.root.join("native-chunks.jsonl").exists());
     preserved(&fixture);
     service.released(&fixture);
 }
@@ -217,7 +274,15 @@ fn native_early_terminal_consumer_observes_completed_finalizers() {
     command.env("FAKE_QWENPAW_EARLY_TERMINAL", "1");
     let result = fixture.successful(command);
     assert_eq!(result["failure"], Value::Null);
-    assert_eq!(result["results"].as_array().unwrap().len(), 2);
+    let results = result["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|item| item["is_last"] == true)
+            .count(),
+        2
+    );
     for index in 0..2 {
         assert_eq!(
             fs::read_to_string(fixture.root.join(format!("call-{index}-finalized"))).unwrap(),
@@ -281,4 +346,39 @@ fn submit_policy_blocks_before_native_reply_and_preserves_configuration() {
         preserved(&fixture);
         service.released(&fixture);
     }
+}
+
+#[test]
+fn resident_callbacks_keep_verified_observation_until_scope_cleanup() {
+    let fixture = Fixture::new();
+    let mut document = resident(&fixture, "report");
+    fixture.observation(&mut document, "qwenpaw");
+    let service = Service::start(&fixture, &document);
+    assert_eq!(fixture.successful(launch(&fixture))["failure"], Value::Null);
+    let records: Vec<Value> = fs::read_dir(fixture.root.join("state/journal"))
+        .unwrap()
+        .flat_map(|entry| {
+            fs::read_to_string(entry.unwrap().path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["record"].clone())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let callbacks: Vec<_> = records
+        .iter()
+        .filter(|record| record["phase"] == "native_callback")
+        .collect();
+    assert_eq!(
+        callbacks.len(),
+        4,
+        "each resident tool callback must be retained"
+    );
+    assert!(callbacks
+        .iter()
+        .all(|record| record["association"]["status"] == "verified"));
+    assert!(records.iter().any(|record| record["phase"] == "closed"));
+    assert_eq!(service.status()["observations"], json!([]));
+    preserved(&fixture);
+    service.released(&fixture);
 }

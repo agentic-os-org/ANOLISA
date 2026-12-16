@@ -3,26 +3,29 @@
 
 #![forbid(unsafe_code)]
 
+mod decision;
 mod event;
 mod report;
 mod transport;
 
+pub use aw_core::admission::AdapterCapabilities;
+pub use decision::BindingContext;
 pub use event::Event;
 pub use report::{
     CallFailure, CallRecord, Failure, FailureAction, Invocation, Method, NativeOutput,
-    PreparationFailure, ProcessOutput, StepOutput,
+    ObligationRecord, ObligationUpdate, PreparationFailure, ProcessOutput, StepOutput, StepTrace,
 };
 
-use aw_config::{Configuration, Validator};
-use aw_exec::{CommandSpec, Limits, PackageLeases};
-use aw_provider::{
-    admission::{self, AdapterCapabilities, AdmittedStep, ProviderEvidence},
-    Protocol, Reply, MAX_MESSAGE_BYTES, VERSION,
+use aw_config::Configuration;
+use aw_core::admission::{
+    AdmissionEngine, AdmissionError, AdmittedPolicy, AdmittedStep, PolicyCandidate,
+    ProviderEvidence,
 };
+use aw_exec::{CommandSpec, Limits, PackageLeases};
+use aw_provider::{Protocol, Reply, MAX_MESSAGE_BYTES, VERSION};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     path::PathBuf,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -61,7 +64,10 @@ pub enum Error {
     Configuration(#[from] aw_config::Error),
     /// Invalid admission evidence or configuration capability requirements.
     #[error(transparent)]
-    Admission(#[from] aw_provider::Error),
+    Admission(AdmissionError),
+    /// Bundled Provider protocol schema failed to compile.
+    #[error(transparent)]
+    Protocol(#[from] aw_provider::Error),
     /// Preparation or event creation exceeded its limit or was cancelled.
     #[error(transparent)]
     Execution(#[from] aw_exec::Error),
@@ -79,6 +85,30 @@ pub enum Error {
     Invalid(&'static str),
 }
 
+impl Error {
+    /// Whether Provider discovery reported a process protocol mismatch.
+    pub fn provider_version_mismatch(&self) -> bool {
+        match self {
+            Self::Protocol(aw_provider::Error::VersionMismatch) => true,
+            Self::Call(call) => matches!(
+                call.failure,
+                Failure::Protocol(aw_provider::Error::VersionMismatch)
+            ),
+            Self::Preparation(preparation) => preparation.cause.provider_version_mismatch(),
+            _ => false,
+        }
+    }
+}
+
+impl From<AdmissionError> for Error {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::Configuration(error) => Self::Configuration(error),
+            error @ AdmissionError::Rejected(_) => Self::Admission(error),
+        }
+    }
+}
+
 struct Provider {
     native: bool,
     hook: bool,
@@ -88,6 +118,62 @@ struct Provider {
     limits: Limits,
 }
 
+/// Discovered Provider resources, protocol evidence, and managed file leases for one candidate.
+///
+/// External callers obtain [`PreparedProviders`] exclusively from [`Host::discover`]
+/// and cannot construct or deserialize it directly:
+///
+/// ```compile_fail
+/// let prepared: aw_host::PreparedProviders =
+///     serde_json::from_str("{}").unwrap();
+/// ```
+pub struct PreparedProviders {
+    revision: String,
+    target: String,
+    capabilities: AdapterCapabilities,
+    protocol: Protocol,
+    providers: BTreeMap<String, Provider>,
+    evidence: BTreeMap<String, ProviderEvidence>,
+    preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
+    _package_leases: PackageLeases,
+}
+
+impl PreparedProviders {
+    /// Protocol-checked Provider evidence collected during discovery.
+    pub fn evidence(&self) -> &BTreeMap<String, ProviderEvidence> {
+        &self.evidence
+    }
+
+    /// Successful preparation exchanges recorded during discovery.
+    pub fn preparation(&self) -> &[CallRecord] {
+        &self.preparation
+    }
+
+    /// Exact-document revision bound to these discovered Provider resources.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
+    /// Target Agent key bound to these discovered Provider resources.
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    /// Trusted Adapter capabilities bound to these discovered Provider resources.
+    pub fn capabilities(&self) -> &AdapterCapabilities {
+        &self.capabilities
+    }
+
+    /// Consume discovered Provider state into a preparation failure retaining completed calls.
+    pub fn into_failure(self, cause: Error) -> Error {
+        Error::Preparation(Box::new(PreparationFailure {
+            completed: self.preparation,
+            cause,
+        }))
+    }
+}
+
 /// Immutable configuration, process context and admitted steps for one Agent target.
 ///
 /// Construct a new Host when configuration, Adapter evidence or process context
@@ -95,18 +181,154 @@ struct Provider {
 /// unmanaged executables and imported code remain the caller's responsibility.
 /// The Host starts only Provider children, never an Agent, daemon or audit writer.
 pub struct Host {
-    configuration: Configuration,
-    revision: String,
-    target: String,
-    capabilities: AdapterCapabilities,
+    optional_tool_input: bool,
+    policy: AdmittedPolicy,
     protocol: Protocol,
     providers: BTreeMap<String, Provider>,
-    steps: Vec<AdmittedStep>,
     preparation: Vec<CallRecord>,
+    degraded: Vec<CallFailure>,
     _package_leases: PackageLeases,
 }
 
 impl Host {
+    /// Failed optional discovery exchanges omitted from the admitted routes.
+    pub fn degraded_preparation(&self) -> &[CallFailure] {
+        &self.degraded
+    }
+
+    /// Discover and validate structured Providers required by a preflighted candidate.
+    ///
+    /// Uses the candidate's already-validated configuration and step requirements
+    /// without re-parsing configuration bytes. Structured Providers run `describe`
+    /// and `validate_config` once; boolean hooks and native commands skip discovery.
+    ///
+    /// # Errors
+    /// Rejects invalid local context, package lease conflicts, failed mandatory
+    /// discovery, unconfirmed cleanup, cancellation, and expired admission deadlines. Completed exchanges before a discovery failure
+    /// are retained in [`Error::Preparation`] while managed package leases are released.
+    pub fn discover(
+        candidate: &PolicyCandidate,
+        context: ProcessContext,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<PreparedProviders, Error> {
+        check(deadline, cancelled)?;
+        if !context.cwd.is_absolute() {
+            return Err(Error::Invalid("working directory must be absolute"));
+        }
+        let protocol = Protocol::new()?;
+        let document = candidate.configuration().as_value();
+        let mut needed = BTreeSet::new();
+        let mut mandatory = BTreeSet::new();
+        for step in candidate.requirements() {
+            needed.insert(step.provider.as_str());
+            let configured = decision::step_configuration(document, step)?;
+            needed.extend(decision::route_providers(configured));
+            mandatory.extend(decision::route_providers(configured));
+            if step.assurance.as_deref() != Some("best_effort") {
+                mandatory.insert(step.provider.as_str());
+            }
+        }
+        let mut providers = BTreeMap::new();
+        let mut references = Vec::new();
+        let mut degraded = Vec::new();
+        for id in needed {
+            let mut provider = provider(&document["spec"]["providers"][id], &context)?;
+            match provider.command.package_references() {
+                Ok(paths) => references.extend(paths),
+                Err(error @ aw_exec::LeaseError::Executable(_))
+                    if !mandatory.contains(id) && !provider.native && !provider.hook =>
+                {
+                    degraded.push(CallFailure {
+                        record: call_record(
+                            candidate.revision(),
+                            candidate.target(),
+                            id,
+                            Method::Describe,
+                        )?,
+                        failure: Failure::Transport(aw_exec::Error::Io {
+                            operation: "resolve executable",
+                            source: std::io::Error::new(std::io::ErrorKind::NotFound, error),
+                        }),
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            providers.insert(id.to_owned(), provider);
+        }
+        if providers
+            .values()
+            .any(|provider| !provider.native && !provider.hook)
+        {
+            protocol.validate_cwd(&context.cwd)?;
+        }
+        check(deadline, cancelled)?;
+        let package_leases = PackageLeases::for_paths(references)?;
+        let mut prepared = PreparedProviders {
+            revision: candidate.revision().to_owned(),
+            target: candidate.target().to_owned(),
+            capabilities: candidate.capabilities().clone(),
+            protocol,
+            providers,
+            evidence: BTreeMap::new(),
+            preparation: Vec::new(),
+            degraded,
+            _package_leases: package_leases,
+        };
+        if let Err(cause) = prepared.discover_providers(&mandatory, deadline, cancelled) {
+            return Err(Error::Preparation(Box::new(PreparationFailure {
+                completed: prepared.preparation,
+                cause,
+            })));
+        }
+        Ok(prepared)
+    }
+
+    /// Construct an immutable Host from an admitted policy and its discovered Providers.
+    ///
+    /// Verifies that the admitted policy and discovered Provider resources share
+    /// the same configuration revision, target, Adapter capabilities, Provider
+    /// evidence, and required Provider commands.
+    ///
+    /// # Errors
+    /// Rejects mismatched revision, target, Adapter capabilities, Provider
+    /// evidence, or missing prepared Provider resources.
+    pub fn from_admitted(
+        policy: AdmittedPolicy,
+        prepared: PreparedProviders,
+    ) -> Result<Self, Error> {
+        if policy.revision() != prepared.revision
+            || policy.target() != prepared.target
+            || !same_capabilities(policy.capabilities(), &prepared.capabilities)
+            || !same_evidence(policy.providers(), &prepared.evidence)
+            || policy
+                .steps()
+                .iter()
+                .any(|step| !prepared.providers.contains_key(&step.provider))
+        {
+            return Err(Error::Invalid(
+                "admitted policy does not match prepared Providers",
+            ));
+        }
+        if let Err(cause) = decision::admit_routes(&policy, &prepared.evidence) {
+            return Err(prepared.into_failure(cause));
+        }
+        Ok(Self {
+            optional_tool_input: aw_core::routes::optional_tool_input(
+                policy.configuration().as_value(),
+                policy.steps(),
+                "tool.after",
+            ),
+            policy,
+            protocol: prepared.protocol,
+            providers: prepared.providers,
+            preparation: prepared.preparation,
+            degraded: prepared.degraded,
+            _package_leases: prepared._package_leases,
+        })
+    }
+
     /// Validate desired configuration, execute discovery/private validation, then admit.
     ///
     /// All enabled requirements are preflighted before starting any command. Each
@@ -135,117 +357,42 @@ impl Host {
         if !context.cwd.is_absolute() {
             return Err(Error::Invalid("working directory must be absolute"));
         }
-        let configuration = Validator::new()?.parse(bytes)?;
-        let requirements = admission::preflight(&configuration, target, &capabilities)?;
-        let protocol = Protocol::new()?;
-        let revision = format!("{:x}", Sha256::digest(bytes));
-        check(deadline, cancelled)?;
-        let mut providers = BTreeMap::new();
-        for step in &requirements {
-            if !providers.contains_key(&step.provider) {
-                let value = &configuration.as_value()["spec"]["providers"][&step.provider];
-                providers.insert(step.provider.clone(), provider(value, &context)?);
-            }
-        }
-        let package_leases =
-            PackageLeases::acquire(providers.values_mut().map(|provider| &mut provider.command))?;
-        check(deadline, cancelled)?;
-        let mut host = Self {
-            configuration,
-            revision,
-            target: target.into(),
-            capabilities,
-            protocol,
-            providers,
-            steps: Vec::new(),
-            preparation: Vec::new(),
-            _package_leases: package_leases,
+        let engine = AdmissionEngine::new()?;
+        let candidate = engine.preflight(bytes, target, capabilities)?;
+        let prepared = Self::discover(&candidate, context, deadline, cancelled)?;
+        let policy = match engine.admit(candidate, prepared.evidence()) {
+            Ok(policy) => policy,
+            Err(error) => return Err(prepared.into_failure(error.into())),
         };
-        if let Err(cause) = host.prepare_providers(deadline, cancelled) {
-            return Err(Error::Preparation(Box::new(PreparationFailure {
-                completed: host.preparation,
-                cause,
-            })));
+        if let Err(error) = check(deadline, cancelled) {
+            return Err(prepared.into_failure(error.into()));
         }
-        Ok(host)
+        Self::from_admitted(policy, prepared)
     }
 
-    fn prepare_providers(
-        &mut self,
-        deadline: Instant,
-        cancelled: &AtomicBool,
-    ) -> Result<(), Error> {
-        let mut evidence = BTreeMap::new();
-        for (name, provider) in &self.providers {
-            if provider.native || provider.hook {
-                continue;
-            }
-            let mut replies = Vec::new();
-            for method in [Method::Describe, Method::ValidateConfig] {
-                let record = self.record(name, method, None, None)?;
-                let request_id = record.request_id.clone();
-                let exchange = self.transport(provider, deadline, cancelled).exchange(record, |_| {
-                    let mut value = json!({"api_version": VERSION, "request_id": request_id, "method": method.as_str()});
-                    if method == Method::ValidateConfig {
-                        value["config"] = provider.config.clone();
-                    }
-                    self.protocol.parse_request(&encode(&value)?)
-                });
-                match exchange.result {
-                    Ok(reply) => {
-                        self.preparation.push(exchange.record);
-                        replies.push(reply);
-                    }
-                    Err(failure) => {
-                        return Err(Error::Call(Box::new(CallFailure {
-                            record: exchange.record,
-                            failure,
-                        })))
-                    }
-                }
-            }
-            let mut replies = replies.into_iter();
-            let (Some(Reply::Description(description)), Some(Reply::Configuration(configuration))) =
-                (replies.next(), replies.next())
-            else {
-                return Err(Error::Invalid("unexpected preparation reply type"));
-            };
-            evidence.insert(
-                name.clone(),
-                ProviderEvidence {
-                    description,
-                    configuration,
-                },
-            );
-        }
-        self.steps = admission::admit(
-            &self.configuration,
-            &self.target,
-            &self.capabilities,
-            &evidence,
-        )?;
-        check(deadline, cancelled)?;
-        Ok(())
+    /// Admitted policy snapshot retained by this Host.
+    pub fn policy(&self) -> &AdmittedPolicy {
+        &self.policy
     }
 
     /// Validated immutable configuration retained by this Host snapshot.
     pub fn configuration(&self) -> &Configuration {
-        &self.configuration
+        self.policy.configuration()
     }
 
     /// Exact-document revision retained for every exchange and invocation binding.
     pub fn revision(&self) -> &str {
-        &self.revision
+        self.policy.revision()
     }
 
     /// Configured target whose Adapter and event binding the Host requires.
     pub fn target(&self) -> &str {
-        &self.target
+        self.policy.target()
     }
 
     /// Trusted version/entrypoint evidence retained separately from Provider claims.
     pub fn capabilities(&self) -> &AdapterCapabilities {
-        &self.capabilities
+        self.policy.capabilities()
     }
 
     /// Successful preparation exchanges, available for the embedding audit writer.
@@ -255,7 +402,21 @@ impl Host {
 
     /// Admitted steps in configuration order within each event; no scheduling implied.
     pub fn steps(&self) -> &[AdmittedStep] {
-        &self.steps
+        self.policy.steps()
+    }
+
+    // Direct Service events can bypass the Adapter's early frame reduction.
+    // Preserve exact approval snapshots for the protocol's consistency check.
+    fn provider_event(&self, value: &Value) -> Result<Value, Error> {
+        let mut event = value.clone();
+        if self.optional_tool_input
+            && event["name"] == "tool.after"
+            && event["tool"].get("raw_input_json").is_none()
+            && encode(&event["tool"]["input"])?.len() > 256 * 1024
+        {
+            event["tool"]["input"] = json!({"aw_input_omitted": true});
+        }
+        Ok(event)
     }
 
     pub(crate) fn record(
@@ -266,15 +427,9 @@ impl Host {
         step_id: Option<&str>,
     ) -> Result<CallRecord, Error> {
         Ok(CallRecord {
-            config_revision: self.revision.clone(),
-            binding_id: self.target.clone(),
-            provider: provider.into(),
-            request_id: identifier()?,
-            method,
             event_id: event_id.map(str::to_owned),
             step_id: step_id.map(str::to_owned),
-            elapsed: Duration::ZERO,
-            process: None,
+            ..call_record(self.revision(), self.target(), provider, method)?
         })
     }
 
@@ -292,6 +447,120 @@ impl Host {
             cancelled,
         }
     }
+}
+
+impl PreparedProviders {
+    fn discover_providers(
+        &mut self,
+        mandatory: &BTreeSet<&str>,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<(), Error> {
+        'providers: for (name, provider) in &self.providers {
+            if provider.native || provider.hook {
+                continue;
+            }
+            let mut replies = Vec::new();
+            for method in [Method::Describe, Method::ValidateConfig] {
+                let record = call_record(&self.revision, &self.target, name, method)?;
+                let request_id = record.request_id.clone();
+                let transport = Transport {
+                    protocol: &self.protocol,
+                    command: &provider.command,
+                    limits: provider.limits,
+                    deadline: deadline.min(Instant::now() + provider.timeout),
+                    cancelled,
+                };
+                let exchange = transport.exchange(record, |_| {
+                    let mut value = json!({"api_version": VERSION, "request_id": request_id, "method": method.as_str()});
+                    if method == Method::ValidateConfig {
+                        value["config"] = provider.config.clone();
+                    }
+                    self.protocol.parse_request(&encode(&value)?)
+                });
+                match exchange.result {
+                    Ok(reply) => {
+                        self.preparation.push(exchange.record);
+                        replies.push(reply);
+                    }
+                    Err(failure) => {
+                        let call = CallFailure {
+                            record: exchange.record,
+                            failure,
+                        };
+                        if mandatory.contains(name.as_str())
+                            || matches!(
+                                call.failure,
+                                Failure::Transport(aw_exec::Error::Cleanup { .. })
+                            )
+                            || check(deadline, cancelled).is_err()
+                        {
+                            return Err(Error::Call(Box::new(call)));
+                        }
+                        self.degraded.push(call);
+                        continue 'providers;
+                    }
+                }
+            }
+            let mut replies = replies.into_iter();
+            let (Some(Reply::Description(description)), Some(Reply::Configuration(configuration))) =
+                (replies.next(), replies.next())
+            else {
+                return Err(Error::Invalid("unexpected preparation reply type"));
+            };
+            self.evidence.insert(
+                name.clone(),
+                ProviderEvidence {
+                    description,
+                    configuration,
+                },
+            );
+        }
+        check(deadline, cancelled)?;
+        Ok(())
+    }
+}
+
+fn call_record(
+    revision: &str,
+    target: &str,
+    name: &str,
+    method: Method,
+) -> Result<CallRecord, Error> {
+    Ok(CallRecord {
+        config_revision: revision.to_owned(),
+        binding_id: target.to_owned(),
+        provider: name.to_owned(),
+        request_id: identifier()?,
+        method,
+        event_id: None,
+        step_id: None,
+        elapsed: Duration::ZERO,
+        provider_execution_failed: false,
+        process: None,
+    })
+}
+
+fn same_capabilities(left: &AdapterCapabilities, right: &AdapterCapabilities) -> bool {
+    left.adapter == right.adapter
+        && left.version == right.version
+        && left.entrypoint == right.entrypoint
+        && left.events == right.events
+        && left.post_permission == right.post_permission
+        && left.failure_actions == right.failure_actions
+}
+
+fn same_evidence(
+    left: &BTreeMap<String, ProviderEvidence>,
+    right: &BTreeMap<String, ProviderEvidence>,
+) -> bool {
+    left.len() == right.len()
+        && left.iter().all(|(name, left)| {
+            right.get(name).is_some_and(|right| {
+                left.description.as_value() == right.description.as_value()
+                    && left.configuration.as_value() == right.configuration.as_value()
+            })
+        })
 }
 
 fn provider(value: &Value, context: &ProcessContext) -> Result<Provider, Error> {

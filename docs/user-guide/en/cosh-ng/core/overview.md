@@ -3,8 +3,9 @@
 [中文版](../../../zh/cosh-ng/core/overview.md)
 
 `cosh-core` runs an Agent without the interactive terminal UI. Start `cosh` for
-normal terminal use; call `cosh-core` directly when another frontend needs a
-JSONL process, a one-shot prompt, or session management.
+normal terminal use, use `cosh --headless` for scripted tasks, and call
+`cosh-core` directly when another frontend needs a JSONL process, a one-shot
+prompt, or session management.
 
 ## Start a core process
 

@@ -1,3 +1,13 @@
+#[path = "shell_host/login_lifecycle.rs"]
+mod login_lifecycle;
+
+#[path = "shell_host/bash_integration.rs"]
+mod bash_integration;
+
+#[cfg(target_os = "linux")]
+#[path = "shell_host/bootstrap.rs"]
+mod bootstrap;
+
 use std::collections::HashSet;
 use std::io::{self, BufRead, Read, Write};
 use std::process::Command;
@@ -73,6 +83,9 @@ mod input_intent;
 mod marker;
 #[path = "shell_host/native.rs"]
 mod native;
+
+#[path = "shell_host/bash_legacy.rs"]
+mod bash_legacy;
 #[path = "shell_host/parity.rs"]
 mod parity;
 #[path = "shell_host/relay.rs"]
@@ -268,6 +281,9 @@ where
 
 #[path = "shell_host/redaction.rs"]
 mod redaction;
+
+#[path = "shell_host/pressure_boundaries.rs"]
+mod pressure_boundaries;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "shell_host/replay_interrupt.rs"]

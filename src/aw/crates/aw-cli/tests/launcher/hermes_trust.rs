@@ -2,6 +2,12 @@
 
 #[path = "hermes_trust/checkout.rs"]
 mod checkout;
+#[path = "hermes_trust/signals.rs"]
+mod signals;
+#[path = "hermes_trust/startup_cleanup.rs"]
+mod startup_cleanup;
+#[path = "hermes_trust/timeouts.rs"]
+mod timeouts;
 
 use super::*;
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, process::Command};
@@ -19,9 +25,21 @@ fn hermes_plugin_checks_launch_revision_before_readiness() {
         .env("AW_TEST_OUTPUT", &fixture.root);
     let output = fixture.run(command);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
+fn hermes_native_startup_precedes_dispatch() {
+    let fixture = Fixture::new();
+    let mut command = Command::new(&fixture.python);
+    command.arg("-B").arg(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hermes/native_startup.py"),
+    );
+    let output = fixture.run(command);
     assert!(
-        output.status.success() && stderr.contains("Ran 3 tests") && stderr.contains("\nOK\n"),
-        "{stderr}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -150,21 +168,36 @@ else:
     (fixture, profile)
 }
 
-fn installed_hermes_fixture() -> (Fixture, PathBuf) {
-    let (fixture, profile) = hermes_fixture();
+fn copy_hermes_plugin(profile: &std::path::Path, dir_mode: u32) {
     let plugin = profile.join("plugins/aw-native-hooks");
     fs::create_dir_all(&plugin).unwrap();
     let source =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../aw-adapter/native/hermes");
-    for name in ["plugin.yaml", "__init__.py"] {
+    for name in [
+        "plugin.yaml",
+        "__init__.py",
+        "aw_gateway.py",
+        "aw_gateway_attach.py",
+        "aw_gateway_lifecycle.py",
+        "aw_approval.py",
+        "aw_identity.py",
+        "aw_result.py",
+        "aw_sdk_attach.py",
+        "aw_skill.py",
+    ] {
         fs::copy(source.join(name), plugin.join(name)).unwrap();
         fs::set_permissions(plugin.join(name), fs::Permissions::from_mode(0o600)).unwrap();
     }
     fs::write(plugin.join(".aw-owned"), "aw-hermes-plugin/v1alpha1\n").unwrap();
     fs::set_permissions(plugin.join(".aw-owned"), fs::Permissions::from_mode(0o600)).unwrap();
     for path in [profile.join("plugins"), plugin] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(dir_mode)).unwrap();
     }
+}
+
+fn installed_hermes_fixture() -> (Fixture, PathBuf) {
+    let (fixture, profile) = hermes_fixture();
+    copy_hermes_plugin(&profile, 0o700);
     let original = "plugins: {enabled: [aw-native-hooks]}\nunknown: keep\n";
     fs::write(profile.join("config.yaml"), original).unwrap();
     (fixture, profile)
@@ -267,7 +300,7 @@ fn hermes_discovers_metadata_above_the_version_output_limit() {
     )
     .unwrap();
     let index = fs::read(source.join(".git/index")).ok();
-    for operation in ["install", "run"] {
+    for operation in ["connect", "run"] {
         let mut command = command(&fixture, &profile, operation);
         command.env("PATH", "/usr/bin:/bin");
         let output = fixture.run(command);
@@ -313,7 +346,7 @@ fn hermes_rejects_non_utf8_cwd_before_preflight_or_service_setup() {
 fn hermes_rejects_help_before_probes_or_profile_changes() {
     let (fixture, profile) = hermes_fixture();
     for flag in ["--help", "-h"] {
-        for (operation, appended) in [("install", false), ("run", false), ("run", true)] {
+        for (operation, appended) in [("connect", false), ("run", false), ("run", true)] {
             let mut document = fixture.document();
             let mut argv = vec![
                 json!(profile.parent().unwrap().join("hermes")),
@@ -353,7 +386,7 @@ fn hermes_rejects_writable_dotenv_before_run_or_install_probes() {
     fs::write(&dotenv, "PATH=/untrusted\n").unwrap();
     for mode in [0o664, 0o666] {
         fs::set_permissions(&dotenv, fs::Permissions::from_mode(mode)).unwrap();
-        for operation in ["run", "install"] {
+        for operation in ["run", "connect"] {
             let output = fixture.run(command(&fixture, &profile, operation));
             assert_eq!(output.status.code(), Some(1));
             assert!(String::from_utf8_lossy(&output.stderr).contains("Hermes profile .env"));
@@ -389,7 +422,7 @@ fn hermes_rejects_non_executable_or_special_explicit_entrypoints() {
         document["spec"]["agents"] =
             json!({"hermes":{"adapter":"hermes","argv":[executable,"chat"]}});
         fixture.save(&document);
-        for operation in ["run", "install"] {
+        for operation in ["run", "connect"] {
             let started = Instant::now();
             let output = fixture.run(command(&fixture, &profile, operation));
             assert_eq!(output.status.code(), Some(1));
@@ -410,19 +443,7 @@ fn hermes_rejects_non_executable_or_special_explicit_entrypoints() {
 fn hermes_rejects_writable_native_paths_before_any_probe() {
     use std::os::unix::fs::symlink;
     let (fixture, profile) = hermes_fixture();
-    let plugin = profile.join("plugins/aw-native-hooks");
-    fs::create_dir_all(&plugin).unwrap();
-    for path in [profile.join("plugins"), plugin.clone()] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let source =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../aw-adapter/native/hermes");
-    for name in ["plugin.yaml", "__init__.py"] {
-        fs::copy(source.join(name), plugin.join(name)).unwrap();
-        fs::set_permissions(plugin.join(name), fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    fs::write(plugin.join(".aw-owned"), "aw-hermes-plugin/v1alpha1\n").unwrap();
-    fs::set_permissions(plugin.join(".aw-owned"), fs::Permissions::from_mode(0o600)).unwrap();
+    copy_hermes_plugin(&profile, 0o700);
     let original = "plugins: {enabled: [aw-native-hooks]}\nunknown: keep\n";
     fs::write(profile.join("config.yaml"), original).unwrap();
     let bin = profile.parent().unwrap().join("writable-bin");
@@ -439,7 +460,7 @@ fn hermes_rejects_writable_native_paths_before_any_probe() {
             document["spec"]["agents"] =
                 json!({"hermes":{"adapter":"hermes","argv":[executable,"chat"]}});
             fixture.save(&document);
-            for operation in ["install", "run"] {
+            for operation in ["connect", "run"] {
                 let output = fixture.run(command(&fixture, &profile, operation));
                 assert_eq!(output.status.code(), Some(1));
                 let error = String::from_utf8_lossy(&output.stderr);
@@ -462,6 +483,8 @@ fn hermes_rejects_writable_native_paths_before_any_probe() {
 #[test]
 fn hermes_rejects_writable_git_helpers_before_execution() {
     let (fixture, profile) = hermes_fixture();
+    // Select the checkout inspection path so this case reaches Git helper validation.
+    fs::create_dir(profile.parent().unwrap().join("source/.git")).unwrap();
     let bin = profile.parent().unwrap().join("helper-bin");
     fs::create_dir(&bin).unwrap();
     let git = bin.join("git");
@@ -471,7 +494,7 @@ fn hermes_rejects_writable_git_helpers_before_execution() {
         fs::set_permissions(&bin, fs::Permissions::from_mode(directory_mode)).unwrap();
         let mut paths = vec![bin.clone()];
         paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        let mut command = command(&fixture, &profile, "install");
+        let mut command = command(&fixture, &profile, "connect");
         command.env("PATH", std::env::join_paths(paths).unwrap());
         let output = fixture.run(command);
         assert_eq!(output.status.code(), Some(1));

@@ -4,18 +4,24 @@ use crate::runtime::prelude::RawInputCapture;
 use crate::runtime::state::InlineState;
 
 use super::delete_confirm::DELETE_CONFIRM_OPTION_COUNT;
-use super::menu::management_entry_count;
+use super::menu::hosted_entry_count;
 use super::provider_management::{provider_action_options, ExistingProvider};
 use super::runtime::{AuthPhase, RuntimeAuthState};
 
 pub(super) fn auth_capture_id(auth: &RuntimeAuthState) -> String {
     let scope = match &auth.phase {
+        AuthPhase::ManagingProviders if auth.field_capture_revision != 0 => {
+            format!("manage-{}", auth.field_capture_revision)
+        }
         AuthPhase::ManagingProviders => "manage".to_string(),
         AuthPhase::ProviderAction { provider_idx } if auth.field_capture_revision != 0 => {
             format!("action-{provider_idx}-{}", auth.field_capture_revision)
         }
         AuthPhase::ProviderAction { provider_idx } => format!("action-{provider_idx}"),
         AuthPhase::ConfirmDelete { provider_idx } => format!("delete-{provider_idx}"),
+        AuthPhase::SelectingProvider if auth.field_capture_revision != 0 => {
+            format!("select-{}", auth.field_capture_revision)
+        }
         AuthPhase::SelectingProvider => "select".to_string(),
         AuthPhase::FillingField => format!(
             "field-{}-{}",
@@ -35,11 +41,18 @@ pub(super) fn matches_auth_capture(auth: &RuntimeAuthState, capture_id: &str) ->
 }
 
 pub(crate) fn pending_auth_capture(state: &InlineState) -> Option<RawInputCapture> {
+    if let Some(task) = state.auth.oauth_task.as_ref() {
+        return Some(task.capture());
+    }
     let auth = state.auth.state.as_ref()?;
     match &auth.phase {
         AuthPhase::ManagingProviders => Some(RawInputCapture::Question {
             id: auth_capture_id(auth),
-            option_count: management_entry_count(&auth.sysom, auth.existing_providers.len()),
+            option_count: hosted_entry_count(
+                state.auth.host,
+                &auth.sysom,
+                auth.existing_providers.len(),
+            ),
             selected: auth.selected_provider,
             allow_free_text: false,
             multiple: false,

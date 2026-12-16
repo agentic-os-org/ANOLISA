@@ -55,11 +55,13 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::ApprovalNextLabel => "下一个: ",
         MessageId::ApprovalKeysPrefix => "按键: ",
         MessageId::ApprovalKeysText => "左/右选择  Enter 确认  d 详情  Esc 取消",
-        MessageId::ApprovalExecutableToolPolicy => "策略: 可执行 tool 请求必须先经过用户审批。",
+        MessageId::ApprovalExecutableToolPolicy => "此工具请求需要你的批准。",
         MessageId::ApprovalExecutableToolPolicyExtra => {
-            "MVP 中只有已审批的只读 Bash/shell tool 请求可以运行。"
+            "批准的 Bash/Shell 命令通过校验后交给前台 Shell 执行。"
         }
-        MessageId::ApprovalCommandDefaultPolicy => "默认: 拒绝。批准的命令仍会由只读 broker 复查。",
+        MessageId::ApprovalCommandDefaultPolicy => {
+            "默认: 拒绝。批准的命令通过校验后交给前台 Shell 执行。"
+        }
         MessageId::ApprovalRunShellCommandPrompt => "运行 shell 命令？",
         MessageId::ApprovalRunBashCommandPrompt => "运行 Bash 命令？",
         MessageId::ApprovalNotFoundTitle => "审批未找到",
@@ -126,6 +128,8 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
             "已允许 provider-native shell tool 执行"
         }
         MessageId::ApprovalHookHeading => "Hook 审查",
+        MessageId::ApprovalHookNoticeSummary => "{count} 条 Hook 通知 · 详情",
+        MessageId::ApprovalHookNoticeCompact => "{hook}（{count}）· 详情",
         MessageId::ApprovalRiskDetailLabel => "风险: ",
         MessageId::ApprovalRiskLevelHigh => "高风险",
         MessageId::ApprovalRiskLevelMedium => "中风险",
@@ -151,6 +155,29 @@ pub(super) fn message(id: MessageId) -> Option<&'static str> {
         MessageId::ApprovalRiskPhraseCommandSubstitution => "命令替换语法",
         MessageId::ApprovalRiskPhraseRedirectionWrite => "重定向写文件",
         MessageId::ApprovalRiskPhraseAwkShellExecution => "awk 执行外部命令",
+        MessageId::ApprovalRiskPhraseGitRepoConfigExecution => "可能执行仓库内嵌脚本",
+        MessageId::ApprovalCommandOutputUnredacted => "终端输出不会脱敏。",
+        MessageId::ApprovalTurnOutputUnredacted => "批准当前项。同轮已排队、新到达的合格 Shell 工具免逐条确认；原样输出。",
+        MessageId::ApprovalOutputScrollback => "输出可能留在滚屏记录中。",
+        MessageId::ApprovalOutputEnvironment => "环境变量值可能原样暴露凭据。",
+        MessageId::ApprovalOutputSensitive => "敏感内容可能在终端原样显示。",
+        MessageId::ApprovalOutputArguments => "完整进程参数可能原样暴露凭据。",
+        MessageId::ApprovalOutputUnknown => "输出无法预判，终端原样显示。",
+        MessageId::ApprovalOutputCombined => "{sources}可能含凭据。终端原样显示。",
+        MessageId::ApprovalOutputSourceEnvironment => "环境变量值",
+        MessageId::ApprovalOutputSourceSensitive => "敏感内容",
+        MessageId::ApprovalOutputSourceArguments => "完整进程参数",
+        MessageId::ApprovalOutputCombinedCompact => "环境变量值、敏感内容、完整进程参数可能原样暴露凭据。",
+        MessageId::ApprovalDetailsPagingKeys => "上下翻页 · 左右返回操作",
+        MessageId::ApprovalDetailsPagePosition => "第 {page}/{pages} 页",
+        MessageId::ApprovalTerminalBoundaryDetails => "实时终端输出原样显示，可能留在滚屏。模型消息或审计副本的脱敏不会改变终端输出。",
+        MessageId::ApprovalPreviewBoundaryDetails => "模型预览和审计副本各有长度边界。preview_redacted 也可能表示截断或家目录替换，不一定发现了凭据；preview_included 不证明没有凭据。",
+        MessageId::ApprovalTurnScopeDetails => "本轮全部允许会批准当前项，以及同轮已排队和后来到达的合格 Shell 工具。高风险、强制 Hook、本地 Shell、缺失执行绑定和被挡重试仍不继承授权。",
+        MessageId::ApprovalHelpBoundaryGroup => "审批边界",
+        MessageId::ApprovalHelpTerminalLabel => "终端输出",
+        MessageId::ApprovalHelpPreviewLabel => "模型预览与审计",
+        MessageId::ApprovalHelpTurnLabel => "本轮全部允许",
+        MessageId::ApprovalIrrecoverableWarningCompact => "重启/关停：SSH 断开，未保存工作丢失。",
         MessageId::ApprovalRiskLevelUnknown => "未知风险",
         MessageId::ApprovalTurnExtensionSubject => "Agent 轮次预算",
         MessageId::ApprovalTurnExtensionPreview => {

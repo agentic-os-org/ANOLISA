@@ -9,6 +9,43 @@ use super::menu::{management_entry_index, AuthManagementEntry};
 use super::provider_management::{provider_actions, ExistingProvider, ProviderAction};
 use super::runtime::{AuthPhase, RuntimeAuthState};
 
+pub(super) fn focus<W: std::io::Write>(
+    state: &mut crate::runtime::state::InlineState,
+    id: &str,
+    selected: usize,
+    output: &mut W,
+) -> std::io::Result<bool> {
+    let Some(auth) = state.auth.state.as_mut() else {
+        return Ok(false);
+    };
+    if !super::capture::matches_auth_capture(auth, id) {
+        return Ok(false);
+    }
+    match auth.phase {
+        AuthPhase::ManagingProviders => {
+            auth.selected_provider = selected.min(
+                super::menu::hosted_entry_count(
+                    state.auth.host,
+                    &auth.sysom,
+                    auth.existing_providers.len(),
+                )
+                .saturating_sub(1),
+            )
+        }
+        AuthPhase::SelectingProvider => {
+            auth.selected_provider = selected.min(auth.providers.len().saturating_sub(1))
+        }
+        AuthPhase::ProviderAction { .. } => auth.selected_provider = selected,
+        AuthPhase::ConfirmDelete { .. } => {
+            super::delete_confirm::focus_delete_confirmation(auth, selected)
+        }
+        _ => return Ok(true),
+    }
+    super::prompt::clear_active_auth_panel(state, output)?;
+    super::prompt::render_current_auth_panel(state, output)?;
+    Ok(true)
+}
+
 /// What the caller must do after ESC was applied to the pending auth panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BackOutcome {
@@ -16,6 +53,62 @@ pub(super) enum BackOutcome {
     Redraw,
     /// There is no earlier step to return to; cancel the whole flow.
     Cancel,
+}
+
+pub(super) fn step_back_for_host(
+    auth: &mut RuntimeAuthState,
+    host: super::host::AuthHost,
+) -> BackOutcome {
+    if !host.is_guide() {
+        return step_back(auth);
+    }
+    match auth.phase {
+        AuthPhase::SelectingProvider => {
+            auth.phase = AuthPhase::ManagingProviders;
+            auth.selected_provider = super::menu::hosted_entry_index(
+                host,
+                &auth.sysom,
+                auth.existing_providers.len(),
+                AuthManagementEntry::AddNew,
+            );
+        }
+        AuthPhase::ProviderAction { provider_idx } => {
+            auth.phase = AuthPhase::ManagingProviders;
+            auth.selected_provider = super::menu::hosted_entry_index(
+                host,
+                &auth.sysom,
+                auth.existing_providers.len(),
+                AuthManagementEntry::Existing(provider_idx),
+            );
+        }
+        AuthPhase::ConfirmDelete { provider_idx } => {
+            return_from_delete(auth, provider_idx);
+        }
+        _ => {
+            let outcome = step_back(auth);
+            if auth.phase != AuthPhase::FillingField {
+                auth.collected_values.clear();
+            }
+            return outcome;
+        }
+    }
+    auth.field_input.clear();
+    auth.field_error = None;
+    auth.collected_values.clear();
+    BackOutcome::Redraw
+}
+
+pub(super) fn return_from_delete(auth: &mut RuntimeAuthState, provider_idx: usize) {
+    auth.phase = AuthPhase::ProviderAction { provider_idx };
+    auth.selected_provider = auth
+        .existing_providers
+        .get(provider_idx)
+        .and_then(|p| {
+            provider_actions(p.is_active, p.editable, p.deletable())
+                .iter()
+                .position(|a| *a == ProviderAction::Delete)
+        })
+        .unwrap_or(0);
 }
 
 /// Moves the flow one step back, reporting whether there was a step left to take.

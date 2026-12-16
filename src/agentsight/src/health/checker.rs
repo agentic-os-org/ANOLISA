@@ -87,6 +87,20 @@ fn read_workspace_path_from(root: &Path, pid: u32) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
+/// Outcome of one HTTP probe request.
+///
+/// Split out of `probe_agent` so the port loop can decide whether another
+/// address family is worth trying without duplicating the ureq call.
+#[derive(Debug)]
+enum ProbeOutcome {
+    /// An HTTP response arrived (any status code) — the latency observed.
+    Answered(u64),
+    /// The connection was refused or unreachable outright.
+    Refused(String),
+    /// The connection was established but the response timed out.
+    TimedOut(String),
+}
+
 /// Background health checker that periodically probes discovered agents
 pub struct HealthChecker {
     store: Arc<RwLock<HealthStore>>,
@@ -274,7 +288,7 @@ impl HealthChecker {
     /// Deduplication strategy:
     ///   - Cosh spawns 2 node processes per session (parent + worker). LLM traffic
     ///     may be recorded under either pid. We group all pids for the same agent_name
-    ///     and query them together so we see all calls in one pass.
+    ///     and query pending calls together for those without a confirmed clean exit.
     ///   - OpenClaw is a single-pid gateway that may serve multiple concurrent sessions.
     ///     All sessions for that pid are returned and each gets its own event.
     ///   - Deduplication key is (agent_name, session_id, conversation_id): at most one
@@ -305,28 +319,10 @@ impl HealthChecker {
                     HashSet::new();
 
                 // Track PIDs that had crash events (for sidebar display filtering)
-                let mut crash_pids: Vec<u32> = Vec::new();
+                let mut crash_pids = HashSet::<u32>::new();
 
                 for (agent_name, group) in &by_agent {
                     let pids: Vec<i32> = group.iter().map(|o| o.pid as i32).collect();
-                    // Use the representative offline entry for metadata (pid shown in detail).
-                    // When multiple pids exist (Cosh), use the largest pid (worker) as it is
-                    // most likely the one that carried LLM traffic.
-                    let rep = group.iter().max_by_key(|o| o.pid).unwrap();
-
-                    // ── Branch A: pending (in-flight) LLM calls ──────────────────────────
-                    // "We could not ask" is not "there were none": with an empty
-                    // list the agent is written off as a normal shutdown, which
-                    // records no crash and lets `remove_normal_exits` erase the
-                    // only trace of it. Defer the decision to the next cycle
-                    // instead.
-                    let Some(pending_calls) = self.get_pending_calls_for_pids(&pids) else {
-                        if let Ok(mut deferred) = self.deferred_offline.lock() {
-                            deferred.extend(group.iter().map(|entry| (**entry).clone()));
-                        }
-                        continue;
-                    };
-
                     // Trace mode records each agent's raw exit status into the
                     // shared interruption DB, and both branches below read it:
                     // a trace-confirmed clean exit retires the crash question,
@@ -340,51 +336,57 @@ impl HealthChecker {
                         })
                         .collect();
 
+                    let eligible: Vec<_> = group
+                        .iter()
+                        .copied()
+                        .filter(|o| {
+                            !recorded_clean_exit(&exit_status_by_pid, agent_name, o.pid as i32)
+                        })
+                        .collect();
+                    let eligible_pids: Vec<_> = eligible.iter().map(|o| o.pid as i32).collect();
+
+                    // ── Branch A: pending (in-flight) LLM calls ──────────────────────────
+                    // "We could not ask" is not "there were none": with an empty
+                    // list the agent is written off as a normal shutdown, which
+                    // records no crash and lets `remove_normal_exits` erase the
+                    // only trace of it. Defer the decision to the next cycle
+                    // instead.
+                    let Some(pending_calls) = self.get_pending_calls_with_pids(&eligible_pids)
+                    else {
+                        if let Ok(mut deferred) = self.deferred_offline.lock() {
+                            deferred.extend(eligible.iter().map(|entry| (**entry).clone()));
+                        }
+                        continue;
+                    };
+
                     if !pending_calls.is_empty() {
-                        // Trace mode records each agent's raw exit status into
-                        // the shared interruption DB. When every offline pid in
-                        // this group is a trace-confirmed clean exit, this is a
-                        // single-shot agent shutting down normally (issue
-                        // #1989): trace deliberately wrote no agent_crash, so
-                        // this backup path must not re-add one. Missing records
-                        // keep the historical fallback (offline + pending →
-                        // crash) for exits trace did not observe.
-                        let all_clean_exit = pids
-                            .iter()
-                            .all(|&p| recorded_clean_exit(&exit_status_by_pid, agent_name, p));
-                        if all_clean_exit {
-                            log::debug!(
-                                "Agent {agent_name} (pids={pids:?}) exited cleanly (trace-recorded exit status) — treating as normal shutdown despite {} pending call(s)",
-                                pending_calls.len()
-                            );
-                            continue;
-                        }
-
-                        // Check if any of the crashed PIDs were OOM-killed
-                        let is_oom = pids.iter().any(|&p| was_pid_oom_killed(p));
-                        if is_oom {
-                            log::info!(
-                                "Agent {agent_name} (pids={pids:?}) was OOM-killed (confirmed via dmesg)"
-                            );
-                        }
-
                         let mut by_conv: HashMap<
                             (Option<String>, Option<String>),
-                            Vec<(String, Option<String>)>,
+                            Vec<(i32, String)>,
                         > = HashMap::new();
-                        for (call_id, session_id, _trace_id, conversation_id) in &pending_calls {
+                        for (pid, call_id, session_id, _, conversation_id) in pending_calls {
                             by_conv
-                                .entry((session_id.clone(), conversation_id.clone()))
+                                .entry((session_id, conversation_id))
                                 .or_default()
-                                .push((call_id.clone(), session_id.clone()));
+                                .push((pid, call_id));
                         }
-                        // Dedup against trace mode only: check once before the
-                        // loop. A per-iteration check would also match the
-                        // events this loop itself inserts, so for a single-pid
-                        // multi-session agent (OpenClaw) every conversation
-                        // after the first would be silently skipped.
-                        let trace_recorded_crash =
-                            istore.agent_crash_exists_recent(rep.pid as i32, 120);
+                        // Snapshot trace-mode keys before the loop so our own
+                        // inserts cannot suppress later conversations. Consult
+                        // every pid because trace may record a sibling's exit,
+                        // but dedup only the conversation it actually covered.
+                        let trace_recorded_convs = match istore
+                            .agent_crash_conversations_recent(&pids, 120)
+                        {
+                            Ok(convs) => convs,
+                            Err(e) => {
+                                log::warn!(
+                                    "Failed to query trace-recorded agent_crash for pids={pids:?}: {e}"
+                                );
+                                HashSet::new()
+                            }
+                        };
+                        // Several conversations can share one owner and one dmesg lookup.
+                        let mut oom_by_pid = HashMap::new();
                         for ((session_id, conversation_id), calls) in &by_conv {
                             let dedup_key = (
                                 agent_name.clone(),
@@ -397,21 +399,31 @@ impl HealthChecker {
                                 );
                                 continue;
                             }
-                            // Dedup: skip if trace-mode already recorded a
-                            // recent agent_crash for this PID (within 120s).
-                            if trace_recorded_crash {
+                            if trace_recorded_convs
+                                .contains(&(session_id.clone(), conversation_id.clone()))
+                            {
                                 log::debug!(
-                                    "Skipping agent_crash for pid={} — already recorded by trace mode",
-                                    rep.pid,
+                                    "Skipping agent_crash for pids={pids:?} session={session_id:?} conversation={conversation_id:?} — already recorded by trace mode",
                                 );
                                 continue;
                             }
+                            let owner_pid = calls.iter().map(|(pid, _)| *pid).max();
+                            let Some(owner) = eligible
+                                .iter()
+                                .find(|o| Some(o.pid as i32) == owner_pid)
+                                .or_else(|| eligible.iter().max_by_key(|o| o.pid))
+                            else {
+                                continue;
+                            };
+                            let is_oom = *oom_by_pid
+                                .entry(owner.pid)
+                                .or_insert_with(|| was_pid_oom_killed(owner.pid as i32));
                             let call_ids: Vec<&str> =
-                                calls.iter().map(|(c, _)| c.as_str()).collect();
+                                calls.iter().map(|(_, c)| c.as_str()).collect();
                             let mut detail = serde_json::json!({
-                                "pid": rep.pid,
+                                "pid": owner.pid,
                                 "agent_name": agent_name,
-                                "exe_path": rep.exe_path.clone(),
+                                "exe_path": owner.exe_path.clone(),
                                 "call_ids": call_ids,
                             });
                             if is_oom {
@@ -421,7 +433,7 @@ impl HealthChecker {
                             // Attach the trace-recorded exit status when
                             // available; omitted (not fabricated) when trace
                             // did not observe this pid's exit.
-                            if let Some(status) = exit_status_by_pid.get(&(rep.pid as i32)) {
+                            if let Some(status) = exit_status_by_pid.get(&(owner.pid as i32)) {
                                 detail["exit_code"] = serde_json::json!(status.code);
                                 detail["signal"] = serde_json::json!(status.signal);
                                 detail["core_dump"] = serde_json::json!(status.core_dump);
@@ -432,7 +444,7 @@ impl HealthChecker {
                                 None,
                                 conversation_id.clone(),
                                 None,
-                                Some(rep.pid as i32),
+                                Some(owner.pid as i32),
                                 Some(agent_name.clone()),
                                 now_ns,
                                 Some(detail),
@@ -440,14 +452,14 @@ impl HealthChecker {
                             if let Err(e) = istore.insert(&event) {
                                 log::warn!(
                                     "Failed to record agent_crash for pid={}: {}",
-                                    rep.pid,
+                                    owner.pid,
                                     e
                                 );
                             } else {
                                 log::info!(
                                     "Recorded agent_crash for {} (pid={}, session={:?}, conversation={:?}, {} call(s), oom={})",
                                     agent_name,
-                                    rep.pid,
+                                    owner.pid,
                                     session_id,
                                     conversation_id,
                                     calls.len(),
@@ -455,11 +467,10 @@ impl HealthChecker {
                                 );
                             }
                         }
-                        for o in group {
+                        for o in &eligible {
                             self.mark_pending_interrupted(o.pid, "agent_crash");
                         }
-                        // Mark all PIDs in this group as having a crash event
-                        crash_pids.extend(group.iter().map(|o| o.pid));
+                        crash_pids.extend(eligible.iter().map(|o| o.pid));
                     } else {
                         // An empty pending list is not proof of a normal exit:
                         // when trace mode records the crash it marks the dying
@@ -469,15 +480,15 @@ impl HealthChecker {
                         // graceful shutdown — the entry is what carries
                         // `has_crash` to the health page and the crash notifier,
                         // and `remove_normal_exits` drops it without that flag.
-                        if pids
+                        if eligible
                             .iter()
-                            .any(|&p| istore.agent_crash_exists_recent(p, 120))
+                            .any(|o| istore.agent_crash_exists_recent(o.pid as i32, 120))
                         {
-                            crash_pids.extend(group.iter().map(|o| o.pid));
-                        } else if let Some(oom_pid) = pids.iter().copied().find(|&p| {
-                            !recorded_clean_exit(&exit_status_by_pid, agent_name, p)
-                                && was_pid_oom_killed(p)
-                        }) {
+                            crash_pids.extend(eligible.iter().map(|o| o.pid));
+                        } else if let Some(owner) =
+                            eligible.iter().find(|o| was_pid_oom_killed(o.pid as i32))
+                        {
+                            let oom_pid = owner.pid as i32;
                             // A dmesg-confirmed OOM kill is an `agent_crash`
                             // even without an in-flight call to correlate it
                             // with — the rule the startup recovery applies to a
@@ -492,7 +503,7 @@ impl HealthChecker {
                             let mut detail = serde_json::json!({
                                 "pid": oom_pid,
                                 "agent_name": agent_name,
-                                "exe_path": rep.exe_path.clone(),
+                                "exe_path": owner.exe_path.clone(),
                                 "oom": true,
                                 "source": "healthchecker+dmesg",
                             });
@@ -524,8 +535,7 @@ impl HealthChecker {
                                     "Recorded agent_crash for {agent_name} (pid={oom_pid}, oom=true) with no in-flight calls"
                                 );
                             }
-                            // Mark all PIDs in this group as having a crash event
-                            crash_pids.extend(group.iter().map(|o| o.pid));
+                            crash_pids.extend(eligible.iter().map(|o| o.pid));
                         } else {
                             log::debug!(
                                 "Agent {agent_name} (pids={pids:?}) exited with no pending calls — treating as normal shutdown"
@@ -565,7 +575,8 @@ impl HealthChecker {
 
     /// Probe an agent's ports via HTTP and return its health status.
     ///
-    /// Tries each port in order.
+    /// Tries each port in order on IPv4 loopback, and on IPv6 loopback when
+    /// the IPv4 attempt was refused.
     /// - 2xx/3xx/4xx/5xx response         → Healthy
     /// - Read timeout (process is hung)   → Hung
     /// - Connection refused / unreachable → Unhealthy
@@ -583,76 +594,52 @@ impl HealthChecker {
         let mut timed_out = false;
 
         for &port in ports {
-            let url = format!("http://127.0.0.1:{port}/");
-            let start = Instant::now();
-
-            let result = ureq::AgentBuilder::new()
-                .timeout_connect(self.http_timeout)
-                .timeout_read(self.http_timeout)
-                .build()
-                .get(&url)
-                .call();
-
-            let latency = start.elapsed().as_millis() as u64;
-
-            match result {
-                Ok(_) => {
-                    return AgentHealthStatus {
-                        pid: agent.pid,
-                        agent_name: agent.agent_info.name.clone(),
-                        category: agent.agent_info.category.clone(),
-                        exe_path: agent.exe_path.clone(),
-                        workspace_path: workspace_path.clone(),
-                        ports: ports.to_vec(),
-                        status: AgentHealthState::Healthy,
-                        last_check_time: now_ms(),
-                        latency_ms: Some(latency),
-                        error_message: None,
-                        restart_cmd,
-                        offline_since: None,
-                        role: role.clone(),
-                        parent_pid,
-                        has_crash: false,
-                    };
-                }
-                Err(ureq::Error::Status(_code, _resp)) => {
-                    // 非 2xx 响应 — 进程仍在响应
-                    return AgentHealthStatus {
-                        pid: agent.pid,
-                        agent_name: agent.agent_info.name.clone(),
-                        category: agent.agent_info.category.clone(),
-                        exe_path: agent.exe_path.clone(),
-                        workspace_path: workspace_path.clone(),
-                        ports: ports.to_vec(),
-                        status: AgentHealthState::Healthy,
-                        last_check_time: now_ms(),
-                        latency_ms: Some(latency),
-                        error_message: None,
-                        restart_cmd,
-                        offline_since: None,
-                        role: role.clone(),
-                        parent_pid,
-                        has_crash: false,
-                    };
-                }
-                Err(ureq::Error::Transport(e)) => {
-                    let msg = e.to_string();
-                    // ureq 的读超时 / 写超时消息均包含 "timed out"
-                    if msg.to_lowercase().contains("timed out") {
-                        timed_out = true;
-                        last_error = format!("响应超时 ({latency}ms): {msg}");
-                    } else {
-                        last_error = msg.clone();
+            // detect_listening_ports reports the port from /proc/net/tcp6 as
+            // well, and a listener bound to the IPv6 loopback only refuses
+            // the IPv4 probe while serving happily. Retry the same port on
+            // [::1] before writing it off; a refused connect returns
+            // immediately, so a genuinely dead port pays one extra syscall.
+            for url in [
+                format!("http://127.0.0.1:{port}/"),
+                format!("http://[::1]:{port}/"),
+            ] {
+                match self.probe_url(&url) {
+                    ProbeOutcome::Answered(latency) => {
+                        return AgentHealthStatus {
+                            pid: agent.pid,
+                            agent_name: agent.agent_info.name.clone(),
+                            category: agent.agent_info.category.clone(),
+                            exe_path: agent.exe_path.clone(),
+                            workspace_path: workspace_path.clone(),
+                            ports: ports.to_vec(),
+                            status: AgentHealthState::Healthy,
+                            last_check_time: now_ms(),
+                            latency_ms: Some(latency),
+                            error_message: None,
+                            restart_cmd: restart_cmd.clone(),
+                            offline_since: None,
+                            role: role.clone(),
+                            parent_pid,
+                            has_crash: false,
+                        };
                     }
-                    log::debug!(
-                        "Health probe failed for {} (pid={}) on port {}: {}",
-                        agent.agent_info.name,
-                        agent.pid,
-                        port,
-                        msg
-                    );
+                    ProbeOutcome::TimedOut(message) => {
+                        // 任一地址超时都视为 hung；不再尝试其它地址。
+                        timed_out = true;
+                        last_error = message;
+                        break;
+                    }
+                    ProbeOutcome::Refused(message) => {
+                        last_error = message;
+                    }
                 }
             }
+            log::debug!(
+                "Health probe failed for {} (pid={}) on port {}",
+                agent.agent_info.name,
+                agent.pid,
+                port
+            );
         }
 
         // 所有端口均失败 — 根据错误类型决定状态
@@ -681,15 +668,55 @@ impl HealthChecker {
         }
     }
 
+    /// GET one probe URL once.
+    ///
+    /// Any HTTP response — 2xx through 5xx — means the process is alive and
+    /// answering, so it maps to [`ProbeOutcome::Answered`] with the observed
+    /// latency. A transport failure is split by whether it timed out (the
+    /// process accepted the connection but never answered) or was refused
+    /// outright; the caller decides whether another address family is worth
+    /// trying.
+    fn probe_url(&self, url: &str) -> ProbeOutcome {
+        let start = Instant::now();
+        // Do not follow 3xx redirects into arbitrary targets: a 3xx from the
+        // agent already proves it is answering, and following redirects would
+        // misclassify loops/HTTPS targets and let local processes trigger SSRF.
+        let result = ureq::AgentBuilder::new()
+            .timeout_connect(self.http_timeout)
+            .timeout_read(self.http_timeout)
+            .redirects(0)
+            .build()
+            .get(url)
+            .call();
+        let latency = start.elapsed().as_millis() as u64;
+        match result {
+            Ok(_) => ProbeOutcome::Answered(latency),
+            // 非 2xx 响应 — 进程仍在响应
+            Err(ureq::Error::Status(..)) => ProbeOutcome::Answered(latency),
+            Err(ureq::Error::Transport(e)) => {
+                let msg = e.to_string();
+                // ureq 的读超时 / 写超时消息均包含 "timed out"
+                if msg.to_lowercase().contains("timed out") {
+                    ProbeOutcome::TimedOut(format!("响应超时 ({latency}ms): {msg}"))
+                } else {
+                    ProbeOutcome::Refused(msg)
+                }
+            }
+        }
+    }
+
     /// Query pending LLM calls for multiple PIDs at once.
     ///
-    /// Returns a list of (call_id, session_id, trace_id, conversation_id) tuples.
-    fn get_pending_calls_for_pids(
+    /// Returns a list of (pid, call_id, session_id, trace_id, conversation_id) tuples.
+    fn get_pending_calls_with_pids(
         &self,
         pids: &[i32],
-    ) -> Option<Vec<(String, Option<String>, Option<String>, Option<String>)>> {
+    ) -> Option<Vec<(i32, String, Option<String>, Option<String>, Option<String>)>> {
+        if pids.is_empty() {
+            return Some(vec![]);
+        }
         if let Some(ref genai_store) = self.genai_store {
-            match genai_store.list_pending_for_pids(pids) {
+            match genai_store.list_pending_with_pids(pids) {
                 Ok(calls) => Some(calls),
                 Err(e) => {
                     log::error!(
@@ -852,6 +879,250 @@ mod tests {
         assert!(read_ppid(std::process::id()).is_some());
     }
 
+    /// A gateway bound to the IPv6 loopback only is still a listener
+    /// `detect_listening_ports` reports (it reads /proc/net/tcp6 as well),
+    /// but the probe used to try 127.0.0.1 alone — the IPv4 connect is
+    /// refused by a healthy ::1-bound server, so the agent showed up as
+    /// Unhealthy with "Connection refused" while serving fine.
+    #[test]
+    fn probe_reports_an_ipv6_loopback_listener_as_healthy() {
+        use std::io::Write;
+
+        let listener = match std::net::TcpListener::bind("[::1]:0") {
+            Ok(listener) => listener,
+            Err(error) => {
+                // No IPv6 loopback in this environment (for example a
+                // container with IPv6 disabled): nothing to probe.
+                eprintln!("skipping: cannot bind [::1] ({error})");
+                return;
+            }
+        };
+        let port = listener.local_addr().expect("local addr").port();
+        // Serve exactly the one request the probe makes. The thread is left
+        // detached on purpose: the probe only reaches it after the fix, so a
+        // pristine-main run leaves it blocked in accept() — joining would
+        // hang the red run instead of failing it.
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+
+        let agent = crate::discovery::DiscoveredAgent {
+            pid: std::process::id(),
+            agent_info: crate::discovery::AgentInfo::new(
+                "FixtureGateway",
+                vec![],
+                "fixture gateway for probe tests",
+                "gateway",
+            ),
+            exe_path: "/usr/bin/fixture".to_string(),
+            cmdline_args: vec!["fixture".to_string()],
+        };
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let status = checker.probe_agent(&agent, &[port], None, AgentRole::Gateway, None);
+
+        assert_eq!(
+            status.status,
+            AgentHealthState::Healthy,
+            "a ::1-bound listener must answer the probe on [::1]: {}",
+            status.error_message.unwrap_or_default()
+        );
+        assert!(status.latency_ms.is_some());
+    }
+
+    /// A port with nothing listening on either loopback must stay Unhealthy —
+    /// the [::1] retry is a fallback, not a second chance for dead ports.
+    #[test]
+    fn probe_keeps_a_dead_port_unhealthy() {
+        // Grab a port the kernel guarantees to be closed.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe");
+            let port = probe.local_addr().expect("local addr").port();
+            drop(probe);
+            port
+        };
+
+        let agent = crate::discovery::DiscoveredAgent {
+            pid: std::process::id(),
+            agent_info: crate::discovery::AgentInfo::new(
+                "FixtureGateway",
+                vec![],
+                "fixture gateway for probe tests",
+                "gateway",
+            ),
+            exe_path: "/usr/bin/fixture".to_string(),
+            cmdline_args: vec!["fixture".to_string()],
+        };
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let status = checker.probe_agent(&agent, &[port], None, AgentRole::Gateway, None);
+        assert_eq!(status.status, AgentHealthState::Unhealthy);
+        assert!(status.error_message.is_some());
+    }
+
+    fn fixture_gateway_agent() -> crate::discovery::DiscoveredAgent {
+        crate::discovery::DiscoveredAgent {
+            pid: std::process::id(),
+            agent_info: crate::discovery::AgentInfo::new(
+                "FixtureGateway",
+                vec![],
+                "fixture gateway for probe tests",
+                "gateway",
+            ),
+            exe_path: "/usr/bin/fixture".to_string(),
+            cmdline_args: vec!["fixture".to_string()],
+        }
+    }
+
+    struct TestHttpServer {
+        port: u16,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+        done: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestHttpServer {
+        fn spawn(response: Vec<u8>) -> Self {
+            use std::io::{ErrorKind, Read, Write};
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+            let port = listener.local_addr().expect("local addr").port();
+            listener
+                .set_nonblocking(true)
+                .expect("configure nonblocking listener");
+
+            let hits = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let done_bg = Arc::clone(&done);
+
+            let handle = std::thread::spawn(move || {
+                while !done_bg.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                            let mut buf = [0u8; 2048];
+                            let mut total = 0;
+                            while total < buf.len() {
+                                match stream.read(&mut buf[total..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        total += n;
+                                        if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                            let _ = stream.write_all(&response);
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                port,
+                hits,
+                done,
+                handle: Some(handle),
+            }
+        }
+
+        fn hit_count(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn stop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[test]
+    fn probe_treats_redirect_loop_as_healthy_without_following() {
+        let mut server = TestHttpServer::spawn(
+            b"HTTP/1.1 302 Found\r\nLocation: /\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                .to_vec(),
+        );
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let agent = fixture_gateway_agent();
+        let status = checker.probe_agent(&agent, &[server.port], None, AgentRole::Gateway, None);
+        server.stop();
+
+        assert_eq!(
+            status.status,
+            AgentHealthState::Healthy,
+            "a 3xx redirect proves the agent is answering cleanly: {}",
+            status.error_message.unwrap_or_default()
+        );
+        assert!(status.latency_ms.is_some());
+        assert_eq!(server.hit_count(), 1);
+    }
+
+    #[test]
+    fn probe_does_not_follow_cross_port_redirect() {
+        let mut canary = TestHttpServer::spawn(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        );
+        let redirect_response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            canary.port
+        );
+        let mut agent_server = TestHttpServer::spawn(redirect_response.into_bytes());
+
+        let checker = HealthChecker::new(
+            Arc::new(RwLock::new(HealthStore::new())),
+            Duration::from_secs(5),
+        );
+        let agent = fixture_gateway_agent();
+        let status =
+            checker.probe_agent(&agent, &[agent_server.port], None, AgentRole::Gateway, None);
+        agent_server.stop();
+        canary.stop();
+
+        assert_eq!(
+            status.status,
+            AgentHealthState::Healthy,
+            "redirecting agent should be Healthy without following Location: {}",
+            status.error_message.unwrap_or_default()
+        );
+        assert!(status.latency_ms.is_some());
+        assert_eq!(agent_server.hit_count(), 1);
+        assert_eq!(
+            canary.hit_count(),
+            0,
+            "probe_url must never follow redirects to another host or port"
+        );
+    }
+
     /// `/proc/<pid>/stat` embeds the process name in parentheses, and the
     /// kernel allows non-UTF-8 bytes in a name; `read_to_string` used to
     /// reject the whole file, losing the ASCII ppid behind the name.
@@ -966,6 +1237,23 @@ mod tests {
         Arc<GenAISqliteStore>,
         Arc<InterruptionStore>,
     ) {
+        let (dir, store, checker, genai, istore) = setup_empty_checker(tag);
+        genai
+            .insert_pending(&pending_call(tag, pid))
+            .expect("insert_pending");
+        (dir, store, checker, genai, istore)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn setup_empty_checker(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<RwLock<HealthStore>>,
+        HealthChecker,
+        Arc<GenAISqliteStore>,
+        Arc<InterruptionStore>,
+    ) {
         let dir = unique_tmp_dir(tag);
         let genai_store = Arc::new(
             GenAISqliteStore::new_with_path(
@@ -978,7 +1266,15 @@ mod tests {
             InterruptionStore::new_with_path(&dir.join("interruption_events.db"))
                 .expect("interruption store"),
         );
-        let info = crate::storage::sqlite::genai::PendingCallInfo {
+        let store = Arc::new(RwLock::new(HealthStore::new()));
+        let checker = HealthChecker::new(Arc::clone(&store), Duration::from_secs(30))
+            .with_interruption_store(Arc::clone(&istore))
+            .with_genai_store(Arc::clone(&genai_store));
+        (dir, store, checker, genai_store, istore)
+    }
+
+    fn pending_call(tag: &str, pid: i32) -> crate::storage::sqlite::genai::PendingCallInfo {
+        crate::storage::sqlite::genai::PendingCallInfo {
             call_id: format!("hc-call-{tag}"),
             trace_id: None,
             conversation_id: None,
@@ -998,13 +1294,7 @@ mod tests {
             call_kind: "main".to_string(),
             pending_origin: crate::storage::sqlite::genai::PendingOrigin::RequestCapture,
             pending_match_key: None,
-        };
-        genai_store.insert_pending(&info).expect("insert_pending");
-        let store = Arc::new(RwLock::new(HealthStore::new()));
-        let checker = HealthChecker::new(Arc::clone(&store), Duration::from_secs(30))
-            .with_interruption_store(Arc::clone(&istore))
-            .with_genai_store(Arc::clone(&genai_store));
-        (dir, store, checker, genai_store, istore)
+        }
     }
 
     /// "We could not ask" is not "there were none". A failed pending-call query
@@ -1174,6 +1464,221 @@ mod tests {
         istore
             .list(0, i64::MAX, None, Some("agent_crash"), None, None, 100)
             .expect("list interruptions")
+    }
+
+    #[test]
+    fn mixed_exit_keeps_clean_pid_pending() {
+        check_mixed_pending_siblings(false);
+    }
+
+    #[test]
+    fn mixed_exit_dedups_trace_sibling_in_pending_branch() {
+        check_mixed_pending_siblings(true);
+    }
+
+    fn check_mixed_pending_siblings(trace_dedup_low: bool) {
+        let (dir, store, checker, genai, istore) = setup_empty_checker("mixed-pending");
+        let killed_low = 4_100_020_i32;
+        let killed_high = 4_100_021_i32;
+        let clean = 4_100_022_i32;
+        let offline = [
+            offline_status(killed_low as u32),
+            offline_status(killed_high as u32),
+            offline_status(clean as u32),
+        ];
+        for (entry, conv, raw) in [
+            (&offline[0], "conv-low", 0x9),
+            (&offline[1], "conv-high", 0x9),
+            (&offline[2], "conv-clean", 0),
+        ] {
+            let pid = entry.pid as i32;
+            store.write().unwrap().update(entry.pid, entry.clone());
+            istore.record_process_exit(pid, raw).unwrap();
+            genai
+                .insert_pending(&crate::storage::sqlite::genai::PendingCallInfo {
+                    conversation_id: Some(conv.into()),
+                    ..pending_call(conv, pid)
+                })
+                .unwrap();
+        }
+        let trace_event = InterruptionEvent::new(
+            InterruptionType::AgentCrash,
+            None,
+            None,
+            Some("conv-low".into()),
+            None,
+            Some(killed_low),
+            Some(offline[0].agent_name.clone()),
+            (now_ms() as i64) * 1_000_000,
+            None,
+        );
+        if trace_dedup_low {
+            istore.insert(&trace_event).unwrap();
+        }
+
+        checker.record_offline_agent_crashes(&offline);
+
+        let events = list_crash_events(&istore);
+        assert_eq!(events.len(), 2);
+        let low_ev = events
+            .iter()
+            .find(|e| e.conversation_id.as_deref() == Some("conv-low"))
+            .expect("conv-low crash event");
+        let high_ev = events
+            .iter()
+            .find(|e| e.conversation_id.as_deref() == Some("conv-high"))
+            .expect("conv-high crash event");
+        assert!(
+            events
+                .iter()
+                .all(|e| e.conversation_id.as_deref() != Some("conv-clean"))
+        );
+        assert_eq!(low_ev.pid, Some(i64::from(killed_low)));
+        assert_eq!(high_ev.pid, Some(i64::from(killed_high)));
+        if trace_dedup_low {
+            assert_eq!(low_ev.interruption_id, trace_event.interruption_id);
+        } else {
+            let detail_low: serde_json::Value =
+                serde_json::from_str(low_ev.detail.as_deref().unwrap()).unwrap();
+            assert_eq!(detail_low["pid"], killed_low);
+            assert_eq!(detail_low["signal"], 9);
+        }
+        let detail_high: serde_json::Value =
+            serde_json::from_str(high_ev.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(detail_high["pid"], killed_high);
+        assert_eq!(detail_high["signal"], 9);
+
+        let pending_clean = genai.list_pending_for_pids(&[clean]).unwrap();
+        assert_eq!(pending_clean.len(), 1);
+        assert_eq!(pending_clean[0].0, "hc-call-conv-clean");
+        assert!(
+            genai
+                .list_pending_for_pids(&[killed_low, killed_high])
+                .unwrap()
+                .is_empty()
+        );
+
+        let db = rusqlite::Connection::open(dir.join("genai_events.db")).unwrap();
+        for call_id in ["hc-call-conv-low", "hc-call-conv-high"] {
+            let status: String = db
+                .query_row(
+                    "SELECT status FROM genai_events WHERE call_id = ?1",
+                    [call_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(status, "interrupted");
+        }
+
+        let mut remaining_pids: Vec<u32> = store
+            .read()
+            .unwrap()
+            .all_agents()
+            .into_iter()
+            .map(|agent| {
+                assert!(agent.has_crash);
+                agent.pid
+            })
+            .collect();
+        remaining_pids.sort_unstable();
+        assert_eq!(remaining_pids, vec![killed_low as u32, killed_high as u32]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clean_pending_ignores_recorded_sibling_and_recycled_pid_crash() {
+        let (dir, store, checker, genai, istore) = setup_empty_checker("mixed-empty");
+        let killed = 4_100_020_i32;
+        let clean = 4_100_021_i32;
+        let offline = [offline_status(killed as u32), offline_status(clean as u32)];
+        for (entry, conv, raw) in [
+            (&offline[0], "conv-kill", 0x9),
+            (&offline[1], "conv-clean", 0),
+        ] {
+            let pid = entry.pid as i32;
+            store.write().unwrap().update(entry.pid, entry.clone());
+            istore.record_process_exit(pid, raw).unwrap();
+            genai
+                .insert_pending(&crate::storage::sqlite::genai::PendingCallInfo {
+                    conversation_id: Some(conv.into()),
+                    ..pending_call(conv, pid)
+                })
+                .unwrap();
+        }
+        let now_ns = (now_ms() as i64) * 1_000_000;
+        let trace_event = InterruptionEvent::new(
+            InterruptionType::AgentCrash,
+            None,
+            None,
+            Some("conv-kill".into()),
+            None,
+            Some(killed),
+            Some(offline[0].agent_name.clone()),
+            now_ns,
+            None,
+        );
+        istore.insert(&trace_event).unwrap();
+        assert_eq!(
+            genai
+                .mark_pending_interrupted_for_pid(killed, "agent_crash")
+                .unwrap(),
+            1
+        );
+        // Simulate a recycled PID within 120s that still has a recent crash row.
+        let recycled_crash = InterruptionEvent::new(
+            InterruptionType::AgentCrash,
+            None,
+            None,
+            Some("conv-stale".into()),
+            None,
+            Some(clean),
+            Some(offline[1].agent_name.clone()),
+            now_ns,
+            None,
+        );
+        istore.insert(&recycled_crash).unwrap();
+
+        checker.record_offline_agent_crashes(&offline);
+
+        let events = list_crash_events(&istore);
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|e| e.conversation_id.as_deref() != Some("conv-clean"))
+        );
+        let pending = genai.list_pending_for_pids(&[clean]).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, "hc-call-conv-clean");
+
+        let remaining = store.read().unwrap().all_agents();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].pid, killed as u32);
+        assert!(remaining[0].has_crash);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_retry_skips_confirmed_clean_sibling() {
+        let (dir, store, checker, _genai, istore) = setup_empty_checker("deferred-clean");
+        let killed = 4_100_024_i32;
+        let clean = 4_100_025_i32;
+        let offline = [offline_status(killed as u32), offline_status(clean as u32)];
+        for (entry, raw) in [(&offline[0], 0x9), (&offline[1], 0)] {
+            store.write().unwrap().update(entry.pid, entry.clone());
+            istore.record_process_exit(entry.pid as i32, raw).unwrap();
+        }
+        let db = rusqlite::Connection::open(dir.join("genai_events.db")).unwrap();
+        db.execute_batch("DROP TABLE genai_events;").unwrap();
+        drop(db);
+
+        checker.record_offline_agent_crashes(&offline);
+
+        let deferred = checker.deferred_offline.lock().unwrap();
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(deferred[0].pid, killed as u32);
+        drop(deferred);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1416,6 +1921,233 @@ mod tests {
                 .is_empty(),
             "all pending calls of the dead pid must be interrupted"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A multi-process agent (Cosh parent + worker) shares one offline group.
+    /// Trace mode records its crash under whichever pid it observed dying —
+    /// the parent here — while the group's representative is the worker (the
+    /// largest pid). The dedup guard used to consult the representative only,
+    /// so the backup path wrote a second agent_crash event for the very
+    /// conversation trace had already covered, breaking the "at most one
+    /// event per (agent, session, conversation) triple" contract this method
+    /// documents.
+    #[test]
+    fn trace_recorded_crash_under_a_sibling_pid_dedups_the_backup_path() {
+        let parent = 4_100_012_i32;
+        let worker = 4_100_013_i32;
+        let dir = unique_tmp_dir("sibling-crash");
+        let genai_store = Arc::new(
+            GenAISqliteStore::new_with_path(
+                &dir.join("genai_events.db"),
+                crate::config::PeriodicStoragePolicy::default(),
+            )
+            .expect("genai store"),
+        );
+        let istore = Arc::new(
+            InterruptionStore::new_with_path(&dir.join("interruption_events.db"))
+                .expect("interruption store"),
+        );
+        // The worker's in-flight call belongs to the conversation whose crash
+        // trace recorded under the parent.
+        genai_store
+            .insert_pending(&crate::storage::sqlite::genai::PendingCallInfo {
+                call_id: "hc-call-sibling-crash".to_string(),
+                trace_id: None,
+                conversation_id: Some("conv-a".to_string()),
+                session_id: Some("sess-a".to_string()),
+                start_timestamp_ns: 1_000_000_000,
+                pid: worker,
+                process_name: "test".to_string(),
+                agent_name: Some("cosh-core".to_string()),
+                http_method: Some("POST".to_string()),
+                http_path: Some("/v1/chat/completions".to_string()),
+                input_messages: None,
+                system_instructions: None,
+                user_query: None,
+                is_sse: false,
+                model: Some("gpt-4".to_string()),
+                provider: Some("openai".to_string()),
+                call_kind: "main".to_string(),
+                pending_origin: crate::storage::sqlite::genai::PendingOrigin::RequestCapture,
+                pending_match_key: None,
+            })
+            .expect("insert_pending");
+
+        // Trace mode already recorded the crash under the PARENT pid.
+        istore
+            .insert(&crate::interruption::InterruptionEvent::new(
+                crate::interruption::InterruptionType::AgentCrash,
+                Some("sess-a".to_string()),
+                None,
+                Some("conv-a".to_string()),
+                Some("hc-call-sibling-crash".to_string()),
+                Some(parent),
+                Some("cosh-core".to_string()),
+                (now_ms() as i64) * 1_000_000,
+                None,
+            ))
+            .expect("insert the trace-recorded crash");
+
+        let store = Arc::new(RwLock::new(HealthStore::new()));
+        let checker = HealthChecker::new(Arc::clone(&store), Duration::from_secs(30))
+            .with_interruption_store(Arc::clone(&istore))
+            .with_genai_store(Arc::clone(&genai_store));
+        // Both pids go offline in the same scan, forming one group whose
+        // representative is the worker.
+        store
+            .write()
+            .unwrap()
+            .update(parent as u32, offline_status(parent as u32));
+        store
+            .write()
+            .unwrap()
+            .update(worker as u32, offline_status(worker as u32));
+
+        checker.record_offline_agent_crashes(&[
+            offline_status(parent as u32),
+            offline_status(worker as u32),
+        ]);
+
+        let events = list_crash_events(&istore);
+        assert_eq!(
+            events.len(),
+            1,
+            "a trace-recorded crash under a sibling pid must dedup the backup path"
+        );
+        // The worker's still-pending call must be marked interrupted — the
+        // dedup skips the duplicate event, not the cleanup.
+        assert!(
+            genai_store
+                .list_pending_for_pids(&[worker])
+                .expect("list pending")
+                .is_empty(),
+            "the leftover pending call of the crashed worker must be interrupted"
+        );
+        // Both offline entries keep the crash flag for the health page and
+        // the crash notifier.
+        for entry in store.read().unwrap().all_agents() {
+            assert!(
+                entry.has_crash,
+                "pid {} must keep its crash flag",
+                entry.pid
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trace event under one sibling must not suppress backup events for
+    /// other conversations still pending in the same agent_name group.
+    #[test]
+    fn trace_recorded_crash_under_a_sibling_pid_preserves_other_conversations() {
+        let parent = 4_100_014_i32;
+        let worker = 4_100_015_i32;
+        let dir = unique_tmp_dir("sibling-crash-multiconv");
+        let genai_store = Arc::new(
+            GenAISqliteStore::new_with_path(
+                &dir.join("genai_events.db"),
+                crate::config::PeriodicStoragePolicy::default(),
+            )
+            .expect("genai store"),
+        );
+        let istore = Arc::new(
+            InterruptionStore::new_with_path(&dir.join("interruption_events.db"))
+                .expect("interruption store"),
+        );
+        let pending_a = crate::storage::sqlite::genai::PendingCallInfo {
+            call_id: "hc-call-sibling-multiconv-a".to_string(),
+            trace_id: None,
+            conversation_id: Some("conv-a".to_string()),
+            session_id: Some("sess-a".to_string()),
+            start_timestamp_ns: 1_000_000_000,
+            pid: worker,
+            process_name: "test".to_string(),
+            agent_name: Some("cosh-core".to_string()),
+            http_method: Some("POST".to_string()),
+            http_path: Some("/v1/chat/completions".to_string()),
+            input_messages: None,
+            system_instructions: None,
+            user_query: None,
+            is_sse: false,
+            model: Some("gpt-4".to_string()),
+            provider: Some("openai".to_string()),
+            call_kind: "main".to_string(),
+            pending_origin: crate::storage::sqlite::genai::PendingOrigin::RequestCapture,
+            pending_match_key: None,
+        };
+        genai_store
+            .insert_pending(&pending_a)
+            .expect("insert first pending");
+        let pending_b = crate::storage::sqlite::genai::PendingCallInfo {
+            call_id: "hc-call-sibling-multiconv-b".to_string(),
+            conversation_id: Some("conv-b".to_string()),
+            session_id: Some("sess-b".to_string()),
+            start_timestamp_ns: 2_000_000_000,
+            ..pending_a
+        };
+        genai_store
+            .insert_pending(&pending_b)
+            .expect("insert second pending");
+
+        istore
+            .insert(&crate::interruption::InterruptionEvent::new(
+                crate::interruption::InterruptionType::AgentCrash,
+                Some("sess-a".to_string()),
+                None,
+                Some("conv-a".to_string()),
+                None,
+                Some(parent),
+                Some("cosh-core".to_string()),
+                (now_ms() as i64) * 1_000_000,
+                None,
+            ))
+            .expect("insert the trace-recorded crash");
+
+        let store = Arc::new(RwLock::new(HealthStore::new()));
+        let checker = HealthChecker::new(Arc::clone(&store), Duration::from_secs(30))
+            .with_interruption_store(Arc::clone(&istore))
+            .with_genai_store(Arc::clone(&genai_store));
+        store
+            .write()
+            .unwrap()
+            .update(parent as u32, offline_status(parent as u32));
+        store
+            .write()
+            .unwrap()
+            .update(worker as u32, offline_status(worker as u32));
+
+        checker.record_offline_agent_crashes(&[
+            offline_status(parent as u32),
+            offline_status(worker as u32),
+        ]);
+
+        let events = list_crash_events(&istore);
+        let conversations: HashSet<Option<String>> =
+            events.iter().map(|e| e.conversation_id.clone()).collect();
+        assert_eq!(
+            events.len(),
+            2,
+            "trace must dedup conv-a without suppressing conv-b, got {conversations:?}"
+        );
+        assert_eq!(conversations.len(), 2, "each conversation needs one event");
+        assert!(conversations.contains(&Some("conv-a".to_string())));
+        assert!(conversations.contains(&Some("conv-b".to_string())));
+        assert!(
+            genai_store
+                .list_pending_for_pids(&[parent, worker])
+                .expect("list pending")
+                .is_empty(),
+            "dedup skips duplicate events, not pending-call cleanup"
+        );
+        for entry in store.read().unwrap().all_agents() {
+            assert!(
+                entry.has_crash,
+                "pid {} must keep its crash flag",
+                entry.pid
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,12 +1,16 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   PieChart, Pie, Cell, ResponsiveContainer,
 } from 'recharts';
 import { fetchTokenSavings, fetchAgentNames } from '../utils/apiClient';
+import { OPTIMIZATION_STRATEGIES } from '../utils/optimizationStrategies';
 import { downloadSavingsCsv } from '../utils/savingsCsv';
+import { nextSavingsSort, sortSavingsSessions } from '../utils/savingsSort';
+import type { SavingsSort, SavingsSortKey } from '../utils/savingsSort';
 import type { SessionSavings, SavingsSummary, OptimizationItem, DiffLine, StrategyBreakdownItem, OptimizationTip } from '../utils/apiClient';
 import { DateTimePicker } from '../components/DateTimePicker';
+import { CopyButton } from '../components/CopyButton';
 import { SessionIdHelp } from '../components/SessionIdHelp';
 import { compoundedSavingsRate } from '../utils/savings';
 import { useI18n, useLocaleTag } from '../i18n';
@@ -47,71 +51,34 @@ function shortId(id: string, len = 16): string {
   return id.length > len ? id.slice(0, len) + '…' : id;
 }
 
-/** Copy button with a brief "Copied" feedback */
-const CopyButton: React.FC<{ text: string }> = ({ text }) => {
-  const { t } = useI18n();
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const handleCopy = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const done = () => {
-      setCopied(true);
-      if (timerRef.current) clearTimeout(timerRef.current);
-      timerRef.current = setTimeout(() => setCopied(false), 1500);
-    };
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
-    } else {
-      fallbackCopy(text, done);
-    }
-  };
-  return (
-    <button
-      onClick={handleCopy}
-      className={`flex-shrink-0 px-1.5 py-0.5 rounded text-xs transition-colors ${
-        copied
-          ? 'bg-green-100 text-green-600'
-          : 'bg-gray-100 hover:bg-gray-200 text-gray-500 hover:text-gray-700'
-      }`}
-      title={t('common.copyFullId')}
-    >
-      {copied ? t('common.copied') : t('common.copy')}
-    </button>
-  );
-};
+const MAX_EPOCH_MS = 9_223_372_036_854; // <= JS Date max (8.64e15) and floor(i64::MAX / 1e6)
 
-function fallbackCopy(text: string, done: () => void) {
-  const el = document.createElement('textarea');
-  el.value = text;
-  el.style.position = 'fixed';
-  el.style.opacity = '0';
-  document.body.appendChild(el);
-  el.focus();
-  el.select();
-  try { document.execCommand('copy'); } catch {}
-  document.body.removeChild(el);
-  done();
+function parseEpochMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n > MAX_EPOCH_MS) return null;
+  const truncated = Math.trunc(n);
+  return truncated > 0 ? truncated : null;
 }
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-type OptimizationCategory = 'tool_output' | 'mcp_response';
 
 // ─── Category config ──────────────────────────────────────────────────────────
 
-const CATEGORY_CONFIG: Record<OptimizationCategory, { labelKey: MessageKey; color: string; bg: string }> = {
+const CATEGORY_CONFIG: Record<string, { labelKey: MessageKey; color: string; bg: string }> = {
   tool_output: { labelKey: 'ts.toolOutput', color: 'text-orange-700', bg: 'bg-orange-100' },
   mcp_response: { labelKey: 'ts.mcpOutput', color: 'text-violet-700', bg: 'bg-violet-100' },
 };
 
-// ─── Strategy config ─────────────────────────────────────────────────────────
-
-const STRATEGY_CONFIG: Record<string, { labelKey: MessageKey; color: string; bg: string; pie: string; tooltipKey: MessageKey }> = {
-  'compress-schema':   { labelKey: 'ts.schemaCompression', color: 'text-blue-700',   bg: 'bg-blue-100',   pie: '#3b82f6', tooltipKey: 'ts.schemaCompressionTip' },
-  'compress-response': { labelKey: 'ts.responseCompression', color: 'text-violet-700', bg: 'bg-violet-100', pie: '#8b5cf6', tooltipKey: 'ts.responseCompressionTip' },
-  'rewrite-command':   { labelKey: 'ts.commandRewrite', color: 'text-orange-700', bg: 'bg-orange-100', pie: '#f59e0b', tooltipKey: 'ts.commandRewriteTip' },
-  'compress-toon':     { labelKey: 'ts.toonEncoding', color: 'text-teal-700',  bg: 'bg-teal-100',  pie: '#14b8a6', tooltipKey: 'ts.toonEncodingTip' },
-};
+function getCategoryPresentation(
+  category: string,
+  t: (key: MessageKey) => string,
+): { label: string; color: string; bg: string } {
+  const cfg = Object.prototype.hasOwnProperty.call(CATEGORY_CONFIG, category)
+    ? CATEGORY_CONFIG[category]
+    : undefined;
+  return cfg
+    ? { label: t(cfg.labelKey), color: cfg.color, bg: cfg.bg }
+    : { label: category || '', color: 'text-gray-700', bg: 'bg-gray-100' };
+}
 
 // ─── Pie chart data ───────────────────────────────────────────────────────────
 
@@ -282,13 +249,13 @@ const SavingsBreakdownPanel: React.FC<{ sessions: SessionSavings[] }> = ({ sessi
       </h3>
       <div className="space-y-2">
         {topItems.map((item, idx) => {
-          const cfg = CATEGORY_CONFIG[item.category];
+          const cat = getCategoryPresentation(item.category, t);
           const pct = (item.compounded_saved / maxSaved) * 100;
           return (
             <div key={item.id || idx} className="flex items-center gap-3">
               <span className="text-xs text-gray-400 w-4 text-right">#{idx + 1}</span>
-              <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${cfg.bg} ${cfg.color} flex-shrink-0`}>
-                {t(cfg.labelKey)}
+              <span className={`px-1.5 py-0.5 rounded text-xs font-medium ${cat.bg} ${cat.color} flex-shrink-0`}>
+                {cat.label}
               </span>
               <div className="flex-1 min-w-0">
                 <div className="h-5 bg-gray-100 rounded-full overflow-hidden relative">
@@ -318,8 +285,8 @@ const OptimizationTableRow: React.FC<{ item: OptimizationItem }> = ({ item }) =>
   const { t } = useI18n();
   const locale = useLocaleTag();
   const [expanded, setExpanded] = useState(false);
-  const cfg = CATEGORY_CONFIG[item.category];
-  const stratConfig = STRATEGY_CONFIG[item.strategy];
+  const cat = getCategoryPresentation(item.category, t);
+  const stratConfig = OPTIMIZATION_STRATEGIES[item.strategy];
   const stratStyle = stratConfig ?? { color: 'text-gray-700', bg: 'bg-gray-100', pie: '#9ca3af' };
   const stratLabel = stratConfig ? t(stratConfig.labelKey) : (item.strategy_label || item.strategy);
   const stratTooltip = stratConfig ? t(stratConfig.tooltipKey) : '';
@@ -331,8 +298,8 @@ const OptimizationTableRow: React.FC<{ item: OptimizationItem }> = ({ item }) =>
     <>
       <tr className="hover:bg-gray-50 transition-colors">
         <td className="px-4 py-3">
-          <span className={`px-2 py-0.5 rounded text-xs font-medium ${cfg.bg} ${cfg.color}`}>
-            {t(cfg.labelKey)}
+          <span className={`px-2 py-0.5 rounded text-xs font-medium ${cat.bg} ${cat.color}`}>
+            {cat.label}
           </span>
           <span className="ml-2 text-xs text-gray-500">{item.title}</span>
         </td>
@@ -422,7 +389,7 @@ const SessionRow: React.FC<{
             >
               {shortId(session.session_id, 20)}
             </span>
-            <CopyButton text={session.session_id} />
+            <CopyButton text={session.session_id} showIcon={false} />
           </div>
         </td>
         <td className="px-4 lg:px-6 py-4 text-sm text-gray-700">
@@ -507,12 +474,17 @@ export const TokenSavingsPage: React.FC = () => {
 
   // Read URL params for deep-link from homepage
   const targetSessionId = searchParams.get('session_id');
-  const paramStart = Number(searchParams.get('start'));
-  const paramEnd = Number(searchParams.get('end'));
+  const paramStart = parseEpochMs(searchParams.get('start'));
+  const paramEnd = parseEpochMs(searchParams.get('end'));
   const paramAgent = searchParams.get('agent') ?? '';
 
-  const [startMs, setStartMs] = useState(paramStart || (now - 24 * 3600 * 1000));
-  const [endMs, setEndMs] = useState(paramEnd || now);
+  const defaultWindowMs = 24 * 3600 * 1000;
+  const rawEndMs = paramEnd ?? now;
+  const rawStartMs = paramStart ?? (rawEndMs - defaultWindowMs);
+  const hasValidWindow = rawStartMs > 0 && rawStartMs <= rawEndMs;
+
+  const [startMs, setStartMs] = useState(hasValidWindow ? rawStartMs : (now - defaultWindowMs));
+  const [endMs, setEndMs] = useState(hasValidWindow ? rawEndMs : now);
   const [hasQueried, setHasQueried] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState(paramAgent);
 
@@ -525,6 +497,8 @@ export const TokenSavingsPage: React.FC = () => {
   // it survives detail expansion, is served from the loaded snapshot only and
   // never triggers requests of its own.
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set());
+  const [sort, setSort] = useState<SavingsSort | null>(null);
+  const sortedSessions = useMemo(() => sortSavingsSessions(sessions, sort), [sessions, sort]);
   const [summary, setSummary] = useState<SavingsSummary | null>(null);
   const [statsAvailable, setStatsAvailable] = useState(true);
   const [tips, setTips] = useState<OptimizationTip[]>([]);
@@ -535,34 +509,111 @@ export const TokenSavingsPage: React.FC = () => {
   // Ref for scrolling to the target session row
   const targetRowRef = useRef<HTMLTableRowElement>(null);
 
-  // Load agent names on mount
+  const sortButton = (key: SavingsSortKey, label: MessageKey) => {
+    const direction = sort?.key === key ? sort.direction : null;
+    const action = t(direction === 'descending' ? 'ts.sortAscending'
+      : direction === 'ascending' ? 'ts.sortOriginal' : 'ts.sortDescending');
+    return (
+      <button
+        type="button"
+        onClick={() => setSort(current => nextSavingsSort(current, key))}
+        title={key === 'compounded_saved' ? `${action}. ${t('ts.savedComparedTooltip')}` : action}
+        aria-label={`${t(label)}: ${action}`}
+        className="inline-flex items-center gap-1 hover:text-blue-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
+      >
+        {t(label)}
+        <span aria-hidden="true">{direction === 'descending' ? '↓' : direction === 'ascending' ? '↑' : '↕'}</span>
+      </button>
+    );
+  };
+
+  // Reload agent filter options when the selected time range changes.
+  // Fetch immediately on mount; debounce subsequent picker edits to avoid
+  // issuing one request per keystroke while still dropping stale responses.
+  const hasLoadedAgentNamesRef = useRef(false);
   useEffect(() => {
-    const startNs = (Date.now() - 7 * 24 * 3600 * 1000) * 1_000_000;
-    const endNs = Date.now() * 1_000_000;
-    fetchAgentNames(startNs, endNs).then(setAgentNames).catch(() => {});
+    let cancelled = false;
+    const startNs = startMs * 1_000_000;
+    const endNs = endMs * 1_000_000;
+    const load = () => {
+      fetchAgentNames(startNs, endNs)
+        .then((names) => {
+          if (!cancelled) setAgentNames(names);
+        })
+        .catch(() => {});
+    };
+
+    if (!hasLoadedAgentNamesRef.current) {
+      hasLoadedAgentNamesRef.current = true;
+      load();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = setTimeout(load, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [startMs, endMs]);
+
+  const queryRequestIdRef = useRef(0);
+  const queryControllerRef = useRef<AbortController | null>(null);
+  const hasAutoQueriedRef = useRef(false);
+
+  // Invalidate and abort any in-flight savings query on unmount, and reset the
+  // auto-query guard so React 18 StrictMode's mount -> cleanup -> remount cycle
+  // cleanly re-issues the deep-link query instead of dropping its only response.
+  useEffect(() => () => {
+    ++queryRequestIdRef.current;
+    queryControllerRef.current?.abort();
+    queryControllerRef.current = null;
+    hasAutoQueriedRef.current = false;
   }, []);
 
   const handleQuery = useCallback(async () => {
+    const requestId = ++queryRequestIdRef.current;
+    queryControllerRef.current?.abort();
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    queryControllerRef.current = controller;
+
     setLoading(true);
     setError(null);
     setHasQueried(true);
     try {
       const startNs = startMs * 1_000_000;
       const endNs = endMs * 1_000_000;
-      const resp = await fetchTokenSavings(startNs, endNs, selectedAgent || undefined);
+      const resp = await fetchTokenSavings(
+        startNs,
+        endNs,
+        selectedAgent || undefined,
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (requestId !== queryRequestIdRef.current || controller?.signal.aborted) return;
       setSessions(resp.sessions);
       setSummary(resp.summary);
       setStatsAvailable(resp.stats_available);
       setTips(resp.optimization_tips ?? []);
-    } catch (e: any) {
-      setError(e.message || t('ts.fetchFailed'));
+    } catch (e: unknown) {
+      if (requestId === queryRequestIdRef.current && !controller?.signal.aborted) {
+        const message =
+          typeof e === 'object' && e !== null && 'message' in e && typeof (e as { message?: unknown }).message === 'string'
+            ? (e as { message: string }).message
+            : '';
+        setError(message || t('ts.fetchFailed'));
+      }
     } finally {
-      setLoading(false);
+      if (queryControllerRef.current === controller) {
+        queryControllerRef.current = null;
+      }
+      if (requestId === queryRequestIdRef.current && !controller?.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [startMs, endMs, selectedAgent, t]);
 
   // Auto-query on mount when navigated from homepage with URL params
-  const hasAutoQueriedRef = useRef(false);
   useEffect(() => {
     if (targetSessionId && !hasAutoQueriedRef.current) {
       hasAutoQueriedRef.current = true;
@@ -614,7 +665,7 @@ export const TokenSavingsPage: React.FC = () => {
   }, [selectedSessionIds, allSessionsSelected]);
 
   // Subset export source: keeps displayed row order, snapshot only.
-  const selectedSessions = sessions.filter((sess) => selectedSessionIds.has(sess.session_id));
+  const selectedSessions = sortedSessions.filter((sess) => selectedSessionIds.has(sess.session_id));
 
   const totalInput = summary?.total_input_tokens ?? 0;
   const totalOutput = summary?.total_output_tokens ?? 0;
@@ -623,6 +674,13 @@ export const TokenSavingsPage: React.FC = () => {
   const totalCompoundedSaved = summary?.total_compounded_saved ?? 0;
   const totalCompoundedToolSaved = summary?.total_compounded_tool_saved ?? 0;
   const totalCompoundedMcpSaved = summary?.total_compounded_mcp_saved ?? 0;
+  const agentOptions = useMemo(() => {
+    if (selectedAgent && !agentNames.includes(selectedAgent)) {
+      return [selectedAgent, ...agentNames];
+    }
+    return agentNames;
+  }, [selectedAgent, agentNames]);
+
   const savingsRate = compoundedSavingsRate(totalCompoundedSaved, baselineTokens);
 
   return (
@@ -659,7 +717,7 @@ export const TokenSavingsPage: React.FC = () => {
             onChange={(e) => setSelectedAgent(e.target.value)}
           >
             <option value="">{t('common.allAgents')}</option>
-            {agentNames.map((n) => (
+            {agentOptions.map((n) => (
               <option key={n} value={n}>{n}</option>
             ))}
           </select>
@@ -754,9 +812,9 @@ export const TokenSavingsPage: React.FC = () => {
                 const pieData = breakdown
                   .filter(b => b.compounded_saved > 0)
                   .map(b => ({
-                    name: (STRATEGY_CONFIG[b.strategy] ? t(STRATEGY_CONFIG[b.strategy].labelKey) : b.label),
+                    name: (OPTIMIZATION_STRATEGIES[b.strategy] ? t(OPTIMIZATION_STRATEGIES[b.strategy].labelKey) : b.label),
                     value: b.compounded_saved,
-                    color: (STRATEGY_CONFIG[b.strategy]?.pie ?? '#9ca3af'),
+                    color: (OPTIMIZATION_STRATEGIES[b.strategy]?.pie ?? '#9ca3af'),
                   }));
                 return (
                   <>
@@ -914,7 +972,7 @@ export const TokenSavingsPage: React.FC = () => {
         <div className="flex justify-end gap-2 px-4 py-3 border-b border-gray-200">
           <button
             type="button"
-            onClick={() => downloadSavingsCsv(sessions)}
+            onClick={() => downloadSavingsCsv(sortedSessions)}
             disabled={loading || !!error || sessions.length === 0}
             className="px-3 py-1.5 text-sm rounded-lg bg-gray-100 hover:bg-gray-200 text-gray-700 disabled:opacity-50 disabled:cursor-not-allowed"
           >
@@ -952,22 +1010,22 @@ export const TokenSavingsPage: React.FC = () => {
                 <th className="px-4 lg:px-6 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wide">
                   {t('common.agent')}
                 </th>
-                <th className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
-                  {t('ts.inputTokens')}
+                <th aria-sort={sort?.key === 'total_input_tokens' ? sort.direction : 'none'} className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
+                  {sortButton('total_input_tokens', 'ts.inputTokens')}
                 </th>
-                <th className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
-                  {t('ts.outputTokens')}
+                <th aria-sort={sort?.key === 'total_output_tokens' ? sort.direction : 'none'} className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
+                  {sortButton('total_output_tokens', 'ts.outputTokens')}
                 </th>
-                <th className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
-                  <span className="inline-flex items-center gap-1" title={t('ts.savedComparedTooltip')}>{t('ts.savedCol')}</span>
+                <th aria-sort={sort?.key === 'compounded_saved' ? sort.direction : 'none'} className="px-4 lg:px-6 py-3 text-right text-xs font-semibold text-gray-600 uppercase tracking-wide">
+                  <span title={t('ts.savedComparedTooltip')}>{sortButton('compounded_saved', 'ts.savedCol')}</span>
                 </th>
-                <th className="px-4 lg:px-6 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wide">
-                  {t('ts.savingsRateCol')}
+                <th aria-sort={sort?.key === 'compounded_savings_rate' ? sort.direction : 'none'} className="px-4 lg:px-6 py-3 text-left text-xs font-semibold text-gray-600 uppercase tracking-wide">
+                  {sortButton('compounded_savings_rate', 'ts.savingsRateCol')}
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {sessions.map((sess) => (
+              {sortedSessions.map((sess) => (
                 <SessionRow
                   key={sess.session_id}
                   session={sess}

@@ -1,5 +1,6 @@
+use asc_policy_cedar::http::compile as credential_rules;
 use asc_policy_cedar::schema::{SCHEMA_ID, SCHEMA_REVISION, SCHEMA_TEXT};
-use asc_policy_cedar::{CedarError, pst, validate};
+use asc_policy_cedar::{CedarError, PolicyDomain, project_pst, pst, validate};
 use asc_policy_types::cedar::{CedarPolicySource, CedarSchemaReference};
 use asc_policy_types::identifiers::{ResourceId, Revision};
 use cedar_policy::{
@@ -39,6 +40,30 @@ when {
     ])
 };
 "#;
+
+#[test]
+fn retired_agent_type_is_rejected_before_cedar_can_treat_it_as_always_false() {
+    for condition in [
+        "principal has agent_type",
+        r#"principal has "agent_type" && principal["agent_type"] == "cosh""#,
+        r#"principal.agent_type == "cosh""#,
+    ] {
+        let input = source(&format!(
+            r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource)
+                   when {{ {condition} }};"#
+        ));
+        assert!(matches!(
+            validate(&input),
+            Err(CedarError::LegacyAgentType { statement_id }) if statement_id == "policy0"
+        ));
+    }
+    let supported = source(
+        r#"// Legacy agent_type may be mentioned in a comment.
+            forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource)
+            when { principal has agentType && principal.agentType == "agent_type" };"#,
+    );
+    assert!(validate(&supported).is_ok());
+}
 
 #[test]
 fn file_policy_round_trips_through_official_pst_without_rewriting() {
@@ -162,7 +187,7 @@ fn rejects_invalid_sources_and_empty_policy_sets() {
 }
 
 #[test]
-fn rejects_principal_logic_in_headers_and_nested_conditions() {
+fn accepts_principal_logic_in_headers_and_nested_conditions() {
     for text in [
         r#"permit(principal == SecCore::Subject::"worker", action, resource);"#,
         "permit(principal is SecCore::Subject, action, resource);",
@@ -185,10 +210,7 @@ fn rejects_principal_logic_in_headers_and_nested_conditions() {
         "permit(principal, action, resource)
            when { { subject: principal } has subject };",
     ] {
-        assert!(
-            matches!(validate(&source(text)), Err(CedarError::Unsupported { .. })),
-            "{text}"
-        );
+        validate(&source(text)).unwrap_or_else(|error| panic!("{text}: {error:?}"));
     }
 }
 
@@ -198,7 +220,7 @@ fn rejects_templates_and_annotations_without_an_execution_contract() {
         "permit(principal == ?principal, action, resource);",
         "permit(principal, action, resource == ?resource);",
         r#"@advice("require_confirmation") permit(principal, action, resource);"#,
-        r#"@id("label") permit(principal, action, resource);"#,
+        r#"@unknown("label") permit(principal, action, resource);"#,
     ] {
         assert!(matches!(
             validate(&source(text)),
@@ -401,4 +423,744 @@ when { context.input.tool_name == "read_file" };
         .unwrap();
     let validation = Validator::new(schema).validate(&policies, ValidationMode::Strict);
     assert!(validation.validation_passed(), "{validation:?}");
+}
+
+fn http_source(annotations: &str, condition: &str) -> CedarPolicySource {
+    let mut input = source(&format!(
+        "{annotations}\npermit(principal, action == SecCore::Action::\"network.send\", resource is SecCore::HttpEndpoint)\nwhen {{ {condition} }};"
+    ));
+    input.schema.revision = Revision::new(SCHEMA_REVISION).unwrap();
+    input
+}
+
+const CREDENTIAL_ANNOTATIONS: &str = r#"
+@modify("inject_credential")
+@real_token_file("/secure/real")
+@fake_token_file("/secure/fake")
+@inject_header("Authorization")
+@inject_format("auto")
+@response_rewrite("true")
+"#;
+const HTTP_CONDITION: &str =
+    r#"resource.host == "api.example.com" && context.input.scheme == "https""#;
+
+#[test]
+fn credential_rules_share_admission_and_do_not_read_token_files() {
+    use asc_policy_cedar::http::{CredentialPath, CredentialRule};
+    use asc_policy_types::authoring::HttpMethod;
+    let input = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    assert!(validate(&input).is_ok());
+    assert!(pst(&input).is_ok());
+    assert_eq!(
+        credential_rules(&input).unwrap(),
+        vec![CredentialRule {
+            rule_id: "policy0".into(),
+            real_token_file: "/secure/real".into(),
+            fake_token_file: "/secure/fake".into(),
+            header: "Authorization".into(),
+            format: "auto".into(),
+            response_rewrite: true,
+            host: "api.example.com".into(),
+            methods: vec![
+                HttpMethod::Get,
+                HttpMethod::Head,
+                HttpMethod::Post,
+                HttpMethod::Put,
+                HttpMethod::Patch,
+                HttpMethod::Delete
+            ],
+            path: None,
+        }]
+    );
+    let disabled = http_source(
+        &CREDENTIAL_ANNOTATIONS.replace(
+            r#"@response_rewrite("true")"#,
+            r#"@response_rewrite("false")"#,
+        ),
+        HTTP_CONDITION,
+    );
+    let mut expected = credential_rules(&input).unwrap();
+    expected[0].response_rewrite = false;
+    assert_eq!(credential_rules(&disabled).unwrap(), expected);
+    for (expression, expected) in [
+        (
+            r#"context.input.path == "/api/a*b""#,
+            CredentialPath {
+                kind: "eq".into(),
+                value: "/api/a*b".into(),
+            },
+        ),
+        (
+            r#"context.input.path like "/a*b/*""#,
+            CredentialPath {
+                kind: "like".into(),
+                value: "/a*b/*".into(),
+            },
+        ),
+        (
+            r#"context.input.path like "/literal\*/*""#,
+            CredentialPath {
+                kind: "like".into(),
+                value: r"/literal\*/*".into(),
+            },
+        ),
+    ] {
+        let input = http_source(
+            CREDENTIAL_ANNOTATIONS,
+            &format!("{HTTP_CONDITION} && {expression}"),
+        );
+        assert_eq!(credential_rules(&input).unwrap()[0].path, Some(expected));
+    }
+    assert!(credential_rules(&source(DELETE_POLICY)).unwrap().is_empty());
+}
+
+#[test]
+fn method_constraints_and_custom_authentication_formats_lower_exactly() {
+    use asc_policy_types::authoring::HttpMethod;
+    for (condition, methods) in [
+        (r#"context.input.method == "POST""#, vec![HttpMethod::Post]),
+        (
+            r#"["DELETE", "GET", "PATCH"].contains(context.input.method)"#,
+            vec![HttpMethod::Get, HttpMethod::Patch, HttpMethod::Delete],
+        ),
+    ] {
+        for format in [
+            "auto",
+            "basic",
+            "Bearer {fake}",
+            "{fake}",
+            "prefix-{fake}-suffix",
+        ] {
+            let annotations = CREDENTIAL_ANNOTATIONS
+                .replace("\"auto\"", &serde_json::to_string(format).unwrap())
+                .replace("Authorization", "X-Api-Key");
+            let input = http_source(&annotations, &format!("{HTTP_CONDITION} && {condition}"));
+            let rules = credential_rules(&input).unwrap();
+            assert_eq!(rules[0].methods, methods);
+            assert_eq!(rules[0].header, "X-Api-Key");
+            assert_eq!(rules[0].format, format);
+        }
+    }
+}
+
+#[test]
+fn http_lowering_checks_annotation_contracts_after_common_validation() {
+    let mut annotations = Vec::new();
+    for name in [
+        "modify",
+        "real_token_file",
+        "fake_token_file",
+        "inject_header",
+        "inject_format",
+        "response_rewrite",
+    ] {
+        annotations.push(
+            CREDENTIAL_ANNOTATIONS
+                .lines()
+                .filter(|line| !line.starts_with(&format!("@{name}(")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    for path in [
+        "relative",
+        "~/real",
+        "/$HOME/real",
+        "/a/./b",
+        "/a/../b",
+        "/a//b",
+        "/a/",
+        "/",
+        "/a\0b",
+        "/a\nb",
+        "/secure/fake",
+    ] {
+        annotations.push(
+            CREDENTIAL_ANNOTATIONS
+                .replace("\"/secure/real\"", &serde_json::to_string(path).unwrap()),
+        );
+    }
+    for path in ["relative", "/a//b", "/$TOKEN/fake", "/a\0b"] {
+        annotations.push(
+            CREDENTIAL_ANNOTATIONS
+                .replace("\"/secure/fake\"", &serde_json::to_string(path).unwrap()),
+        );
+    }
+    for header in [
+        "Host",
+        "host",
+        "Content-Length",
+        "Transfer-Encoding",
+        "Connection",
+        "TE",
+        "Trailer",
+        "Upgrade",
+        "Proxy-Connection",
+        "Keep-Alive",
+        "Expect",
+        "bad header",
+        "X-Key\r\nHost",
+        "",
+    ] {
+        annotations.push(
+            CREDENTIAL_ANNOTATIONS
+                .replace("\"Authorization\"", &serde_json::to_string(header).unwrap()),
+        );
+    }
+    for format in [
+        "",
+        "Bearer",
+        "{real}",
+        "{fake}{fake}",
+        "{fake}{other}",
+        "{fake}\n",
+        "{fake}\0",
+    ] {
+        annotations.push(
+            CREDENTIAL_ANNOTATIONS.replace("\"auto\"", &serde_json::to_string(format).unwrap()),
+        );
+    }
+    annotations.push(CREDENTIAL_ANNOTATIONS.replace("inject_credential", "other"));
+    for rewrite in [
+        "buffered",
+        "none",
+        "streaming",
+        "True",
+        "False",
+        "1",
+        "",
+        " true ",
+    ] {
+        annotations.push(CREDENTIAL_ANNOTATIONS.replace(
+            r#"@response_rewrite("true")"#,
+            &format!(
+                "@response_rewrite({})",
+                serde_json::to_string(rewrite).unwrap()
+            ),
+        ));
+    }
+    for annotations in annotations {
+        let input = http_source(&annotations.replace(r"\u0000", r"\u{0}"), HTTP_CONDITION);
+        validate(&input).unwrap();
+        assert!(credential_rules(&input).is_err(), "{annotations}");
+    }
+}
+
+#[test]
+fn credentials_reject_overlapping_rules_principals_and_every_unconsumed_condition() {
+    let valid = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    let variants = [
+        valid.text.replace("permit(", "forbid("),
+        valid
+            .text
+            .replace("principal,", r#"principal == SecCore::Subject::"worker","#),
+        valid
+            .text
+            .replace("principal,", "principal is SecCore::Subject,"),
+        valid.text.replace("network.send", "network.use"),
+        valid
+            .text
+            .replace("resource is SecCore::HttpEndpoint", "resource"),
+        valid.text.replace("when", "unless"),
+        format!(r#"@advice("{{\"verdict\":\"warn\"}}") {}"#, valid.text),
+        format!(
+            "{}\nforbid(principal, action == SecCore::Action::\"network.send\", resource);",
+            valid.text
+        ),
+        format!("{}\npermit(principal, action, resource);", valid.text),
+        format!("{}\nforbid(principal, action, resource);", valid.text),
+        valid.text.replace("api.example.com", "Api.example.com"),
+        valid.text.replace("api.example.com", "*.example.com"),
+        valid.text.replace("api.example.com", "127.0.0.1"),
+        valid.text.replace("https", "http"),
+    ];
+    for text in variants {
+        let mut input = valid.clone();
+        input.text = text;
+        assert!(
+            pst(&input).map_or(true, |syntax| asc_policy_cedar::http::lower(
+                &syntax,
+                &input.schema
+            )
+            .is_err()),
+            "{}",
+            input.text
+        );
+    }
+    for extra in [
+        "true",
+        "false",
+        "principal has agentType",
+        r#"principal == SecCore::Subject::"worker""#,
+        r#"context.input.path != "/secret""#,
+        r#"context.input.path like "relative*""#,
+        r#"context.input.path == "/a%2fb""#,
+        r#"context.input.path == "/a%5Cb""#,
+        r#"context.input.path == "/a%2eb""#,
+        r#"context.input.path == "/a/../b""#,
+        r#"context.input.path == "/a?x""#,
+        r#"context.input.path == "/a#x""#,
+        r#"context.input.path == "/a%xx""#,
+        r#"context.input.path == "/a//b""#,
+        "[].contains(context.input.method)",
+        r#"["GET", "GET"].contains(context.input.method)"#,
+        "[context.input.method].contains(context.input.method)",
+        r#"(context.input.method == "GET" || context.input.method == "POST")"#,
+        r#"!(context.input.method == "POST")"#,
+        r#"if true then context.input.method == "GET" else false"#,
+        r#"resource.host == "api.example.com""#,
+        r#"context.input.scheme == "https""#,
+        r#"{r: resource}.r.host == "api.example.com""#,
+        r#"context.input.method == "GET" && context.input.method == "POST""#,
+        r#"context.input.path == "/a" && context.input.path like "/*""#,
+    ] {
+        let input = http_source(
+            CREDENTIAL_ANNOTATIONS,
+            &format!("{HTTP_CONDITION} && {extra}"),
+        );
+        assert!(
+            pst(&input).map_or(true, |syntax| asc_policy_cedar::http::lower(
+                &syntax,
+                &input.schema
+            )
+            .is_err()),
+            "{extra}"
+        );
+    }
+    assert!(
+        credential_rules(&http_source(
+            CREDENTIAL_ANNOTATIONS,
+            r#"context.input.scheme == "https""#
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        credential_rules(&http_source(
+            CREDENTIAL_ANNOTATIONS,
+            r#"resource.host == "api.example.com""#
+        ))
+        .unwrap(),
+        credential_rules(&valid).unwrap(),
+    );
+}
+
+#[test]
+fn mixed_credentials_and_file_forbids_preserve_both_complete_views() {
+    let http = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    let expected = credential_rules(&http).unwrap();
+    assert!(project_pst(&pst(&http).unwrap(), PolicyDomain::File).is_none());
+    for text in [
+        format!("{}\n{DELETE_POLICY}", http.text),
+        format!("{DELETE_POLICY}\n{}", http.text),
+    ] {
+        let mut mixed = http.clone();
+        mixed.text = text.clone();
+        validate(&mixed).unwrap();
+        let complete = pst(&mixed).unwrap();
+        let original_syntax = complete.clone();
+        assert_eq!(complete.policies.len(), 2);
+        let rules = credential_rules(&mixed).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].host, expected[0].host);
+        let files = project_pst(&complete, PolicyDomain::File).unwrap();
+        let network = project_pst(&complete, PolicyDomain::Network).unwrap();
+        assert_eq!(files.policies.len(), 1);
+        assert_eq!(network.policies.len(), 1);
+        assert_eq!(
+            asc_policy_cedar::http::lower(&network, &mixed.schema).unwrap(),
+            rules
+        );
+        for view in [&files, &network] {
+            for (id, statement) in &view.policies {
+                assert_eq!(complete.policies.get(id), Some(statement));
+            }
+        }
+        assert_eq!(
+            complete, original_syntax,
+            "both views borrow the same unchanged PST"
+        );
+        let files = PolicySet::from_pst(files).unwrap();
+        let original: PolicySet = mixed.text.parse().unwrap();
+        let http = original
+            .policies()
+            .find(|policy| policy.annotation("modify").is_some())
+            .unwrap();
+        assert_eq!(rules[0].rule_id, http.id().as_ref());
+        let file = files.policies().next().unwrap();
+        assert_eq!(file, original.policy(file.id()).unwrap());
+        assert_eq!(mixed.text, text);
+    }
+}
+
+#[test]
+fn network_views_include_permissions_and_restrictions_without_credentials() {
+    for text in [
+        r#"permit(principal, action == SecCore::Action::"network.use", resource == SecCore::Network::"all");"#,
+        r#"forbid(principal, action == SecCore::Action::"network.send", resource is SecCore::HttpEndpoint)
+           when { resource.host == "api.example.com" };"#,
+    ] {
+        let mut input = source(text);
+        input.schema.revision = Revision::new(SCHEMA_REVISION).unwrap();
+        let syntax = pst(&input).unwrap();
+        let view = project_pst(&syntax, PolicyDomain::Network).unwrap();
+        assert_eq!(view, syntax);
+        assert!(project_pst(&syntax, PolicyDomain::File).is_none());
+        assert!(credential_rules(&input).unwrap().is_empty());
+        assert!(asc_policy_cedar::http::lower(&view, &input.schema).is_err());
+    }
+}
+
+#[test]
+fn ambiguous_actions_preserve_restrictions_in_both_domain_views() {
+    for text in [
+        "forbid(principal, action, resource);",
+        r#"forbid(principal, action in [SecCore::Action::"file.read", SecCore::Action::"network.use"], resource);"#,
+    ] {
+        let input = source(text);
+        let complete = pst(&input).unwrap();
+        for domain in [PolicyDomain::File, PolicyDomain::Network] {
+            assert_eq!(project_pst(&complete, domain).unwrap(), complete);
+        }
+    }
+}
+
+#[test]
+fn manual_file_bindings_keep_subject_specific_http_guards_in_the_scope_network_view() {
+    for endpoint in [
+        "resource is SecCore::HttpEndpoint",
+        r#"resource == SecCore::HttpEndpoint::"remote""#,
+        r#"resource in SecCore::HttpEndpoint::"remote""#,
+        r#"resource is SecCore::HttpEndpoint in SecCore::HttpEndpoint::"remote""#,
+    ] {
+        let guard = format!(
+            r#"forbid(principal, action, {endpoint})
+                when {{ principal has agentType && principal.agentType == "cosh" }};"#
+        );
+        let syntax = pst(&source(&format!("{DELETE_POLICY}\n{guard}"))).unwrap();
+        let (file, network) = asc_policy_cedar::manual_binding_views(&syntax, false);
+        assert_eq!(file.unwrap().policies.len(), 1, "{endpoint}");
+        assert!(network.is_none(), "{endpoint}");
+        let scope_network = project_pst(&syntax, PolicyDomain::Network).unwrap();
+        assert_eq!(scope_network.policies.len(), 1);
+        assert_eq!(
+            asc_policy_cedar::manual_binding_views(&syntax, true).1,
+            Some(scope_network)
+        );
+    }
+    // A bare HTTP restriction is itself manually assigned even without a grant.
+    let bare = "forbid(principal, action, resource is SecCore::HttpEndpoint);";
+    let syntax = pst(&source(&format!("{DELETE_POLICY}\n{bare}"))).unwrap();
+    let (file, network) = asc_policy_cedar::manual_binding_views(&syntax, false);
+    assert_eq!(file.unwrap().policies.len(), 1);
+    assert_eq!(network.unwrap().policies.len(), 1);
+}
+
+#[test]
+fn http_annotations_cannot_escape_through_file_or_request_authorization_views() {
+    let input = source(&format!("{CREDENTIAL_ANNOTATIONS}\n{DELETE_POLICY}"));
+    assert!(project_pst(&pst(&input).unwrap(), PolicyDomain::Network).is_none());
+    assert!(credential_rules(&input).is_err());
+    let mut input = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    input.text = input
+        .text
+        .replace("principal,", "principal is SecCore::Subject,");
+    validate(&input).unwrap();
+    assert!(!asc_policy_cedar::request_authorization_eligible(&input).unwrap());
+}
+
+#[test]
+fn rule_identity_is_stable_across_sdk_and_text_order_and_rejects_collisions() {
+    let a = http_source(
+        &format!("@id(\"a\")\n{CREDENTIAL_ANNOTATIONS}"),
+        HTTP_CONDITION,
+    );
+    let b = http_source(
+        &format!(
+            "@id(\"b\")\n{}",
+            CREDENTIAL_ANNOTATIONS
+                .replace("auto", "basic")
+                .replace("/secure/real", "/secure/other-real")
+        ),
+        HTTP_CONDITION,
+    );
+    let mut input = a.clone();
+    input.text = format!("{}\n{}", b.text, a.text);
+    let expected = credential_rules(&input).unwrap();
+    input.text = format!("{}\n{}", a.text, b.text);
+    assert_eq!(credential_rules(&input).unwrap(), expected);
+    assert_eq!(expected[0].rule_id, "a");
+    assert_eq!(expected[0].format, "auto");
+    assert_eq!(expected[1].rule_id, "b");
+    assert_eq!(expected[1].real_token_file, "/secure/other-real");
+    input.text = format!("{}\n{}", a.text, a.text);
+    assert!(credential_rules(&input).is_err());
+    let anonymous = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    input.text = format!(
+        "{}\n{}",
+        a.text.replace("@id(\"a\")", "@id(\"policy1\")"),
+        anonymous.text
+    );
+    assert!(credential_rules(&input).is_err());
+}
+
+#[test]
+fn credential_ast_limits_reject_the_whole_set_not_a_partial_lowering() {
+    let base = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    let mut input = base.clone();
+    input.text = base.text.repeat(256);
+    assert_eq!(credential_rules(&input).unwrap().len(), 256);
+    input.text.push_str(&base.text);
+    assert!(credential_rules(&input).is_err());
+    let large = http_source(
+        CREDENTIAL_ANNOTATIONS,
+        &format!(
+            r#"{HTTP_CONDITION} && ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(context.input.method)"#
+        ),
+    );
+    input.text = large.text.repeat(256);
+    assert!(matches!(
+        credential_rules(&input),
+        Err(CedarError::Unsupported {
+            reason: "credential AST exceeds 16 levels or 4096 nodes",
+            ..
+        })
+    ));
+    let mut condition = HTTP_CONDITION.to_owned();
+    for _ in 0..17 {
+        condition = format!(r#"({condition}) && context.input.method == "GET""#);
+    }
+    assert!(matches!(
+        credential_rules(&http_source(CREDENTIAL_ANNOTATIONS, &condition)),
+        Err(CedarError::Unsupported { .. })
+    ));
+    for condition in [
+        format!("{}{}{}", "(".repeat(65), HTTP_CONDITION, ")".repeat(65)),
+        format!("{}true", "!".repeat(65)),
+        format!("{}true", "!".repeat(1000)),
+        format!(
+            "{}true{}",
+            "if true then ".repeat(65),
+            " else false".repeat(65)
+        ),
+        "a".repeat(256 * 1024 + 1),
+    ] {
+        let input = http_source(CREDENTIAL_ANNOTATIONS, &condition);
+        for result in [
+            validate(&input).map(|_| ()),
+            pst(&input).map(|_| ()),
+            credential_rules(&input).map(|_| ()),
+        ] {
+            assert!(matches!(result, Err(CedarError::Unsupported { .. })));
+        }
+    }
+    input = base.clone();
+    input.text = format!("// {}\n{}", "(".repeat(1000), base.text);
+    assert_eq!(
+        credential_rules(&input).unwrap(),
+        credential_rules(&base).unwrap()
+    );
+}
+
+#[test]
+fn shared_source_budget_accepts_boundary_inputs_and_rejects_overflow() {
+    let paths: Vec<_> = (0..242).map(|index| format!("/p{index}")).collect();
+    let text = format!(
+        r#"permit(principal, action == SecCore::Action::"file.read", resource)
+when {{ {}.contains(resource.path) }};"#,
+        json!(paths),
+    );
+    {
+        let mut input = source(&text);
+        input.text.push_str(&" ".repeat(256 * 1024 - text.len()));
+        assert!(validate(&input).is_ok());
+        assert!(pst(&input).is_ok());
+        assert!(credential_rules(&input).unwrap().is_empty());
+        let overflow = text.replace("].contains", ",\"/overflow\"].contains");
+        for text in [format!("{} ", input.text), overflow] {
+            input.text = text;
+            for result in [
+                validate(&input).map(|_| ()),
+                pst(&input).map(|_| ()),
+                credential_rules(&input).map(|_| ()),
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(CedarError::Unsupported { reason, .. }) if reason.contains("source exceeds")
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn canonical_schema_includes_http_and_rejects_retired_revisions() {
+    assert_eq!(
+        asc_policy_cedar::schema::embedded_reference()
+            .revision
+            .get(),
+        3
+    );
+    let mut input = http_source(CREDENTIAL_ANNOTATIONS, HTTP_CONDITION);
+    assert!(credential_rules(&input).is_ok());
+    for revision in [1, 2] {
+        input.schema.revision = Revision::new(revision).unwrap();
+        assert!(matches!(
+            credential_rules(&input),
+            Err(CedarError::UnsupportedSchema { .. })
+        ));
+    }
+    let action: EntityUid = r#"SecCore::Action::"network.send""#.parse().unwrap();
+    let schema =
+        asc_policy_cedar::schema::load_schema(&asc_policy_cedar::schema::embedded_reference())
+            .unwrap();
+    let context = Context::from_json_value(
+        json!({"input":{"scheme":"https","method":"GET","path":"/a/b"}}),
+        Some((&schema, &action)),
+    )
+    .unwrap();
+    let request = Request::new(
+        r#"SecCore::Subject::"worker""#.parse().unwrap(),
+        action.clone(),
+        r#"SecCore::HttpEndpoint::"endpoint""#.parse().unwrap(),
+        context,
+        Some(&schema),
+    );
+    assert!(request.is_ok());
+    assert!(
+        Context::from_json_value(
+            json!({"input":{"scheme":"https","method":"GET"}}),
+            Some((&schema, &action))
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn shared_gateway_path_matrix_agrees_with_sdk_authorization() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("../../../fixtures/gateway/decisions.json")).unwrap();
+    for case in cases["pathCases"].as_array().unwrap() {
+        let kind = case["constraint"]["kind"].as_str().unwrap();
+        let value = case["constraint"]["value"].as_str().unwrap();
+        let literal = if kind == "like" {
+            format!("\"{}\"", value.replace('"', "\\\""))
+        } else {
+            serde_json::to_string(value).unwrap()
+        };
+        let operator = if kind == "like" { "like" } else { "==" };
+        let source = http_source(
+            CREDENTIAL_ANNOTATIONS,
+            &format!("{HTTP_CONDITION} && context.input.path {operator} {literal}"),
+        );
+        let policies = PolicySet::from_pst(pst(&source).unwrap()).unwrap();
+        let schema = asc_policy_cedar::schema::load_schema(&source.schema).unwrap();
+        let action: EntityUid = r#"SecCore::Action::"network.send""#.parse().unwrap();
+        let entities = Entities::from_json_value(
+            json!([{
+                "uid": {"type": "SecCore::HttpEndpoint", "id": "endpoint"},
+                "attrs": {"host": "api.example.com"}, "parents": []
+            }]),
+            Some(&schema),
+        )
+        .unwrap();
+        let context = Context::from_json_value(
+            json!({"input": {
+                "scheme": "https", "method": "GET", "path": case["path"]
+            }}),
+            Some((&schema, &action)),
+        )
+        .unwrap();
+        let request = Request::new(
+            r#"SecCore::Subject::"worker""#.parse().unwrap(),
+            action,
+            r#"SecCore::HttpEndpoint::"endpoint""#.parse().unwrap(),
+            context,
+            Some(&schema),
+        )
+        .unwrap();
+        let response = Authorizer::new().is_authorized(&request, &policies, &entities);
+        assert_eq!(response.diagnostics().errors().count(), 0, "{case}");
+        assert_eq!(
+            response.decision() == Decision::Allow,
+            case["matches"].as_bool().unwrap(),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn v3_registers_only_credential_annotations_and_preserves_subjects_for_runtime() {
+    let fixture = include_str!("../../../fixtures/policy/qoder-v3.cedar");
+    let mut input = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: format!(
+            "{fixture}\nforbid(principal, action, resource is SecCore::HttpEndpoint) when {{ resource.host == \"api.github.com\" }};"
+        ),
+    };
+    let rules = credential_rules(&input).unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].rule_id, "qoder-github");
+    assert_eq!(rules[0].real_token_file, "/secure/github-real");
+    assert!(asc_policy_cedar::request_authorization_eligible(&input).unwrap());
+    let syntax = pst(&input).unwrap();
+    assert_eq!(
+        syntax,
+        input.text.parse::<PolicySet>().unwrap().to_pst().unwrap()
+    );
+    // A process selector is still present, and the unannotated network forbid still applies.
+    let network = project_pst(&syntax, PolicyDomain::Network).unwrap();
+    assert_eq!(network.policies.len(), 2);
+    assert!(asc_policy_cedar::http::lower(&network, &input.schema).is_err());
+    input.text = fixture.replace(r#"action == SecCore::Action::"network.send""#, "action");
+    assert!(credential_rules(&input).is_err());
+    assert!(asc_policy_cedar::request_authorization_eligible(&input).is_err());
+}
+
+#[test]
+fn credential_registration_accepts_a_subject_alternative_without_authorizing_its_residual() {
+    let fixture = include_str!("../../../fixtures/policy/qoder-v3.cedar");
+    let mut source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: fixture.replace(
+            "principal.agentType == \"qoder\" &&",
+            "(principal.agentType == \"qoder\" || principal.agentType == \"cosh\") &&",
+        ),
+    };
+    assert_eq!(credential_rules(&source).unwrap().len(), 1);
+    let network = project_pst(&pst(&source).unwrap(), PolicyDomain::Network).unwrap();
+    let statement = network.policies.values().next().unwrap();
+    assert!(asc_policy_cedar::deployment::split_subject(statement).is_err());
+    assert!(asc_policy_cedar::http::lower(&network, &source.schema).is_err());
+    source.text=fixture.replace("resource.host == \"api.github.com\"", "(resource.host == \"api.github.com\" || (principal has agentType && principal.agentType == \"cosh\"))");
+    assert!(credential_rules(&source).is_err());
+}
+
+#[test]
+fn migration_preserves_request_effects_and_process_selectors() {
+    use asc_policy_cedar::{
+        deployment::statements, migration::upgrade_text, request_authorization_eligible,
+    };
+
+    let text = r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+        when { resource.path == "/secret" };"#;
+    let mut file = source(text);
+    assert!(!request_authorization_eligible(&file).unwrap());
+    file.text = upgrade_text(&file, 3, true).unwrap().unwrap();
+    assert!(request_authorization_eligible(&file).unwrap());
+    assert!(file.text.contains("principal is SecCore::Subject"));
+    assert!(upgrade_text(&source(text), 2, true).unwrap().is_none());
+    assert!(upgrade_text(&source(text), 3, false).unwrap().is_none());
+
+    let mut old = source(
+        r#"forbid(principal, action == SecCore::Action::"file.read", resource)
+        when { principal has "agent_type" && principal["agent_type"] == "qoder" }
+        when { resource.path == "/agent_type" };"#,
+    );
+    old.text = upgrade_text(&old, 1, true).unwrap().unwrap();
+    assert!(old.text.contains("/agent_type"));
+    let rules = statements(&old).unwrap();
+    let target = rules[0].subject.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(target.agent_type, "qoder");
+    assert_eq!(target.owner_uid, None);
+    assert!(!request_authorization_eligible(&old).unwrap());
 }

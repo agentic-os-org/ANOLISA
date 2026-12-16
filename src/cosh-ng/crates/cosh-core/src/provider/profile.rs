@@ -114,6 +114,7 @@ pub fn profile_from_name(name: &str) -> Box<dyn ProviderProfile> {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
 
@@ -179,4 +180,5 @@ mod tests {
         assert_eq!(profile_from_name("unknown").name(), "generic");
         assert_eq!(profile_from_name("").name(), "generic");
     }
+}
 }

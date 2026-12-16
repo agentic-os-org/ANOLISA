@@ -40,6 +40,43 @@ the daemon's local Ollama-compatible model service. V2 does not yet accept
 `--trace-context` or write code-scan telemetry, so Agent hooks that depend on
 those features remain deferred until their migration is complete.
 
+### Source input channels
+
+`scan-code` accepts exactly one source. `--code` carries the snippet as a
+command-line argument and behaves as it did in V1; because a single argument is
+capped at `MAX_ARG_STRLEN` (128 KiB on Linux), use a file or stdin for larger
+sources:
+
+```bash
+# Read the source from a UTF-8 file. The CLI resolves the path locally and
+# never sends it to the daemon.
+agent-sec-cli scan-code --code-file ./large.py --language python
+
+# Read the source from stdin to EOF; --code-stdin is an accepted alias.
+cat ./large.py | agent-sec-cli scan-code --stdin --language python
+```
+
+`--code`, `--code-file`, and `--stdin` are mutually exclusive. Combining a
+non-empty `--code` with `--code-file` or `--stdin`, or combining `--code-file`
+with `--stdin`, fails before any daemon traffic. An omitted or empty `--code`
+counts as absent, so `--code "" --code-file <path>` reads the file. The resolved
+source is still sent in `CodeScanParams.code`, so the daemon request contract is
+unchanged.
+
+File and stdin input must be valid UTF-8 and are read up to the daemon's 4 MiB
+business frame (4194304 bytes). That ceiling bounds the raw bytes read: JSON
+escaping and the request envelope add overhead, so a source below 4 MiB can
+still be undeliverable once serialized. The CLI rejects these cases locally,
+before connecting, and exits nonzero:
+
+| Condition | Message |
+|---|---|
+| No source on any channel | `Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)` |
+| More than one source channel | `Error: --code cannot be combined with --code-file or --stdin` |
+| Unreadable file or stdin | `agent-sec-cli: cannot read scan-code input: <reason>` |
+| Non-UTF-8 input | `agent-sec-cli: scan-code input must be valid UTF-8` |
+| Raw input over 4 MiB | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
+
 ## LLM Mode
 
 The daemon reads `AGENT_SEC_OLLAMA_MODEL` (default `warden`) and the shared
@@ -51,8 +88,21 @@ The CLI waits for the maximum legal daemon budget by default, while an explicit
 `--timeout-ms` can intentionally shorten the client deadline.
 
 A missing model, inference failure, or unparsable output returns a parseable
-`error` result and nonzero CLI exit. A model `DENY` verdict returns a successful
-`warn` result with the `llm-judge` finding.
+`error` result and nonzero CLI exit. A 200 response whose parsed JSON body is not
+a chat reply (an array, a scalar, or an object without `message.content`) is also
+an `error` result, and its summary names the body shape, for example
+`non-object chat response body: array`. A model `DENY` verdict returns a
+successful `warn` result with the `llm-judge` finding.
+
+When the model reply is free text instead of JSON, the fallback only accepts
+`PASS` or `DENY` as standalone ASCII words, where a word character is
+`[A-Za-z0-9_]`. A reply that only embeds the token inside an underscore-joined
+fragment such as `PASS_` or `DENY_FLAG` is unparsable and returns the `error`
+result with a nonzero CLI exit. CJK text adjacent to the token is
+boundary-neutral and matches the Python CLI, so `PASS中文` still reads as
+`PASS`. The `error` result reports that the scanner could not decide; Agent
+hooks may still allow scanner failures, so it does not guarantee that every
+hook blocks execution.
 
 ## Environment Variables
 
@@ -106,7 +156,9 @@ CODE_SCANNER_MODE=block codex
 CODE_SCANNER_HOOK_ENABLED=false codex
 ```
 
-For managed services, inject these variables into the Agent process environment and restart the service. Do not add `CODE_SCANNER_TIMEOUT` for Cosh, Hermes, or OpenClaw because those adapters do not consume it.
+For managed services, set these variables in the startup environment of the service that launches the hook and restart that service. If the Codex TUI connects to a running app-server, see [Codex configuration](index.md#codex).
+
+Do not add `CODE_SCANNER_TIMEOUT` for Cosh, Hermes, or OpenClaw because those adapters do not consume it.
 
 ## Failure and Safety Semantics
 

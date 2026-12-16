@@ -129,6 +129,64 @@ function deferredFetchStubs(names) {
 
 const componentStub = (name) => ({ [name]: () => null });
 
+for (const cached of [{ summary: 'older cached evaluation' }, null]) {
+  test(`a background evaluation lookup cannot replace a completed manual result (${cached ? 'cached' : 'empty'})`, async () => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs(['fetchTraces', 'fetchLatestEvaluation']);
+    const EvaluationPanel = () => null;
+    const dependencies = {
+      recharts: {},
+      'react-router-dom': { useNavigate: () => () => {}, useSearchParams: () => [new URLSearchParams(), () => {}] },
+      '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US' },
+      '../utils/apiClient': { ...stubs, conversationInterruptionKey: (s, c) => `${s}:${c}` },
+      '../utils/datetime': { formatNsPadded: () => 'time' },
+      '../utils/timeseriesBuckets': {},
+      '../components/EvaluationPanel': { EvaluationPanel },
+    };
+    for (const name of ['InterruptionBadge', 'InterruptionPanel', 'EvaluationBadge', 'DateTimePicker', 'CopyButton', 'SessionIdHelp', 'SessionResourceChart']) {
+      dependencies[`../components/${name}`] = componentStub(name);
+    }
+    const { TraceSubTable } = loadPageModule('src/pages/ConversationList.tsx', dependencies, driver,
+      '\nmodule.exports.TraceSubTable = TraceSubTable;');
+    const props = { sessionId: 'session', detailsId: 'details', conversationInterruptionCounts: new Map() };
+    let rendered = driver.render(TraceSubTable, props);
+    rendered.effects[0]();
+    calls.fetchTraces[0].resolve(['first', 'second'].map((conversation_id) => ({
+      conversation_id, call_count: 1, total_input_tokens: 10, total_output_tokens: 5,
+      start_ns: 1, end_ns: 2, user_query: 'question', model: 'model',
+    })));
+    await settle();
+    rendered = driver.render(TraceSubTable, props);
+    rendered.effects[1]();
+    assert.deepEqual(calls.fetchLatestEvaluation.map(call => call.args[0]), ['first', 'second']);
+    // Open the evaluation disclosure while its automatic cached lookup waits.
+    const buttons = collectElements(rendered.element, node => node.type === 'button');
+    const button = buttons.find(node => node.props.onClick?.toString().includes('setExpandedEvaluationPanel'));
+    assert.ok(button);
+    button.props.onClick({ stopPropagation() {} });
+    rendered = driver.render(TraceSubTable, props);
+    const panel = collectElements(rendered.element, node => node.type === EvaluationPanel)[0];
+    const fresh = { summary: 'fresh manual evaluation' };
+    panel.props.onResult(fresh);
+    calls.fetchLatestEvaluation[0].resolve(cached);
+    const other = { summary: 'other conversation evaluation' };
+    calls.fetchLatestEvaluation[1].resolve(other);
+    await settle();
+    rendered = driver.render(TraceSubTable, props);
+    assert.equal(collectElements(rendered.element, node => node.type === EvaluationPanel)[0].props.initialResult, fresh);
+    assert.equal(driver.slots[6].value.get('second'), other,
+      'protecting the manual result must still hydrate unrelated rows');
+  });
+}
+
+// Mirrors the shared helper's contract: the evidence link may only name a case
+// belonging to a visible (agent-filtered) violation row. The real derivation is
+// covered against the compiled module in apiClient-regression.
+const firstCorrelatedCaseIdStub = (violations, agentIdFilter) => (
+  (agentIdFilter ? violations.filter((v) => v.agent_id === agentIdFilter) : violations)
+    .find((v) => v.case_id)?.case_id
+);
+
 for (const [label, model, tools, idle, expected] of [
   ['half-second model', 0.5, 0, 0, [['model', 0.5]]],
   ['one-second model', 1, 0, 0, [['model', 1]]],
@@ -151,7 +209,7 @@ for (const [label, model, tools, idle, expected] of [
       'react-router-dom': { useNavigate: () => () => {}, useParams: () => ({}) },
       '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US' },
       '../utils/apiClient': {},
-      '../components/CopyButton': {},
+      '../utils/clipboard': { copyText: () => {} },
       '../utils/formatDuration': duration,
       '../utils/accuracyAttribution': {},
       '../utils/richText': {},
@@ -186,7 +244,121 @@ function collectElements(node, predicate, out = []) {
   return out;
 }
 
+test('flame chart scopes step selection to cost and waste open row to waste', () => {
+  const driver = createHooksDriver();
+  const { default: TokenFlameChart } = loadPageModule('src/components/TokenFlameChart.tsx', {
+    '../i18n': { useI18n: () => ({ t: (k) => k }) },
+    '../utils/clipboard': { copyText: () => {} },
+  }, driver);
+  const mkCall = (id) => ({
+    step_id: id, time: `00:0${id}`, label: `s${id}`, system_prompt: 10, skill_definitions: 0,
+    tool_definitions: 0, user_messages: 20, assistant_messages: 10, tool_results: 0, injected_context: 0, output_tokens: 15,
+  });
+  const mkCost = (n) => ({ calls: Array.from({ length: n }, (_, i) => mkCall(i + 1)) });
+  const mkWaste = (tag) => ({ considered: 2, items: [0, 1].map((i) => ({
+    symptom: `${tag}-${i}`, subtype: `s${i}`, optimization: 'Cache', confidence: '高', evidence: `e${i}`,
+  })) });
+  const scrolls = [];
+  const renderChart = (cost, waste) => {
+    const out = driver.render(TokenFlameChart, { cost, waste, wasteState: 'done' });
+    driver.slots[1].value.current = { clientWidth: 100, scrollTo: ({ left }) => scrolls.push(left) };
+    out.effects[1]();
+    return {
+      detail: collectElements(out.element, (n) => n.type?.name === 'DetailPanel')[0],
+      hi: collectElements(out.element, (n) => n.type === 'rect' && n.props?.fill === 'rgba(59,130,246,.08)'),
+      circles: collectElements(out.element, (n) => n.type === 'circle'),
+      bars: collectElements(out.element, (n) => n.type === 'g' && typeof n.props?.onClick === 'function'),
+      wasteEl: collectElements(out.element, (n) => n.type?.name === 'WasteTable')[0],
+    };
+  };
+
+  const costA = mkCost(4), costB = mkCost(6), costC = mkCost(2);
+  let r = renderChart(costA, null);
+  assert.equal(r.detail.props.c.step_id, 4);
+  r.bars[0].props.onClick();
+  assert.equal(renderChart(costA, null).detail.props.c.step_id, 1);
+
+  r = renderChart(costB, null);
+  assert.equal(r.detail.props.c.step_id, 6);
+  assert.equal(r.hi.length, 1);
+  assert.equal(r.circles.findIndex((c) => c.props.r === 3.5), 5);
+
+  scrolls.length = 0;
+  r = renderChart(costC, mkWaste('A'));
+  assert.equal(r.detail.props.c.step_id, 2);
+  assert.equal(r.hi.length, 1);
+  assert.equal(r.circles.findIndex((c) => c.props.r === 3.5), 1);
+  assert.equal(scrolls[0], 6 + 289 + 289 / 2 - 50);
+
+  driver.slots.length = 0;
+  const WasteTable = r.wasteEl.type, wasteA = mkWaste('A'), wasteB = mkWaste('B');
+  let w = driver.render(WasteTable, { waste: wasteA, wasteState: 'done' }).element;
+  collectElements(w, (n) => n.type === 'tr' && typeof n.props?.onClick === 'function')[1].props.onClick();
+  w = driver.render(WasteTable, { waste: wasteA, wasteState: 'done' }).element;
+  assert.equal(collectElements(w, (n) => n.type?.name === 'WasteDetailRow')[0].props.it.symptom, 'A-1');
+  w = driver.render(WasteTable, { waste: wasteB, wasteState: 'done' }).element;
+  assert.equal(collectElements(w, (n) => n.type?.name === 'WasteDetailRow')[0].props.it.symptom, 'B-0');
+});
+
 // ─── Bug 3: model legend hides the series, it does not repaint it ────────────
+
+
+function protectionFixture(api) {
+  const driver = createHooksDriver();
+  const { AgentCard } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': api,
+    '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'credential' },
+    '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+  }, driver, '\nexports.AgentCard = AgentCard;');
+  const notices = [];
+  const props = { agent: { pid: 123, agent_name: 'fixture', role: 'gateway', status: 'healthy',
+    workspace_path: '/project', ports: [8080], last_seen: 0 }, related: [],
+    onDelete() {}, onRestart() {}, restarting: false, addToast: message => notices.push(message) };
+  const render = () => driver.render(AgentCard, props).element;
+  const button = label => collectElements(render(), node => node.type === 'button' && node.children.includes(label))[0];
+  const open = () => button('保护设置').props.onClick();
+  return { driver, render, button, open, notices };
+}
+
+for (const [draft, trusted] of [['', ['192.0.2.1:443']], ['198.51.100.1:443', []]]) {
+  test(`one-click protection uses preview targets instead of the draft (${draft || 'empty'})`, async () => {
+    const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+    const fixture = protectionFixture(stubs);
+    if (draft) {
+      fixture.open();
+      calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/project/.env'], trusted_endpoints: [] });
+      await settle();
+      const target = collectElements(fixture.render(), node => node.type === 'input' && node.props.placeholder?.includes('10.0.0.8'))[0];
+      target.props.onChange({ target: { value: draft } });
+      fixture.button('取消').props.onClick();
+    }
+    collectElements(fixture.render(), node => node.props?.role === 'switch')[0].props.onClick();
+    const preview = calls.fetchAgentProtectionPreview.at(-1);
+    preview.resolve({ workspace_path: '/project', source_paths: ['/project/.env'], trusted_endpoints: trusted });
+    await settle();
+    assert.deepEqual(calls.createCredentialBinding[0].args[0].trusted_endpoints, trusted,
+      'one-click activation must use the preview returned for this activation');
+    assert.deepEqual(calls.createCredentialBinding[0].args[0].source_paths, ['/project/.env']);
+    calls.createCredentialBinding[0].resolve({ request: { binding_id: 'created' } });
+    await settle();
+  });
+}
+
+test('manual protection keeps the explicitly edited target', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+  const fixture = protectionFixture(stubs);
+  fixture.open();
+  calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/project/.env'], trusted_endpoints: ['192.0.2.1:443'] });
+  await settle();
+  collectElements(fixture.render(), node => node.type === 'input' && node.props.placeholder?.includes('10.0.0.8'))[0]
+    .props.onChange({ target: { value: '198.51.100.1:443' } });
+  fixture.button('开启审计保护').props.onClick();
+  assert.deepEqual(calls.createCredentialBinding[0].args[0].trusted_endpoints, ['198.51.100.1:443']);
+  calls.createCredentialBinding[0].resolve({ request: { binding_id: 'created' } });
+  await settle();
+});
 
 test('conversation-list: hiding a model series uses hide, not a transparent fill', () => {
   const source = readSource('src/pages/ConversationList.tsx');
@@ -227,6 +399,7 @@ test('conversation-list: model names cannot overwrite the time-axis label', () =
     '../components/EvaluationBadge': {}, '../components/EvaluationPanel': {},
     '../components/DateTimePicker': {}, '../components/SessionIdHelp': {},
     '../components/SessionResourceChart': {},
+    '../components/CopyButton': componentStub('CopyButton'),
   }, driver, '\nexports.ModelTimeseriesChart = ModelTimeseriesChart;');
   const startNs = Date.UTC(2026, 9, 1) * 1_000_000;
   const sourceData = [
@@ -276,6 +449,72 @@ test('conversation-list: model names cannot overwrite the time-axis label', () =
 
 // ─── Bug 4: the risk sort only covers one page of the server result ──────────
 
+for (const action of ['new scan', 'edit sources', 'close', 'reopen']) {
+  test(`protection preview cannot overwrite a later ${action}`, async () => {
+    const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+    const fixture = protectionFixture(stubs);
+    fixture.open();
+    const preview = (directory, target) => ({ workspace_path: directory, source_paths: [directory+'/.env'], trusted_endpoints: [target] });
+    const first = calls.fetchAgentProtectionPreview[0];
+    if (action === 'new scan') {
+      const directory = collectElements(fixture.render(), n => n.type === 'input' && n.props.value === '/project')[0];
+      directory.props.onChange({ target: { value: '/other' } });
+      fixture.button('扫描').props.onClick();
+      calls.fetchAgentProtectionPreview[1].resolve(preview('/other', '192.0.2.2:443'));
+      await settle();
+    } else if (action === 'edit sources') {
+      collectElements(fixture.render(), n => n.type === 'textarea')[0].props.onChange({ target: { value: '/manual/.env' } });
+    } else {
+      fixture.button('取消').props.onClick();
+      if (action === 'reopen') {
+        fixture.open();
+        calls.fetchAgentProtectionPreview[1].resolve(preview('/project', '192.0.2.2:443'));
+        await settle();
+      }
+    }
+    const expected = JSON.stringify(fixture.render());
+    first.resolve(preview('/project', '192.0.2.1:443'));
+    await settle();
+    assert.equal(JSON.stringify(fixture.render()), expected, 'a retired scan must not mutate the active draft');
+    if (action === 'new scan' || action === 'edit sources') {
+      fixture.button('开启审计保护').props.onClick();
+      assert.deepEqual(calls.createCredentialBinding[0].args[0].source_paths,
+        [action === 'new scan' ? '/other/.env' : '/manual/.env']);
+      calls.createCredentialBinding[0].resolve({ request: { binding_id: 'created' } });
+      await settle();
+    }
+  });
+}
+
+test('late scan failure does not report an error on a closed dialog', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview']);
+  const fixture = protectionFixture(stubs);
+  fixture.open();
+  calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/project/.env'] });
+  await settle();
+  fixture.button('扫描').props.onClick();
+  fixture.button('取消').props.onClick();
+  calls.fetchAgentProtectionPreview[1].reject(new Error('obsolete scan failed'));
+  await settle();
+  assert.deepEqual(fixture.notices, []);
+});
+
+test('opening settings retires a pending one-click activation', async () => {
+  const { calls, stubs } = deferredFetchStubs(['fetchAgentProtectionPreview', 'createCredentialBinding']);
+  const fixture = protectionFixture(stubs);
+  collectElements(fixture.render(), node => node.props?.role === 'switch')[0].props.onClick();
+  fixture.open();
+  calls.fetchAgentProtectionPreview[0].resolve({ workspace_path: '/project', source_paths: ['/old/.env'] });
+  await settle();
+  assert.equal(calls.createCredentialBinding.length, 0, 'superseded quick action must not apply old sources');
+  calls.fetchAgentProtectionPreview[1].resolve({ workspace_path: '/project', source_paths: ['/current/.env'] });
+  await settle();
+  fixture.button('开启审计保护').props.onClick();
+  assert.deepEqual(calls.createCredentialBinding[0].args[0].source_paths, ['/current/.env']);
+  calls.createCredentialBinding[0].resolve({ request: { binding_id: 'current' } });
+  await settle();
+});
+
 test('system-audit: risk sort is disabled and annotated while more than one page exists', () => {
   const source = readSource('src/pages/SystemAuditPage.tsx');
 
@@ -317,6 +556,7 @@ test('risk enforcement: the violation offset is clamped when the list shrinks', 
     // carry no bindings, so the stored-mode fallback is enough.
     '../utils/enforcementMode': {
       effectiveBindingMode: (request) => request.policy_mode ?? 'observe',
+      firstCorrelatedCaseId: firstCorrelatedCaseIdStub,
     },
     '../components/Pagination': componentStub('Pagination'),
   };
@@ -400,11 +640,160 @@ test('risk enforcement: the violation offset is clamped when the list shrinks', 
 
   assert.equal(
     driver.slots[19].value,
-    14,
-    "the offset must be clamped to the shortened list's last index",
+    0,
+    'shrinking from 25 to 15 rows (<= limit 20) must align offset back to page 1 (0), not row 14',
   );
-  assert.equal(violationRows(rendered.element).length, 1,
-    'the clamped page must not be empty: it must fall back to the remaining row');
+  assert.equal(
+    violationRows(rendered.element).length,
+    15,
+    'all 15 remaining violations must be visible once Pagination hides itself for total <= limit',
+  );
+
+  // Multi-page shrink: 45 violations on page 3 (offset 40) shrinking to 35
+  // must land on page 2 (offset 20, showing 15 rows), not an unaligned offset 34.
+  rendered.effects[0]();
+  calls.fetchEnforcementHealth[2].resolve(health);
+  calls.fetchEnforcementBindings[2].resolve({ bindings: [] });
+  calls.fetchEnforcementViolations[2].resolve({
+    violations: Array.from({ length: 45 }, (_, i) => violation(i)),
+  });
+  await settle();
+  await settle();
+
+  driver.slots[19].setter(40);
+  rendered = driver.render(page);
+  assert.equal(violationRows(rendered.element).length, 5, 'sanity: offset 40 shows the last five of 45 rows');
+
+  rendered.effects[0]();
+  calls.fetchEnforcementHealth[3].resolve(health);
+  calls.fetchEnforcementBindings[3].resolve({ bindings: [] });
+  calls.fetchEnforcementViolations[3].resolve({
+    violations: Array.from({ length: 35 }, (_, i) => violation(i)),
+  });
+  await settle();
+  await settle();
+
+  rendered = driver.render(page);
+  if (typeof rendered.effects[2] === 'function') rendered.effects[2]();
+  rendered = driver.render(page);
+
+  assert.equal(
+    driver.slots[19].value,
+    20,
+    'shrinking from 45 to 35 rows must align offset to the last full page start (20), not row 34',
+  );
+  assert.equal(
+    violationRows(rendered.element).length,
+    15,
+    'page 2 of 35 rows must render all 15 rows on that page',
+  );
+
+  // Boundary: exact single-page shrink (20 rows) and empty list (0 rows).
+  rendered.effects[0]();
+  calls.fetchEnforcementHealth[4].resolve(health);
+  calls.fetchEnforcementBindings[4].resolve({ bindings: [] });
+  calls.fetchEnforcementViolations[4].resolve({
+    violations: Array.from({ length: 20 }, (_, i) => violation(i)),
+  });
+  await settle();
+  await settle();
+
+  rendered = driver.render(page);
+  if (typeof rendered.effects[2] === 'function') rendered.effects[2]();
+  rendered = driver.render(page);
+
+  assert.equal(driver.slots[19].value, 0, 'shrinking to exactly one page (20 rows) must reset offset to 0');
+  assert.equal(violationRows(rendered.element).length, 20, 'all 20 rows must render on page 1');
+
+  rendered.effects[0]();
+  calls.fetchEnforcementHealth[5].resolve(health);
+  calls.fetchEnforcementBindings[5].resolve({ bindings: [] });
+  calls.fetchEnforcementViolations[5].resolve({ violations: [] });
+  await settle();
+  await settle();
+
+  rendered = driver.render(page);
+  if (typeof rendered.effects[2] === 'function') rendered.effects[2]();
+  rendered = driver.render(page);
+
+  assert.equal(driver.slots[19].value, 0, 'shrinking to an empty list must keep offset at 0');
+  assert.equal(violationRows(rendered.element).length, 0, 'empty list renders zero violation rows');
+});
+
+
+for (const filter of ['', 'agent-b']) {
+  test(`binding capacity is global with agent filter ${filter || '(none)'}`, async () => {
+    for (const maximum of [0, 1, 2, null]) {
+      const driver = createHooksDriver();
+      const requests = [];
+      const binding = { state: 'enforced', request: { binding_id: 'binding-a', agent_id: 'agent-a', root_pid: 123, policy_id: 'p' } };
+      const page = loadPageModule('src/pages/RiskEnforcementPage.tsx', {
+        'react-router-dom': { useSearchParams: () => [new URLSearchParams(filter ? `agent_id=${filter}` : ''), () => {}] },
+        '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US' },
+        '../utils/apiClient': {
+          fetchEnforcementHealth: async () => ({ ready: true, capabilities: { max_active_bindings: maximum } }),
+          fetchEnforcementBindings: async () => ({ bindings: [binding] }),
+          fetchEnforcementViolations: async () => ({ violations: [] }),
+          enforcementSupportsMode: () => true, enforcementViolationTotal: () => 0,
+          createCredentialBinding: async request => requests.push(request),
+        },
+        '../utils/enforcementMode': { effectiveBindingMode: () => 'audit', firstCorrelatedCaseId: () => undefined },
+        '../components/Pagination': componentStub('Pagination'),
+      }, driver).RiskEnforcementPage;
+      driver.render(page).effects[0]();
+      await settle();
+      let element = driver.render(page).element;
+      const inputs = collectElements(element, node => node.type === 'input' && node.props.required);
+      for (let i = 0; i < inputs.length; i++) inputs[i].props.onChange({ target: { value: ['agent-b', '456', '/project/.env'][i] } });
+      element = driver.render(page).element;
+      const full = maximum !== null && maximum <= 1;
+      assert.equal(collectElements(element, node => node.type === 'button' && node.props.type === 'submit')[0].props.disabled, full);
+      await collectElements(element, node => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+      assert.equal(requests.length, full ? 0 : 1, 'the submit handler must enforce the same capacity as the button');
+      if (filter) assert.equal(collectElements(element, node => node.type === 'tr' && node.props?.key === 'binding-a').length, 0,
+        'capacity accounting must not broaden the visible agent filter');
+    }
+  });
+}
+
+test('read-denial template is capability-gated and submits a file read binding', async () => {
+  for (const supported of [false, true]) {
+    const driver = createHooksDriver();
+    const requests = [];
+    const page = loadPageModule('src/pages/RiskEnforcementPage.tsx', {
+      'react-router-dom': { useSearchParams: () => [new URLSearchParams(), () => {}] },
+      '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US' },
+      '../utils/apiClient': {
+        fetchEnforcementHealth: async () => ({ ready: true, capabilities: { file_read_protection: supported } }),
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        fetchEnforcementViolations: async () => ({ violations: [] }),
+        enforcementSupportsMode: () => false,
+        enforcementViolationTotal: () => 0,
+        createFileReadBinding: async (request) => requests.push(request),
+        createCredentialBinding: async () => assert.fail('read denial must not apply a credential policy'),
+      },
+      '../utils/enforcementMode': {
+        effectiveBindingMode: () => 'enforce',
+        firstCorrelatedCaseId: firstCorrelatedCaseIdStub,
+      },
+      '../components/Pagination': componentStub('Pagination'),
+    }, driver).RiskEnforcementPage;
+    let rendered = driver.render(page);
+    rendered.effects[0]();
+    await settle();
+    rendered = driver.render(page);
+    const template = collectElements(rendered.element, (node) => node.type === 'select')[0];
+    template.props.onChange({ target: { value: 'deny_read' } });
+    rendered = driver.render(page);
+    const required = collectElements(rendered.element, (node) => node.type === 'input' && node.props.required);
+    ['fixture', '123', '/tmp/secret.key'].forEach((value, index) => required[index].props.onChange({ target: { value } }));
+    rendered = driver.render(page);
+    const submit = collectElements(rendered.element, (node) => node.type === 'button' && node.props.type === 'submit')[0];
+    assert.equal(submit.props.disabled, !supported);
+    await collectElements(rendered.element, (node) => node.type === 'form')[0].props.onSubmit({ preventDefault() {} });
+    assert.equal(requests.length, supported ? 1 : 0);
+    if (supported) assert.deepEqual(requests[0], { agent_id: 'fixture', root_pid: 123, path: '/tmp/secret.key', session_id: undefined });
+  }
 });
 
 async function renderRiskEnforcementCapabilities(capabilities) {
@@ -429,6 +818,7 @@ async function renderRiskEnforcementCapabilities(capabilities) {
     },
     '../utils/enforcementMode': {
       effectiveBindingMode: (request) => request.policy_mode ?? 'observe',
+      firstCorrelatedCaseId: firstCorrelatedCaseIdStub,
     },
     '../components/Pagination': componentStub('Pagination'),
   }, driver);
@@ -558,6 +948,7 @@ test('conversation-list: case variants across buckets form one model series', ()
     '../components/EvaluationBadge': {}, '../components/EvaluationPanel': {},
     '../components/DateTimePicker': {}, '../components/SessionIdHelp': {},
     '../components/SessionResourceChart': {},
+    '../components/CopyButton': componentStub('CopyButton'),
   }, driver, '\nexports.ModelTimeseriesChart = ModelTimeseriesChart;');
   const startNs = Date.UTC(2026, 9, 1) * 1_000_000;
   const sourceData = [
@@ -654,6 +1045,7 @@ test('conversation-list: session disclosure and time presets expose accessible s
     '../components/DateTimePicker': { DateTimePicker },
     '../components/SessionIdHelp': componentStub('SessionIdHelp'),
     '../components/SessionResourceChart': componentStub('SessionResourceChart'),
+    '../components/CopyButton': componentStub('CopyButton'),
   }, driver);
 
   let rendered = driver.render(page.ConversationList);
@@ -730,3 +1122,336 @@ test('conversation-list: session disclosure and time presets expose accessible s
   rendered = driver.render(page.ConversationList);
   assert.equal(collectElements(rendered.element, (node) => node.type?.name === 'TraceSubTable').length, 0);
 });
+
+
+
+for (const operation of ['onDelete', 'onRestart']) {
+  for (const succeeds of [true, false]) {
+    test(`health ${operation}: ${succeeds ? 'acknowledgement retires' : 'failure retains'} an in-flight poll`, async t => {
+      const driver = createHooksDriver();
+      const { calls, stubs } = deferredFetchStubs(['fetchAgentProcessHealth', 'deleteAgentHealth', 'restartAgentHealth']);
+      const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+        '../utils/apiClient': { ...stubs, fetchLatencyMetrics: async () => [],
+          fetchEnforcementBindings: async () => ({ bindings: [] }), fetchSecurityCases: async () => ({ data: { items: [] } }) },
+        '../i18n': { useI18n: () => ({ t: key => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+        '../utils/datetime': { formatNs: String }, '../constants/policyIds': {},
+        '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+      }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+      const previousInterval = global.setInterval, previousClear = global.clearInterval;
+      let poll;
+      global.setInterval = fn => { poll = fn; return 1; };
+      global.clearInterval = () => {};
+      t.after(() => { global.setInterval = previousInterval; global.clearInterval = previousClear; });
+      const props = { addToast() {} };
+      const render = () => driver.render(AgentStatusSection, props);
+      const rows = [123, 456].map(pid => ({ pid, agent_name: `agent-${pid}`, role: 'gateway', status: 'offline', ports: [] }));
+      const fixture = { agents: rows, last_scan_time: 100 };
+      const mounted = render();
+      const cleanup = mounted.effects[0]();
+      calls.fetchAgentProcessHealth[0].resolve(fixture);
+      await settle();
+      poll();
+      const card = collectElements(render().element, node => node.props?.agent?.pid === 123)[0];
+      const pending = card.props[operation](123);
+      const mutation = calls[operation === 'onDelete' ? 'deleteAgentHealth' : 'restartAgentHealth'][0];
+      if (succeeds) mutation.resolve({ new_pid: 789 });
+      else mutation.reject(new Error('operation failed'));
+      await pending;
+      calls.fetchAgentProcessHealth[1].resolve(fixture);
+      await settle();
+      const pids = collectElements(render().element, node => node.props?.agent).map(node => node.props.agent.pid);
+      assert.deepEqual(pids, succeeds ? [456] : [123, 456], 'a pre-mutation snapshot must not resurrect the retired card');
+      // A later scan remains authoritative, including a reused PID.
+      poll();
+      calls.fetchAgentProcessHealth.at(-1).resolve(fixture);
+      await settle();
+      assert.equal(collectElements(render().element, node => node.props?.agent?.pid === 123).length, 1);
+      cleanup();
+    });
+  }
+}
+
+for (const outcome of ['success', 'failure', 'unmount']) {
+  test(`agent activity: superseded poll ${outcome} cannot change the displayed snapshot`, async t => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs(['fetchAgentHealth']);
+    const { AgentActivitySection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': stubs,
+      '../i18n': { useI18n: () => ({ t: (key, args) => key + (args ? JSON.stringify(args) : '') }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': {},
+      '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+    }, driver, '\nexports.AgentActivitySection = AgentActivitySection;');
+    const previousInterval = global.setInterval, previousClear = global.clearInterval;
+    let poll;
+    global.setInterval = fn => { poll = fn; return 1; };
+    global.clearInterval = () => {};
+    t.after(() => { global.setInterval = previousInterval; global.clearInterval = previousClear; });
+    const fixture = name => ({ agents: [{ agent_name: name, source: 'trajectories', trajectory_steps: 9, trajectory_tokens: 100, last_seen_ns: 0 }], warnings: [name] });
+    const cleanup = driver.render(AgentActivitySection).effects[0]();
+    poll();
+    calls.fetchAgentHealth[1].resolve(fixture('new-agent'));
+    await settle();
+    const snapshot = () => JSON.stringify(driver.render(AgentActivitySection).element);
+    const expected = snapshot();
+    assert.ok(expected.includes('new-agent'));
+    if (outcome === 'unmount') {
+      poll();
+      cleanup();
+      calls.fetchAgentHealth[2].resolve(fixture('after-unmount'));
+    }
+    if (outcome === 'failure') calls.fetchAgentHealth[0].reject(new Error('obsolete failure'));
+    else calls.fetchAgentHealth[0].resolve(fixture('old-agent'));
+    await settle();
+    assert.equal(snapshot(), expected, 'metrics and source warnings belong to the newest live poll');
+    cleanup();
+  });
+}
+
+for (const [tab, api, row] of [
+  ['cases', 'fetchSecurityCases', { case_id: 'old-case', agent_id: 'agent', summary: 'old evidence', severity: 'high', status: 'open', risk_score: 50, updated_at_ns: 1 }],
+  ['sessions', 'fetchAuditSessions', { session_id: 'old-session', security_event_count: 3 }],
+  ['events', 'fetchAuditEvents', { event_id: 'old-event', session_id: 'old-session', event_type: 'file_access' }],
+]) {
+  test(`system audit: failed ${tab} reload removes the previous page and recovers`, async () => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs([
+      'fetchAuditSummary', 'fetchSecurityCases', 'fetchAuditSessions',
+      'fetchAuditEvents', 'fetchEnforcementBindings',
+    ]);
+    const { SystemAuditPage } = loadPageModule('src/pages/SystemAuditPage.tsx', {
+      'react-router-dom': { useNavigate: () => () => {}, useSearchParams: () => [new URLSearchParams(), () => {}] },
+      '../i18n': { useI18n: () => ({ t: key => key, locale: 'en' }), useLocaleTag: () => 'en-US' },
+      '../components/ContainmentDialog': componentStub('ContainmentDialog'),
+      '../components/ContainmentLifecycleCard': componentStub('ContainmentLifecycleCard'),
+      '../components/Pagination': componentStub('Pagination'),
+      '../utils/enforcementMode': { effectiveBindingMode: () => 'audit' },
+      '../utils/ruleReason': { translateRuleReason: text => text },
+      '../utils/apiClient': stubs,
+    }, driver);
+    const answer = async (failed = false, items = [row]) => {
+      for (const name of Object.keys(calls)) {
+        const pending = calls[name].at(-1);
+        if (name === api && failed) pending.reject(new Error('database unavailable'));
+        else if (name === 'fetchAuditSummary') pending.resolve({ data: { total: 17 } });
+        else if (name === 'fetchEnforcementBindings') pending.resolve({ bindings: [] });
+        else pending.resolve({ data: { items: name === api ? items : [], total: name === api ? 80 : 0, next_offset: name === api ? 50 : null } });
+      }
+      await settle();
+    };
+    const rowKey = row.case_id || row.event_id || row.session_id;
+    const rows = rendered => collectElements(rendered.element, el => el.props?.key === rowKey);
+    let rendered = driver.render(SystemAuditPage);
+    rendered.effects[0]();
+    await answer();
+    rendered = driver.render(SystemAuditPage);
+    collectElements(rendered.element, el => el.type === 'button' && el.children.includes(`audit.tab.${tab}`))[0].props.onClick();
+    rendered = driver.render(SystemAuditPage);
+    assert.ok(rows(rendered).length, 'the initial row is visible');
+    const refresh = () => collectElements(driver.render(SystemAuditPage).element,
+      el => el.type === 'button' && el.children.includes('common.refresh'))[0].props.onClick();
+    refresh();
+    await answer(true);
+    rendered = driver.render(SystemAuditPage);
+    assert.equal(rows(rendered).length, 0, 'failed reload must not show an old row as current');
+    assert.ok(collectElements(rendered.element, el => el.children?.includes('database unavailable')).length);
+    assert.ok(collectElements(rendered.element, el => el.props?.labelKey === 'audit.stats.totalEvents.label' && el.props.value === 17).length,
+      'an independently successful summary remains available');
+    if (tab === 'events') assert.equal(collectElements(rendered.element, el => el.children?.includes('加载更多')).length, 0,
+      'a failed first page cannot retain its old continuation');
+    refresh();
+    await answer();
+    rendered = driver.render(SystemAuditPage);
+    assert.ok(rows(rendered).length, 'successful retry restores the row');
+  });
+}
+
+test('agent status latency: failed 24h switch clears stale 7d metrics and recovers on retry', async (t) => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs([
+    'fetchAgentProcessHealth',
+    'fetchLatencyMetrics',
+  ]);
+  const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': {
+      ...stubs,
+      fetchEnforcementBindings: async () => ({ bindings: [] }),
+      fetchSecurityCases: async () => ({ data: { items: [] } }),
+    },
+    '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'credential' },
+    '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+  }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+
+  const previousInterval = global.setInterval;
+  const previousClear = global.clearInterval;
+  global.setInterval = () => 1;
+  global.clearInterval = () => {};
+  t.after(() => {
+    global.setInterval = previousInterval;
+    global.clearInterval = previousClear;
+  });
+
+  const props = { addToast() {} };
+  const render = () => driver.render(AgentStatusSection, props);
+  const metric = (p50) => ({
+    agent_name: 'claude',
+    call_count: 5,
+    streaming_call_count: 4,
+    ttft_ms: { p50, p95: p50 * 2, p99: p50 * 3 },
+    tps_tokens_per_second: { p50: 40, p95: 50, p99: 60 },
+    tpot_ms_per_token: { p50: 10, p95: 15, p99: 20 },
+    e2e_latency_ms: { p50: 500, p95: 700, p99: 900 },
+  });
+
+  let rendered = render();
+  const cleanupRefresh = rendered.effects[0]();
+  let cleanupLatency = rendered.effects[1]();
+
+  calls.fetchAgentProcessHealth[0].resolve({
+    agents: [{ pid: 101, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 12, last_check_time: 0 }],
+    last_scan_time: 0,
+  });
+  const metric7d = metric(111);
+  calls.fetchLatencyMetrics[0].resolve([metric7d]);
+  await settle();
+  await settle();
+
+  rendered = render();
+  const card7d = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.ok(card7d, 'sanity: agent card must render');
+  assert.deepEqual(card7d.props.latency, metric7d, 'sanity: 7d latency metrics populate the card');
+
+  const btn24h = collectElements(
+    rendered.element,
+    (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range24h'),
+  )[0];
+  assert.ok(btn24h, '24h latency preset button must exist');
+  btn24h.props.onClick();
+
+  rendered = render();
+  cleanupLatency();
+  cleanupLatency = rendered.effects[1]();
+  assert.equal(calls.fetchLatencyMetrics.length, 2, 'switching to 24h must re-fetch latency metrics');
+  const [startNs, endNs, , signal24h] = calls.fetchLatencyMetrics[1].args;
+  assert.equal(endNs - startNs, 24 * 3600 * 1_000_000_000, '24h switch must query a 24h window');
+  assert.ok(signal24h instanceof AbortSignal && !signal24h.aborted);
+
+  calls.fetchLatencyMetrics[1].reject(new Error('24h latency backend down'));
+  await settle();
+
+  rendered = render();
+  const cardFailed = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.equal(
+    cardFailed.props.latency,
+    undefined,
+    'failed 24h latency fetch must clear stale 7d metrics instead of leaving them under 24h',
+  );
+  const failedText = collectText(rendered.element);
+  assert.ok(failedText.includes('latency.error'), 'failed 24h fetch must display the latency error badge');
+  assert.ok(!failedText.includes('latency.loading'), 'failed 24h fetch must stop showing latency loading');
+
+  const btn30d = collectElements(
+    rendered.element,
+    (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range30d'),
+  )[0];
+  btn30d.props.onClick();
+  rendered = render();
+  cleanupLatency();
+  cleanupLatency = rendered.effects[1]();
+  const metric30d = metric(333);
+  calls.fetchLatencyMetrics[2].resolve([metric30d]);
+  await settle();
+
+  rendered = render();
+  const cardRecovered = collectElements(rendered.element, (n) => n.props?.agent?.pid === 101)[0];
+  assert.deepEqual(cardRecovered.props.latency, metric30d, 'subsequent successful range load restores metrics');
+  assert.ok(!collectText(rendered.element).includes('latency.error'));
+
+  cleanupLatency();
+  cleanupRefresh();
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`agent status latency: unmount aborts in-flight fetch and drops late ${outcome}`, async (t) => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs([
+      'fetchAgentProcessHealth',
+      'fetchLatencyMetrics',
+    ]);
+    const { AgentStatusSection } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': {
+        ...stubs,
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        fetchSecurityCases: async () => ({ data: { items: [] } }),
+      },
+      '../i18n': { useI18n: () => ({ t: (key) => key }), useLocaleTag: () => 'en-US', INTERRUPTION_TYPES: [] },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'credential' },
+      '../components/CacheDiagnosisPanel': componentStub('CacheDiagnosisPanel'),
+    }, driver, '\nexports.AgentStatusSection = AgentStatusSection;');
+
+    const previousInterval = global.setInterval;
+    const previousClear = global.clearInterval;
+    global.setInterval = () => 1;
+    global.clearInterval = () => {};
+    t.after(() => {
+      global.setInterval = previousInterval;
+      global.clearInterval = previousClear;
+    });
+
+    const props = { addToast() {} };
+    const render = () => driver.render(AgentStatusSection, props);
+    let rendered = render();
+    const cleanupRefresh = rendered.effects[0]();
+    let cleanupLatency = rendered.effects[1]();
+
+    calls.fetchAgentProcessHealth[0].resolve({
+      agents: [{ pid: 101, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 12, last_check_time: 0 }],
+      last_scan_time: 0,
+    });
+    calls.fetchLatencyMetrics[0].resolve([]);
+    await settle();
+    await settle();
+
+    rendered = render();
+    const btn24h = collectElements(
+      rendered.element,
+      (n) => n.type === 'button' && Array.isArray(n.children) && n.children.includes('latency.range24h'),
+    )[0];
+    btn24h.props.onClick();
+    rendered = render();
+    cleanupLatency();
+    cleanupLatency = rendered.effects[1]();
+
+    const signal = calls.fetchLatencyMetrics[1].args[3];
+    assert.ok(signal instanceof AbortSignal && !signal.aborted);
+
+    cleanupLatency();
+    cleanupRefresh();
+    assert.equal(signal.aborted, true, 'unmount must abort the in-flight latency request');
+
+    const beforeLate = JSON.stringify(render().element);
+    if (outcome === 'resolve') {
+      calls.fetchLatencyMetrics[1].resolve([{
+        agent_name: 'claude',
+        call_count: 1,
+        streaming_call_count: 1,
+        ttft_ms: { p50: 99, p95: 99, p99: 99 },
+        tps_tokens_per_second: null,
+        tpot_ms_per_token: null,
+        e2e_latency_ms: null,
+      }]);
+    } else {
+      calls.fetchLatencyMetrics[1].reject(new Error('late latency error'));
+    }
+    await settle();
+
+    assert.equal(
+      JSON.stringify(render().element),
+      beforeLate,
+      `late latency ${outcome} after unmount must not mutate component state`,
+    );
+  });
+}

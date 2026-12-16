@@ -3,15 +3,21 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
-import os
-import sys
-import requests
-from bs4 import BeautifulSoup
-import markdownify
 import json
+import os
+import re
+import stat
+import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, Iterator, Optional, Tuple
+from urllib.parse import urljoin
+
+import markdownify
+import requests
+from bs4 import BeautifulSoup
 
 BASE_URL = "https://help.aliyun.com"
 
@@ -41,16 +47,35 @@ def get_page_content(url):
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
         }
         response = requests.get(BASE_URL + url, headers=headers, timeout=30)
+        response.raise_for_status()
+        status_code = getattr(response, 'status_code', None)
+        if (
+            isinstance(status_code, int)
+            and not isinstance(status_code, bool)
+            and not (200 <= status_code < 300)
+        ):
+            raise requests.HTTPError(
+                f"Unexpected HTTP status {status_code} for {BASE_URL + url}",
+                response=response,
+            )
         response.encoding = 'utf-8'
-        return response.text
+        html = response.text
+        if not isinstance(html, str) or not html.strip():
+            print("  ❌ 获取失败: 响应内容为空")
+            return None
+        return html
     except Exception as e:
         print(f"  ❌ 获取失败: {e}")
         return None
 
 def extract_markdown(html, url):
     """使用 markdownify 提取并转换为 Markdown 格式"""
+    if not isinstance(html, str) or not html.strip():
+        print("  ❌ 页面内容为空")
+        return None
+
     soup = BeautifulSoup(html, 'html.parser')
-    
+
     # 提取标题
     title_tag = soup.find('h1')
     if not title_tag:
@@ -61,88 +86,285 @@ def extract_markdown(html, url):
         title = title.split(' - ')[0]
     if 'Alibaba Cloud Linux' in title:
         title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
-    
+
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
     last_mod = meta_modified.get('content', '') if meta_modified else ''
-    
+
     # 找到 markdown-body 容器
     markdown_body = soup.find('div', class_='markdown-body')
-    
+
     if not markdown_body:
-        print(f"  ⚠️ 未找到 markdown-body 容器")
+        print("  ⚠️ 未找到 markdown-body 容器")
         # 尝试其他容器
         for cls in ['doc-content', 'article-content', 'content']:
             markdown_body = soup.find('div', class_=cls)
             if markdown_body:
                 break
-    
-    content = ""
-    if markdown_body:
-        # 清理不需要的元素
-        for tag in markdown_body.find_all(['script', 'style', 'nav', 'footer', 'header']):
-            tag.decompose()
-        
-        # 使用 markdownify 转换
-        # heading_style='ATX' 使用 # 标题格式
-        # bullets='- 使用 - 作为无序列表
-        content = markdownify.markdownify(
-            str(markdown_body),
-            heading_style='ATX',
-            bullets='-',
-            strip=['script', 'style']
-        )
-        
-        # 后处理：优化格式
-        content = post_process_markdown(content)
-    
+
+    if not markdown_body:
+        print("  ❌ 未找到有效文档内容容器")
+        return None
+
+    # 清理不需要的元素
+    for tag in markdown_body.find_all(['script', 'style', 'nav', 'footer', 'header']):
+        tag.decompose()
+
+    # Cached Markdown no longer has the source page's URL context.
+    for element, attribute in (("a", "href"), ("img", "src")):
+        for tag in markdown_body.find_all(element):
+            target = tag.get(attribute)
+            if isinstance(target, str) and target:
+                try:
+                    tag[attribute] = urljoin(BASE_URL + url, target)
+                except ValueError:
+                    # Keep malformed source targets rather than aborting the page.
+                    continue
+
+    # 使用 markdownify 转换
+    # heading_style='ATX' 使用 # 标题格式
+    # bullets='- 使用 - 作为无序列表
+    content = markdownify.markdownify(
+        str(markdown_body),
+        heading_style="ATX",
+        bullets="-",
+        strip=["script", "style"],
+        # Alibaba Cloud guide tables often put column labels in ordinary td cells.
+        table_infer_header=True,
+    )
+
+    # 后处理：优化格式
+    content = post_process_markdown(content)
+    if not isinstance(content, str) or not content.strip():
+        print("  ❌ 提取的文档内容为空")
+        return None
+
     return {
-        'url': url,
-        'full_url': BASE_URL + url,
-        'title': title,
-        'last_modified': last_mod,
-        'content': content
+        "url": url,
+        "full_url": BASE_URL + url,
+        "title": title,
+        "last_modified": last_mod,
+        "content": content,
     }
 
-def post_process_markdown(content):
-    """Markdown 后处理：优化格式"""
-    import re
-    
-    # 1. 清理标题中的多余加粗标记：#### **标题** → #### 标题
-    content = re.sub(r'^(#{1,6}) \*{2}(.+?)\*{2}$', r'\1 \2', content, flags=re.MULTILINE)
-    
-    # 2. 清理标题中分散的加粗：#### **什么** **是** → #### 什么是
-    content = re.sub(r'^(#{1,6}) (\*{2}[^\*]+\*{2}\s*)+', r'\1 ', content, flags=re.MULTILINE)
-    # 更精确的处理
-    lines = content.split('\n')
-    processed_lines = []
-    for line in lines:
-        if re.match(r'^#{1,6} ', line):
-            # 提取标题级别
-            level = re.match(r'^#{1,6}', line).group()
-            # 提取标题内容，去掉所有 ** 标记
-            title_content = line[len(level):].strip()
-            title_content = re.sub(r'\*{2}', '', title_content)
-            title_content = re.sub(r'\s+', ' ', title_content).strip()
-            processed_lines.append(f"{level} {title_content}")
-        else:
-            processed_lines.append(line)
-    content = '\n'.join(processed_lines)
-    
+def _post_process_prose(segment, re_mod):
+    """Apply Markdown prose cleanup outside fenced code blocks."""
     # 3. 清理多余的空行（连续超过3个）
-    while '\n\n\n\n' in content:
-        content = content.replace('\n\n\n\n', '\n\n\n')
-    
+    while '\n\n\n\n' in segment:
+        segment = segment.replace('\n\n\n\n', '\n\n\n')
+
     # 4. 确保列表项之间没有多余空行
-    content = re.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', content)
-    
-    # 5. 修复链接中的空格
-    content = re.sub(r'\[([^\]]+)\s+\]', r'[\1]', content)
-    
-    return content
+    segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
+
+    # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
+    spans = iter(_inline_code_spans(segment))
+    span = next(spans, None)
+
+    def _clean_links(match):
+        nonlocal span
+        for position in (match.start(), match.start(2), match.end(2) - 1):
+            while span is not None and span[1] <= position:
+                span = next(spans, None)
+            if span is not None and span[0] <= position:
+                return match.group(0)
+        return f"[{match.group(1)}]("
+
+    segment = re_mod.sub(r'\[([^\]]*?[^\s\]])(\s+)\]\(', _clean_links, segment)
+    return segment
+
+
+def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
+    """Find same-line backtick pairs without treating escaped openers as code."""
+    runs = list(re.finditer(r'`+|\n', text))
+    next_run = {}
+    code_ends = {}
+    # Index matching runs once so unmatched openers do not rescan the line.
+    for run in reversed(runs):
+        if run.group() == '\n':
+            next_run.clear()
+            continue
+        length = run.end() - run.start()
+        if length in next_run:
+            code_ends[run.start()] = next_run[length]
+        next_run[length] = run.end()
+
+    cursor = 0
+    label_depth = 0
+    while cursor < len(text):
+        character = text[cursor]
+        if character == '\\':
+            cursor += 2
+            continue
+        if character == '`':
+            start = cursor
+            while cursor < len(text) and text[cursor] == '`':
+                cursor += 1
+            if start in code_ends:
+                # Backslashes inside code are literal, including before its closer.
+                cursor = code_ends[start]
+                yield start, cursor
+            continue
+        if character == '[':
+            label_depth += 1
+        elif character == ']' and label_depth:
+            label_depth -= 1
+            if text[cursor + 1:cursor + 2] == '(':
+                target_end = _link_target_end(text, cursor + 2)
+                if target_end is not None:
+                    cursor = target_end
+                    continue
+        cursor += 1
+
+
+def _link_target_end(text: str, start: int) -> Optional[int]:
+    """Skip a link destination and optional title, where backticks are literal."""
+    cursor = start
+    depth = 1
+    quote = ''
+    in_angle = False
+    while cursor < len(text) and text[cursor] != '\n':
+        character = text[cursor]
+        if character == '\\':
+            cursor += 2
+            continue
+        if quote:
+            if character == quote:
+                quote = ''
+        elif in_angle:
+            if character == '>':
+                in_angle = False
+        elif character in ('"', "'") and (
+            cursor == start or text[cursor - 1].isspace()
+        ):
+            quote = character
+        elif character == '<' and (cursor == start or text[cursor - 1].isspace()):
+            in_angle = True
+        elif character == '(':
+            depth += 1
+        elif character == ')':
+            depth -= 1
+            if depth == 0:
+                return cursor + 1
+        cursor += 1
+    return None
+
+
+def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
+    """Apply cleanup only to text outside inline code spans."""
+    parts = []
+    cursor = 0
+    for start, end in _inline_code_spans(text):
+        parts.append(transform(text[cursor:start]))
+        parts.append(text[start:end])
+        cursor = end
+    parts.append(transform(text[cursor:]))
+    return ''.join(parts)
+
+
+def _normalize_heading(title: str) -> str:
+    """Clean heading prose without rewriting matched inline code spans."""
+    return _transform_inline_prose(
+        title, lambda prose: re.sub(r'\s+', ' ', prose.replace('**', ''))
+    ).strip()
+
+
+def post_process_markdown(content):
+    """Markdown 后处理：优化格式（跳过围栏代码块内部）"""
+
+    lines = content.split('\n')
+    segments = []
+    prose_buf = []
+    fence_buf = []
+    in_fence = False
+    fence_char = ''
+    fence_len = 0
+
+    for line in lines:
+        stripped = line.lstrip()
+        fence_match = re.match(r'^(`{3,}|~{3,})', stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not in_fence:
+                # A backtick fence cannot have backticks in its info string.
+                if marker[0] == "`" and "`" in stripped[len(marker):]:
+                    prose_buf.append(line)
+                    continue
+                if prose_buf:
+                    segments.append((False, '\n'.join(prose_buf)))
+                    prose_buf = []
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_buf.append(line)
+                continue
+            if (
+                marker[0] == fence_char
+                and len(marker) >= fence_len
+                and not stripped[len(marker):].strip()
+            ):
+                fence_buf.append(line)
+                segments.append((True, '\n'.join(fence_buf)))
+                fence_buf = []
+                in_fence = False
+                fence_char = ''
+                fence_len = 0
+                continue
+        if in_fence:
+            fence_buf.append(line)
+            continue
+
+        # 1. 清理标题中的多余加粗标记（保留完整标题文本）
+        if re.match(r'^#{1,6} ', line):
+            level = re.match(r'^#{1,6}', line).group()
+            title_content = _normalize_heading(line[len(level):])
+            prose_buf.append(f"{level} {title_content}")
+        else:
+            prose_buf.append(line)
+
+    if prose_buf:
+        segments.append((False, '\n'.join(prose_buf)))
+    if fence_buf:
+        segments.append((True, '\n'.join(fence_buf)))
+
+    output = [
+        text if is_fenced else _post_process_prose(text, re)
+        for is_fenced, text in segments
+    ]
+    return '\n'.join(output)
+
+def _write_text_atomic(output_path, content):
+    """原子写入文本文件，避免中断时破坏已有缓存"""
+    output_path = Path(output_path)
+    try:
+        mode = stat.S_IMODE(output_path.stat().st_mode)
+    except OSError:
+        mode = 0o644
+
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{output_path.name}.",
+        suffix=".tmp",
+        dir=output_path.parent,
+    )
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(content)
+        try:
+            os.chmod(tmp_name, mode)
+        except OSError:
+            pass
+        os.replace(tmp_name, output_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 def save_markdown_file(data, output_path):
     """保存为 Markdown 文件"""
+    if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
+        raise ValueError("Markdown content is empty")
+
     crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
     # 构建文件内容
@@ -157,13 +379,13 @@ def save_markdown_file(data, output_path):
 {data['content']}
 """
     
-    with open(output_path, 'w', encoding='utf-8') as f:
-        f.write(file_content)
+    _write_text_atomic(output_path, file_content)
     
     return file_content
 
 def crawl_all_docs(reference_dir):
     """爬取所有文档"""
+    reference_dir = Path(reference_dir)
     print("=" * 60)
     print("ANOLISA 文档爬取 (Markdownify v2)")
     print(f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -188,10 +410,29 @@ def crawl_all_docs(reference_dir):
         
         # 提取 Markdown
         data = extract_markdown(html, url)
+        if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': '提取文档内容为空'
+            })
+            continue
         
         # 保存文件
         output_path = reference_dir / f"{filename}.md"
-        save_markdown_file(data, output_path)
+        try:
+            save_markdown_file(data, output_path)
+        except OSError as exc:
+            reason = f"Cannot save {output_path.name}: {exc.strerror or type(exc).__name__}"
+            print(reason, file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': reason,
+            })
+            continue
         
         print(f"  ✓ 已保存: {output_path}")
         print(f"  ✓ 内容长度: {len(data['content'])} 字符")
@@ -219,8 +460,7 @@ def crawl_all_docs(reference_dir):
     }
     
     summary_path = reference_dir / 'crawl_summary.json'
-    with open(summary_path, 'w', encoding='utf-8') as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
+    _write_text_atomic(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
     
     print("\n" + "=" * 60)
     print(f"爬取完成！成功: {success_count}/{len(DOC_URLS)}")
@@ -229,33 +469,65 @@ def crawl_all_docs(reference_dir):
     
     return summary
 
-def main():
+def _can_write_or_create_dir(path: Path) -> bool:
+    """Return True if path is a writable dir or can be created under a writable ancestor."""
+    candidate = path
+    while True:
+        try:
+            is_link = candidate.is_symlink()
+            exists = candidate.exists()
+        except OSError:
+            return False
+        if is_link and not exists:
+            return False
+        if exists:
+            try:
+                return candidate.is_dir() and os.access(candidate, os.W_OK)
+            except OSError:
+                return False
+        parent = candidate.parent
+        if parent == candidate:
+            return False
+        candidate = parent
+
+
+def _resolve_default_output_dir(
+    cache_dir: Optional[Path] = None,
+    static_dir: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+) -> Path:
+    """Select the default output directory, preferring a writable/creatable user cache."""
+    if cache_dir is None:
+        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+    if static_dir is None:
+        static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
+    if script_dir is None:
+        script_dir = Path(__file__).parent
+
+    # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
+    if _can_write_or_create_dir(cache_dir):
+        return cache_dir
+    if static_dir.is_dir() and os.access(static_dir, os.W_OK):
+        # 缓存目录不可写，尝试静态目录（开发环境）
+        return static_dir
+    # 使用相对路径（开发环境）
+    return script_dir.parent / 'reference'
+
+
+def main(argv=None):
     """主函数"""
     import argparse
     
     parser = argparse.ArgumentParser(description='ANOLISA 文档爬取脚本')
     parser.add_argument('--output-dir', type=str, help='指定输出目录（默认使用用户缓存目录）')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     
     # 确定输出目录
     if args.output_dir:
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:
-        # 默认使用用户缓存目录
-        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
-        static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
-        
-        # 优先使用用户缓存目录（用户权限可写）
-        if cache_dir.exists() or os.access(cache_dir.parent, os.W_OK):
-            reference_dir = cache_dir
-        elif static_dir.exists() and os.access(static_dir, os.W_OK):
-            # 缓存目录不可写，尝试静态目录（开发环境）
-            reference_dir = static_dir
-        else:
-            # 使用相对路径（开发环境）
-            script_dir = Path(__file__).parent
-            reference_dir = script_dir.parent / 'reference'
+        reference_dir = _resolve_default_output_dir()
     
     # 确保 reference 目录存在
     reference_dir.mkdir(parents=True, exist_ok=True)
@@ -263,7 +535,18 @@ def main():
     print(f"输出目录: {reference_dir}")
     
     # 爬取文档
-    crawl_all_docs(reference_dir)
+    summary = crawl_all_docs(reference_dir)
+    if summary['failed_count'] > 0:
+        print(
+            f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 if __name__ == '__main__':
-    main()
+    # A redirected GBK stream cannot encode the progress icons. Escaping
+    # those characters keeps the pipe readable by check_docs.py.
+    if getattr(sys.stdout, "errors", None) == "strict" and hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    sys.exit(main())

@@ -46,6 +46,8 @@ async def exchange(
     ]
     if hook is not None:
         args += ["--event", hook["event"], "--step", hook["step"], "--on-error", hook["on_error"]]
+        if hook.get("close_event"):
+            args += ["--close-event", "true"]
     process = await asyncio.create_subprocess_exec(
         *args,
         stdin=asyncio.subprocess.PIPE,
@@ -134,6 +136,7 @@ class Scope:
         self.environment: dict[str, str] = {}
         self.invocation_limit = 0
         self.reservation: str | None = None
+        self.submission_sequence = None
 
     def check(self, *, cleanup: bool = False) -> None:
         if self.pid != os.getpid() or self.closed or self.handle is None:
@@ -217,15 +220,13 @@ class Scope:
         """Enable callbacks only after the native owner has installed its routes."""
         self.check()
         try:
-            code, _ = await command(self.config, "acknowledge", self.handle, 6)
+            code, output = await command(self.config, "activate", self.handle, 6)
             if code:
                 raise RuntimeError("AW task handoff acknowledgement failed")
             self.check()
-            code, output = await command(self.config, "enable", self.handle, 6)
-            if code:
-                raise RuntimeError("AW invocation protocol admission failed")
-            self.invocation_limit = json.loads(output)["invocations_per_binding"]
-            await self.watch()
+            activation = json.loads(output)
+            self.invocation_limit = activation["invocations"]["invocations_per_binding"]
+            await self.watch(activation["watch"])
         except BaseException:
             # ACK may already have committed; release despite request cancellation.
             with anyio.CancelScope(shield=True):
@@ -239,13 +240,9 @@ class Scope:
             if self.on_failure is not None:
                 self.on_failure(error)
 
-    async def watch(self) -> None:
+    async def watch(self, watch: dict[str, Any]) -> None:
         """Monitor the existing task identity while idle as well as at dispatch."""
         self.check()
-        code, output = await command(self.config, "watch", self.handle, 6)
-        if code:
-            raise RuntimeError("AW scope watch admission failed")
-        watch = json.loads(output)
         if (not isinstance(watch, dict) or not isinstance(watch.get("policy_revision"), str)
                 or re.fullmatch(r"[a-f0-9]{64}", watch["policy_revision"]) is None
                 or watch.get("interval_ms") != 2000):
@@ -289,6 +286,19 @@ class Scope:
             if not self.closed:
                 self.invalidate(error)
             raise
+
+    async def next_submission(self) -> str:
+        """Opt in once, then issue a turn immediately before its checked dispatch."""
+        self.check()
+        if self.submission_sequence is None:
+            code, _ = await command(self.config, "enable-input", self.handle, 6)
+            if code:
+                raise RuntimeError("AW submission protocol admission failed")
+            self.submission_sequence = 0
+        if self.submission_sequence >= (1 << 64) - 1:
+            raise RuntimeError("AW submission sequence exhausted")
+        self.submission_sequence += 1
+        return str(self.submission_sequence)
 
     async def invoke(self, hook: dict[str, Any], payload: dict[str, Any]) -> tuple[int, bytes]:
         code, stdout, stderr = await self.invoke_native(hook, payload)

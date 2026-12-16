@@ -73,8 +73,7 @@ struct WatcherInner {
     reload_controller: Arc<ActivationReloadController>,
     protocol_event_writer: Arc<dyn ProtocolEventWriter>,
     interval: Duration,
-    /// Per-skill freshness baselines. Updated after each successful
-    /// reload so only genuine freshness advances trigger re-reads.
+    /// Pre-reload freshness snapshots, including the physical owner path.
     baselines: Mutex<HashMap<String, ActivationFreshness>>,
     /// Explicitly registered skill names (from startup bootstrap or
     /// `register_skill`). Merged with resolver keys on each tick.
@@ -247,22 +246,25 @@ impl WatcherInner {
             return Vec::new();
         }
 
-        let source_root = self.reload_controller.source_root();
         let mut outcomes = Vec::new();
 
         for name in &skills {
-            let skill_dir = source_root.join(name);
+            let skill_dir = self.reload_controller.skill_dir(name);
             let current = ActivationFreshness::snapshot(&skill_dir);
             let needs_reload = {
                 let baselines = self.baselines.lock();
                 match baselines.get(name) {
                     None => true,
-                    Some(baseline) => baseline.has_advanced(&current),
+                    Some(baseline) => {
+                        baseline.skill_dir() != skill_dir || baseline.has_advanced(&current)
+                    }
                 }
             };
 
             if needs_reload {
-                let outcome = self.reload_controller.reload_skill_once(name);
+                let outcome = self
+                    .reload_controller
+                    .reload_skill_once_in_dir(name, &skill_dir);
                 debug!(
                     skill = %name,
                     outcome = outcome.as_protocol_label(),
@@ -277,9 +279,10 @@ impl WatcherInner {
                 );
                 self.protocol_event_writer.emit(&reload_event);
 
-                self.baselines
-                    .lock()
-                    .insert(name.clone(), ActivationFreshness::snapshot(&skill_dir));
+                // Keep the pre-reload sample so a concurrent write is visible on the next tick.
+                if self.reload_controller.skill_dir(name) == skill_dir {
+                    self.baselines.lock().insert(name.clone(), current);
+                }
                 outcomes.push((name.clone(), outcome));
             }
         }
@@ -365,6 +368,77 @@ mod tests {
         let writer = Arc::new(InMemoryProtocolEventWriter::new());
         let watcher = ActivationWatcher::new(reload_ctrl, writer.clone(), interval);
         (watcher, resolver, writer)
+    }
+
+    #[test]
+    fn watcher_reloads_activation_written_after_the_previous_reload_read() {
+        struct WriteOnFirstReload(Mutex<Option<PathBuf>>);
+
+        impl ProtocolEventWriter for WriteOnFirstReload {
+            fn emit(&self, _event: &ProtocolEvent) {
+                let Some(path) = self.0.lock().take() else {
+                    return;
+                };
+                // The callback runs after reload has read activation and before
+                // the tick updates its baseline. Complete the concurrent write here.
+                std::thread::spawn(move || {
+                    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+                    std::fs::write(
+                        &path,
+                        r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000002.snapshot"}"#,
+                    )
+                    .unwrap();
+                    std::fs::File::options()
+                        .write(true)
+                        .open(path)
+                        .unwrap()
+                        .set_modified(before + Duration::from_secs(2))
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for version in ["v000001", "v000002"] {
+            setup_skill_with_snapshot(dir.path(), "alpha", version);
+        }
+        setup_skill_with_activation(
+            dir.path(),
+            "alpha",
+            r#"{"schemaVersion": 1, "target": ".skill-meta/versions/v000001.snapshot"}"#,
+        );
+        let resolver = Arc::new(ActiveSkillResolver::new(dir.path()));
+        let reload = Arc::new(ActivationReloadController::new(
+            dir.path(),
+            resolver.clone(),
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        ));
+        let writer = Arc::new(WriteOnFirstReload(Mutex::new(Some(
+            dir.path().join("alpha/.skill-meta/activation.json"),
+        ))));
+        let watcher = ActivationWatcher::with_defaults(reload, writer);
+        watcher.register_skill("alpha");
+
+        assert_eq!(watcher.tick_for_testing().len(), 1);
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { version, .. }) if version == "v000001.snapshot"
+        ));
+
+        let next = watcher.tick_for_testing();
+        assert_eq!(
+            next.len(),
+            1,
+            "the next tick must reload the concurrent write"
+        );
+        assert!(matches!(
+            resolver.get("alpha"),
+            Some(ActiveTarget::Snapshot { version, .. }) if version == "v000002.snapshot"
+        ));
+        assert!(watcher.tick_for_testing().is_empty());
     }
 
     // ─────────────────────────────────────────────────────────────────

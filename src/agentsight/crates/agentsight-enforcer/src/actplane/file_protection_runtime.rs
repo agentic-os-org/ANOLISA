@@ -22,6 +22,7 @@ use crate::BackendError;
 const TARGET_DELETE: u32 = 1;
 const TARGET_TREE: u32 = 2;
 const TARGET_ORDINARY_WRITE: u32 = 4;
+const TARGET_READ: u32 = 8;
 const DELETE_GUARD_FLAGS: u32 = INODE_GUARD_UNLINK | INODE_GUARD_RENAME;
 
 /// Validated policy and held static topology, before any runtime mutation.
@@ -244,6 +245,7 @@ fn lower(
     let mut tree_mask = 0;
     let mut delete_mask = 0;
     let mut ordinary_write_mask = 0;
+    let mut read_mask = 0;
 
     for (index, target) in prepared.policy.targets.iter().enumerate() {
         let target_id =
@@ -257,11 +259,17 @@ fn lower(
         }
         if target.kind == FileProtectionTargetKind::DirectoryTree {
             tree_mask |= bit;
+            // Exact-file reads stay on inode guards; only trees need the
+            // per-access classification that this mask enables.
+            if target.read {
+                read_mask |= bit;
+            }
         }
         targets.push(FileProtectionTargetValue {
             flags: (u32::from(target.delete) * TARGET_DELETE)
                 | (u32::from(target.kind == FileProtectionTargetKind::DirectoryTree) * TARGET_TREE)
-                | (u32::from(target.ordinary_write) * TARGET_ORDINARY_WRITE),
+                | (u32::from(target.ordinary_write) * TARGET_ORDINARY_WRITE)
+                | (u32::from(target.read) * TARGET_READ),
             target_id,
             guard: TreeGuard {
                 flags: DELETE_GUARD_FLAGS,
@@ -308,7 +316,7 @@ fn lower(
         .policy
         .targets
         .iter()
-        .position(|target| target.delete || target.ordinary_write)
+        .position(|target| target.delete || target.ordinary_write || target.read)
         .map(|index| index as u32 + 1)
         .ok_or_else(|| compile("structured policy has no protected target"))?;
     Ok(LoweredPolicy {
@@ -322,6 +330,7 @@ fn lower(
             tree_mask,
             delete_mask,
             ordinary_write_mask,
+            read_mask,
             protection_set_id: stable_hash64(binding_id.as_bytes()),
             guard: TreeGuard {
                 flags: DELETE_GUARD_FLAGS,

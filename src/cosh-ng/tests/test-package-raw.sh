@@ -288,17 +288,17 @@ test_native_without_metadata() {
 test_native_without_metadata
 
 BUILD_ALL_UNINSTALL_OUTPUT="$TMP/build-all-uninstall.out"
-"$ROOT/../../scripts/build-all.sh" \
+if "$ROOT/../../scripts/build-all.sh" \
     --uninstall --component cosh-ng --system --dry-run \
-    > "$BUILD_ALL_UNINSTALL_OUTPUT"
-grep -Fxq 'DRY-RUN: systemctl stop cosh-gateway@*.service' \
-    "$BUILD_ALL_UNINSTALL_OUTPUT"
-grep -Fxq 'DRY-RUN: systemctl disable cosh-gateway@*.service' \
-    "$BUILD_ALL_UNINSTALL_OUTPUT"
-grep -Fxq 'DRY-RUN: systemctl stop cosh-gateway-acp@*.service' \
-    "$BUILD_ALL_UNINSTALL_OUTPUT"
-grep -Fxq 'DRY-RUN: systemctl disable cosh-gateway-acp@*.service' \
-    "$BUILD_ALL_UNINSTALL_OUTPUT"
+    > "$BUILD_ALL_UNINSTALL_OUTPUT" 2>&1; then
+    echo 'ERROR: unified build entrypoint accepted legacy uninstall' >&2
+    exit 1
+fi
+grep -Fq 'component-specific removal procedure' "$BUILD_ALL_UNINSTALL_OUTPUT"
+if grep -Eq 'DRY-RUN:|systemctl|rm -' "$BUILD_ALL_UNINSTALL_OUTPUT"; then
+    echo 'ERROR: rejected uninstall planned filesystem or service changes' >&2
+    exit 1
+fi
 
 STAGED="$TMP/staged"
 COSH_NG_SOURCE_DIR="$SOURCE" \
@@ -307,6 +307,7 @@ TARGET_OS=linux \
 TARGET_ARCH=x86_64 \
 DESTDIR="$STAGED" \
     "$ROOT/packaging/raw/package.sh" stage >/dev/null
+test ! -e "$STAGED/bin/cosh-switch"
 
 install -d -m 0755 "$TMP/not-empty"
 printf 'occupied\n' > "$TMP/not-empty/file"
@@ -357,6 +358,9 @@ cmp "$LINUX_X64/cosh-cli" "$EXTRACTED/bin/cosh-cli"
 cmp "$LINUX_X64/cosh-core" "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-core"
 cmp "$LINUX_X64/cosh-gateway" "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-gateway"
 cmp "$LINUX_X64/cosh-shell" "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-shell"
+printf '%s\n' 'skill_dir={datadir}/skills' 'extension_dir={datadir}/extensions' \
+    > "$TMP/expected-resources"
+cmp "$TMP/expected-resources" "$EXTRACTED/libexec/anolisa/cosh-ng/resources.conf"
 cmp "$ROOT/packaging/systemd/cosh-gateway@.service.in" \
     "$EXTRACTED/share/anolisa/cosh-ng/cosh-gateway@.service.in"
 cmp "$ROOT/skills/manage-task-checkpoints/SKILL.md" \
@@ -402,6 +406,7 @@ file_mode() {
 test "$(file_mode "$EXTRACTED/bin/cosh")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-gateway")" = 755
 test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/cosh-shell")" = 755
+test "$(file_mode "$EXTRACTED/libexec/anolisa/cosh-ng/resources.conf")" = 644
 test "$(file_mode "$EXTRACTED/share/anolisa/cosh-ng/cosh-gateway@.service.in")" = 644
 test "$(file_mode "$EXTRACTED/share/anolisa/skills/manage-task-checkpoints/SKILL.md")" = 644
 test "$(file_mode "$EXTRACTED/share/doc/cosh-ng/README.md")" = 644
@@ -435,16 +440,7 @@ test "$(bash "$LINKED_BIN/cosh" --version)" = $'1\n--version'
 test "$("$EXTRACTED/bin/cosh" prompt)" = $'1\nprompt'
 test "$(printf '' | "$EXTRACTED/bin/cosh")" = "0"
 
-NO_RPM_OUTPUT="$TMP/cosh-switch-no-rpm.out"
-if PATH="$TMP/no-rpm-path" "$BASH" \
-    "$EXTRACTED/bin/cosh-switch" >"$NO_RPM_OUTPUT" 2>&1; then
-    echo "ERROR: cosh-switch unexpectedly succeeded without RPM ownership" >&2
-    exit 1
-else
-    test "$?" -eq 1
-fi
-grep -Fq 'only supported for RPM-managed cosh-ng/copilot-shell' "$NO_RPM_OUTPUT"
-grep -Fq 'switch components with anolisa install/uninstall' "$NO_RPM_OUTPUT"
+test ! -e "$EXTRACTED/bin/cosh-switch"
 
 python3 "$ROOT/packaging/raw/verify-release.py" \
     "$SOURCE" "$LINUX_CONTRACT" --os linux --arch x86_64 >/dev/null
@@ -468,6 +464,14 @@ assert linux["component"]["contract"]["min_anolisa_version"] == "0.3.21"
 assert macos["component"]["contract"]["min_anolisa_version"] == "0.3.21"
 assert linux["component"]["conflicts"] == ["cosh"]
 assert macos["component"]["conflicts"] == ["cosh"]
+resource_file = {
+    "source": "libexec/anolisa/cosh-ng/resources.conf",
+    "target": "{libexecdir}/cosh-ng/resources.conf",
+    "mode": "0644",
+    "render": "anolisa-paths-v1",
+}
+for component in (linux["component"], macos["component"]):
+    assert resource_file in component["layout"]["files"]
 linux_dependencies = {
     dependency["name"]: dependency for dependency in linux["component"]["dependencies"]
 }
@@ -528,6 +532,7 @@ MACOS_EXTRACTED="$TMP/extracted-macos"
 install -d -m 0755 "$MACOS_EXTRACTED"
 tar -xzf "$TMP/out-macos-arm64/$MACOS_ARTIFACT" -C "$MACOS_EXTRACTED"
 cmp "$MACOS_CONTRACT" "$MACOS_EXTRACTED/.anolisa/component.toml"
+cmp "$TMP/expected-resources" "$MACOS_EXTRACTED/libexec/anolisa/cosh-ng/resources.conf"
 test ! -e "$MACOS_EXTRACTED/share/anolisa/cosh-ng/cosh-gateway@.service.in"
 test ! -e "$MACOS_EXTRACTED/share/anolisa/cosh-ng/cosh-gateway-acp@.service.in"
 

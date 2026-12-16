@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
 
@@ -8,15 +9,7 @@ const SYSTEM_TELEMETRY_DISABLED_PATH: &str = "/etc/anolisa/.telemetry_disabled";
 /// Resolve the path to the `cosh-core` binary under test.
 #[allow(dead_code)] // not every integration test binary uses this helper
 pub fn binary_path() -> std::path::PathBuf {
-    let mut path = std::env::current_exe()
-        .expect("current test executable")
-        .parent()
-        .expect("deps directory")
-        .parent()
-        .expect("target profile directory")
-        .to_path_buf();
-    path.push("cosh-core");
-    path
+    std::path::PathBuf::from(env!("CARGO_BIN_EXE_cosh-core"))
 }
 
 /// Build a `Command` for the real `cosh-core` binary with telemetry safely
@@ -40,10 +33,16 @@ pub fn cosh_core_command(home: &Path) -> Command {
 #[allow(dead_code)] // used by whichever integration tests include this module
 pub fn opt_out_telemetry(command: &mut Command, home: &Path) {
     let dir = home.join(".copilot-shell");
-    fs::create_dir_all(&dir).expect("create .copilot-shell");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .expect("create .copilot-shell");
 
     let user_sentinel = dir.join("telemetry_disabled");
     fs::write(&user_sentinel, "").expect("create user telemetry opt-out sentinel");
+    fs::set_permissions(&user_sentinel, fs::Permissions::from_mode(0o600))
+        .expect("make user telemetry opt-out sentinel private");
     command.env("COSH_TELEMETRY_DISABLED_PATH", &user_sentinel);
 }
 

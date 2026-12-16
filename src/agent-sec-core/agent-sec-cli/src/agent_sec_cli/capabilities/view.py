@@ -17,6 +17,8 @@ CANONICAL_CAPABILITIES = (
     "pii-check",
     "skill-ledger",
     "observability",
+    "sandbox",
+    "intent-drift",
 )
 
 AGENTS = ("qoder", "qwen", "codex", "cosh", "openclaw", "hermes")
@@ -359,6 +361,31 @@ AGENT_SPECS: dict[str, dict[str, CapabilitySpec]] = {
         include_prompt_mode=False,
     ),
 }
+AGENT_SPECS["cosh"]["intent-drift"] = CapabilitySpec(
+    ("UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop"),
+    (
+        EnvSpec(
+            "ASC_INTENT_DRIFT_MODE",
+            "-",
+            frozenset({"observe", "block"}),
+            value_kind="exact",
+        ),
+        EnvSpec("ASC_INTENT_DRIFT_AUDIT", False, bool_style="exact_one"),
+        EnvSpec("ASC_INTENT_DRIFT_INCLUDE_CONTENT", False, bool_style="exact_one"),
+    ),
+    default_mode="-",
+)
+AGENT_SPECS["cosh"]["sandbox"] = CapabilitySpec(
+    ("PreToolUse:run_shell_command|shell", "PostToolUse:run_shell_command|shell"),
+    (
+        EnvSpec("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", False, bool_style="fail_closed"),
+        EnvSpec(
+            "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE", "fixed", value_kind="literal"
+        ),
+        EnvSpec("AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS", "", value_kind="literal"),
+    ),
+    "dangerous",
+)
 AGENT_SPECS["cosh"]["skill-ledger"] = CapabilitySpec(
     _COSH_HOOKS["skill-ledger"],
     (
@@ -436,6 +463,8 @@ AGENT_SPECS["cosh"]["prompt-scan"] = CapabilitySpec(
 )
 
 STATIC_DEFAULT_TIMEOUTS = {
+    ("cosh", "intent-drift"): "5",
+    ("cosh", "sandbox"): "55",
     ("qwen", "skill-ledger"): "5",
     ("cosh", "code-scan"): "10",
     ("cosh", "prompt-scan"): "10",
@@ -556,8 +585,7 @@ def _safe_cli_value(value: str, limit: int = 80) -> str:
 
 def _agent_records(agent: str, env: Mapping[str, str]) -> list[CapabilityRecord]:
     records: list[CapabilityRecord] = []
-    for capability in CANONICAL_CAPABILITIES:
-        spec = AGENT_SPECS[agent][capability]
+    for capability, spec in AGENT_SPECS[agent].items():
         env_values, diagnostics, enabled = _resolve_env(spec.env, env)
         records.append(
             CapabilityRecord(
@@ -596,10 +624,12 @@ def _resolve_env(
             engine_default, known = _engine_l2_backends()
             default = engine_default or spec.default
             effective = _resolve_identifier(spec, raw, default, known, diagnostics)
-        elif raw is None:
+        elif spec.value_kind == "literal":
+            effective = raw if raw is not None else spec.default
+        elif raw is None or (spec.value_kind == "exact" and not raw):
             effective = spec.default
         else:
-            effective = raw.strip().lower()
+            effective = raw if spec.value_kind == "exact" else raw.strip().lower()
             effective = spec.aliases.get(effective, effective)
             if spec.valid_values is not None and effective not in spec.valid_values:
                 diagnostics.append(_fallback_diagnostic(spec))
@@ -612,10 +642,21 @@ def _resolve_env(
     return values, diagnostics, _enabled_from_values(values)
 
 
-def _resolve_bool(spec: EnvSpec, raw: str | None, diagnostics: list[str]) -> bool:
+def _resolve_bool(spec: EnvSpec, raw: str | None, diagnostics: list[str]) -> bool | str:
     if raw is None:
         return bool(spec.default)
+    if spec.bool_style == "exact_one":
+        if raw not in ("", "0", "1"):
+            diagnostics.append(_fallback_diagnostic(spec))
+        return raw == "1"
     normalized = raw.strip().lower()
+    if spec.bool_style == "fail_closed":
+        if normalized in ("1", "true"):
+            return True
+        if normalized in ("0", "false"):
+            return False
+        diagnostics.append(f"{spec.name} is invalid; shell execution is blocked")
+        return "invalid"
     if spec.bool_style == "strict":
         if normalized in _STRICT_TRUE_FALSE:
             return _STRICT_TRUE_FALSE[normalized]
@@ -700,6 +741,10 @@ def _format_number(value: float) -> str:
 
 
 def _enabled_from_values(env_values: dict[str, Any]) -> bool:
+    if "ASC_INTENT_DRIFT_MODE" in env_values:
+        return env_values["ASC_INTENT_DRIFT_MODE"]["effective"] != "-" or bool(
+            env_values["ASC_INTENT_DRIFT_AUDIT"]["effective"]
+        )
     hook_enabled = env_values.get("PII_CHECKER_HOOK_ENABLED")
     legacy_enabled = env_values.get("PII_CHECKER_ENABLED")
     if hook_enabled is not None and legacy_enabled is not None:
@@ -713,7 +758,13 @@ def _enabled_from_values(env_values: dict[str, Any]) -> bool:
 
 
 def _mode_from_env(env_values: dict[str, Any], default: str = "observe") -> str:
+    all_shell = env_values.get("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", {}).get("effective")
+    if all_shell == "invalid":
+        return "blocked"
+    if all_shell is True:
+        return "all-shell"
     for name in (
+        "ASC_INTENT_DRIFT_MODE",
         "CODE_SCANNER_MODE",
         "PROMPT_SCANNER_MODE",
         "PII_CHECKER_MODE",

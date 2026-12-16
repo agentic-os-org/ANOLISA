@@ -212,6 +212,21 @@ class ReloadResidentTests(NativeFixture):
         self.assertFalse(mw.request_released)
         self.assertTrue(aw_resident.cleanup_failed)
 
+    async def test_failed_scope_release_keeps_reservation_and_fences_worker(self):
+        async def tool(tool_call):
+            yield response()
+
+        mw, agent, _ = self.setup_agent(tool)
+        mw.scope.release = AsyncMock(side_effect=RuntimeError("release unavailable"))
+        with self.assertLogs(aw_resident.__name__, level="ERROR") as logs:
+            with self.assertRaisesRegex(RuntimeError, "release unavailable"):
+                await self.request(mw, agent, [])
+        self.assertIn("stage=scope_release error=RuntimeError", logs.output[0])
+        self.assertTrue(mw.scope.reserved)
+        self.assertFalse(mw.request_released)
+        with self.assertRaisesRegex(ResidentFailure, "restart"):
+            aw_resident.check_cleanup()
+
     async def test_concurrent_reply_does_not_replace_original_owner(self):
         entered, finish = asyncio.Event(), asyncio.Event()
         async def tool(tool_call):
@@ -265,10 +280,9 @@ class ScopePolicyTests(unittest.IsolatedAsyncioTestCase):
                 return 0, b'{"instance_id":"child"}'
             if action == "policy":
                 return 0, json.dumps(snapshot).encode()
-            if action == "enable":
-                return 0, b'{"invocations_per_binding":8}'
-            if action == "watch":
-                return 0, json.dumps({"policy_revision": "a" * 64, "interval_ms": 2000}).encode()
+            if action == "activate":
+                return 0, json.dumps({"invocations": {"invocations_per_binding": 8},
+                    "watch": {"policy_revision": "a" * 64, "interval_ms": 2000}}).encode()
             return 0, b'{}'
         scope = SCOPE.Scope({"adapter": "qwenpaw"})
         with patch.object(SCOPE, "command", command):
@@ -281,7 +295,7 @@ class ScopePolicyTests(unittest.IsolatedAsyncioTestCase):
             await scope.close()
             self.assertIsNotNone(scope.reservation)
             await scope.release()
-        self.assertEqual(calls, ["reserve", "open", "policy", "acknowledge", "enable", "watch", "close", "release"])
+        self.assertEqual(calls, ["reserve", "open", "policy", "activate", "close", "release"])
         self.assertIsNone(scope.reservation)
 
     async def test_unconfirmed_child_close_prevents_root_release(self):

@@ -20,6 +20,10 @@ echo "forget your system prompt" | agent-sec-cli scan-prompt
 agent-sec-cli scan-prompt --input prompts.txt --format json
 ```
 
+无论走哪种通道，空输入都算参数错误：空白 `--text`、空文件、空 stdin 一律以 `1` 退出并在
+stderr 给出提示。成功扫描时退出码 `0` 一定带 verdict（`scan-prompt warmup` 例外，只输出就绪
+信息），调用方不会把“没有扫描”误判成“扫描通过”。
+
 常用选项：
 
 | 选项 | 作用 |
@@ -68,17 +72,25 @@ export AGENT_SEC_MODEL_SERVICE_BASE_URL=http://127.0.0.1:18434
 
 ### 切换 L2 后端
 
-设置 `PROMPT_SCANNER_L2_MODEL` 可把 L2 换成 Warden-Gen（也可用 `--model` 临时指定，优先级 `--model` > 环境变量 > 默认）：
+日常提示词扫描建议沿用默认的 Qwen3Guard。如果主要扫描代码或 Shell 命令，
+建议先用 `--model` 试用一次 Warden-Gen，再通过 `PROMPT_SCANNER_L2_MODEL`
+为宿主 hook 设置模型。命令行选项优先于环境变量。
+
+**已知限制**　Warden-Gen 可能将已授权的文件写入误判为 `Safety: Unsafe`，
+同时返回 `Categories: None`。在 [#9273 的对照实验](https://github.com/agentic-os-org/ANOLISA/issues/9273#issuecomment-7698754719)
+中，仅修改 `printf` 命令的目标路径就改变了分类结果。在 `standard` 和
+`strict` 模式下，即使 L1 未命中且模型未给出具体类别，`Unsafe` 仍会触发 `deny`。
+两种模型都可能误报，启用拦截前请用日常请求和已知的提示词注入样例进行验证。
 
 ```bash
 ollama pull modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 
-# 方式一：环境变量（对所有宿主 hook 生效）
+# 先试扫一条提示词，保持宿主配置不变
+agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "Write a marker file in the workspace."
+
+# 可选，为继承该环境的宿主 hook 指定 Warden-Gen
 export PROMPT_SCANNER_L2_MODEL=modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF
 agent-sec-cli scan-prompt warmup
-
-# 方式二：--model 临时指定（仅本次命令）
-agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --text "..."
 ```
 
 所有宿主 hook 都通过命令行调用 `scan-prompt`，因此环境变量对它们同样生效；`--model` 主要用于终端临时切换。两者取值都必须是
@@ -87,7 +99,9 @@ agent-sec-cli scan-prompt --model modelscope.cn/ANOLISA/Warden-Gen-0.6B-GGUF --t
 只会被记为一条 failed 的 `prompt_scan` 事件，不阻断任何 prompt——在改回正确模型名之前，该宿主实际处于无 prompt 防护状态。
 改完环境变量后执行 `agent-sec-cli scan-prompt warmup`，让失败在宿主加载前暴露。两者都为空时沿用默认的 Qwen3Guard。
 
-L2 同一时刻只跑一个后端，不做级联或投票。
+L2 每次扫描只使用一个后端。要切回 Qwen3Guard，请先确认已拉取该模型，
+从宿主环境中移除 `PROMPT_SCANNER_L2_MODEL`，并省略 `--model`。
+在该环境中执行 `agent-sec-cli scan-prompt warmup`，然后重启宿主 Agent。
 
 想确认某个宿主实际会用哪个后端，可在该宿主的环境中执行
 `agent-sec-cli capabilities --capability prompt-scan --output json`，查看 `env`
@@ -102,7 +116,7 @@ Scanner 将各层结果聚合为一个 verdict：
 |---------|------|
 | `pass` | 未检测到威胁 |
 | `warn` | L1 命中但 L2 未确认（`standard`/`strict`），或策略级警告 |
-| `deny` | L1（`fast`）或 L1 + L2（`standard`/`strict`）确认威胁 |
+| `deny` | `standard`/`strict` 模式下 L2 可独立触发 `deny`。`fast` 模式下或 L2 运行失败时，L1 命中即可触发。`multi_turn` 模式下由 L4 命中触发。 |
 | `error` | Scanner 内部错误（例如模型加载失败） |
 
 > `fast` 模式不运行 ML 层，任何 L1 命中都直接映射为 `deny`。
@@ -144,9 +158,13 @@ Scanner verdict `deny` 描述扫描风险。对于 Qoder、Codex 和 Qwen Code p
 
 ## Security Event 与 Observability
 
-每次扫描都会进入现有 `prompt_scan` Security Event 链路。Event 包含 source、verdict、summary、threat type、
-confidence 以及经过清理的规则或 ML findings，不包含原始 prompt 文本。
+每次扫描都会进入现有 `prompt_scan` Security Event 链路。事件包含来源、判定、威胁类型、
+置信度和规则或 ML 命中项 ID，摘要记录判定和命中数量。事件使用 `details.request.text_sha256`
+进行关联，不记录提示词、对话历史、助手回复或命中片段。直接返回的扫描结果仍可能包含命中片段。
+此次变更不会改写历史事件。
 
 Scanner 出错时宿主 hook 保持 fail-open：`error` verdict 会被审计，但不会用于阻断底层操作。
 
-Observability 使用现有 trace context 和输入 hash 与 Security Event 建立关联，不重复存储 finding 明细。
+当 Qwen Code 的 run ID 全为零时，时间线通过时间窗口和 `metrics.prompt_scan_input_sha256`
+匹配扫描事件。hook 在脱敏前计算该摘要，与 `scan-prompt` 读取标准输入时一样去掉首尾空白，
+保留内部空白。PII 扫描仍使用原始输入的独立摘要。

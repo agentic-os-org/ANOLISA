@@ -99,6 +99,30 @@ fn cost_matches_the_public_computation_without_credentials() {
 }
 
 #[test]
+fn utf8_bom_file_matches_plain_input_for_offline_analysis() {
+    let text = fixture(false);
+    let plain = Input::new(&text);
+    // Windows PowerShell 5's UTF-8 file output includes this byte-order mark.
+    let marked = Input::new(&format!("\u{feff}{text}"));
+    for dim in ["perf", "cost"] {
+        let args = ["--dim", dim, "--stats-only"];
+        let expected = decode(plain.command().args(args).output().unwrap());
+        let actual = decode(marked.command().args(args).output().unwrap());
+        assert_eq!(actual, expected, "BOM changed {dim} analysis");
+    }
+}
+
+#[test]
+fn bom_reader_preserves_message_content_and_rejects_invalid_json() {
+    let mut document: Value = serde_json::from_str(&fixture(false)).unwrap();
+    document["steps"][0]["message"] = json!("保留\u{feff}内容");
+    let parsed = AtifTrajectory::from_json(&format!("\u{feff}{document}")).unwrap();
+    assert_eq!(parsed.steps[0].message.as_deref(), Some("保留\u{feff}内容"));
+    assert!(AtifTrajectory::from_json("\u{feff}{broken").is_err());
+    assert!(AtifTrajectory::from_json(&format!("\u{feff}\u{feff}{document}")).is_err());
+}
+
+#[test]
 fn empty_perf_is_valid() {
     check_stats("perf", true);
 }
@@ -342,8 +366,15 @@ fn check_orphan_statistics(dim: &str) {
     if dim == "perf" {
         assert_eq!(mixed_stats, human_stats);
     } else {
-        assert_eq!(mixed_stats["calls"], human_stats["calls"]);
-        assert_eq!(mixed_stats["headroom"], human_stats["headroom"]);
+        // The human reply is still the only boundary. Its preserved tool
+        // evidence is replayed into the existing next call, not a new call.
+        let mut expected_calls = human_stats["calls"].clone();
+        expected_calls[1]["tool_results"] = json!(4);
+        assert_eq!(mixed_stats["calls"], expected_calls);
+        let mut expected_headroom = human_stats["headroom"].clone();
+        assert_eq!(expected_headroom["total_input_tok"], 3);
+        expected_headroom["total_input_tok"] = json!(7);
+        assert_eq!(mixed_stats["headroom"], expected_headroom);
     }
     // A partial transcript containing only results still parses as an empty conversation.
     assert_eq!(batch_statistics(&[orphan], dim), {

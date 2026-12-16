@@ -23,16 +23,24 @@ HOOKS = (
 
 
 def sections(text):
+    # These spec-local macros are expanded into the binary RPM scriptlets.
+    definition = r"^%define (asc_\w+)\(\) %\{expand:\n(.*?)^\}\n\n"
+    macros = dict(re.findall(definition, text, re.MULTILINE | re.DOTALL))
+    text = re.sub(definition, "", text, flags=re.MULTILINE | re.DOTALL)
+    for name, body in macros.items():
+        text = text.replace("%{" + name + "}", body.rstrip().replace(r"\\n", r"\n"))
     result = {}
     current = None
     for line in text.splitlines():
         match = re.match(
-            r"^%(package|description|files|pre|post|posttrans|preun|postun|prep|build|install|changelog)(?:\s+(.*))?$",
+            r"^%(package|description|files|pre|post|posttrans|preun|postun|triggerprein|prep|build|install|changelog)(?:\s+(.*))?$",
             line,
         )
         if match:
             kind, suffix = match.groups()
             name = suffix.removeprefix("-n ") if suffix else "agent-sec-core"
+            if kind == "triggerprein":
+                name = "agent-sec-core"
             current = kind, name
             if current in result:
                 raise AssertionError(f"duplicate RPM section: {current}")
@@ -59,6 +67,13 @@ def patterns(text):
 
 
 class RpmSplitTests(unittest.TestCase):
+    def test_base_rpm_ships_skill_score_notices(self):
+        files = sections(SPEC.read_text())["files", "agent-sec-core"].splitlines()
+        for name in ("skill-score-NOTICE", "masb-LICENSE"):
+            path = f"v2/crates/asc-skill-score/assets/{name}"
+            self.assertIn(f"%license {path}", files)
+            self.assertTrue((ROOT / path).is_file())
+
     @unittest.skipUnless(shutil.which("rpmspec"), "rpmspec is required")
     def test_rpm_build_modes_select_matching_sources_and_commands(self):
         with tempfile.TemporaryDirectory(prefix="sec-rpm-spec-") as temporary:
@@ -76,7 +91,8 @@ class RpmSplitTests(unittest.TestCase):
             ]
             offline = subprocess.check_output(command + [str(spec)], text=True)
             online = subprocess.check_output(
-                command + ["--define", "_with_nightly_online 1", str(spec)], text=True
+                command + ["--define", "_with_nightly_online 1", str(spec)],
+                text=True,
             )
         self.assertRegex(
             offline, r"(?m)^Source1:\s+agent-sec-core-1\.1\.2-vendor\.tar\.gz$"
@@ -97,8 +113,11 @@ class RpmSplitTests(unittest.TestCase):
             real - {"agent-sec-core"},
         )
         header = text.split("%description", 1)[0]
-        self.assertNotIn("Requires:       agent-sec-plugins", header)
-        self.assertNotIn("Requires:       agent-sec-skills", header)
+        for package in ("agent-sec-plugins", "agent-sec-skills"):
+            self.assertIn(
+                f"Recommends:     {package} = %{{version}}-%{{release}}", header
+            )
+            self.assertNotIn(f"Requires:       {package}", header)
         self.assertIn("Requires:       bubblewrap", header)
         self.assertIn("%define anolis_release 1", header)
         self.assertIn("Provides:       agent-sec-cli = %{version}-%{release}", header)
@@ -124,11 +143,18 @@ class RpmSplitTests(unittest.TestCase):
         parsed = sections(SPEC.read_text())
         inventory = {
             "/usr/bin/agent-sec-cli": "agent-sec-core",
+            "/usr/lib/agent-sec-core/skill-score/prepare.sh": "agent-sec-core",
             "/usr/bin/agent-sec-daemon": "agent-sec-core",
             "/usr/bin/agent-sec-daemon-health": "agent-sec-core",
+            "/usr/bin/asc-sandbox-docker-guard": "agent-sec-core",
             "/usr/bin/linux-sandbox": "agent-sec-core",
             "/etc/agent-sec/skillsec.json": "agent-sec-core",
             "/usr/lib/systemd/system/agent-sec-core.service": "agent-sec-core",
+            "/usr/lib/systemd/system/agent-sec-gateway.service": "agent-sec-core",
+            "/usr/lib/systemd/system/agent-sec-core.service.d/gateway.conf": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/gateway/asc_gateway_addon.py": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/gateway/github.cedar": "agent-sec-core",
+            "/usr/share/anolisa/sec-core/gateway/install-mitmproxy.sh": "agent-sec-core",
             "/usr/share/anolisa/extensions/agent-sec-core/hooks/code_scanner_hook.py": "agent-sec-plugins",
             "/opt/agent-sec/openclaw-plugin/dist/index.js": "agent-sec-plugins",
             "/opt/agent-sec/hermes-plugin/src/plugin.yaml": "agent-sec-plugins",
@@ -169,7 +195,8 @@ class RpmSplitTests(unittest.TestCase):
         )
         self.assertIn("make build-all-v2-offline", parsed["build", "agent-sec-core"])
         self.assertIn(
-            "make install-all-for-rpmbuild-v2", parsed["install", "agent-sec-core"]
+            "make install-all-for-rpmbuild-v2",
+            parsed["install", "agent-sec-core"],
         )
 
     def test_adapter_managed_packages_cover_materialized_rpm_resources(self):
@@ -207,6 +234,7 @@ class RpmSplitTests(unittest.TestCase):
                 "v2/bin/agent-sec-cli",
                 "v2/bin/agent-sec-daemon",
                 "v2/bin/agent-sec-daemon-health",
+                "v2/bin/asc-sandbox-docker-guard",
                 "linux-sandbox",
                 "cosh-extension/cosh-extension.json",
                 "cosh-extension/hooks/fixture.py",
@@ -226,12 +254,25 @@ class RpmSplitTests(unittest.TestCase):
                 "qwen-code-extension/hooks/observability_hook.py",
                 "qwen-code-extension/hooks/skill_ledger_hook.py",
                 "qwen-code-extension/hooks/pii_checker_hook.py",
+                "gateway/asc_gateway_addon.py",
+                "gateway/asc_gateway_policy.py",
+                "gateway/mitmproxy.provenance",
+                "gateway/github.cedar",
+                "gateway/install-mitmproxy.sh",
             )
             for name in artifacts:
                 path = build / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture\n")
                 path.chmod(0o755)
+            shutil.copy2(
+                ROOT / "cosh-extension/hooks/sandbox_paths.py",
+                build / "cosh-extension/hooks/sandbox_paths.py",
+            )
+            for name in ("agent-sec-gateway.service.in", "gateway.conf"):
+                shutil.copy2(
+                    ROOT / "packaging/gateway" / name, build / "gateway" / name
+                )
             for adapter in contract["adapters"]:
                 for skill in adapter.get(adapter["framework"], {}).get("skills", []):
                     skill_name = Path(skill["source"]).name
@@ -335,7 +376,8 @@ class RpmSplitTests(unittest.TestCase):
                         actual = installed_owners(installed_path)
                         self.assertEqual(len(actual), 1, installed_path)
                         self.assertTrue(
-                            actual.issubset(rpm["managed_packages"]), installed_path
+                            actual.issubset(rpm["managed_packages"]),
+                            installed_path,
                         )
                         owners.update(actual)
                     self.assertEqual(owners, set(rpm["managed_packages"]))
@@ -354,7 +396,10 @@ class RpmSplitTests(unittest.TestCase):
             ):
                 command.extend(["--define", macro])
             result = subprocess.run(
-                command + [str(spec)], capture_output=True, text=True, check=True
+                command + [str(spec)],
+                capture_output=True,
+                text=True,
+                check=True,
             )
             self.assertEqual(
                 set(result.stdout.splitlines()),

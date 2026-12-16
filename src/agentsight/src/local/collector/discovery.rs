@@ -1,11 +1,14 @@
 //! Cross-platform local agent session file discovery
 //!
 //! Scans well-known directories on the local machine for agent session files
-//! (Claude Code, Qoder, QoderWork, Codex, Cursor and Gemini CLI), including
-//! Gemini's legacy JSON conversations.
+//! (Claude Code, Qoder, QoderWork, Codex, Cursor, Gemini CLI and Cline),
+//! including whole-document JSON conversations.
 //! Uses `dirs::home_dir()` for cross-platform `$HOME` resolution.
 
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 
@@ -16,6 +19,8 @@ enum Layout {
     PerProject,
     /// Sessions stored flat: <root>/<file>.jsonl
     Flat,
+    /// Cline API histories under tasks/<task-id>/.
+    ClineTasks,
 }
 
 /// Describes where a particular agent stores its session files
@@ -79,6 +84,14 @@ static SESSION_SOURCES: &[SessionSource] = &[
         layout: Layout::PerProject,
         scan_subdirs: &["chats"],
     },
+    SessionSource {
+        agent_id: "cline",
+        agent_name: "Cline",
+        icon: "",
+        dirs: agentsight_trajectory_collector::cline::TASKS_ROOTS,
+        layout: Layout::ClineTasks,
+        scan_subdirs: &[],
+    },
 ];
 
 /// A discovered local agent session file
@@ -141,6 +154,35 @@ fn scan_source(dir: &Path, source: &SessionSource, sessions: &mut Vec<LocalSessi
             }
         }
         Layout::Flat => scan_flat_dir(dir, source, "(default)", sessions),
+        Layout::ClineTasks => scan_cline_tasks(dir, source, sessions),
+    }
+}
+
+fn scan_cline_tasks(dir: &Path, source: &SessionSource, sessions: &mut Vec<LocalSession>) {
+    let projects = agentsight_trajectory_collector::cline::task_projects(dir);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let path = entry
+            .path()
+            .join(agentsight_trajectory_collector::cline::API_HISTORY_FILENAME);
+        if !path.is_file() {
+            continue;
+        }
+        let Some(task_id) = agentsight_trajectory_collector::cline::task_session_id(&path) else {
+            continue;
+        };
+        let project = projects
+            .get(&task_id)
+            .map(String::as_str)
+            .unwrap_or("(default)");
+        if let Some(session) = parse_session_file(&path, source, project) {
+            sessions.push(session);
+        }
     }
 }
 
@@ -212,12 +254,284 @@ fn scan_project_dir(
     }
 }
 
-/// Maximum file size to fully parse for the session listing (5 MB).
-/// Larger files are listed with basic metadata only (no message count).
-const MAX_PARSE_SIZE_BYTES: u64 = 5 * 1024 * 1024;
-
 /// Skip files larger than this entirely (50 MB) — too large to parse quickly.
 const MAX_FILE_SIZE_BYTES: u64 = 50 * 1024 * 1024;
+
+fn session_id_for_path(path: &Path, source: &SessionSource) -> String {
+    if source.agent_id == "cline"
+        && let Some(id) = agentsight_trajectory_collector::cline::task_session_id(path)
+    {
+        return id;
+    }
+    path.file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+struct LenientString(Option<String>);
+
+struct LenientStringVisitor;
+
+impl<'de> Visitor<'de> for LenientStringVisitor {
+    type Value = LenientString;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(LenientString(Some(value.to_owned())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(LenientString(Some(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientString(None))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LenientString(None))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(LenientString(None))
+    }
+}
+
+impl<'de> Deserialize<'de> for LenientString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientStringVisitor)
+    }
+}
+
+#[derive(Default)]
+struct PayloadProbe {
+    kind: Option<String>,
+    role: Option<String>,
+    session_id: Option<String>,
+    id: Option<String>,
+}
+
+fn visit_payload_map<'de, A>(mut map: A) -> Result<PayloadProbe, A::Error>
+where
+    A: MapAccess<'de>,
+{
+    let mut payload = PayloadProbe::default();
+    while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+        match key.as_ref() {
+            "type" => payload.kind = map.next_value::<LenientString>()?.0,
+            "role" => payload.role = map.next_value::<LenientString>()?.0,
+            "session_id" => payload.session_id = map.next_value::<LenientString>()?.0,
+            "id" => payload.id = map.next_value::<LenientString>()?.0,
+            _ => {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+    }
+    Ok(payload)
+}
+
+struct LenientPayload(Option<PayloadProbe>);
+
+struct LenientPayloadVisitor;
+
+impl<'de> Visitor<'de> for LenientPayloadVisitor {
+    type Value = LenientPayload;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_i128<E>(self, _: i128) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_u128<E>(self, _: u128) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_string<E>(self, _: String) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(LenientPayload(None))
+    }
+
+    fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        visit_payload_map(map).map(|payload| LenientPayload(Some(payload)))
+    }
+}
+
+impl<'de> Deserialize<'de> for LenientPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(LenientPayloadVisitor)
+    }
+}
+
+#[derive(Default)]
+struct RecordProbe {
+    kind: Option<String>,
+    session_id: Option<String>,
+    payload: Option<PayloadProbe>,
+}
+
+struct RecordProbeVisitor;
+
+impl<'de> Visitor<'de> for RecordProbeVisitor {
+    type Value = RecordProbe;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object record")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        let mut record = RecordProbe::default();
+        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+            match key.as_ref() {
+                "type" => record.kind = map.next_value::<LenientString>()?.0,
+                "sessionId" => record.session_id = map.next_value::<LenientString>()?.0,
+                "payload" => record.payload = map.next_value::<LenientPayload>()?.0,
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(record)
+    }
+}
+
+impl<'de> Deserialize<'de> for RecordProbe {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(RecordProbeVisitor)
+    }
+}
+
+impl RecordProbe {
+    fn is_codex_user_event(&self) -> bool {
+        self.kind.as_deref() == Some("event_msg")
+            && self.payload.as_ref().and_then(|p| p.kind.as_deref()) == Some("user_message")
+    }
+
+    fn message_role(&self, codex: bool, has_user_events: bool) -> Option<&str> {
+        match self.kind.as_deref() {
+            Some(role @ ("user" | "assistant")) => (!(codex && has_user_events)).then_some(role),
+            _ if !codex => None,
+            _ if self.is_codex_user_event() => Some("user"),
+            Some("response_item") => {
+                let payload = self.payload.as_ref()?;
+                if payload.kind.as_deref() != Some("message") {
+                    return None;
+                }
+                payload
+                    .role
+                    .as_deref()
+                    .filter(|&r| r == "assistant" || (r == "user" && !has_user_events))
+            }
+            _ => None,
+        }
+    }
+}
 
 /// Parse a JSONL session file to extract metadata for the session list.
 fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Option<LocalSession> {
@@ -237,11 +551,7 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
     // Skip very large files — just return basic metadata
     if metadata.len() > MAX_FILE_SIZE_BYTES {
         return Some(LocalSession {
-            session_id: path
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .unwrap_or("unknown")
-                .to_string(),
+            session_id: session_id_for_path(path, source),
             agent_id: source.agent_id.to_string(),
             agent_name: source.agent_name.to_string(),
             agent_icon: source.icon.to_string(),
@@ -265,26 +575,30 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())?;
 
-    if source.agent_id == "gemini-cli" {
-        // Corrections can remove or replace the first user input, or the
-        // entire conversation. Preview the same replayed state as details.
-        let trajectory = super::converter::convert_jsonl_content_to_atif(&content).ok()?;
+    if matches!(source.agent_id, "gemini-cli" | "cline") {
+        // Preview the same replayed state as details. Cline conversion needs
+        // the path to merge its sibling UI stream.
+        let trajectory = if source.agent_id == "cline" {
+            super::converter::convert_jsonl_to_atif(path).ok()?
+        } else {
+            super::converter::convert_jsonl_content_to_atif(&content).ok()?
+        };
         let first_message = trajectory
             .steps
             .iter()
             .filter(|step| step.source == agentsight_atif::StepSource::User)
             .map(|step| strip_system_context(&step.message))
             .find(|text| !is_injected_user_text(text))?;
-        return Some(LocalSession {
-            session_id: trajectory
+        let session_id = if source.agent_id == "cline" {
+            session_id_for_path(path, source)
+        } else {
+            trajectory
                 .session_id
                 .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| {
-                    path.file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                }),
+                .unwrap_or_else(|| session_id_for_path(path, source))
+        };
+        return Some(LocalSession {
+            session_id,
             agent_id: source.agent_id.to_string(),
             agent_name: source.agent_name.to_string(),
             agent_icon: source.icon.to_string(),
@@ -299,145 +613,73 @@ fn parse_session_file(path: &Path, source: &SessionSource, project: &str) -> Opt
 
     let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
 
-    let mut session_id = String::new();
-    let mut message_count = 0u32;
-    let mut first_message = String::new();
-    let mut has_human_text = false;
-
-    // Match the converter's era detection across the whole rollout: injected
-    // role=user context may precede the authoritative user_message event.
-    let has_codex_user_events = source.agent_id == "codex"
-        && content
-            .lines()
-            .filter(|line| line.contains("user_message"))
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .any(|event| {
-                event.get("type").and_then(|v| v.as_str()) == Some("event_msg")
-                    && event.pointer("/payload/type").and_then(|v| v.as_str())
-                        == Some("user_message")
-            });
-
-    // Fast pass: count user/assistant lines without full JSON parse.
-    // Only parse JSON for the first match to extract session_id and first_message.
-    let mut parsed_first_user = false;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        // Fast string check before expensive JSON parse
-        let is_user = trimmed.contains(r#""type":"user""#) || trimmed.contains(r#""type": "user""#);
-        let is_assistant =
-            trimmed.contains(r#""type":"assistant""#) || trimmed.contains(r#""type": "assistant""#);
-        // Gemini CLI records name the assistant side `gemini` instead of
-        // `assistant`.
-        let is_gemini =
-            trimmed.contains(r#""type":"gemini""#) || trimmed.contains(r#""type": "gemini""#);
-        // Codex rollouts are envelope records: the authoritative user input is
-        // an event_msg/user_message payload and the assistant text rides in
-        // response_item/message payloads with role "assistant".
-        let is_codex_user = trimmed.contains(r#""type":"user_message""#)
-            || trimmed.contains(r#""type": "user_message""#);
-        let is_codex_legacy_user = source.agent_id == "codex"
-            && !has_codex_user_events
-            && (trimmed.contains(r#""role":"user""#) || trimmed.contains(r#""role": "user""#));
-        let is_codex_assistant =
-            trimmed.contains(r#""role":"assistant""#) || trimmed.contains(r#""role": "assistant""#);
-
-        if !is_user
-            && !is_assistant
-            && !is_gemini
-            && !is_codex_user
-            && !is_codex_legacy_user
-            && !is_codex_assistant
-        {
-            // Still try to extract session_id from early lines: Qoder
-            // runtime-config records carry a top-level `sessionId`, Codex
-            // session_meta envelopes carry `payload.session_id` or legacy `id`.
-            if session_id.is_empty()
-                && (trimmed.contains("sessionId") || trimmed.contains("session_meta"))
-                && let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed)
-                && let Some(sid) = event.get("sessionId").and_then(|v| v.as_str()).or_else(|| {
-                    event
-                        .pointer("/payload/session_id")
-                        .or_else(|| {
-                            if source.agent_id == "codex"
-                                && event.get("type").and_then(|v| v.as_str())
-                                    == Some("session_meta")
-                            {
-                                event.pointer("/payload/id")
-                            } else {
-                                None
-                            }
-                        })
-                        .and_then(|v| v.as_str())
-                })
-            {
-                session_id = sid.to_string();
+    let codex = source.agent_id == "codex";
+    let records: Vec<(&str, RecordProbe)> = content
+        .lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            if !line.starts_with('{') {
+                return None;
             }
-            continue;
-        }
+            serde_json::from_str::<RecordProbe>(line)
+                .ok()
+                .map(|probe| (line, probe))
+        })
+        .collect();
+    // An authoritative user event can occur after a legacy role=user item.
+    let has_user_events = codex && records.iter().any(|(_, probe)| probe.is_codex_user_event());
 
+    let mut meta_session_id = None;
+    let mut message_session_id = None;
+    let mut message_count = 0;
+    let mut first_message = None;
+    for (line, probe) in &records {
+        if meta_session_id.is_none() {
+            meta_session_id = match probe.kind.as_deref() {
+                Some("runtime-config") => probe
+                    .session_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned),
+                Some("session_meta") if codex => probe
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| {
+                        payload
+                            .session_id
+                            .as_deref()
+                            .filter(|id| !id.is_empty())
+                            .or_else(|| payload.id.as_deref().filter(|id| !id.is_empty()))
+                    })
+                    .map(str::to_owned),
+                _ => None,
+            };
+        }
+        if message_session_id.is_none()
+            && matches!(probe.kind.as_deref(), Some("user" | "assistant"))
+        {
+            message_session_id = probe
+                .session_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+        }
+        let Some(role) = probe.message_role(codex, has_user_events) else {
+            continue;
+        };
         message_count += 1;
-
-        // Parse JSON only for the first user message to extract first_message
-        if (is_user || is_codex_user || is_codex_legacy_user)
-            && !parsed_first_user
-            && let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed)
+        if role == "user"
+            && first_message.is_none()
+            && let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
+            && let Some(text) = user_event_text(&event)
         {
-            if session_id.is_empty()
-                && let Some(sid) = event.get("sessionId").and_then(|v| v.as_str())
-            {
-                session_id = sid.to_string();
-            }
-            if let Some(text) = user_event_text(&event) {
-                if first_message.is_empty() {
-                    first_message = truncate(&text, 200);
-                }
-                has_human_text = true;
-            }
-            if has_human_text {
-                parsed_first_user = true;
-            }
+            first_message = Some(truncate(&text, 200));
         }
     }
-
-    // For large files where no user message was found via fast scan,
-    // try parsing first 50 lines fully as fallback
-    if !has_human_text && metadata.len() > MAX_PARSE_SIZE_BYTES {
-        for line in content.lines().take(50) {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(event) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if has_codex_user_events
-                    && event.get("type").and_then(|v| v.as_str()) == Some("response_item")
-                {
-                    continue;
-                }
-                if let Some(text) = user_event_text(&event) {
-                    if first_message.is_empty() {
-                        first_message = truncate(&text, 200);
-                    }
-                    has_human_text = true;
-                }
-            }
-        }
-    }
-
-    if !has_human_text {
-        return None;
-    }
-
-    if session_id.is_empty() {
-        session_id = path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-    }
+    let first_message = first_message?;
+    let session_id = meta_session_id
+        .or(message_session_id)
+        .unwrap_or_else(|| session_id_for_path(path, source));
 
     Some(LocalSession {
         session_id,
@@ -487,7 +729,7 @@ fn decode_project_dir(dir: &Path, _root: &Path) -> String {
     ];
 
     let mut last_match_idx: Option<usize> = None;
-    for (i, part) in parts.iter().enumerate() {
+    for (i, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
         if MARKERS.contains(&part.to_lowercase().as_str()) {
             last_match_idx = Some(i);
         }
@@ -500,7 +742,7 @@ fn decode_project_dir(dir: &Path, _root: &Path) -> String {
 }
 
 /// Extract the human-readable text of a user message event, with
-/// `<system-reminder>` blocks stripped.
+/// system-injected context stripped.
 ///
 /// Session schemas reaching the listing: Claude-style `user` events carry
 /// `message.content` (a string, or an array whose `text` blocks hold the
@@ -539,10 +781,8 @@ fn user_event_text(event: &serde_json::Value) -> Option<String> {
                 _ => None,
             }
         }
-        "response_item"
-            if event.pointer("/payload/type").and_then(|v| v.as_str()) == Some("message")
-                && event.pointer("/payload/role").and_then(|v| v.as_str()) == Some("user") =>
-        {
+        // The header probe already checked the role and envelope before loading the body.
+        "response_item" => {
             let content = event.pointer("/payload/content")?;
             let text = match content {
                 serde_json::Value::String(text) => text.clone(),
@@ -554,17 +794,13 @@ fn user_event_text(event: &serde_json::Value) -> Option<String> {
                 _ => return None,
             };
             let stripped = strip_system_context(&text);
-            (!stripped.is_empty()).then_some(stripped)
+            (!is_injected_user_text(&stripped)).then_some(stripped)
         }
-        "event_msg"
-            if event.pointer("/payload/type").and_then(|v| v.as_str()) == Some("user_message") =>
-        {
-            event
-                .pointer("/payload/message")
-                .and_then(|v| v.as_str())
-                .map(strip_system_context)
-                .filter(|s| !s.is_empty())
-        }
+        "event_msg" => event
+            .pointer("/payload/message")
+            .and_then(|v| v.as_str())
+            .map(strip_system_context)
+            .filter(|text| !is_injected_user_text(text)),
         _ => None,
     }
 }
@@ -583,48 +819,57 @@ fn is_injected_user_text(text: &str) -> bool {
     text.is_empty() || text.starts_with("<session_context>") || text.starts_with("<hook_context>")
 }
 
-/// Strip `<system-reminder>...</system-reminder>` blocks from text.
-///
-/// A reminder may open and close on the same line, and a line may carry text
-/// outside the tags; only the block itself is removed. Lines that hold
-/// nothing but reminder content are dropped whole, so a multi-line reminder
-/// leaves no blank gap behind.
-fn strip_system_context(text: &str) -> String {
-    const OPEN: &str = "<system-reminder>";
-    const CLOSE: &str = "</system-reminder>";
+// Keep in sync with the trajectory collector's SYSTEM_TAG_PAIRS contract.
+const SYSTEM_TAG_PAIRS: &[(&str, &str)] = &[
+    ("<system-reminder>", "</system-reminder>"),
+    ("<current_notes_content>", "</current_notes_content>"),
+    ("<command-message>", "</command-message>"),
+    ("<command-name>", "</command-name>"),
+    ("<command-args>", "</command-args>"),
+    ("<local-command-caveat>", "</local-command-caveat>"),
+    ("<local-command-stdout>", "</local-command-stdout>"),
+    ("<local-command-stderr>", "</local-command-stderr>"),
+];
 
-    let mut result = String::new();
-    let mut in_reminder = false;
+/// Strip injected context while dropping lines that contain nothing else.
+///
+/// Scans left-to-right by earliest opening tag so an unclosed mention of an
+/// earlier tag inside another closed block does not truncate the outer
+/// closing tag and following user text.
+fn strip_system_context(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut active_close: Option<&'static str> = None;
+
     for line in text.lines() {
         let mut rest = line;
         let mut kept = String::new();
-        let mut saw_reminder = in_reminder;
+        let mut saw_block = active_close.is_some();
+
         while !rest.is_empty() {
-            if in_reminder {
-                saw_reminder = true;
-                match rest.find(CLOSE) {
-                    Some(idx) => {
-                        in_reminder = false;
-                        rest = &rest[idx + CLOSE.len()..];
-                    }
-                    None => break,
+            if let Some(close) = active_close {
+                saw_block = true;
+                if let Some(idx) = rest.find(close) {
+                    active_close = None;
+                    rest = &rest[idx + close.len()..];
+                } else {
+                    break;
                 }
+            } else if let Some((idx, open, close)) = SYSTEM_TAG_PAIRS
+                .iter()
+                .filter_map(|&(open, close)| rest.find(open).map(|idx| (idx, open, close)))
+                .min_by_key(|&(idx, _, _)| idx)
+            {
+                kept.push_str(&rest[..idx]);
+                saw_block = true;
+                active_close = Some(close);
+                rest = &rest[idx + open.len()..];
             } else {
-                match rest.find(OPEN) {
-                    Some(idx) => {
-                        kept.push_str(&rest[..idx]);
-                        saw_reminder = true;
-                        in_reminder = true;
-                        rest = &rest[idx + OPEN.len()..];
-                    }
-                    None => {
-                        kept.push_str(rest);
-                        break;
-                    }
-                }
+                kept.push_str(rest);
+                break;
             }
         }
-        if saw_reminder && kept.is_empty() {
+
+        if saw_block && kept.is_empty() {
             continue;
         }
         if !result.is_empty() {
@@ -632,6 +877,7 @@ fn strip_system_context(text: &str) -> String {
         }
         result.push_str(&kept);
     }
+
     result.trim().to_string()
 }
 
@@ -683,6 +929,28 @@ mod tests {
     }
 
     #[test]
+    fn test_decode_project_dir_marker_named_project() {
+        let root = Path::new("/root/.qoder/projects");
+        assert_eq!(
+            decode_project_dir(Path::new("-Users-alice-projects-dev"), root),
+            "dev"
+        );
+        assert_eq!(
+            decode_project_dir(Path::new("-Users-alice-projects-my-dev"), root),
+            "my-dev"
+        );
+        assert_eq!(
+            decode_project_dir(Path::new("-Users-alice-work-projects"), root),
+            "projects"
+        );
+        assert_eq!(
+            decode_project_dir(Path::new("-Users-alice-src"), root),
+            "Users-alice-src"
+        );
+        assert_eq!(decode_project_dir(Path::new("-dev"), root), "dev");
+    }
+
+    #[test]
     fn test_strip_system_context_with_reminder() {
         let text = "hello\n<system-reminder>\nsecret\n</system-reminder>\nworld";
         assert_eq!(strip_system_context(text), "hello\nworld");
@@ -713,6 +981,74 @@ mod tests {
             strip_system_context("<system-reminder>note</system-reminder>after"),
             "after"
         );
+    }
+
+    #[test]
+    fn test_strip_system_context_all_injected_tag_pairs() {
+        let transcripts = [
+            "<system-reminder>injected</system-reminder>",
+            "<current_notes_content>injected</current_notes_content>",
+            "<command-message>injected</command-message>",
+            "<command-name>injected</command-name>",
+            "<command-args>injected</command-args>",
+            "<local-command-caveat>injected</local-command-caveat>",
+            "<local-command-stdout>injected</local-command-stdout>",
+            "<local-command-stderr>injected</local-command-stderr>",
+        ];
+        for transcript in transcripts {
+            assert_eq!(
+                strip_system_context(transcript),
+                "",
+                "{transcript} must not count as human text"
+            );
+        }
+    }
+
+    #[test]
+    fn test_strip_system_context_nested_unclosed_tag_preserves_following_user_text() {
+        let stdout = "<local-command-stdout>Hint: ignore <system-reminder> tags</local-command-stdout>\nExplain the output";
+        assert_eq!(strip_system_context(stdout), "Explain the output");
+
+        let multiline = "<local-command-stdout>\nHint: ignore <system-reminder> tags\n</local-command-stdout>\nExplain the output";
+        assert_eq!(strip_system_context(multiline), "Explain the output");
+
+        let notes = "<current_notes_content>Example <system-reminder> header</current_notes_content>\nRefactor trace.rs";
+        assert_eq!(strip_system_context(notes), "Refactor trace.rs");
+
+        let unclosed =
+            "keep\n<command-name>unclosed\n<system-reminder>closed</system-reminder>\nlater";
+        assert_eq!(strip_system_context(unclosed), "keep");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested-tag.jsonl");
+        let record = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-nested",
+            "message": {"role": "user", "content": stdout}
+        });
+        fs::write(&path, format!("{record}\n")).unwrap();
+        let session = parse_session_file(&path, &SESSION_SOURCES[0], "test")
+            .expect("following user text keeps session listed");
+        assert_eq!(session.first_message, "Explain the output");
+    }
+
+    #[test]
+    fn test_strip_system_context_and_truncate_utf8_boundaries() {
+        let mixed = "前缀🚀<local-command-stdout>中文提示 <system-reminder> 标记</local-command-stdout>后缀✨\n继续说明";
+        assert_eq!(strip_system_context(mixed), "前缀🚀后缀✨\n继续说明");
+
+        let unclosed_utf8 = "保留中文🎯<system-reminder>未闭合";
+        assert_eq!(strip_system_context(unclosed_utf8), "保留中文🎯");
+
+        let long_body = format!("{}{}", "路径/".repeat(27), "正文🎉".repeat(80));
+        let wrapped = format!(
+            "<local-command-stdout>提示 <system-reminder> 标记</local-command-stdout>\n{long_body}"
+        );
+        let stripped = strip_system_context(&wrapped);
+        assert_eq!(stripped, long_body);
+        let preview = truncate(&stripped, 200);
+        assert_eq!(preview.chars().count(), 200);
+        assert!(stripped.starts_with(&preview));
     }
 
     #[test]
@@ -891,6 +1227,37 @@ mod tests {
     }
 
     #[test]
+    fn parse_session_file_excludes_command_only_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("command-only.jsonl");
+        fs::write(
+            &path,
+            concat!(
+                "{\"type\":\"user\",\"sessionId\":\"sess-cmd\",\"message\":{\"role\":\"user\",\"content\":\"<command-message>clear</command-message><command-args></command-args>\"}}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Cleared.\"}]}}\n",
+            ),
+        )
+        .unwrap();
+
+        assert!(parse_session_file(&path, &SESSION_SOURCES[0], "test").is_none());
+    }
+
+    #[test]
+    fn parse_session_file_strips_command_transcripts_from_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed-command.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"user","sessionId":"sess-mix","message":{"role":"user","content":"<command-message>compact</command-message>please summarize<local-command-stdout>done</local-command-stdout>"}}"#,
+        )
+        .unwrap();
+
+        let session = parse_session_file(&path, &SESSION_SOURCES[0], "test")
+            .expect("genuine text keeps the session listed");
+        assert_eq!(session.first_message, "please summarize");
+    }
+
+    #[test]
     fn local_bom_scan_keeps_the_only_human_message() {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("-test-projects-demo");
@@ -1063,6 +1430,206 @@ mod tests {
     }
 
     #[test]
+    fn discovery_reads_json_headers_across_whitespace_and_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fallback.jsonl");
+        let claude = [
+            r#"{"type":"user","sessionId":"session","message":{"content":"question"}}"#,
+            r#"{"type":"assistant","message":{"content":"answer"}}"#,
+        ];
+        let codex = [
+            r#"{"type":"session_meta","payload":{"session_id":"session"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":"context"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"question"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"answer"}}"#,
+        ];
+        for (source, records) in [
+            (&SESSION_SOURCES[0], claude.as_slice()),
+            (codex_source(), codex.as_slice()),
+        ] {
+            for (case, separator, padding) in [
+                ("compact", ":", ""),
+                ("space-before-colon", " : ", ""),
+                ("tab-separated", "\t:\t", ""),
+                ("padded", "   :    ", "  "),
+                ("escaped", ":", ""),
+            ] {
+                let mut content = records
+                    .iter()
+                    .map(|record| format!("{padding}{}{padding}\n", record.replace(':', separator)))
+                    .collect::<String>();
+                if case == "escaped" {
+                    content = content
+                        .replace("type", r"t\u0079pe")
+                        .replace("user", r"us\u0065r")
+                        .replace("session", r"sess\u0069on");
+                }
+                fs::write(&path, content).unwrap();
+                let session = parse_session_file(&path, source, "test")
+                    .unwrap_or_else(|| panic!("missing {} session for {case}", source.agent_id));
+                let detail = crate::local::collector::converter::convert_jsonl_to_atif(&path)
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "detail conversion failed for {} {case}: {err}",
+                            source.agent_id
+                        )
+                    });
+                assert_eq!(session.session_id, "session", "{case}");
+                assert_eq!(detail.session_id.as_deref(), Some("session"), "{case}");
+                assert_eq!(session.first_message, "question", "{case}");
+                assert_eq!(session.message_count, 2, "{case}");
+                assert_eq!(detail.steps.len(), 2, "{case}");
+                assert_eq!(detail.steps[0].message, "question", "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_ignores_quoted_messages_and_nested_tool_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        let content = [
+            r#"{"type":"user","message":{"content":"question"}}"#,
+            r#"{"type":"system","text":"{\"type\":\"assistant\",\"role\":\"assistant\"}"}"#,
+            r#"{"type":"tool_result","result":{"type":"assistant","role":"assistant"}}"#,
+            r#"{"type":"response_item","payload":{"type":"function_call_output","role":"assistant","output":"done"}}"#,
+        ]
+        .join("\n");
+        fs::write(&path, &content).unwrap();
+        for source in [&SESSION_SOURCES[0], codex_source()] {
+            assert_eq!(
+                parse_session_file(&path, source, "test")
+                    .unwrap()
+                    .message_count,
+                1
+            );
+        }
+        let foreign = r#"{"type":"response_item","payload":{"type":"message","role":"assistant"}}"#;
+        fs::write(&path, format!("{content}\n{foreign}")).unwrap();
+        assert_eq!(
+            parse_session_file(&path, &SESSION_SOURCES[0], "test")
+                .unwrap()
+                .message_count,
+            1
+        );
+    }
+
+    #[test]
+    fn codex_messages_skip_injected_preview_text() {
+        let records = [
+            codex_meta(),
+            codex_response_user("<hook_context>injected</hook_context>"),
+            codex_response_user("legacy question"),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "message", "role": "assistant", "content": "answer"}
+            }),
+        ];
+        let session = codex_preview(&records).unwrap();
+        let content = records.iter().map(|e| format!("{e}\n")).collect::<String>();
+        let detail =
+            crate::local::collector::converter::convert_jsonl_content_to_atif(&content).unwrap();
+        assert_eq!(session.first_message, "legacy question");
+        assert_eq!(session.message_count, 3);
+        assert_eq!(detail.steps.len(), 3);
+        assert_eq!(detail.steps[1].message, "legacy question");
+        assert_eq!(detail.steps[2].message, "answer");
+        assert!(
+            codex_preview(&[
+                serde_json::json!({"role":"user","content":"unsupported top-level role"}),
+                serde_json::json!({"type":"message","role":"user","content":"unsupported"}),
+            ])
+            .is_none()
+        );
+        assert!(codex_preview(&[codex_user_event("<session_context>injected")]).is_none());
+    }
+
+    #[test]
+    fn discovery_tolerates_mistyped_optional_fields_and_duplicate_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_path = dir.path().join("mistyped.jsonl");
+        fs::write(
+            &claude_path,
+            concat!(
+                r#"{"type":"user","sessionId":123,"payload":"raw","message":{"content":"mistyped id"}}"#,
+                "\n",
+                r#"{"type":"assistant","payload":[],"message":{"content":"second"}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let mistyped = parse_session_file(&claude_path, &SESSION_SOURCES[0], "test").unwrap();
+        assert_eq!(mistyped.session_id, "mistyped");
+        assert_eq!(mistyped.first_message, "mistyped id");
+        assert_eq!(mistyped.message_count, 2);
+
+        let dup_path = dir.path().join("duplicate-keys.jsonl");
+        fs::write(
+            &dup_path,
+            r#"{"type":"user","sessionId":"old","sessionId":"new","message":{"content":"dup question"}}"#,
+        )
+        .unwrap();
+        let dup = parse_session_file(&dup_path, &SESSION_SOURCES[0], "test").unwrap();
+        assert_eq!(dup.session_id, "new");
+        assert_eq!(dup.first_message, "dup question");
+
+        let overwritten_non_str = dir.path().join("dup-non-string.jsonl");
+        fs::write(
+            &overwritten_non_str,
+            r#"{"type":"user","sessionId":"old","sessionId":123,"message":{"content":"overwritten"}}"#,
+        )
+        .unwrap();
+        let overwritten =
+            parse_session_file(&overwritten_non_str, &SESSION_SOURCES[0], "test").unwrap();
+        assert_eq!(overwritten.session_id, "dup-non-string");
+
+        let array_payload = [
+            codex_meta(),
+            serde_json::json!({"type":"event_msg","payload":["user_message", null, null, null]}),
+            codex_response_user("legacy ok"),
+        ];
+        let legacy = codex_preview(&array_payload).unwrap();
+        assert_eq!(legacy.session_id, "legacy-id");
+        assert_eq!(legacy.first_message, "legacy ok");
+        assert_eq!(legacy.message_count, 1);
+    }
+
+    #[test]
+    fn discovery_session_id_prefers_authoritative_metadata_over_tool_or_message_ids() {
+        let codex_records = [
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {"type": "function_call_output", "session_id": "foreign-tool-id", "output": "ok"}
+            }),
+            serde_json::json!({"type": "session_meta", "payload": {"session_id": "real-codex-id"}}),
+            serde_json::json!({"type": "user", "sessionId": "stray-user-id", "message": {"content": "stray"}}),
+            codex_user_event("real question"),
+        ];
+        let codex_session = codex_preview(&codex_records).unwrap();
+        assert_eq!(codex_session.session_id, "real-codex-id");
+        assert_eq!(codex_session.first_message, "real question");
+        assert_eq!(codex_session.message_count, 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let claude_path = dir.path().join("fallback.jsonl");
+        let content = concat!(
+            r#"{"type":"user","sessionId":"msg-fallback","message":{"content":"question"}}"#,
+            "\n",
+            r#"{"type":"runtime-config","sessionId":"cfg-authoritative"}"#,
+            "\n",
+        );
+        fs::write(&claude_path, content).unwrap();
+        let claude_session = parse_session_file(&claude_path, &SESSION_SOURCES[0], "test").unwrap();
+        let claude_detail =
+            crate::local::collector::converter::convert_jsonl_to_atif(&claude_path).unwrap();
+        assert_eq!(claude_session.session_id, "cfg-authoritative");
+        assert_eq!(
+            claude_detail.session_id.as_deref(),
+            Some("cfg-authoritative")
+        );
+    }
+
+    #[test]
     fn codex_compat_lists_legacy_response_users_with_metadata_identity() {
         let records = [codex_meta(), codex_response_user("legacy request")];
         let preview = codex_preview(&records).expect("supported legacy input must be listed");
@@ -1103,7 +1670,7 @@ mod tests {
 
     #[test]
     fn codex_compat_large_file_does_not_promote_injected_context() {
-        let context = "x".repeat(MAX_PARSE_SIZE_BYTES as usize + 1);
+        let context = "x".repeat(5 * 1024 * 1024 + 1);
         assert!(
             codex_preview(&[
                 codex_meta(),

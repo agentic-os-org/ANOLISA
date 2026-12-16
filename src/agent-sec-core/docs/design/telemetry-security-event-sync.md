@@ -111,7 +111,8 @@ L3 门控规则：
 
 `component.agent_name` 只接受 `AgentName` 枚举中的产品名称：`codex`、`cosh`、
 `hermes`、`openclaw`、`qoder`、`qwencode`。Telemetry 去除首尾空白后执行精确匹配；
-缺失或未知值统一输出空字符串。该字段不得用于用户名、邮箱、账号、实例 ID 或客户自定义
+Qwen Code hook 自报的 `qwen-code` 是已知别名，V1 与 V2 均归一化为 `qwencode`；缺失
+或未知值统一输出空字符串。该字段不得用于用户名、邮箱、账号、实例 ID 或客户自定义
 Agent 昵称。新增 Agent 产品必须先扩展枚举并补充测试，避免把调用方传入的任意标识写入
 Telemetry。
 

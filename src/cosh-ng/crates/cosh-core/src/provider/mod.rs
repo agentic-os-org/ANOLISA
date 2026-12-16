@@ -1,3 +1,6 @@
+mod failure;
+pub use failure::{DispatchState, ProviderFailure, ProviderFailureKind};
+
 pub mod mock;
 pub mod observe;
 pub mod openai_compat;
@@ -133,6 +136,7 @@ impl Message {
 }
 
 #[cfg(test)]
+library_tests! {
 mod message_tests {
     use super::{Message, ToolCallFunction, ToolCallInfo};
 
@@ -166,6 +170,7 @@ mod message_tests {
             .arguments
             .contains(secret));
     }
+}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +273,7 @@ pub(crate) fn clamp_output_cap_fields(body: &mut Value, max_tokens: u32) {
 
 #[derive(Debug, Clone)]
 pub enum GenerateEvent {
+    RequestAccepted,
     TextDelta(String),
     ToolCallStart {
         index: u32,
@@ -291,6 +297,7 @@ pub enum GenerateEvent {
     MessageEnd,
     Cancelled,
     Error(String),
+    ProviderFailure(ProviderFailure),
 }
 
 /// Highest tool-call index a provider may report within one message.
@@ -362,4 +369,19 @@ pub trait ContentGenerator: Send + Sync {
     ) -> Result<GenerateStream, String>;
 
     fn cancel(&self);
+
+    /// Context window guaranteed by this provider for the selected model.
+    fn model_context_window(&self, _model: &str) -> Option<u64> {
+        None
+    }
+
+    /// Login generation this provider's credential source is bound to, if any.
+    fn auth_generation(&self) -> Option<u64> {
+        None
+    }
+
+    /// Local history domain of this provider's OAuth login, if any.
+    fn auth_domain(&self) -> Option<&str> {
+        None
+    }
 }

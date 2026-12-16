@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.1.1");
+        assert_eq!(result.summary.scanner_version, "2.2.1");
         assert!(
             result
                 .findings
@@ -46,25 +46,115 @@ fn frozen_v1_builtin_responses_match() {
             assert_eq!(expected["findings"][0]["confidence"], 0.51);
             expected["findings"][0]["confidence"] = serde_json::json!(0.86);
         }
-        if case["text"]
-            .as_str()
-            .unwrap()
-            .ends_with("\nid=LTAI5tQnKxExampleToken12")
-        {
-            for (index, kind, old, new) in [
-                (3, "aliyun_access_key_secret", 0.59, 0.94),
-                (4, "aliyun_access_key_id", 0.69, 1.0),
-            ] {
-                assert_eq!(expected["findings"][index]["type"], kind);
-                assert_eq!(expected["findings"][index]["confidence"], old);
-                expected["findings"][index]["confidence"] = serde_json::json!(new);
-            }
-        }
+        upgrade_aliyun_expectation(case["text"].as_str().unwrap(), &mut expected);
+        upgrade_cjk_expectation(case["text"].as_str().unwrap(), &mut expected);
         // Engine provenance is intentionally versioned; all remaining fields match.
         for finding in expected["findings"].as_array_mut().unwrap() {
             finding["metadata"]["engine"] = serde_json::json!("regex_v2");
         }
         assert_eq!(actual, expected, "v1 fixture {index}: {:?}", case["text"]);
+    }
+}
+
+// 2.2.0 changes Alibaba attribution, keeping all remaining oracle fields.
+fn upgrade_aliyun_expectation(text: &str, expected: &mut Value) {
+    if text.ends_with("\nid=LTAI5tQnKxExampleToken12") {
+        let findings = expected["findings"].as_array_mut().unwrap();
+        assert_eq!(findings.len(), 5);
+        assert_eq!(findings[3]["type"], "aliyun_access_key_secret");
+        assert_eq!(findings[3]["confidence"], 0.59);
+        assert_eq!(findings[3]["evidence_redacted"], "abcd...[REDACTED]...3456");
+        assert_eq!(findings[4]["type"], "aliyun_access_key_id");
+        assert_eq!(findings[4]["confidence"], 0.69);
+        findings[3]["type"] = serde_json::json!("generic_secret_field");
+        findings[3]["confidence"] = serde_json::json!(0.94);
+        findings[3]["evidence_redacted"] = serde_json::json!("[REDACTED_SECRET]");
+        findings.pop();
+        expected["summary"]["total"] = serde_json::json!(4);
+        expected["summary"]["by_type"] = serde_json::json!({
+            "api_key": 1, "bearer_token": 1, "generic_secret_field": 1, "jwt": 1
+        });
+        expected["summary"]["by_category"] = serde_json::json!({"credential": 4});
+        expected["summary"]["by_severity"] = serde_json::json!({"deny": 4});
+    } else if matches!(
+        text,
+        "\u{1e4d0}LTAIabcdefghijklmnop" | "LTAIabcdefghijklmnop\u{1e4d0}"
+    ) {
+        assert_eq!(expected["summary"]["total"], 1);
+        assert_eq!(expected["findings"][0]["type"], "aliyun_access_key_id");
+        assert_eq!(expected["findings"][0]["confidence"], 0.92);
+        expected["verdict"] = serde_json::json!("pass");
+        expected["findings"] = serde_json::json!([]);
+        expected["summary"]["total"] = serde_json::json!(0);
+        for summary in ["by_type", "by_category", "by_severity"] {
+            expected["summary"][summary] = serde_json::json!({});
+        }
+    }
+}
+
+// Keep the six superseded V1 observations in their original corpus. Only these
+// named CJK boundary cases change; every other report field is still compared.
+fn upgrade_cjk_expectation(text: &str, expected: &mut Value) {
+    if matches!(
+        text,
+        "alice@company.cn中 bob@securecorp.cn." | "中alice@company.cn" | "alice@company.cn中"
+    ) {
+        let existing = usize::from(text.ends_with(" bob@securecorp.cn."));
+        assert_eq!(expected["summary"]["total"], existing);
+        assert_eq!(expected["findings"].as_array().unwrap().len(), existing);
+        let start = usize::from(text.starts_with('中'));
+        expected["findings"].as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({
+                "type":"email", "category":"personal_data", "severity":"warn", "confidence":0.82,
+                "evidence_redacted":"a***@company.cn", "span":{"start":start,"end":start+16},
+                "metadata":{"validator":"email_syntax","detector":"regex","engine":"regex_v1"},
+                "raw_evidence":"alice@company.cn"
+            }),
+        );
+        expected["verdict"] = serde_json::json!("warn");
+        expected["summary"]["total"] = serde_json::json!(existing + 1);
+        expected["summary"]["by_type"] = serde_json::json!({"email":existing+1});
+        expected["summary"]["by_category"] = serde_json::json!({"personal_data":existing+1});
+        expected["summary"]["by_severity"] = serde_json::json!({"warn":existing+1});
+        if let Some(redacted) = expected.get_mut("redacted_text") {
+            *redacted = serde_json::json!(
+                redacted
+                    .as_str()
+                    .unwrap()
+                    .replace("alice@company.cn", "a***@company.cn")
+            );
+        }
+    } else if matches!(
+        text,
+        "sk-AAAAAAAAAAAAAAAAAAAA中"
+            | "中sk-AAAAAAAAAAAAAAAAAAAA"
+            | "sk-AAAAAAAAAAAAAAAAAAAA-BBBB中"
+    ) {
+        let extended = text.contains("-BBBB");
+        assert_eq!(expected["summary"]["total"], usize::from(extended));
+        if extended {
+            assert_eq!(
+                expected["findings"][0]["raw_evidence"],
+                "sk-AAAAAAAAAAAAAAAAAAAA-"
+            );
+        } else {
+            assert_eq!(expected["findings"], serde_json::json!([]));
+        }
+        let value = text.trim_matches('中');
+        let start = usize::from(text.starts_with('中'));
+        expected["findings"] = serde_json::json!([{
+            "type":"api_key", "category":"credential", "severity":"deny", "confidence":0.86,
+            "evidence_redacted":if extended {"sk-A...[REDACTED]...BBBB"} else {"sk-A...[REDACTED]...AAAA"},
+            "span":{"start":start,"end":start+value.len()},
+            "metadata":{"pattern":"token_prefix","detector":"regex","engine":"regex_v1"},
+            "raw_evidence":value
+        }]);
+        expected["verdict"] = serde_json::json!("deny");
+        expected["summary"]["total"] = serde_json::json!(1);
+        expected["summary"]["by_type"] = serde_json::json!({"api_key":1});
+        expected["summary"]["by_category"] = serde_json::json!({"credential":1});
+        expected["summary"]["by_severity"] = serde_json::json!({"deny":1});
     }
 }
 
@@ -161,6 +251,78 @@ fn long_invalid_email_domains_do_not_hide_later_addresses() {
 }
 
 #[test]
+fn candidate_search_preserves_versioned_boundaries_and_redacted_spans() {
+    let scanner = PiiScanner::new().unwrap();
+    let padding = "x".repeat(8192);
+    let token = "İabcdefghijklmno";
+    let key = "LTAIabcdefghijkl";
+    let id = "１１０１０５１９４９１２３１００２Ｘ";
+    let phone = "13800138000";
+    for (kind, left, value, right, masked) in [
+        (
+            "bearer_token",
+            "🙂bEaReR\u{1c}",
+            token,
+            "",
+            Some("İabc...[REDACTED]...lmno"),
+        ),
+        (
+            "bearer_token",
+            "中Bearer ",
+            token,
+            "",
+            Some("İabc...[REDACTED]...lmno"),
+        ),
+        ("aliyun_access_key_id", "\u{11f02}", key, "!", None),
+        ("aliyun_access_key_id", "_", key, "", None),
+        ("aliyun_access_key_id", "", key, "中", None),
+        (
+            "aliyun_access_key_id",
+            "\u{11f02}ALIBABA_CLOUD_ACCESS_KEY_ID=",
+            key,
+            "",
+            Some("LTAI...[REDACTED]...ijkl"),
+        ),
+        ("cn_id", "中", id, "!", Some("１１０***********００２Ｘ")),
+        ("cn_id", "９", id, "", None),
+        ("cn_id", "", id, "_", None),
+        // Reject the country-prefixed candidate, then retry inside it.
+        ("phone_cn", "０86-", phone, "中", Some("138****8000")),
+        ("phone_cn", "", phone, "９", None),
+    ] {
+        let prefix = format!("{padding}\n{left}");
+        let text = format!("{prefix}{value}{right}");
+        let report = scanner
+            .scan(
+                &text,
+                &PiiScanOptions {
+                    redact_output: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+        assert_eq!(
+            report.findings.len(),
+            usize::from(masked.is_some()),
+            "{kind}: {left}{value}{right}"
+        );
+        if let Some(finding) = report.findings.first() {
+            let start = prefix.chars().count();
+            assert_eq!(finding.pii_type, kind);
+            assert_eq!(
+                (finding.span.start, finding.span.end),
+                (start, start + value.chars().count())
+            );
+        }
+        assert_eq!(
+            report.redacted_text.unwrap(),
+            format!("{prefix}{}{right}", masked.unwrap_or(value))
+        );
+    }
+}
+
+#[test]
 fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
     let scanner = PiiScanner::new().unwrap();
     let text = "🙂e\u{301} 密码=abcdefghijklmnop api_key=sk-abcdefghijklmnopqrstuvwxyz123456";
@@ -188,9 +350,9 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 
 #[test]
 fn scanner_version_reflects_detection_semantics() {
-    // Whole-word fixture markers change scoring; version both the report and
+    // CJK token boundaries change findings and spans; version the report and
     // ruleset digest while retaining the previously added token prefixes.
-    assert_eq!(SCANNER_VERSION, "2.1.1");
+    assert_eq!(SCANNER_VERSION, "2.2.1");
     let report = PiiScanner::new()
         .unwrap()
         .scan(
@@ -198,7 +360,7 @@ fn scanner_version_reflects_detection_semantics() {
             &PiiScanOptions::default(),
         )
         .unwrap();
-    assert_eq!(report.summary.scanner_version, "2.1.1");
+    assert_eq!(report.summary.scanner_version, "2.2.1");
     assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
 }
 

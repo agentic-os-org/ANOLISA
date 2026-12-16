@@ -16,7 +16,7 @@ AgentScope 层依赖完全相同版本的通用 SDK，并把 Tokenless 操作交
 
 ## 第一层：通用 SDK
 
-`anolisa-tokenless` Wheel 让 Python 应用可以在进程内运行 Tokenless。把 Tokenless 接入
+`anolisa-tokenless` Wheel 让 Python 应用无需系统 CLI 即可运行 Tokenless。把 Tokenless 接入
 Agent 生命周期时使用 `TokenlessSdk`。不需要接入生命周期、只想执行某一项具体操作时
 使用 `TokenlessRuntime`，例如单独压缩一个响应或恢复一条 Stash 内容。只查询统计时
 使用 `TokenlessStats`。
@@ -37,20 +37,20 @@ Tokenless GitHub Release 会附带官方 SDK Wheel。Wheel 需要 CPython 3.11 �
 
 Intel Mac 和 Windows x64 Wheel 从 v0.9.0 开始提供。
 
-下文的生命周期 API 示例要求 Tokenless 0.8.0。在 Linux x86_64 上把 v0.9.1 安装到虚拟环境：
+下文的生命周期 API 示例要求 Tokenless 0.8.0。在 Linux x86_64 上把 v0.9.3 安装到虚拟环境：
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install \
-  "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.1/anolisa_tokenless-0.9.1-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+  "https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v0.9.3/anolisa_tokenless-0.9.3-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
 ```
 
 Linux 产物面向兼容 `manylinux_2_17` 的 glibc 发行版，不支持 Alpine Linux 等 musl 发行版。
 Release 同时提供 `SHA256SUMS-python-wheels.txt`，可用于校验下载内容。
 
-Wheel 包含原生 Tokenless Runtime 和匹配的 RTK 可执行文件，不需要 `tokenless` CLI、系统
-RTK 或独立 TOON 可执行文件。
+Wheel 包含原生 Tokenless Runtime，以及运行改写后命令的匹配 `tokenless` 可执行文件，
+不需要系统 `tokenless` CLI、RTK 二进制或独立 TOON 可执行文件。
 
 ### 从源码构建
 
@@ -70,7 +70,7 @@ python3 -m venv /tmp/tokenless-sdk
 make python-wheel MATURIN=maturin
 ```
 
-Pip 会以展开形式安装 Wheel，从而为命令改写提供 Wheel 内置 RTK 所需的稳定可执行路径。
+Pip 会以展开形式安装 Wheel，从而为改写后的命令提供 Wheel 内置 `tokenless` 的稳定可执行路径。
 
 ### 选择 API
 
@@ -223,16 +223,24 @@ call = await sdk.pre_tool(
         capabilities=PreToolCapabilities(
             replace_arguments=True,
             block_and_suggest=False,
+            # 默认 PostToolReplacementCapability.FULL_RETRIEVABLE（缺省时不序列化该字段）。
+            # 无法在 PostTool 替换输出或仅支持无损压缩时传入 NONE / LOSSLESS_ONLY。
         ),
         attribution=Attribution("my-agent", "session-42", "tool-8"),
     )
 )
 ```
 
-Core 只处理显式指定的 `command_field`。如果 RTK 产生改写，Response 的 Action 为
-`replace_arguments`，参数包含 Wheel 内置 RTK 路径，并返回 `output_optimization=rtk`。
+Core 只处理显式指定的 `command_field`。不能在 PostTool 替换工具输出或仅支持无损压缩的宿主，应将 `post_tool_replacement` 设为 `PostToolReplacementCapability.NONE` 或 `LOSSLESS_ONLY`，避免 PreTool 为这些域跳过 RTK；缺省时沿用 `FULL_RETRIEVABLE` 行为。由于 Protocol v2 请求体禁止未知字段（`deny_unknown_fields`），发送非默认能力字段前请先升级 Core 或随 Core 同步升级 SDK。如果 RTK 产生改写，Response 的 Action 为
+`replace_arguments`，参数通过 Wheel 内置的 `tokenless` 路径以 `tokenless rtk` 形式执行，并返回
+`output_optimization=rtk`。
 应执行返回参数，并把该优化状态传给 PostTool。关闭 RTK 是 Adapter 的选择：
 `TokenlessConfig.rtk_enabled` 为 false 时不要调用 `pre_tool()`。
+
+每次调用 `pre_tool()` 都会启动 Wheel 内置的 `tokenless compress` 子进程，因为 RTK 假定一条命令
+对应一个进程：新信任的过滤规则从下一次调用起生效，不需要重启宿主。子进程有 5 秒时限。超时或失败时，SDK
+会杀掉它及其启动的进程，在 `anolisa_tokenless.sdk` logger 上记录一次警告，并以 `passthrough` 返回原参数，
+工具调用照常执行。只有 CLI 无法读取或解码的请求才会抛出 `ValueError`。
 
 #### 工具调用后
 
@@ -248,16 +256,20 @@ result = await sdk.post_tool(
         capabilities=PostToolCapabilities(True, RecoveryMethod.tool("tokenless_retrieve"), True),
         attribution=attribution,
         command=None,  # shell 工具填实际执行的命令行
+        exit_code=None,  # 进程退出码；传值时对 ERROR 状态启用 Level E1/E2 错误压缩流水线
+        stderr=None,  # Protocol v2 保留字段；当前 Core 尚未消费
+        original_command=None,  # 宿主记录的改写前原始命令；与 command 一同参与 exclude_commands 匹配
+        cwd=None,  # Protocol v2 保留字段；当前 Core 尚未消费
     )
 )
 ```
 
 `content_origin` 必须来自工具注册契约，不得从结果文本推断。Shell 工具应把实际执行的命令行
 （RTK 改写时为 PreTool 返回的那条）作为 `command` 传入：Core 会把只打印本地文件的结果报告为
-`file_read`，打印出的 HTML 页面保持原样，输出中的数据仍照常压缩；其他工具不要设置
-`command`。Core 统一路由 Retrieve 输出、
+`file_read`，打印出的 HTML 页面以及打印出的 JSON 值中的 HTML 保持原样，输出中的数据仍照常
+压缩；其他工具不要设置 `command`。`exit_code`、`stderr`、`original_command`、`cwd` 在为 `None` 时不会写入 Wire 载荷；在 `ToolResultStatus.ERROR` 时显式传入 `exit_code` 即启用 Level E1/E2 错误分级压缩（含事实现象守卫校验），否则保持原有 `tool_error` 直通；`original_command` 会与 `command` 一同参与 `exclude_commands` 匹配，确保改写后的命令仍遵循免压规则。`stderr` 和 `cwd` 为 Protocol v2 保留字段，当前仅由 Core 接收以保持前向 Wire 兼容，尚未参与压缩或路由，调用方保持为 `None` 即可避免序列化无效字段。由于 Protocol v2 拒绝未知字段，请确保 Core 已先行或同步升级至支持这些字段的版本。Core 统一路由 Retrieve 输出、
 错误、中断或拒绝、RTK 已优化输出和普通成功输出，并返回最终内容、Disposition、操作轨迹、
-可恢复性、Token 数量、Stash Key 与可选诊断上下文。Adapter 应透传中间 Streaming Chunk，
+可恢复性、Token 数量、Stash Key 与保留的 `additional_context` 字段（当前恒为 `None`）。Adapter 应透传中间 Streaming Chunk，
 只对最终模型可见文本调用 PostTool。
 
 #### 受 marker 约束的恢复
@@ -289,8 +301,34 @@ config = TokenlessConfig(
 名称必须由 1–64 个 ASCII 字母、数字、下划线或连字符组成。这也收紧了已有
 `retrieve_tool_name` 配置的校验：含点号、冒号或空格的名称必须在升级前重命名。
 `rtk_enabled` 控制 SDK 是否为 PreTool
-解析 Wheel 内置 RTK。压缩阈值、内容检测、TOON 选择、诊断、授权和 Stash 策略都属于 Core
+解析 Wheel 内置的 `tokenless` 可执行文件。压缩阈值、内容检测、TOON 选择、诊断、授权和 Stash 策略都属于 Core
 行为，不是 Python 配置。
+
+生命周期 SDK 在构造 `TokenlessConfig` 时读取以下环境默认值：
+
+| SDK 字段 | 环境变量 | 默认值 |
+|----------|----------|--------|
+| `compression_enabled` | `TOKENLESS_COMPRESSION_ENABLED` | `True` |
+| `search_path_sharing_enabled` | `TOKENLESS_SEARCH_PATH_SHARING_ENABLED` | `True` |
+| `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
+| `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
+| `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
+| `vcs_log_enabled` | `TOKENLESS_VCS_LOG_ENABLED` | `True` |
+| `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
+| `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
+| `rtk_rollout` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()`（`search`/`build_test`：`posttool_native`；`vcs`/`lint`/`cloud_net`：`pretool_rtk`） |
+| `exclude_commands` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_EXCLUDE_COMMANDS` | `()` |
+
+显式构造参数优先于文件与环境变量默认值。SDK 会去掉布尔环境变量两端的空白。变量未设置或去除空白后为空时，采用默认值。
+`1`、`true` 和 `yes` 忽略大小写后启用，其他非空值关闭。`rtk_rollout`（`RtkRolloutConfig` / `DomainRolloutMode`）
+与 `exclude_commands`（同时跳过 `pre_tool` RTK 改写与 `post_tool` 命令输出压缩的命令名或词前缀）
+需要 Tokenless `0.9.8` 或更高版本。
+`TokenlessSdk` 将两者透传至 `pre_tool` 子进程，并将 `exclude_commands` 传入进程内 `TokenlessRuntime`。
+`compression_enabled=False` 保留原始输出并记录符合条件的压缩候选（dry-run），不会关闭 RTK。
+`mixed_content_enabled` 启用可选的混合区域路由；设为 false 时，该路由不生成候选，dry-run 模式下也一样。
+AgentScope 和 QwenPaw 继承相同默认值。直接调用 `TokenlessRuntime` 时仍使用其显式构造配置
+（接受用于 `post_tool` 的 `exclude_commands` 关键字参数；`rtk_rollout` 仅作用于 `TokenlessSdk` 与
+CLI `PreTool` 路径）。
 
 ### Runtime 直接调用示例
 
@@ -391,10 +429,27 @@ summary = stats.summary()
 recent = stats.list(limit=20)
 
 print(status.database_path, summary.total.tokens_saved)
+scope = summary.summary_scope
+if scope is not None:
+    print(scope.records_selected, scope.records_total, scope.complete)
 if recent:
     record = stats.show(recent[0].id)
     change = stats.diff(record_id=record.id)
 ```
+
+`stats.summary()` 默认最多读取最新的 10,000 条记录。传入 `limit` 可调整统计窗口。
+`summary_scope` 报告扣除 dry-run 行之前的覆盖范围。
+
+- `records_selected` 是窗口内成功解码的记录数。
+- `records_total` 是同一快照中保存的全部压缩记录数。
+- 窗口覆盖全部保留的压缩记录时，`complete` 为真。
+
+覆盖字段描述数据库仍保留的压缩记录。自动清理积压时，压缩记录与取回事件的删除进度可能不同。
+
+覆盖不完整时，`summary.attribution.retrieved_tokens` 和
+`summary.attribution.net_savings_tokens` 返回 `None`。毛节省量仍按窗口内选中的
+active 记录统计。检索查询失败时也可能没有检索计数。旧版原生后端可能返回
+`summary_scope=None`。
 
 Session 总览使用 `stats.diff(session_id="...")`；单次工具生命周期使用
 `stats.diff(session_id="...", tool_use_id="...")`；dry-run 与 active Session 对比使用

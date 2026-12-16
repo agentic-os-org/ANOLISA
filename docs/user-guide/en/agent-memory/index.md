@@ -76,6 +76,11 @@ make install       # install to ~/.local
 Run these commands as your normal user; the executable is installed to
 `~/.local/bin/agent-memory`.
 
+Source installs default to the `anolisa` namespace. Existing files from an
+earlier source installation stay in the previous layout; use `make install AWPRJ=`
+to keep managing that layout, or run `make uninstall AWPRJ=` with the original
+path overrides before installing into the new default layout.
+
 Build deps: Rust ≥ 1.85 (edition 2024; CI pins 1.89 to share the monorepo toolchain), cmake (libgit2 vendored), systemd-devel (journald audit fan-out).
 
 ### Cross-platform development
@@ -110,7 +115,12 @@ Add to your MCP config:
 }
 ```
 
-`/usr/share/anolisa/mcp-servers/agent-memory.json` lists tool names for auto-discovering clients.
+The descriptor lists tool names for auto-discovering clients. A source
+installation for your user places it at
+`${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/agent-memory/mcp-servers/agent-memory.json`;
+a system source installation uses
+`/usr/local/share/anolisa/agent-memory/mcp-servers/agent-memory.json` by default.
+RPM uses `/usr/share/anolisa/mcp-servers/agent-memory.json`.
 
 ### OpenClaw
 
@@ -118,7 +128,7 @@ For a source installation for your user, register the plugin with this
 command instead of the RPM path shown below:
 
 ```bash
-bash "${XDG_DATA_HOME:-$HOME/.local/share}/agent-memory/adapters/openclaw/scripts/install.sh"
+bash "${XDG_DATA_HOME:-$HOME/.local/share}/anolisa/adapters/agent-memory/openclaw/scripts/install.sh"
 openclaw gateway restart
 ```
 
@@ -300,13 +310,17 @@ All tools are invoked via MCP `tools/call` with JSON object arguments. Errors re
 | `mem_write` | `path`, `content` | `overwrite` | `wrote N bytes to <path>` |
 | `mem_append` | `path`, `content` | — | `appended N bytes to <path>` |
 | `mem_edit` | `path`, `old_str`, `new_str` | — | `edited <path>` (`old_str` must match exactly once) |
-| `mem_list` | — | `dir`, `recursive`, `glob` | `{name, type, size, mtime}` array, capped at 5000 entries (a truncated listing warns in the log) |
+| `mem_list` | — | `dir`, `recursive`, `glob` | `{name, type, size, mtime}` array, capped at 5000 entries (the log warns only if additional matching entries are omitted; exactly 5000 does not warn) |
 | `mem_grep` | `pattern` | `dir`, `type`, `max`, `case_insensitive` | `{path, line, text}` array |
 | `mem_diff` | `path1`, `path2` | — | unified diff |
 | `mem_mkdir` | `path` | — | `created <path>` |
 | `mem_remove` | `path` | `recursive` | `removed <path>` |
 | `mem_promote` | `session_path`, `store_path` | — | copy session scratch file into a new persistent-store file |
 | `mem_session_log` | — | — | current session JSONL |
+
+`mem_grep` skips lines containing invalid UTF-8 and continues searching later
+lines in the same file. Returned line numbers are 1-based positions in the
+original file, including skipped lines.
 
 `mem_write(overwrite=false)` and `mem_promote` refuse existing destinations. On a
 write failure, they remove the incomplete file they created so the same request
@@ -322,8 +336,10 @@ exclusive-create behavior and their destination parent's default ACL and group.
 
 Replacement requires readable/writable destination and metadata directories on
 the same filesystem, Linux procfs, and enough free space for the complete new
-content. Temporary files stay under `.anolisa/`, outside ordinary listings,
-searches, Git history and snapshots. File mode, POSIX access ACLs and `user.*`
+content. Temporary files staged under `.anolisa/` stay outside ordinary
+listings, searches, Git history and snapshots. See the mount-open sweep in
+[Configuration](#configuration) for cleanup after an interruption.
+File mode, POSIX access ACLs and `user.*`
 attributes must be preserved; failures abort before replacement. Owner and group
 are preserved when permitted; otherwise a warning records that writer ownership
 or the staging group is retained. Changed ownership can change owner/group-based
@@ -372,9 +388,26 @@ substring-search fallback.
 
 Snapshot restore preserves read-only directory modes. Disposable extraction
 staging is cleaned after a failed attempt and before a retry. The previous live
-tree remains recoverable under `.anolisa/trash/` with its original modes;
-manual purging of read-only directories may require restoring owner write
-permission first. Restore does not automatically collect retained trash.
+tree remains recoverable with its original modes in a separate directory under
+`.anolisa/trash/` for each successful restore, including repeated restores of the
+same snapshot within one second. Existing recovery directories are never reused
+or overwritten. If trash creation or a move fails, the remaining old data stays
+in that attempt's `.anolisa/.<id>.rollback.<timestamp>[-<suffix>]/` directory;
+warnings identify the retained paths. If a rollback directory cannot be reserved,
+restore fails before moving live files. Older rollback leftovers remain in place
+and do not block new restores. Restore does not automatically delete retained
+trash or rollback data. Manual purging of read-only directories may require
+restoring owner write permission first.
+
+Restores and snapshot reclamation share a per-mount lock across `serve` processes.
+If that lock is busy, restore fails before changing files with
+`another snapshot restore or reclaim is in progress`; retry after the operation
+finishes. Reclamation skips that mount-open sweep if it cannot acquire the lock.
+The lock is released when its holder exits, but `.anolisa/.restore.lock` remains:
+do not delete this file while any process is using the mount. Restart all `serve`
+processes sharing the mount after upgrading, since older versions ignore the lock.
+This coordination covers restores and reclamation; pause other file writers when
+you need the restored tree to remain unchanged.
 
 ### Sovereignty & import/export (13)
 
@@ -409,9 +442,23 @@ deduplicated.
 
 The source field identifies automatic notes; audit entries and git commit labels
 still use `memory_observe` to preserve existing versioning and consolidation
-behavior. The existing consent query and consolidation reader keep their prior
-policies: malformed settings can be reported as default allow by the query even
-though automatic capture rejects them. For a malformed regular settings file,
+behavior. Consent is re-read on every gate rather than cached, so a change made
+through another client takes effect on the next pass.
+
+An absent `consent.toml` defaults to allow, and so does any key the file omits —
+each field is `#[serde(default)]` and the default is `allow`. A file that exists
+but cannot be interpreted at all — zero bytes, whitespace only, or TOML that does
+not parse — denies automatic capture and consolidation, and `memory_consent query`
+reports the error instead of a settings view. Touching an empty file is therefore
+enough to stop automatic writes until an allow/deny repairs it. Every gate that
+reads consent at run time — capture and consolidation alike — goes through the
+same sandboxed read and denies when the file is unreadable or is a symlink, so a
+revocation cannot be undone by pointing the path elsewhere. A repair of one scope
+does not grant the other: a single-scope allow/deny on such a file leaves the
+scope the caller did not name denied, matching what the gates were enforcing while
+the file was unreadable. Consent updates publish by rename, so a reader sees either
+the previous settings or the new ones, never a partial body. For a malformed
+regular settings file,
 repair it with an explicit `memory_consent` allow/deny operation. If the
 settings path is a symlink, safe writes reject it too: inspect and remove the
 link itself (not its target), then repeat the allow/deny operation to create
@@ -429,15 +476,54 @@ For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
 
+`recent_memories`, `memory_auto_created` and `memory_sessions` sort entries
+by the time represented by `created_at`, newest first. Date-times without an
+offset are interpreted as UTC and can use `T` or a space between the date
+and time. A date without a time means midnight UTC. Entries without a usable
+timestamp come last.
+
+For tied entries, all three tools sort the original timestamp text in
+descending order. If the text also matches, `recent_memories` and
+`memory_auto_created` sort by source path in ascending order.
+`memory_sessions` sorts by session ID in ascending order, then by source
+path in ascending order. It applies `limit` after sorting. All three tools
+return the original `created_at` text.
+
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
 control characters are not preserved by an AMA import round trip.
+
+Two leading Markdown `---` rules can enclose prose rather than metadata. If
+the section contains text or repeated fields that the AMA metadata map would
+discard, `mem_export` saves the whole note in `content` with an empty
+`frontmatter` map. Recognized fields still participate in export filters.
+This also applies to backups made by `overwrite`. If an older archive is
+already missing text, export again from the original note or another intact copy.
 
 A missing store root is an export error, not an empty archive. Scan and read failures include the affected mount-relative path and are audited best-effort; an unavailable store can also prevent audit persistence.
 
 `mem_export` stops with an error naming the affected path if it cannot scan a directory or read a Markdown file as UTF-8. It does not return a partial AMA archive as a successful export. Check file permissions or encoding and retry. Category and source filters require reading metadata, so a read failure can also block a filtered export. Metadata directories and non-Markdown files remain excluded.
 
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
+
+`mem_import` checks memory and task paths before an `overwrite` clears existing
+Markdown files. Empty, non-Markdown, duplicate, absolute, traversal, reserved and
+symlink paths skip the whole-store clear. Valid entries still import, including
+replacing matching paths, while invalid entries appear in the error list.
+`dry_run=true` performs validation without writing or creating a backup.
+For a valid overwrite, an existing regular Markdown file that will be cleared
+may become a directory, such as `notes/old.md` for `notes/old.md/new.md`.
+The preview accounts for this conversion; symlink ancestors remain invalid.
+
+Before clearing a valid archive's destination, `overwrite` saves an AMA backup
+under `<mount>/.anolisa/import-backup-<ULID>.json`, readable only by its owner.
+Export, write or sync failure aborts before clearing or importing. The result
+includes a `Backup:` path after a successful backup and clear. To recover missing
+memories, read that file on the host and pass its contents as `json_data` to
+`mem_import` with `strategy="skip-existing"`; existing paths remain unchanged.
+Backups remain until manually removed. This is not an automatic rollback:
+later write failures can leave a partial import. Pause other writers during an
+overwrite to keep the backup and imported state consistent.
 
 ### Error code semantics
 
@@ -517,7 +603,16 @@ With git on, `mem_log` exposes change history and `mem_revert` gives the agent a
 
 ### Full-text search
 
-SQLite FTS5 BM25 index, sub-millisecond queries. A background tokio task watches the mount via `inotify`; events are debounced 200 ms and applied in a single transaction. Tokenizer is `trigram` (substring matching for ≥3-char terms). The trigram tokenizer emits one token per 3-character window, so a query term shorter than 3 characters (common for CJK words like "花名" / "小云") produces no tokens and would silently match nothing; `memory_search` detects this case and falls back to a `body LIKE '%term%'` substring scan so short CJK queries still recall. `IN_Q_OVERFLOW` triggers a full rescan — events are never silently dropped.
+SQLite FTS5 BM25 index. A background thread watches the mount via `inotify`; events are debounced 200 ms, with each file's index update applied transactionally. Tokenizer is `trigram` (substring matching for ≥3-char terms). The trigram tokenizer emits one token per 3-character window, so a query term shorter than 3 characters (common for CJK words like "花名" / "小云") produces no tokens and would silently match nothing; `memory_search` detects this case and falls back to a `body LIKE '%term%'` substring scan so short CJK queries still recall. `IN_Q_OVERFLOW` triggers a full rescan.
+
+Failed index writes during startup or incremental updates schedule an automatic
+rescan, with retry delays doubling from 1 second up to 64 seconds after repeated
+failures. Recovery does not require changing the file again or restarting the
+server. While a known failure awaits recovery, `memory_search` reports
+`search index is incomplete` instead of successful empty or partial results.
+Retry after recovery, or use `mem_grep` to search the files directly. If the error
+persists, inspect the index worker warnings for the failing path and database
+error; the memory files remain available through file tools.
 
 Only supported UTF-8 text files up to 4 MiB are indexed. When an indexed file grows beyond this limit or becomes non-UTF-8, its old text and vector entries are removed and the eviction is logged; the file itself is unchanged. The default 16 MiB write limit and the per-call append limit do not guarantee search eligibility: repeated appends can grow a file past 4 MiB. Split large memories into smaller files to keep them searchable.
 
@@ -534,7 +629,7 @@ BM25 + dense vector hybrid retrieval, fused via RRF (Reciprocal Rank Fusion, k=6
 
 ### Auto consolidation
 
-On shutdown, automatically extracts atomic facts from the session audit log (`mem_consolidate`) using 6 heuristic rules (zero LLM calls) — identifies high-frequency paths, search patterns, etc., and persists them as structured memory. Also manually triggerable via the `mem_consolidate` tool. Includes episodic memory extraction and conflict detection (BM25 threshold).
+On shutdown, automatically extracts atomic facts from the session audit log (`mem_consolidate`) using 6 heuristic rules (zero LLM calls) — identifies high-frequency paths, search patterns, etc., and persists them as structured memory. Also manually triggerable via the `mem_consolidate` tool. Includes episodic memory extraction and conflict detection (BM25 threshold). An edit-verify episode is successful only when the search, initial read, edit, and verification read all succeed; a failed step keeps the episode partial even if the final read succeeds.
 
 ### Audit & observability
 
@@ -547,7 +642,8 @@ Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`;
 ### Config file
 
 Default location: `~/.anolisa/memory.toml`. The file is optional; Agent Memory
-uses built-in defaults when it is absent. All structs enable
+uses built-in defaults when it is absent. A file named with `--config` must
+exist: a missing explicit path fails at startup instead of using the defaults. All structs enable
 `serde(deny_unknown_fields)` — typos hard-fail at load, and so do
 out-of-range ranking parameters: `[memory.index].time_decay_lambda` must be
 a finite number ≥ 0 and `[memory.index].time_decay_alpha` a finite number
@@ -618,14 +714,37 @@ archives, archives without a sidecar, sidecars without an archive, and hidden
 staging directory contains a full copy of the mount tree, so reclaim is also
 what keeps that failure mode from consuming disk.
 
+The same sweep removes stranded regular `.memory-write-*.tmp` files directly
+under `.anolisa/`, even when `.anolisa/snapshots/` does not exist. A file is
+eligible once its modification time is at least `min_artifact_age_secs` old
+(24 hours by default). This also protects in-flight foreground writes. If a
+write stalls after its last modification for longer than the configured age,
+another process opening the same mount can remove its staging file. Publishing then
+fails and the previous file stays in place. Set `enabled = false` in
+`[memory.snapshot_reclaim]` to disable the mount-open sweep, including this
+temporary-file cleanup.
+
 The sweep also repairs a truncated or unparseable sidecar when its archive is
 structurally valid — a full gzip stream whose entries all pass the same
 pre-extraction checks `restore` applies (only regular files and directories;
 no `..` traversal, duplicate file names, or a file landing on an
 already-extracted path) — by
-regenerating the sidecar from the archive's own metadata. An archive that
-fails those checks is also refused by `restore`, so it is deleted instead of
-being repaired into a snapshot that could never restore.
+regenerating the sidecar from the archive's own metadata. These checks also
+apply to archives with parseable sidecars once the archives exceed the age
+guard. Invalid archives are deleted and counted separately in the sweep
+summary; their sidecars are removed once they too exceed the age guard.
+Valid pairs are retained without rewriting their metadata. This validation
+reads each eligible archive in full during mount opening.
+If opening or reading an archive fails, the sweep retains the archive and
+its sidecar, logs a warning, and counts a validation failure. Permission or
+storage access failures do not establish corruption; restore access and
+open the mount again to retry validation.
+
+`mem_snapshot_list` excludes entries without a regular archive file; it does
+not perform a full integrity check. A directory named `<id>.tar.gz` cannot
+keep a stale sidecar alive: the sweep removes the sidecar after its age guard
+but leaves the directory and its contents untouched.
+
 The repair itself stages its replacement as a hidden `.memory-write-*.tmp`
 file next to the archives; one left by a hard kill mid-repair is removed by
 later sweeps once it ages past the guard.
@@ -670,7 +789,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_MAX_EPISODES` | max episodes per session | 10 |
 | `MEMORY_CONFLICT_DETECTION` | conflict detection | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 conflict threshold | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | reclaim orphaned snapshot artefacts at mount open | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | enable mount-open cleanup of snapshot artefacts and stranded atomic-write temporary files | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | minimum artefact age (seconds) before removal; values below the 60 s floor are ignored with a warning (a TOML value below 60 fails startup instead) | 86400 |
 
 Data storage: `~/.anolisa/memory/<namespace>/`.

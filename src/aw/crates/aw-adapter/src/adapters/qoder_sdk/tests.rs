@@ -58,6 +58,10 @@ printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1
             .prepare(self.input(evidence, reloadable), &AtomicBool::new(false))
             .unwrap();
         assert_eq!(prepared.capabilities().version, "1.0.57");
+        assert!(!prepared
+            .capabilities()
+            .events
+            .contains_key("compact.before"));
         let launch = self.root.path().join("launch");
         fs::create_dir(&launch).unwrap();
         let files = crate::test_support::Artifacts(launch);
@@ -80,22 +84,13 @@ printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1
 }
 
 #[test]
-fn resident_observation_fails_before_native_preparation() {
+fn resident_observation_preserves_the_resident_factory() {
     for evidence in [json!({}), json!({"mode": "auto"})] {
         let fixture = Fixture::new();
-        let error = QoderSdk
-            .prepare(
-                fixture.input(Some(evidence), false),
-                &AtomicBool::new(false),
-            )
-            .err()
-            .expect("resident evidence must fail admission");
-        assert!(error
-            .to_string()
-            .contains("resident Qoder SDK does not support AgentSight evidence"));
-        assert!(error.to_string().contains("evidence.mode to off"));
-        assert!(!fixture.root.path().join("probed").exists());
-        assert!(!fixture.root.path().join("launch").exists());
+        let config = fixture.prepare_and_configure(Some(evidence), false);
+        assert_eq!(config["resident"], true);
+        assert_eq!(config["reloadable"], false);
+        assert_eq!(config["resident_policy_reload"], true);
     }
 }
 
@@ -188,4 +183,211 @@ fn reloadable_execution_grants_fail_before_the_sdk_probe() {
         assert!(!fixture.root.path().join("probed").exists());
         assert!(!fixture.root.path().join("launch").exists());
     }
+}
+
+fn prepare_final(
+    fixture: &Fixture,
+    steps: Value,
+    reloadable: bool,
+) -> (aw_config::Configuration, Box<dyn PreparedLaunch>) {
+    let mut profile: Value = serde_json::from_str::<Vec<Value>>(include_str!(
+        "../../../native/qoder-sdk/final-profiles.json"
+    ))
+    .unwrap()
+    .remove(0);
+    profile["runtime_target"] = profile["target"].clone();
+    fs::write(
+        fixture.root.path().join("final-profile.json"),
+        profile.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.path().join("node"),
+        r#"#!/bin/sh
+if [ "$#" = 5 ]; then
+    : > probed-final
+    cat final-profile.json
+else
+    printf '{"global":{"entry":"%s/sdk.mjs","version":"1.0.57","worker_version":"1.1.81"}}\n' "$PWD"
+fi
+"#,
+    )
+    .unwrap();
+    let mut input = fixture.input(None, reloadable);
+    input.document = crate::test_support::final_gate_document("qoder-sdk", steps);
+    let config = aw_config::Validator::new()
+        .unwrap()
+        .parse(&serde_json::to_vec(&input.document).unwrap())
+        .unwrap();
+    let prepared = crate::select("qoder-sdk")
+        .unwrap()
+        .prepare(input, &AtomicBool::new(false))
+        .unwrap();
+    (config, prepared)
+}
+
+#[test]
+fn off_final_steps_pass_launch_preflight_without_the_final_probe() {
+    let fixture = Fixture::new();
+    let (config, prepared) = prepare_final(
+        &fixture,
+        json!([crate::test_support::final_gate_step("off", "block")]),
+        true,
+    );
+    let capabilities = prepared.capabilities();
+    assert_eq!(capabilities.entrypoint, "sdk-worker");
+    assert!(!capabilities.events.contains_key("security.violation"));
+    assert!(!fixture.root.path().join("probed-final").exists());
+    let admitted = aw_core::admission::preflight(&config, "sdk", &capabilities).unwrap();
+    assert!(admitted.is_empty());
+    prepared.validate_steps(&admitted).unwrap();
+
+    let (config, prepared) = prepare_final(&fixture, json!([]), false);
+    assert_eq!(prepared.capabilities().entrypoint, "sdk-worker");
+    let rejected =
+        aw_core::admission::preflight(&config, "sdk", &prepared.capabilities()).unwrap_err();
+    assert!(rejected
+        .to_string()
+        .contains("evidence lacks an enabled event"));
+    assert!(!fixture.root.path().join("probed-final").exists());
+}
+
+#[test]
+fn shadow_final_gate_passes_launch_validation_and_enforce_remains_fail_closed() {
+    for (mode, on_error, expected_action, success) in [
+        ("shadow", "block", "report", true),
+        ("enforce", "block", "block", true),
+        ("enforce", "report", "report", false),
+    ] {
+        let fixture = Fixture::new();
+        let (config, mut prepared) = prepare_final(
+            &fixture,
+            json!([crate::test_support::final_gate_step(mode, on_error)]),
+            false,
+        );
+        let capabilities = prepared.capabilities();
+        assert_eq!(capabilities.entrypoint, "foreground-final-worker");
+        assert!(fixture.root.path().join("probed-final").exists());
+        let steps = aw_core::admission::preflight(&config, "sdk", &capabilities).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].on_error, expected_action);
+        if success {
+            prepared.validate_steps(&steps).unwrap();
+            let launch = fixture.root.path().join("launch");
+            fs::create_dir(&launch).unwrap();
+            let files = crate::test_support::Artifacts(launch);
+            prepared
+                .configure(&LaunchContext {
+                    files: &files,
+                    binding_path: &fixture.root.path().join("binding"),
+                    executable: &fixture.root.path().join("aw"),
+                    steps: &steps,
+                })
+                .unwrap();
+            let private: Value =
+                serde_json::from_slice(&fs::read(files.0.join("qoder-sdk.json")).unwrap()).unwrap();
+            assert_eq!(private["final_enforcing"], mode == "enforce");
+        } else {
+            assert!(prepared
+                .validate_steps(&steps)
+                .unwrap_err()
+                .to_string()
+                .contains("requires structured fail-closed final steps"));
+        }
+    }
+}
+
+#[test]
+fn native_shadow_is_rejected_and_the_final_adapter_checks_native_steps() {
+    let validator = aw_config::Validator::new().unwrap();
+    let fixture = Fixture::new();
+    let (config, prepared) = prepare_final(
+        &fixture,
+        json!([crate::test_support::final_gate_step("shadow", "block")]),
+        false,
+    );
+    let native = |mode: &str| {
+        json!({
+            "id":"native","provider":"native","mode":mode,"native":{},"on_error":"report"
+        })
+    };
+    let mut document = config.as_value().clone();
+    let mut provider = document["spec"]["providers"]["policy"].clone();
+    provider["protocol"] = json!("native-hook/v1alpha1");
+    document["spec"]["providers"]["native"] = provider;
+    let mut shadow = document.clone();
+    shadow["spec"]["events"]["security.violation"]["steps"] = json!([native("shadow")]);
+    let Err(error) = validator.parse(&serde_json::to_vec(&shadow).unwrap()) else {
+        panic!("native shadow final step was accepted");
+    };
+    assert!(error
+        .to_string()
+        .contains("shadow and decisions require a structured Provider"));
+
+    document["spec"]["events"]["tool.before"] = json!({"enabled":true,"steps":[native("enforce")]});
+    let config = validator
+        .parse(&serde_json::to_vec(&document).unwrap())
+        .unwrap();
+    let mut steps =
+        aw_core::admission::preflight(&config, "sdk", &prepared.capabilities()).unwrap();
+    assert!(prepared
+        .validate_steps(&steps)
+        .unwrap_err()
+        .to_string()
+        .contains("structured Provider steps"));
+    // Defend the final Adapter boundary even when passed an unsupported native step.
+    steps
+        .iter_mut()
+        .find(|step| step.event == "tool.before")
+        .unwrap()
+        .event = "security.violation".into();
+    assert!(prepared
+        .validate_steps(&steps)
+        .unwrap_err()
+        .to_string()
+        .contains("fail-closed final steps"));
+}
+
+#[test]
+fn single_use_approval_requires_the_pinned_bash_entrypoint() {
+    let mut caps = approval::capabilities();
+    assert!(approval::validate(&caps).is_ok());
+    assert!(approval::ordinary(&caps).is_err());
+    assert!(QoderSdk.post_permission(&caps.entrypoint));
+    for ordinary in ["sdk-worker", "foreground-final-worker"] {
+        assert!(!QoderSdk.post_permission(ordinary));
+    }
+    caps.version = "1.0.57".into();
+    assert!(approval::validate(&caps).is_err());
+    let context = NativeContext {
+        target: "test".into(),
+        instance_id: "scope".into(),
+        cwd: "/tmp".into(),
+    };
+    let mut native = json!({"session_id":"s","cwd":"/tmp","tool_use_id":"call","tool_name":"Bash",
+        "tool_input":{"command":"printf x","timeout":1000.5},"hook_event_name":"PermissionRequest",
+        "raw_input_json":r#"{ "command":"printf x", "timeout":1000.5 }"#});
+    let normalized = QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .unwrap();
+    assert_eq!(normalized["tool"]["call_id"], "call");
+    assert_eq!(
+        normalized["tool"]["raw_input_json"],
+        native["raw_input_json"]
+    );
+    native["tool_input"]["timeout"] = json!(1000.1);
+    native["raw_input_json"] = json!(
+        r#"{"command":"printf x","timeout":1000.1000000000000227373675443232059478759765625}"#
+    );
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_ok());
+    native["raw_input_json"] = json!(r#"{"command":"printf x","timeout":1000.1}"#);
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_err());
+    native["tool_input"]["timeout"] = json!(1001);
+    assert!(QoderSdk
+        .normalize(&context, "permission.request", &native)
+        .is_err());
 }

@@ -4,7 +4,7 @@
 
 [设计索引](../README.md) · [架构总览](../architecture.md)
 
-`aw-host` 将已校验的配置和 `aw-provider/v1alpha1` 协议接到 Linux 命令执行层。
+`aw-host` 将已校验的配置和 `aw-provider/v1alpha2` 协议接到 Linux 命令执行层。
 它执行真实的 Provider 进程，返回已检查的候选效果与可关联的调用报告。
 Agent 启动、原生 Hook 安装、效果采用和审计持久化仍由接入方负责。
 
@@ -13,9 +13,10 @@ Agent 启动、原生 Hook 安装、效果采用和审计持久化仍由接入�
 | 层 | 职责 |
 | --- | --- |
 | `aw-config` | 解析期望配置并校验静态引用 |
-| `aw-provider` | 检查协议消息、离线预检与能力准入 |
+| `aw-core::admission` | 执行离线预检、能力准入，并生成不可变的 `PolicyCandidate` 与 `AdmittedPolicy` 快照 |
+| `aw-provider` | 检查协议消息、Provider 证据与视图契约 |
 | `aw-exec` | 按字面参数执行命令，提供有界字节传输与所属进程清理 |
-| `aw-host` | 保留执行上下文，准备 Provider 并调用已准入的事件步骤 |
+| `aw-host` | 保留执行上下文，发现 Provider 并调用已准入的事件步骤 |
 | 接入 Adapter | 提供可信能力、归一化事件、调度步骤并应用原生效果 |
 
 Host 复用这些库，离线准入仍不执行命令，原始传输层仍不解释 Provider JSON。
@@ -26,7 +27,23 @@ Core 的最终执行约束。
 
 ## 准备固定上下文
 
-调用 `Host::prepare(bytes, target, capabilities, context, deadline, cancelled)`。
+准备流程将无副作用的 Core 准入与 Provider 进程发现分离：
+
+1. `AdmissionEngine::preflight(bytes, target, capabilities)` 解析并校验配置文档，
+   计算原始字节的 SHA-256 修订摘要，返回包含静态步骤需求的 `PolicyCandidate`。
+2. `Host::discover(&candidate, context, deadline, cancelled)` 获取受管安装文件读锁，
+   直接复用候选快照中的配置对被引用的结构化 Provider 执行 `describe` 与
+   `validate_config`，返回 `PreparedProviders`。
+3. `AdmissionEngine::admit(candidate, prepared.evidence())` 核对发现阶段的
+   Provider 证据并生成不可变的 `AdmittedPolicy`。
+4. `Host::from_admitted(policy, prepared)` 核对配置版本、目标、Adapter 能力、发现
+   阶段的 Provider 证据及已准备的 Provider 命令一致后构建 `Host`。
+
+独立调用方也可直接调用
+`Host::prepare(bytes, target, capabilities, context, deadline, cancelled)`，内部
+委托上述四个步骤。
+`Protocol::new` 在进程内共享已编译的不可变内置 schema。各 Host 独立保留策略、
+Provider 发现证据、安装文件锁和执行上下文；每次请求与响应仍分别校验并核对关联。
 `bytes` 是完整配置文档；每次调用保留的 SHA-256 修订摘要由这些原始字节确定。
 `target` 选择配置中的 Agent。调用方提供实际版本及入口对应的
 `AdapterCapabilities`，Provider 声明不能提供或扩展这份可信证据。
@@ -48,16 +65,21 @@ Core 的最终执行约束。
 `admission::admit` 的证据，最终只保留全部通过准入的步骤。失败时不会返回部分
 准备好的 Host，也不会回滚此前完成的调用，因此准备方法应避免副作用。
 
+Provider 操作描述可用 `event_adapters` 约束各事件支持的 Adapter。
+准入将列表与当前目标的可信 Adapter 核对；不支持的目标准备失败，
+运行时 `on_error` 不改变准入结果。
+
 准备成功表示本地协议交互通过，不代表原生 Hook 已安装、绑定进入 `Ready` 或
 Agent 已采用策略。准入范围仍为：
 
-| 事件 | 候选效果 | 失败动作 |
-| --- | --- | --- |
-| `input.submit` | `observe`、`block` | `report`，或 Adapter 支持的 `block` |
-| `tool.before` | `observe`、`block` | `report`，或在 Adapter 支持时使用 `block` |
-| `tool.after` | `observe`, `replace_result` | `report`，或 Adapter 显式提供失败动作能力时使用 `withhold_result` |
+| 事件 | 门禁类别 | 候选效果 | 失败动作 |
+| --- | --- | --- | --- |
+| `session.start`、`session.end` | Lifecycle | `observe` | `report` |
+| `input.submit`、`turn.stop`、`security.violation` | Decision | `observe`、`block` | `report`，或 Adapter 支持的 `block` |
+| `tool.before` | Mutation（`replace_input`） | `observe`、`block`、`replace_input` | `report`，或在 Adapter 支持时使用 `block` |
+| `tool.after` | Mutation（`replace_result`） | `observe`、`replace_result` | `report`，或 Adapter 显式提供失败动作能力时使用 `withhold_result` |
 
-启用但不受支持的事件、guard、`ask`、输入替换效果及超出
+启用但不受支持的事件、guard、`ask` 及超出
 `native_hook` 的保证均被拒绝。完整准入合同见[协议设计](../../../../../../docs/developer-guide/zh/aw/providers/protocol.md)。
 
 ## Adapter 执行语义

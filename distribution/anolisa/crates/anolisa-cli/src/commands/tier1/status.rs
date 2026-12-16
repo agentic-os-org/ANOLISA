@@ -16,6 +16,7 @@
 //! (`repair`/`forget`) — `status` is the only command that shows them
 //! unprompted. Nothing here ever writes state.
 
+use std::cell::OnceCell;
 use std::path::PathBuf;
 
 use chrono::{SecondsFormat, Utc};
@@ -58,7 +59,6 @@ use crate::commands::tier1::component_observation::{
     self, AggregateSelection, ComponentObservationError, RpmDrift, drift_probe_identity,
     rpm_drift_from_evidence,
 };
-use crate::commands::tier1::install::rpm_package_candidates_with_index;
 use crate::context::{CliContext, InstallMode};
 use crate::repo_config::BackendConfig;
 use crate::resolution::{
@@ -221,6 +221,31 @@ enum AdapterScanEvidence<'a> {
     Unavailable(String),
 }
 
+struct StatusRepoContext {
+    repo_config: Option<crate::repo_config::RepoConfig>,
+    component_index: Option<ComponentIndex>,
+}
+
+impl StatusRepoContext {
+    fn load(ctx: &CliContext, layout: &FsLayout, env: &anolisa_env::EnvFacts) -> Self {
+        let repo_config =
+            common::load_repo_config(ctx, layout, COMMAND, RepoPersistPolicy::BestEffort).ok();
+        let component_index = repo_config
+            .as_ref()
+            .and_then(|cfg| load_optional_component_index(layout, env, cfg));
+        Self {
+            repo_config,
+            component_index,
+        }
+    }
+
+    fn rpm_backend(&self) -> Option<&BackendConfig> {
+        self.repo_config
+            .as_ref()
+            .and_then(|cfg| cfg.backends.get("rpm"))
+    }
+}
+
 pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
     let mut view = StateView::load(ctx, COMMAND, StateVisibility::UserPlusSystem)?;
     component_observation::normalize_view_states(&mut view);
@@ -228,25 +253,20 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
     let adapter_scan = common::build_adapter_manager(ctx).scan();
 
     let query = RpmPackageQuery::system();
-    // A named query uses the component index both to validate/resolve its
-    // identity and, in system mode, to map the observed RPM probe below.
-    // Loading remains best-effort so installed state is inspectable offline.
-    let repo_config = args
-        .component
-        .is_some()
-        .then(|| {
-            common::load_repo_config(ctx, &layout, COMMAND, RepoPersistPolicy::BestEffort).ok()
-        })
-        .flatten();
-    let rpm_backend = repo_config.as_ref().and_then(|c| c.backends.get("rpm"));
     let env = EnvService::detect();
-    let component_index = repo_config
-        .as_ref()
-        .and_then(|cfg| load_optional_component_index(&layout, &env, cfg));
+    // Exact local identities must stay offline and avoid provisioning repo.toml
+    // during read-only status.
+    let repo_context = OnceCell::new();
+    let load_repo_context =
+        || repo_context.get_or_init(|| StatusRepoContext::load(ctx, &layout, &env));
     let selected_component = args
         .component
         .as_deref()
-        .map(|target| resolve_component_target(target, &view, component_index.as_ref()))
+        .map(|target| {
+            resolve_component_target(target, &view, || {
+                load_repo_context().component_index.as_ref()
+            })
+        })
         .transpose()?;
 
     let system_scope_service = service_factory(InstallMode::System.as_str(), &env);
@@ -280,8 +300,15 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
         && ctx.install_mode == InstallMode::System
         && records.len() == 1
         && records[0].status == "not_installed"
-        && let Some(observed) =
-            observed_record(target, rpm_backend, component_index.as_ref(), &query)
+        && let Some(observed) = {
+            let repo_ctx = load_repo_context();
+            observed_record(
+                target,
+                repo_ctx.rpm_backend(),
+                repo_ctx.component_index.as_ref(),
+                &query,
+            )
+        }
     {
         records = vec![observed];
     }
@@ -303,6 +330,9 @@ pub fn handle(args: StatusArgs, ctx: &CliContext) -> Result<(), CliError> {
         render_warnings(&view.warnings);
         render_human(&records, ctx.verbose, ctx.no_color);
         render_quarantined(&quarantined, ctx.no_color);
+        if let Some(component) = selected_component.as_deref() {
+            common::print_aw_status_hint(Some(component));
+        }
     }
     Ok(())
 }
@@ -314,10 +344,10 @@ fn status_snapshot_cli_error(error: StatusSnapshotError) -> CliError {
     }
 }
 
-fn resolve_component_target(
+fn resolve_component_target<'a>(
     input: &str,
     view: &StateView,
-    component_index: Option<&ComponentIndex>,
+    component_index: impl FnOnce() -> Option<&'a ComponentIndex>,
 ) -> Result<String, CliError> {
     if view.has_exact_component(input) {
         return Ok(input.to_string());
@@ -325,7 +355,7 @@ fn resolve_component_target(
 
     // Exhaustive on the verdict so a future `IndexIdentity` variant is a
     // compile error here instead of silently collapsing into one refusal.
-    match resolve_index_identity(input, component_index) {
+    match resolve_index_identity(input, component_index()) {
         IndexIdentity::Resolved(component) => Ok(component),
         IndexIdentity::Unsupported => {
             reject_telemetry_service_target(input)?;
@@ -369,34 +399,34 @@ fn select_quarantined_from_view(
                 .filter(|q| selected.is_none_or(|name| q.record.name == name))
                 .map(|q| {
                     let scope = root.scope.label();
-                    let repair = scoped_component_command(scope, "repair", &q.record.name);
                     let forget = scoped_component_command(scope, "forget", &q.record.name);
+                    // Repair plans from component facts, so it can only
+                    // rebuild a component record; promising it for a kind
+                    // this version no longer manages would name an exit
+                    // that refuses.
+                    let hint = if q.record.kind == ObjectKind::Component {
+                        let repair = scoped_component_command(scope, "repair", &q.record.name);
+                        format!(
+                            "run `{repair}` to rebuild the record from system reality, or `{forget}` to drop it"
+                        )
+                    } else {
+                        format!("run `{forget}` to drop it")
+                    };
                     QuarantinedRecord {
                         name: q.record.name.clone(),
-                        kind: kind_label(q.record.kind).to_string(),
+                        kind: q.record.kind.label().to_string(),
                         scope: scope.to_string(),
                         status: "needs-attention",
                         version: q.record.version.clone(),
                         reason: quarantine_reason_text(&q.reason),
-                        hint: format!(
-                            "run `{repair}` to rebuild the record from system reality, or `{forget}` to drop it"
-                        ),
+                        hint,
                     }
                 })
         })
         .collect()
 }
 
-fn kind_label(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Component => "component",
-        ObjectKind::Adapter => "adapter",
-        ObjectKind::Osbase => "osbase",
-        ObjectKind::Capability => "capability",
-    }
-}
-
-fn quarantine_reason_text(reason: &QuarantineReason) -> String {
+pub(super) fn quarantine_reason_text(reason: &QuarantineReason) -> String {
     match reason {
         QuarantineReason::UnknownBackend { backend } => format!(
             "its record names install backend '{backend}', which this version cannot interpret"
@@ -822,49 +852,36 @@ fn record_from_object(
 /// build an `observed` record (§8). Returns `None` when nothing is installed
 /// or the host has no rpm tooling — the caller keeps the `not_installed` row.
 ///
-/// Read-only and best-effort: a single hard query failure on a candidate
-/// stops the probe (returns `None`) rather than failing `status`. `query` is
-/// injected so tests can drive this without a live rpmdb.
-fn observed_record(
+/// The fact itself is resolved by the shared
+/// [`component_observation::observed_rpm`] probe so `doctor` reports the same
+/// installedness; only the record projection is status-specific.
+pub(super) fn observed_record(
     component: &str,
     rpm_backend: Option<&BackendConfig>,
     component_index: Option<&ComponentIndex>,
     query: &dyn PackageQuery,
 ) -> Option<ComponentRecord> {
-    // Same resolver as adopt (§5), minus the CLI `--package` override (status
-    // takes no such flag).
-    let candidates =
-        rpm_package_candidates_with_index(None, rpm_backend, component_index, query, component)
-            .ok()?;
-    for target in candidates {
-        let Ok(Some(info)) = query.query_installed(&target.package) else {
-            // Not this candidate (absent), or a hard error / multi-version
-            // drift: status does not adjudicate drift, so move on.
-            continue;
-        };
-        let evr = info.version.to_string();
-        let source_repo = query.installed_origin(&target.package).ok().flatten();
-        return Some(ComponentRecord {
-            name: target.component,
-            status: "observed".to_string(),
-            scope: "system".to_string(),
-            active: false,
-            mutable_by_current_invocation: false,
-            shadowed_by: None,
-            state_path: None,
-            version: Some(evr.clone()),
-            installed_at: None,
-            last_operation_id: None,
-            enabled_features: Vec::new(),
-            health: Vec::new(),
-            adapters: Vec::new(),
-            rpm_package: Some(info.name),
-            rpm_evr: Some(evr),
-            rpm_source_repo: source_repo,
-            provisioned_packages: Vec::new(),
-        });
-    }
-    None
+    let observed =
+        component_observation::observed_rpm(component, rpm_backend, component_index, query)?;
+    Some(ComponentRecord {
+        name: observed.component,
+        status: "observed".to_string(),
+        scope: "system".to_string(),
+        active: false,
+        mutable_by_current_invocation: false,
+        shadowed_by: None,
+        state_path: None,
+        version: Some(observed.evr.clone()),
+        installed_at: None,
+        last_operation_id: None,
+        enabled_features: Vec::new(),
+        health: Vec::new(),
+        adapters: Vec::new(),
+        rpm_package: Some(observed.package),
+        rpm_evr: Some(observed.evr),
+        rpm_source_repo: observed.source_repo,
+        provisioned_packages: Vec::new(),
+    })
 }
 
 /// Compare an RPM component's recorded EVR against live rpmdb reality.
@@ -1372,9 +1389,41 @@ mod tests {
     }
 
     #[test]
+    fn resolve_component_target_skips_index_for_exact_local_component() {
+        let mut state = InstalledState::default();
+        state.objects.push(component_object(
+            "tokenless",
+            "1.0.0",
+            ObjectStatus::Installed,
+        ));
+        let view = scoped_status_view(state, InstalledState::default());
+
+        let component = resolve_component_target("tokenless", &view, || {
+            panic!("exact local component must not load the index")
+        })
+        .expect("exact local component");
+        assert_eq!(component, "tokenless");
+    }
+
+    #[test]
+    fn resolve_component_target_loads_index_for_non_local_alias() {
+        let view = scoped_status_view(InstalledState::default(), InstalledState::default());
+        let index = status_component_index();
+        let mut loads = 0;
+
+        let component = resolve_component_target("copilot-shell", &view, || {
+            loads += 1;
+            Some(&index)
+        })
+        .expect("non-local alias");
+        assert_eq!(component, "cosh");
+        assert_eq!(loads, 1);
+    }
+
+    #[test]
     fn telemetry_service_target_redirects_when_component_index_is_unavailable() {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("anolisa-telemetry", &view, None)
+        let error = resolve_component_target("anolisa-telemetry", &view, || None)
             .expect_err("a telemetry service is not a component target");
 
         assert_eq!(error.code(), "INVALID_ARGUMENT");
@@ -1397,12 +1446,12 @@ mod tests {
         let index = status_component_index();
 
         assert_eq!(
-            resolve_component_target("anolisa-telemetry", &view, Some(&index))
+            resolve_component_target("anolisa-telemetry", &view, || Some(&index))
                 .expect("exact component identity must win"),
             "anolisa-telemetry",
         );
         assert_eq!(
-            resolve_component_target("anolisa-telemetry", &view, None)
+            resolve_component_target("anolisa-telemetry", &view, || None)
                 .expect("exact component identity remains inspectable offline"),
             "anolisa-telemetry",
         );
@@ -1412,7 +1461,7 @@ mod tests {
     fn component_index_rejects_unsupported_target_with_discovery_help() {
         let index = status_component_index();
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("unknown-component", &view, Some(&index))
+        let error = resolve_component_target("unknown-component", &view, || Some(&index))
             .expect_err("an authoritative index can reject unknown names");
 
         assert_eq!(error.code(), "INVALID_ARGUMENT");
@@ -1428,11 +1477,12 @@ mod tests {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
 
         assert_eq!(
-            resolve_component_target("cosh", &view, Some(&index)).expect("canonical component"),
+            resolve_component_target("cosh", &view, || Some(&index)).expect("canonical component"),
             "cosh",
         );
         assert_eq!(
-            resolve_component_target("copilot-shell", &view, Some(&index)).expect("package alias"),
+            resolve_component_target("copilot-shell", &view, || Some(&index))
+                .expect("package alias"),
             "cosh",
         );
     }
@@ -1440,7 +1490,7 @@ mod tests {
     #[test]
     fn unknown_target_fails_when_component_index_is_unavailable() {
         let view = scoped_status_view(InstalledState::default(), InstalledState::default());
-        let error = resolve_component_target("unknown-component", &view, None)
+        let error = resolve_component_target("unknown-component", &view, || None)
             .expect_err("new component identities require the component index");
 
         assert_eq!(error.code(), "EXECUTION_FAILED");
@@ -1701,6 +1751,40 @@ name = "copilot-shell"
         assert_eq!(named.len(), 1);
         assert_eq!(named[0].name, "legacy-bare");
         assert!(select_quarantined_from_view(&view, Some("unrelated")).is_empty());
+    }
+
+    /// Repair rebuilds component records only, so a hint for a kind it cannot
+    /// rebuild must name just the exit that works.
+    #[test]
+    fn quarantined_legacy_kind_hint_offers_forget_only() {
+        use anolisa_core::state_migration::QuarantinedObject;
+
+        let mut view = scoped_status_view(InstalledState::default(), InstalledState::default());
+        let mut record = component_object("legacy-osbase", "1.0.0", ObjectStatus::Installed);
+        record.kind = ObjectKind::Osbase;
+        view.visible_roots[0]
+            .state
+            .quarantined
+            .push(QuarantinedObject {
+                record,
+                reason: QuarantineReason::NoEvidence,
+            });
+
+        let records = select_quarantined_from_view(&view, None);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, "osbase");
+        assert!(
+            records[0]
+                .hint
+                .contains("anolisa --install-mode user forget legacy-osbase"),
+            "{}",
+            records[0].hint
+        );
+        assert!(
+            !records[0].hint.contains("repair"),
+            "the hint must not promise an exit that refuses: {}",
+            records[0].hint
+        );
     }
 
     /// The `quarantined` key is new wire surface: it must be absent (not

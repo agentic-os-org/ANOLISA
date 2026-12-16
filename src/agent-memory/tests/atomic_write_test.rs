@@ -1,57 +1,50 @@
 use agent_memory::safe_fs;
+use agent_memory::tools::memory_import::{ImportStrategy, memory_import};
 use agent_memory::{config::AppConfig, service::MemoryService};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 fn setup() -> (tempfile::TempDir, MemoryService) {
+    setup_with_git(false)
+}
+
+fn setup_with_git(git_enabled: bool) -> (tempfile::TempDir, MemoryService) {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = AppConfig::default();
     cfg.memory.paths.base_dir = tmp.path().join("data").to_string_lossy().into_owned();
     cfg.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
     cfg.memory.mount.strategy = agent_memory::mount::MountStrategyKind::Userland;
     cfg.memory.index.enabled = false;
-    cfg.memory.git.enabled = false;
+    cfg.memory.git.enabled = git_enabled;
+    cfg.memory.git.auto_commit = git_enabled;
     (tmp, MemoryService::new(cfg).unwrap())
 }
 
-#[test]
-fn failed_edit_preserves_original_content() {
-    // Resource limits and signal dispositions affect the process, so isolate
-    // this probe in a dedicated child, never the whole test runner.
-    if std::env::var_os("ANOLISA_AUDIT_EDIT_CHILD").is_none() {
-        for operation in ["edit", "overwrite"] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "failed_edit_preserves_original_content",
-                    "--nocapture",
-                ])
-                .env("ANOLISA_AUDIT_EDIT_CHILD", operation)
-                .output()
-                .unwrap();
-            print!("{}", String::from_utf8_lossy(&output.stdout));
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            assert!(
-                String::from_utf8_lossy(&output.stdout).contains("atomic-write-child-completed")
-            );
-            assert!(
-                output.status.success(),
-                "failed edit destroyed the original contents"
-            );
-        }
-        return;
-    }
-    let (_tmp, svc) = setup();
-    let original = "original important memory";
-    svc.write("notes/important.md", original, false).unwrap();
-    let replacement = "N".repeat(128);
+const WRITE_FAILURE_CHILD: &str = "ANOLISA_AUDIT_EDIT_CHILD";
+
+fn run_write_failure_child(test: &str, operation: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(WRITE_FAILURE_CHILD, operation)
+        .output()
+        .unwrap();
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{operation} failed the write failure probe"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("atomic-write-child-completed"));
+}
+
+fn with_short_write<T>(operation: impl FnOnce() -> T) -> T {
     let mut old_limit = nix::libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: valid local pointers; this child owns the temporary soft limit
-    // and restores both process settings before any assertion.
+    // SAFETY: valid local pointers and a dedicated test process. Restore both
+    // process settings before inspecting the result or doing another write.
     let old_signal = unsafe {
         assert_eq!(
             nix::libc::getrlimit(nix::libc::RLIMIT_FSIZE, &mut old_limit),
@@ -65,16 +58,36 @@ fn failed_edit_preserves_original_content() {
         assert_eq!(nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &limit), 0);
         signal
     };
-    let result = if std::env::var("ANOLISA_AUDIT_EDIT_CHILD").unwrap() == "edit" {
-        svc.edit("notes/important.md", original, &replacement)
-    } else {
-        svc.write("notes/important.md", &replacement, true)
-            .map(|_| ())
-    };
+    let result = operation();
     unsafe {
         assert_eq!(nix::libc::setrlimit(nix::libc::RLIMIT_FSIZE, &old_limit), 0);
         nix::libc::signal(nix::libc::SIGXFSZ, old_signal);
     }
+    result
+}
+
+#[test]
+fn failed_edit_preserves_original_content() {
+    // Resource limits and signal dispositions affect the process, so isolate
+    // this probe in a dedicated child, never the whole test runner.
+    if std::env::var_os(WRITE_FAILURE_CHILD).is_none() {
+        for operation in ["edit", "overwrite"] {
+            run_write_failure_child("failed_edit_preserves_original_content", operation);
+        }
+        return;
+    }
+    let (_tmp, svc) = setup();
+    let original = "original important memory";
+    svc.write("notes/important.md", original, false).unwrap();
+    let replacement = "N".repeat(128);
+    let result = with_short_write(|| {
+        if std::env::var(WRITE_FAILURE_CHILD).unwrap() == "edit" {
+            svc.edit("notes/important.md", original, &replacement)
+        } else {
+            svc.write("notes/important.md", &replacement, true)
+                .map(|_| ())
+        }
+    });
     let actual = svc.read("notes/important.md").unwrap();
     assert_eq!(
         std::fs::read_dir(svc.mount.root.join("notes"))
@@ -98,6 +111,76 @@ fn failed_edit_preserves_original_content() {
             .to_string_lossy()
             .starts_with(".memory-write-")
     }));
+    println!("atomic-write-child-completed");
+}
+
+#[test]
+fn failed_revert_preserves_uncommitted_content() {
+    if std::env::var_os(WRITE_FAILURE_CHILD).is_none() {
+        run_write_failure_child("failed_revert_preserves_uncommitted_content", "revert");
+        return;
+    }
+    let (_tmp, svc) = setup_with_git(true);
+    let path = "notes/important.md";
+    let saved = "N".repeat(128);
+    svc.write(path, &saved, false).unwrap();
+    let original = "original important memory";
+    let file = svc.mount.root.join(path);
+    std::fs::write(&file, original).unwrap();
+
+    let result = with_short_write(|| svc.mem_revert(path));
+    assert!(result.is_err(), "the kernel must reject the replacement");
+    assert_eq!(svc.read(path).unwrap(), original);
+
+    svc.mem_revert(path).unwrap();
+    assert_eq!(svc.read(path).unwrap(), saved);
+    std::fs::remove_file(file).unwrap();
+    svc.mem_revert(path).unwrap();
+    assert_eq!(svc.read(path).unwrap(), saved);
+    println!("atomic-write-child-completed");
+}
+
+#[test]
+fn failed_merge_import_preserves_existing_content() {
+    if std::env::var_os(WRITE_FAILURE_CHILD).is_none() {
+        run_write_failure_child(
+            "failed_merge_import_preserves_existing_content",
+            "merge import",
+        );
+        return;
+    }
+    let (_tmp, svc) = setup();
+    let path = "notes/important.md";
+    let original = "original important memory";
+    svc.write(path, original, false).unwrap();
+    let replacement = "N".repeat(128);
+    let archive = serde_json::json!({
+        "version": "1.0",
+        "format": "anolisa-memory-archive",
+        "exported_at": "2026-10-03T00:00:00Z",
+        "agent_id": "tester",
+        "user_id": "tester",
+        "total_memories": 1,
+        "stats": { "by_category": {}, "by_source": {}, "total_bytes": 128 },
+        "memories": [{ "path": path, "frontmatter": { "id": "test" }, "content": replacement }],
+        "tasks": [],
+    })
+    .to_string();
+
+    let failed =
+        with_short_write(|| memory_import(&svc, &archive, ImportStrategy::Merge, false)).unwrap();
+    assert!(
+        failed.contains("1 errors") && failed.contains(path),
+        "{failed}"
+    );
+    assert_eq!(svc.read(path).unwrap(), original);
+
+    let retried = memory_import(&svc, &archive, ImportStrategy::Merge, false).unwrap();
+    assert!(
+        retried.contains("1 overwritten") && retried.contains("0 errors"),
+        "{retried}"
+    );
+    assert!(svc.read(path).unwrap().contains(&replacement));
     println!("atomic-write-child-completed");
 }
 

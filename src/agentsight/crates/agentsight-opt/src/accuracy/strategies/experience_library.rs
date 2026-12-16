@@ -15,7 +15,7 @@
 //! the accuracy and the cost page. Same overlap applies to the perf strategy of
 //! the same name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -86,6 +86,32 @@ struct LessonsOutput {
     lessons: Vec<Lesson>,
 }
 
+/// Build a deterministic unique signal ID: uses `anchor_id` when non-empty
+/// or `#{fallback_idx}` when blank, disambiguating any remaining collisions.
+fn unique_signal_id(
+    prefix: &str,
+    anchor_id: &str,
+    fallback_idx: usize,
+    used: &mut HashSet<String>,
+) -> String {
+    let base = if anchor_id.is_empty() {
+        format!("{prefix}:#{fallback_idx}")
+    } else {
+        format!("{prefix}:{anchor_id}")
+    };
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut seq = 2usize;
+    loop {
+        let candidate = format!("{base}#{seq}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 pub struct ExperienceLibraryStrategy;
 
 impl ExperienceLibraryStrategy {
@@ -93,28 +119,9 @@ impl ExperienceLibraryStrategy {
         Self
     }
 
-    /// The command a call ran, when its arguments carry one.
-    ///
-    /// [`ToolCallRecord::cmd`] is the argument JSON (see `types.rs`), not a
-    /// command, so matching `BACKTRACK_KEYWORDS` against it reads *arguments*
-    /// as actions: an `Edit` quoting `git reset --hard`, a `Grep` for
-    /// `git stash`, or a `Read` of `docs/回退.md` all signalled a reversal
-    /// no tool ever ran. Read the command argument instead, and treat a call
-    /// that does not carry one as not a backtrack. Same shape as the merged
-    /// `verify_before_done` helper (2479ca543).
+    /// Read complete execution evidence, never the truncated display preview.
     fn command_of(call: &ToolCallRecord) -> Option<String> {
-        const COMMAND_KEYS: [&str; 3] = ["command", "cmd", "script"];
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&call.cmd) {
-            return COMMAND_KEYS
-                .iter()
-                .find_map(|k| json.get(k).and_then(|v| v.as_str()))
-                .filter(|c| !c.is_empty())
-                .map(str::to_string);
-        }
-        // The summary is truncated, so a long argument string does not parse.
-        // A file-scoped call is never a command; for a command-scoped one the
-        // truncated summary *is* the command text.
-        call.target.is_none().then(|| call.cmd.clone())
+        call.execution_command()
     }
 
     /// Compute all inefficiency signals from tool calls.
@@ -125,24 +132,31 @@ impl ExperienceLibraryStrategy {
         //    tool's `cmd` is the arguments JSON truncated at 50 chars, so two
         //    rewrites of one file never share it; the recorded `target` is the
         //    stable identity for write tools (see trace::file_target). Other
-        //    tools keep the command summary: repeated greps in one directory are
+        //    commands use their complete execution identity. Other
+        //    tools keep the argument summary: repeated greps in one directory are
         //    exploration, not rework.
         fn cluster_key(c: &ToolCallRecord) -> (&str, &str) {
             let target = crate::cost::is_write_tool(&c.name)
                 .then_some(c.target.as_deref())
                 .flatten();
-            (c.name.as_str(), target.unwrap_or(c.cmd.as_str()))
+            (
+                c.name.as_str(),
+                target.or(c.command.as_deref()).unwrap_or(c.cmd.as_str()),
+            )
         }
-        let mut counts: HashMap<(&str, &str), (usize, &str)> = HashMap::new();
-        for c in calls {
+        let mut counts: HashMap<(&str, &str), (usize, &str, usize)> = HashMap::new();
+        for (idx, c) in calls.iter().enumerate() {
             let entry = counts
                 .entry(cluster_key(c))
-                .or_insert((0, c.call_id.as_str()));
+                .or_insert((0, c.call_id.as_str(), idx));
             entry.0 += 1;
+            if entry.1.trim().is_empty() && !c.call_id.trim().is_empty() {
+                entry.1 = c.call_id.as_str();
+            }
         }
         let mut clusters: Vec<_> = counts
             .into_iter()
-            .filter(|(_, (n, _))| *n >= REPEAT_MIN)
+            .filter(|(_, (n, _, _))| *n >= REPEAT_MIN)
             .collect();
         // `counts` is a HashMap, whose iteration order is randomized per map
         // instance, so clusters tying on repeat count kept the map's random
@@ -150,12 +164,24 @@ impl ExperienceLibraryStrategy {
         // it) then differed between runs of the same trace. Break ties by
         // cluster key.
         clusters.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
-        for ((name, cmd), (n, first_id)) in clusters {
+        let mut used_signal_ids = HashSet::new();
+        for ((name, cmd), (n, first_id, first_idx)) in clusters {
             let cmd_short: String = cmd.chars().take(80).collect();
+            let anchor_id = if first_id.trim().is_empty() {
+                ""
+            } else {
+                first_id
+            };
+            let id = unique_signal_id(
+                &format!("repeat_cluster:{name}:{cmd_short}"),
+                anchor_id,
+                first_idx,
+                &mut used_signal_ids,
+            );
             signals.push(Signal {
-                id: format!("repeat_cluster:{name}:{cmd_short}"),
+                id,
                 desc: format!("重复调用簇：{name} `{cmd_short}` 共 {n} 次"),
-                first_call_id: first_id.to_string(),
+                first_call_id: anchor_id.to_string(),
             });
         }
 
@@ -170,15 +196,26 @@ impl ExperienceLibraryStrategy {
                 }
                 let chain_len = j - i + 1;
                 if chain_len >= ERROR_CHAIN_MIN {
+                    let anchor_id = if calls[i].call_id.trim().is_empty() {
+                        ""
+                    } else {
+                        calls[i].call_id.as_str()
+                    };
+                    let id = unique_signal_id(
+                        &format!("error_chain:{}", calls[i].name),
+                        anchor_id,
+                        i,
+                        &mut used_signal_ids,
+                    );
                     signals.push(Signal {
-                        id: format!("error_chain:{}:{}", calls[i].name, calls[i].call_id),
+                        id,
                         desc: format!(
                             "连续报错重试链：{} 连续失败 {} 次（起始命令 `{}`）",
                             calls[i].name,
                             chain_len,
                             calls[i].cmd.chars().take(80).collect::<String>()
                         ),
-                        first_call_id: calls[i].call_id.clone(),
+                        first_call_id: anchor_id.to_string(),
                     });
                 }
                 i = j + 1;
@@ -188,25 +225,85 @@ impl ExperienceLibraryStrategy {
         }
 
         // 3. Backtrack commands: the command a call ran, never its arguments.
-        for c in calls {
+        for (idx, c) in calls.iter().enumerate() {
             let Some(command) = Self::command_of(c) else {
                 continue;
             };
             let lc = command.to_lowercase();
             if is_backtrack_cmd(&lc) {
+                let anchor_id = if c.call_id.trim().is_empty() {
+                    ""
+                } else {
+                    c.call_id.as_str()
+                };
+                let id = unique_signal_id("backtrack", anchor_id, idx, &mut used_signal_ids);
                 signals.push(Signal {
-                    id: format!("backtrack:{}", c.call_id),
-                    desc: format!(
-                        "回退操作：{} `{}`",
-                        c.name,
-                        c.cmd.chars().take(80).collect::<String>()
-                    ),
-                    first_call_id: c.call_id.clone(),
+                    id,
+                    desc: format!("回退操作：{} `{}`", c.name, command),
+                    first_call_id: anchor_id.to_string(),
                 });
             }
         }
 
         signals
+    }
+
+    fn format_signals_for_prompt(signals: &[Signal]) -> String {
+        signals
+            .iter()
+            .map(|s| {
+                if s.first_call_id.trim().is_empty() {
+                    format!("- [{}] {}", s.id, s.desc)
+                } else {
+                    format!("- [{}] {} (call_id={})", s.id, s.desc, s.first_call_id)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn lessons_to_issues(
+        lessons: Vec<Lesson>,
+        signals: &[Signal],
+        tool_calls: &[ToolCallRecord],
+    ) -> Vec<RawIssue> {
+        lessons
+            .into_iter()
+            .filter(|l| l.wasted)
+            .map(|l| {
+                // Anchor to a real non-empty call_id if it matches; otherwise fall back
+                // to the signal's non-empty first_call_id when the signal id matches.
+                let call_id = (!l.call_id.trim().is_empty())
+                    .then(|| {
+                        tool_calls
+                            .iter()
+                            .find(|c| c.call_id == l.call_id)
+                            .map(|c| c.call_id.clone())
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        signals
+                            .iter()
+                            .find(|s| s.id == l.signal)
+                            .map(|s| s.first_call_id.clone())
+                            .filter(|id| !id.trim().is_empty())
+                    });
+
+                RawIssue {
+                    symptom: format!("低效轮次: {}", l.scene),
+                    defect_type: DefectType::Workflow,
+                    primary_object: RootObject::Skill,
+                    evidence_tier: EvidenceTier::L1,
+                    tool_call_id: call_id,
+                    detail: format!("错误做法: {}。信号: {}", l.wrong_way, l.signal),
+                    verify: "确认该重复/回退确实未带来新信息；轮询等待类场景为误报。".into(),
+                    fix: format!(
+                        "经验条目 — 场景: {}；错误做法: {}；正确做法: {}。注入 Skill 或 system prompt 避免重复踩坑。",
+                        l.scene, l.wrong_way, l.right_way
+                    ),
+                }
+            })
+            .collect()
     }
 }
 
@@ -228,11 +325,7 @@ impl Detector for ExperienceLibraryStrategy {
             signals.len()
         );
 
-        let signals_text: String = signals
-            .iter()
-            .map(|s| format!("- [{}] {} (call_id={})", s.id, s.desc, s.first_call_id))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let signals_text = Self::format_signals_for_prompt(&signals);
 
         let messages = vec![
             ChatMessage::system(SYSTEM_PROMPT),
@@ -255,46 +348,12 @@ impl Detector for ExperienceLibraryStrategy {
             }
             Err(e) => {
                 ctx.judgments.record_failure(&e);
-                tracing::warn!("[experience_library] LLM judgment failed: {e}");
+                tracing::warn!("[experience_library] LLM judgment failed: {e:#}");
                 return vec![];
             }
         };
 
-        output
-            .lessons
-            .into_iter()
-            .filter(|l| l.wasted)
-            .map(|l| {
-                // Anchor to a real call_id if it matches; otherwise fall back
-                // to the signal's own first_call_id when the signal id matches.
-                let call_id = ctx
-                    .inv
-                    .tool_calls
-                    .iter()
-                    .find(|c| c.call_id == l.call_id)
-                    .map(|c| c.call_id.clone())
-                    .or_else(|| {
-                        signals
-                            .iter()
-                            .find(|s| s.id == l.signal)
-                            .map(|s| s.first_call_id.clone())
-                    });
-
-                RawIssue {
-                    symptom: format!("低效轮次: {}", l.scene),
-                    defect_type: DefectType::Workflow,
-                    primary_object: RootObject::Skill,
-                    evidence_tier: EvidenceTier::L1,
-                    tool_call_id: call_id,
-                    detail: format!("错误做法: {}。信号: {}", l.wrong_way, l.signal),
-                    verify: "确认该重复/回退确实未带来新信息；轮询等待类场景为误报。".into(),
-                    fix: format!(
-                        "经验条目 — 场景: {}；错误做法: {}；正确做法: {}。注入 Skill 或 system prompt 避免重复踩坑。",
-                        l.scene, l.wrong_way, l.right_way
-                    ),
-                }
-            })
-            .collect()
+        Self::lessons_to_issues(output.lessons, &signals, &ctx.inv.tool_calls)
     }
 }
 
@@ -311,6 +370,8 @@ mod tests {
             cmd: cmd.into(),
             err: false,
             target: None,
+            extra_targets: Vec::new(),
+            command: None,
             result_tokens: None,
         }
     }
@@ -355,6 +416,8 @@ mod tests {
             cmd: cmd.into(),
             err,
             target: None,
+            extra_targets: Vec::new(),
+            command: None,
             result_tokens: None,
         }
     }
@@ -551,5 +614,189 @@ mod tests {
             vec!["Bash_1", "Bash_2"],
             "real reversals must still signal: {signals:?}"
         );
+    }
+
+    #[test]
+    fn lessons_to_issues_ignores_empty_call_id_and_empty_fallback() {
+        let mut ws_read = make_call("Read", "src/ws.rs", 0.5, false);
+        ws_read.call_id = "  ".into();
+        let mut idless_read = make_call("Read", "src/lib.rs", 1.0, false);
+        idless_read.call_id.clear();
+        let mut real_bash = make_call("Bash", "cargo test", 2.0, false);
+        real_bash.call_id = "c5".into();
+        let tool_calls = vec![ws_read, idless_read, real_bash];
+
+        let signals = vec![
+            Signal {
+                id: "sig-fallback".into(),
+                desc: "has fallback id".into(),
+                first_call_id: "c5".into(),
+            },
+            Signal {
+                id: "sig-empty".into(),
+                desc: "empty fallback id".into(),
+                first_call_id: String::new(),
+            },
+            Signal {
+                id: "sig-ws".into(),
+                desc: "whitespace fallback id".into(),
+                first_call_id: "  ".into(),
+            },
+        ];
+
+        let lessons = vec![
+            Lesson {
+                signal: "sig-fallback".into(),
+                wasted: true,
+                scene: "uses fallback".into(),
+                wrong_way: "retry".into(),
+                right_way: "fix first".into(),
+                call_id: String::new(),
+            },
+            Lesson {
+                signal: "sig-empty".into(),
+                wasted: true,
+                scene: "unanchored empty".into(),
+                wrong_way: "retry".into(),
+                right_way: "fix first".into(),
+                call_id: "  ".into(),
+            },
+            Lesson {
+                signal: "sig-ws".into(),
+                wasted: true,
+                scene: "unanchored ws".into(),
+                wrong_way: "retry".into(),
+                right_way: "fix first".into(),
+                call_id: "  ".into(),
+            },
+        ];
+
+        let issues = ExperienceLibraryStrategy::lessons_to_issues(lessons, &signals, &tool_calls);
+        assert_eq!(issues.len(), 3);
+        assert_eq!(issues[0].tool_call_id.as_deref(), Some("c5"));
+        assert_eq!(issues[1].tool_call_id, None);
+        assert_eq!(issues[2].tool_call_id, None);
+    }
+
+    #[test]
+    fn repeat_cluster_adopts_first_non_empty_call_id() {
+        let mut c1 = call("Bash", "npm test", 1);
+        c1.call_id.clear();
+        let mut c2 = call("Bash", "npm test", 2);
+        c2.call_id = "c2".into();
+        let mut c3 = call("Bash", "npm test", 3);
+        c3.call_id = "c3".into();
+
+        let signals = ExperienceLibraryStrategy::compute_signals(&[c1, c2, c3]);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].first_call_id, "c2");
+    }
+
+    #[test]
+    fn blank_id_signals_keep_distinct_ids_and_clean_prompt() {
+        // Two blank-ID Bash error chains separated by a successful call.
+        let mut chain_calls = vec![
+            make_call("Bash", "cmd1", 1.0, true),
+            make_call("Bash", "cmd2", 2.0, true),
+            make_call("Bash", "ok", 3.0, false),
+            make_call("Bash", "cmd3", 4.0, true),
+            make_call("Bash", "cmd4", 5.0, true),
+        ];
+        for c in &mut chain_calls {
+            c.call_id.clear();
+        }
+        let chain_signals = ExperienceLibraryStrategy::compute_signals(&chain_calls);
+        assert_eq!(chain_signals.len(), 2);
+        assert_eq!(chain_signals[0].id, "error_chain:Bash:#0");
+        assert_eq!(chain_signals[1].id, "error_chain:Bash:#3");
+        assert!(chain_signals.iter().all(|s| s.first_call_id.is_empty()));
+
+        // Two blank-ID backtracks.
+        let mut bt1 = make_call("Bash", "git reset --hard", 1.0, false);
+        bt1.call_id.clear();
+        let mut bt2 = make_call("Bash", "git revert HEAD", 2.0, false);
+        bt2.call_id = "  ".into();
+        let bt_signals = ExperienceLibraryStrategy::compute_signals(&[bt1, bt2]);
+        assert_eq!(bt_signals.len(), 2);
+        assert_eq!(bt_signals[0].id, "backtrack:#0");
+        assert_eq!(bt_signals[1].id, "backtrack:#1");
+
+        // Two all-id-less repeat clusters sharing an 80-character command prefix.
+        let shared_prefix = "x".repeat(80);
+        let cmd_a = format!("{shared_prefix} alpha");
+        let cmd_b = format!("{shared_prefix} beta");
+        let mut repeat_calls = Vec::new();
+        for (i, cmd) in [&cmd_a, &cmd_a, &cmd_a, &cmd_b, &cmd_b, &cmd_b]
+            .into_iter()
+            .enumerate()
+        {
+            let mut c = call("Bash", cmd, i);
+            c.call_id.clear();
+            repeat_calls.push(c);
+        }
+        let repeat_signals = ExperienceLibraryStrategy::compute_signals(&repeat_calls);
+        assert_eq!(repeat_signals.len(), 2);
+        assert_ne!(repeat_signals[0].id, repeat_signals[1].id);
+        assert!(repeat_signals.iter().all(|s| s.first_call_id.is_empty()));
+
+        // Prompt omits `(call_id=)` for blank IDs and keeps it for anchored signals.
+        let prompt_text = ExperienceLibraryStrategy::format_signals_for_prompt(&[
+            bt_signals[0].clone(),
+            Signal {
+                id: "backtrack:c5".into(),
+                desc: "回退操作：Bash `git revert HEAD`".into(),
+                first_call_id: "c5".into(),
+            },
+        ]);
+        let lines: Vec<&str> = prompt_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].contains("(call_id="));
+        assert!(lines[1].ends_with("(call_id=c5)"));
+    }
+}
+
+#[cfg(test)]
+mod full_command_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn backtrack_signals_use_full_inventory_arguments() {
+        let command = format!("cd /workspace/{} && git reset --hard", "nested/".repeat(20));
+        for (arguments, expected) in [
+            (json!({"command":command}), 1),
+            (json!({"command":["git","reset","--hard"]}), 1),
+            (
+                json!({"todos":[format!("git reset later {}", "pending ".repeat(20))]}),
+                0,
+            ),
+        ] {
+            let trajectory = crate::AtifTrajectory::from_json(&json!({"schema_version":"ATIF-v1.7","steps":[{"step_id":1,"source":"agent","tool_calls":[{"tool_call_id":"call","function_name":"tool","arguments":arguments}]}]}).to_string()).unwrap();
+            let inventory = crate::trace::build_inventory(&trajectory);
+            assert_eq!(
+                ExperienceLibraryStrategy::compute_signals(&inventory.tool_calls).len(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn different_commands_with_one_display_prefix_are_not_retries() {
+        let inventory = |suffixes: &[&str]| {
+            let calls: Vec<_> = suffixes.iter().enumerate().map(|(index,suffix)| {
+                json!({"tool_call_id":format!("call-{index}"),"function_name":"Bash","arguments":{"command":format!("cd /workspace/{} && cat {suffix}","nested/".repeat(20))}})
+            }).collect();
+            crate::trace::build_inventory(&crate::AtifTrajectory::from_json(&json!({"schema_version":"ATIF-v1.7","steps":[{"step_id":1,"source":"agent","tool_calls":calls}]}).to_string()).unwrap())
+        };
+        let distinct = inventory(&["a.rs", "b.rs", "c.rs"]);
+        assert!(distinct
+            .tool_calls
+            .windows(2)
+            .all(|pair| pair[0].cmd == pair[1].cmd));
+        assert!(ExperienceLibraryStrategy::compute_signals(&distinct.tool_calls).is_empty());
+        let repeated = inventory(&["a.rs", "a.rs", "a.rs", "b.rs", "b.rs", "b.rs"]);
+        let signals = ExperienceLibraryStrategy::compute_signals(&repeated.tool_calls);
+        assert_eq!(signals.len(), 2);
+        assert_ne!(signals[0].id, signals[1].id);
     }
 }

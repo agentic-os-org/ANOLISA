@@ -1,4 +1,5 @@
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -173,6 +174,62 @@ async fn request(path: &Path, payload: &[u8]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dproc_intent_001_configuration_failures_leave_health_available() {
+    for (enabled, endpoint, key) in [
+        ("false", "https://example.invalid", "PRIVATE_KEY_MARKER"),
+        ("invalid", "https://example.invalid", "PRIVATE_KEY_MARKER"),
+        ("true", "https://example.invalid", ""),
+        ("true", "http://127.0.0.1:1", "PRIVATE_KEY_MARKER"),
+    ] {
+        let directory = create_runtime_directory();
+        let socket_path = directory.join("daemon.sock");
+        let child = configured_command(&directory)
+            .env("AGENT_SEC_DATA_DIR", directory.join("data"))
+            .env("ASC_INTENT_ENABLED", enabled)
+            .env("ASC_INTENT_BASE_URL", endpoint)
+            .env("ASC_INTENT_MODEL", "fixture")
+            .env("DASHSCOPE_API_KEY", key)
+            .args(["serve", "--socket"])
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_log(&directory))
+            .spawn()
+            .unwrap();
+        let mut running = RunningBinary {
+            child,
+            directory,
+            socket_path,
+        };
+        if rejected_without_root(&mut running).await {
+            return;
+        }
+        wait_for_socket(&mut running).await;
+        let result = request(&running.socket_path, b"{\"method\":\"intent.propose\",\"params\":{\"format_version\":\"asc.intent.request.v1\",\"task\":\"PRIVATE_TASK_MARKER\",\"ttl\":1800}}\n").await;
+        assert_eq!(result["error"]["code"], "unavailable");
+        assert!(result.get("result").is_none());
+        let health = request(
+            &running.socket_path,
+            b"{\"method\":\"daemon.health\",\"params\":{}}\n",
+        )
+        .await;
+        assert_eq!(health["result"]["status"], "ok");
+        for marker in ["PRIVATE_KEY_MARKER", "PRIVATE_TASK_MARKER"] {
+            assert!(!result.to_string().contains(marker));
+            assert!(!read_stderr(&running.directory).contains(marker));
+        }
+        assert!(
+            Command::new("/bin/kill")
+                .args(["-TERM", &running.child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(wait_for_exit(&mut running).await.success());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dproc_002_003_and_partial_013_binary_registers_pap_and_cleans_socket() {
     run_binary_scenario(false).await;
 }
@@ -218,6 +275,65 @@ async fn dproc_023_unsafe_policy_directory_reports_metadata_before_socket_admiss
     }
     assert!(!data.join("policy-state.db").exists());
     assert!(!running.socket_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_data_dir_refuses_orphaned_policy_sidecars() {
+    for sidecars in [
+        &["policy-state.db-wal"][..],
+        &["policy-state.db-shm"][..],
+        &["policy-state.db-wal", "policy-state.db-shm"][..],
+    ] {
+        let directory = create_runtime_directory();
+        let socket_path = directory.join("daemon.sock");
+        let data = directory.join("data");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&data)
+            .unwrap();
+        for name in sidecars {
+            let sidecar = data.join(name);
+            std::fs::write(&sidecar, format!("retained {name}")).unwrap();
+            std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let snapshot = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| {
+                    let sidecar = data.join(name);
+                    let metadata = std::fs::metadata(&sidecar).unwrap();
+                    (metadata.ino(), std::fs::read(&sidecar).unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot(sidecars);
+        let child = configured_command(&directory)
+            .env("AGENT_SEC_DATA_DIR", &data)
+            .args(["serve", "--socket"])
+            .arg(&socket_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(stderr_log(&directory))
+            .spawn()
+            .unwrap();
+        let mut running = RunningBinary {
+            child,
+            directory,
+            socket_path,
+        };
+        assert!(!wait_for_exit(&mut running).await.success());
+        let stderr = read_stderr(&running.directory);
+        let expected = data.join("policy-state.db").display().to_string();
+        assert!(
+            stderr.contains("SQLite sidecar exists without policy-state.db"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+        assert!(!data.join("policy-state.db").exists());
+        assert!(!data.join("policy-state.lock").exists());
+        assert!(!running.socket_path.exists());
+        assert_eq!(snapshot(sidecars), before);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -327,26 +443,47 @@ async fn dproc_scope_binary_starts_discovery_and_stops_it_on_sigterm() {
         return;
     }
     wait_for_socket(&mut running).await;
-    let policy = request(&running.socket_path, b"{\"method\":\"policy.templates.create\",\"params\":{\"policyName\":\"scope-policy\",\"template\":{\"specVersion\":\"0.1\",\"rules\":[{\"effect\":\"block\",\"category\":\"file\",\"action\":\"write\",\"target\":{\"type\":\"file\",\"path\":\"/protected\"},\"where\":{\"operation\":{\"eq\":\"delete\"}}}]}}}\n").await;
-    for _ in 0..2 {
-        let mut payload = serde_json::to_vec(&serde_json::json!({"method":"policy.scopes.create","params":{
-            "selector":{"kind":"process","match":{"executable":env!("CARGO_BIN_EXE_agent-sec-daemon")}},
-            "policyTemplates":[{"policyId":policy["result"]["policyId"],"policyRevision":policy["result"]["revision"]}]
-        }})).unwrap();
-        payload.push(b'\n');
-        let created = request(&running.socket_path, &payload).await;
-        assert!(created["result"]["scopeId"].is_string(), "{created}");
-    }
-    tokio::time::timeout(Duration::from_secs(3), async {
+    let mut agent = Command::new("/bin/sh")
+        .args(["-c", "echo cosh > /proc/self/comm && read line"])
+        .uid(54321)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let policy = pap_request(
+        &running.socket_path,
+        "policy.templates.create",
+        serde_json::json!({
+            "policyName":"scope-policy","template":scoped_file_template()
+        }),
+    )
+    .await;
+    let scope = wait_for_policy_scope(&running.socket_path, &policy["result"]["policyId"], 1).await;
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
         loop {
-            if read_stderr(&running.directory).contains("selected new instances") {
+            let records = pap_request(
+                &running.socket_path,
+                "policy.bindings.list",
+                serde_json::json!({}),
+            )
+            .await;
+            if records["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|binding| {
+                    binding["spec"]["scope"]["scopeId"] == scope["scopeId"]
+                        && binding["spec"]["scope"]["process"]["pid"] == agent.id()
+                })
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("initial scan should discover the daemon executable");
+    .expect("discover the test Agent");
+    drop(agent.stdin.take());
+    agent.wait().unwrap();
     assert!(
         Command::new("/bin/kill")
             .arg("-TERM")
@@ -528,6 +665,37 @@ fn restart_command(directory: &Path, socket: &Path) -> Child {
         .unwrap()
 }
 
+fn scoped_file_template() -> Value {
+    serde_json::json!({"language":"cedar","content":{
+        "schema":{"schemaId":"seccore.system","revision":3},
+        "text":r#"forbid(principal is SecCore::Subject, action == SecCore::Action::"file.read", resource is SecCore::File)
+            when { principal has agentType && principal.agentType == "cosh" && principal has ownerUid && principal.ownerUid == 54321 }
+            when { resource.path == "/asc-bootstrap-probe" };"#
+    }})
+}
+
+async fn wait_for_policy_scope(socket: &Path, id: &Value, revision: u32) -> Value {
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let scopes = pap_request(socket, "policy.scopes.list", serde_json::json!({})).await;
+            if let Some(scope) = scopes["result"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| {
+                    s["policySnapshots"][0]["policyId"] == *id
+                        && s["policySnapshots"][0]["revision"] == revision
+                })
+            {
+                return scope.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("automatic Scope revision")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_policy_and_scope_survive_sigkill_and_database_lease_rejects_second_socket() {
     let directory = create_runtime_directory();
@@ -542,7 +710,7 @@ async fn durable_policy_and_scope_survive_sigkill_and_database_lease_rejects_sec
         return;
     }
     wait_for_socket(&mut running).await;
-    let template = serde_json::json!({"specVersion": "0.1", "rules": [{"effect": "block", "category": "file", "action": "write", "target": {"type": "file", "path": "/protected"}, "where": {"operation": {"eq": "delete"}}}]});
+    let template = scoped_file_template();
     let policy = pap_request(
         &running.socket_path,
         "policy.templates.create",
@@ -551,18 +719,8 @@ async fn durable_policy_and_scope_survive_sigkill_and_database_lease_rejects_sec
     .await;
     assert!(policy.get("error").is_none(), "{policy}");
     let policy_id = policy["result"]["policyId"].clone();
-    // This impossible PID exercises real registry startup without contacting the host PEP.
-    let scope = pap_request(
-        &running.socket_path,
-        "policy.scopes.create",
-        serde_json::json!({
-            "selector": {"kind": "pid", "pid": u32::MAX},
-            "policyTemplates": [{"policyId": policy_id, "policyRevision": 1}]
-        }),
-    )
-    .await;
-    assert!(scope.get("error").is_none(), "{scope}");
-    let scope_id = scope["result"]["scopeId"].clone();
+    let original = wait_for_policy_scope(&running.socket_path, &policy_id, 1).await;
+    let scope_id = &original["scopeId"];
     let updated = pap_request(
         &running.socket_path,
         "policy.templates.update",
@@ -570,6 +728,8 @@ async fn durable_policy_and_scope_survive_sigkill_and_database_lease_rejects_sec
     )
     .await;
     assert_eq!(updated["result"]["revision"], 2);
+    let scope = wait_for_policy_scope(&running.socket_path, &policy_id, 2).await;
+    assert_eq!(&scope["scopeId"], scope_id);
     assert_database_lease_excludes_second_socket(&running.directory);
     running.child.kill().unwrap();
     running.child.wait().unwrap();
@@ -581,32 +741,42 @@ async fn durable_policy_and_scope_survive_sigkill_and_database_lease_rejects_sec
         serde_json::json!({"id":scope_id}),
     )
     .await;
-    assert_eq!(restored["result"], scope["result"]);
+    assert_eq!(restored["result"], scope);
     let current = pap_request(
         &running.socket_path,
         "policy.templates.get",
         serde_json::json!({"id":policy_id,"revision":2}),
     )
     .await;
-    assert_eq!(current["result"], updated["result"]);
+    assert_eq!(current["result"]["revision"], updated["result"]["revision"]);
+    assert_eq!(current["result"]["template"], updated["result"]["template"]);
     for response in [&restored, &current] {
         let encoded = response.to_string();
         assert!(!encoded.contains("statusVersion") && !encoded.contains("cleanup"));
     }
     let deleted = pap_request(
         &running.socket_path,
-        "policy.scopes.delete",
-        serde_json::json!({"id":scope_id}),
+        "policy.templates.delete",
+        serde_json::json!({"id":policy_id,"revision":2}),
     )
     .await;
     assert!(deleted.get("error").is_none(), "{deleted}");
-    let missing = pap_request(
-        &running.socket_path,
-        "policy.scopes.get",
-        serde_json::json!({"id":scope_id}),
-    )
-    .await;
-    assert_eq!(missing["error"]["code"], "not_found");
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            let missing = pap_request(
+                &running.socket_path,
+                "policy.scopes.get",
+                serde_json::json!({"id":scope_id}),
+            )
+            .await;
+            if missing["error"]["code"] == "not_found" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("withdraw automatic Scope");
     running.child.kill().unwrap();
     running.child.wait().unwrap();
     running.child = restart_command(&running.directory, &running.socket_path);

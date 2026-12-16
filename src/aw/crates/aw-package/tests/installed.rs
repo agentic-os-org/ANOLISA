@@ -1,7 +1,6 @@
 //! Installed Provider acceptance with separately supplied AW and backend executables.
 //! Native framework adoption is validated separately through the documented user flow.
 
-use aw_package::digest;
 use aw_package::Policy;
 use aw_service::{Client, Operation};
 use serde_json::{json, Value};
@@ -15,7 +14,6 @@ fn policy(name: &str, socket: &Path) -> Policy<'static> {
     let template = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../../distribution/packaging/aw/templates")
         .join(format!("{name}.json"));
-    let rtk = external("AW_TOKENLESS_TEST_RTK");
     Policy::Template {
         definition: serde_json::from_slice(&fs::read(template).unwrap()).unwrap(),
         variables: BTreeMap::from([
@@ -35,8 +33,6 @@ fn policy(name: &str, socket: &Path) -> Policy<'static> {
                 "TOKENLESS_CLI".into(),
                 external("AW_TOKENLESS_TEST_CLI").display().to_string(),
             ),
-            ("RTK_BINARY".into(), rtk.display().to_string()),
-            ("RTK_SHA256".into(), digest(&rtk).unwrap()),
         ]),
     }
 }
@@ -150,8 +146,8 @@ fn installed_inspect_reads_tokenless_without_starting_security_or_agent_services
             state: &state,
             policy,
             qoder: Some(Path::new("/bin/true")),
-            node: None,
-            openclaw: None,
+            node: Some(Path::new("/bin/true")),
+            openclaw: Some(Path::new("/bin/true")),
         })
         .unwrap();
         let output = aw_exec::run(
@@ -263,6 +259,7 @@ fn installed_binaries_scan_and_recover_audit() {
     }
     let aw = external("AW_TEST_AW");
     let args = [
+        "service".as_ref(),
         "serve".as_ref(),
         "--config".as_ref(),
         config.as_os_str(),

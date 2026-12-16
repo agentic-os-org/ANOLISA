@@ -8,8 +8,12 @@ tool result compression after every tool call, and a marker-authorized
 
 QwenPaw imports this file once at install time before the plugin's
 ``requirements.txt`` is installed, so ``anolisa_tokenless`` is imported inside
-``register`` rather than at module level. Tools outside the built-in contract
-table are passed through untouched.
+``register`` rather than at module level. Explicit file-reading, media-viewing,
+and context-recall built-ins pass through untouched as ``file_content``,
+``execute_shell_command`` routes to ``command_output`` with PreTool RTK
+rewriting, and every other tool (remaining built-ins, MCP tools, skills, and
+custom plugins) defaults to ``api_response`` without PreTool RTK rewriting,
+matching the other Tokenless host adapters.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import inspect
 import json
 import logging
 import os
+import re
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any
@@ -56,47 +61,37 @@ RETRIEVE_DECLARATION = {
     },
 }
 
-# tool name -> (content_origin wire value, RTK command field) for QwenPaw
-# 2.2.0's built-in tools. Core passes `file_content` through untouched, so a
-# tool absent from this table (skills, MCP servers, newer built-ins) falls
-# back to it and is never compressed or rewritten.
+# Explicit non-default tool name -> (content_origin wire value, RTK command
+# field) contracts for QwenPaw 2.2.x. File readers, media viewers, and
+# QwenPaw's own history/context recall tools stay on `file_content` so Core
+# passes them through untouched (preserving verbatim file anchors for
+# `edit_file` and avoiding re-compressing recall output). Every other tool
+# falls through to `_DEFAULT_CONTRACT` (`api_response`, no PreTool RTK),
+# matching Claude Code, OpenCode, Qoder, Hermes, OpenClaw, and DeepSeek
+# Harness without inspecting `agent.toolkit` or assuming a POSIX shell contract
+# for third-party MCP or plugin tools.
 _CONTRACTS: dict[str, tuple[str, str | None]] = {
     "execute_shell_command": ("command_output", "command"),
     **{
         name: ("file_content", None)
-        for name in ("read_file", "recall_history", "view_image", "view_video")
-    },
-    **{
-        name: ("api_response", None)
         for name in (
-            "glob_search",
-            "grep_search",
-            "ast_search",
-            "web_fetch",
-            "web_search",
-            "memory_search",
-            "get_current_time",
-            "get_token_usage",
-            "list_agents",
-            "check_agent_task",
-            "chat_with_agent",
-            "submit_to_agent",
-            "spawn_subagent",
-            "delegate_external_agent",
-            "browser",
-            "desktop_screenshot",
-            "run_tool_batch",
-            "send_file_to_user",
-            "set_user_timezone",
-            "activate_f1_exploration_mode",
-            "edit_file",
-            "write_file",
-            "append_file",
-            "materialize_skill",
+            "read_file",
+            "migration_compat_read_file",
+            "recall_context",
+            "recall_history",
+            "recall_history_python",
+            "view_image",
+            "view_video",
+            "view_audio",
         )
     },
 }
-_DEFAULT_CONTRACT: tuple[str, str | None] = ("file_content", None)
+# Unlisted tools (other built-ins, Driver/native MCP tools, skills, and custom
+# plugins) route to `api_response` with no PreTool RTK command field. Unlike
+# QwenWork's explicit built-in workspace-shell MCP allowlist, third-party tools
+# do not guarantee a POSIX shell contract, and Core leaves plain text and source
+# code untouched under `api_response`.
+_DEFAULT_CONTRACT: tuple[str, str | None] = ("api_response", None)
 
 # Every name the middleware and the retrieve tool import from
 # anolisa_tokenless. A released wheel that predates one of them imports fine
@@ -143,6 +138,7 @@ _REQUIRED_SDK_FIELDS = {
         "command",
         "content",
         "content_origin",
+        "exit_code",
         "output_optimization",
         "result_kind",
         "status",
@@ -202,6 +198,61 @@ def _missing_sdk_surface(sdk: Any) -> list[str]:
     return missing
 
 
+_FAILED_SHELL_HEADER_RE = re.compile(
+    r"^(Command failed with exit code (-?\d+)\.)(?:\n(.*))?$",
+    re.DOTALL,
+)
+_NO_STDOUT_SUCCESS_PREFIX = "Command executed successfully (no output).\n[stderr]\n"
+_STDERR_SECTION_SEP = "\n[stderr]\n"
+
+
+def _unwrap_qwenpaw_shell_text(
+    text: str,
+) -> tuple[int | None, str, Callable[[str], str] | None]:
+    """Parse QwenPaw's ``execute_shell_command`` text framing.
+
+    Returns ``(exit_code, core_content, recompose)`` where ``recompose`` is
+    ``None`` when *text* carries no framing wrapper that needs re-attachment.
+
+    Failure envelopes (``Command failed with exit code N.`` followed by no body
+    or a ``[stdout]\\n`` / ``[stderr]\\n`` stream section) pass the entire body
+    to Core's error branch together with ``exit_code`` so stderr diagnostics
+    remain visible to error classification, whereas exit-0 envelopes detach any
+    trailing ``[stderr]`` section before compressing stdout and re-attach it
+    untouched afterwards.
+    """
+    failed = _FAILED_SHELL_HEADER_RE.match(text)
+    if failed is not None:
+        header = failed.group(1)
+        exit_code = int(failed.group(2))
+        body = failed.group(3)
+        if not body:
+            return exit_code, text, None
+        if body.startswith(("[stdout]\n", "[stderr]\n")):
+            return exit_code, body, lambda compressed: f"{header}\n{compressed}"
+
+    if text.startswith(_NO_STDOUT_SUCCESS_PREFIX):
+        stderr_only = text[len(_NO_STDOUT_SUCCESS_PREFIX) :]
+        if stderr_only:
+            return (
+                None,
+                stderr_only,
+                lambda compressed: f"{_NO_STDOUT_SUCCESS_PREFIX}{compressed}",
+            )
+        return None, text, None
+
+    if _STDERR_SECTION_SEP in text:
+        stdout_part, stderr_part = text.rsplit(_STDERR_SECTION_SEP, 1)
+        if stdout_part:
+            return (
+                None,
+                stdout_part,
+                lambda compressed: f"{compressed}{_STDERR_SECTION_SEP}{stderr_part}",
+            )
+
+    return None, text, None
+
+
 _SDKS: dict[str, Any] = {}
 
 
@@ -257,7 +308,11 @@ class TokenlessMiddleware(MiddlewareBase):
                 attribution=Attribution(AGENT_ID, agent.state.session_id),
             )
         )
-        agent.state.middle_context[STATE_KEY] = {
+        middle_context = getattr(agent.state, "middle_context", None)
+        if middle_context is None:
+            middle_context = {}
+            agent.state.middle_context = middle_context
+        middle_context[STATE_KEY] = {
             "visible_markers": sorted(transformed.visible_markers),
             "agent_id": AGENT_ID,
             "data_dir": self.data_dir,
@@ -373,32 +428,51 @@ class TokenlessMiddleware(MiddlewareBase):
             ToolResultStatus,
         )
 
-        status = {
+        base_status = {
             ToolResultState.SUCCESS: ToolResultStatus.SUCCESS,
             ToolResultState.ERROR: ToolResultStatus.ERROR,
             ToolResultState.INTERRUPTED: ToolResultStatus.INTERRUPTED,
             ToolResultState.DENIED: ToolResultStatus.DENIED,
         }[response.state]
-        # Recoverable compression needs the static retrieve tool; RTK output
-        # and failed results stay lossless-only, as in tokenless_agentscope.
-        recovery = (
-            RecoveryMethod.tool(RETRIEVE_TOOL)
-            if status is ToolResultStatus.SUCCESS
-            and optimization == OutputOptimization.NONE
-            else RecoveryMethod()
+        is_shell_output = (
+            origin == "command_output" and base_status is ToolResultStatus.SUCCESS
         )
         content = list(response.content)
         extra_context: str | None = None
         for index, block in enumerate(content):
             if not isinstance(block, TextBlock):
                 continue
+            exit_code: int | None = None
+            core_content = block.text
+            recompose: Callable[[str], str] | None = None
+            block_status = base_status
+            if is_shell_output:
+                exit_code, core_content, recompose = _unwrap_qwenpaw_shell_text(
+                    block.text
+                )
+                if exit_code is not None and exit_code != 0:
+                    block_status = ToolResultStatus.ERROR
+            # Recoverable compression needs the static retrieve tool; RTK output
+            # and failed results without a known shell exit code stay lossless-only.
+            recovery = (
+                RecoveryMethod.tool(RETRIEVE_TOOL)
+                if (
+                    block_status is ToolResultStatus.SUCCESS
+                    or (
+                        block_status is ToolResultStatus.ERROR
+                        and exit_code is not None
+                    )
+                )
+                and optimization == OutputOptimization.NONE
+                else RecoveryMethod()
+            )
             try:
                 transformed = await self.sdk.post_tool(
                     PostToolRequest(
                         result_kind=ResultKind.TOOL,
                         tool_name=tool_name,
-                        content=block.text,
-                        status=status,
+                        content=core_content,
+                        status=block_status,
                         content_origin=ContentOrigin(origin),
                         output_optimization=optimization,
                         capabilities=PostToolCapabilities(
@@ -408,6 +482,7 @@ class TokenlessMiddleware(MiddlewareBase):
                         ),
                         attribution=attribution,
                         command=command,
+                        exit_code=exit_code,
                     )
                 )
             except Exception:
@@ -422,8 +497,17 @@ class TokenlessMiddleware(MiddlewareBase):
                 )
                 return response
             extra_context = extra_context or transformed.additional_context
-            if transformed.output != block.text:
-                content[index] = block.model_copy(update={"text": transformed.output})
+            if transformed.output != core_content:
+                if recompose is None:
+                    content[index] = block.model_copy(
+                        update={"text": transformed.output}
+                    )
+                elif transformed.output.strip():
+                    candidate_text = recompose(transformed.output)
+                    if len(candidate_text) < len(block.text):
+                        content[index] = block.model_copy(
+                            update={"text": candidate_text}
+                        )
         if extra_context is not None:
             content.append(TextBlock(text=extra_context))
         if content == response.content:
@@ -456,7 +540,8 @@ async def tokenless_retrieve(hash_or_marker: str) -> ToolChunk:
     from qwenpaw.config.context import get_current_agent_state
 
     state = get_current_agent_state()
-    saved = getattr(state, "middle_context", {}).get(STATE_KEY) if state else None
+    middle_context = getattr(state, "middle_context", None) if state else None
+    saved = middle_context.get(STATE_KEY) if middle_context is not None else None
     if not saved:
         return ToolChunk(
             content=[TextBlock(text="Tokenless has no marker state for this session")],

@@ -83,6 +83,27 @@ fn resolve_one(
     diagnostics: &mut Vec<String>,
 ) -> (EnvValue, EnvValue) {
     match spec.kind {
+        EnvKind::IntentMode => {
+            let mode = match raw {
+                Some(mode @ ("observe" | "block")) => mode,
+                None | Some("") => "-",
+                Some(_) => {
+                    diagnostics.push(fallback(spec.name, &EnvValue::text("-")));
+                    "-"
+                }
+            };
+            (EnvValue::text(mode), EnvValue::text("-"))
+        }
+        EnvKind::ExactOne => {
+            if !matches!(raw, None | Some("" | "0" | "1")) {
+                diagnostics.push(fallback(spec.name, &EnvValue::Bool(false)));
+            }
+            (EnvValue::Bool(raw == Some("1")), EnvValue::Bool(false))
+        }
+        EnvKind::Literal(default) => (
+            EnvValue::text(raw.unwrap_or(default)),
+            EnvValue::text(default),
+        ),
         EnvKind::StrictBool(default) => (
             resolve_bool(spec.name, raw, default, true, diagnostics),
             EnvValue::Bool(default),
@@ -112,6 +133,20 @@ fn resolve_one(
             EnvValue::text(default),
         ),
         EnvKind::Identifier => resolve_l2_model(spec.name, raw, diagnostics),
+        EnvKind::AllShell => {
+            let effective = match raw.map(|value| v1_strip(value).to_lowercase()).as_deref() {
+                None | Some("0" | "false") => EnvValue::Bool(false),
+                Some("1" | "true") => EnvValue::Bool(true),
+                Some(_) => {
+                    diagnostics.push(format!(
+                        "{} is invalid; shell execution is blocked",
+                        spec.name
+                    ));
+                    EnvValue::text("invalid")
+                }
+            };
+            (effective, EnvValue::Bool(false))
+        }
         EnvKind::DataHome { default } => (
             resolve_data_home(spec.name, raw, default, diagnostics),
             EnvValue::text(default),
@@ -344,6 +379,11 @@ fn printable(character: char) -> bool {
 
 /// Reports whether the hook runs, applying the PII enable-switch precedence.
 pub(crate) fn enabled(values: &[ResolvedEnv]) -> bool {
+    if let Some(mode) = find(values, "ASC_INTENT_DRIFT_MODE") {
+        return mode.effective.as_str() != "-"
+            || find(values, "ASC_INTENT_DRIFT_AUDIT")
+                .is_some_and(|value| value.effective == EnvValue::Bool(true));
+    }
     let hook = find(values, "PII_CHECKER_HOOK_ENABLED");
     let legacy = find(values, "PII_CHECKER_ENABLED");
     if let (Some(hook), Some(legacy)) = (hook, legacy) {
@@ -359,7 +399,18 @@ pub(crate) fn enabled(values: &[ResolvedEnv]) -> bool {
 
 /// Returns the interaction mode of the capability, or its manifest default.
 pub(crate) fn mode(values: &[ResolvedEnv], default: &str) -> String {
+    if find(values, "AGENT_SEC_COSH_SANDBOX_ALL_SHELL")
+        .is_some_and(|value| value.effective == EnvValue::text("invalid"))
+    {
+        return "blocked".to_owned();
+    }
+    if find(values, "AGENT_SEC_COSH_SANDBOX_ALL_SHELL")
+        .is_some_and(|value| value.effective == EnvValue::Bool(true))
+    {
+        return "all-shell".to_owned();
+    }
     for name in [
+        "ASC_INTENT_DRIFT_MODE",
         "CODE_SCANNER_MODE",
         "PROMPT_SCANNER_MODE",
         "PII_CHECKER_MODE",

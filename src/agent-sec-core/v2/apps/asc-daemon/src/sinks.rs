@@ -25,6 +25,14 @@ impl SecurityEventSink for EventSinkAdapter {
     }
 }
 
+impl asc_daemon_core::AuthorizationReceiptSink for EventSinkAdapter {
+    fn record(&self, event: &SecurityEvent) -> Result<(), asc_daemon_core::AuthorizationError> {
+        self.sinks
+            .record(event)
+            .map_err(|_| asc_daemon_core::AuthorizationError::Storage)
+    }
+}
+
 /// Telemetry is independent of the security-event destinations.
 pub(crate) struct TelemetryAdapter(pub asc_event_sink::telemetry::TelemetryWriter);
 impl asc_action_runtime::TelemetrySink for TelemetryAdapter {
@@ -190,6 +198,77 @@ mod tests {
                 observability,
             },
         )
+    }
+
+    #[test]
+    fn authorization_receipt_preserves_the_original_denial_in_both_stores() {
+        use asc_daemon::authorization::PapAuthorizationPolicy;
+        use asc_daemon_core::{AuthorizationService, PeerCredentials};
+        use asc_daemon_protocol::authorization::{
+            DecisionVerdict, ExecutionReceipt, ExecutionResult, OsAuthorizationRequest,
+        };
+        use asc_pap::PapService;
+        use asc_policy_repository_sqlite::SqlitePolicyRepository;
+        use asc_policy_types::{authoring::PolicySource, cedar::CedarPolicySource};
+
+        let (dir, sinks) = warmed_sinks();
+        let pap = PapService::new(Arc::new(SqlitePolicyRepository::temporary().unwrap()));
+        let policy = pap.create_policy("baseline", &PolicySource::Cedar(CedarPolicySource {
+            schema: asc_policy_cedar::schema::embedded_reference(),
+            text: r#"@id("R4") @message("Launch restricted.")
+                forbid(principal is SecCore::Subject, action == SecCore::Action::"process.spawn", resource);"#.into(),
+        })).unwrap();
+        let service = AuthorizationService::new(
+            Arc::new(PapAuthorizationPolicy::new(pap.clone())),
+            Arc::new(EventSinkAdapter::new(sinks.security)),
+        );
+        let peer = PeerCredentials::new(1000, 1000, 1234);
+        let request = OsAuthorizationRequest::new("r1".into(), serde_json::from_value(json!({
+            "execution_id":"e1", "agent":{"agentType":"cosh"},
+            "launch":{"program":"true","resolved_program":"/usr/bin/true","args":[],"cwd":"/work"},
+            "requested_permissions":{"version":1,"filesystem":{"default":"deny","rules":[]},
+                "execution":{"deny_paths":[]},"network":{"mode":"off"}}
+        })).unwrap());
+        let decision = service.evaluate(peer, &request, 100).unwrap();
+        assert_eq!(decision.verdict, DecisionVerdict::Deny);
+        assert_eq!(decision.reason, "Launch restricted.");
+        pap.delete_policy_revision(&policy.policy_id, policy.revision)
+            .unwrap();
+        let receipt = ExecutionReceipt {
+            decision_id: decision.decision_id,
+            request_id: decision.request_id,
+            execution_id: decision.execution_id,
+            approval: None,
+            result: ExecutionResult::default(),
+            recorded_at: 101,
+        };
+        assert!(service.report(peer, &receipt).unwrap().recorded);
+
+        let event: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("security.jsonl")).unwrap())
+                .unwrap();
+        let db = rusqlite::Connection::open(dir.path().join("security.db")).unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT details FROM security_events WHERE event_type = 'authorization_receipt'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let details: serde_json::Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(details, event["details"]);
+        assert_eq!(details["policy_version"], decision.policy_version);
+        assert_eq!(
+            details["denial"],
+            json!({
+                "reason_code": "explicit_forbid", "message": decision.reason,
+                "matched_rules": [{
+                    "action": "process.spawn", "policy_id": policy.policy_id, "revision": policy.revision,
+                    "statement_id": "policy0", "rule_id": "R4"
+                }],
+                "omitted_rules": 0
+            })
+        );
     }
 
     // DJOB-RET-013: a retention join timeout skips both final passes - the

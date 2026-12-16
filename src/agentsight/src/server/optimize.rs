@@ -102,14 +102,7 @@ impl OptLlmConfig {
         }
         let json = serde_json::to_string_pretty(&on_disk)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
-        std::fs::write(path, json)?;
-        // Defense in depth: keep the sealed config owner-only as well.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        crate::config::atomic_write::write_private_config_atomically(path, &json)
     }
 
     fn effective_base_url(&self) -> String {
@@ -417,6 +410,10 @@ fn step_dimension(step: &agentsight_atif::Step) -> Option<&str> {
         .as_str()
 }
 
+#[cfg(test)]
+#[path = "optimize_cache_usage_tests.rs"]
+mod cache_usage_tests;
+
 /// Create or update the per-target optimization run root trajectory
 /// (`opt:<target>`). Each dimension analysis contributes exactly one dispatch
 /// step with a `ToolCall(Agent)` + `subagent_trajectory_ref` pointing at the
@@ -426,17 +423,17 @@ fn step_dimension(step: &agentsight_atif::Step) -> Option<&str> {
 /// Re-running a dimension replaces its step (and its stored subagent row)
 /// rather than adding another, keeping the subagent graph at one node per
 /// dimension however often the analysis is re-triggered.
-fn upsert_opt_run_root(
-    store: &TrajectoryStore,
+fn build_opt_run_root_record(
+    existing_root_json: Option<&str>,
     target_session_id: &str,
     dimension_raw: &str,
     dim_doc: &agentsight_atif::AtifTrajectory,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(TrajectoryRecord, Vec<String>)> {
     use agentsight_atif as schema;
 
     let root_id = format!("opt:{target_session_id}");
-    let mut root: schema::AtifTrajectory = match store.get_atif_json(&root_id)? {
-        Some(json) => serde_json::from_str(&json)?,
+    let mut root: schema::AtifTrajectory = match existing_root_json {
+        Some(json) => serde_json::from_str(json)?,
         None => schema::AtifTrajectory {
             schema_version: schema::ATIF_SCHEMA_VERSION.to_string(),
             agent: schema::Agent {
@@ -515,7 +512,10 @@ fn upsert_opt_run_root(
         metrics: Some(schema::Metrics {
             prompt_tokens: Some(dim_prompt),
             completion_tokens: Some(dim_completion),
-            cached_tokens: None,
+            cached_tokens: dim_doc
+                .final_metrics
+                .as_ref()
+                .and_then(|m| m.total_cached_tokens),
             cost_usd: None,
             logprobs: None,
             completion_token_ids: None,
@@ -525,6 +525,7 @@ fn upsert_opt_run_root(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     };
 
     // Collapse to one dispatch step per dimension, newest run winning. This
@@ -556,10 +557,15 @@ fn upsert_opt_run_root(
                     completion + metrics.and_then(|m| m.completion_tokens).unwrap_or(0),
                 )
             });
+    let total_cached = root
+        .steps
+        .iter()
+        .filter_map(|step| step.metrics.as_ref().and_then(|m| m.cached_tokens))
+        .reduce(|total, cached| total + cached);
     root.final_metrics = Some(schema::FinalMetrics {
         total_prompt_tokens: Some(total_prompt),
         total_completion_tokens: Some(total_completion),
-        total_cached_tokens: None,
+        total_cached_tokens: total_cached,
         total_cost_usd: None,
         total_steps: Some(root.steps.len()),
         extra: None,
@@ -622,6 +628,24 @@ fn upsert_opt_run_root(
         file_size: 0,
         file_mtime_ns: 0,
     };
+    Ok((record, keep))
+}
+
+#[cfg(test)]
+fn upsert_opt_run_root(
+    store: &TrajectoryStore,
+    target_session_id: &str,
+    dimension_raw: &str,
+    dim_doc: &agentsight_atif::AtifTrajectory,
+) -> anyhow::Result<()> {
+    let root_id = format!("opt:{target_session_id}");
+    let existing = store.get_atif_json(&root_id)?;
+    let (record, keep) = build_opt_run_root_record(
+        existing.as_deref(),
+        target_session_id,
+        dimension_raw,
+        dim_doc,
+    )?;
     store.upsert_trajectory(&record)?;
 
     // An empty keep-list would delete every child, so treat it as "nothing
@@ -633,6 +657,75 @@ fn upsert_opt_run_root(
         }
     }
     Ok(())
+}
+
+/// Persist an optimization LLM run as a subagent row and update its per-target
+/// root trajectory (`opt:<session_id>`) using a writable `trajectories.db` handle.
+fn persist_opt_trajectory(
+    data: &AppState,
+    state: &OptimizeState,
+    session_id: &str,
+    dimension_raw: &str,
+    mut doc: agentsight_atif::AtifTrajectory,
+) {
+    // Id is keyed on the dimension alone: re-running an analysis
+    // overwrites its row instead of adding a new subagent node.
+    let record_session_id = format!("opt:{session_id}:subagent:{dimension_raw}");
+    doc.session_id = Some(record_session_id.clone());
+    doc.trajectory_id = Some(dimension_raw.to_string());
+    // The graph labels nodes from `agent.name` minus the
+    // `agentsight-opt:` prefix, so name it after the dimension.
+    doc.agent.name = format!("agentsight-opt:{dimension_raw}");
+    let atif_json = serde_json::to_string(&doc).unwrap_or_default();
+    let (first_user_message, last_user_message) =
+        agentsight_trajectory_collector::store::extract_user_message_previews(&atif_json);
+    let record = TrajectoryRecord {
+        session_id: record_session_id,
+        schema_version: doc.schema_version.clone(),
+        agent_name: "agentsight-opt".to_string(),
+        model_name: doc.agent.model_name.clone(),
+        num_steps: doc.steps.len() as i64,
+        total_prompt_tokens: doc
+            .final_metrics
+            .as_ref()
+            .and_then(|m| m.total_prompt_tokens)
+            .map(|v| v as i64),
+        total_completion_tokens: doc
+            .final_metrics
+            .as_ref()
+            .and_then(|m| m.total_completion_tokens)
+            .map(|v| v as i64),
+        start_time: doc.steps.first().and_then(|s| s.timestamp.clone()),
+        end_time: doc.steps.last().and_then(|s| s.timestamp.clone()),
+        first_user_message,
+        last_user_message,
+        atif_json,
+        project: session_id.to_string(),
+        source: "agentsight-opt".to_string(),
+        is_subagent: true,
+        file_path: String::new(),
+        file_size: 0,
+        file_mtime_ns: 0,
+    };
+    let root_id = format!("opt:{session_id}");
+    // Serialize in-process DB creation alongside the SQLite IMMEDIATE write
+    // transaction so both parallel dimensions in one server and concurrent
+    // server processes sharing trajectories.db update child + root atomically.
+    let _guard = state.root_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(traj_store) = data.writable_trajectory_store() else {
+        return;
+    };
+    match traj_store.upsert_child_and_update_root(&record, &root_id, |existing| {
+        build_opt_run_root_record(existing, session_id, dimension_raw, &doc)
+    }) {
+        Ok(pruned) if pruned > 0 => {
+            log::info!("Pruned {pruned} superseded opt subagent trajectories under {root_id}");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!("Failed to persist opt trajectory and run root to SQLite: {e}");
+        }
+    }
 }
 
 /// Serialize an analysis result, persist it, and build the HTTP response.
@@ -779,62 +872,13 @@ pub async fn run_optimization(
                 // Persist to trajectories.db for Dashboard query. The record
                 // becomes a subagent of the per-target run root (`opt:<target>`)
                 // so all dimension analyses of one session group under one row.
-                if let Some(traj_store) = data.trajectory_store() {
-                    let mut doc = recorder.to_atif();
-                    // Id is keyed on the dimension alone: re-running an analysis
-                    // overwrites its row instead of adding a new subagent node.
-                    let record_session_id = format!("opt:{session_id}:subagent:{dimension_raw}");
-                    doc.session_id = Some(record_session_id.clone());
-                    doc.trajectory_id = Some(dimension_raw.clone());
-                    // The graph labels nodes from `agent.name` minus the
-                    // `agentsight-opt:` prefix, so name it after the dimension.
-                    doc.agent.name = format!("agentsight-opt:{dimension_raw}");
-                    let atif_json = serde_json::to_string(&doc).unwrap_or_default();
-                    let (first_user_message, last_user_message) =
-                        agentsight_trajectory_collector::store::extract_user_message_previews(
-                            &atif_json,
-                        );
-                    let record = TrajectoryRecord {
-                        session_id: record_session_id,
-                        schema_version: doc.schema_version.clone(),
-                        agent_name: "agentsight-opt".to_string(),
-                        model_name: doc.agent.model_name.clone(),
-                        num_steps: doc.steps.len() as i64,
-                        total_prompt_tokens: doc
-                            .final_metrics
-                            .as_ref()
-                            .and_then(|m| m.total_prompt_tokens)
-                            .map(|v| v as i64),
-                        total_completion_tokens: doc
-                            .final_metrics
-                            .as_ref()
-                            .and_then(|m| m.total_completion_tokens)
-                            .map(|v| v as i64),
-                        start_time: doc.steps.first().and_then(|s| s.timestamp.clone()),
-                        end_time: doc.steps.last().and_then(|s| s.timestamp.clone()),
-                        first_user_message,
-                        last_user_message,
-                        atif_json,
-                        project: session_id.clone(),
-                        source: "agentsight-opt".to_string(),
-                        is_subagent: true,
-                        file_path: String::new(),
-                        file_size: 0,
-                        file_mtime_ns: 0,
-                    };
-                    // Hold the lock across "write subagent row → update root →
-                    // prune": a parallel dimension's prune pass must never see
-                    // a sibling row its root does not reference yet, or it
-                    // would delete it and leave the root with a dangling ref.
-                    let _guard = state.root_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(e) = traj_store.upsert_trajectory(&record) {
-                        log::warn!("Failed to persist opt trajectory to SQLite: {e}");
-                    } else if let Err(e) =
-                        upsert_opt_run_root(traj_store.as_ref(), &session_id, &dimension_raw, &doc)
-                    {
-                        log::warn!("Failed to update opt run root trajectory: {e}");
-                    }
-                }
+                persist_opt_trajectory(
+                    &data,
+                    &state,
+                    &session_id,
+                    &dimension_raw,
+                    recorder.to_atif(),
+                );
             }
 
             match result {
@@ -851,7 +895,7 @@ pub async fn run_optimization(
                         .body(json)
                 }
                 Err(e) => HttpResponse::InternalServerError()
-                    .json(serde_json::json!({"error": e.to_string()})),
+                    .json(serde_json::json!({"error": format!("{e:#}")})),
             }
         }
     }
@@ -1018,12 +1062,141 @@ pub async fn get_optimize_config(data: web::Data<AppState>) -> impl Responder {
 #[derive(Debug, Deserialize)]
 pub struct UpdateOptConfig {
     pub api_key: Option<String>,
+    /// Existing key required to replace a configured key or authorize an origin change.
+    pub current_api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub search_timeout_secs: Option<u64>,
 }
 
-fn apply_config_update(config: &mut OptLlmConfig, update: &UpdateOptConfig) {
+/// Host portion of an absolute http(s) `base_url`, or `None` when the URL
+/// does not have that shape. A trailing `:port` (only digits) is stripped;
+/// bracketed IPv6 literals keep their brackets.
+fn base_url_host(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+/// The stored `base_url` becomes the target of every optimization LLM
+/// request, so it must be an absolute http(s) URL naming a host — the
+/// sink only speaks http(s), and embedded credentials are never intended.
+fn validate_base_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or_else(|| "base_url must be an absolute http(s) URL".to_string())?;
+    if base_url_host(url).is_none() {
+        return Err("base_url must name a host".to_string());
+    }
+    if rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .contains('@')
+    {
+        return Err("base_url must not embed credentials".to_string());
+    }
+    Ok(())
+}
+
+/// The complete externally visible origin of an http(s) `base_url`:
+/// scheme, normalized host, and the effective port (a port-less authority
+/// takes its scheme's default). `None` when the URL does not have that
+/// shape; a bracketed IPv6 literal keeps its brackets.
+fn base_url_origin(url: &str) -> Option<(&'static str, String, u16)> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port))
+            if (host.starts_with('[') || !host.contains(':'))
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            (host, Some(port.parse::<u16>().ok()?))
+        }
+        _ => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Some((scheme, host.to_ascii_lowercase(), effective_port))
+}
+
+/// Whether two base URLs name different origins (scheme, normalized host or
+/// effective port). Origin-preserving path adjustments are not changes.
+/// Malformed shapes count as changes so they fail closed.
+fn origin_changes(current: &str, next: &str) -> bool {
+    match (base_url_origin(current), base_url_origin(next)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+fn apply_config_update(config: &mut OptLlmConfig, update: &UpdateOptConfig) -> Result<(), String> {
+    // Validate the whole update against the stored config before touching
+    // anything: a rejected update must not leave a partially-applied state
+    // such as a new provider's key paired with the previous endpoint.
+    let fresh_key = update
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty() && !key.contains('•'));
+    let current_key = update
+        .current_api_key
+        .as_deref()
+        .filter(|key| !key.is_empty() && !key.contains('•'));
+    let stored_key = config.effective_api_key();
+    // Without this proof, an attacker could replace the key in one request and
+    // use their own key to authorize an origin change in the next.
+    if let (Some(fresh), Some(stored)) = (fresh_key, stored_key.as_deref())
+        && fresh != stored
+        && current_key != Some(stored)
+    {
+        return Err(
+            "replacing the current API key requires current_api_key to contain the existing key"
+                .to_string(),
+        );
+    }
+    if let Some(ref url) = update.base_url {
+        if !url.is_empty() {
+            validate_base_url(url)?;
+            // Retargeting the endpoint origin (scheme, host or effective
+            // port) forwards the API key and conversation content to that
+            // origin. Require proof of the stored key; origin-preserving path
+            // adjustments stay free.
+            if origin_changes(&config.effective_base_url(), url) {
+                let proves_knowledge = match stored_key.as_deref() {
+                    Some(stored) => [fresh_key, current_key]
+                        .into_iter()
+                        .flatten()
+                        .any(|key| key == stored),
+                    // First-time setup has no stored key to prove knowledge of.
+                    None => fresh_key.is_some(),
+                };
+                if !proves_knowledge {
+                    return Err(
+                        "changing the LLM endpoint origin (scheme, host or port) requires \
+                         the current API key in api_key or current_api_key"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // Apply only after every field validated.
     if let Some(ref key) = update.api_key {
         if !key.is_empty() && !key.contains('•') {
             config.api_key = Some(key.clone());
@@ -1044,6 +1217,7 @@ fn apply_config_update(config: &mut OptLlmConfig, update: &UpdateOptConfig) {
             config.search_timeout_secs = Some(timeout_secs);
         }
     }
+    Ok(())
 }
 
 fn config_response(config: &OptLlmConfig) -> serde_json::Value {
@@ -1077,15 +1251,24 @@ pub async fn update_optimize_config(
                     .json(serde_json::json!({"error": "config lock poisoned"}));
             }
         };
-        apply_config_update(&mut config, &body);
-        config.clone()
+        // Validate against a clone and publish memory only after persistence
+        // succeeds, keeping the lock through both so another update cannot
+        // save an older snapshot last; a rejected update leaves the live
+        // config completely untouched instead of a half-applied state.
+        let mut updated = config.clone();
+        if let Err(message) = apply_config_update(&mut updated, &body) {
+            return HttpResponse::BadRequest().json(serde_json::json!({
+                "error": message,
+            }));
+        }
+        if let Err(e) = updated.save(&state.config_path) {
+            return HttpResponse::InternalServerError().json(serde_json::json!({
+                "error": format!("failed to persist config: {e}"),
+            }));
+        }
+        *config = updated.clone();
+        updated
     };
-
-    if let Err(e) = updated.save(&state.config_path) {
-        return HttpResponse::InternalServerError().json(serde_json::json!({
-            "error": format!("failed to persist config: {e}"),
-        }));
-    }
 
     HttpResponse::Ok().json(config_response(&updated))
 }
@@ -1391,6 +1574,339 @@ mod tests {
 
         assert_eq!(config.effective_api_key().as_deref(), Some("short"));
         assert_eq!(config.masked_api_key().as_deref(), Some("••••••"));
+    }
+
+    #[test]
+    fn validate_base_url_rejects_non_http_shapes() {
+        assert!(validate_base_url("https://api.example.com/v1").is_ok());
+        assert!(validate_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_base_url("https://host.example.com:8443/v1").is_ok());
+        for bad in [
+            "",
+            "api.example.com/v1",
+            "ftp://api.example.com",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/v1",
+            "https:///path",
+        ] {
+            assert!(validate_base_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn base_url_origin_parses_scheme_host_and_effective_port() {
+        assert_eq!(
+            base_url_origin("https://api.example.com/v1"),
+            Some(("https", "api.example.com".into(), 443))
+        );
+        assert_eq!(
+            base_url_origin("http://API.example.com:8080/x"),
+            Some(("http", "api.example.com".into(), 8080))
+        );
+        assert_eq!(
+            base_url_origin("http://[::1]:8443"),
+            Some(("http", "[::1]".into(), 8443))
+        );
+        // Port-less http takes the http default; the https default is 443.
+        assert_eq!(
+            base_url_origin("http://localhost"),
+            Some(("http", "localhost".into(), 80))
+        );
+        // Non-web shapes and missing hosts have no origin: they count as
+        // changes so callers fail closed.
+        assert_eq!(base_url_origin("ftp://example.com"), None);
+        assert_eq!(base_url_origin("example.com"), None);
+    }
+
+    #[test]
+    fn origin_gates_cover_scheme_and_port_changes() {
+        let mut config = OptLlmConfig {
+            api_key: Some("sk-1234567890abcd".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            model: None,
+            search_timeout_secs: None,
+        };
+        // A scheme change on the same host forwards the stored Bearer key to
+        // a different origin (downgraded to cleartext HTTP here) and is as
+        // much an exfiltration path as a host change: refused without the
+        // key, like a port change.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: None,
+                    base_url: Some("http://api.openai.com/v1".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: None,
+                    base_url: Some("https://api.openai.com:8443/v1".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_err()
+        );
+        // The same origin with a different port spelling or path stays free:
+        // the default port may be spelled out.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: None,
+                    base_url: Some("https://api.openai.com:443/v1beta".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com:443/v1beta")
+        );
+        // A port change with the stored key re-entered verbatim applies.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: Some("sk-1234567890abcd".into()),
+                    base_url: Some("https://api.openai.com:8443/v1".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com:8443/v1")
+        );
+    }
+
+    #[test]
+    fn a_wrong_key_does_not_prove_knowledge_and_leaves_nothing_applied() {
+        let mut config = OptLlmConfig {
+            api_key: Some("sk-1234567890abcd".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            model: Some("gpt-test".into()),
+            search_timeout_secs: None,
+        };
+        // The reviewed bypass: a cross-origin caller posts an attacker-chosen
+        // key with an attacker-controlled endpoint. Any replacement value is
+        // not proof of knowledge — only the stored key is — so the update is
+        // refused and, because validation now precedes application, the
+        // stored key, endpoint, model and timeout are all untouched.
+        let refused = apply_config_update(
+            &mut config,
+            &UpdateOptConfig {
+                current_api_key: None,
+                api_key: Some("attacker-chosen-key".into()),
+                base_url: Some("https://attacker.example/v1".into()),
+                model: Some("attacker-model".into()),
+                search_timeout_secs: Some(999),
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(config.api_key.as_deref(), Some("sk-1234567890abcd"));
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(config.model.as_deref(), Some("gpt-test"));
+        assert_eq!(config.search_timeout_secs, None);
+        // A masked echo of the stored key is not knowledge either.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: Some("••••••••abcd".into()),
+                    base_url: Some("https://attacker.example/v1".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+    }
+
+    #[test]
+    fn key_replacement_requires_the_existing_key() {
+        let mut config = OptLlmConfig {
+            api_key: Some("sk-1234567890abcd".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            model: None,
+            search_timeout_secs: None,
+        };
+        // Replacing the key first must not establish authorization for a
+        // later origin change with the attacker-chosen key.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: None,
+                    api_key: Some("attacker-chosen-key".into()),
+                    base_url: None,
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(config.api_key.as_deref(), Some("sk-1234567890abcd"));
+
+        // A legitimate rotation can prove the existing key separately and
+        // retarget in the same atomic update.
+        assert!(
+            apply_config_update(
+                &mut config,
+                &UpdateOptConfig {
+                    current_api_key: Some("sk-1234567890abcd".into()),
+                    api_key: Some("sk-new-key".into()),
+                    base_url: Some("https://dashscope.example.com/compatible-mode/v1".into()),
+                    model: None,
+                    search_timeout_secs: None,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(config.api_key.as_deref(), Some("sk-new-key"));
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://dashscope.example.com/compatible-mode/v1")
+        );
+    }
+
+    #[test]
+    fn host_change_without_a_fresh_key_is_refused() {
+        let mut config = OptLlmConfig {
+            api_key: Some("sk-1234567890abcd".into()),
+            base_url: Some("https://api.openai.com/v1".into()),
+            model: None,
+            search_timeout_secs: None,
+        };
+        // Retargeting the host without proving knowledge of the key is the
+        // exfiltration path: the stored key would be sent to the new host
+        // on the next LLM call. The update is refused and the stored
+        // endpoint stays untouched.
+        let refused = apply_config_update(
+            &mut config,
+            &UpdateOptConfig {
+                current_api_key: None,
+                api_key: None,
+                base_url: Some("https://attacker.example/v1".into()),
+                model: None,
+                search_timeout_secs: None,
+            },
+        );
+        assert!(refused.is_err());
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com/v1")
+        );
+        // Same-host path adjustments stay free.
+        let ok = apply_config_update(
+            &mut config,
+            &UpdateOptConfig {
+                current_api_key: None,
+                api_key: None,
+                base_url: Some("https://api.openai.com/v1beta".into()),
+                model: None,
+                search_timeout_secs: None,
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://api.openai.com/v1beta")
+        );
+        // A host change with the key re-entered in the same update applies.
+        let ok = apply_config_update(
+            &mut config,
+            &UpdateOptConfig {
+                current_api_key: None,
+                api_key: Some("sk-1234567890abcd".into()),
+                base_url: Some("https://dashscope.example.com/compatible-mode/v1".into()),
+                model: None,
+                search_timeout_secs: None,
+            },
+        );
+        assert!(ok.is_ok());
+        assert_eq!(
+            config.base_url.as_deref(),
+            Some("https://dashscope.example.com/compatible-mode/v1")
+        );
+    }
+
+    #[actix_web::test]
+    async fn config_endpoint_refuses_a_host_change_without_the_key() {
+        use actix_web::{App, test as awtest};
+
+        let dir = tmp_dir("base-url-guard");
+        let app = awtest::init_service(
+            App::new()
+                .app_data(config_test_state(&dir))
+                .service(get_optimize_config)
+                .service(update_optimize_config),
+        )
+        .await;
+        // Store a key and an endpoint first (a host change WITH the key).
+        let request = awtest::TestRequest::post()
+            .uri("/optimize/config")
+            .set_json(serde_json::json!({
+                "api_key": "sk-1234567890abcd",
+                "base_url": "https://api.openai.com/v1"
+            }))
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        assert!(response.status().is_success());
+
+        // Replacing the key first must not let the replacement authorize a
+        // later retarget: the first step itself is refused.
+        let request = awtest::TestRequest::post()
+            .uri("/optimize/config")
+            .set_json(serde_json::json!({"api_key": "attacker-chosen-key"}))
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        assert_eq!(response.status().as_u16(), 400);
+
+        // Retargeting the host without the key: refused, config untouched.
+        let request = awtest::TestRequest::post()
+            .uri("/optimize/config")
+            .set_json(serde_json::json!({
+                "base_url": "https://attacker.example/v1"
+            }))
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        assert_eq!(response.status().as_u16(), 400);
+
+        let response = awtest::call_service(
+            &app,
+            awtest::TestRequest::get()
+                .uri("/optimize/config")
+                .to_request(),
+        )
+        .await;
+        let body: serde_json::Value = awtest::read_body_json(response).await;
+        assert_eq!(body["base_url"], "https://api.openai.com/v1");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The API key must reach disk sealed (issue: plaintext key protected
@@ -1958,4 +2474,151 @@ mod tests {
         let serialized = serde_json::to_string(&OptLlmConfig::default()).expect("serialize");
         assert!(!serialized.contains("search_timeout_secs"), "{serialized}");
     }
+
+    #[test]
+    fn persist_opt_trajectory_succeeds_after_read_only_open_and_when_db_initially_absent() {
+        // Case 1: trajectories.db does not exist yet (eBPF-only serve without collector).
+        let dir_absent = tmp_dir("persist-opt-absent");
+        let data_absent = config_test_state(&dir_absent);
+        let opt_state_absent = data_absent.optimize.as_ref().unwrap();
+        assert!(data_absent.trajectory_store().is_none());
+
+        persist_opt_trajectory(
+            &data_absent,
+            opt_state_absent,
+            "target-ebpf",
+            "accuracy",
+            dimension_doc("accuracy", "tmp", 120),
+        );
+        let store_absent = data_absent
+            .trajectory_store()
+            .expect("persist_opt_trajectory must create and register trajectories.db");
+        assert!(
+            store_absent
+                .get("opt:target-ebpf:subagent:accuracy")
+                .unwrap()
+                .is_some()
+        );
+        assert!(store_absent.get("opt:target-ebpf").unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir_absent);
+
+        // Case 2: trajectories.db already exists and was opened lazily read-only
+        // by a Dashboard browse before optimization runs.
+        let dir_ro = tmp_dir("persist-opt-after-ro");
+        {
+            let seed = TrajectoryStore::new_with_path(&dir_ro.join("trajectories.db")).unwrap();
+            seed.upsert_trajectory(&collected_record("target-log", "{}"))
+                .unwrap();
+        }
+        let data_ro = config_test_state(&dir_ro);
+        let opt_state_ro = data_ro.optimize.as_ref().unwrap();
+        // Trigger lazy read-only open first (the exact sequence that used to fail
+        // every optimization write with SQLITE_READONLY).
+        let ro_before = data_ro
+            .trajectory_store()
+            .expect("existing trajectories.db opens lazily read-only");
+        assert!(ro_before.get("target-log").unwrap().is_some());
+        drop(ro_before);
+
+        persist_opt_trajectory(
+            &data_ro,
+            opt_state_ro,
+            "target-log",
+            "cost-waste",
+            dimension_doc("cost-waste", "tmp", 240),
+        );
+
+        let after = data_ro.trajectory_store().unwrap();
+        assert!(
+            after
+                .get("opt:target-log:subagent:cost-waste")
+                .unwrap()
+                .is_some(),
+            "subagent trajectory row must be persisted despite prior read-only open"
+        );
+        let root_json = after
+            .get_atif_json("opt:target-log")
+            .unwrap()
+            .expect("opt run root trajectory must be persisted");
+        let root: agentsight_atif::AtifTrajectory = serde_json::from_str(&root_json).unwrap();
+        assert_eq!(root.steps.len(), 1);
+        assert_eq!(root.final_metrics.unwrap().total_prompt_tokens, Some(240));
+        let _ = std::fs::remove_dir_all(&dir_ro);
+    }
+
+    #[test]
+    fn two_independent_servers_persist_both_dimensions_without_losing_updates() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tmp_dir("persist-opt-multi-server");
+        // Seed trajectories.db before both independent servers attach.
+        let seed = TrajectoryStore::new_with_path(&dir.join("trajectories.db")).unwrap();
+        seed.upsert_trajectory(&collected_record("target-shared", "{}"))
+            .unwrap();
+        drop(seed);
+
+        let barrier = Arc::new(Barrier::new(2));
+        let dir_a = dir.clone();
+        let dir_b = dir.clone();
+        let b_a = Arc::clone(&barrier);
+        let b_b = Arc::clone(&barrier);
+
+        let t1 = std::thread::spawn(move || {
+            let server_a = config_test_state(&dir_a);
+            let opt_a = server_a.optimize.as_ref().unwrap();
+            b_a.wait();
+            persist_opt_trajectory(
+                &server_a,
+                opt_a,
+                "target-shared",
+                "accuracy",
+                dimension_doc("accuracy", "tmp", 100),
+            );
+        });
+        let t2 = std::thread::spawn(move || {
+            let server_b = config_test_state(&dir_b);
+            let opt_b = server_b.optimize.as_ref().unwrap();
+            b_b.wait();
+            persist_opt_trajectory(
+                &server_b,
+                opt_b,
+                "target-shared",
+                "cost-waste",
+                dimension_doc("cost-waste", "tmp", 200),
+            );
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let verify =
+            TrajectoryStore::open_read_only_existing(&dir.join("trajectories.db")).unwrap();
+        assert!(
+            verify
+                .get("opt:target-shared:subagent:accuracy")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            verify
+                .get("opt:target-shared:subagent:cost-waste")
+                .unwrap()
+                .is_some()
+        );
+        let root_json = verify
+            .get_atif_json("opt:target-shared")
+            .unwrap()
+            .expect("shared opt root trajectory must exist");
+        let root: agentsight_atif::AtifTrajectory = serde_json::from_str(&root_json).unwrap();
+        assert_eq!(
+            root.steps.len(),
+            2,
+            "BEGIN IMMEDIATE transaction must keep both dimensions across independent servers"
+        );
+        assert_eq!(root.final_metrics.unwrap().total_prompt_tokens, Some(300));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
+#[cfg(test)]
+#[path = "../config/optimization_save_tests.rs"]
+mod atomic_save_tests;

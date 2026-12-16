@@ -20,6 +20,48 @@ OS Skills 覆盖三大领域：
 anolisa install os-skills
 ```
 
+源码安装需要 Python 3.6 或更新版本及 GNU Make。发布清单决定默认技能集合，
+安装器只使用 Python 标准库。从源码检出目录安装供 cosh 使用的技能集合：
+
+```bash
+make -C src/os-skills install
+```
+
+如果 `python3` 不存在或版本过旧，为同一命令添加 `PYTHON3=/path/to/python3`。
+安装器在修改文件前检查解释器版本。
+
+普通用户继续使用原有的 `~/.copilot-shell/skills/` 目录；root 默认安装到
+`/usr/local/share/anolisa/skills/`。系统资源的 `AWPRJ` 默认为 `anolisa`，可显式覆盖。
+使用 `SKILLS_DIR=/absolute/path` 可选择其他技能集合目录；卸载时使用相同的值。
+启动新的 cosh 会话后，运行 `/skills` 检查已安装的技能。
+
+`INSTALL_PROFILE=user` 的默认路径由 `HOME` 推导；`HOME` 未设置、为空、为相对路径
+或为 `/` 时安装直接失败，不会写到 `/` 下。没有家目录时，请显式传入 `PREFIX`、
+`DATADIR` 和 `SKILLS_DIR`。
+
+技能同名时，本地系统副本优先于 `/usr/share/anolisa/skills/` 中的 RPM 副本。
+同一集合应选择一种交付方式；管理旧的源码安装时，将 `SKILLS_DIR` 指向原目录。
+
+`make uninstall` 只删除 `make install` 记录在
+`<datadir>/anolisa/components/os-skills/install-manifest` 中的技能目录。
+缺少该记录时不会删除任何内容，并以非零状态退出，因此不会误删 os-skills
+从未安装过的同名技能目录。`make install` 反向同理：遇到不是自己安装的同名目录
+会直接拒绝，只有显式传入 `REPLACE_UNOWNED=1` 才会整体替换并记录，供后续卸载删除。
+只有 `1` 会开启替换；`0` 或不设置时保持拒绝，其他取值会在改动任何内容前报错。
+因此在此版本之前完成的安装，需要先执行一次 `REPLACE_UNOWNED=1 make install`，
+之后才能正常卸载。被记录的目录整体归 os-skills 管理，每次安装都会整体替换，
+请勿在这些目录中放置个人文件，自建技能请使用其他名称。安装失败或被中断时会放回原有技能，
+记录保持不变；若记录已写入新技能后才被中断，则保留新安装的技能，并提示再次执行 `make install`
+完成安装。若某一步无法撤销（例如集合目录变为只读），错误信息会指出遗留内容：
+未能删除的新副本，或仍保存原有技能的 `.os-skills.*/.old` 目录。记录会保留历次安装的技能名，
+新版本移除的技能在卸载时也会一并删除。
+RPM 安装请通过包管理器卸载，raw `anolisa install` 部署请使用
+`anolisa uninstall os-skills`，而不是 `make uninstall`。
+
+一份记录只对应一个集合：`make install` 会拒绝记录中未登记的目录，
+`make uninstall` 会连同技能一起删除记录，因此同时维护多个集合时请为每个
+集合单独指定 `MANIFEST=`。卸载其中一个集合不会影响其他集合的记录与共享组件元数据。
+
 ---
 
 ## 快速开始
@@ -31,6 +73,46 @@ anolisa install os-skills
 > "重启 nginx 服务"
 > "显示运行中的容器及其资源使用"
 ```
+
+用户安装后，可用以下命令查找 ANOLISA 手册：
+
+```bash
+python3 ~/.copilot-shell/skills/anolisa-guide/scripts/check_docs.py
+```
+
+成功时，最后一行是可供读取的文档目录。刷新失败时，指南会在自身的安装目录下查找
+`reference/`。如果设置了 `SKILLS_DIR`，请运行该集合中的脚本。
+
+---
+
+## 复用已有的 OpenClaw 安装
+
+配置已有的 OpenClaw 安装前，先检查依赖：
+
+```bash
+python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
+  --skip-install-openclaw --precheck-only
+```
+
+跳过安装时，启动 Gateway 或安装 DingTalk 插件需要已有的 OpenClaw CLI。
+CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会开始。
+如需只生成配置，将 `--skip-install-openclaw` 与 `--skip-gateway` 一起使用，
+且不要传入 `--install-dingtalk-plugin`。只生成配置和 `--dry-run` 预演
+仍可在没有 CLI 时使用。
+
+---
+
+## 内核开发环境搭建
+
+在 Alinux4 上，从源码检出目录运行内核开发环境搭建脚本：
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/setup.sh
+```
+
+通用依赖安装失败时，脚本会向 stderr 输出错误并以状态码 1 退出，
+不再安装内核开发包，也不会报告开发环境就绪，即使 GCC 和内核构建目录已经存在。
+请先解决软件包安装失败的原因，再重新运行脚本；失败前已安装的软件包不会自动回滚。
 
 ---
 

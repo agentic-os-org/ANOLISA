@@ -29,6 +29,9 @@ pub struct StashWrite {
 /// contract independent of the storage representation.
 pub(crate) const MAX_GENERATION: u64 = i64::MAX as u64;
 
+pub(crate) const ERR_ZERO_TTL: &str = "stash TTL must be greater than zero";
+pub(crate) const ERR_ZERO_CAPACITY: &str = "stash capacity must be greater than zero";
+
 /// A reversible stash of compressed-out payloads.
 ///
 /// `stash` stores a payload and returns its BLAKE3-derived key; the caller
@@ -93,7 +96,4 @@ impl From<rusqlite::Error> for StashError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    include!("tests/store_tests.rs");
-}
+mod tests;

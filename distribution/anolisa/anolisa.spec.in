@@ -39,9 +39,8 @@ Conflicts:      agent-sec-cli < 1.1.2
 
 %description
 ANOLISA - Agentic Nexus Operating Layer & Interface System Architecture.
-Command-line tool that manages capabilities, runtime components, and OS-base
-layers (kernel / sandbox / security) for AI-agent workloads on Anolis OS and
-Alibaba Cloud Linux.
+Command-line tool that manages runtime components and framework adapters for
+AI-agent workloads on Anolis OS and Alibaba Cloud Linux.
 
 #%package doc
 #Summary:   Documentation and license files for %%{name}
@@ -149,7 +148,36 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Mon Nov 02 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Wed Dec 09 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Keep drifted installed components in list output.
+- Report observed RPMs in doctor and address legacy records by name.
+- Refresh component catalog versions.
+
+* Sun Dec 06 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.5.0-1
+- Remove the osbase and system commands and bundled privileged helper support.
+- Prevent malformed telemetry records from blocking subsequent uploads.
+- Refresh component catalog versions.
+
+* Wed Nov 25 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.4.3-1
+- Redact rejected repository URLs in CLI diagnostics.
+- Register the optional Linux x86_64 Skill Score package and refresh component versions.
+
+* Fri Nov 20 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.4.2-1
+- Point sec-core and Tokenless status users to AW and show adapter enable times.
+- Use HTTPS for the shipped RPM repository.
+- Refresh component catalog versions and drop the cosh-switch payload entry.
+
+* Thu Nov 12 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.4.1-1
+- Reject unsupported telemetry preparation options and preserve warnings in JSON.
+- Quote executable paths in generated telemetry service units.
+- Refresh component catalog versions.
+
+* Sun Nov 08 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.4.0-1
+- Add telemetry preparation for image builds without starting collection.
+- Clarify adapter quick start and remove the obsolete QwenWork RTK warning.
+- Refresh component catalog versions and installed resource declarations.
+
+* Mon Nov 02 2026 Shangyuxin <jiawa.syx@alibaba-inc.com> - 0.3.21-1
 - Ship distribution-owned component contracts and recognize standalone RPM cores.
 - Render MCP command paths and preserve discovery files during raw lifecycle operations.
 - Activate managed cosh extensions and refresh component catalog versions.

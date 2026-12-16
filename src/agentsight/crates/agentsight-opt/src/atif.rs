@@ -11,6 +11,9 @@
 //! # Timing model
 //!
 //! - An agent step's `timestamp` marks the **end** of its LLM call.
+//! - Grouped agent steps may record later activity in `extra.end_timestamp`.
+//!   It extends the inference window for tool-less turns and bounds the next
+//!   turn's inferred start after recorded tool completions.
 //! - Producers may record the request **start** time in `extra.start_timestamp`
 //!   (ISO 8601). AgentSight's exporter always does.
 //! - Model inference time of a step = `end − start`. When `start_timestamp` is
@@ -20,7 +23,8 @@
 //!   result bounds model inference; otherwise that interval belongs to the
 //!   estimated tool window, avoiding double-booking the same gap.
 //! - A tool's recorded `extra.result_timestamp` bounds its execution window
-//!   from the issuing step's end. Without a valid result time, use the next
+//!   from its recorded `extra.start_timestamp`, falling back to the issuing
+//!   step's end. Without a valid result time, use the next
 //!   agent step's `start` (or end), only when no user step intervenes.
 //!   Parallel windows contribute their union to total tool wall time.
 
@@ -82,6 +86,9 @@ pub struct AtifStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
     pub source: String,
+    /// Historical request context, not a newly executed interaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_copied_context: Option<bool>,
     #[serde(
         default,
         deserialize_with = "de_step_message",
@@ -218,11 +225,12 @@ where
 // ─── Parsing & helpers ───────────────────────────────────────────────────────
 
 impl AtifTrajectory {
-    /// Parse an ATIF JSON document.
+    /// Parse an ATIF JSON document, accepting one leading UTF-8 byte-order mark.
     ///
     /// # Errors
     /// Returns an error when the input is not valid ATIF JSON.
     pub fn from_json(json: &str) -> Result<Self> {
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
         serde_json::from_str(json).context("failed to parse ATIF trajectory JSON")
     }
 
@@ -240,7 +248,8 @@ impl AtifTrajectory {
     pub fn origin_ts(&self) -> Option<DateTime<Utc>> {
         self.steps
             .iter()
-            .flat_map(|s| [s.start_ts(), s.end_ts()])
+            .filter(|step| step.is_copied_context != Some(true))
+            .flat_map(|s| [s.start_ts(), s.end_ts().or_else(|| s.extra_end_ts())])
             .flatten()
             .min()
     }
@@ -249,29 +258,49 @@ impl AtifTrajectory {
     pub fn last_ts(&self) -> Option<DateTime<Utc>> {
         self.steps
             .iter()
+            .filter(|step| step.is_copied_context != Some(true))
             .flat_map(|s| {
-                [s.start_ts(), s.end_ts()]
+                [s.start_ts(), s.activity_end_ts()]
                     .into_iter()
                     .flatten()
-                    .chain(s.calls().iter().filter_map(|call| s.tool_result_ts(call)))
+                    .chain(
+                        s.calls()
+                            .iter()
+                            .flat_map(|call| [s.tool_start_ts(call), s.tool_result_ts(call)])
+                            .flatten(),
+                    )
             })
             .max()
     }
 }
 
 impl AtifStep {
+    /// A grouped rollout step can dispatch its tools at different times.
+    pub(crate) fn tool_start_ts(&self, call: &AtifToolCall) -> Option<DateTime<Utc>> {
+        let step_end = self.end_ts()?;
+        call.extra
+            .as_ref()
+            .and_then(|extra| extra.get("start_timestamp"))
+            .and_then(|value| value.as_str())
+            .and_then(parse_ts)
+            .filter(|start| *start >= step_end)
+            .or(Some(step_end))
+    }
+
     /// A recorded result cannot finish before its issuing agent step.
     pub(crate) fn tool_result_ts(&self, call: &AtifToolCall) -> Option<DateTime<Utc>> {
         let timestamp = parse_ts(call.extra.as_ref()?.get("result_timestamp")?.as_str()?)?;
-        (self.is_agent() && timestamp >= self.end_ts()?).then_some(timestamp)
+        (self.is_agent() && timestamp >= self.tool_start_ts(call)?).then_some(timestamp)
     }
 
+    /// Whether this step records agent execution rather than copied history.
     pub fn is_agent(&self) -> bool {
-        self.source == "agent"
+        self.source == "agent" && self.is_copied_context != Some(true)
     }
 
+    /// Whether this step records user input rather than copied history.
     pub fn is_user(&self) -> bool {
-        self.source == "user"
+        self.source == "user" && self.is_copied_context != Some(true)
     }
 
     pub fn is_system(&self) -> bool {
@@ -281,6 +310,22 @@ impl AtifStep {
     /// Step timestamp (agent steps: LLM call end).
     pub fn end_ts(&self) -> Option<DateTime<Utc>> {
         parse_ts(self.timestamp.as_deref()?)
+    }
+
+    /// Last recorded content in a grouped agent step.
+    pub(crate) fn extra_end_ts(&self) -> Option<DateTime<Utc>> {
+        if !self.is_agent() {
+            return None;
+        }
+        let end = parse_ts(self.extra.as_ref()?.get("end_timestamp")?.as_str()?)?;
+        self.end_ts()
+            .is_none_or(|start| end >= start)
+            .then_some(end)
+    }
+
+    /// Latest step content, independent of tool results.
+    pub(crate) fn activity_end_ts(&self) -> Option<DateTime<Utc>> {
+        self.extra_end_ts().or_else(|| self.end_ts())
     }
 
     /// LLM request start time from `extra.start_timestamp`, if recorded.
@@ -411,6 +456,9 @@ pub fn render_trimmed(traj: &AtifTrajectory) -> String {
     let mut out = String::new();
     for step in &traj.steps {
         let ts = step.timestamp.as_deref().unwrap_or("-");
+        if step.is_copied_context == Some(true) {
+            out.push_str("[copied request context; not a new execution]\n");
+        }
         match step.source.as_str() {
             "system" => {
                 let msg = step.message.as_deref().unwrap_or("");
@@ -451,22 +499,22 @@ pub fn render_trimmed(traj: &AtifTrajectory) -> String {
                         call.command_summary(200)
                     ));
                 }
-                for result in step.results() {
-                    let content = result.content.as_deref().unwrap_or("");
-                    let total = content.chars().count();
-                    if total > OBSERVATION_TRIM_CHARS {
-                        out.push_str(&format!(
-                            "  tool_result: {}…[trimmed, {} chars total]\n",
-                            content
-                                .chars()
-                                .take(OBSERVATION_TRIM_CHARS)
-                                .collect::<String>(),
-                            total
-                        ));
-                    } else {
-                        out.push_str(&format!("  tool_result: {content}\n"));
-                    }
-                }
+            }
+        }
+        for result in step.results() {
+            let content = result.content.as_deref().unwrap_or("");
+            let total = content.chars().count();
+            if total > OBSERVATION_TRIM_CHARS {
+                out.push_str(&format!(
+                    "  tool_result: {}…[trimmed, {} chars total]\n",
+                    content
+                        .chars()
+                        .take(OBSERVATION_TRIM_CHARS)
+                        .collect::<String>(),
+                    total
+                ));
+            } else {
+                out.push_str(&format!("  tool_result: {content}\n"));
             }
         }
     }

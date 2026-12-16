@@ -41,6 +41,8 @@
 mod anthropic;
 pub mod gemini;
 mod openai;
+mod qoder;
+mod responses_reasoning;
 pub mod sysom;
 pub mod types;
 
@@ -48,6 +50,8 @@ pub use anthropic::AnthropicParser;
 pub use gemini::GeminiParser;
 pub use openai::OpenAIParser;
 pub(crate) use openai::ResponsesToolCalls;
+pub(crate) use qoder::QoderCliParser;
+pub(crate) use responses_reasoning::ResponsesReasoningReplay;
 pub use sysom::SysomParser;
 pub use types::*;
 
@@ -125,17 +129,21 @@ impl MessageParser {
         // Try Gemini. The model and the streaming action live in the URL, not
         // the body, so the path has to hand them to the parser.
         if let Some(model) = Self::gemini_model_from_path(path) {
-            let streaming = path
-                .split('?')
-                .next()
-                .unwrap_or(path)
-                .ends_with(":streamGenerateContent");
+            let streaming = Self::is_gemini_streaming_path(path);
             let request =
                 request_body.and_then(|body| GeminiParser::parse_request(body, model, streaming));
             let response = response_body.and_then(GeminiParser::parse_response);
 
             if request.is_some() || response.is_some() {
                 return Some(ParsedApiMessage::GeminiMessage { request, response });
+            }
+        }
+
+        if QoderCliParser::matches_path(path) {
+            let request = request_body.and_then(QoderCliParser::parse_request);
+            let response = response_body.and_then(QoderCliParser::parse_response);
+            if request.is_some() || response.is_some() {
+                return Some(ParsedApiMessage::OpenAICompletion { request, response });
             }
         }
 
@@ -184,6 +192,14 @@ impl MessageParser {
 
         if request.is_some() || response.is_some() {
             return Some(ParsedApiMessage::SysomMessage { request, response });
+        }
+        None
+    }
+
+    /// Decode non-JSON wire bodies before message parsing and session attribution.
+    pub(crate) fn decode_request_body(path: &str, body: &[u8]) -> Option<serde_json::Value> {
+        if QoderCliParser::matches_path(path) {
+            return QoderCliParser::decode_body_bytes(body);
         }
         None
     }
@@ -248,6 +264,8 @@ impl MessageParser {
             Some("openai")
         } else if SysomParser::matches_path(path) {
             Some("sysom")
+        } else if QoderCliParser::matches_path(path) {
+            Some("qodercli")
         } else if Self::gemini_model_from_path(path).is_some() {
             Some("gemini")
         } else {
@@ -280,6 +298,18 @@ impl MessageParser {
             return None;
         }
         Some(model)
+    }
+
+    /// Whether `path` targets Gemini's streaming inference action
+    /// (`:streamGenerateContent`, with or without query parameters such as
+    /// `?alt=sse`) for a valid model segment.
+    pub fn is_gemini_streaming_path(path: &str) -> bool {
+        Self::gemini_model_from_path(path).is_some()
+            && path
+                .split('?')
+                .next()
+                .unwrap_or(path)
+                .ends_with(":streamGenerateContent")
     }
 
     /// Check if a path matches any known LLM API endpoint.
@@ -528,6 +558,28 @@ mod tests {
             MessageParser::gemini_model_from_path("/v1beta/models/gemini-2.5-pro:countTokens"),
             None
         );
+    }
+
+    #[test]
+    fn test_is_gemini_streaming_path() {
+        assert!(MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        ));
+        assert!(MessageParser::is_gemini_streaming_path(
+            "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:generateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/:streamGenerateContent"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1beta/models/gemini-2.5-pro:countTokens"
+        ));
+        assert!(!MessageParser::is_gemini_streaming_path(
+            "/v1/chat/completions"
+        ));
     }
 
     #[test]

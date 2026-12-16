@@ -15,11 +15,10 @@
 //!   so rename-based rotation never strands writes in a stale fd.
 //! * Write failures never change CLI stdout/stderr, exit status, or panic.
 //! * The default path may be overridden via `SKILLFS_SLS_OPS_PATH` for tests.
-//!   The override is validated: it must not contain `..` and, after resolving
-//!   symlinks, must live under `/var/log/` or `/tmp/`. Canonicalization means a
-//!   parent-directory symlink (e.g. `/tmp/link -> /etc`) cannot escape those
-//!   roots. `/var/log/` is additionally trusted pre-canonicalization so a
-//!   root-owned `/var/log` symlinked to another filesystem still resolves.
+//!   The override rejects `..` and resolves parent-directory symlinks before
+//!   checking the `/var/log/` and `/tmp/` prefixes. An original path under
+//!   `/var/log/` is also trusted. The final filename is preserved so writers
+//!   can reject a symlink there with `O_NOFOLLOW`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -121,9 +120,8 @@ fn canonicalize_or_reconstruct(path: &Path) -> PathBuf {
     })
 }
 
-/// Validate an override path: reject `..` traversal, then canonicalize to
-/// resolve symlinks (including in parent components) before the prefix check.
-/// Returns the canonicalized path if acceptable, else `None`.
+/// Validate the parent directory against the prefix policy, preserving the
+/// final name so each writer's `O_NOFOLLOW` applies to the configured entry.
 ///
 /// A path is accepted when the resolved path is under an allowed prefix, OR the
 /// original path is under a root-owned trusted prefix (see
@@ -138,7 +136,8 @@ fn validate_override_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let resolved = canonicalize_or_reconstruct(path);
+    let absolute = std::path::absolute(path).ok()?;
+    let resolved = canonicalize_or_reconstruct(absolute.parent()?).join(absolute.file_name()?);
     let resolved_str = resolved.to_str().unwrap_or("");
     let original_str = path.to_str().unwrap_or("");
     let resolved_ok = ALLOWED_OVERRIDE_PREFIXES
@@ -433,6 +432,21 @@ mod tests {
             PathBuf::from("/var/log/custom/skillfs.jsonl"),
             "trusted /var/log path should be accepted as-is"
         );
+    }
+
+    #[test]
+    fn ops_path_preserves_leaf_symlink_for_nofollow_open() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let log = dir.path().join("rotated.jsonl");
+        std::fs::File::create(&log).unwrap();
+        let link = dir.path().join("ops.jsonl");
+        std::os::unix::fs::symlink("rotated.jsonl", &link).unwrap();
+
+        let path = resolve_ops_path(link.to_str());
+        assert_eq!(path, link);
+        let writer = SlsOpsWriter::with_path(path);
+        writer.write(&SlsOpsRecord::new("list", 1, None));
+        assert_eq!(std::fs::metadata(log).unwrap().len(), 0);
     }
 
     #[cfg(unix)]

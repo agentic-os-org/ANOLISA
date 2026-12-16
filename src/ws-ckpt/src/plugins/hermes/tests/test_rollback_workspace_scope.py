@@ -56,11 +56,14 @@ def adapter(tmp_path, monkeypatch):
         register_tool=lambda **kw: registered.__setitem__(kw["name"], kw["handler"]),
     ))
 
-    def rollback(workspace=None, preview=False):
+    def rollback(workspace=None, preview=False, session_id="conv-a"):
         args = {"target": "before-edit", "preview": preview}
         if workspace is not None:
             args["workspace"] = str(workspace)
-        return json.loads(registered["ws-ckpt-rollback"](args))
+        kwargs = {"task_id": "task-1"}
+        if session_id is not None:
+            kwargs["session_id"] = session_id
+        return json.loads(registered["ws-ckpt-rollback"](args, **kwargs))
 
     def configure(workspace):
         result = json.loads(registered["ws-ckpt-config"]({
@@ -68,13 +71,18 @@ def adapter(tmp_path, monkeypatch):
         }))
         assert result["success"]
 
+    def end(session_id="conv-a"):
+        kwargs = {"task_id": "task-1", "completed": True}
+        if session_id is not None:
+            kwargs["session_id"] = session_id
+        hooks["on_session_end"](**kwargs)
+
     def checkpoints():
         return [argv[argv.index("--workspace") + 1] for argv in calls if argv[1] == "checkpoint"]
 
     return SimpleNamespace(
         default=default, other=other, state=state, calls=calls, manager=manager,
-        rollback=rollback, configure=configure,
-        end=lambda: hooks["on_session_end"](), checkpoints=checkpoints,
+        rollback=rollback, configure=configure, end=end, checkpoints=checkpoints,
     )
 
 
@@ -228,11 +236,58 @@ def test_unready_turn_consumes_other_workspace_suppression(
             patch.setattr(subprocess, "run", unavailable)
         adapter.end()
 
-    assert adapter.manager.skip_auto_checkpoint_workspaces == set()
+    assert adapter.manager.rollback_workspaces_by_session == {}
     adapter.manager.set_auto_checkpoint(True)
     adapter.configure(adapter.other)
     adapter.end()
     assert adapter.checkpoints() == [str(adapter.other)]
+
+
+def test_other_session_does_not_consume_rollback_on_same_workspace(adapter):
+    assert adapter.rollback()["success"]
+    adapter.end("conv-b")
+    assert adapter.checkpoints() == [str(adapter.default)]
+    adapter.end("conv-a")
+    assert adapter.checkpoints() == [str(adapter.default)]
+    adapter.end("conv-a")
+    assert adapter.checkpoints() == [str(adapter.default)] * 2
+
+
+def test_sessions_keep_independently_pending_rollbacks(adapter):
+    assert adapter.rollback()["success"]
+    assert adapter.rollback(session_id="conv-b")["success"]
+    adapter.end("conv-a")
+    adapter.end("conv-b")
+    assert adapter.checkpoints() == []
+    adapter.end("conv-b")
+    assert adapter.checkpoints() == [str(adapter.default)]
+
+
+def test_other_session_does_not_consume_second_workspace_rollback(adapter):
+    assert adapter.rollback(adapter.other)["success"]
+    adapter.configure(adapter.other)
+    adapter.end("conv-b")
+    assert adapter.checkpoints() == [str(adapter.other)]
+    adapter.end("conv-a")
+    assert adapter.checkpoints() == [str(adapter.other)]
+
+
+@pytest.mark.parametrize("session_id", [None, ""])
+def test_rollback_without_session_identity_does_not_arm_suppression(adapter, session_id):
+    assert adapter.rollback(session_id=session_id)["success"]
+    assert adapter.manager.rollback_workspaces_by_session == {}
+    adapter.end("conv-b")
+    adapter.end(session_id)
+    assert adapter.checkpoints() == [str(adapter.default)] * 2
+
+
+@pytest.mark.parametrize("session_id", [None, ""])
+def test_turn_without_session_identity_does_not_consume_pending_state(adapter, session_id):
+    assert adapter.rollback()["success"]
+    adapter.end(session_id)
+    assert adapter.checkpoints() == [str(adapter.default)]
+    adapter.end("conv-a")
+    assert adapter.checkpoints() == [str(adapter.default)]
 
 
 def test_workspace_id_suppresses_its_registered_path_once(adapter: SimpleNamespace) -> None:
@@ -335,11 +390,86 @@ def test_hook_lookup_failure_is_visible_and_consumed(
     assert adapter.rollback(adapter.default)["success"]
     adapter.state.status_fail = True
     adapter.end()
-    assert "status unavailable" in capsys.readouterr().out
-    assert adapter.checkpoints() == ["ws-default"]
+    out = capsys.readouterr().out
+    assert "status unavailable" in out
+    assert "Automatic checkpoint skipped" in out
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.checkpoints() == []
     adapter.state.status_fail = False
     adapter.end()
-    assert adapter.checkpoints() == ["ws-default", "ws-default"]
+    assert adapter.checkpoints() == ["ws-default"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "payload"),
+    [
+        ("fail", None),
+        ("timeout", None),
+        ("bad_json", "not json"),
+        ("ambiguous", '{"workspaces":[{"path":"/a"},{"path":"/b"}]}'),
+        ("nul_path", '{"workspaces":[{"path":"/a\\u0000b"}]}'),
+        ("rel_path", '{"workspaces":[{"path":"relative"}]}'),
+    ],
+)
+def test_start_and_end_recover_from_lookup_errors_without_replaying_old_turn(
+    adapter: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    payload: str | None,
+) -> None:
+    hooks = {}
+    hermes.register(
+        SimpleNamespace(
+            register_hook=lambda name, fn: hooks.__setitem__(name, fn),
+            register_tool=lambda **kw: None,
+        )
+    )
+    adapter.configure("ws-default")
+    adapter.state.status_fail = mode == "fail"
+    adapter.state.status_payload = payload
+
+    assert adapter.rollback(adapter.default)["success"]
+    hooks["pre_llm_call"](user_message="failed turn msg", session_id="conv-a")
+    with monkeypatch.context() as mp:
+        if mode == "timeout":
+
+            def run_timeout(argv, **kwargs):
+                adapter.calls.append(argv)
+                if argv[1] == "status":
+                    raise subprocess.TimeoutExpired(argv, 240)
+                return subprocess.CompletedProcess(argv, 0, "done", "")
+
+            mp.setattr(subprocess, "run", run_timeout)
+
+        hooks["on_session_start"]()
+    assert adapter.manager.config.auto_checkpoint is True
+    assert not any(argv[1] in ("init", "checkpoint") for argv in adapter.calls)
+
+    # The recovered turn still honors the pending rollback marker.
+    adapter.state.status_fail = False
+    adapter.state.status_payload = None
+    hooks["on_session_end"](session_id="conv-a")
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.checkpoints() == []
+
+    # Turn-end lookup failure also consumes turn message and rollback marker.
+    assert adapter.rollback(adapter.default)["success"]
+    hooks["pre_llm_call"](user_message="old msg", session_id="conv-a")
+    adapter.state.status_fail = True
+    hooks["on_session_end"](session_id="conv-a")
+    assert adapter.manager.config.auto_checkpoint is True
+    assert adapter.manager.rollback_workspaces_by_session == {}
+
+    # Recovery uses the fresh turn message after consuming the failed turn.
+    adapter.state.status_fail = False
+    hooks["pre_llm_call"](user_message="fresh turn msg", session_id="conv-a")
+    hooks["on_session_end"](session_id="conv-a")
+    ckpt_msgs = [
+        argv[argv.index("--message") + 1]
+        for argv in adapter.calls
+        if argv[1] == "checkpoint"
+    ]
+    assert ckpt_msgs == ["fresh turn msg"]
 
 
 def test_path_rollback_adds_no_status_lookup(adapter: SimpleNamespace) -> None:

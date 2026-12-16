@@ -21,6 +21,187 @@ fn governed_auth_required(providers: Vec<AuthProviderInfo>) -> GovernedEvent {
     governed_auth_required_with_error("req-1", providers, None)
 }
 
+#[test]
+fn first_use_zero_or_unknown_size_preserves_the_active_viewport() {
+    for size in [None, Some((0, 16)), Some((40, 0)), Some((0, 0))] {
+        let mut state = InlineState::default();
+        record_auth_required(
+            &mut state,
+            &[governed_auth_required(vec![
+                provider("aliyun_oauth_browser", "Browser"),
+                provider("cosh_configure_model", "Model"),
+            ])],
+        );
+        state.questions.active_panel_id = Some("original-panel".into());
+        state.questions.active_panel_height = 13;
+        state.questions.active_panel_width = Some(40);
+        state.questions.active_panel_cursor_row = Some(12);
+        state.auth.oauth_panel_size = Some((40, 16));
+        let capture = pending_auth_capture(&state).unwrap();
+        let mut output = Vec::new();
+        super::prompt::redraw_first_use_at_size(&mut state, &mut output, size).unwrap();
+        assert!(output.is_empty(), "invalid geometry changed the viewport");
+        assert_eq!(
+            state.questions.active_panel_id.as_deref(),
+            Some("original-panel")
+        );
+        assert_eq!(state.questions.active_panel_height, 13);
+        assert_eq!(state.questions.active_panel_width, Some(40));
+        assert_eq!(state.questions.active_panel_cursor_row, Some(12));
+        assert_eq!(state.auth.oauth_panel_size, Some((40, 16)));
+        assert_eq!(pending_auth_capture(&state), Some(capture));
+    }
+}
+
+#[test]
+fn management_unready_login_stays_on_the_existing_menu() {
+    let mut state = InlineState {
+        language: Language::ZhCn,
+        ..Default::default()
+    };
+    let ids = record_auth_required(
+        &mut state,
+        &[governed_auth_required(vec![provider(
+            "openai_compat",
+            "OpenAI",
+        )])],
+    );
+    let auth = state.auth.state.as_mut().unwrap();
+    auth.backend = super::runtime::AuthBackend::CoreRegistry;
+    auth.phase = AuthPhase::ManagingProviders;
+    auth.selected_provider = 0;
+    let adapter = crate::adapter::AdapterInstance::CoshCore(crate::adapter::CoshCoreAdapter::new(
+        "/nonexistent/must-not-run",
+        true,
+    ));
+    let mut output = Vec::new();
+    assert!(
+        super::runtime::handle_auth_answer(&adapter, &mut state, &ids[0], "", &mut output).unwrap()
+    );
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("登录") && !text.contains("其他浏览器"),
+        "{text}"
+    );
+    assert!(!text.contains("原问题"), "{text}");
+    assert!(matches!(
+        pending_auth_capture(&state),
+        Some(RawInputCapture::Question { .. })
+    ));
+}
+
+#[test]
+fn management_browser_refusal_keeps_existing_source_and_menu() {
+    for host in [super::host::AuthHost::Shell, super::host::AuthHost::Guide] {
+        let mut state = InlineState {
+            language: Language::ZhCn,
+            ..Default::default()
+        };
+        let ids = record_auth_required(
+            &mut state,
+            &[governed_auth_required(vec![provider(
+                "openai_compat",
+                "Existing model",
+            )])],
+        );
+        state.auth.host = host;
+        let auth = state.auth.state.as_mut().unwrap();
+        auth.backend = super::runtime::AuthBackend::CoreRegistry;
+        auth.phase = AuthPhase::ManagingProviders;
+        auth.sysom.refresh_oauth("oauth_active");
+        let before = auth.sysom.clone();
+        let adapter = crate::adapter::AdapterInstance::CoshCore(
+            crate::adapter::CoshCoreAdapter::new("/nonexistent/must-not-run", true),
+        );
+        let mut output = Vec::new();
+        super::first_use::begin_login(&adapter, &mut state, &mut output).unwrap();
+        assert_eq!(state.auth.state.as_ref().unwrap().sysom, before);
+        assert!(!state.auth.completed_ids.contains(&ids[0]));
+        let text = String::from_utf8(output).unwrap();
+        assert!(!text.contains("原问题"), "{text}");
+        let auth = state.auth.state.as_mut().unwrap();
+        assert_eq!(auth.phase, AuthPhase::ManagingProviders);
+        assert!(auth.error_message.is_some());
+    }
+}
+
+#[test]
+fn first_use_access_picker_has_two_choices_and_no_login_task() {
+    let expected_selected = if super::first_use::local_login_available() {
+        0
+    } else {
+        1
+    };
+    let mut state = InlineState {
+        language: Language::ZhCn,
+        ..Default::default()
+    };
+    let templates = ["aliyun_oauth_browser", "cosh_configure_model"]
+        .into_iter()
+        .map(|id| AuthProviderInfo {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            description_zh_cn: None,
+            builtin_base_url: None,
+            fields: vec![],
+        })
+        .collect();
+    let ids = record_auth_required(&mut state, &[governed_auth_required(templates)]);
+    let mut output = Vec::new();
+    render_auth_panel(&mut state, &ids, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("默认浏览器")
+            && !text.contains("其他浏览器")
+            && text.contains("配置其他模型"),
+        "{text}"
+    );
+    assert!(text.contains("原问题尚未发送"), "{text}");
+    assert!(matches!(
+        pending_auth_capture(&state),
+        Some(RawInputCapture::Question {
+            option_count: 2,
+            selected,
+            ..
+        }) if selected == expected_selected
+    ));
+}
+
+#[test]
+fn unready_first_use_browser_selection_keeps_question_and_never_spawns() {
+    let mut state = InlineState {
+        language: Language::ZhCn,
+        ..Default::default()
+    };
+    let templates = ["aliyun_oauth_browser", "cosh_configure_model"]
+        .into_iter()
+        .map(|id| AuthProviderInfo {
+            id: id.into(),
+            label: id.into(),
+            description: None,
+            description_zh_cn: None,
+            builtin_base_url: None,
+            fields: vec![],
+        })
+        .collect();
+    let ids = record_auth_required(&mut state, &[governed_auth_required(templates)]);
+    state.auth.state.as_mut().unwrap().selected_provider = 0;
+    let mut output = Vec::new();
+    let adapter = crate::adapter::AdapterInstance::CoshCore(crate::adapter::CoshCoreAdapter::new(
+        "/nonexistent/must-not-run",
+        true,
+    ));
+    assert!(super::first_use::answer(&adapter, &mut state, &ids[0], &mut output).unwrap());
+    assert!(state.auth.state.is_some());
+    assert!(!state.auth.completed_ids.contains(&ids[0]));
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("登录") || text.contains("不支持本机浏览器"),
+        "{text}"
+    );
+}
+
 fn governed_auth_required_with_error(
     request_id: &str,
     providers: Vec<AuthProviderInfo>,
@@ -45,7 +226,10 @@ fn governed_auth_required_with_error(
 #[test]
 fn retry_auth_request_surfaces_validation_error() {
     let mut state = InlineState::default();
-    state.auth.completed_ids.insert("auth-req-1".to_string());
+    state
+        .auth
+        .completed_ids
+        .insert("auth-run-1-req-1".to_string());
     let event = governed_auth_required_with_error(
         "req-1-retry-1",
         vec![provider("openai_compat", "OpenAI Compatible")],
@@ -56,7 +240,7 @@ fn retry_auth_request_surfaces_validation_error() {
     let mut output = Vec::new();
     render_auth_panel(&mut state, &ids, &mut output).expect("render retry auth");
 
-    assert_eq!(ids, vec!["auth-req-1-retry-1".to_string()]);
+    assert_eq!(ids, vec!["auth-run-1-req-1-retry-1".to_string()]);
     assert!(String::from_utf8(output)
         .expect("utf8 auth panel")
         .contains("invalid base_url"));
@@ -72,7 +256,7 @@ fn record_auth_required_promotes_aliyun_from_legacy_order() {
     ];
     let mut state = InlineState::default();
     let ids = record_auth_required(&mut state, &[governed_auth_required(legacy)]);
-    assert_eq!(ids, vec!["auth-req-1".to_string()]);
+    assert_eq!(ids, vec!["auth-run-1-req-1".to_string()]);
 
     let stored = state.auth.state.expect("auth state recorded");
     let ids: Vec<&str> = stored.providers.iter().map(|p| p.id.as_str()).collect();
@@ -588,7 +772,8 @@ fn provider_change_drops_stale_startup_auth_verdict() {
     let mut state = InlineState::default();
     state.personalization.foreground_model = Some("stale-model".to_string());
     state.startup_auth.resolved = Some(false);
-    let (sender, receiver) = std::sync::mpsc::sync_channel::<Option<bool>>(1);
+    state.startup_auth.hint = crate::adapter::StartupAuthHint::Ecs;
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     state.startup_auth.pending = Some(receiver);
 
     clear_observed_model_after_provider_change(&mut state);
@@ -599,6 +784,10 @@ fn provider_change_drops_stale_startup_auth_verdict() {
     assert!(state.personalization.foreground_model.is_none());
     assert!(state.startup_auth.resolved.is_none());
     assert!(state.startup_auth.pending.is_none());
+    assert_eq!(
+        state.startup_auth.hint,
+        crate::adapter::StartupAuthHint::Unknown
+    );
     assert!(!state.startup_auth.ai_unconfigured());
     drop(sender);
 }
@@ -625,4 +814,187 @@ fn edit_retry_without_a_name_field_restores_the_first_credential() {
     assert_eq!(auth.current_field, 0);
     assert_eq!(auth.current_field_info().unwrap().name, "base_url");
     assert_eq!(auth.collected_values["provider_id"], "qwen-prod");
+}
+
+#[test]
+fn access_copy_configure_partial_save_closes_form_without_losing_credentials_or_replay() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("registry.sh");
+    std::fs::write(&script, r#"#!/bin/sh
+read -r request
+printf '%s\n' '{"success":false,"data":{"provider_updated":true,"error_code":"io_error"},"error":"session save failed"}'
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let adapter = crate::adapter::AdapterInstance::CoshCore(crate::adapter::CoshCoreAdapter::new(
+        script.to_string_lossy(),
+        false,
+    ));
+    let mut state = filling_provider_id_state();
+    state.auth.state.as_mut().unwrap().backend = AuthBackend::CoreRegistry;
+    state
+        .auth
+        .state
+        .as_mut()
+        .unwrap()
+        .collected_values
+        .insert("api_key".into(), "SECRET_MUST_NOT_RENDER".into());
+    state.auth.ecs_trial.auto_use_allowed = false;
+    state.auth.ecs_trial.cancelled_question = true;
+    state.personalization.foreground_model = Some("previous".into());
+    let mut output = Vec::new();
+    send_auth_response(Some(&adapter), &mut state, &mut output).unwrap();
+    assert!(state.auth.state.is_none());
+    assert!(state.auth.completed_ids.contains("auth-run-1-req-1"));
+    assert!(state.personalization.foreground_model.is_none());
+    assert!(!state.auth.ecs_trial.auto_use_allowed);
+    assert!(state.auth.ecs_trial.cancelled_question);
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("session could not be saved"), "{text}");
+    assert!(!text.contains("Credentials were not saved"), "{text}");
+    assert!(!text.contains("SECRET_MUST_NOT_RENDER"), "{text}");
+    assert!(!text.contains("Auth configured"), "{text}");
+}
+
+#[test]
+fn cancelling_auth_allows_the_next_run_to_reuse_the_core_control_id() {
+    let mut state = InlineState::default();
+    for owner in ["first-run", "second-run"] {
+        let mut event = governed_auth_required_with_error(
+            "auth-init",
+            vec![provider("openai_compat", "OpenAI Compatible")],
+            None,
+        );
+        if let AgentEvent::AuthRequired { run_id, .. } = &mut event.event {
+            *run_id = owner.into();
+        }
+        let (mut active, _responses) =
+            crate::agent::run::test_support::test_active_run_with_id(owner);
+        active.governed_events.push(event.clone());
+        state.agent_run.active = Some(active);
+        assert_eq!(record_auth_required(&mut state, &[event.clone()]).len(), 1);
+        cancel_auth_panel(&mut state, &mut Vec::new()).unwrap();
+        assert!(state.agent_run.active.is_none());
+        assert!(record_auth_required(&mut state, &[event]).is_empty());
+    }
+}
+
+#[test]
+fn oauth_logout_messages_follow_the_interface_language() {
+    use std::os::unix::fs::PermissionsExt;
+    let cases = [
+        (
+            true,
+            serde_json::json!({"superseded":true}),
+            "new account was not signed out",
+            "未退出新账号",
+        ),
+        (
+            true,
+            serde_json::json!({"removed_generation":1,"remote_revoked":true}),
+            "Remote revocation: successful",
+            "远端撤销：成功",
+        ),
+        (
+            true,
+            serde_json::json!({"removed_generation":1,"remote_error_code":"Cosh.OAuth.Timeout"}),
+            "manage authorization in the Alibaba Cloud console",
+            "可在阿里云控制台管理授权",
+        ),
+        (
+            true,
+            serde_json::json!({"removed_generation":1}),
+            "Remote revocation: not attempted",
+            "远端撤销：未执行",
+        ),
+        (
+            true,
+            serde_json::json!({}),
+            "No Alibaba Cloud login is active",
+            "当前没有生效的阿里云登录",
+        ),
+        (
+            false,
+            serde_json::json!({}),
+            "Sign-out failed: registry-test-failure",
+            "退出失败：registry-test-failure",
+        ),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let script = directory.path().join("logout-registry.sh");
+    for language in [Language::EnUs, Language::ZhCn] {
+        for (success, data, english, chinese) in &cases {
+            let response =
+                serde_json::json!({"success":success,"data":data,"error":"registry-test-failure"});
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\nread -r request\nprintf '%s\\n' '{response}'\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let adapter = crate::adapter::AdapterInstance::CoshCore(
+                crate::adapter::CoshCoreAdapter::new(script.to_string_lossy(), false),
+            );
+            let mut state = InlineState {
+                language,
+                ..Default::default()
+            };
+            record_auth_required(
+                &mut state,
+                &[governed_auth_required(vec![provider(
+                    "openai_compat",
+                    "Model",
+                )])],
+            );
+            super::oauth_flow::logout(&adapter, &mut state, &mut Vec::new()).unwrap();
+            let message = state
+                .auth
+                .state
+                .as_ref()
+                .unwrap()
+                .error_message
+                .as_ref()
+                .unwrap();
+            assert!(
+                message.contains(if language == Language::EnUs {
+                    english
+                } else {
+                    chinese
+                }),
+                "{message}"
+            );
+            if language == Language::EnUs {
+                assert!(message.is_ascii(), "{message}");
+            }
+        }
+        let adapter = crate::adapter::AdapterInstance::Fake(crate::adapter::FakeAgentAdapter);
+        let mut state = InlineState {
+            language,
+            ..Default::default()
+        };
+        record_auth_required(
+            &mut state,
+            &[governed_auth_required(vec![provider(
+                "openai_compat",
+                "Model",
+            )])],
+        );
+        super::oauth_flow::logout(&adapter, &mut state, &mut Vec::new()).unwrap();
+        let message = state
+            .auth
+            .state
+            .as_ref()
+            .unwrap()
+            .error_message
+            .as_ref()
+            .unwrap();
+        assert!(
+            message.contains(if language == Language::EnUs {
+                "adapter does not support Alibaba Cloud sign-in"
+            } else {
+                "当前适配器不支持阿里云账号登录"
+            }),
+            "{message}"
+        );
+    }
 }

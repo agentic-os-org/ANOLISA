@@ -29,20 +29,22 @@ layout() {
     env -u AWPRJ -u PREFIX -u INSTALL_PROFILE make --no-print-directory -s -C "$ROOT" layout "$@"
 }
 default_layout="$(layout INSTALL_PROFILE=system)"
-grep -Fxq 'AWPRJ=' <<< "$default_layout"
-grep -Fxq 'LIBEXECDIR=/usr/local/libexec/cosh-ng' <<< "$default_layout"
-grep -Fxq 'DATADIR=/usr/local/share/cosh-ng' <<< "$default_layout"
-grep -Fxq 'SKILLDIR=/usr/local/share/cosh-ng/skills' <<< "$default_layout"
+grep -Fxq 'AWPRJ=anolisa' <<< "$default_layout"
+grep -Fxq 'LIBEXECDIR=/usr/local/libexec/anolisa/cosh-ng' <<< "$default_layout"
+grep -Fxq 'DATADIR=/usr/local/share/anolisa/cosh-ng' <<< "$default_layout"
+grep -Fxq 'SKILLDIR=/usr/local/share/anolisa/skills' <<< "$default_layout"
+grep -Fxq 'EXTENSIONDIR=/usr/local/share/anolisa/extensions' <<< "$default_layout"
 distribution_layout="$(layout INSTALL_PROFILE=system AWPRJ=anolisa PREFIX=/opt/vendor/)"
 grep -Fxq 'LIBEXECDIR=/opt/vendor/libexec/anolisa/cosh-ng' <<< "$distribution_layout"
 grep -Fxq 'SKILLDIR=/opt/vendor/share/anolisa/skills' <<< "$distribution_layout"
+grep -Fxq 'EXTENSIONDIR=/opt/vendor/share/anolisa/extensions' <<< "$distribution_layout"
 mkdir -p "$TMP/user-home"
 user_layout="$(HOME="$TMP/user-home" XDG_DATA_HOME="$TMP/xdg-data" layout INSTALL_PROFILE=user)"
 grep -Fxq "PREFIX=$TMP/user-home/.local" <<< "$user_layout"
-grep -Fxq "LIBEXECDIR=$TMP/user-home/.local/libexec/cosh-ng" <<< "$user_layout"
-grep -Fxq "DATADIR=$TMP/xdg-data/cosh-ng" <<< "$user_layout"
+grep -Fxq "LIBEXECDIR=$TMP/user-home/.local/libexec/anolisa/cosh-ng" <<< "$user_layout"
+grep -Fxq "DATADIR=$TMP/xdg-data/anolisa/cosh-ng" <<< "$user_layout"
 fallback_layout="$(HOME="$TMP/user-home" XDG_DATA_HOME= layout INSTALL_PROFILE=user)"
-grep -Fxq "DATADIR=$TMP/user-home/.local/share/cosh-ng" <<< "$fallback_layout"
+grep -Fxq "DATADIR=$TMP/user-home/.local/share/anolisa/cosh-ng" <<< "$fallback_layout"
 XDG_DATA_HOME=relative layout INSTALL_PROFILE=system PREFIX=/usr >/dev/null
 if HOME="$TMP/user-home" XDG_DATA_HOME=relative layout INSTALL_PROFILE=user >/dev/null 2>&1; then
     printf 'ERROR: relative XDG data root accepted\n' >&2; exit 1
@@ -55,6 +57,11 @@ done
 if layout INSTALL_PROFILE=unsupported >/dev/null 2>&1 || layout PREFIX=relative >/dev/null 2>&1; then
     printf 'ERROR: unsupported system layout accepted\n' >&2; exit 1
 fi
+for invalid in $'/skills/line\nbreak' $'/skills/carriage\rreturn'; do
+    if layout INSTALL_PROFILE=system SKILLDIR="$invalid" >/dev/null 2>&1; then
+        printf 'ERROR: multiline resource path accepted\n' >&2; exit 1
+    fi
+done
 
 # Exercise both effective-UID defaults without changing the test process identity.
 UID_TOOLS="$TMP/uid-tools"
@@ -74,23 +81,23 @@ for uid in 0 1001; do
     if [ "$uid" = 0 ]; then
         grep -Fxq 'INSTALL_PROFILE=system' <<< "$detected"
         grep -Fxq 'PREFIX=/usr/local' <<< "$detected"
-        grep -Fxq 'DATADIR=/usr/local/share/cosh-ng' <<< "$detected"
+        grep -Fxq 'DATADIR=/usr/local/share/anolisa/cosh-ng' <<< "$detected"
     else
         grep -Fxq 'INSTALL_PROFILE=user' <<< "$detected"
         grep -Fxq "PREFIX=$TMP/user-home/.local" <<< "$detected"
-        grep -Fxq "DATADIR=$TMP/xdg-data/cosh-ng" <<< "$detected"
+        grep -Fxq "DATADIR=$TMP/xdg-data/anolisa/cosh-ng" <<< "$detected"
     fi
     system_override="$(PATH="$UID_TOOLS:$PATH" DELIVERY_TEST_UID="$uid" XDG_DATA_HOME=relative layout INSTALL_PROFILE=system PREFIX=/usr)"
-    grep -Fxq 'DATADIR=/usr/share/cosh-ng' <<< "$system_override"
+    grep -Fxq 'DATADIR=/usr/share/anolisa/cosh-ng' <<< "$system_override"
     user_override="$(PATH="$UID_TOOLS:$PATH" DELIVERY_TEST_UID="$uid" HOME="$TMP/user-home" XDG_DATA_HOME="$TMP/xdg-data" layout INSTALL_PROFILE=user PREFIX=/opt/programs)"
     grep -Fxq 'PREFIX=/opt/programs' <<< "$user_override"
-    grep -Fxq "DATADIR=$TMP/xdg-data/cosh-ng" <<< "$user_override"
+    grep -Fxq "DATADIR=$TMP/xdg-data/anolisa/cosh-ng" <<< "$user_override"
     direct_layout="$(env -u INSTALL_PROFILE -u PREFIX -u AWPRJ PATH="$UID_TOOLS:$PATH" DELIVERY_TEST_UID="$uid" HOME="$TMP/user-home" XDG_DATA_HOME="$TMP/xdg-data" bash "$ROOT/packaging/install.sh" --print-layout)"
     test "$direct_layout" = "$detected"
 done
 
 # Explicit system staging remains independent of the caller's XDG environment.
-export INSTALL_PROFILE=system PREFIX=/usr
+export INSTALL_PROFILE=system PREFIX=/usr AWPRJ=
 SOURCE="$TMP/source"
 mkdir -p "$SOURCE/skills/manage-task-checkpoints" "$TMP/bin"
 cp -R "$ROOT/packaging" "$SOURCE/packaging"
@@ -112,12 +119,16 @@ test -f "$SOURCE/packaging/anolisa/rpm/component.toml"
 test ! -e "$SOURCE/.anolisa"
 make -s -C "$SOURCE" install \
     DESTDIR="$TMP/stage" BIN_DIR="$TMP/bin" PREFIX=/opt/vendor \
-    BINDIR=/custom/bin LIBEXECDIR=/custom/runtime DATADIR=/custom/data SKILLDIR=/custom/skills
+    BINDIR=/custom/bin LIBEXECDIR=/custom/runtime DATADIR=/custom/data SKILLDIR=/custom/skills \
+    EXTENSIONDIR=/custom/extensions
 test -x "$TMP/stage/custom/bin/cosh-cli"
 test -x "$TMP/stage/custom/runtime/cosh-shell"
 test -f "$TMP/stage/custom/data/systemd/cosh-gateway@.service.in"
 cmp "$SOURCE/LICENSE" "$TMP/stage/custom/data/LICENSE"
 test -f "$TMP/stage/custom/skills/manage-task-checkpoints/SKILL.md"
+printf '%s\n' 'profile=system' 'skill_dir=/custom/skills' 'extension_dir=/custom/extensions' \
+    > "$TMP/expected-resources"
+cmp "$TMP/expected-resources" "$TMP/stage/custom/runtime/resources.conf"
 test ! -e "$TMP/stage/custom/bin/cosh"
 test ! -e "$TMP/stage/opt/vendor/lib/systemd/system/cosh-gateway@.service"
 make -s -C "$SOURCE" install \
@@ -128,14 +139,20 @@ make -s -j4 -C "$SOURCE" install \
     DESTDIR="$TMP/parallel" BIN_DIR="$TMP/bin" PREFIX=/opt/vendor AWPRJ=parallel
 test -x "$TMP/parallel/opt/vendor/libexec/parallel/cosh-ng/cosh-core"
 test -f "$TMP/parallel/opt/vendor/share/parallel/skills/manage-task-checkpoints/SKILL.md"
+grep -Fxq 'skill_dir=/opt/vendor/share/parallel/skills' \
+    "$TMP/parallel/opt/vendor/libexec/parallel/cosh-ng/resources.conf"
 make -s -C "$SOURCE" install BIN_DIR="$TMP/bin" PREFIX="$TMP/direct"
 test -x "$TMP/direct/bin/cosh-cli"
 test -x "$TMP/direct/libexec/cosh-ng/cosh-core"
 test -f "$TMP/direct/share/cosh-ng/skills/manage-task-checkpoints/SKILL.md"
 make -s -C "$SOURCE" install BIN_DIR="$TMP/bin" PREFIX="$TMP/direct"
-make -s -C "$SOURCE" install BIN_DIR="$TMP/bin" PREFIX="$TMP/namespaced" AWPRJ=anolisa
+env -u AWPRJ make -s -C "$SOURCE" install BIN_DIR="$TMP/bin" PREFIX="$TMP/namespaced"
 test -x "$TMP/namespaced/libexec/anolisa/cosh-ng/cosh-core"
 test -f "$TMP/namespaced/share/anolisa/skills/manage-task-checkpoints/SKILL.md"
+grep -Fxq "skill_dir=$TMP/namespaced/share/anolisa/skills" \
+    "$TMP/namespaced/libexec/anolisa/cosh-ng/resources.conf"
+grep -Fxq "extension_dir=$TMP/namespaced/share/anolisa/extensions" \
+    "$TMP/namespaced/libexec/anolisa/cosh-ng/resources.conf"
 
 for target in stage-package stage-package-core stage-package-plugin stage-package-skills build-core install-core install-skills install-plugins; do
     if make -s -n -C "$SOURCE" "$target" >/dev/null 2>&1; then
@@ -159,6 +176,15 @@ for uid in 0 1001; do
 done
 test -x "$TMP/user-prefix/libexec/cosh-ng/cosh-core"
 test -f "$TMP/user-data/cosh-ng/skills/manage-task-checkpoints/SKILL.md"
+printf '%s\n' 'profile=user' "skill_dir=$TMP/user-data/cosh-ng/skills" \
+    "extension_dir=$TMP/user-data/cosh-ng/extensions" > "$TMP/expected-resources"
+cmp "$TMP/expected-resources" "$TMP/user-prefix/libexec/cosh-ng/resources.conf"
+
+quoted_skilldir="/resources/quote's \"double\" \\ path=one"
+make -s -C "$SOURCE" install BIN_DIR="$TMP/bin" DESTDIR="$TMP/quoted" \
+    SKILLDIR="$quoted_skilldir" EXTENSIONDIR="/resources/extensions=two"
+grep -Fxq "skill_dir=$quoted_skilldir" "$TMP/quoted/usr/libexec/cosh-ng/resources.conf"
+grep -Fxq 'extension_dir=/resources/extensions=two' "$TMP/quoted/usr/libexec/cosh-ng/resources.conf"
 for group in core skills; do
     if COMPONENT_ROOT="$SOURCE" BIN_DIR="$TMP/bin" DESTDIR="$TMP/removed-$group" \
         bash "$SOURCE/packaging/install.sh" "$group" >/dev/null 2>&1; then

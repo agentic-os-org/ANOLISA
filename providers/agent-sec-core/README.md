@@ -2,57 +2,67 @@
 
 [中文版](README_zh.md)
 
-Bridge public sec-core code, PII and Skill checks into AW. This directory owns
-the bridge; the corresponding component supplies the backend.
+The `sec-core` Provider bridges AgentSecCore code scanning, PII redaction, Skill verification, session binding, and per-call Bash sandboxing into AW on Linux.
+This directory maintains the AW bridge binary (`aw-provider-sec-core`); `src/agent-sec-core` supplies the backend CLI and daemon.
 
-Select code tools with each Hook step's `match.tools`, using standard names such
-as `bash` or exact `native:<adapter>:<name>` selectors. Provider `config.tools`
-maps normalized `event.tool.name` values to inputs.
-A selected unmapped tool returns an error by default;
-`unmapped_tool: observe` explicitly enables observation without scanning.
-Required security steps use `mode: block` and `on_error: block` to reject risks
-and failed checks.
+## Supported operations
 
-The shipped Qoder example selects native `Bash` in both phases. Unlisted tools
-remain native and are recorded as skipped. SDK mappings and extraction rules
-are listed in the [configuration guide](../../docs/developer-guide/en/aw/providers/sec-core.md#configure-a-provider).
+| Operation | Hook phase | Purpose | Guide |
+| --- | --- | --- | --- |
+| `scan_code` | `tool.before` | Scan code or shell arguments before execution | [Configuration](../../docs/developer-guide/en/aw/providers/sec-core.md#configure-a-provider) |
+| `scan_prompt`, `scan_user_input` | `input.submit` | Block prompt injection and sensitive user text before model calls | [Submission checks](../../docs/developer-guide/en/aw/providers/sec-core.md#user-submission-checks) |
+| `scan_tool_input`, `scan_tool_output`, `check_final_tool_output` | `tool.before`, `tool.after` | Block sensitive tool arguments and mask or replace PII in tool results | [Tool PII example](examples/aw.tool-pii.yaml) |
+| `check_skill` | `tool.before`, `input.submit` | Verify native `Skill` (`skill_view` on Hermes, slash Skill input on Pi) before loading | [Skill checks](../../docs/developer-guide/en/aw/providers/sec-core.md#validate-skills-before-loading) · [Pi setup](../../docs/developer-guide/en/aw/agents/pi.md#validate-skill-submissions) |
+| `sandbox_bash` | `tool.before` | Prepare per-call Bash sandbox permissions via `replace_input` | [Bash sandbox guide](../../docs/user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls) |
+| `bind_session` | `session.start` | Assign durable Linux session slots for tool-thread attribution | [Session registry](../../docs/developer-guide/en/aw/providers/sec-core.md#bind-linux-tool-sessions) |
 
-Ordinary resident Qoder SDK and QwenPaw launches also check submitted user text
-with `input.submit`, `scan_prompt` and `scan_user_input`. Configure prompt and
-PII blocking with `on_error: block` to stop injection risks, sensitive user text and failed checks
-before a model request. See the [submission configuration](../../docs/developer-guide/en/aw/providers/sec-core.md#user-submission-checks).
+## Choose transport and failure behavior
 
-Qoder SDK and QwenPaw can also check their native `Skill` tool before loading
-instructions. Enable `config.skill: true` and select `check_skill` on
-`tool.before`; see [Skill checks](../../docs/developer-guide/en/aw/providers/sec-core.md#validate-skills-before-loading)
-for directory authorization, trust states and supported local sources.
+| Option | Values | Behavior |
+| --- | --- | --- |
+| `--transport` | `cli` (default) \| `daemon` | `daemon` executes scan operations over `--socket` without spawning `agent-sec-cli`. Pass `--cli` if you also use `check_skill` or `sandbox_bash`. Switch back to `--transport cli` to roll back. |
+| `pii.output_mode` | `mask` \| `replace_result` \| `observe` | `mask` preserves surrounding text (requires a V2 backend returning `summary.ruleset_id`). `replace_result` replaces the text slot with a safety message. `observe` reports findings only. |
+| `unmapped_tool` | error (default) \| `observe` | A selected tool missing from `config.tools` fails by default. Set `unmapped_tool: observe` to observe without scanning. |
+| `on_error` | `block` \| `withhold_result` | Use `mode: block` and `on_error: block` for required pre-execution checks. Use `on_error: withhold_result` for required output checks. |
 
-Maintained by @kongche-jbw under [CODEOWNERS](../../.github/CODEOWNERS).
-Bridge code uses [Apache-2.0](../../LICENSE); backend source is
-[agent-sec-core](../../src/agent-sec-core/README.md).
+Match tools in each Hook step with `match.tools` using standard names (`bash`) or exact selectors (`native:<adapter>:<name>`), and map normalized `event.tool.name` values in `config.tools`.
+In the bundled [Qoder example](examples/aw.yaml), native `Bash` runs in both phases and unlisted tools remain native.
+For Skill checks, set `config.skill: true` and bind `check_skill` on `tool.before` (or `input.submit` on Pi).
 
-Use [the tool PII example](examples/aw.tool-pii.yaml) for Qoder SDK or QwenPaw.
-`scan_tool_input` blocks sensitive arguments; `scan_tool_output` replaces a risky
-text slot with a fixed safety message. Required output checks use
-`on_error: withhold_result`; scan failures remain distinct from risk.
+## Build, install, and test
 
-- [Configuration and operation](../../docs/developer-guide/en/aw/providers/sec-core.md)
-- [Configuration example](examples/aw.yaml)
-- [Contribution and distribution](../README.md)
+Run these commands from the repository root on Linux:
 
-Build and test from the repository root:
+1. Build the bridge binary.
 
-```bash
-make -C providers/agent-sec-core build
-make -C providers/agent-sec-core install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
-cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml
-```
+   ```bash
+   make -C providers/agent-sec-core build
+   ```
 
-The Cargo package and binary remain `aw-provider-sec-core`. For independent archive
-distribution, create selected packages with the
-[build guide](../../contribute/en/aw/building.md).
+2. Stage an installation into a target root. Omit `DESTDIR` to install directly with your current permissions, or set `AWPRJ` to namespace private paths.
 
-Installation copies only the prebuilt bridge, examples, private schemas where present,
-and documents. It does not install or start the backend. Omit `DESTDIR` for a direct
-file installation with the caller's permissions; `AWPRJ` optionally namespaces private
-paths. Runtime configuration uses the resulting absolute `transport.argv`.
+   ```bash
+   make -C providers/agent-sec-core install PREFIX=/usr/local DESTDIR="$PWD/target/aw-root"
+   ```
+
+   Installation copies only the bridge binary (`aw-provider-sec-core`), examples, private schemas, and docs. Install and start the `agent-sec-core` backend separately.
+
+3. Run the unit and daemon-transport tests.
+
+   ```bash
+   cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml
+   cargo test --locked --manifest-path providers/agent-sec-core/Cargo.toml --features testing --test daemon_transport
+   ```
+
+   Confirm that both `cargo test` commands report `0 failed`.
+
+Configure `providers.sec-core.transport.argv` with the installed absolute path of `aw-provider-sec-core`.
+To build independent distribution archives, follow the [build guide](../../contribute/en/aw/building.md).
+
+## Ownership and references
+
+- Maintainer: `@kongche-jbw` ([CODEOWNERS](../../.github/CODEOWNERS))
+- License: [Apache-2.0](../../LICENSE)
+- Backend source: [agent-sec-core](../../src/agent-sec-core/README.md)
+- Full configuration and operations: [sec-core Provider guide](../../docs/developer-guide/en/aw/providers/sec-core.md)
+- Examples: [aw.yaml](examples/aw.yaml) · [aw.tool-pii.yaml](examples/aw.tool-pii.yaml) · [Contribution and distribution](../README.md)

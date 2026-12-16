@@ -141,6 +141,7 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
 
   // Form fields
   const [apiKey, setApiKey] = useState('');
+  const [currentApiKey, setCurrentApiKey] = useState('');
   const [provider, setProvider] = useState('custom');
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
@@ -152,6 +153,18 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
   const activeProvider = PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[PROVIDERS.length - 1];
   const availableModels = activeProvider.models;
   const effectiveModel = provider === 'custom' || isKnownModel ? model : customModel;
+
+  function syncModelSelection(pid: string, nextModel: string) {
+    const p = PROVIDERS.find((x) => x.id === pid);
+    const found = p ? p.models.some((m) => m.id === nextModel) : false;
+    if (pid === 'custom' || found) {
+      setIsKnownModel(true);
+      setCustomModel('');
+    } else {
+      setIsKnownModel(false);
+      setCustomModel(nextModel);
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -167,11 +180,7 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
         // Auto-detect provider
         const pid = detectProvider(data.base_url);
         setProvider(pid);
-        const p = PROVIDERS.find((x) => x.id === pid);
-        if (p && !p.models.some((m) => m.id === data.model)) {
-          setIsKnownModel(false);
-          setCustomModel(data.model);
-        }
+        syncModelSelection(pid, data.model);
         setError(null);
       } catch (e) {
         if (!active) return;
@@ -184,33 +193,21 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
     return () => { active = false; };
   }, []);
 
-  // When provider changes, update base URL
+  // When provider changes, update base URL and model selection state
   function handleProviderChange(id: string) {
     // Carry the visible edit into the next provider's model control.
-    setModel(effectiveModel);
+    const nextModel = effectiveModel;
+    setModel(nextModel);
     setProvider(id);
+    syncModelSelection(id, nextModel);
     const p = PROVIDERS.find((x) => x.id === id);
     if (p && p.id !== 'custom') {
       setBaseUrl(p.base_url);
     }
   }
 
-  // When provider changes, check if current model is in the list
-  useEffect(() => {
-    if (!model) return;
-    const found = availableModels.some((m) => m.id === model);
-    if (found) {
-      setIsKnownModel(true);
-      setCustomModel('');
-    } else if (provider !== 'custom') {
-      // Model not in provider's list — switch to custom input
-      setIsKnownModel(false);
-      setCustomModel(model);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [provider, availableModels]);
-
   async function save(): Promise<boolean> {
+    if (loading || config === null) return false;
     setError(null);
 
     const timeoutSecs = Number(semanticSearchTimeoutSecs);
@@ -222,6 +219,7 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
     try {
       const body: {
         api_key?: string;
+        current_api_key?: string;
         base_url?: string;
         model?: string;
         search_timeout_secs?: number;
@@ -233,10 +231,16 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
       // Omit api_key when unchanged; keys containing masking dots are ignored by the backend.
       if (apiKey.trim()) {
         body.api_key = apiKey.trim();
+        if (currentApiKey.trim()) {
+          body.current_api_key = currentApiKey.trim();
+        }
       }
       const updated = await saveOptimizeConfig(body);
       setConfig(updated);
-      setApiKey('');
+      // Inputs remain editable while saving. Do not clear a later edit that
+      // was never included in this request.
+      setApiKey((current) => current === apiKey ? '' : current);
+      setCurrentApiKey((current) => current === currentApiKey ? '' : current);
       return true;
     } catch (e2) {
       const msg = e2 instanceof Error ? e2.message : String(e2);
@@ -330,6 +334,26 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
             </p>
           </div>
 
+          {config?.api_key && apiKey.trim().length > 0 && (
+            <div>
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                {t('opt.llm.currentApiKey.label')}
+              </label>
+              <input
+                type={showKey ? 'text' : 'password'}
+                className={inputCls}
+                value={currentApiKey}
+                onChange={(e) => setCurrentApiKey(e.target.value)}
+                placeholder={t('opt.llm.apiKey.placeholder')}
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <p className="text-xs text-gray-400 mt-1">
+                {t('opt.llm.currentApiKey.hint')}
+              </p>
+            </div>
+          )}
+
           {/* Semantic search deadline */}
           <div>
             <label className="block text-sm font-medium text-gray-700 mb-1">
@@ -364,6 +388,7 @@ export const LlmConfigForm = React.forwardRef<LlmConfigFormHandle>((_, ref) => {
                     } else {
                       setIsKnownModel(true);
                       setModel(e.target.value);
+                      setCustomModel('');
                     }
                   }}
                 >

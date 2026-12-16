@@ -28,6 +28,7 @@ from swe_runner.run.workspace.docker import (
     DockerManager,
     _safe_docker_name,
     prepare_workspace_from_image,
+    pull_docker_image,
 )
 
 
@@ -45,6 +46,62 @@ def manager(tmp_path: Path) -> DockerManager:
 def _mock_run_success(stdout: str = "fake-container-id\n", returncode: int = 0):
     """Create a mock command result that returns success."""
     return CommandResult(args=("docker",), stdout=stdout, stderr="", returncode=returncode)
+
+
+_LAST_CALLS: list = []
+
+
+def _run_command_calls() -> list:
+    """Calls captured by the capture_run_command patch helper."""
+    return _LAST_CALLS
+
+
+def test_pull_failure_uses_local_image_without_replacing_tag(caplog):
+    pull = CommandResult(("docker",), 1, "", "registry unavailable")
+    with patch("swe_runner.run.workspace.docker.run_command",
+               side_effect=[pull, _mock_run_success("sha256:cached")]) as run:
+        pull_docker_image("org/image:v1", pull_registry="mirror.test")
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["docker", "pull", "mirror.test/org/image:v1"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", "org/image:v1"],
+    ]
+    assert "registry unavailable" in caplog.text and "sha256:cached" in caplog.text
+
+
+def test_pull_failure_can_use_cached_mirror_image(caplog):
+    failed = CommandResult(("docker",), 1, "", "not available")
+    with patch("swe_runner.run.workspace.docker.run_command",
+               side_effect=[failed, failed, _mock_run_success("sha256:mirror"), _mock_run_success()]) as run:
+        pull_docker_image("org/image:v1", pull_registry="mirror.test")
+    assert run.call_args_list[-1].args[0] == ["docker", "tag", "sha256:mirror", "org/image:v1"]
+    assert "sha256:mirror" in caplog.text
+
+
+@pytest.mark.parametrize("mirror", [None, "mirror.test"])
+def test_missing_image_stops_before_workspace_cleanup(tmp_path, mirror):
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    marker = work_dir / "prior-result"
+    marker.write_text("previous run", encoding="utf-8")
+    failed = CommandResult(("docker",), 1, "", "registry unavailable")
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", return_value=failed) as run,
+        pytest.raises(RuntimeError, match="registry unavailable"),
+    ):
+        prepare_workspace_from_image("org/image:v1", instance_id="sample", work_dir=work_dir, pull_registry=mirror)
+    assert marker.read_text(encoding="utf-8") == "previous run"
+    assert all(call.args[0][1] in {"pull", "image"} for call in run.call_args_list)
+
+
+def test_successful_mirror_pull_with_failed_tag_stops_before_start(manager):
+    manager.pull_registry = "mirror.test"
+    failed = CommandResult(("docker",), 1, "", "retag failed")
+    with (
+        patch("swe_runner.run.workspace.docker.run_command", side_effect=[_mock_run_success(), failed]) as run,
+        pytest.raises(RuntimeError, match="retag failed"),
+    ):
+        manager.start()
+    assert [call.args[0][1] for call in run.call_args_list] == ["pull", "tag"]
 
 
 class TestStart:
@@ -147,6 +204,77 @@ class TestStart:
             manager.start()
 
             assert manager.work_dir.exists()
+
+
+class TestStartFailureCleanup:
+    def test_start_removes_container_when_copy_fails(self, manager: DockerManager, tmp_path: Path) -> None:
+        """A failure after `docker run -d` must remove the container.
+
+        The cleanup callback that would remove the container is only
+        registered after start() returns (CoshAdapter.prepare), so without
+        an explicit removal here the container keeps running its sleep and
+        holds the work_dir bind mount until the timeout.
+        """
+
+        def _side_effect(*args, **kwargs):
+            cmd = args[0] if args else kwargs.get("args", [])
+            _LAST_CALLS.append((cmd,))
+            if cmd[:2] == ["docker", "cp"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return _mock_run_success()
+
+        with patch("swe_runner.run.workspace.docker.run_command", side_effect=_side_effect):
+            with pytest.raises(subprocess.CalledProcessError):
+                manager.start()
+
+        calls = [cmd for (cmd,) in _LAST_CALLS]
+        run_index = next(
+            i for i, cmd in enumerate(calls) if cmd[:2] == ["docker", "run"]
+        )
+        cleanup_rms = [
+            cmd
+            for cmd in calls[run_index + 1 :]
+            if cmd == ["docker", "rm", "-f", manager.container_name]
+        ]
+        assert cleanup_rms, "container was not force-removed after the failure"
+        assert manager.container_id is None
+
+    def test_start_removes_container_when_repo_exclude_fails(self, manager: DockerManager, tmp_path: Path) -> None:
+        """The same cleanup must cover a repo-exclude installation failure."""
+
+        def _side_effect(*args, **kwargs):
+            cmd = args[0] if args else kwargs.get("args", [])
+            _LAST_CALLS.append((cmd,))
+            if cmd[:2] == ["docker", "cp"]:
+                return _mock_run_success()
+            if cmd[:2] == ["docker", "run"]:
+                return _mock_run_success()
+            if cmd[:2] == ["docker", "rm"]:
+                return _mock_run_success()
+            if cmd[:2] == ["docker", "pull"]:
+                return _mock_run_success()
+            raise AssertionError(f"unexpected command: {cmd}")
+
+        with patch(
+            "swe_runner.run.workspace.docker.run_command", side_effect=_side_effect
+        ), patch(
+            "swe_runner.run.workspace.docker.install_repo_exclude_rules",
+            side_effect=OSError("read-only .git/info"),
+        ):
+            with pytest.raises(OSError):
+                manager.start()
+
+        calls = [cmd for (cmd,) in _LAST_CALLS]
+        run_index = next(
+            i for i, cmd in enumerate(calls) if cmd[:2] == ["docker", "run"]
+        )
+        cleanup_rms = [
+            cmd
+            for cmd in calls[run_index + 1 :]
+            if cmd == ["docker", "rm", "-f", manager.container_name]
+        ]
+        assert cleanup_rms, "container was not force-removed after the failure"
+        assert manager.container_id is None
 
 
 class TestExecute:

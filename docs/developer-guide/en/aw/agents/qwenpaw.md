@@ -2,62 +2,35 @@
 
 [中文版](../../../zh/aw/agents/qwenpaw.md)
 
-Run source examples from `src/aw`; build AW with the [integration tutorial](../integration.md) first.
+Use this guide to integrate QwenPaw (`2.2.2.post1` with AgentScope `2.0.10`
+verified baseline) with AW via managed launch (`aw run`), native startup
+(`aw instance setup`), or single-use tool approvals (`QwenPawApprovalPlugin`).
+For application-owned startup with explicit `native_fallback` or deferred
+`AfterOnlyPlugin`, see the [Python SDK](../deployment/python-sdk.md). Build AW
+with the [integration tutorial](../integration.md) first, and run source
+examples from `src/aw`.
+
+Choose your integration mode:
+
+| Mode | Entrypoint | Key capabilities |
+| --- | --- | --- |
+| Managed resident App | `QWENPAW_WORKING_DIR=... aw run --agent qwenpaw` | Resident scopes, `input.submit`, `tool.before`, `tool.after` (`replace_result`, `withhold_result`), `check_skill`, `compact.before`, private execution leases, idle `aw update` |
+| Native App startup + idle updates | `aw instance setup --agent qwenpaw` + `qwenpaw app` | Keep native command; `.pth` bootstrap; idle `aw update` |
+| Single-use tool approvals | `aw_sdk_qwenpaw.QwenPawApprovalPlugin` (`qwenpaw-tool-approvals`) | Disjoint `permission.request` (MCP Driver) and `tool.before` `ask` (Toolkit) approvals |
 
 ## Start QwenPaw
 
-The verified baseline is QwenPaw 2.2.2.post1 with AgentScope 2.0.10. Install QwenPaw
-with its compatible dependencies and initialize its model configuration through
-QwenPaw. AW records the installed version and checks the plugin, middleware and
-native task lifecycle interfaces for other releases. The example uses `argv: [qwenpaw, app]`. Set
-`QWENPAW_WORKING_DIR` to the existing initialized absolute directory. AW adds only
-its owned temporary plugin, preserves existing plugins and native configuration,
-and removes its plugin after the App exits. Each installation has its own
-`aw-native-<uuid>` directory and manifest ID, preserving user-owned `aw-native`
-plugins and settings. AW leaves `config.json` loading and native MCP updates to
-QwenPaw. Native factory arguments are forwarded unchanged, and tool generators
-finish cleanup before their terminal result reaches the Coordinator.
+Prerequisites:
 
-Ordinary launches verify resident middleware on each constructed Agent and open
-an acknowledged task scope. Before Hooks run forward; after Hooks unwind in
-reverse. The host controls native tool concurrency. Offloaded tools keep their
-scope until native generators, Hooks and background completion callbacks finish.
-Background HTTP output and next-request hints become visible only after all required
-native callbacks succeed. Denials retain policy text and Tokenless retry arguments.
-Completed invocations retire their state, allowing long sessions to continue
-within the bounded active-call limit.
+- Install QwenPaw with compatible dependencies and initialize its model
+  configuration via QwenPaw.
+- Set `QWENPAW_WORKING_DIR` to the initialized absolute directory.
+- Keep event budgets within `1..55,000 ms`. ACP/TUI and multi-worker launches
+  are rejected; `ask`/`approve` directives are unsupported under `aw run`.
 
-After Hooks receive redacted terminal `ToolResponse` objects, including AW-denied
-results. The application credential extension supplies one private execution
-lease per Agent reply, shared by that reply's tools, and owns its cleanup; see
-[Private execution leases](../../../../../src/aw/docs/design/en/adapters/private-execution.md).
-Redactors must be idempotent across repeated delivery/Hook checks.
-Authorization-bearing arguments remain unchanged. `on_error: report`
-preserves callback error reporting; before `block` denies execution. For structured
-Providers and boolean Hooks, after `withhold_result` prevents unverified result
-delivery and later dispatch. This action is admitted only on ordinary resident
-launches. Strict after processing withholds streaming chunks for matching tools.
-Task-private execution also withholds intermediate chunks until terminal redaction.
-Native Hook or lifecycle failures fence the Agent even when AW steps use `report`;
-restart the failed Agent after correcting the cause. Cleanup timeout or uncertain finish/release acknowledgement fences
-new requests process-wide and requires a worker restart. Credentials remain owned
-until native work is confirmed drained. Shutdown shares one ten-second budget
-with nested cleanup, including cancellation. Event budgets must be
-1..55,000 ms;
-ask/approve directives remain unsupported. Native permissions run before these
-callbacks; external execution and earlier permission denials have separate native
-paths.
-
-The startup receipt confirms plugin loading; each Agent additionally passes the
-actual installation guard before its request starts. Use App/API after the native
-Hooks ready message. ACP/TUI and multi-worker launches remain rejected.
-`--reloadable` retains its separate request-idle update contract. Ordinary
-launches provide resident child scopes, long-session retirement and explicit
-updates between fully drained replies. A reused Agent reads the active policy
-for each new reply after reservation. App startup confirms update readiness before
-the first reply; startup policy remains active until an update succeeds.
-Native evidence capture is rejected for ordinary resident launches because that
-child-scope observation contract is unavailable.
+1. Launch the
+   [neutral QwenPaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qwenpaw.yaml)
+   from `src/aw`:
 
 ```bash
 QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
@@ -65,11 +38,159 @@ QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
   -- --host 127.0.0.1 --port 8096
 ```
 
-The [neutral QwenPaw example](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-service/examples/aw.qwenpaw.yaml)
-runs commands before and after tools; it installs no security policy. Use the
-same `aw-provider/v1alpha1` policy configuration across supported adapters.
-The native Hook output dialect and event coverage remain framework-specific.
+2. Wait for the native Hooks ready message before sending App/API requests
+   (requests arriving before the acknowledged startup receipt wait up to 30
+   seconds before Agent construction).
 
-An ordinary configuration with no Providers or event steps still installs
-resident admission and cleanup middleware.
-The shared sec-core Provider also supports [Skill validation before loading](../providers/sec-core.md#validate-skills-before-loading). Configure `check_skill` on `tool.before` for the native `Skill` tool and authorize its canonical source directories in the daemon.
+### Resident behavior, strict output, Skill checks, and compaction
+
+- **Plugin registration and isolation**: For standard pip/uv console scripts
+  (including uv relocatable entrypoints), AW registers from a private temporary
+  package via the native Registry, skipping the filesystem plugin sweep and
+  keeping user `aw-native` plugins intact (custom entrypoints, `--reloadable`,
+  and external startup use the native plugin loader with unique
+  `aw-native-<uuid>` IDs). Even an empty policy installs resident admission and
+  cleanup middleware. On QwenPaw `2.1.1b3`, managed startup uses uncached libc
+  `realpath` during plugin isolation sweeps when available.
+- **Execution order, offloading, and leases**: Before Hooks run forward; after
+  Hooks unwind in reverse. Offloaded tools keep their Scope until generators,
+  Hooks, and background completion callbacks finish; background HTTP output and
+  next-request hints appear only after required callbacks succeed. Application
+  credential extensions supply one
+  [private execution lease](../../../../../src/aw/docs/design/en/adapters/private-execution.md)
+  per reply with an idempotent redactor. Native permissions run before AW Hooks.
+- **Result replacement and withholding**: Under `on_error: report`, a verified
+  replacement Provider failure returns a fixed error without original output
+  while the Agent continues. Structured Provider and boolean Hook
+  `withhold_result` (ordinary resident launches only) and private execution
+  suppress intermediate streaming chunks and emit one reviewed final chunk after
+  all checks and cleanup (unmatched tools keep native streaming). Native Hook or
+  lifecycle faults fence the Agent (cleanup timeout or uncertain release fences
+  process-wide until restart; shutdown shares a 10-second drain budget).
+- **`--reloadable` caveat**: Use `--reloadable` only if downstream acting
+  middleware preserves tool name and call ID (resolve aliases before AW, or use
+  ordinary resident mode). Upgrade Service, CLI, and plugin together and restart
+  the App before enabling reloadable result replacement.
+- **Skill checks (`check_skill`)**: Enable `check_skill` on `tool.before` for
+  `Skill` via [Skill validation before loading](../providers/sec-core.md#validate-skills-before-loading)
+  and authorize canonical source directories in `sec-core`.
+- **Context compaction (`compact.before`)**: On managed `2.2.2.post1` resident
+  replies, Scroll emits `compact.before` once before folding eligible completed
+  tool results or summarizing a nonempty middle under automatic pressure (bare
+  pressure checks stay silent); built-in AgentScope compaction emits on nonempty
+  splits with trigger `unknown`. Both use native `reply_id` when available.
+  Manual out-of-reply commands, forced Scroll eviction, custom managers, and
+  independent SDK profiles are excluded.
+
+## Separate HTTP startup and first protected work
+
+Measure launch-to-HTTP, HTTP-to-Agent-ready, and first-Hook latency separately:
+an open HTTP listener alone does not prove protected requests can run.
+
+- When using the
+  [sec-core first-use barrier](../providers/sec-core.md#overlap-backend-and-agent-startup),
+  your supervisor can start the App without waiting for backend health and
+  trigger scanner prewarm (only for capabilities used by active policy) after
+  HTTP readiness on CPU-constrained containers.
+- If App initialization itself runs protected operations, start `sec-core`
+  independently of HTTP readiness so startup cannot deadlock, and defer only
+  explicit prewarm. `aw run` does not start or supervise external backends.
+
+## Keep the native App startup command
+
+Prerequisites: Start AW Service first with `aw.yaml` whose `qwenpaw` target
+`argv` matches your exact native command (including `--host` and `--port`). The
+chosen `purelib` directory must belong to the current user with no group/other
+write permission and no pre-existing AW activation files. Supports a single
+native App process (no ACP, TUI, or multiprocessing).
+
+1. From the directory containing `aw.yaml`, install the `.pth` activation
+   module once (preserving any `sitecustomize`), export the bootstrap variable,
+   and launch `qwenpaw app` normally:
+
+```bash
+QWENPAW_PYTHON=/absolute/qwenpaw-venv/bin/python
+AW_STARTUP_DIR="$("$QWENPAW_PYTHON" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+aw instance setup --agent qwenpaw --directory "$AW_STARTUP_DIR" > aw-startup.json
+export AW_INSTANCE_BOOTSTRAP="$(python3 -c 'import json; print(json.load(open("aw-startup.json"))["environment"]["AW_INSTANCE_BOOTSTRAP"])')"
+export QWENPAW_WORKING_DIR=/absolute/qwenpaw-home
+qwenpaw app --host 127.0.0.1 --port 8096
+```
+
+   Keep `AW_INSTANCE_BOOTSTRAP` in your service/shell environment. Mismatched
+   native commands fail before App startup.
+
+2. To update policy while idle, edit `aw.yaml`, pause dispatch, and run from
+   another terminal:
+
+```bash
+aw service status --config aw.yaml
+aw update --agent qwenpaw
+```
+
+3. To remove this integration, stop the App, delete the exact setup files listed
+   in `aw-startup.json`, unset `AW_INSTANCE_BOOTSTRAP`, and restart.
+
+### Native MCP permission hot-update notice
+
+Stock QwenPaw `2.2.2.post1` can publish stale MCP permissions during concurrent
+reloads. Native permission hot updates require a build containing the
+[driver publication fix](https://github.com/kongche-jbw/QwenPaw/commit/6e7fb8a19ce61eca3b8dbc86d1818fc94b7252a8)
+(see the unreleased Preview
+[2.2.2.post1 backport](https://github.com/kongche-jbw/QwenPaw/commit/099f645819218256364e7d63ae35dce21e383bda)
+and its
+[wheel build script](https://github.com/kongche-jbw/QwenPaw/blob/099f645819218256364e7d63ae35dce21e383bda/scripts/wheel_build.sh)
+to retain Console assets). On an unpatched build, change native MCP settings and
+permissions only while the App is stopped.
+
+## Present single-use tool approvals
+
+An application building its own QwenPaw `2.2.2.post1` / AgentScope `2.0.10`
+agents can install `QwenPawApprovalPlugin` from `anolisa-aw-sdk-qwenpaw`.
+
+Prerequisites:
+
+- Compile the Descriptor with `--profile qwenpaw-tool-approvals`.
+- Use built-in `OpenAIChatModel` for primary and fallback models (the plugin
+  must be the only model-call middleware).
+- Use a static Toolkit for foreground calls; ordinary tools matched by an
+  enforcing `ask` step must implement `ToolBase.call` with standard
+  `ToolBase.__call__` and an empty tool middleware chain.
+- Give `permission.request` (MCP Driver tools) and `tool.before` `ask` (Toolkit
+  tools) **disjoint** tool selectors (for example `native:qwenpaw:fixture__record`
+  vs. `native:qwenpaw:record`; omitting a selector matches all tools, and
+  overlapping prompt selectors fail Descriptor compilation, registration, and
+  updates). External execution, state injection, dynamic MCP discovery, skill
+  loaders, and post-permission input replacement are excluded.
+
+1. Register the plugin once per App before constructing agents:
+
+```python
+from aw_sdk_qwenpaw import QwenPawApprovalPlugin
+
+plugin = QwenPawApprovalPlugin.from_config(
+    config_file, descriptor_file=descriptor_file,
+    on_approval_requested=present, tool_cwd=effective_tool_directory,
+)
+plugin.register(api)
+```
+
+2. Implement both callbacks:
+   - `effective_tool_directory(tool, arguments)`: Return the tool's absolute
+     directory, `None` for directory-independent tools, or raise if unknown.
+   - `present(request, cancel_event)`: Route by `sessionId` to the authorized
+     user, display `toolCall.rawInputJson`, call ID, tool name, directory, and
+     reason, return `allow_once`, `reject_once`, or `cancelled`, and withdraw
+     the prompt on cancellation.
+
+Runtime guarantees:
+
+- Only the AW presenter can grant participating MCP `DriverCapabilityTool`
+  requests (Console lists and push messages continue showing ordinary native
+  requests; native denials, session stop, and timeouts still cancel managed
+  requests).
+- The plugin verifies original model argument text against the final call and
+  Toolkit parser (rounded decimals, changed tools, or unverified directories stop
+  execution). If native confirmation parks a reply, resume it in the same
+  session to verify remaining Toolkit calls. Shadow and ordinary policy steps
+  keep Service filtering and native dispatch.

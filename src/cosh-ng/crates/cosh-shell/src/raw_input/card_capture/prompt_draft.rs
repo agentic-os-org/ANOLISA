@@ -46,7 +46,7 @@ impl CardInputState {
 
     pub(super) fn draft_select_command(&mut self, capture: &RawInputCapture, code: u8) -> bool {
         let commands = self.draft_commands(capture);
-        if commands.is_empty() || !matches!(code, b'A' | b'B') || self.draft_paste {
+        if commands.is_empty() || !matches!(code, b'A' | b'B') || self.pasting {
             return false;
         }
         let selected = self.draft_selected().min(commands.len() - 1);
@@ -124,7 +124,7 @@ impl CardInputState {
         capture: &RawInputCapture,
         events: &mut Vec<RawInputEvent>,
     ) -> bool {
-        if !matches!(capture, RawInputCapture::PromptDraft { .. }) || !self.draft_paste {
+        if !matches!(capture, RawInputCapture::PromptDraft { .. }) || !self.pasting {
             return false;
         }
         self.draft.insert_text("\t");
@@ -137,8 +137,10 @@ impl CardInputState {
     /// A bare ESC is being held for the draft card, waiting for a possible
     /// split CR/LF continuation (#1721). The relay cancels on timeout.
     pub(in super::super) fn draft_escape_pending(&self) -> bool {
-        self.pending_input == [0x1b]
-            && matches!(self.active_kind, Some(CardInputKind::PromptDraft { .. }))
+        (self.trial.pending == [0x1b]
+            && matches!(self.active_kind, Some(CardInputKind::TrialWaiting { .. })))
+            || (self.pending_input == [0x1b]
+                && matches!(self.active_kind, Some(CardInputKind::PromptDraft { .. })))
     }
 
     /// Pasted CR/LF extends the draft; only a real Enter keystroke submits

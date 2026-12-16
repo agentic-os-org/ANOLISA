@@ -3,7 +3,7 @@ anolisa_min_version = "0.1.15"
 
 [component]
 name = "os-skills"
-version = "0.6.4"
+version = "0.9.0"
 layer = "runtime"
 domain = "tools"
 description = "Curated OS Skill library for agent runtimes"
@@ -55,12 +55,21 @@ name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
 [[adapters.openclaw.skills]]
-name = "github"
-source = "{datadir}/skills/github/"
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
+
 
 [[adapters.openclaw.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.openclaw.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
+
+[[adapters.openclaw.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.openclaw.skills]]
 name = "sysom-agentsight"
@@ -86,21 +95,9 @@ source = "{datadir}/skills/clawhub-skill-mng/"
 name = "cosh-guide"
 source = "{datadir}/skills/cosh-guide/"
 
-[[adapters.openclaw.skills]]
-name = "humanizer"
-source = "{datadir}/skills/humanizer/"
 
-[[adapters.openclaw.skills]]
-name = "image-gen"
-source = "{datadir}/skills/image-gen/"
 
-[[adapters.openclaw.skills]]
-name = "pdf-reader"
-source = "{datadir}/skills/pdf-reader/"
 
-[[adapters.openclaw.skills]]
-name = "xlsx"
-source = "{datadir}/skills/xlsx/"
 
 [[adapters.openclaw.skills]]
 name = "alinux-cve-query"
@@ -118,21 +115,11 @@ source = "{datadir}/skills/backup-restore/"
 name = "ktuner"
 source = "{datadir}/skills/ktuner/"
 
-[[adapters.openclaw.skills]]
-name = "regex-mastery"
-source = "{datadir}/skills/regex-mastery/"
 
-[[adapters.openclaw.skills]]
-name = "shell-scripting"
-source = "{datadir}/skills/shell-scripting/"
 
 [[adapters.openclaw.skills]]
 name = "storage-resize"
 source = "{datadir}/skills/storage-resize/"
-
-[[adapters.openclaw.skills]]
-name = "upgrade-alinux-kernel"
-source = "{datadir}/skills/upgrade-alinux-kernel/"
 
 [[adapters]]
 framework = "hermes"
@@ -175,12 +162,21 @@ name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
 [[adapters.hermes.skills]]
-name = "github"
-source = "{datadir}/skills/github/"
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
+
 
 [[adapters.hermes.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.hermes.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
+
+[[adapters.hermes.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"
@@ -206,21 +202,9 @@ source = "{datadir}/skills/clawhub-skill-mng/"
 name = "cosh-guide"
 source = "{datadir}/skills/cosh-guide/"
 
-[[adapters.hermes.skills]]
-name = "humanizer"
-source = "{datadir}/skills/humanizer/"
 
-[[adapters.hermes.skills]]
-name = "image-gen"
-source = "{datadir}/skills/image-gen/"
 
-[[adapters.hermes.skills]]
-name = "pdf-reader"
-source = "{datadir}/skills/pdf-reader/"
 
-[[adapters.hermes.skills]]
-name = "xlsx"
-source = "{datadir}/skills/xlsx/"
 
 [[adapters.hermes.skills]]
 name = "alinux-cve-query"
@@ -238,18 +222,8 @@ source = "{datadir}/skills/backup-restore/"
 name = "ktuner"
 source = "{datadir}/skills/ktuner/"
 
-[[adapters.hermes.skills]]
-name = "regex-mastery"
-source = "{datadir}/skills/regex-mastery/"
 
-[[adapters.hermes.skills]]
-name = "shell-scripting"
-source = "{datadir}/skills/shell-scripting/"
 
 [[adapters.hermes.skills]]
 name = "storage-resize"
 source = "{datadir}/skills/storage-resize/"
-
-[[adapters.hermes.skills]]
-name = "upgrade-alinux-kernel"
-source = "{datadir}/skills/upgrade-alinux-kernel/"

@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import { Pagination } from '../components/Pagination';
 import {
   createCredentialBinding,
+  createFileReadBinding,
   detachEnforcementBinding,
   enforcementSupportsMode,
   enforcementViolationTotal,
@@ -14,7 +15,7 @@ import {
   type EnforcementViolation,
   type EnforcementPolicyMode,
 } from '../utils/apiClient';
-import { effectiveBindingMode } from '../utils/enforcementMode';
+import { effectiveBindingMode, firstCorrelatedCaseId } from '../utils/enforcementMode';
 import { useI18n, useLocaleTag } from '../i18n';
 import type { MessageKey } from '../i18n';
 
@@ -110,6 +111,7 @@ export const RiskEnforcementPage: React.FC = () => {
   const highlightRef = useRef<HTMLTableRowElement | null>(null);
   const [violationOffset, setViolationOffset] = useState(0);
   const VIOLATION_LIMIT = 20;
+  const [denyRead, setDenyRead] = useState(false);
 
   const agentIdFilter = searchParams.get('agent_id');
   const highlightBindingParam = searchParams.get('highlight_binding');
@@ -141,12 +143,14 @@ export const RiskEnforcementPage: React.FC = () => {
       setBindings(bindingsResult.value.bindings);
       setBindingsError('');
     } else {
+      setBindings([]);
       setBindingsError(errorMessage(bindingsResult.reason));
     }
     if (violationsResult.status === 'fulfilled') {
       setViolations(violationsResult.value.violations);
       setViolationsError('');
     } else {
+      setViolations([]);
       setViolationsError(errorMessage(violationsResult.reason));
     }
     setLoading(false);
@@ -154,6 +158,9 @@ export const RiskEnforcementPage: React.FC = () => {
 
   useEffect(() => {
     void loadAll();
+    return () => {
+      loadEpoch.current += 1;
+    };
   }, [loadAll]);
 
   // Highlight binding from URL param
@@ -185,11 +192,10 @@ export const RiskEnforcementPage: React.FC = () => {
     ? violations.filter((v) => v.agent_id === agentIdFilter)
     : violations;
 
-  // The bindings table below shows `filteredBindings`, and `filteredBindings`
-  // is the full list when no agent filter is active, so both the summary card
-  // and the binding-limit check must derive from it to agree with the visible
-  // rows and the filter banner.
+  // The summary describes the visible agent filter. Backend capacity applies
+  // to every agent, so hiding a row must not free an enforcement slot.
   const activeBindings = filteredBindings.filter((binding) => binding.state === 'enforced');
+  const globalActiveBindings = bindings.filter((binding) => binding.state === 'enforced').length;
   // The table below shows `filteredViolations`; the summary card must count
   // the same set or it disagrees with the visible rows and the filter banner.
   const displayedViolations = enforcementViolationTotal(filteredViolations, health);
@@ -198,12 +204,12 @@ export const RiskEnforcementPage: React.FC = () => {
   );
   const maxActiveBindings = health?.capabilities.max_active_bindings;
   const bindingLimitReached = typeof maxActiveBindings === 'number'
-    && activeBindings.length >= maxActiveBindings;
+    && globalActiveBindings >= maxActiveBindings;
   const canCreate = Boolean(
     health?.ready === true
       && !submitting
       && !detachingId
-      && supportsMode(mode)
+      && (denyRead ? health.capabilities.file_read_protection === true : supportsMode(mode))
       && !bindingLimitReached,
   );
   const canDetach = !detachingId;
@@ -211,11 +217,20 @@ export const RiskEnforcementPage: React.FC = () => {
     .sort((left, right) => right.occurred_at_ns - left.occurred_at_ns);
   const paginatedViolations = newestViolations.slice(violationOffset, violationOffset + VIOLATION_LIMIT);
   // The list can shrink under the current offset (a refresh prunes expired
-  // bindings and their violations), leaving the slice empty; Pagination then
-  // hides itself once total <= limit, stranding the table with no control to
-  // go back. Clamp the offset to the newest list.
+  // bindings and their violations, or an agent filter narrows it). Clamping to
+  // `length - 1` leaves an unaligned tail offset (e.g. 14 for 15 rows) where
+  // Pagination hides itself (`total <= limit`) and strands the earlier rows,
+  // or leaves `<` disabled before reaching row 0 on multi-page lists. Align to
+  // the start of the last valid page, matching SystemAuditPage.
   useEffect(() => {
-    setViolationOffset((current) => Math.min(current, Math.max(0, newestViolations.length - 1)));
+    const lastPageOffset = Math.max(
+      0,
+      Math.floor(Math.max(0, newestViolations.length - 1) / VIOLATION_LIMIT) * VIOLATION_LIMIT,
+    );
+    setViolationOffset((current) => Math.min(
+      Math.floor(Math.max(0, current) / VIOLATION_LIMIT) * VIOLATION_LIMIT,
+      lastPageOffset,
+    ));
   }, [newestViolations.length]);
   const handleCreate = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -229,17 +244,24 @@ export const RiskEnforcementPage: React.FC = () => {
     setSubmitting(true);
     setOperationResult('');
     try {
-      await createCredentialBinding({
-        agent_id: agentId.trim(),
-        root_pid: parsedPid,
-        source_path: path.trim(),
-        session_id: sessionId.trim() || undefined,
-        trusted_endpoint: trustedEndpoint.trim() || undefined,
-        revision: Math.floor(Date.now() / 1000),
-        mode,
-        taint_ttl_secs: 900,
-        destination_scope: 'public_ipv4',
-      });
+      if (denyRead) {
+        await createFileReadBinding({
+          agent_id: agentId.trim(), root_pid: parsedPid, path: path.trim(),
+          session_id: sessionId.trim() || undefined,
+        });
+      } else {
+        await createCredentialBinding({
+          agent_id: agentId.trim(),
+          root_pid: parsedPid,
+          source_path: path.trim(),
+          session_id: sessionId.trim() || undefined,
+          trusted_endpoint: trustedEndpoint.trim() || undefined,
+          revision: Math.floor(Date.now() / 1000),
+          mode,
+          taint_ttl_secs: 900,
+          destination_scope: 'public_ipv4',
+        });
+      }
       setAgentId('');
       setRootPid('');
       setPath('');
@@ -287,7 +309,16 @@ export const RiskEnforcementPage: React.FC = () => {
       })
       : t('risk.capability.fileDeleteGuard')
     : null;
-  const allowsCredentialEnforcement = health?.capabilities.credential_enforce === true;
+  const allowsCredentialEnforcement = health?.capabilities.credential_enforce === true
+    || health?.capabilities.file_read_protection === true;
+  const bindingPath = (binding: EnforcementBinding): string =>
+    binding.request.file_protection_policy?.targets.map((target) => target.path).join(', ')
+      || policyFilePath(binding.request.policy_dsl || '');
+  // Only violations correlated into a risk case have evidence to show. A
+  // generic link would otherwise send the operator to an empty System Audit,
+  // and the case must come from the agent-filtered set: an unfiltered hit would
+  // hand the operator evidence for an agent the table is not showing.
+  const firstViolationCaseId = firstCorrelatedCaseId(violations, agentIdFilter);
 
   return (
     <div className="mx-auto w-full max-w-screen-xl space-y-6 p-6">
@@ -397,7 +428,7 @@ export const RiskEnforcementPage: React.FC = () => {
                       })}
                       className="max-w-xs break-all px-4 py-3 font-mono text-xs text-gray-700"
                     >
-                      {policyFilePath(binding.request.policy_dsl)}
+                      {bindingPath(binding)}
                     </td>
                     <td className="px-4 py-3 text-gray-700">
                       {(() => {
@@ -428,7 +459,7 @@ export const RiskEnforcementPage: React.FC = () => {
                         aria-label={t('risk.bindings.detachAria', {
                           agentId: binding.request.agent_id,
                           pid: binding.request.root_pid,
-                          path: policyFilePath(binding.request.policy_dsl),
+                          path: bindingPath(binding),
                         })}
                         disabled={!canDetach || binding.state === 'detached'}
                         onClick={() => void handleDetach(binding.request.binding_id)}
@@ -453,6 +484,16 @@ export const RiskEnforcementPage: React.FC = () => {
             <p className="mt-1 text-xs text-gray-600">{fileDeleteGuardLabel}</p>
           )}
           <div className="mt-4 space-y-4">
+            <label className="block text-sm font-medium text-gray-700">
+              {t('risk.form.policyTemplate')}
+              <select value={denyRead ? 'deny_read' : 'credential'}
+                onChange={(event) => setDenyRead(event.target.value === 'deny_read')}
+                className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal">
+                <option value="credential">{t('risk.form.credentialTemplate')}</option>
+                <option value="deny_read">{t('risk.form.denyReadTemplate')}</option>
+              </select>
+            </label>
+            {denyRead && <p className="text-xs text-gray-500">{t('risk.form.denyReadHelp')}</p>}
             <label className="block text-sm font-medium text-gray-700">
               Agent ID
               <input
@@ -482,6 +523,7 @@ export const RiskEnforcementPage: React.FC = () => {
                 className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal"
               />
             </label>
+            {!denyRead && <>
             <label className="block text-sm font-medium text-gray-700">
               {t('risk.form.modeLabel')}
               <select
@@ -515,6 +557,7 @@ export const RiskEnforcementPage: React.FC = () => {
                 className="mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-normal"
               />
             </label>
+            </>}
             <label className="block text-sm font-medium text-gray-700">
               {t('risk.form.sessionIdLabel')}
               <input
@@ -531,7 +574,7 @@ export const RiskEnforcementPage: React.FC = () => {
           >
             {submitting ? t('risk.form.submit.loading') : t('risk.form.submit')}
           </button>
-          {!supportsMode(mode) && (
+          {!(denyRead ? health?.ready && health.capabilities.file_read_protection : supportsMode(mode)) && (
             <p className="mt-2 text-xs text-amber-700">
               {health?.ready === false
                 ? t('risk.form.mode.unreadyWarning')
@@ -553,9 +596,14 @@ export const RiskEnforcementPage: React.FC = () => {
         <div className="border-b border-gray-200 px-5 py-4">
           <div className="flex items-center justify-between gap-4">
             <h2 className="font-semibold text-gray-900">{t('risk.violations.title')}</h2>
-            <a href="#/audit" className="text-sm font-medium text-blue-600">
-              {t('risk.violations.linkToAudit')}
-            </a>
+            {firstViolationCaseId && (
+              <a
+                href={`#/audit?case_id=${firstViolationCaseId}`}
+                className="text-sm font-medium text-blue-600"
+              >
+                {t('risk.violations.linkToAudit')}
+              </a>
+            )}
           </div>
           {violationsError && <p className="mt-1 text-sm text-red-600">{violationsError}</p>}
         </div>

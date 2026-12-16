@@ -18,6 +18,7 @@ operations, Stash retrieval, environment status, and statistics. Shared Agent ho
 | `tokenless retrieve` | Recover a payload truncated into Stash |
 | `tokenless env-check` | Report the hard-disabled state of the legacy environment check |
 | `tokenless stats` | Query and control local statistics |
+| `tokenless rtk` | Run the bundled RTK commands that PreTool rewrites to; see [Bundled RTK commands](#bundled-rtk-commands) |
 
 Use the installed version's help as the final argument reference:
 
@@ -49,6 +50,11 @@ cat response.json | tokenless compress-response
   stdout keeps the original input while the record stores the smaller predicted candidate as
   `after_text`. A dry-run record's `after_chars` and `after_tokens` therefore describe a predicted
   saving, not the bytes emitted (see [Minimum useful payload](#minimum-useful-payload)).
+
+If Stash cannot open or save a removed payload, `compress-schema` and
+`compress-response` report the error on stderr and keep the complete JSON data.
+They emit lossless compaction when it saves tokens and otherwise return the
+original input. Pass `--no-stash` to allow truncation without retrieval.
 
 ### Minimum useful payload
 
@@ -118,6 +124,13 @@ Operations:
 | `post_tool` | Result kind, tool name, content, status, explicit content origin, carried output optimization, and output capabilities | Output, disposition, detected type, applied operations, recoverability, token counts, and Stash keys |
 | `retrieve` | Hash or Marker plus the Marker set currently visible to the model | Normalized hash and byte-identical payload after authorization |
 
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
+
 `post_tool` is the only operation that enters `PostToolPipeline`. Current production routing is:
 
 - Retrieve results and interrupted or denied calls bypass compression.
@@ -126,10 +139,14 @@ Operations:
   a missing or modified command retains the bypass. Core restores the original command before routing. Changed or unconfirmed
   output retains the bypass; a tied token estimate does not authorize fallback. Receipt-state
   failures warn and retain the bypass without failing the PostTool operation.
-- Tool errors pass through unchanged and may include bounded `additional_context` diagnostics.
+- Tool errors pass through unchanged as `tool_error` when `exit_code` is omitted (preserving prior behavior for unmodified hosts). When a caller supplies `exit_code`, hard execution/signal exits (`126`, `127`, `< 0`, `>= 128`) or outputs shorter than `error_min_input_chars` (default `400` chars) enter Level E1 passthrough, while longer failures enter Level E2 compression across `BuildLogCompressor` (`DiagnosticFailure`), Diff, JSON, and lossless Search path sharing (excluding HTML, Browser Snapshot, Tabular, and Mixed domains) and require `FactInvariantGuard` verification before commit (rolling back to `tool_error` if any fact disappears or any anchor category exceeds `256`). Environment-error attribution (`additional_context`) is retired (`None`).
 - Successful JSON uses `JsonCompressor`; compact JSON or TOON may be selected.
-- Recognized successful build/test command output uses `BuildLogCompressor`; terminal cleanup and
-  recoverable routine-progress reduction may be selected.
+- Recognized successful build/test/package-install output uses `BuildLogCompressor`.
+  `terminal_cleanup` removes SGR colors. The existing `build_log_reduction` label covers
+  both pnpm layout compaction and routine-progress reduction, including combined results.
+  Layout-only output is semantically `lossless`, writes no Stash and remains eligible
+  with `recovery.kind = none`; progress omissions require recovery and report `retrievable`.
+  See [pnpm boundaries](index.md#pnpm-install-output).
 - Successful CSV/TSV uses `TabularCompressor` when the host supports arbitrary text replacement.
   Only complete, cell-preserving compaction is applied when both characters and estimated tokens
   decrease; otherwise the original passes through. No Stash or recovery capability is required.
@@ -144,26 +161,37 @@ transformations instead of a configured compressor list.
 `before_model` and `post_tool` require `capabilities.recovery`: `{"kind":"none"}`,
 `{"kind":"shell"}`, or `{"kind":"tool","name":"tokenless_retrieve"}`. Tool names contain
 1–64 ASCII letters, digits, underscores, or hyphens. Unknown fields, missing recovery, and the former
-`retrieval_available` boolean are rejected; update Core and callers together. The protocol version
-remains 2. Only a static Tool enables recoverable BeforeModel schema truncation; shell recovery
-applies to PostTool and does not add or change Agent tools.
+`retrieval_available` boolean are rejected. The wire version remains 2; BuildLog uses
+existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; Core actively consumes `post_tool_replacement`, `exit_code`, and `original_command` (checked alongside `command` against `exclude_commands`), while `stderr` and `cwd` are currently reserved fields accepted for wire compatibility and not yet read by Core (callers can omit them). Because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send any of these fields. Only a static Tool enables recoverable
+BeforeModel schema truncation; shell recovery applies to PostTool and does not add
+or change Agent tools.
 
 Exit codes are part of the transport contract:
 
 - `0`: a normal operation result, including passthrough, no savings, dry-run, unavailable
   recoverability, RTK not applicable, and tool errors.
-- `1`: an operation failed, including RTK timeout, unauthorized or missing Retrieve, Stash failure,
-  or Pipeline failure. The error is written to stderr and no response JSON is emitted.
+- `1`: an operation failed, including a missing RTK launcher or state directory, unauthorized or
+  missing Retrieve, Stash failure, or Pipeline failure. The error is written to stderr and no response JSON is emitted.
 - `2`: malformed JSON, unsupported protocol version, or an invalid envelope/payload shape.
 
-The `pre_tool` operation resolves the separately packaged `rtk` executable from `PATH` and supported
-install layouts, skipping candidates older than 0.35.0 before trying the next packaged location.
-Recognized Cargo, pytest, npm/Jest, Go, and Make build/test commands stay native so their output has
-a single PostTool owner. Entire commands containing a recognized native `find`, `head`, or `tail`
-invocation also stay native. The protection covers direct calls and RTK's built-in prefixes:
-`env`, `command`, `exec`,
+A `pre_tool` rewrite has 5 seconds, because RTK can wait on `git` without a limit. On timeout
+`compress` writes the error to stderr, emits no response JSON and exits `1`, and the processes RTK
+started, such as a stalled `git`, end with the rewrite. On Linux and macOS the rewrite runs in a
+child `tokenless` process that leads a process group of its own, so a timeout never signals the
+caller's other processes. The 5 seconds cover everything the child does after it reads the request,
+including opening the configuration and stores, so a caller that stops only `compress` leaves the
+child and the processes it started running for at most that long. On Windows the rewrite runs inside
+a job object that ends with `compress`, so a caller that stops `compress` also stops the processes
+RTK started. If `compress` cannot set up that process group or job, it writes the error to stderr
+and exits `1` without running RTK.
+
+The `pre_tool` operation rewrites commands with the RTK library linked into Tokenless; it does not
+search `PATH` for a separate `rtk` executable. Rewritten commands call the running `tokenless`
+executable by its absolute path as `tokenless rtk`, so they always run the same RTK version.
+Under the default `capabilities.post_tool_replacement: "full_retrievable"`, recognized Cargo, pytest,
+npm/Jest, Go, and Make build/test commands (direct or wrapped) stay native so their output has a single PostTool owner, and entire commands containing a recognized native `find`, `head`, `tail`, `grep`, or `rg` invocation also stay native. `"lossless_only"` restricts native preservation to `head`/`tail` previews and `find`/`grep`/`rg` searches while letting RTK rewrite build/test calls, and `"none"` disables both exemptions so RTK rewriting applies. Wrapper protection covers direct calls and RTK's built-in prefixes: `env` (including `-u`/`--unset`, `-C`/`--chdir`, `-P`, `--`, clustered short flags such as `-vS`/`-iS`/`-vC`, and bounded GNU `-S`/`--split-string` operands), `command`, `exec`,
 `noglob`, `nocorrect`, `builtin`, `timeout`, `time`, `nice`, `nohup`, and `uv run`, including nesting
-and shell backslash-newline continuations. Process-wrapper options follow the bundled RTK grammar;
+and shell backslash-newline continuations. `post_tool` shares the same wrapper stripping to recognize shell-invoked `tokenless retrieve` calls and pass their output through unchanged. Process-wrapper options follow the bundled RTK grammar;
 unknown options stop recognition. This remains true when `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0`.
 Custom `hooks.transparent_prefixes` are not inspected and may still let RTK rewrite wrapped calls;
 other supported commands may also be rewritten.
@@ -173,6 +201,16 @@ and follow mode. If a recognized call appears in a pipeline or compound command,
 bypasses rewriting. This avoids RTK's `head` → `read --max-lines` structural truncation, which can
 omit function bodies inside the requested line window. Explicit `rtk` commands remain explicit.
 This PreTool rule does not disable eligible PostTool compression; file-read policy is unchanged.
+Recognized `grep` and `rg` calls keep all modes native and use only the search compressor in
+PostTool. Disabled search compression, unsupported formats, and no savings preserve the output,
+including with `force_json`.
+
+The same protection covers the complete output of compound commands containing a recognized
+search, including `grep -q needle Cargo.toml && cargo build`: mixed build/test logs currently
+remain unchanged because output boundaries between commands are unavailable. This can produce
+larger results than the previous log-compression route. Tokenless does not truncate these
+results; only host output limits apply. `git grep`, `xargs grep`, and custom wrapper prefixes
+are outside the native grep/rg recognition described here.
 
 Agent-facing `retrieve` authorizes the requested hash against `visible_markers` before reading Stash.
 The standalone `tokenless retrieve` command below is a separate trusted local operations path and
@@ -180,24 +218,29 @@ does not require model-visibility context.
 
 ## Bundled RTK commands
 
-Tokenless bundles RTK 0.49.0. The behavior below applies to that binary; a compatible
-`rtk` found earlier on `PATH` can be a different version. Check `rtk --version` when
-using these commands directly.
+Tokenless links RTK 0.49.0 and exposes its commands as `tokenless rtk`. The behavior
+below applies to that subcommand; a separately installed `rtk` on `PATH` can be a
+different version. Check `tokenless rtk --version` to confirm the bundled version.
+
+A `--` before the command is the end-of-options delimiter: Tokenless consumes it,
+so `tokenless rtk -- ls` runs the same command as `tokenless rtk ls` and
+`tokenless rtk -- --version` reports the bundled version. A `--` after the command
+name still reaches RTK unchanged, as in `tokenless rtk run -- echo hi`.
 
 ### Search flags
 
-`rtk grep` forwards native search flags to `grep`: `-l` lists matching file names,
+`tokenless rtk grep` forwards native search flags to `grep`: `-l` lists matching file names,
 and `-m N` limits matches per file. They no longer mean RTK's line-length or display
 limits. Use the long options `--max-len` and `--max` before the pattern to control
 those RTK display limits. The former RTK `-t` / `--file-type` option is removed;
-use `rtk rg -t rust` for ripgrep's native file-type filtering. Passing `-t` to
-`rtk grep` now exposes the underlying grep's unsupported-option error.
+use `tokenless rtk rg -t rust` for ripgrep's native file-type filtering. Passing `-t` to
+`tokenless rtk grep` now exposes the underlying grep's unsupported-option error.
 
 ```bash
-rtk grep -l 'TODO' src/*.rs
-rtk grep -m 3 'TODO' src/*.rs
-rtk grep --max 20 --max-len 120 'TODO' src/*.rs
-rtk rg -t rust 'TODO' src/
+tokenless rtk grep -l 'TODO' src/*.rs
+tokenless rtk grep -m 3 'TODO' src/*.rs
+tokenless rtk grep --max 20 --max-len 120 'TODO' src/*.rs
+tokenless rtk rg -t rust 'TODO' src/
 ```
 
 ### Shell rewriting
@@ -209,8 +252,8 @@ or `cat`. Pipelines that count or parse raw output may remain unchanged; rewriti
 is not guaranteed for every shell expression. `sudo` commands pass through unchanged,
 so automatic rewriting does not insert RTK into a privileged command.
 
-Use `rtk rewrite 'COMMAND'` to inspect a proposed rewrite without executing the
-command. Tokenless keeps its recognized build/test commands and native `find`, `head`, and `tail` calls,
+Use `tokenless rtk rewrite 'COMMAND'` to inspect a proposed rewrite without executing the
+command. Tokenless keeps its recognized build/test commands and native `find`, `head`, `tail`, `grep`, and `rg` calls,
 including whole compound commands containing such a call, outside RTK rewriting as described above. PostTool can
 share profitable pure path lists; mixed output and unsupported `find` formats remain native.
 
@@ -218,9 +261,9 @@ share profitable pure path lists; mixed output and unsupported `find` formats re
 
 With the default RTK configuration, supported filters store failure output of at
 least 500 bytes and explicitly truncated output in a local SQLite recovery store.
-When a recovery hint appears, run `rtk recall HASH` with the displayed hash;
-`rtk recall --full HASH` requests all stored output, and `--from`, `--lines`, and
-`--grep` narrow the result. `rtk recall --list` lists retained entries. Storage limits
+When a recovery hint appears, run `tokenless rtk recall HASH` with the displayed hash;
+`tokenless rtk recall --full HASH` requests all stored output, and `--from`, `--lines`, and
+`--grep` narrow the result. `tokenless rtk recall --list` lists retained entries. Storage limits
 and expiry apply, so recall is not a permanent archive. Existing legacy tee
 configuration continues to use its file-based recovery mode.
 
@@ -523,8 +566,25 @@ tokenless stats diff --session <session-id>
 tokenless stats status
 tokenless stats enable
 tokenless stats disable
+tokenless stats prune --older-than 30
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats compact
 tokenless stats clear --yes
 ```
+
+Without `--yes`, `stats clear` requires terminal input and output for the confirmation. Automation must pass `--yes` explicitly.
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
 
 Dual-run comparison:
 
@@ -555,17 +615,40 @@ tokenless stats diff --session <session-id> \
 | `--sort saved\|time` | Session overview | Largest saving first by default, or newest first |
 | `-U, --context <n>` | Content diff | Unchanged lines around changes, default `3` |
 | `--no-color` | Text output | Disables ANSI colors |
-| `--json` | Any scope | Emits schema `1.0` JSON with structured diff hunks |
+| `--json` | Any scope | Emits schema `1.0` JSON. Session overviews contain only metrics. Record and tool-use reports can include structured diff hunks. |
 
 Content diffing is omitted when either endpoint is unavailable or exceeds 1 MiB, and rendered hunks stop after 500 lines. Take care when using a shared terminal or collecting output because record and tool-use diffs can contain stored source text. See [Measuring savings](measuring-savings.md) and [Configuration and data privacy](configuration-and-privacy.md).
 
-`stats status` reports the local-statistics and SLS switches and their source. The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+`stats status` reports the local-statistics and SLS switches plus the configured `stats.db` row and text retention policies and their source (`env override`, `config file`, or `default`). The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+
+Prune old records or stored text payloads, and reclaim SQLite disk space:
+
+```bash
+tokenless stats prune --older-than 30 --json
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats prune
+tokenless stats compact --json
+```
+
+`stats prune` options:
+
+| Option | Behavior |
+|--------|----------|
+| `--older-than <days>` | Positive integer cutoff in days; omitting it applies the effective policy (default `30` days for rows, `7` days for text; exits `2` if both windows are disabled via `0`/`null`) |
+| `--trim-text` | Clear stored before/after text payloads and orphaned `compression_artifacts` while preserving numeric counts and `retrieve_events` |
+| `--compact` | Run best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` after pruning |
+| `--json` | Output schema `1.0` JSON counts (and optional `reclaim` details when `--compact` is set) |
+
+`stats compact` runs best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` while keeping `0600` permissions on `stats.db`. `stats clear --yes` also runs best-effort WAL truncation and `VACUUM` after clearing all tables.
 
 ## Errors and degradation
 
 - CLI errors are written to stderr and return a non-zero exit status.
 - Hooks and plugins normally catch errors and pass through the original response.
 - No compression savings is not an error; the CLI returns the original.
-- Compression may continue after a Stash write failure, but the related truncated content cannot be retrieved.
+- If the Stash database cannot open or save a removed payload, `compress-schema`
+  and `compress-response` report the error and keep the complete JSON data.
+- With `--no-stash`, either command may truncate without retrieval. See
+  [Common input rules](#common-input-rules).
 
 See [Troubleshooting](troubleshooting.md) for input, database, and adapter errors.

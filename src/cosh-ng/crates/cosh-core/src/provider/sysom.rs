@@ -18,15 +18,36 @@ use uuid::Uuid;
 
 use super::{ContentGenerator, GenerateConfig, GenerateStream, Message, ToolDeclaration};
 
-use self::stream::sysom_event_stream;
+use self::stream::{sysom_event_stream, sysom_event_stream_structured};
+use super::{DispatchState, GenerateEvent, ProviderFailure, ProviderFailureKind};
 
 pub use self::ecs_metadata::{probe_ecs_ram_role, CredentialStatus, NotReadyReason, ProbeError};
 
+pub(super) mod credential_manager;
+#[doc(hidden)]
+pub mod credential_process;
+pub(super) mod ecs_identity;
 mod ecs_metadata;
 pub mod endpoint;
+mod failure;
+#[cfg(test)]
+library_tests! {
+mod identity_provider_tests;
+}
+#[cfg(test)]
+pub(crate) mod identity_test_support;
+pub mod oauth;
+#[cfg(test)]
+library_tests! {
+mod oauth_provider_tests;
+}
 mod stream;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Model alias used by ECS instance-identity access.
+pub const ECS_AUTO_MODEL: &str = "auto";
+const ECS_AUTO_CONTEXT_WINDOW: u64 = 1_000_000;
 
 const API_PATH: &str = "/api/v1/copilot/generate_copilot_stream_response";
 const API_VERSION: &str = "2023-12-30";
@@ -61,6 +82,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// bounded failure rather than to police latency.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[cfg(test)]
+tokio::task_local! { pub static TEST_COPILOT_ENDPOINT: String; }
+
 /// Build the HTTP client for the streaming API.
 ///
 /// Both bounds are parameters so a test can assert the stalled-connection
@@ -70,10 +94,27 @@ fn build_streaming_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
-    endpoint
+    build_streaming_client_for_source(endpoint, connect_timeout, read_timeout, false)
+}
+
+fn build_streaming_client_for_source(
+    endpoint: &endpoint::ResolvedEndpoint,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    identity: bool,
+) -> Result<reqwest::Client, String> {
+    let builder = endpoint
         .configure_client(reqwest::Client::builder())
         .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout)
+        .read_timeout(read_timeout);
+    let builder = if identity {
+        builder
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    } else {
+        builder
+    };
+    builder
         .build()
         .map_err(|err| format!("failed to build HTTP client: {err}"))
 }
@@ -85,11 +126,17 @@ pub struct EcsAuthChallenge {
 }
 
 /// Credentials that can be refreshed at runtime (for STS).
-#[derive(Debug, Clone)]
-struct SysomCredentials {
+#[derive(Clone)]
+pub struct SysomCredentials {
     access_key_id: String,
     access_key_secret: String,
     security_token: Option<String>,
+}
+
+impl std::fmt::Debug for SysomCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SysomCredentials([REDACTED])")
+    }
 }
 
 /// SysOM Provider that connects to Aliyun SysOM API with ACS3-HMAC-SHA256 signing.
@@ -102,12 +149,48 @@ pub struct SysomProvider {
     /// cached process-wide, so the probe still runs at most once.
     configured_endpoint: String,
     credentials: RwLock<SysomCredentials>,
-    /// Only ECS RAM Role credentials may be replaced from instance metadata.
-    refresh_from_ecs_metadata: bool,
+    source: CredentialSource,
     cancelled: Arc<AtomicBool>,
     /// Resolved once per provider instance, including a negative result; only the
     /// on-disk cache honours [`INSTANCE_ID_CACHE_TTL_SECS`].
     instance_id: OnceCell<Option<String>>,
+    #[cfg(test)]
+    test_copilot_endpoint: Option<String>,
+}
+
+enum CredentialSource {
+    Static,
+    EcsRamRole,
+    EcsIdentity(Arc<credential_manager::CredentialManager>),
+    OAuth(Arc<oauth::manager::OAuthCredentialManager>),
+}
+
+struct IdentityRequest {
+    manager: Arc<credential_manager::CredentialManager>,
+    generation: u64,
+    expires_at: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+}
+
+impl IdentityRequest {
+    fn new(
+        manager: Arc<credential_manager::CredentialManager>,
+        lease: &credential_manager::CredentialLease,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            manager,
+            generation: lease.generation,
+            expires_at: lease.expires_at,
+            deadline,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum SysomRequestError {
+    Legacy(String),
+    LeaseExpired,
 }
 
 impl SysomProvider {
@@ -124,9 +207,11 @@ impl SysomProvider {
                 access_key_secret: access_key_secret.to_string(),
                 security_token: security_token.map(|s| s.to_string()),
             }),
-            refresh_from_ecs_metadata: false,
+            source: CredentialSource::Static,
             cancelled: Arc::new(AtomicBool::new(false)),
             instance_id: OnceCell::new(),
+            #[cfg(test)]
+            test_copilot_endpoint: None,
         }
     }
 
@@ -138,10 +223,54 @@ impl SysomProvider {
                 access_key_secret: String::new(),
                 security_token: None,
             }),
-            refresh_from_ecs_metadata: true,
+            source: CredentialSource::EcsRamRole,
             cancelled: Arc::new(AtomicBool::new(false)),
             instance_id: OnceCell::new(),
+            #[cfg(test)]
+            test_copilot_endpoint: None,
         }
+    }
+
+    pub fn from_ecs_identity(configured_endpoint: &str) -> Self {
+        let mut provider = Self::new("", "", None, configured_endpoint);
+        provider.source = CredentialSource::EcsIdentity(Arc::new(
+            credential_manager::CredentialManager::new(configured_endpoint.into()),
+        ));
+        provider
+    }
+
+    pub fn from_ecs_identity_with_admission(
+        configured_endpoint: &str,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        let mut provider = Self::new("", "", None, configured_endpoint);
+        provider.source = CredentialSource::EcsIdentity(Arc::new(
+            credential_manager::CredentialManager::with_admission(
+                configured_endpoint.into(),
+                check,
+            ),
+        ));
+        provider
+    }
+
+    /// OAuth source bound to a release-environment Copilot HTTPS address.
+    /// Skips generic endpoint resolution and the ECS preflight entirely.
+    pub fn from_oauth(
+        manager: Arc<oauth::manager::OAuthCredentialManager>,
+        copilot_base: &str,
+    ) -> Result<Self, String> {
+        let url = oauth::contract::trusted_base_url(copilot_base)
+            .map_err(|_| "untrusted SysOM Copilot endpoint".to_string())?;
+        let host = url
+            .host_str()
+            .ok_or_else(|| "invalid SysOM Copilot endpoint".to_string())?;
+        let mut provider = Self::new("", "", None, host);
+        provider.source = CredentialSource::OAuth(manager);
+        #[cfg(test)]
+        {
+            provider.test_copilot_endpoint = TEST_COPILOT_ENDPOINT.try_with(Clone::clone).ok();
+        }
+        Ok(provider)
     }
 
     /// Build the JSON request body for the SysOM API.
@@ -277,6 +406,11 @@ impl SysomProvider {
 
 #[async_trait]
 impl ContentGenerator for SysomProvider {
+    fn model_context_window(&self, model: &str) -> Option<u64> {
+        (matches!(self.source, CredentialSource::EcsIdentity(_)) && model == ECS_AUTO_MODEL)
+            .then_some(ECS_AUTO_CONTEXT_WINDOW)
+    }
+
     async fn generate(
         &self,
         messages: &[Message],
@@ -284,12 +418,22 @@ impl ContentGenerator for SysomProvider {
         config: &GenerateConfig,
     ) -> Result<GenerateStream, String> {
         self.cancelled.store(false, Ordering::SeqCst);
+        if let CredentialSource::OAuth(manager) = &self.source {
+            return self
+                .generate_oauth(messages, tools, config, manager.clone())
+                .await;
+        }
+        if let CredentialSource::EcsIdentity(manager) = &self.source {
+            return self
+                .generate_identity(messages, tools, config, manager.clone())
+                .await;
+        }
         self.instance_id.get_or_init(resolve_instance_id).await;
 
         let body = self.build_request_body(messages, tools, config)?;
         let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("JSON serialize: {e}"))?;
 
-        if self.refresh_from_ecs_metadata
+        if matches!(self.source, CredentialSource::EcsRamRole)
             && self.credentials.read().unwrap().security_token.is_none()
             && !self.refresh_sts_credentials().await
         {
@@ -299,7 +443,7 @@ impl ContentGenerator for SysomProvider {
         // First attempt
         match self.do_streaming_request(&body_bytes).await {
             Ok(stream) => Ok(stream),
-            Err(e) if self.refresh_from_ecs_metadata && is_sts_error(&e) => {
+            Err(e) if matches!(self.source, CredentialSource::EcsRamRole) && is_sts_error(&e) => {
                 // STS credential expired — try to refresh from ECS metadata and retry once
                 tracing::debug!("STS credential error, attempting refresh...");
                 if self.refresh_sts_credentials().await {
@@ -316,30 +460,247 @@ impl ContentGenerator for SysomProvider {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
     }
+
+    fn auth_generation(&self) -> Option<u64> {
+        match &self.source {
+            CredentialSource::OAuth(manager) => Some(manager.login_generation()),
+            _ => None,
+        }
+    }
+
+    fn auth_domain(&self) -> Option<&str> {
+        match &self.source {
+            CredentialSource::OAuth(manager) => manager.auth_domain(),
+            _ => None,
+        }
+    }
 }
 
 impl SysomProvider {
-    /// Send a streaming request using current credentials.
-    async fn do_streaming_request(&self, body_bytes: &[u8]) -> Result<GenerateStream, String> {
-        let creds = self.credentials.read().unwrap().clone();
-        let resolved = endpoint::resolve(&self.configured_endpoint).await;
-        tracing::debug!(
-            host = %resolved.host,
-            origin = resolved.origin.as_str(),
-            "sysom endpoint"
-        );
-        let url = format!("{}{}", resolved.base_url(), API_PATH);
-        let client = build_streaming_client(&resolved, CONNECT_TIMEOUT, READ_TIMEOUT)?;
-        let host = resolved.host;
+    async fn generate_identity(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        manager: Arc<credential_manager::CredentialManager>,
+    ) -> Result<GenerateStream, String> {
+        let deadline = tokio::time::Instant::now() + ecs_identity::PREPARATION_TIMEOUT;
+        for _ in 0..3 {
+            let lease = match tokio::time::timeout_at(deadline, manager.ensure()).await {
+                Ok(Ok(lease)) => lease,
+                Ok(Err(ecs_identity::IdentityError::LeaseExpired)) => continue,
+                result => {
+                    let error = match result {
+                        Ok(Err(error)) => error,
+                        _ => ecs_identity::IdentityError::Timeout,
+                    };
+                    let kind = match error {
+                        ecs_identity::IdentityError::PermissionDenied => {
+                            ProviderFailureKind::PermissionDenied
+                        }
+                        ecs_identity::IdentityError::SysomNotActivated => {
+                            ProviderFailureKind::ActivationRequired
+                        }
+                        _ => ProviderFailureKind::Identity,
+                    };
+                    return Ok(failure_stream(failure::fixed(
+                        error.code(),
+                        kind,
+                        DispatchState::NotDispatched,
+                    )));
+                }
+            };
+            self.instance_id
+                .get_or_init(|| async { lease.instance_id.clone() })
+                .await;
+            let body = self.build_request_body(messages, tools, config)?;
+            let body_bytes =
+                serde_json::to_vec(&body).map_err(|error| format!("JSON serialize: {error}"))?;
+            let identity = IdentityRequest::new(manager.clone(), &lease, deadline);
+            match self
+                .send_streaming_request(&body_bytes, lease.credentials, Some(identity))
+                .await
+            {
+                Err(SysomRequestError::LeaseExpired) => manager.invalidate(lease.generation).await,
+                Err(SysomRequestError::Legacy(error)) => return Err(error),
+                Ok(stream) => return Ok(stream),
+            }
+        }
+        Ok(failure_stream(failure::fixed(
+            ecs_identity::IdentityError::LeaseExpired.code(),
+            ProviderFailureKind::Identity,
+            DispatchState::NotDispatched,
+        )))
+    }
+
+    async fn generate_oauth(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDeclaration],
+        config: &GenerateConfig,
+        manager: Arc<oauth::manager::OAuthCredentialManager>,
+    ) -> Result<GenerateStream, String> {
+        let lease = match manager.ensure().await {
+            Ok(lease) => lease,
+            Err(error) => return Ok(failure_stream(oauth_failure(error))),
+        };
+        if lease
+            .expires_at
+            .saturating_duration_since(tokio::time::Instant::now())
+            < ecs_identity::MINIMUM_SEND_TTL
+        {
+            manager.invalidate(lease.generation).await;
+            return Ok(failure_stream(oauth_failure(
+                oauth::contract::OAuthError::LeaseExpired,
+            )));
+        }
+        let body = self.build_request_body(messages, tools, config)?;
+        let body_bytes =
+            serde_json::to_vec(&body).map_err(|error| format!("JSON serialize: {error}"))?;
+        self.send_oauth_request(&body_bytes, lease, manager).await
+    }
+
+    async fn send_oauth_request(
+        &self,
+        body_bytes: &[u8],
+        lease: oauth::manager::OAuthLease,
+        manager: Arc<oauth::manager::OAuthCredentialManager>,
+    ) -> Result<GenerateStream, String> {
+        let (scheme, host) = {
+            #[cfg(test)]
+            {
+                if let Some(value) = &self.test_copilot_endpoint {
+                    let url = reqwest::Url::parse(value)
+                        .map_err(|_| "invalid test copilot endpoint".to_string())?;
+                    let loopback = url
+                        .host_str()
+                        .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|ip| ip.is_loopback());
+                    if url.scheme() != "http" || !loopback || url.port().is_none() {
+                        return Err("untrusted test copilot endpoint".to_string());
+                    }
+                    (
+                        "http".to_string(),
+                        format!("{}:{}", url.host_str().unwrap(), url.port().unwrap()),
+                    )
+                } else {
+                    ("https".to_string(), self.configured_endpoint.clone())
+                }
+            }
+            #[cfg(not(test))]
+            {
+                ("https".to_string(), self.configured_endpoint.clone())
+            }
+        };
+        let resolved = endpoint::ResolvedEndpoint {
+            host: host.clone(),
+            scheme: scheme.clone(),
+            origin: endpoint::EndpointOrigin::Configured,
+        };
+        let client =
+            build_streaming_client_for_source(&resolved, CONNECT_TIMEOUT, READ_TIMEOUT, true)
+                .map_err(|error| error.to_string())?;
+        let url = format!("{scheme}://{host}{API_PATH}");
+        let req =
+            self.signed_streaming_request(&client, &url, &host, body_bytes, &lease.credentials);
+        if let Err(error) = manager.check_admission().await {
+            return Ok(failure_stream(oauth_failure(error)));
+        }
+        if lease
+            .expires_at
+            .saturating_duration_since(tokio::time::Instant::now())
+            < ecs_identity::MINIMUM_SEND_TTL
+        {
+            manager.invalidate(lease.generation).await;
+            return Ok(failure_stream(oauth_failure(
+                oauth::contract::OAuthError::LeaseExpired,
+            )));
+        }
+        super::observe::tap_request("POST", &url, body_bytes);
+        let response = match req.send().await {
+            Ok(response) => response,
+            Err(_) => {
+                return Ok(failure_stream(failure::fixed(
+                    "Sysom.TransportError",
+                    ProviderFailureKind::Transport,
+                    DispatchState::Unknown,
+                )))
+            }
+        };
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        super::observe::tap_response_head(status.as_u16(), &content_type);
+        let response_is_sse = content_type
+            .split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+        if !status.is_success() || !response_is_sse {
+            let body = match bounded_error_body(response).await {
+                Ok(body) => body,
+                Err(kind) => {
+                    return Ok(failure_stream(failure::fixed(
+                        if kind == ProviderFailureKind::Transport {
+                            "Sysom.TransportError"
+                        } else {
+                            "Sysom.InvalidResponse"
+                        },
+                        kind,
+                        DispatchState::Unknown,
+                    )))
+                }
+            };
+            let failure = failure::json_response_failure(&body, DispatchState::NotDispatched);
+            tracing::warn!(
+                code = failure.code,
+                request_id = failure.request_id.as_deref(),
+                "SysOM model response was rejected"
+            );
+            if failure.kind == ProviderFailureKind::CredentialsExpired {
+                manager.invalidate(lease.generation).await;
+            }
+            return Ok(failure_stream(failure));
+        }
+        let cancelled = Arc::clone(&self.cancelled);
+        let byte_stream = response.bytes_stream().map(|chunk| {
+            chunk
+                .map(|bytes| {
+                    super::observe::tap_response_chunk(&bytes);
+                    bytes.to_vec()
+                })
+                .map_err(|error| error.to_string())
+        });
+        let generation = lease.generation;
+        let stream = sysom_event_stream_structured(Box::pin(byte_stream), cancelled);
+        let stream = futures::stream::once(async { GenerateEvent::RequestAccepted }).chain(stream);
+        Ok(Box::pin(stream.then(move |event| {
+            let manager = manager.clone();
+            async move {
+                if matches!(&event, GenerateEvent::ProviderFailure(failure) if failure.kind == ProviderFailureKind::CredentialsExpired) {
+                    manager.invalidate(generation).await;
+                }
+                event
+            }
+        })))
+    }
+
+    fn signed_streaming_request(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        host: &str,
+        body_bytes: &[u8],
+        creds: &SysomCredentials,
+    ) -> reqwest::RequestBuilder {
         let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let nonce = Uuid::new_v4().to_string();
         let hashed_payload = hex_sha256(body_bytes);
-
-        // `host` feeds the signature, the URL and the wire header alike: the
-        // gateway recomputes the signature from the Host it receives, so the
-        // three must not diverge.
-        let mut sign_headers: Vec<(String, String)> = vec![
-            ("host".to_string(), host.clone()),
+        let mut sign_headers = vec![
+            ("host".to_string(), host.to_string()),
             ("x-acs-version".to_string(), API_VERSION.to_string()),
             ("x-acs-action".to_string(), API_ACTION.to_string()),
             ("x-acs-date".to_string(), timestamp.clone()),
@@ -350,60 +711,234 @@ impl SysomProvider {
                 "application/json; charset=utf-8".to_string(),
             ),
         ];
-
-        if let Some(ref token) = creds.security_token {
+        if let Some(token) = &creds.security_token {
             sign_headers.push((
                 "x-acs-accesskey-id".to_string(),
                 creds.access_key_id.clone(),
             ));
             sign_headers.push(("x-acs-security-token".to_string(), token.clone()));
         }
-
         let authorization =
-            self.sign_request("POST", API_PATH, &sign_headers, &hashed_payload, &creds);
-
-        let mut req = client
-            .post(&url)
-            .header("host", &host)
+            self.sign_request("POST", API_PATH, &sign_headers, &hashed_payload, creds);
+        let mut request = client
+            .post(url)
+            .header("host", host)
             .header("x-acs-version", API_VERSION)
             .header("x-acs-action", API_ACTION)
-            .header("x-acs-date", &timestamp)
-            .header("x-acs-signature-nonce", &nonce)
-            .header("x-acs-content-sha256", &hashed_payload)
+            .header("x-acs-date", timestamp)
+            .header("x-acs-signature-nonce", nonce)
+            .header("x-acs-content-sha256", hashed_payload)
             .header("content-type", "application/json; charset=utf-8")
             .header("accept", "text/event-stream")
             .header("x-sysom-invoke-source", "cosh")
-            .header("Authorization", &authorization);
-
-        if let Some(ref token) = creds.security_token {
-            req = req
+            .header("Authorization", authorization);
+        if let Some(token) = &creds.security_token {
+            request = request
                 .header("x-acs-accesskey-id", &creds.access_key_id)
                 .header("x-acs-security-token", token);
+        }
+        request.body(body_bytes.to_vec())
+    }
+
+    /// Send a streaming request using current credentials.
+    async fn do_streaming_request(&self, body_bytes: &[u8]) -> Result<GenerateStream, String> {
+        let creds = self.credentials.read().unwrap().clone();
+        self.send_streaming_request(body_bytes, creds, None)
+            .await
+            .map_err(|error| match error {
+                SysomRequestError::Legacy(error) => error,
+                SysomRequestError::LeaseExpired => "Sysom.Identity.LeaseExpired".into(),
+            })
+    }
+
+    async fn send_streaming_request(
+        &self,
+        body_bytes: &[u8],
+        creds: SysomCredentials,
+        identity: Option<IdentityRequest>,
+    ) -> Result<GenerateStream, SysomRequestError> {
+        if identity.as_ref().is_some_and(|context| {
+            context
+                .expires_at
+                .saturating_duration_since(tokio::time::Instant::now())
+                < ecs_identity::MINIMUM_SEND_TTL
+        }) {
+            return Err(SysomRequestError::LeaseExpired);
+        }
+        let resolved = if let Some(context) = &identity {
+            match tokio::time::timeout_at(
+                context.deadline,
+                endpoint::resolve(&self.configured_endpoint),
+            )
+            .await
+            {
+                Ok(endpoint) => endpoint,
+                Err(_) => {
+                    return Ok(failure_stream(failure::fixed(
+                        ecs_identity::IdentityError::Timeout.code(),
+                        ProviderFailureKind::Identity,
+                        DispatchState::NotDispatched,
+                    )))
+                }
+            }
+        } else {
+            endpoint::resolve(&self.configured_endpoint).await
+        };
+        if identity.is_some() {
+            let trusted = ecs_identity::trusted_endpoint(&resolved);
+            #[cfg(test)]
+            let trusted = trusted
+                || reqwest::Url::parse(&resolved.base_url())
+                    .ok()
+                    .and_then(|url| {
+                        url.host_str()
+                            .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+                    })
+                    .is_some_and(|ip| ip.is_loopback());
+            if !trusted {
+                return Ok(failure_stream(failure::fixed(
+                    "Sysom.Identity.UntrustedEndpoint",
+                    ProviderFailureKind::Identity,
+                    DispatchState::NotDispatched,
+                )));
+            }
+        }
+        tracing::debug!(
+            host = %resolved.host,
+            origin = resolved.origin.as_str(),
+            "sysom endpoint"
+        );
+        let url = format!("{}{}", resolved.base_url(), API_PATH);
+        let built_client = if identity.is_some() {
+            build_streaming_client_for_source(&resolved, CONNECT_TIMEOUT, READ_TIMEOUT, true)
+        } else {
+            build_streaming_client(&resolved, CONNECT_TIMEOUT, READ_TIMEOUT)
+        };
+        let client = match built_client {
+            Ok(client) => client,
+            Err(error) if identity.is_none() => return Err(SysomRequestError::Legacy(error)),
+            Err(_) => {
+                return Ok(failure_stream(failure::fixed(
+                    "Sysom.TransportError",
+                    ProviderFailureKind::Transport,
+                    DispatchState::Unknown,
+                )))
+            }
+        };
+        let host = resolved.host;
+        let req = self.signed_streaming_request(&client, &url, &host, body_bytes, &creds);
+        if let Some(identity) = &identity {
+            let admission =
+                tokio::time::timeout_at(identity.deadline, identity.manager.check_admission())
+                    .await
+                    .unwrap_or(Err(ecs_identity::IdentityError::Timeout));
+            if let Err(error) = admission {
+                return Ok(failure_stream(failure::fixed(
+                    error.code(),
+                    ProviderFailureKind::Identity,
+                    DispatchState::NotDispatched,
+                )));
+            }
+        }
+
+        if let Some(context) = &identity {
+            if context
+                .expires_at
+                .saturating_duration_since(tokio::time::Instant::now())
+                < ecs_identity::MINIMUM_SEND_TTL
+            {
+                return Err(SysomRequestError::LeaseExpired);
+            }
+            if tokio::time::Instant::now() >= context.deadline {
+                return Ok(failure_stream(failure::fixed(
+                    ecs_identity::IdentityError::Timeout.code(),
+                    ProviderFailureKind::Identity,
+                    DispatchState::NotDispatched,
+                )));
+            }
         }
 
         // Report the request before it is encrypted; see `provider::observe` for
         // why an out-of-process observer cannot read it off the wire.
         super::observe::tap_request("POST", &url, body_bytes);
 
-        let response = req
-            .body(body_bytes.to_vec())
-            .send()
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let response = match req.send().await {
+            Ok(response) => response,
+            Err(error) if identity.is_none() => {
+                return Err(SysomRequestError::Legacy(format!(
+                    "HTTP request failed: {error}"
+                )))
+            }
+            Err(_) => {
+                return Ok(failure_stream(failure::fixed(
+                    "Sysom.TransportError",
+                    ProviderFailureKind::Transport,
+                    DispatchState::Unknown,
+                )))
+            }
+        };
 
         // Announce the response before the status check, mirroring
         // `openai_compat`: an error response must still be reported or the
         // observer is left with a pending request that never completes.
-        super::observe::tap_response_head(response.status().as_u16(), "text/event-stream");
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "unknown".to_string());
-            super::observe::tap_response_chunk(text.as_bytes());
-            return Err(format!("SysOM API error {status}: {text}"));
+        let status = response.status();
+        let response_is_sse = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+            });
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("text/event-stream")
+            .to_owned();
+        super::observe::tap_response_head(status.as_u16(), &content_type);
+        if !status.is_success()
+            || content_type
+                .to_ascii_lowercase()
+                .contains("application/json")
+            || (identity.is_some() && !response_is_sse)
+        {
+            let body = match bounded_error_body(response).await {
+                Ok(body) => body,
+                Err(kind) => {
+                    return Ok(failure_stream(failure::fixed(
+                        if kind == ProviderFailureKind::Transport {
+                            "Sysom.TransportError"
+                        } else {
+                            "Sysom.InvalidResponse"
+                        },
+                        kind,
+                        DispatchState::Unknown,
+                    )))
+                }
+            };
+            if identity.is_none() && !status.is_success() {
+                let text = String::from_utf8_lossy(&body);
+                super::observe::tap_response_chunk(&body);
+                return Err(SysomRequestError::Legacy(format!(
+                    "SysOM API error {status}: {text}"
+                )));
+            }
+            if let Some(failure) = failure::from_payload(&body, DispatchState::NotDispatched) {
+                if failure.kind == ProviderFailureKind::CredentialsExpired {
+                    if let Some(identity) = &identity {
+                        identity.manager.invalidate(identity.generation).await;
+                    }
+                }
+                return Ok(failure_stream(failure));
+            }
+            return Ok(failure_stream(failure::fixed(
+                "Sysom.ProviderFailure",
+                ProviderFailureKind::Other,
+                DispatchState::Unknown,
+            )));
         }
 
         let cancelled = Arc::clone(&self.cancelled);
@@ -422,7 +957,22 @@ impl SysomProvider {
                 .map_err(|e| e.to_string())
         });
 
-        Ok(sysom_event_stream(Box::pin(byte_stream), cancelled))
+        if let Some(identity) = identity {
+            let manager = identity.manager;
+            let generation = identity.generation;
+            let stream = sysom_event_stream_structured(Box::pin(byte_stream), cancelled);
+            let stream =
+                futures::stream::once(async { GenerateEvent::RequestAccepted }).chain(stream);
+            Ok(Box::pin(stream.then(move |event|{
+                let manager=manager.clone();
+                async move {
+                    if matches!(&event,GenerateEvent::ProviderFailure(failure) if failure.kind==ProviderFailureKind::CredentialsExpired) { manager.invalidate(generation).await; }
+                    event
+                }
+            })))
+        } else {
+            Ok(sysom_event_stream(Box::pin(byte_stream), cancelled))
+        }
     }
 
     /// Refresh only with credentials accepted by the same validator as auth preflight.
@@ -444,6 +994,45 @@ impl SysomProvider {
     }
 }
 
+fn failure_stream(failure: ProviderFailure) -> GenerateStream {
+    Box::pin(futures::stream::once(async {
+        GenerateEvent::ProviderFailure(failure)
+    }))
+}
+
+fn oauth_failure(error: oauth::contract::OAuthError) -> ProviderFailure {
+    let kind = match error {
+        oauth::contract::OAuthError::PermissionDenied => ProviderFailureKind::PermissionDenied,
+        oauth::contract::OAuthError::SysomNotActivated => ProviderFailureKind::ActivationRequired,
+        _ => ProviderFailureKind::Identity,
+    };
+    failure::fixed(error.code(), kind, DispatchState::NotDispatched)
+}
+
+async fn bounded_error_body(
+    mut response: reqwest::Response,
+) -> Result<Vec<u8>, ProviderFailureKind> {
+    const LIMIT: usize = 64 * 1024;
+    if response
+        .content_length()
+        .is_some_and(|length| length > LIMIT as u64)
+    {
+        return Err(ProviderFailureKind::Other);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| ProviderFailureKind::Transport)?
+    {
+        if chunk.len() > LIMIT - body.len() {
+            return Err(ProviderFailureKind::Other);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Check if an error string contains STS-related error codes.
 fn is_sts_error(error: &str) -> bool {
     error.contains("InvalidSecurityToken")
@@ -463,9 +1052,7 @@ async fn resolve_instance_id() -> Option<String> {
         .join(".copilot-shell");
     let cache_path = config_dir.join("instance_id");
     #[cfg(test)]
-    let cache_path = metadata_tests::TEST_CACHE_PATH
-        .try_with(Clone::clone)
-        .unwrap_or(cache_path);
+    let cache_path = TEST_CACHE_PATH.try_with(Clone::clone).unwrap_or(cache_path);
     resolve_instance_id_cached(&cache_path).await
 }
 
@@ -552,9 +1139,18 @@ fn hex_hmac_sha256(key: &[u8], data: &[u8]) -> String {
 }
 
 #[cfg(test)]
-#[path = "sysom/tests.rs"]
-mod tests;
+library_tests! {
+    #[path = "sysom/tests.rs"]
+    mod tests;
+}
 
 #[cfg(test)]
-#[path = "sysom/metadata_tests.rs"]
-mod metadata_tests;
+tokio::task_local! {
+    static TEST_CACHE_PATH: std::path::PathBuf;
+}
+
+#[cfg(test)]
+library_tests! {
+    #[path = "sysom/metadata_tests.rs"]
+    mod metadata_tests;
+}

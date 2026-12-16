@@ -1,5 +1,10 @@
 //! Reusable native hosts exercise aw run, explicit updates, callbacks and cleanup.
 
+#[path = "instance.rs"]
+mod instance;
+#[path = "runtime_policy_pid.rs"]
+mod pid;
+
 use super::support::{Fixture, Process, Service, TIMEOUT};
 use aw_service::Operation;
 use serde_json::{json, Value};
@@ -55,6 +60,43 @@ fn update(fixture: &Fixture, candidate: &Value, extra: &[&str]) -> Output {
 
 fn active(service: &Service) -> Value {
     service.status()["instances"][0].clone()
+}
+
+fn reloadable_document(fixture: &Fixture, adapter: &str) -> Value {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/reload_host.py");
+    let host = fixture.root.join("reusable host");
+    fs::copy(source, &host).unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut document = fixture.document();
+    document["spec"]["agents"]["qoder"] = json!({
+        "adapter": adapter,
+        "argv": if adapter == "qoder" { json!([host]) } else { json!([host, "app"]) }
+    });
+    if adapter == "qoder" {
+        document["spec"]["agents"]["qoder"]["qoder"] = json!({"sequential":true});
+    }
+    document
+}
+
+fn spawn_reloadable(fixture: &Fixture, config: &Path, adapter: &str) -> Process {
+    fs::write(fixture.root.join("home/config.json"), b"{}").unwrap();
+    let mut launch = fixture.command();
+    launch
+        .args(["run", "--config"])
+        .arg(config)
+        .args(["--agent", "qoder", "--reloadable"])
+        .env("FAKE_RELOAD_ADAPTER", adapter)
+        .env(
+            "FAKE_RELOAD_VERSION",
+            if adapter == "qoder" {
+                "1.1.90"
+            } else {
+                "QwenPaw, version 2.2.3"
+            },
+        )
+        .env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
+    Process::spawn(fixture, launch)
 }
 
 #[test]
@@ -124,39 +166,14 @@ runpy.run_path(source, run_name="__main__")
 fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
     for adapter in ["qoder", "qwenpaw"] {
         let fixture = Fixture::new();
-        let source =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/reload_host.py");
-        let host = fixture.root.join("reusable host");
-        fs::copy(source, &host).unwrap();
-        fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(fixture.root.join("home/config.json"), b"{}").unwrap();
-        let mut baseline = fixture.document();
-        baseline["spec"]["agents"]["qoder"] = json!({"adapter":adapter,"argv":if adapter=="qoder" {json!([host])} else {json!([host,"app"])}});
-        if adapter == "qoder" {
-            baseline["spec"]["agents"]["qoder"]["qoder"] = json!({"sequential":true});
-        }
+        let mut baseline = reloadable_document(&fixture, adapter);
         fixture.observation(&mut baseline, "qoder");
         let service = Service::start(&fixture, &baseline);
         let original_config = fs::read(fixture.root.join("aw.json")).unwrap();
         let missing = update(&fixture, &baseline, &[]);
         assert!(!missing.status.success());
         assert!(String::from_utf8_lossy(&missing.stderr).contains("no matching instance"));
-        let mut launch = fixture.command();
-        launch
-            .args(["run", "--config"])
-            .arg(fixture.root.join("aw.json"))
-            .args(["--agent", "qoder", "--reloadable"])
-            .env("FAKE_RELOAD_ADAPTER", adapter)
-            .env(
-                "FAKE_RELOAD_VERSION",
-                if adapter == "qoder" {
-                    "1.1.90"
-                } else {
-                    "QwenPaw, version 2.2.3"
-                },
-            )
-            .env("QWENPAW_WORKING_DIR", fixture.root.join("home"));
-        let process = Process::spawn(&fixture, launch);
+        let process = spawn_reloadable(&fixture, &fixture.root.join("aw.json"), adapter);
         wait(&fixture.root.join("native-ready"));
         let native_pid: u32 = fs::read_to_string(fixture.root.join("native-ready"))
             .unwrap()
@@ -213,6 +230,7 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
                 Operation::Bind {
                     target: "qoder".into(),
                     capabilities: aw_service::Capabilities {
+                        post_permission: false,
                         failure_actions: Default::default(),
                         adapter: adapter.into(),
                         version: state["native_version"].as_str().unwrap().into(),
@@ -274,7 +292,7 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
                 "policy"
             ]);
         }
-        candidate["spec"]["providers"]["compress"] = json!({"protocol":"aw-provider/v1alpha1",
+        candidate["spec"]["providers"]["compress"] = json!({"protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[fixture.python,fixture.action(),"--root",fixture.root,"--protocol","provider","--behavior","replace"]},
             "timeout_ms":4500,"max_output_bytes":4096,"config":{}});
         candidate["spec"]["events"]["tool.after"]["steps"].as_array_mut().unwrap().push(json!({"id":"compress","provider":"compress","operation":"record","effects":["replace_result"],"on_error":"report"}));
@@ -349,6 +367,9 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
                 serde_json::from_str(held["after"][0]["stdout"].as_str().unwrap()).unwrap();
             assert_eq!(reply["hookSpecificOutput"]["updatedToolOutput"], "compact");
         } else {
+            assert_eq!(held["output"].as_array().unwrap().len(), 2);
+            assert_eq!(held["output"][0]["is_last"], true);
+            assert_eq!(held["output"][1]["content"][0]["text"], "compact");
             assert_eq!(held["output"][0]["content"][0]["text"], "compact");
             assert_eq!(held["output"][0]["metadata"]["kept"], true);
         }
@@ -406,7 +427,7 @@ fn prewarmed_qoder_and_qwenpaw_switch_before_dispatch_without_restarting() {
 
 #[test]
 fn reload_optin_rejects_unverified_native_modes_before_starting_a_service() {
-    for version in ["1.1.64", "2.0.0"] {
+    for option in ["--bare", "--headless-fast-hooks", "--remote"] {
         let fixture = Fixture::new();
         let document = fixture.document();
         fixture.save(&document);
@@ -415,12 +436,11 @@ fn reload_optin_rejects_unverified_native_modes_before_starting_a_service() {
             .args(["run", "--config"])
             .arg(fixture.root.join("aw.json"))
             .args(["--agent", "qoder", "--reloadable"]);
-        command
-            .env("FAKE_VERSION", version)
-            .args(["--", "-p", "unused"]);
+        command.args(["--", option]);
         let output = fixture.run(command);
         assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("runtime policy updates require"));
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("Qoder option {option} is not supported")));
         assert!(!fixture.root.join("state").exists());
         assert!(!fixture.root.join("started-one").exists());
     }
@@ -524,6 +544,62 @@ fn qoder_dynamic_hooks_preserve_permission_and_additional_context() {
         assert_eq!(active(&service)["tools"], 0);
     }
     command(&fixture, 4, json!({"action":"stop"}));
+    assert!(process.finish().status.success());
+    service.released(&fixture);
+}
+
+#[test]
+fn qoder_failure_dispatch_releases_tools_even_without_policy_or_valid_result() {
+    let fixture = Fixture::new();
+    let host = fixture.root.join("reusable host");
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/launcher/reload_host.py"),
+        &host,
+    )
+    .unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut baseline = fixture.document();
+    baseline["spec"]["agents"]["qoder"] =
+        json!({"adapter":"qoder","argv":[host],"qoder":{"sequential":true}});
+    let service = Service::start(&fixture, &baseline);
+    let mut launch = fixture.command();
+    launch
+        .args(["run", "--config"])
+        .arg(fixture.root.join("aw.json"))
+        .args(["--agent", "qoder", "--reloadable"])
+        .env("FAKE_RELOAD_ADAPTER", "qoder");
+    let process = Process::spawn(&fixture, launch);
+    wait(&fixture.root.join("native-ready"));
+    for (index, failure) in ["failure", "failure", "malformed"].into_iter().enumerate() {
+        if index == 1 {
+            let mut candidate = baseline.clone();
+            fixture.provider(&mut candidate);
+            let changed = update(&fixture, &candidate, &[]);
+            assert!(
+                changed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&changed.stderr)
+            );
+        }
+        command(
+            &fixture,
+            index,
+            json!({"action":"turn","failure":failure,"hold_after":true}),
+        );
+        wait(&fixture.root.join(format!("terminal-{index}")));
+        // Check before the idle notification can release request admission.
+        assert_eq!(active(&service)["tools"], 0);
+        assert_eq!(active(&service)["requests"], 1);
+        fs::write(fixture.root.join(format!("finish-{index}")), b"").unwrap();
+        let result = report(&fixture, index);
+        assert_eq!(
+            result["after"][0]["code"],
+            if failure == "malformed" { 2 } else { 0 },
+            "{result}"
+        );
+        assert_eq!(active(&service)["requests"], 0);
+    }
+    command(&fixture, 3, json!({"action":"stop"}));
     assert!(process.finish().status.success());
     service.released(&fixture);
 }

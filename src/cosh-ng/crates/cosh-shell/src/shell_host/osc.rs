@@ -78,6 +78,7 @@ pub(super) struct OscParser {
     pub(super) clean: Transcript,
     pub(super) display: Transcript,
     marker_token: Option<String>,
+    bash_readline_state: crate::input::BashReadlineState,
     pending: Vec<u8>,
     /// Leading pending bytes inherited from a discarded private candidate;
     /// tentative continuation bytes after this boundary remain terminal output.
@@ -116,6 +117,9 @@ pub(super) struct OscParser {
     /// Rust-owned controls read in the same batch as preceding shell lines.
     /// Each counter reaches zero only after those submissions reach PS1.
     pending_prompt_intercepts: Vec<(String, String, usize)>,
+    /// Bash path-prompt intercepts wait for the display cut that proves the
+    /// synthetic accept echo reached the terminal before their notice renders.
+    pending_path_prompt_intercepts: Vec<(String, String, bool)>,
     /// A preexec or routing marker proves the next prompt boundary belongs to
     /// a submitted non-empty line rather than startup prompt initialization.
     submission_boundary_observed: bool,
@@ -139,6 +143,10 @@ pub(super) struct OscParser {
 }
 
 impl OscParser {
+    pub(crate) fn bash_readline_state(&self) -> crate::input::BashReadlineState {
+        self.bash_readline_state.clone()
+    }
+
     /// Shares the main-prompt gate with the raw input relay (#1721 D16).
     pub(crate) fn set_main_prompt_gate(&mut self, gate: crate::raw_input::MainPromptGate) {
         self.main_prompt_gate = gate;
@@ -339,6 +347,11 @@ impl OscParser {
         if marker.event == "history_file" {
             return Ok(());
         }
+        if compact_prompt_marker {
+            if let Some(available) = marker.legacy_readline_available {
+                self.bash_readline_state.set_legacy_available(available);
+            }
+        }
 
         let environment_generation = self.observe_shell_environment(&marker);
         let session_id = marker
@@ -373,7 +386,9 @@ impl OscParser {
                 // boundary, so earlier output can never resurface as the
                 // prompt tail.
                 self.visible_tail.reset();
-                let command = marker.command.unwrap_or_default();
+                let Some(command) = marker.command.filter(|command| !command.is_empty()) else {
+                    return Ok(());
+                };
                 self.command_seq += 1;
                 let command_id = format!("cmd-{}", self.command_seq);
                 let cwd = marker.cwd.unwrap_or_default();
@@ -546,6 +561,17 @@ impl OscParser {
                     .push((input, reason, remaining));
             }
         }
+        for (input, cwd, sensitive) in std::mem::take(&mut self.pending_path_prompt_intercepts) {
+            self.push_intercept_event_with_routing(
+                &session_id,
+                input,
+                Some(cwd),
+                "path_prompt",
+                None,
+                false,
+                sensitive,
+            );
+        }
     }
 
     fn observe_shell_environment(&mut self, marker: &Marker) -> Option<u64> {
@@ -607,6 +633,15 @@ impl OscParser {
     }
 
     fn append_clean(&mut self, data: &[u8]) -> io::Result<()> {
+        // All recognized clean controls start with ESC and the only other
+        // special byte is backspace. With no pending partial control and
+        // neither byte present, the per-byte loop would push every byte into
+        // one run and append it once, so append the chunk directly.
+        if self.pending_clean_control.is_empty()
+            && !data.iter().any(|byte| *byte == 0x1b || *byte == 0x08)
+        {
+            return self.clean.append(data);
+        }
         let mut bytes = Vec::new();
         if !self.pending_clean_control.is_empty() {
             bytes.append(&mut self.pending_clean_control);
@@ -631,7 +666,7 @@ impl OscParser {
             if bytes[idx] == b'\x08' {
                 self.clean.append(&run)?;
                 run.clear();
-                self.clean.pop_last_utf8_char()?;
+                self.push_clean_byte(bytes[idx])?;
             } else {
                 run.push(bytes[idx]);
             }
@@ -643,7 +678,11 @@ impl OscParser {
 
     fn push_clean_byte(&mut self, byte: u8) -> io::Result<()> {
         if byte == b'\x08' {
-            return self.clean.pop_last_utf8_char();
+            let lower_bound = self
+                .current
+                .as_ref()
+                .map_or(0, |command| command.output_start);
+            return self.clean.pop_last_utf8_char(lower_bound);
         }
         self.clean.append(&[byte])
     }
@@ -741,6 +780,30 @@ impl OscParser {
     /// Consumes the one-shot arm at the matching prompt boundary.
     pub(super) fn take_synthetic_prompt_repaint(&mut self) -> bool {
         std::mem::take(&mut self.synthetic_prompt_repaint_armed)
+    }
+
+    pub(super) fn push_path_prompt_intercept_at_prompt(
+        &mut self,
+        input: String,
+        cwd: String,
+        sensitive: bool,
+        prompt_epoch: u64,
+    ) {
+        if self.main_prompt_gate.prompt_epoch() > prompt_epoch {
+            let session_id = self.session_id.clone();
+            self.push_intercept_event_with_routing(
+                &session_id,
+                input,
+                Some(cwd),
+                "path_prompt",
+                None,
+                false,
+                sensitive,
+            );
+        } else {
+            self.pending_path_prompt_intercepts
+                .push((input, cwd, sensitive));
+        }
     }
 
     pub(super) fn push_intercept_event(

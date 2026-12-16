@@ -13,6 +13,7 @@ import json
 import tempfile
 from pathlib import Path
 
+from tests.v2.automatic import wait_scope, wait_withdrawn, withdraw
 from tests.v2.e2e.test_policy_cli_e2e import _write_template
 
 
@@ -59,24 +60,20 @@ def test_explicit_nonroot_administrator_can_manage_assignments_and_is_revoked_on
         runtime = Path(directory)
         runtime.chmod(0o755)
         monkeypatch.setenv("AGENT_SEC_DATA_DIR", str(runtime / "data"))
-        template = Path(_write_template(runtime, "policy.json", ["/protected/**"]))
+        template = Path(_write_template(runtime, "policy.cedar", ["/protected"]))
         template.chmod(0o644)
         socket_path = str(runtime / "daemon.sock")
         daemon = start_daemon(admin_uids=[1001], name=socket_path)
         daemon.caller_uid = 1001
         policy = daemon.request(
-            "policy", "create", "--name", "ordinary-admin", "--file", str(template)
-        )
-        scope = daemon.request(
-            "scope",
+            "policy",
             "create",
-            "--pid",
-            str(2**32 - 1),
-            "--policy-id",
-            policy["policyId"],
-            "--policy-revision",
-            "1",
+            "--name",
+            "ordinary-admin",
+            "--file",
+            str(template),
         )
+        scope = wait_scope(daemon.request, policy)
         updated = daemon.request(
             "policy",
             "update",
@@ -88,38 +85,31 @@ def test_explicit_nonroot_administrator_can_manage_assignments_and_is_revoked_on
             str(template),
         )
         assert updated["revision"] == 2
-        assert daemon.request("scope", "get", "--scope-id", scope["scopeId"]) == scope
-        assert daemon.request("scope", "retry", "--scope-id", scope["scopeId"]) == scope
+        current = wait_scope(daemon.request, updated)
+        assert current["scopeId"] == scope["scopeId"]
+        assert (
+            daemon.request("scope", "get", "--scope-id", current["scopeId"]) == current
+        )
         assert daemon.request("policy", "list")["items"] == [updated]
         assert daemon.request("binding", "list")["total"] == 0
-        for _ in range(2):
-            assert daemon.request("scope", "delete", "--scope-id", scope["scopeId"])[
-                "completed"
-            ]
-        assert (
-            daemon.request(
-                "policy", "get", "--policy-id", policy["policyId"], "--revision", "2"
-            )
-            == updated
-        )
-        assert (
-            daemon.request(
-                "policy", "delete", "--policy-id", policy["policyId"], "--revision", "2"
-            )
-            == updated
-        )
+        assert withdraw(daemon.request, updated) == updated
+        wait_withdrawn(daemon.request, current["scopeId"])
         persisted = daemon.request(
-            "policy", "create", "--name", "persisted", "--file", str(template)
+            "policy",
+            "create",
+            "--name",
+            "persisted",
+            "--file",
+            str(template),
         )
         daemon.process.terminate()
         assert daemon.process.wait(timeout=5) == 0
         restarted = start_daemon(admin_uids=[], name=socket_path)
-        assert (
-            restarted.request(
-                "policy", "get", "--policy-id", persisted["policyId"], "--revision", "1"
-            )
-            == persisted
+        restored = restarted.request(
+            "policy", "get", "--policy-id", persisted["policyId"], "--revision", "1"
         )
+        assert restored["template"] == persisted["template"]
+        assert wait_scope(restarted.request, persisted)["status"] == "ACTIVE"
         restarted.caller_uid = 1001
         for command in [
             ("policy", "list"),

@@ -5,11 +5,17 @@
 //! records. Validation establishes consistency of supplied evidence, never OS
 //! ownership, scanner correctness, durable storage or remote model consumption.
 
+pub mod approval;
 pub mod canonical;
+pub mod deployment;
 pub mod evidence;
+pub mod hook_plan;
+pub mod instrumentation;
 pub mod objects;
 pub mod orchestration;
 pub mod registry;
+mod session_scope;
+pub mod source;
 pub mod validation;
 
 pub use registry::Registry;

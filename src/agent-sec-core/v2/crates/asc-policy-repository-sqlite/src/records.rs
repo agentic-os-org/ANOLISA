@@ -1,4 +1,6 @@
 //! Version-one generic policy snapshots and projection checks for every SQL read path.
+use std::collections::BTreeSet;
+
 use crate::RepositoryError;
 use asc_foundation_types::{ResourceId, Revision};
 use asc_pap::{Page, PapError};
@@ -29,15 +31,44 @@ pub(crate) fn receipt(snapshot: &BindingStateSnapshot) -> BindingIntentReceipt {
     snapshot.into()
 }
 
+fn validate_saved_policies(policies: &[PreparedPolicy]) -> Result<(), RepositoryError> {
+    let mut legacy = BTreeSet::new();
+    for policy in policies {
+        match asc_pap::validate_policy_snapshot(policy) {
+            Ok(()) => {}
+            Err(PapError::LegacyAgentType { .. }) => {
+                legacy.insert((policy.policy_id.clone(), policy.revision));
+            }
+            Err(_) => return Err(StoreError::Corrupt.into()),
+        }
+    }
+    if legacy.is_empty() {
+        Ok(())
+    } else {
+        Err(RepositoryError::LegacyAgentType(legacy))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Assignment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<u64>,
     selector: ScopeSelector,
     policy_snapshots: Vec<PreparedPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_uid: Option<u32>,
+    // Stored in the existing assignment envelope so old file rows and schema stay readable.
+    // Missing values derive responsibility from pinned policies, never from live policy state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    execution_pending: Option<bool>,
 }
 pub(crate) struct ScopeRow {
     pub scope: PreparedScope,
     pub pin: Option<ProcessIdentity>,
+    pub execution_pending: bool,
+    pub discovery_stopped: bool,
+    pub generation: Option<u64>,
 }
 
 pub(crate) fn read_scope(
@@ -58,9 +89,24 @@ pub(crate) fn read_scope(
             scope_id: key.clone(),
             selector: assignment.selector,
             policy_snapshots: assignment.policy_snapshots,
+            owner_uid: assignment.owner_uid,
             status,
         };
+        if scope.automatic_backend().is_some() != assignment.generation.is_some()
+            || assignment.generation == Some(0)
+        {
+            return Err(StoreError::Corrupt.into());
+        }
         scope.validate().map_err(|_| StoreError::Corrupt)?;
+        validate_saved_policies(&scope.policy_snapshots)?;
+        let execution_pending = assignment
+            .execution_pending
+            .unwrap_or_else(|| scope.uses_credentials());
+        if (execution_pending && !scope.uses_credentials())
+            || (!execution_pending && scope.uses_credentials() && status == ScopeStatus::Active)
+        {
+            return Err(StoreError::Corrupt.into());
+        }
         let pin: Option<ProcessIdentity> = pin.map(|p| decode(&p)).transpose()?;
         if let Some(pin) = &pin {
             asc_policy_types::binding::BindingScope {
@@ -77,7 +123,13 @@ pub(crate) fn read_scope(
         if stopped && status != ScopeStatus::Deleting {
             return Err(StoreError::Corrupt.into());
         }
-        Ok(ScopeRow { scope, pin })
+        Ok(ScopeRow {
+            scope,
+            pin,
+            execution_pending,
+            discovery_stopped: stopped,
+            generation: assignment.generation,
+        })
     })
     .transpose()
 }
@@ -87,8 +139,11 @@ pub(crate) fn insert_scope(
     scope: &PreparedScope,
 ) -> Result<(), RepositoryError> {
     let assignment = Assignment {
+        generation: scope.automatic_backend().map(|_| 1),
         selector: scope.selector.clone(),
         policy_snapshots: scope.policy_snapshots.clone(),
+        owner_uid: scope.owner_uid,
+        execution_pending: scope.uses_credentials().then_some(true),
     };
     tx.execute(
         "INSERT INTO scopes(scope_id,assignment_json,phase) VALUES (?1,?2,'ACTIVE')",
@@ -97,10 +152,59 @@ pub(crate) fn insert_scope(
     Ok(())
 }
 
+pub(crate) fn replace_scope_assignment(
+    tx: &Transaction<'_>,
+    scope: &PreparedScope,
+    generation: u64,
+) -> Result<(), RepositoryError> {
+    let assignment = Assignment {
+        generation: Some(generation),
+        selector: scope.selector.clone(),
+        policy_snapshots: scope.policy_snapshots.clone(),
+        owner_uid: scope.owner_uid,
+        execution_pending: scope.uses_credentials().then_some(true),
+    };
+    tx.execute(
+        "UPDATE scopes SET assignment_json=?2 WHERE scope_id=?1 AND phase='ACTIVE'",
+        params![scope.scope_id.as_str(), encode(&assignment)?],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn confirm_scope_execution(
+    tx: &Transaction<'_>,
+    key: &ResourceId,
+) -> Result<(), RepositoryError> {
+    let Some(scope) = read_scope(tx, key)? else {
+        return Ok(());
+    };
+    if scope.scope.status != ScopeStatus::Deleting
+        || !scope.discovery_stopped
+        || !binding_ids(tx, key)?.is_empty()
+    {
+        return Err(PapError::Conflict.into());
+    }
+    let assignment = Assignment {
+        generation: scope.generation,
+        selector: scope.scope.selector,
+        policy_snapshots: scope.scope.policy_snapshots,
+        owner_uid: scope.scope.owner_uid,
+        execution_pending: Some(false),
+    };
+    tx.execute(
+        "UPDATE scopes SET assignment_json=?2 WHERE scope_id=?1",
+        params![key.as_str(), encode(&assignment)?],
+    )?;
+    finalize_scope(tx, key)
+}
+
 pub(crate) fn finalize_scope(
     tx: &Transaction<'_>,
     key: &ResourceId,
 ) -> Result<(), RepositoryError> {
+    if read_scope(tx, key)?.is_some_and(|scope| scope.execution_pending) {
+        return Ok(());
+    }
     tx.execute(
         "DELETE FROM scopes WHERE scope_id=?1 AND phase='DELETING'
          AND discovery_stopped=1 AND NOT EXISTS (SELECT 1 FROM bindings WHERE scope_id=?1)",
@@ -124,10 +228,10 @@ pub(crate) fn read_policy(
         let last_allocated_revision = Revision::new(head).map_err(|_| StoreError::Corrupt)?;
         let current: Option<PreparedPolicy> = current.map(|v| decode(&v)).transpose()?;
         if let Some(policy) = &current {
-            policy.validate().map_err(|_| StoreError::Corrupt)?;
             if policy.policy_id != *key || policy.revision != last_allocated_revision {
                 return Err(StoreError::Corrupt.into());
             }
+            validate_saved_policies(std::slice::from_ref(policy))?;
         }
         Ok(asc_pap::PolicyRevisionState {
             last_allocated_revision,
@@ -135,6 +239,21 @@ pub(crate) fn read_policy(
         })
     })
     .transpose()
+}
+
+// V2 rows contain only the responsibility array. They remain readable until next written.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedDeployments {
+    Current(DeploymentDetails),
+    Legacy(Vec<asc_policy_repository::Deployment>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeploymentDetails {
+    targets: Vec<asc_policy_repository::Deployment>,
+    results: Vec<asc_policy_types::binding::DeploymentStatus>,
 }
 
 pub(crate) fn read_binding(
@@ -151,7 +270,15 @@ pub(crate) fn read_binding(
         return Ok(None);
     };
     let spec: PreparedBinding = decode(&row.get::<_, String>(0)?)?;
+    let details = match decode(&row.get::<_, String>(4)?)? {
+        SavedDeployments::Current(details) => details,
+        SavedDeployments::Legacy(targets) => DeploymentDetails {
+            targets,
+            results: Vec::new(),
+        },
+    };
     let status = BindingLifecycle {
+        deployments: details.results,
         phase: decode(&format!("\"{}\"", row.get::<_, String>(1)?))?,
         error: row
             .get::<_, Option<String>>(2)?
@@ -161,13 +288,14 @@ pub(crate) fn read_binding(
     let snapshot = BindingStateSnapshot {
         binding: BindingView { spec, status },
         status_version: row.get(3)?,
-        deployments: decode(&row.get::<_, String>(4)?)?,
+        deployments: details.targets,
     };
     snapshot
         .binding
         .validate()
         .map_err(|_| StoreError::Corrupt)?;
     let spec = &snapshot.binding.spec;
+    validate_saved_policies(std::slice::from_ref(&spec.policy))?;
     let process = &spec.scope.process;
     if spec.binding_id != *key
         || snapshot.status_version < 1
@@ -226,7 +354,10 @@ pub(crate) fn save_binding(
             phase(b.status.phase)?,
             b.status.error.as_ref().map(encode).transpose()?,
             snapshot.status_version,
-            encode(&snapshot.deployments)?,
+            encode(&DeploymentDetails {
+                targets: snapshot.deployments.clone(),
+                results: b.status.deployments.clone()
+            })?,
         ],
     )?;
     Ok(())
@@ -282,6 +413,8 @@ pub(crate) fn page<T: Serialize>(
 }
 
 pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryError> {
+    crate::pap::read_policy_generation(tx)?;
+    let mut legacy = BTreeSet::new();
     for (table, key) in [
         ("policies", "policy_id"),
         ("scopes", "scope_id"),
@@ -300,16 +433,14 @@ pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryErr
             }
             for key in &keys {
                 let key = id(key.clone())?;
-                match table {
-                    "policies" => {
-                        read_policy(tx, &key)?;
-                    }
-                    "scopes" => {
-                        read_scope(tx, &key)?;
-                    }
-                    _ => {
-                        read_binding(tx, &key)?;
-                    }
+                let result = match table {
+                    "policies" => read_policy(tx, &key).map(|_| ()),
+                    "scopes" => read_scope(tx, &key).map(|_| ()),
+                    _ => read_binding(tx, &key).map(|_| ()),
+                };
+                match result {
+                    Err(RepositoryError::LegacyAgentType(policies)) => legacy.extend(policies),
+                    other => other?,
                 }
             }
             cursor = keys.last().cloned().ok_or(StoreError::Corrupt)?;
@@ -327,5 +458,9 @@ pub(crate) fn validate_records(tx: &Transaction<'_>) -> Result<(), RepositoryErr
             return Err(StoreError::Corrupt.into());
         }
     }
-    Ok(())
+    if legacy.is_empty() {
+        Ok(())
+    } else {
+        Err(RepositoryError::LegacyAgentType(legacy))
+    }
 }

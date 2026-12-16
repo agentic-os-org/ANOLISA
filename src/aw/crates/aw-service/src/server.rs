@@ -4,7 +4,11 @@ use crate::{
     deadline,
     endpoint::{self, Endpoint},
     ipc, rejected,
-    runtime::Runtime,
+    runtime::{
+        limits::{Admission, Connection},
+        process::Process,
+        Runtime,
+    },
     Operation, Request, Response, Result, VERSION,
 };
 use std::{
@@ -20,11 +24,18 @@ use std::{
 };
 
 const CONTROL_RESERVE: usize = 16;
+mod access;
+mod wait;
+use access::Surface;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
 
 /// A bootstrap configuration and per-instance policies on a private same-user socket.
 /// Binding preparation executes trusted local commands with an explicit context.
 /// This service does not install native Hooks or implement a sandbox boundary.
 pub struct Server {
+    semantic: Endpoint,
     endpoint: Endpoint,
     runtime: Arc<Runtime>,
     _package_leases: aw_exec::PackageLeases,
@@ -34,8 +45,8 @@ impl Server {
     /// Validate configuration and acquire the private endpoint and journal.
     ///
     /// Explicit configured state/socket paths must match this invocation. `auto`
-    /// delegates location selection to the launcher. Existing sockets are never
-    /// removed automatically, including sockets left after a killed service.
+    /// delegates location selection to the launcher. An initialized private state
+    /// directory permits recovery of refused service sockets under the owner lock.
     ///
     /// # Errors
     /// Rejects configuration, unsafe state paths, occupied endpoints or failed audit storage.
@@ -63,12 +74,15 @@ impl Server {
             }
         }
         let endpoint = Endpoint::bind(state_dir)?;
-        let runtime = Runtime::new(
+        let semantic = endpoint.semantic()?;
+        let runtime = Runtime::from_configuration(
             bytes,
+            &configuration,
             &state_dir.join("journal"),
             Arc::new(AtomicBool::new(false)),
         )?;
         Ok(Self {
+            semantic,
             endpoint,
             runtime,
             _package_leases: package_leases,
@@ -78,6 +92,11 @@ impl Server {
     /// Private socket retained until shutdown and removed only if its inode still matches.
     pub fn socket_path(&self) -> PathBuf {
         self.endpoint.socket_path().to_owned()
+    }
+
+    /// Narrow socket for authenticated Agent and SDK callbacks and task scopes.
+    pub fn semantic_socket_path(&self) -> PathBuf {
+        self.semantic.socket_path().to_owned()
     }
 
     /// Serve until a stop request or the caller's cancellation flag is set.
@@ -112,28 +131,51 @@ impl Server {
                 if failed {
                     return Err(rejected("connection_worker_failed"));
                 }
-                match self.endpoint.listener().accept() {
-                    Ok((stream, _)) => {
-                        if workers.len() >= self.runtime.limits.connections + CONTROL_RESERVE {
-                            self.runtime.overload("connection_limit");
-                            continue;
+                let mut accepted = false;
+                for (endpoint, surface) in [
+                    (&self.endpoint, Surface::Management),
+                    (&self.semantic, Surface::Semantic),
+                ] {
+                    match endpoint.listener().accept() {
+                        Ok((stream, _)) => {
+                            accepted = true;
+                            if workers.len() >= self.runtime.limits.connections + CONTROL_RESERVE {
+                                self.runtime.overload("connection_limit");
+                                continue;
+                            }
+                            let Ok(peer) = endpoint::peer_credentials(&stream) else {
+                                continue;
+                            };
+                            // Pin the connecting process before reading a potentially slow frame.
+                            let process = Process::read(peer.pid as u32).ok();
+                            let runtime = Arc::clone(&self.runtime);
+                            let connection = runtime.resources.connections.track(stream)?;
+                            let worker =
+                                thread::Builder::new()
+                                    .name("aw-rpc".into())
+                                    .spawn(move || {
+                                        serve_connection(
+                                            connection, runtime, peer, process, surface,
+                                        )
+                                    })?;
+                            workers.push(worker);
                         }
-                        let Ok(peer) = endpoint::peer_credentials(&stream) else {
-                            continue;
-                        };
-                        let runtime = Arc::clone(&self.runtime);
-                        runtime.resources.connections.fetch_add(1, Ordering::AcqRel);
-                        workers.push(
-                            thread::Builder::new()
-                                .name("aw-rpc".into())
-                                .spawn(move || connection(stream, runtime, peer))?,
-                        );
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5))
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error.into()),
+                }
+                if !accepted {
+                    wait::idle(
+                        [
+                            self.endpoint.listener().as_raw_fd(),
+                            self.semantic.listener().as_raw_fd(),
+                        ],
+                        &self.runtime,
+                    )?;
                 }
             }
             Ok(())
@@ -159,20 +201,24 @@ impl Server {
     }
 }
 
-fn connection(mut stream: UnixStream, runtime: Arc<Runtime>, peer: libc::ucred) {
-    struct Connection(Arc<Runtime>);
-    impl Drop for Connection {
-        fn drop(&mut self) {
-            self.0.resources.connections.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let _connection = Connection(Arc::clone(&runtime));
+fn serve_connection(
+    connection: Connection,
+    runtime: Arc<Runtime>,
+    peer: libc::ucred,
+    process: Option<Process>,
+    surface: Surface,
+) {
+    let stream = connection.stream();
     // A legal request may fill the whole eight MiB frame; every received byte
     // resets the initial stall budget so only idle connections are shed,
     // while the total window still matches the protocol's call deadline cap.
     let stall = Duration::from_secs(1);
     let limit = Instant::now() + deadline::MAX_BUDGET;
-    let Ok(request) = ipc::read_initial::<Request>(&mut stream, stall, limit) else {
+    let Ok(frame) = ipc::read_initial_frame(stream, stall, limit) else {
+        return;
+    };
+    let Ok(request) = ipc::decode::<Request>(&frame) else {
+        reject_malformed(&connection, &runtime, Instant::now() + stall);
         return;
     };
     let deadline = deadline::decode(request.deadline_ns);
@@ -182,33 +228,90 @@ fn connection(mut stream: UnixStream, runtime: Arc<Runtime>, peer: libc::ucred) 
         .unwrap_or_else(|_| Instant::now() + stall);
     let binding = matches!(
         &request.operation,
-        Operation::Bind { .. } | Operation::OpenScope { .. }
+        Operation::Bind { .. }
+            | Operation::OpenScope { .. }
+            | Operation::Registration {
+                command: crate::RegistrationCommand::Register { .. }
+                    | crate::RegistrationCommand::RegisterNative { .. }
+                    | crate::RegistrationCommand::RegisterSdk { .. }
+            }
     );
     let result = (|| {
-        if runtime.resources.connections.load(Ordering::Acquire) > runtime.limits.connections
-            && !matches!(
-                &request.operation,
-                Operation::Status
-                    | Operation::Stop
-                    | Operation::ReleaseInstance { .. }
-                    | Operation::Unbind { .. }
-                    | Operation::CloseEvent { .. }
-                    | Operation::CloseHookEvent { .. }
-                    | Operation::CloseInputEvent { .. }
-                    | Operation::FinishInvocation { .. }
-                    | Operation::CheckScope { .. }
-            )
-        {
+        surface.admit(&runtime, &request.operation, process.as_ref())?;
+        let kind = match &request.operation {
+            Operation::SdkCallback { close: false, .. } => Admission::SdkCallback,
+            Operation::Status
+            | Operation::SdkControl { .. }
+            | Operation::SdkCallback { close: true, .. }
+            | Operation::Stop
+            | Operation::ReleaseInstance { .. }
+            | Operation::Unbind { .. }
+            | Operation::CloseEvent { .. }
+            | Operation::CloseHookEvent { .. }
+            | Operation::CloseInputEvent { .. }
+            | Operation::SessionHook { finish: true, .. }
+            | Operation::FinishInvocation { .. }
+            | Operation::CheckScope { .. }
+            | Operation::Registration {
+                command:
+                    crate::RegistrationCommand::Query { .. }
+                    | crate::RegistrationCommand::Release { .. },
+            } => Admission::Control,
+            _ => Admission::Ordinary,
+        };
+        if !connection.admit(kind, runtime.limits.connections)? {
             return Err(runtime.overload("connection_limit"));
         }
         if matches!(&request.operation, Operation::UpdatePolicy { .. }) {
-            return prepare_connected(&stream, &runtime, request, expires, peer);
+            return prepare_connected(stream, &runtime, request, expires, peer, process.as_ref());
         }
         let deadline = request.admit(&runtime.identity)?;
+        if surface == Surface::Semantic && matches!(request.operation, Operation::Status) {
+            return Ok(access::discovery());
+        }
+        runtime.authorize_registration_peer(&request.operation, process.as_ref())?;
         if binding {
-            prepare_connected(&stream, &runtime, request, deadline, peer)
+            prepare_connected(stream, &runtime, request, deadline, peer, process.as_ref())
+        } else if let Operation::SessionHook {
+            instance_id,
+            key,
+            finish,
+        } = request.operation
+        {
+            runtime.session_hook(
+                &instance_id,
+                key,
+                finish,
+                process
+                    .as_ref()
+                    .ok_or_else(|| rejected("registration_peer_mismatch"))?,
+                deadline,
+            )
+        } else if let Operation::SdkControl { command } = request.operation {
+            runtime.sdk_control(
+                command,
+                process
+                    .as_ref()
+                    .ok_or_else(|| rejected("registration_peer_mismatch"))?,
+                deadline,
+            )
+        } else if let Operation::Registration { command } = request.operation {
+            runtime.registration(
+                command,
+                process
+                    .as_ref()
+                    .ok_or_else(|| rejected("registration_peer_mismatch"))?,
+                deadline,
+                &runtime.stopped,
+            )
         } else {
-            runtime.handle(request.operation, deadline, &runtime.stopped)
+            runtime.handle_connected(
+                request.operation,
+                deadline,
+                &runtime.stopped,
+                Some(&connection),
+                process.as_ref(),
+            )
         }
     })();
     let (result, error, audit_key) = match result {
@@ -224,7 +327,25 @@ fn connection(mut stream: UnixStream, runtime: Arc<Runtime>, peer: libc::ucred) 
         error,
         audit_key,
     };
-    if ipc::write(&mut stream, &response, expires).is_err() && binding {
+    let write = connection.begin_reply().and_then(|()| {
+        ipc::write_releasing(stream, &response, expires, |pending| {
+            connection.send_reply(pending)
+        })
+    });
+    // Failed or expired writes also return their slot before binding cleanup.
+    drop(connection);
+    if write.is_err() {
+        if let Some(pending) = response
+            .result
+            .as_ref()
+            .filter(|v| v.get("approval_pending").is_some())
+        {
+            if let Some(event_id) = pending["event_id"].as_str() {
+                runtime.cancel_undelivered_approval(event_id);
+            }
+        }
+    }
+    if write.is_err() && binding {
         if let Some(instance_id) = response
             .result
             .as_ref()
@@ -241,39 +362,84 @@ fn connection(mut stream: UnixStream, runtime: Arc<Runtime>, peer: libc::ucred) 
     }
 }
 
+/// A complete, bounded frame that does not decode (an integer outside i64/u64,
+/// a non-finite number, a lone surrogate or a protocol mismatch) is caller
+/// input, not a lost peer. Answer it with the stable input error the SDKs
+/// already treat as "rejected before an event opened", so one bad payload does
+/// not look like connection loss and retire the caller's registration.
+/// Oversized prefixes, short reads and stalls still close without a reply.
+fn reject_malformed(connection: &Connection, runtime: &Runtime, expires: Instant) {
+    let response = Response {
+        api_version: VERSION.into(),
+        identity: runtime.identity.clone(),
+        result: None,
+        error: Some("sdk_input_invalid".into()),
+        audit_key: None,
+    };
+    let _ = connection.begin_reply().and_then(|()| {
+        ipc::write_releasing(connection.stream(), &response, expires, |pending| {
+            connection.send_reply(pending)
+        })
+    });
+}
+
 fn prepare_connected(
     stream: &UnixStream,
     runtime: &Arc<Runtime>,
     request: Request,
     deadline: Instant,
     peer: libc::ucred,
+    process: Option<&Process>,
 ) -> Result<serde_json::Value> {
     let cancelled = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
+        let (completed, completion) = UnixStream::pair()?;
+        let preparation_cancelled = Arc::clone(&cancelled);
         let worker = thread::Builder::new()
             .name("aw-prepare".into())
-            .spawn_scoped(scope, || {
+            .spawn_scoped(scope, move || {
+                // Closing this endpoint wakes the monitor on success, error or panic.
+                let _completion = completion;
                 if matches!(&request.operation, Operation::UpdatePolicy { .. }) {
-                    runtime.update_policy(&request, (peer.uid, peer.pid), &cancelled)
+                    runtime.update_policy(&request, (peer.uid, peer.pid), &preparation_cancelled)
+                } else if let Operation::Registration { command } = request.operation {
+                    runtime.registration(
+                        command,
+                        process.ok_or_else(|| rejected("registration_peer_mismatch"))?,
+                        deadline,
+                        &preparation_cancelled,
+                    )
                 } else {
-                    runtime.handle(request.operation, deadline, &cancelled)
+                    runtime.authorize_registration_peer(&request.operation, process)?;
+                    runtime.handle(request.operation, deadline, &preparation_cancelled)
                 }
             })?;
         while !worker.is_finished() {
-            let mut peer = libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLRDHUP,
-                revents: 0,
-            };
-            // SAFETY: poll borrows one live socket descriptor and never consumes its data.
-            let result = unsafe { libc::poll(&mut peer, 1, 20) };
+            let mut sockets = [
+                libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: completed.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: both socket descriptors remain live throughout poll.
+            let result = unsafe { libc::poll(sockets.as_mut_ptr(), 2, 20) };
             if runtime.stopped.load(Ordering::Acquire)
                 || Instant::now() >= deadline
-                || peer.revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                || sockets[0].revents
+                    & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
                     != 0
                 || (result < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted)
             {
                 cancelled.store(true, Ordering::Release);
+                break;
+            }
+            if sockets[1].revents != 0 {
                 break;
             }
         }

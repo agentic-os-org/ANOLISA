@@ -22,6 +22,8 @@
 use agentsight_atif::{AtifTrajectory, Step, StepSource};
 use agentsight_opt::llm::{ChatMessage, LlmClient};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::label::TrajectoryLabel;
 use crate::grounding::evidence::build_index;
@@ -58,9 +60,9 @@ pub struct JudgeVerdict {
     pub label: TrajectoryLabel,
     pub reason: String,
     pub cited_steps: Vec<usize>,
-    /// Set when a `bad` arrived with no cited step, or only with steps the
-    /// judged round does not contain, and was reduced to `unknown`. Reported
-    /// rather than applied quietly, so the rate stays visible.
+    /// Set when a `bad` has no citations or cites evidence not supplied in
+    /// the prompt, and is reduced to `unknown`. Reported rather than applied
+    /// quietly, so the rate stays visible.
     pub downgraded: bool,
 }
 
@@ -103,15 +105,27 @@ const SYSTEM_PROMPT: &str = "\
 /// Separated from the call so the prompt can be checked in tests. Since a
 /// request needs an API key, this is the only place its wording is verified.
 pub fn build_messages(doc: &AtifTrajectory, round: std::ops::Range<usize>) -> Vec<ChatMessage> {
+    prompt_with_evidence(doc, round).0
+}
+
+fn prompt_with_evidence(
+    doc: &AtifTrajectory,
+    round: std::ops::Range<usize>,
+) -> (Vec<ChatMessage>, HashSet<usize>) {
     let index = build_index(doc, round.clone());
     let steps = &doc.steps[round];
 
     let mut facts = String::new();
+    let mut visible: HashSet<_> = visible_steps(steps)
+        .into_iter()
+        .map(|step| step.step_id)
+        .collect();
     for verdict in index
         .call_verdicts
         .iter()
         .filter(|v| v.step_id >= index.round_start_step)
     {
+        visible.insert(verdict.step_id);
         let status = match verdict.verdict.status {
             CallStatus::Ok => "成功",
             CallStatus::OkProbe => "成功（属预期探测）",
@@ -133,12 +147,60 @@ pub fn build_messages(doc: &AtifTrajectory, round: std::ops::Range<usize>) -> Ve
     }
 
     let transcript = render_window(steps).join("\n");
-    vec![
+    let messages = vec![
         ChatMessage::system(SYSTEM_PROMPT),
         ChatMessage::user(format!(
             "确定性检查结论（已核实，不得推翻）：\n{facts}\n对话记录：\n{transcript}"
         )),
-    ]
+    ];
+    (messages, visible)
+}
+
+/// Whether a step is purely an IDE/CLI-injected user bookkeeping step (such as
+/// `<local-command-stdout>` or `<command-message>clear</command-message>`) with
+/// no user-authored text and no tool activity.
+///
+/// Excluding these from the transcript window keeps trailing slash-command
+/// noise from displacing the agent's final answer past [`MAX_STEPS_PER_ROUND`]
+/// and keeps injected output from appearing under the `用户` speaker label.
+fn is_injected_only_user_step(step: &Step) -> bool {
+    step.source == StepSource::User
+        && !super::summarize::is_user_turn(step)
+        && step.tool_calls.as_deref().is_none_or(<[_]>::is_empty)
+        && step
+            .observation
+            .as_ref()
+            .is_none_or(|obs| obs.results.is_empty())
+}
+
+/// Steps eligible for transcript rendering and head/tail windowing.
+///
+/// Falls back to every step when the slice contains only injected user steps so
+/// a pathological single-step round still produces a non-empty transcript.
+fn renderable_steps(steps: &[Step]) -> Vec<&Step> {
+    let filtered: Vec<&Step> = steps
+        .iter()
+        .filter(|step| !is_injected_only_user_step(step))
+        .collect();
+    if filtered.is_empty() {
+        steps.iter().collect()
+    } else {
+        filtered
+    }
+}
+
+/// The same head/tail selection drives rendering and citation validation.
+fn visible_steps(steps: &[Step]) -> Vec<&Step> {
+    let eligible = renderable_steps(steps);
+    if eligible.len() <= MAX_STEPS_PER_ROUND {
+        return eligible;
+    }
+    let half = MAX_STEPS_PER_ROUND / 2;
+    eligible
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &step)| (i < half || i >= eligible.len() - half).then_some(step))
+        .collect()
 }
 
 /// Renders the round, keeping both ends when it is long.
@@ -152,7 +214,12 @@ fn render_window(steps: &[Step]) -> Vec<String> {
             StepSource::Agent => "Agent",
             _ => "系统",
         };
-        let mut line = format!("step{} {}: {}", step.step_id, who, excerpt(&step.message));
+        let text = if step.source == StepSource::User {
+            user_visible_text(step)
+        } else {
+            Cow::Borrowed(step.message.as_str())
+        };
+        let mut line = format!("step{} {}: {}", step.step_id, who, excerpt(&text));
         let tools: Vec<&str> = step
             .tool_calls
             .iter()
@@ -165,17 +232,35 @@ fn render_window(steps: &[Step]) -> Vec<String> {
         line
     };
 
-    if steps.len() <= MAX_STEPS_PER_ROUND {
-        return steps.iter().map(render).collect();
+    let eligible = renderable_steps(steps);
+    if eligible.len() <= MAX_STEPS_PER_ROUND {
+        return eligible.into_iter().map(render).collect();
     }
     let half = MAX_STEPS_PER_ROUND / 2;
-    let mut out: Vec<String> = steps[..half].iter().map(render).collect();
+    let mut visible = visible_steps(steps).into_iter();
+    let mut out: Vec<String> = visible.by_ref().take(half).map(render).collect();
     out.push(format!(
         "…（省略 {} 步）",
-        steps.len() - MAX_STEPS_PER_ROUND
+        eligible.len() - MAX_STEPS_PER_ROUND
     ));
-    out.extend(steps[steps.len() - half..].iter().map(render));
+    out.extend(visible.map(render));
     out
+}
+
+/// Strips IDE/CLI-injected context tags from a user step when user-authored
+/// text remains, so a long `<system-reminder>` prefix cannot crowd out the
+/// user's request before [`excerpt`] truncates to [`EXCERPT_CHARS`].
+/// Injected-only user steps keep their raw text rather than rendering blank.
+fn user_visible_text(step: &Step) -> Cow<'_, str> {
+    if !step.message_is_content_parts && !step.message.contains('<') {
+        return Cow::Borrowed(step.message.as_str());
+    }
+    let cleaned = super::summarize::user_authored_text_of(step);
+    if cleaned.is_empty() {
+        Cow::Borrowed(step.message.as_str())
+    } else {
+        Cow::Owned(cleaned)
+    }
 }
 
 /// Trims a message to [`EXCERPT_CHARS`], counting characters rather than bytes so
@@ -236,24 +321,21 @@ pub fn interpret(response: &JudgeResponse) -> Result<JudgeVerdict, JudgeError> {
     }
 }
 
-/// Applies the citation rule against the steps actually present in the round.
+/// Applies the citation rule against evidence actually included in the prompt.
 ///
 /// [`interpret`] can only tell whether the model cited anything, not whether
-/// the id exists: a `bad` citing a step outside the judged round (a previous
-/// round's step, `0`, or an invented number) is as unsupported as one citing
-/// nothing. Letting it through would display a fabricated citation as the
-/// evidence behind an accusation. Kept separate from [`judge_last_round`] so
-/// the check is exercisable without a model call.
-fn interpret_in_round(
+/// the id was shown: a `bad` citing an omitted transcript step without a
+/// rendered deterministic fact is unsupported, even when that step exists
+/// in the round. Previous-round and invented ids are also rejected. Kept
+/// separate from [`judge_last_round`] so the check needs no model call.
+fn interpret_visible(
     response: &JudgeResponse,
-    doc: &AtifTrajectory,
-    round: std::ops::Range<usize>,
+    present: &HashSet<usize>,
 ) -> Result<JudgeVerdict, JudgeError> {
     let verdict = interpret(response)?;
     if verdict.label != TrajectoryLabel::Bad {
         return Ok(verdict);
     }
-    let present: Vec<usize> = doc.steps[round].iter().map(|step| step.step_id).collect();
     if verdict
         .cited_steps
         .iter()
@@ -264,7 +346,7 @@ fn interpret_in_round(
     Ok(JudgeVerdict {
         label: TrajectoryLabel::Unknown,
         reason: format!(
-            "模型判为 bad 但引用的步骤不在本轮记录中，按证据不足处理：{}",
+            "模型判为 bad 但引用的步骤不在本轮提供的证据中，按证据不足处理：{}",
             response.reason
         ),
         cited_steps: Vec::new(),
@@ -286,27 +368,23 @@ pub async fn judge_last_round(
     doc: &AtifTrajectory,
 ) -> Result<JudgeVerdict, JudgeError> {
     let round = last_round(doc).ok_or(JudgeError::NothingToJudge)?;
+    let (messages, visible) = prompt_with_evidence(doc, round);
     let response: JudgeResponse = client
-        .chat_json_parsed(build_messages(doc, round.clone()))
+        .chat_json_parsed(messages)
         .await
-        .map_err(|error| JudgeError::Call(error.to_string()))?;
-    interpret_in_round(&response, doc, round)
+        .map_err(|error| JudgeError::Call(format!("{error:#}")))?;
+    interpret_visible(&response, &visible)
 }
 
-/// Range of the final round.
+/// Range of the final round, using the same user-turn boundary rule as
+/// [`super::summarize::round_ranges`].
 ///
-/// Falls back to the whole trajectory when no user step exists at all, which is
-/// the shape real Qoder transcripts take: they record only the tool loop.
+/// Ignores empty and system-injected user steps (such as trailing
+/// `<command-message>clear</command-message>` or mid-round
+/// `<system-reminder>` blocks), and falls back to the whole trajectory when no
+/// genuine user turn exists at all (the shape real Qoder transcripts take).
 fn last_round(doc: &AtifTrajectory) -> Option<std::ops::Range<usize>> {
-    if doc.steps.is_empty() {
-        return None;
-    }
-    let start = doc
-        .steps
-        .iter()
-        .rposition(|step| step.source == StepSource::User)
-        .unwrap_or(0);
-    Some(start..doc.steps.len())
+    super::summarize::round_ranges(doc).into_iter().last()
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use asc_cli::{
         render_skill_sec, warn_multi_turn_incomplete,
     },
 };
+use asc_daemon_protocol::{DaemonResponse, RequestId, error_code};
 
 fn main() -> ExitCode {
     let cli = match Cli::parse_from(std::env::args_os()) {
@@ -45,6 +46,14 @@ fn main() -> ExitCode {
             };
         }
     };
+    // Assessment owns its lifecycle and must start before telemetry threads.
+    if let Plan::SkillScore(command) = cli.plan() {
+        return exec_score(command);
+    }
+    run_observed(&cli)
+}
+
+fn run_observed(cli: &Cli) -> ExitCode {
     let runtime = match asc_observability::init_runtime("agent-sec-cli") {
         Ok(runtime) => runtime,
         Err(reason) => {
@@ -70,7 +79,7 @@ fn main() -> ExitCode {
         span.in_scope(|| {
             let _context = asc_observability::request_context().attach();
             asc_observability::report_propagation_issues();
-            let result = run(&cli);
+            let result = run(cli);
             let success = matches!(result, Ok(0));
             if success {
                 asc_observability::mark_success();
@@ -106,6 +115,16 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+        Err(RunError::Intent(error)) => {
+            eprintln!("agent-sec-cli: {error}");
+            ExitCode::from(error.exit_code())
+        }
+        Err(RunError::Sandbox(
+            error @ asc_cli::sandbox::SandboxError::ShellDenialReceipt { .. },
+        )) => {
+            eprintln!("agent-sec-cli: {error}");
+            ExitCode::from(74) // EX_IOERR in the prepare-shell contract.
+        }
         Err(error) => {
             eprintln!("agent-sec-cli: {error}");
             ExitCode::FAILURE
@@ -113,9 +132,17 @@ fn main() -> ExitCode {
     }
 }
 
+fn exec_score(command: &asc_cli::SkillScoreCommand) -> ExitCode {
+    ExitCode::from(command.execute())
+}
+
 fn run(cli: &Cli) -> Result<u8, RunError> {
     let socket = match cli.plan() {
-        Plan::Sandbox(command) => return command.run().map_err(RunError::Sandbox),
+        #[cfg(target_os = "linux")]
+        Plan::Landlock(command) => return Ok(command.run()?),
+        Plan::Sandbox(command) => {
+            return Ok(command.run(cli.socket(), cli.timeout())?);
+        }
         // The capability view describes the environment this process inherited,
         // so it must resolve it here rather than through a daemon.
         Plan::Local(command) => {
@@ -127,18 +154,16 @@ fn run(cli: &Cli) -> Result<u8, RunError> {
                 )
                 .map_err(RunError::Output);
         }
-        Plan::ObservabilitySchema => {
-            use std::io::Write;
-            let schema = asc_observability::observability_record_json_schema();
-            let text = serde_json::to_string_pretty(&schema)
-                .map_err(|error| RunError::Output(io::Error::other(error)))?;
-            writeln!(io::stdout().lock(), "{text}").map_err(RunError::Output)?;
-            return Ok(0);
-        }
+        // The baseline is embedded in this binary, so printing it needs neither
+        // a daemon nor any host state.
+        Plan::PolicyDefault(command) => return render_policy_default(command),
+        Plan::ObservabilitySchema => return render_observability_schema(),
         Plan::Daemon { socket } => socket,
+        // main handles assessment before entering this observed command path.
+        Plan::SkillScore(_) => unreachable!("assessment exec is handled before runtime startup"),
     };
-    if let Some(result) = cli.run_observability_query(socket) {
-        return result.map_err(RunError::Output);
+    if let Some(result) = run_owned_transport(cli, socket) {
+        return result;
     }
     // Scan-prompt resolves its own request batch (one per input line or
     // conversation payload) and prints diagnostics around them, so it owns
@@ -164,8 +189,8 @@ fn run(cli: &Cli) -> Result<u8, RunError> {
             )
             .map_err(RunError::Output);
         }
-        // An empty batch means the caller passed a blank --text: nothing to
-        // scan, success, matching the V1 silent exit.
+        // Every input source rejects an empty selection, so the batch always
+        // holds at least one request and each response prints a verdict.
         let mut exit_code = 0;
         for request in &run.requests {
             let response = asc_daemon_client::call(socket, request, cli.timeout())
@@ -197,17 +222,19 @@ fn run(cli: &Cli) -> Result<u8, RunError> {
             )
             .map_err(RunError::Events);
     }
-    let request = cli.request().map_err(RunError::Input)?;
+    let request = match cli.request() {
+        Err(InputError::CedarSchema(error)) => return render_schema_error(&error),
+        result => result?,
+    };
     let response =
         asc_daemon_client::call(socket, &request, cli.timeout()).map_err(RunError::Client)?;
-    if let Some(format) = cli.pii_format() {
+    let result = if let Some(format) = cli.pii_format() {
         render_pii_scan(
             &response,
             format,
             &mut io::stdout().lock(),
             &mut io::stderr(),
         )
-        .map_err(RunError::Output)
     } else if cli.is_skill_sec() {
         render_skill_sec(
             &response,
@@ -215,23 +242,64 @@ fn run(cli: &Cli) -> Result<u8, RunError> {
             &mut io::stderr(),
             |output| cli.after_success(&request, output),
         )
-        .map_err(RunError::Output)
     } else if cli.is_observability_record() {
         asc_cli::output::render_observability_record(&response, &mut io::stderr())
-            .map_err(RunError::Output)
     } else if cli.is_scan_code() {
         render_scan_code(&response, &mut io::stdout().lock(), &mut io::stderr())
-            .map_err(RunError::Output)
     } else {
         render_policy(&response, &mut io::stdout().lock(), &mut io::stderr())
-            .map_err(RunError::Output)
+    };
+    result.map_err(RunError::Output)
+}
+
+/// Commands that page, review or exec around their own daemon calls.
+fn run_owned_transport(cli: &Cli, socket: &std::path::Path) -> Option<Result<u8, RunError>> {
+    if let Some(result) = cli.run_intent(socket) {
+        return Some(result.map_err(RunError::Intent));
     }
+    let result = cli
+        .run_observability_query(socket)
+        .or_else(|| cli.run_gateway(socket, &mut io::stdout().lock(), &mut io::stderr()))
+        .or_else(|| {
+            cli.run_inject_credential(socket, &mut io::stdout().lock(), &mut io::stderr())
+        })?;
+    Some(result.map_err(RunError::Output))
+}
+
+/// Prints the default policy embedded in this binary, which needs neither a
+/// daemon nor any host state.
+fn render_policy_default(command: &asc_cli::DefaultPolicy) -> Result<u8, RunError> {
+    command
+        .render(&mut io::stdout().lock())
+        .map_err(RunError::Output)?;
+    Ok(0)
+}
+
+fn render_schema_error(error: &asc_policy_cedar::CedarError) -> Result<u8, RunError> {
+    // The CLI rejected this input before the daemon could assign a request ID.
+    let id = RequestId::new(format!("cli-{}", uuid::Uuid::new_v4()))
+        .expect("CLI request IDs have a non-empty prefix");
+    let response = DaemonResponse::error(id, error_code::INVALID_ARGUMENT, &error.to_string());
+    render_policy(&response, &mut io::stdout().lock(), &mut io::stderr()).map_err(RunError::Output)
+}
+
+/// Prints the observability record schema from this binary.
+fn render_observability_schema() -> Result<u8, RunError> {
+    use std::io::Write;
+
+    let schema = asc_observability::observability_record_json_schema();
+    let text = serde_json::to_string_pretty(&schema)
+        .map_err(|error| RunError::Output(io::Error::other(error)))?;
+    writeln!(io::stdout().lock(), "{text}").map_err(RunError::Output)?;
+    Ok(0)
 }
 
 #[derive(Debug, thiserror::Error)]
 enum RunError {
     #[error(transparent)]
     Sandbox(#[from] asc_cli::sandbox::SandboxError),
+    #[error(transparent)]
+    Intent(#[from] asc_cli::IntentFailure),
     #[error(transparent)]
     Input(#[from] InputError),
     #[error(transparent)]

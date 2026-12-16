@@ -204,17 +204,17 @@ fn parse_new(args: &[String]) -> Result<ExtensionCommand, String> {
     let mut path = None;
     let mut template = "minimal".to_string();
     let mut index = 1;
+    let mut options = true;
     while index < args.len() {
         match args[index].as_str() {
-            "--template" => {
+            "--" if options => options = false,
+            "--template" if options => {
                 index += 1;
                 template = required(args, index, "new <path> [--template <name>]")?;
             }
-            "--" => {
-                index += 1;
-                path = Some(required(args, index, "new <path> [--template <name>]")?);
+            option if options && option.starts_with('-') => {
+                return Err(format!("unknown option: {option}"))
             }
-            option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
             value if path.is_none() => path = Some(value.to_string()),
             value => return Err(format!("unexpected argument: {value}")),
         }
@@ -230,17 +230,17 @@ fn parse_install(args: &[String]) -> Result<ExtensionCommand, String> {
     let mut source = None;
     let mut git_ref = None;
     let mut index = 1;
+    let mut options = true;
     while index < args.len() {
         match args[index].as_str() {
-            "--ref" => {
+            "--" if options => options = false,
+            "--ref" if options => {
                 index += 1;
                 git_ref = Some(required(args, index, "install <source> [--ref <ref>]")?);
             }
-            "--" => {
-                index += 1;
-                source = Some(required(args, index, "install <source> [--ref <ref>]")?);
+            option if options && option.starts_with('-') => {
+                return Err(format!("unknown option: {option}"))
             }
-            option if option.starts_with('-') => return Err(format!("unknown option: {option}")),
             value if source.is_none() => source = Some(value.to_string()),
             value => return Err(format!("unexpected argument: {value}")),
         }
@@ -291,16 +291,19 @@ fn usage(syntax: &str) -> String {
 fn tokenize(input: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut token = String::new();
+    let mut in_token = false;
     let mut quote = None;
     let mut escaped = false;
     for ch in input.chars() {
         if escaped {
             token.push(ch);
+            in_token = true;
             escaped = false;
             continue;
         }
         if ch == '\\' && quote != Some('\'') {
             escaped = true;
+            in_token = true;
             continue;
         }
         if let Some(active) = quote {
@@ -312,13 +315,20 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
             continue;
         }
         match ch {
-            '\'' | '"' => quote = Some(ch),
+            '\'' | '"' => {
+                quote = Some(ch);
+                in_token = true;
+            }
             value if value.is_whitespace() => {
-                if !token.is_empty() {
+                if in_token {
                     tokens.push(std::mem::take(&mut token));
+                    in_token = false;
                 }
             }
-            value => token.push(value),
+            value => {
+                token.push(value);
+                in_token = true;
+            }
         }
     }
     if escaped {
@@ -327,7 +337,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
     if quote.is_some() {
         return Err("unterminated quote in extensions command".to_string());
     }
-    if !token.is_empty() {
+    if in_token {
         tokens.push(token);
     }
     Ok(tokens)
@@ -416,5 +426,43 @@ mod tests {
         );
         assert!(parse("settings set example.ops region value extra").is_err());
         assert!(parse("settings list example.ops --scope project").is_err());
+    }
+
+    #[test]
+    fn preserves_empty_quoted_tokens_and_double_dash_option_terminator() {
+        assert_eq!(
+            parse("settings set example.ops label \"\"").unwrap(),
+            ExtensionCommand::SettingsSet {
+                name: "example.ops".to_string(),
+                key: "label".to_string(),
+                value: String::new(),
+                scope: "user".to_string(),
+            }
+        );
+        assert_eq!(
+            parse("settings set example.ops '' value").unwrap(),
+            ExtensionCommand::SettingsSet {
+                name: "example.ops".to_string(),
+                key: String::new(),
+                value: "value".to_string(),
+                scope: "user".to_string(),
+            }
+        );
+        assert_eq!(
+            parse("new first -- second").unwrap_err(),
+            "unexpected argument: second"
+        );
+        assert_eq!(
+            parse("new -- -a --template foo").unwrap_err(),
+            "unexpected argument: --template"
+        );
+        assert_eq!(
+            parse("install first -- second").unwrap_err(),
+            "unexpected argument: second"
+        );
+        assert_eq!(
+            parse("install -- -a --ref main").unwrap_err(),
+            "unexpected argument: --ref"
+        );
     }
 }

@@ -148,9 +148,9 @@ swe-runner
 
 | Alias | HuggingFace dataset |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
 You can also pass a custom HuggingFace dataset path:
@@ -218,6 +218,10 @@ already have result files. Use `--redo` to force a rerun:
 swe-runner run --agent cosh --subset lite --redo
 ```
 
+When a rerun fails to produce a prediction, its previous entry is removed from
+`run/preds.json` so evaluation reflects the latest saved attempt. Predictions
+for other instances are retained.
+
 ### Docker Registry
 
 Use `--docker-pull-registry` to pull SWE-bench images from a custom registry.
@@ -234,7 +238,13 @@ swe-runner run \
 ### Prompt Resource Directories
 
 `--use-skill` and `--per-case-prompt` are mutually exclusive. Both options load
-resources from user-provided directories.
+their resources from user-specified directories.
+
+Run settings expand home prefixes such as `~/` in `output.output_dir`,
+`agent.skills_dir`, and `agent.prompts_dir`. The `run` command also accepts
+quoted home paths for `--output`, `--skills-dir`, and `--prompts-dir`; profiles,
+logs, results, and guidance use the same expanded paths. Relative paths retain
+their working-directory meaning, and tilde characters inside names stay literal.
 
 #### Skill
 
@@ -302,8 +312,9 @@ When enabled, runner:
 
 - Enables `plugins.entries.tokenless.enabled` in each OpenClaw per-case profile.
 - Exposes the host tokenless OpenClaw extension to that profile.
-- Finds and copies `rtk` and `tokenless` binaries into the instance workspace
-  under `.runner/tokenless/bin/`.
+- Finds and copies the `tokenless` binary into the instance workspace under
+  `.runner/tokenless/bin/`. RTK runs as `tokenless rtk`, so no `rtk` binary is
+  needed.
 - Prepends `/workspace/.runner/tokenless/bin` to `PATH` inside the sandbox.
 - Writes tokenless evidence into run results so the configuration and runtime
   hook state can be inspected.
@@ -321,8 +332,8 @@ injected files are written; source permissions are preserved when copied.
 | `--subset, -s` | `lite` | Dataset alias or HuggingFace dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; run artifacts go under `run/` |
-| `--timeout` | `1200` | Agent timeout per instance, in seconds |
-| `--step-limit` | `0` | Max steps; `0` means unlimited. Currently maps to a cosh CLI turn limit |
+| `--timeout` | `1200` | Positive agent timeout per instance, in seconds |
+| `--step-limit` | `0` | Nonnegative max steps; `0` means unlimited. Currently maps to a cosh CLI turn limit |
 | `--slice` | none | Instance slice, for example `0:10`, `10:`, `:5` |
 | `--filter` | none | Regex filter for instance IDs |
 | `--instance-id, -i` | none | Instance ID, or comma-separated instance IDs |
@@ -335,11 +346,18 @@ injected files are written; source permissions are preserved when copied.
 | `--prompts-dir` | none | Per-instance prompt resource root directory |
 | `--tokenless` | `false` | Enable tokenless/rtk injection; currently supported by `openclaw` |
 | `--redo` | `false` | Rerun instances that already have result files |
+| `--retry-failed` | `false` | Retry unsuccessful saved runs and run new instances; keep saved successes |
 | `--verbose, -v` | `false` | Write DEBUG logs |
 
 Selected batches must have unique `instance_id` values. Duplicate IDs are
 reported before agent preparation because cases share workspace and output
 paths by ID. This also applies to custom datasets and direct `run_batch` calls.
+
+By default, resume skips every instance with a readable result file.
+`--retry-failed` skips only results with `success: true`, so preparation failures,
+agent failures, and missing success values are retried. A successful run means
+the agent completed and produced a patch; it does not mean the evaluator accepted
+that patch. `--retry-failed` and `--redo` are mutually exclusive.
 
 ## Agent Adapters
 
@@ -392,6 +410,9 @@ the instance profile and then adds the required sandbox config.
 `evaluate` wraps the official SWE-bench evaluation flow. It reads `preds.json`
 and evaluates only instances with non-empty `model_patch` values.
 
+When `--subset` points to a local dataset, a relative path is resolved from
+the directory where you invoke the command, including when `--output` is elsewhere.
+
 Default evaluation:
 
 ```bash
@@ -408,8 +429,14 @@ swe-runner evaluate \
   --workers 4
 ```
 
-`evaluate --subset` accepts only the built-in aliases: `lite`, `verified`,
-`full`, and `multilingual`.
+`evaluate --subset` accepts the built-in aliases `lite`, `verified`, `full`,
+and `multilingual`, a custom Hugging Face dataset ID, or a local dataset path.
+For a Hub dataset, pass the same `--subset` value to `run` and `evaluate`,
+for example `--subset your-org/your-swe-dataset`.
+
+Blank and null `model_patch` values are skipped.
+If no usable patch remains, `evaluate` reports an input error before calling
+the SWE-bench harness.
 
 To build evaluation images locally:
 
@@ -422,7 +449,7 @@ swe-runner evaluate --namespace none
 | Option | Default | Description |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | Predictions file |
-| `--subset, -s` | `lite` | Evaluation dataset: `lite`, `verified`, `full`, or `multilingual` |
+| `--subset, -s` | `lite` | Built-in alias, custom dataset ID, or dataset path |
 | `--split` | `test` | Dataset split |
 | `--output, -o` | `./output` | Output root; evaluation artifacts go under `evaluate/` |
 | `--workers, -w` | `4` | SWE-bench evaluation workers |
@@ -436,10 +463,17 @@ swe-runner evaluate --namespace none
 
 `analyze-traces` reads trace JSON files and exports per-trace details,
 per-case summaries, and detailed metric CSVs. It can also use `run_metadata.json`
-and OpenClaw profiles to collect traces from session JSONL files.
+and OpenClaw profiles to collect traces from session JSONL files. Collection
+checks each selected profile. A profile with only a SQLite transcript raises an
+error pointing to the SQLite reader, even when other profiles contain JSONL.
 
-Concurrent recorders targeting the same instance reserve distinct `traceN.json` files;
-an existing trace is never overwritten when another writer chooses the same number.
+Concurrent recorders publish each completed session under a distinct `traceN.json` name.
+Analysis can run during recording and reads only numbered traces whose contents have
+been written and closed. On filesystems without hard links, run the same version of
+the recorder across concurrent writers so they share the same reservation protocol.
+
+Approximate tool-output token metrics use `cl100k_base` and count literal
+tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
 Analyze existing traces:
 
@@ -471,7 +505,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | Trace JSON root directory |
 | `--output, -o` | `./output` | Output root |
-| `--trim-ratio` | `0.1` | Tail trim ratio, in `[0, 0.5)` |
+| `--trim-ratio` | `0.1` | Tail trim ratio in `[0, 0.5)`. Both normal and dry runs reject invalid values before writing logs or collecting traces. |
 | `--openclaw-profiles-dir` | inferred from `--run-metadata` | OpenClaw local profiles directory |
 | `--start` | none | Trace collection window start, ISO-8601 or epoch |
 | `--end` | `now` | Trace collection window end |
@@ -490,7 +524,7 @@ output/
 │   ├── results/
 │   │   └── <instance_id>.json
 │   ├── input-manifests/
-│   │   └── <instance_id>/input_manifest.json
+│   │   └── instance-<prefix>--<id-sha256>/input_manifest.json
 │   ├── openclaw-profiles/
 │   │   └── <instance_id>/
 │   ├── openclaw-errors/
@@ -500,6 +534,8 @@ output/
 ├── evaluate/
 │   ├── swe-runner.evaluate.log
 │   ├── <model>.<run_id>.json
+│   ├── prediction-inputs/<sha256>.json
+│   ├── predictions.normalized.json
 │   └── logs/run_evaluation/<run_id>/<model>/<instance_id>/
 └── analyze-traces/
     ├── swe-runner.analyze-traces.log
@@ -520,10 +556,19 @@ Important files:
 | `run/results/*.json` | Per-instance run summaries, written for successes and failures |
 | `run/run_metadata.json` | Run timing, agent, worker, instance, and metadata mapping information |
 | `run/input-manifests/*/input_manifest.json` | Per-instance input snapshot with dataset row, settings, prompt hash, resource records, and runner info |
+
+Manifest directories include a bounded readable prefix and the full SHA-256 of
+the raw instance ID. Different IDs remain distinct even when their display names
+normalize to the same component or differ only by case; the payload retains the
+exact ID. Use the recorded `input_manifest_path` / `manifest_path` to locate files.
+New writes use this convention; older recorded paths remain valid and no legacy
+directories are removed automatically.
 | `run/openclaw-profiles/` | OpenClaw local per-instance profiles and session artifacts |
 | `run/openclaw-errors/*.log` | stdout/stderr for non-zero OpenClaw local exits |
 | `run/openclaw-tokenless-evidence/*.json` | Configuration and runtime evidence for `--tokenless` runs |
-| `evaluate/*.json` | SWE-bench evaluation summary report |
+| `evaluate/<model>.<run_id>.json` | SWE-bench evaluation summary report |
+| `evaluate/prediction-inputs/<sha256>.json` | Exact normalized predictions passed to the harness. The evaluation log records the path and run ID. |
+| `evaluate/predictions.normalized.json` | Latest published normalized predictions, for compatibility |
 | `analyze-traces/trace_details/*.csv` | Per-trace basic metrics |
 | `analyze-traces/trace_summary.csv` | Per-instance summary metrics |
 | `analyze-traces/trace_metrics/trace_metrics.csv` | Detailed trace, tool-call, and token metrics |

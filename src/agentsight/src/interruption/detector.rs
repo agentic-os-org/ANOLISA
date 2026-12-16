@@ -30,10 +30,15 @@ use crate::genai::semantic::{LLMCall, MessagePart, ToolUse};
 /// explain further: the turn ended for a reason the enum has no specific value
 /// for, or in an unsupported language. `finish_reason_unspecified` is the
 /// enum's placeholder, reported when a gateway omits the reason altogether.
-/// None of them says the stream was cut, so none of them is truncation. Stops
-/// that carry a meaning the rule set has a better home for stay out of this
-/// list: a token cap is rule 9, a safety stop is rule 6, a malformed tool call
-/// is rule 6.5.
+/// `image_other` is the image-generation counterpart of `other`: the picture
+/// was abandoned for a reason the enum does not name, so it says nothing about
+/// the transport either. `no_image` is the stop of a request that asked for a
+/// picture and got none back — the answer was withheld, but the response
+/// arrived whole, so it is a terminal stop and not a cut stream. None of them
+/// says the stream was cut, so none of them is truncation. Stops that carry a
+/// meaning the rule set has a better home for stay out of this list: a token
+/// cap is rule 9, a safety stop is rule 6, a malformed, unexpected or
+/// over-eager tool call is rule 6.5.
 fn is_normal_finish(reason: Option<&str>) -> bool {
     /// The stop reasons a completed turn may report. Compared ASCII
     /// case-insensitively: the casing is the provider's, not the protocol's,
@@ -51,6 +56,8 @@ fn is_normal_finish(reason: Option<&str>) -> bool {
         "other",
         "language",
         "finish_reason_unspecified",
+        "image_other",
+        "no_image",
     ];
     reason.is_some_and(|reason| {
         NORMAL
@@ -170,8 +177,8 @@ fn structured_error_value_text(value: &serde_json::Value) -> Option<String> {
                 kind == "error" || kind.ends_with(".failed") || kind.ends_with(".error")
             });
 
-            if let Some(error) = map.get("error") {
-                return summarize_error_value(error);
+            if let Some(error) = map.get("error").and_then(summarize_error_value) {
+                return Some(error);
             }
 
             let response_error = map
@@ -203,11 +210,18 @@ fn summarize_error_value(value: &serde_json::Value) -> Option<String> {
             }
         }
         serde_json::Value::Object(map) => {
-            let text = ["type", "code", "message"]
+            let text = ["type", "code", "status", "message"]
                 .iter()
-                .filter_map(|key| map.get(*key).and_then(|value| value.as_str()))
-                .filter(|text| !text.trim().is_empty())
-                .map(str::trim)
+                .filter_map(|key| match map.get(*key) {
+                    Some(serde_json::Value::String(s)) => {
+                        let trimmed = s.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    }
+                    Some(serde_json::Value::Number(n)) if *key == "code" || *key == "status" => {
+                        Some(n.to_string())
+                    }
+                    _ => None,
+                })
                 .collect::<Vec<_>>()
                 .join(" ");
             if text.is_empty() { None } else { Some(text) }
@@ -255,8 +269,12 @@ fn text_has_tool_error_signal(text: &str) -> bool {
         || lower.contains("command not found")
         || lower.contains("eacces")
         || lower.contains("eperm")
-        || lower.contains("\"status\": \"error\"")
-        || lower.contains("\"status\":") && lower.contains("\"error\"")
+        || lower.match_indices("\"status\"").any(|(index, field)| {
+            lower[index + field.len()..]
+                .trim_ascii_start()
+                .strip_prefix(':')
+                .is_some_and(|value| value.trim_ascii_start().starts_with("\"error\""))
+        })
 }
 
 /// Whether the text opens with a JVM or SQL exception class name.
@@ -396,43 +414,39 @@ fn tool_response_failure_text(value: &serde_json::Value) -> Option<String> {
                 .and_then(|value| value.as_str())
                 .is_some_and(|status| status.eq_ignore_ascii_case("error"));
 
+            // Precedence matches `agentsight_atif::declared_tool_failure` and
+            // `grader::evidence::declared_failure`: `is_error` / `isError`
+            // first, then `success`, with `status == "error"` overriding either
+            // polarity towards failure.
+            let declared_error = if let Some(is_error) = map
+                .get("is_error")
+                .or_else(|| map.get("isError"))
+                .and_then(|value| value.as_bool())
+            {
+                Some(is_error || status_is_error)
+            } else if let Some(success) = map.get("success").and_then(|value| value.as_bool()) {
+                Some(!success || status_is_error)
+            } else {
+                status_is_error.then_some(true)
+            };
+
             // An explicit success flag settles the question. The content of a
             // successful result is free-form output that may legitimately
             // mention an exit code, a traceback or a missing path, so it must
             // not be read as a failure. Only an error status can contradict
             // the flag.
-            let explicit_success = map
-                .get("is_error")
-                .or_else(|| map.get("isError"))
-                .and_then(|value| value.as_bool())
-                .is_some_and(|is_error| !is_error)
-                || map
-                    .get("success")
-                    .and_then(|value| value.as_bool())
-                    .is_some_and(|success| success);
-            if explicit_success {
-                return if status_is_error {
-                    Some(value.to_string())
-                } else {
-                    None
-                };
+            if declared_error == Some(false) {
+                return None;
             }
 
-            let explicit_error = map
-                .get("is_error")
-                .or_else(|| map.get("isError"))
-                .and_then(|value| value.as_bool())
-                .unwrap_or(false)
-                || map
-                    .get("success")
-                    .and_then(|value| value.as_bool())
-                    .is_some_and(|success| !success)
-                || status_is_error;
+            let explicit_error = declared_error == Some(true);
 
-            let nested_error = ["error", "message", "content", "response", "details"]
-                .iter()
-                .filter_map(|key| map.get(*key))
-                .find_map(tool_response_failure_text);
+            let nested_error = [
+                "error", "message", "content", "output", "response", "details",
+            ]
+            .iter()
+            .filter_map(|key| map.get(*key))
+            .find_map(tool_response_failure_text);
 
             if let Some(error) = nested_error {
                 return Some(error);
@@ -453,17 +467,23 @@ fn traced_tool_failure(call: &LLMCall) -> Option<(&'static str, Option<String>, 
     // call answers. Earlier results stay in the replayed history, and scanning
     // them blamed every later call for a failure that was already handled
     // (unified stamps each call's interruption_type from this event).
-    let request_parts = call
+    // Slice the trailing run in forward chronological order so multi-message
+    // parallel tool batches (OpenAI `role: "tool"` and Responses
+    // `function_call_output`) report the first failing tool in the turn rather
+    // than the last.
+    let trailing_start = call
         .request
         .messages
         .iter()
-        .rev()
-        .take_while(|message| {
-            message
+        .rposition(|message| {
+            !message
                 .parts
                 .iter()
                 .any(|part| matches!(part, MessagePart::ToolCallResponse { .. }))
         })
+        .map_or(0, |idx| idx + 1);
+    let request_parts = call.request.messages[trailing_start..]
+        .iter()
         .flat_map(|message| message.parts.iter());
     let response_parts = call
         .response
@@ -538,7 +558,9 @@ impl InterruptionDetector {
     ///   1. AuthError       — 401/403
     ///   2. RateLimit       — 429
     ///   3. NetworkTimeout  — 408/504
-    ///   4. ServiceUnavailable — 502/503
+    ///   4. ServiceUnavailable — 502/503 / overloaded, or a provider
+    ///                        server-pressure finish reason (DeepSeek's
+    ///                        `insufficient_system_resource`)
     ///   5. ContextOverflow — keywords in error body
     ///   5.5. ResourceExhaustion — quota/billing keywords
     ///   6. SafetyFilter    — finish_reason is a provider safety stop
@@ -711,17 +733,28 @@ impl InterruptionDetector {
         }
 
         // ── 4. ServiceUnavailable (502/503 / overloaded) ──────────────────────
+        // DeepSeek reports the same server pressure as a terminal finish
+        // reason (`insufficient_system_resource`, its documented value for a
+        // server short of system resources) on an otherwise clean 200
+        // response rather than as an error body — the same shape Gemini uses
+        // for `MALFORMED_FUNCTION_CALL` — so the reason is read here,
+        // case-insensitively like the other finish-reason arms. Without this
+        // arm a streamed stop fell to rule 8 and was reported as a transport
+        // cut, and a non-streamed one produced no event at all.
         if status_code == 502
             || status_code == 503
             || combined_error.contains("overloaded")
             || combined_error.contains("service_unavailable")
             || combined_error.contains("server is overloaded")
             || combined_error.contains("model is overloaded")
+            || finish_reason
+                .is_some_and(|reason| reason.eq_ignore_ascii_case("insufficient_system_resource"))
         {
             let detail = serde_json::json!({
                 "model": call.model,
                 "status_code": status_code,
                 "error": effective_error,
+                "finish_reason": finish_reason,
             });
             events.push(InterruptionEvent::new(
                 InterruptionType::ServiceUnavailable,
@@ -838,6 +871,7 @@ impl InterruptionDetector {
                     "unexpected_tool_call",
                     "missing_thought_signature",
                     "malformed_response",
+                    "too_many_tool_calls",
                 ]
                 .iter()
                 .any(|known| reason.eq_ignore_ascii_case(known))
@@ -918,7 +952,14 @@ impl InterruptionDetector {
 
         // ── 9. Token limit (output capped by max_tokens) ──────────────────────
         if is_token_limit_finish(finish_reason) {
-            if let Some(max_tokens) = call.request.max_tokens {
+            // A cap of 0 is "no cap" — a lenient gateway accepts
+            // `max_tokens: 0` and the request parser stores it verbatim —
+            // not a limit the output can be measured against: dividing by it
+            // makes the ratio +inf, which passed the threshold
+            // unconditionally and fabricated a TokenLimit whose detail
+            // serialised the ratio as JSON `null`. The same "zero disables"
+            // reading the runtime limits config uses.
+            if let Some(max_tokens) = call.request.max_tokens.filter(|&cap| cap > 0) {
                 if let Some(usage) = &call.token_usage {
                     let ratio = usage.output_tokens as f64 / max_tokens as f64;
                     if ratio >= self.config.token_limit_ratio {
@@ -949,7 +990,11 @@ impl InterruptionDetector {
         // 通过 input_tokens >> max_tokens 启发式判定（input > max_tokens * 4）
         if finish_reason.is_some_and(|reason| reason.eq_ignore_ascii_case("length")) {
             if let Some(usage) = &call.token_usage {
-                if let Some(max_tokens) = call.request.max_tokens {
+                // Same guard as rule 9: a zero cap means "no cap", and with
+                // no cap `input > max_tokens * 4` held for any input at all,
+                // fabricating a ContextOverflow for every `length` finish a
+                // lenient gateway answered with `max_tokens: 0`.
+                if let Some(max_tokens) = call.request.max_tokens.filter(|&cap| cap > 0) {
                     // If input tokens are much larger than the output cap, this
                     // is almost certainly a context-length issue, not output truncation.
                     // Widen before multiplying: a large (but legal) max_tokens
@@ -1357,6 +1402,75 @@ mod tests {
         );
     }
 
+    /// A request with `max_tokens: 0` — which a lenient gateway accepts and
+    /// the request parser stores verbatim (`openai_parse` copies the value
+    /// through `as_u64`) — means "no cap", not a cap of zero. Rule 9 divided
+    /// by it anyway: a `length` finish produced ratio `+inf`, which passed the
+    /// 0.95 threshold unconditionally and fabricated a TokenLimit whose
+    /// detail serialised the ratio as JSON `null`; rule 10's
+    /// `input > max_tokens * 4` then held for any input at all and fabricated
+    /// a ContextOverflow on top, blaming the context window for a call the
+    /// gateway simply did not cap. Zero gates both rules, the same
+    /// "zero disables" reading the runtime limits config already uses.
+    #[test]
+    fn a_zero_max_tokens_cap_limits_nothing() {
+        let detector = InterruptionDetector::default();
+        let mut call = make_base_call();
+        call.request.max_tokens = Some(0);
+        call.token_usage = Some(TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![MessagePart::Text {
+                content: "partial".to_string(),
+            }],
+            name: None,
+            finish_reason: Some("length".to_string()),
+        }];
+        let events = detector.detect(&call);
+        assert!(
+            events
+                .iter()
+                .all(|e| e.interruption_type != InterruptionType::TokenLimit),
+            "a zero cap is no cap, so no output-ratio limit can be claimed, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.interruption_type != InterruptionType::ContextOverflow),
+            "a zero cap is no cap, so no input overflow can be claimed, got {events:?}"
+        );
+
+        // The same rules still fire under a real cap: an output ratio past
+        // the threshold and an input beyond four times the cap.
+        call.request.max_tokens = Some(100);
+        call.token_usage = Some(TokenUsage {
+            input_tokens: 500,
+            output_tokens: 96, // 96/100 = 0.96 >= 0.95
+            total_tokens: 596,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+        let events = detector.detect(&call);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.interruption_type == InterruptionType::TokenLimit),
+            "a positive cap still reports the output limit, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.interruption_type == InterruptionType::ContextOverflow),
+            "a positive cap still reports the input overflow heuristic, got {events:?}"
+        );
+    }
+
     /// Gemini turns a generation away with a safety-class `finishReason`
     /// instead of a `content_filter` spelling: `SAFETY` (prompt or answer
     /// blocked by a safety policy) and its siblings `RECITATION`, `BLOCKLIST`,
@@ -1479,6 +1593,7 @@ mod tests {
             "UNEXPECTED_TOOL_CALL",
             "MISSING_THOUGHT_SIGNATURE",
             "MALFORMED_RESPONSE",
+            "TOO_MANY_TOOL_CALLS",
         ] {
             let mut call = make_base_call();
             call.metadata
@@ -1506,6 +1621,61 @@ mod tests {
         }
     }
 
+    /// DeepSeek ends an otherwise successful 200 SSE stream with the finish
+    /// reason `insufficient_system_resource` — its documented value for a
+    /// server under pressure (insufficient system resources). The reason
+    /// matched no list: not a normal finish, not a token limit, not a safety
+    /// stop, so rule 8 answered `sse_truncated` (high) and blamed the
+    /// transport for a stop the provider had chosen deliberately, while the
+    /// same reason on a non-streamed response produced no event at all.
+    /// Server pressure is what rule 4 already owns for the `overloaded`
+    /// wordings, so the finish reason is read there, keyed case-insensitively
+    /// like the other finish-reason arms.
+    #[test]
+    fn test_deepseek_resource_stop_is_service_pressure() {
+        let detector = InterruptionDetector::default();
+        let mut call = make_base_call();
+        call.metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        call.duration_ns = 2_000_000_000;
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![],
+            name: None,
+            finish_reason: Some("insufficient_system_resource".to_string()),
+        }];
+        let events = detector.detect(&call);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.interruption_type == InterruptionType::ServiceUnavailable),
+            "a server-pressure stop is service unavailability, got {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|e| e.interruption_type != InterruptionType::SseTruncated),
+            "the provider ended the stream deliberately; it was not cut, got {events:?}"
+        );
+
+        // The same stop on a non-streamed response must not be dropped: the
+        // pressure is a property of the finish reason, not of the transport.
+        let mut call = make_base_call();
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![],
+            name: None,
+            finish_reason: Some("insufficient_system_resource".to_string()),
+        }];
+        let events = detector.detect(&call);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.interruption_type == InterruptionType::ServiceUnavailable),
+            "a non-SSE response reports the same pressure stop, got {events:?}"
+        );
+    }
+
     /// Gemini's `OTHER` and `LANGUAGE` are generation stops of their own: the
     /// provider finished the turn and declined to say more (`OTHER`), or the
     /// requested language is unsupported (`LANGUAGE`). Neither is a token cap
@@ -1519,6 +1689,36 @@ mod tests {
     #[test]
     fn test_gemini_unspecific_stop_is_not_truncation() {
         for reason in ["OTHER", "LANGUAGE", "FINISH_REASON_UNSPECIFIED"] {
+            let detector = InterruptionDetector::default();
+            let mut call = make_base_call();
+            call.metadata
+                .insert("is_sse".to_string(), "true".to_string());
+            call.duration_ns = 2_000_000_000;
+            call.response.messages = vec![OutputMessage {
+                role: "assistant".to_string(),
+                parts: vec![],
+                name: None,
+                finish_reason: Some(reason.to_string()),
+            }];
+            let events = detector.detect(&call);
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.interruption_type != InterruptionType::SseTruncated),
+                "{reason} is a terminal stop, not a cut stream, got {events:?}"
+            );
+        }
+    }
+
+    /// Gemini's enum also names two image-generation stops that are neither a
+    /// safety decision nor a transport cut. `IMAGE_OTHER` is the image
+    /// counterpart of the already-whitelisted `OTHER`, and `NO_IMAGE` says the
+    /// request asked for a picture and got none back on a response that
+    /// arrived whole. Both were in none of the lists, so they fell through to
+    /// rule 8 and were reported as a truncated stream (High).
+    #[test]
+    fn test_gemini_image_terminal_stops_are_not_truncation() {
+        for reason in ["IMAGE_OTHER", "NO_IMAGE"] {
             let detector = InterruptionDetector::default();
             let mut call = make_base_call();
             call.metadata
@@ -2101,6 +2301,58 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].interruption_type, InterruptionType::LlmError);
+    }
+
+    #[test]
+    fn test_detects_sse_error_with_numeric_code_status_and_null_top_level_error() {
+        let detector = InterruptionDetector::default();
+
+        // Gemini-style error object with numeric HTTP/gRPC code + status string and no `message`.
+        let mut gemini_call = make_base_call();
+        gemini_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        gemini_call.duration_ns = 100_000_000;
+        gemini_call.response.raw_body = Some(
+            "data: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}\n\n".to_string(),
+        );
+        let gemini_events = detector.detect(&gemini_call);
+        assert_eq!(gemini_events.len(), 1);
+        assert_eq!(
+            gemini_events[0].interruption_type,
+            InterruptionType::ResourceExhaustion
+        );
+
+        // Numeric code alone still surfaces as an LLM error rather than disappearing.
+        let mut numeric_call = make_base_call();
+        numeric_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        numeric_call.duration_ns = 100_000_000;
+        numeric_call.response.raw_body = Some("data: {\"error\":{\"code\":503}}\n\n".to_string());
+        let numeric_events = detector.detect(&numeric_call);
+        assert_eq!(numeric_events.len(), 1);
+        assert_eq!(
+            numeric_events[0].interruption_type,
+            InterruptionType::LlmError
+        );
+
+        // Null top-level `"error": null` must not short-circuit nested `response.error`.
+        let mut null_err_call = make_base_call();
+        null_err_call
+            .metadata
+            .insert("is_sse".to_string(), "true".to_string());
+        null_err_call.duration_ns = 100_000_000;
+        null_err_call.response.raw_body = Some(
+            "data: {\"type\":\"response.failed\",\"error\":null,\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Rate limit exceeded\"}}}\n\n"
+                .to_string(),
+        );
+        let null_err_events = detector.detect(&null_err_call);
+        assert_eq!(null_err_events.len(), 1);
+        assert_eq!(
+            null_err_events[0].interruption_type,
+            InterruptionType::RateLimit
+        );
     }
 
     #[test]
@@ -3500,6 +3752,197 @@ mod tests {
         assert!(
             detector.detect(&normal).is_empty(),
             "a normal last choice must not inherit the first choice's safety stop"
+        );
+    }
+
+    #[test]
+    fn test_trailing_multi_message_tool_failures_preserve_turn_order() {
+        // OpenAI Chat Completions (`role: "tool"`) and the Responses API
+        // (`function_call_output`) emit parallel tool results in a single turn
+        // as consecutive `InputMessage` items rather than packing them into one
+        // message's `parts`. Scanning the trailing run in reverse order blamed
+        // the last tool message (`call_b`, generic ToolFailure) first and hid
+        // the earlier permission failure (`call_a`, UnauthorizedAction).
+        let detector = InterruptionDetector::default();
+        let mut call = make_base_call();
+        call.request.messages = vec![
+            InputMessage {
+                role: "user".to_string(),
+                parts: vec![MessagePart::Text {
+                    content: "update config and check temp file".to_string(),
+                }],
+                name: None,
+            },
+            InputMessage {
+                role: "assistant".to_string(),
+                parts: vec![
+                    MessagePart::ToolCall {
+                        id: Some("call_a".to_string()),
+                        name: "write".to_string(),
+                        arguments: None,
+                    },
+                    MessagePart::ToolCall {
+                        id: Some("call_b".to_string()),
+                        name: "read".to_string(),
+                        arguments: None,
+                    },
+                ],
+                name: None,
+            },
+            InputMessage {
+                role: "tool".to_string(),
+                parts: vec![MessagePart::ToolCallResponse {
+                    id: Some("call_a".to_string()),
+                    response: serde_json::json!({
+                        "is_error": true,
+                        "content": "Permission denied: cannot write to /etc/hosts"
+                    }),
+                }],
+                name: None,
+            },
+            InputMessage {
+                role: "tool".to_string(),
+                parts: vec![MessagePart::ToolCallResponse {
+                    id: Some("call_b".to_string()),
+                    response: serde_json::json!({
+                        "is_error": true,
+                        "content": "ENOENT: no such file or directory, open '/tmp/missing'"
+                    }),
+                }],
+                name: None,
+            },
+        ];
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![MessagePart::Text {
+                content: "handling failures".to_string(),
+            }],
+            name: None,
+            finish_reason: Some("stop".to_string()),
+        }];
+
+        let events = detector.detect(&call);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].interruption_type,
+            InterruptionType::UnauthorizedAction
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail.as_ref().unwrap()).unwrap();
+        assert_eq!(detail["tool_use_id"], "call_a");
+    }
+
+    #[test]
+    fn test_non_json_status_ok_with_null_error_is_not_a_tool_failure() {
+        // Multi-line tool output (such as a header line followed by a JSON
+        // health payload) is not a single standalone JSON document, so it
+        // reaches `text_has_tool_error_signal`. Matching any co-occurrence of
+        // `"status":` and `"error"` falsely flagged healthy payloads such as
+        // `{"status": "ok", "error": null}`.
+        let detector = InterruptionDetector::default();
+        let mut call = make_base_call();
+        call.request.messages = vec![InputMessage {
+            role: "tool".to_string(),
+            parts: vec![MessagePart::ToolCallResponse {
+                id: Some("call_health".to_string()),
+                response: serde_json::json!("GET /healthz\n{\"status\": \"ok\", \"error\": null}"),
+            }],
+            name: None,
+        }];
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![MessagePart::Text {
+                content: "service is healthy".to_string(),
+            }],
+            name: None,
+            finish_reason: Some("stop".to_string()),
+        }];
+
+        let events = detector.detect(&call);
+        assert!(
+            events.is_empty(),
+            "a non-error status in mixed tool output must not report ToolFailure: {events:?}"
+        );
+
+        // An error status in mixed tool output can use JSON whitespace.
+        for output in [
+            "GET /healthz\n{\"status\":\"error\",\"detail\":\"backend down\"}",
+            "GET /healthz\n{\"status\":  \"error\"}",
+            "GET /healthz\n{\"status\"\t:\n  \"error\"}",
+        ] {
+            call.request.messages[0].parts = vec![MessagePart::ToolCallResponse {
+                id: Some("call_health".to_string()),
+                response: serde_json::json!(output),
+            }];
+            let events = detector.detect(&call);
+            assert_eq!(events.len(), 1, "expected one event for {output:?}");
+            assert_eq!(events[0].interruption_type, InterruptionType::ToolFailure);
+        }
+    }
+
+    #[test]
+    fn test_tool_result_envelope_honors_is_error_precedence_and_output_key() {
+        // Aligns with `agentsight_atif::declared_tool_failure` and
+        // `grader::evidence::declared_failure`: `is_error` takes precedence
+        // over `success`, `status: "error"` overrides a false flag, and
+        // `"output"` is unwrapped alongside `"content"` / `"error"`.
+        let detector = InterruptionDetector::default();
+        let mut call = make_base_call();
+        call.request.messages = vec![InputMessage {
+            role: "tool".to_string(),
+            parts: vec![MessagePart::ToolCallResponse {
+                id: Some("call_contradict".to_string()),
+                response: serde_json::json!({
+                    "is_error": true,
+                    "success": true,
+                    "output": "Permission denied: cannot write to /etc/shadow"
+                }),
+            }],
+            name: None,
+        }];
+        call.response.messages = vec![OutputMessage {
+            role: "assistant".to_string(),
+            parts: vec![MessagePart::Text {
+                content: "denied".to_string(),
+            }],
+            name: None,
+            finish_reason: Some("stop".to_string()),
+        }];
+
+        let events = detector.detect(&call);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].interruption_type,
+            InterruptionType::UnauthorizedAction
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            detail["error"],
+            "Permission denied: cannot write to /etc/shadow"
+        );
+
+        // An `error` status overriding `is_error: false` must also unwrap the
+        // nested error text before falling back to the raw object string.
+        call.request.messages[0].parts = vec![MessagePart::ToolCallResponse {
+            id: Some("call_status_override".to_string()),
+            response: serde_json::json!({
+                "is_error": false,
+                "status": "error",
+                "output": "Permission denied: cannot write to /etc/shadow"
+            }),
+        }];
+        let events = detector.detect(&call);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].interruption_type,
+            InterruptionType::UnauthorizedAction
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(events[0].detail.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            detail["error"],
+            "Permission denied: cannot write to /etc/shadow"
         );
     }
 }

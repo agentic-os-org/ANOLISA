@@ -15,12 +15,13 @@ prepare-raw-python: build-all-v2 ## Stage the adapter-only bundled Python runtim
 		"$(abspath $(RAW_PYTHON_RUNTIME))" "$(abspath $(RAW_PYTHON_ARCHIVE))"
 
 .PHONY: stage-raw
-stage-raw: ## Stage the V2 raw payload under DESTDIR
+stage-raw: stage-gateway ## Stage the V2 raw payload under DESTDIR
 	@BUILD_DIR="$(abspath $(BUILD_DIR))" \
 		DESTDIR="$(DESTDIR)" \
 		RAW_CONTRACT="$(abspath $(RAW_CONTRACT))" \
 		TARGET_OS="$(TARGET_OS)" \
 		TARGET_ARCH="$(TARGET_ARCH)" \
+		RAW_PREVIEW_VERSION="$(RAW_PREVIEW_VERSION)" \
 		./packaging/raw/package.sh stage
 
 .PHONY: package-raw
@@ -31,6 +32,7 @@ package-raw: prepare-raw-python ## Build the deterministic V2 raw archive
 		TARGET_OS="$(TARGET_OS)" \
 		TARGET_ARCH="$(TARGET_ARCH)" \
 		SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" \
+		RAW_PREVIEW_VERSION="$(RAW_PREVIEW_VERSION)" \
 		./packaging/raw/package.sh package
 
 .PHONY: test-package-raw

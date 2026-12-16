@@ -8,7 +8,10 @@ import re
 import signal
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 if sys.version_info < (3, 9):
     raise SystemExit("AW CI control jobs require Python 3.9 or newer")
@@ -21,11 +24,9 @@ REPO = AW.parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
-def run(
-    command: list[str], cwd: Path, timeout: float = 600, capture: bool = False,
-    umask: int = -1,
-) -> str:
-    """Run a bounded command and reap its owned process group on interruption."""
+@contextmanager
+def running(command: list[str], cwd: Path, capture: bool = False, umask: int = -1):
+    """Reap each owned process group, including on timeout or cancellation."""
     permissions = f"umask={umask:04o} " if umask >= 0 else ""
     print("+ " + permissions + " ".join(command), flush=True)
     with subprocess.Popen(
@@ -37,7 +38,7 @@ def run(
         stdout=subprocess.PIPE if capture else None,
     ) as process:
         try:
-            output, _ = process.communicate(timeout=timeout)
+            yield process
         except BaseException:
             try:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -55,6 +56,14 @@ def run(
             except ProcessLookupError:
                 pass
             process.wait()
+
+
+def run(
+    command: list[str], cwd: Path, timeout: float = 600, capture: bool = False,
+    umask: int = -1,
+) -> str:
+    with running(command, cwd, capture, umask) as process:
+        output, _ = process.communicate(timeout=timeout)
         if process.returncode:
             raise subprocess.CalledProcessError(process.returncode, command)
         return output or ""
@@ -89,6 +98,19 @@ def output(**values: str) -> None:
             stream.write(lines)
 
 
+def ws_ckpt_input(path: str) -> bool:
+    """Select the Provider, its shared SDK, bundled Skill and verification inputs."""
+    return path.startswith((
+        "providers/ws-ckpt/", "src/aw/crates/aw-provider/",
+        "src/ws-ckpt/src/skills/ws-ckpt/", "distribution/packaging/aw/",
+        "src/aw/scripts/check", "src/aw/tests/test_ci_",
+    )) or path in {
+        "src/aw/Cargo.toml", "src/aw/Cargo.lock", "src/aw/rust-toolchain.toml",
+        "src/aw/Makefile", "distribution/Makefile", ".github/workflows/aw-ci.yml",
+        ".github/workflows/aw-integration.yml", ".github/workflows/aw-release.yml",
+    }
+
+
 def tokenless_input(path: str) -> bool:
     """Select real backend contracts only for their source and build inputs."""
     return path.startswith((
@@ -104,6 +126,7 @@ def tokenless_input(path: str) -> bool:
         "providers/tokenless/rust-toolchain.toml", "src/tokenless/rust-toolchain.toml",
         "src/tokenless/Cargo.toml", "src/tokenless/Cargo.lock",
         "src/tokenless/crates/tokenless-cli/Cargo.toml",
+        "src/tokenless/crates/tokenless-cli/build.rs",
         "src/tokenless/crates/tokenless-protocol/Cargo.toml",
         "src/tokenless/crates/tokenless-runtime/Cargo.toml",
         "src/tokenless/crates/tokenless-stats/Cargo.toml",
@@ -121,55 +144,104 @@ def tokenless_input(path: str) -> bool:
     }
 
 
-def scope(event_name: str, event: dict, actual: str, repo: Path = REPO,
-          *, compatibility: bool = False) -> bool:
-    """Select the complete AW gate for relevant event changes."""
-    comparisons = []
+# Only these CLI integration targets can be omitted. Mixed harnesses such as
+# launcher, service, sdk_protocol, pretool and posttool always run.
+# CLI target -> native directory, optional SDK package, other CLI consumers.
+# Pi and Qoder SDK configure each other. Pi also checks DeepSeek selectors.
+# Claude and QwenPaw share lifecycle coverage and supply bridge assets to
+# Qoder SDK and AgentScope respectively.
+ADAPTER_TESTS = {
+    "agentscope": ("agentscope", "python-adapters/agentscope", ()),
+    "claude_sdk": ("claude-sdk", "python-adapters/claude", ("qoder_sdk", "qwenpaw")),
+    "codex": ("codex", None, ()),
+    "deepseek": ("deepseek-harness", "typescript-adapters/deepseek-harness", ("pi",)),
+    "openclaw": ("openclaw", "typescript-adapters/openclaw", ()),
+    "pi": ("pi", "typescript-adapters/pi", ("qoder_sdk",)),
+    "qoder_sdk": ("qoder-sdk", "typescript-adapters/qoder", ("pi",)),
+    "qwenpaw": ("qwenpaw", "python-adapters/qwenpaw", ("agentscope", "claude_sdk")),
+}
+
+
+def adapter_tests(changed: set[str]) -> str:
+    """Narrow only a PR entirely owned by known Adapter test targets."""
+    selected = set()
+    for path in changed:
+        if re.fullmatch(r"docs/(developer|user)-guide/(en|zh)/aw/.+\.md", path):
+            continue
+        for name, (native, sdk, consumers) in ADAPTER_TESTS.items():
+            rust = f"src/aw/crates/aw-adapter/src/adapters/{name}"
+            test = f"src/aw/crates/aw-cli/tests/{name}"
+            fixture = name if name == "qoder_sdk" else native
+            if (path in (rust + ".rs", test + ".rs")
+                    or path.startswith((rust + "/", test + "/",
+                                        f"src/aw/crates/aw-adapter/native/{native}/",
+                                        f"src/aw/crates/aw-cli/tests/fixtures/{fixture}/"))
+                    or (sdk and path.startswith(f"src/aw/sdk/{sdk}/"))):
+                selected.add(name)
+                selected.update(consumers)
+                break
+        else:
+            return "all"
+    return ",".join(sorted(selected)) or "all"
+
+
+class Scope(NamedTuple):
+    selected: bool
+    tokenless: bool
+    adapters: str = "all"
+    ws_ckpt: bool = True
+
+
+def scope(event_name: str, event: dict, actual: str, repo: Path = REPO) -> Scope:
+    """Compute both gates and the CLI test selection from one complete diff."""
     if event_name == "pull_request":
         base = sha(event["pull_request"]["base"]["sha"])
         head = sha(event["pull_request"]["head"]["sha"])
         # Base-branch AW updates must not select an unrelated PR.
-        comparisons = [f"{base}...{head}"]
+        comparison = f"{base}...{head}"
     elif event_name == "push":
+        if event.get("ref", "").startswith("refs/tags/aw/v"):
+            return Scope(True, True)
         before, after = sha(event["before"]), sha(event["after"])
         if after != actual:
             raise ValueError("push after SHA does not match checkout")
         # Rewritten history may no longer contain the previous push head.
         if before == "0" * 40 or event.get("forced") is True:
-            return True
-        comparisons = [f"{before}..{after}"]
+            return Scope(True, True)
+        comparison = f"{before}..{after}"
     elif event_name == "merge_group":
         base = sha(event["merge_group"]["base_sha"])
         head = sha(event["merge_group"]["head_sha"])
         if head != actual:
             raise ValueError("merge group head SHA does not match checkout")
-        comparisons = [f"{base}..{head}"]
+        comparison = f"{base}..{head}"
     elif event_name == "workflow_dispatch":
-        return True
+        return Scope(True, True)
     else:
         raise ValueError(f"unsupported event: {event_name}")
-    changed = set()
-    for comparison in comparisons:
-        print(f"AW scope comparison: {comparison}", flush=True)
-        changed.update(
-            git("diff", "--name-only", "-z", "--no-renames", comparison, "--", repo=repo).split(
-                "\0"
-            )
-        )
-    return any(
-        tokenless_input(path) if compatibility else
-        (path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/"))
-         or tokenless_input(path) or path == "distribution/Makefile"
-         or path in {".github/workflows/aw-ci.yml", ".github/workflows/aw-integration.yml"})
+    print(f"AW scope comparison: {comparison}", flush=True)
+    changed = set(git("diff", "--name-only", "-z", "--no-renames", comparison, "--",
+                      repo=repo).split("\0"))
+    changed.discard("")
+    ws_ckpt = any(map(ws_ckpt_input, changed))
+    selected = any(
+        path.startswith(("src/aw/", "providers/", "distribution/packaging/aw/",
+                         "src/ws-ckpt/src/skills/ws-ckpt/"))
+        or path == "distribution/Makefile"
+        or path in {".github/workflows/aw-ci.yml", ".github/workflows/aw-integration.yml",
+                    ".github/workflows/aw-release.yml"}
         for path in changed
     )
+    return Scope(selected, any(map(tokenless_input, changed)),
+                 adapter_tests(changed) if event_name == "pull_request" else "all",
+                 ws_ckpt=event_name != "pull_request" or ws_ckpt)
 
 
-def check_inventory(metadata: dict) -> None:
+def check_inventory(metadata: dict) -> set[str]:
     """Build once, then validate the runnable matrix against real test executables."""
     from check_inventory import check_inventory as check_tests
 
-    check_tests(AW, metadata, run)
+    return check_tests(AW, metadata, run)
 
 
 def structure(metadata: dict, root: Path) -> None:
@@ -222,13 +294,66 @@ def package_permissions() -> None:
             run(command, AW, timeout=120, umask=mask)
 
 
-def check() -> None:
+def workspace_tests(targets: set[str], adapters: str) -> None:
+    """Partition compiled targets by Cargo name. Keep shared names in the common run."""
+    cargo = ["cargo", "test", "--workspace", "--locked", "--no-fail-fast"]
+    common = set()
+    private = set()
+    for target in targets:
+        package, kind, name = target.split("/")
+        if kind == "test":
+            if package == "aw-cli" and name in ADAPTER_TESTS:
+                private.add(name)
+            else:
+                common.add(name)
+        elif kind not in ("lib", "bin"):
+            # Preserve Cargo defaults for any new kind of test harness.
+            run(cargo, AW)
+            return
+
+    requested = set(adapters.split(","))
+    if requested <= private:
+        private = requested
+    # --test NAME matches every package in the workspace. Unknown plans run all.
+    selected = private - common
+    if not selected:
+        run(cargo, AW)
+        return
+
+    def tests(names: set[str]) -> list[str]:
+        return [arg for name in sorted(names) for arg in ("--test", name)]
+
+    # Both invocations reuse the inventory build and share the original deadline.
+    deadline = time.monotonic() + 600
+    with running([*cargo, "--lib", "--bins", *tests(common)], AW) as shared, \
+            running([*cargo, *tests(selected)], AW) as specific:
+        for process in (shared, specific):
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        for process in (shared, specific):
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, process.args)
+    # Explicit Cargo target flags omit doctests.
+    run([*cargo, "--doc"], AW, timeout=max(0, deadline - time.monotonic()))
+
+
+def check(*, daily: bool = False) -> None:
     """Run the existing contract checks and the gate's own behavior tests."""
     actual = candidate()
+    all_providers = [
+        REPO / "providers" / name for name in ("agent-sec-core", "tokenless", "ask", "ws-ckpt")
+    ]
+    daily_pr = daily and os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+    skip_ckpt = daily_pr and os.environ.get("AW_CHECK_WS_CKPT") == "false"
+    provider_roots = [p for p in all_providers if not skip_ckpt or p.name != "ws-ckpt"]
+    for root in [AW, *provider_roots]:
+        run(["cargo", "fmt", "--all", "--", "--check"], root)
     selftest()
     run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
+         "providers/model-policy/tests"], REPO, timeout=30)
+    run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
+         "providers/compress2file/tests"], REPO, timeout=30)
+    run([sys.executable, "-B", "-m", "unittest", "discover", "-s",
          "distribution/packaging/aw/tests"], REPO, timeout=120)
-    run(["cargo", "fmt", "--all", "--", "--check"], AW)
     from check_native import load
 
     load(AW)
@@ -239,24 +364,31 @@ def check() -> None:
             capture=True,
         )
     )
-    provider_roots = [REPO / "providers" / name for name in ("agent-sec-core", "tokenless")]
-    metadata["provider_workspaces"] = []
-    for root in provider_roots:
-        run(["cargo", "fmt", "--all", "--", "--check"], root)
-        metadata["provider_workspaces"].append(json.loads(run(
+    # Layout covers every workspace. Inventory compiles only the selected Providers.
+    providers = {}
+    for root in all_providers:
+        providers[root] = json.loads(run(
             ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
             root, capture=True,
-        )))
-    structure(metadata, AW)
+        ))
+    structure({**metadata, "provider_workspaces": list(providers.values())}, AW)
     for root in [AW, *provider_roots]:
         run(["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"], root)
-    check_inventory(metadata)
-    for root in [AW, *provider_roots]:
+    metadata["provider_workspaces"] = [providers[root] for root in provider_roots]
+    targets = check_inventory(metadata)
+    # Surface a Provider regression before starting the longer framework suite.
+    for root in provider_roots:
         run(["cargo", "test", "--workspace", "--locked", "--no-fail-fast"], root)
-    package_permissions()
+    adapters = "all"
+    if daily_pr:
+        adapters = os.environ.get("AW_ADAPTER_TESTS", "all")
+    workspace_tests(targets, adapters)
+    run(["make", "check-switch"], REPO / "providers/ask")
     run([sys.executable, "tests/check_canonical.py"], AW, timeout=30)
-    for root in [AW, *provider_roots]:
-        run(["cargo", "doc", "--workspace", "--no-deps", "--locked"], root)
+    if not daily:
+        package_permissions()
+        for root in [AW, *provider_roots]:
+            run(["cargo", "doc", "--workspace", "--no-deps", "--locked"], root)
     if candidate() != actual:
         raise ValueError("checkout changed during validation")
     output(tested_sha=actual)
@@ -269,7 +401,7 @@ def required(env: dict[str, str]) -> None:
         raise ValueError("scope failed or candidate SHA does not match the event")
     selected, checks = env.get("SELECTED"), env.get("CHECKS_RESULT")
     if selected == "false" and checks == "skipped":
-        print("AW gate not applicable: no AW paths changed")
+        print("AW workspace checks not selected")
     elif selected == "true" and checks == "success" and env.get("TESTED_SHA") == actual:
         print(f"AW gate passed for {actual}")
     else:
@@ -291,7 +423,7 @@ def interrupted(signum: int, _frame: object) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "command", nargs="?", default="check", choices=("scope", "check", "required")
+        "command", nargs="?", default="check", choices=("scope", "daily", "check", "required")
     )
     command = parser.parse_args().command
     signal.signal(signal.SIGTERM, interrupted)
@@ -300,13 +432,11 @@ def main() -> int:
             actual = candidate()
             selftest(scope_only=True)
             event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-            selected = scope(os.environ["GITHUB_EVENT_NAME"], event, actual)
-            tokenless = scope(os.environ["GITHUB_EVENT_NAME"], event, actual,
-                              compatibility=True)
-            output(selected=str(selected).lower(), tokenless=str(tokenless).lower(),
-                   candidate_sha=actual)
-        elif command == "check":
-            check()
+            plan = scope(os.environ["GITHUB_EVENT_NAME"], event, actual)
+            output(selected=str(plan.selected).lower(), tokenless=str(plan.tokenless).lower(),
+                   adapters=plan.adapters, ws_ckpt=str(plan.ws_ckpt).lower(), candidate_sha=actual)
+        elif command in ("check", "daily"):
+            check(daily=command == "daily")
         else:
             required(dict(os.environ))
     except subprocess.CalledProcessError as error:

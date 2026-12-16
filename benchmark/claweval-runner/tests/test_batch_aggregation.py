@@ -29,14 +29,16 @@ Task type coverage:
 
 import ast
 import importlib.util
+import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 
-def _aggregate_completed_trials(entries: list[dict[str, Any]]) -> dict[str, Any]:
+def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context=None) -> dict[str, Any]:
     # Execute only the aggregation section of the real run_batch, isolating the
     # setup steps that would start the gateway, Docker and an LLM.
     source = Path(__file__).parents[1] / "src" / "ce_runner" / "batch_runner.py"
@@ -56,6 +58,9 @@ def _aggregate_completed_trials(entries: list[dict[str, Any]]) -> dict[str, Any]
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pass_at_k"
     )
     context = {"math": math, "batch_results": entries}
+    if report_context is not None:
+        context.update(report_context)
+        end = next(i for i, node in enumerate(run.body) if assigns(node, "session_map_entries")) - 1
     module = ast.Module(body=[estimator, *run.body[begin : end + 1]], type_ignores=[])
     exec(compile(module, str(source), "exec"), context)
     return context
@@ -116,7 +121,7 @@ def test_interleaved_tasks_keep_trial_labels_in_the_real_report() -> None:
         ("#1", "0.20"),
         ("#2", "0.90"),
     ]
-    assert context["n_pass_at_1"] == 2
+    assert context["tasks_with_pass"] == 2
     assert context["n_pass_hat_1"] == 0
 
 
@@ -148,3 +153,37 @@ class TestPassAtK:
 
         # n=5, c=4, k=2 -> n-c=1 < k -> returns 1.0
         assert pass_at_k(5, 4, 2) == 1.0
+
+
+@pytest.mark.parametrize(
+    "trials, outcomes", [(1, [[True], [False]]), (2, [[True, False], [True, True]])]
+)
+def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, outcomes):
+    entries = []
+    for task, passes in enumerate(outcomes):
+        for trial, passed in enumerate(passes, 1):
+            entry = _completed_trial(str(task), trial)
+            entry["trial"].update(
+                passed=passed,
+                task_score=float(passed),
+                completion=1,
+                communication=1,
+                robustness=1,
+                safety=1,
+            )
+            entries.append(entry)
+    output = []
+    _aggregate_completed_trials(entries, report_context={
+        "trials": trials, "task_meta": {}, "_web_real_warned_tasks": set(), "chunk_size": 1,
+        "n_chunks": 1, "parallel": 1, "log": output.append, "os": os, "json": json,
+        "trace_dir": str(tmp_path),
+    })
+    tasks = json.loads((tmp_path / "batch_results.json").read_text())
+    summary = json.loads((tmp_path / "batch_summary.json").read_text())
+    expected = sum(task["pass_at_1"] for task in tasks) / len(tasks)
+    assert summary["mean_pass_at_1"] == expected
+    assert summary[f"pass_at_{trials}"] == sum(any(values) for values in outcomes)
+    if trials == 2:
+        assert "  pass@1: 75.0%" in output and "  pass@2: 2/2" in output
+    else:
+        assert output.count("  pass@1: 1/2") == 1

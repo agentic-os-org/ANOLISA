@@ -11,7 +11,20 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 FAKE_OPENCLAW="$TMPDIR_TEST/openclaw"
 ARGV_LOG="$TMPDIR_TEST/argv.log"
 STDERR_LOG="$TMPDIR_TEST/stderr.log"
+STDOUT_LOG="$TMPDIR_TEST/stdout.log"
+ACCESS_KEY="plugins.entries.ws-ckpt.hooks.allowConversationAccess"
+ACCESS_CALLS=(
+    "config get $ACCESS_KEY --json"
+    "config set --help"
+    "config set $ACCESS_KEY true --expect-current-absent"
+    "gateway status --json --no-probe"
+    "gateway restart"
+)
 WRITTEN_ALLOW="$TMPDIR_TEST/written-allow.json"
+WRITTEN_ACCESS="$TMPDIR_TEST/written-access.json"
+ENABLED_PLUGIN="$TMPDIR_TEST/enabled-plugin"
+RESTARTED_GATEWAY="$TMPDIR_TEST/restarted-gateway"
+RESTART_ATTEMPT="$TMPDIR_TEST/restart-attempt"
 STATE_DIR="$TMPDIR_TEST/state"
 DEFAULT_CONFIG="$STATE_DIR/openclaw.json"
 
@@ -46,10 +59,19 @@ if [ "$*" = "--version" ]; then
     exit 0
 fi
 
-if [ -n "${EXPECT_CONFIG_PATH:-}" ] && [ "$1" = "config" ] \
-    && [ "${OPENCLAW_CONFIG_PATH:-}" != "$EXPECT_CONFIG_PATH" ]; then
+if [ -n "${EXPECT_EXPLICIT_CONFIG_PATH:-}" ] && [ "$1" = "config" ] \
+    && [ "${OPENCLAW_CONFIG_PATH:-}" != "$EXPECT_EXPLICIT_CONFIG_PATH" ]; then
     echo "OPENCLAW_CONFIG_PATH was not preserved" >&2
     exit 9
+fi
+
+if [ "$1" = "gateway" ]; then
+    if [ "${OPENCLAW_STATE_DIR:-}" != "$EXPECT_STATE_DIR" ] ||
+        [ "${OPENCLAW_CONFIG_PATH:-}" != "$EXPECT_CONFIG_PATH" ] ||
+        [ "${OPENCLAW_HOME+x}" = "x" ]; then
+        echo "gateway did not receive the resolved state dir and config" >&2
+        exit 9
+    fi
 fi
 
 if [ "$*" = "plugins install --help" ]; then
@@ -97,6 +119,99 @@ if [ "$*" = "config get tools.alsoAllow --json" ]; then
             exit 1
             ;;
     esac
+    exit 0
+fi
+
+if [ "$*" = "plugins enable ws-ckpt" ]; then
+    [ "${ENABLE_EXIT:-0}" = "0" ] || exit "$ENABLE_EXIT"
+    touch "$ENABLED_PLUGIN"
+    exit 0
+fi
+
+if [ "$*" = "config get plugins.entries.ws-ckpt.hooks.allowConversationAccess --json" ]; then
+    case "${ACCESS_MODE:-persisted}" in
+        persisted)
+            if [ -f "$WRITTEN_ACCESS" ]; then
+                cat "$WRITTEN_ACCESS"
+            else
+                echo 'Config path is valid but unset'; exit 1
+            fi
+            ;;
+        absent) echo 'Config path is valid but unset'; exit 1 ;;
+        true|false) echo "$ACCESS_MODE" ;;
+        error) echo 'simulated permission read failure' >&2; exit 8 ;;
+    esac
+    exit 0
+fi
+
+if [ "$1 $2" = "config set" ] && [ "${3:-}" = "plugins.entries.ws-ckpt.hooks.allowConversationAccess" ]; then
+    if [ "${ACCESS_WRITE_EXIT:-0}" != "0" ]; then
+        echo 'simulated permission write failure' >&2
+        exit "$ACCESS_WRITE_EXIT"
+    fi
+    printf '%s\n' "$4" >"$WRITTEN_ACCESS"
+    if [ ! -e "$EXPECT_CONFIG_PATH" ]; then
+        printf '%s\n' '{}' >"$EXPECT_CONFIG_PATH"
+    fi
+    exit 0
+fi
+
+if [ "$*" = "gateway status --json --no-probe" ]; then
+    if [ -e "$RESTART_ATTEMPT" ] && [ -n "$AFTER_RESTART_STATUS_MODE" ]; then
+        export GATEWAY_STATUS_MODE="$AFTER_RESTART_STATUS_MODE"
+    fi
+    case "$GATEWAY_STATUS_MODE" in
+        failure) exit 8 ;;
+        malformed) echo 'not json'; exit 0 ;;
+    esac
+    node -e '
+const mode = process.env.GATEWAY_STATUS_MODE;
+const config = process.env.EXPECT_CONFIG_PATH;
+const env = {HOME: process.env.HOME, OPENCLAW_STATE_DIR: process.env.EXPECT_STATE_DIR};
+if (config !== env.OPENCLAW_STATE_DIR + "/openclaw.json") env.OPENCLAW_CONFIG_PATH = config;
+if (mode === "inherited-config") { delete env.OPENCLAW_STATE_DIR; delete env.OPENCLAW_CONFIG_PATH; }
+if (mode === "unknown-home") { delete env.HOME; delete env.OPENCLAW_STATE_DIR; delete env.OPENCLAW_CONFIG_PATH; }
+if (mode === "mismatch" || mode === "saved-config-mismatch") env.OPENCLAW_CONFIG_PATH = process.env.DEFAULT_CONFIG;
+const daemonPath = mode === "mismatch" ? process.env.DEFAULT_CONFIG : config;
+const service = {loaded: true, runtime: {status: "running"}, command: {environment: env}};
+const port = {status: "busy", listeners: [{pid: 1234}]};
+const summary = {cli: {path: config, valid: true}, daemon: {path: daemonPath, valid: true}};
+if (mode === "empty-env") service.command.environment = {};
+if (mode === "port-only-env") service.command.environment = {OPENCLAW_GATEWAY_PORT: "18789"};
+if (mode === "missing-command") delete service.command;
+if (mode === "diagnostic-only") service.targetRole = "diagnostic-only";
+if (mode === "missing-cli") delete summary.cli.path;
+if (mode === "missing-daemon") delete summary.daemon.path;
+if (mode === "relative-daemon") summary.daemon.path = "openclaw.json";
+if (mode === "invalid-config") summary.cli.valid = false;
+if (["uninstalled", "stopped"].includes(mode)) {
+    service.loaded = mode === "stopped";
+    service.runtime.status = mode === "stopped" ? "stopped" : "unknown";
+    delete service.command;
+    port.status = "free";
+    port.listeners = [];
+}
+if (["uninstalled-listener", "unknown-activity"].includes(mode)) {
+    service.loaded = false;
+    service.runtime.status = "unknown";
+    if (mode === "unknown-activity") { port.status = "unknown"; port.listeners = []; }
+}
+console.log(JSON.stringify({service, config: summary, port}));
+'
+    exit 0
+fi
+
+if [ "$*" = "gateway restart" ]; then
+    touch "$RESTART_ATTEMPT"
+    if [ "${RESTART_EXIT:-0}" != "0" ]; then
+        case "$RESTART_FAILURE_KIND" in
+            service-not-installed) echo 'Gateway service not loaded.' >&2 ;;
+            invalid-config) echo 'Gateway config invalid.' >&2 ;;
+            health-timeout) echo 'Gateway health check timed out.' >&2 ;;
+        esac
+        exit "$RESTART_EXIT"
+    fi
+    cp "$WRITTEN_ACCESS" "$RESTARTED_GATEWAY"
     exit 0
 fi
 
@@ -158,6 +273,7 @@ setup_config() {
     local mode="$1"
     local config_path="${2:-$DEFAULT_CONFIG}"
     CONFIG_MODE="$mode"
+    rm -f "$WRITTEN_ACCESS" "$ENABLED_PLUGIN" "$RESTARTED_GATEWAY" "$RESTART_ATTEMPT"
     rm -rf "$STATE_DIR"
     mkdir -p "$(dirname "$config_path")"
     case "$mode" in
@@ -200,6 +316,17 @@ run_case() {
         -u OPENCLAW_CONFIG_PATH
         ARGV_LOG="$ARGV_LOG"
         WRITTEN_ALLOW="$WRITTEN_ALLOW"
+        WRITTEN_ACCESS="$WRITTEN_ACCESS"
+        ENABLED_PLUGIN="$ENABLED_PLUGIN"
+        RESTARTED_GATEWAY="$RESTARTED_GATEWAY"
+        RESTART_ATTEMPT="$RESTART_ATTEMPT"
+        AFTER_RESTART_STATUS_MODE="${CASE_AFTER_RESTART_STATUS_MODE:-}"
+        RESTART_FAILURE_KIND="${CASE_RESTART_FAILURE_KIND:-health-timeout}"
+        EXPECT_STATE_DIR="$STATE_DIR"
+        EXPECT_CONFIG_PATH="${config_path:-$DEFAULT_CONFIG}"
+        EXPECT_EXPLICIT_CONFIG_PATH="$config_path"
+        DEFAULT_CONFIG="$DEFAULT_CONFIG"
+        GATEWAY_STATUS_MODE="${CASE_GATEWAY_STATUS_MODE:-match}"
         INSTALL_HELP_MODE="$install_help_mode"
         ALLOW_MODE="$allow_mode"
         ALLOW_JSON="$allow_json"
@@ -209,6 +336,10 @@ run_case() {
         VERSION_OUTPUT="$version_output"
         VERSION_EXIT="$version_exit"
         CONFIG_MODE="$CONFIG_MODE"
+        ACCESS_MODE="${CASE_ACCESS_MODE:-persisted}"
+        ACCESS_WRITE_EXIT="${CASE_ACCESS_WRITE_EXIT:-0}"
+        ENABLE_EXIT="${CASE_ENABLE_EXIT:-0}"
+        RESTART_EXIT="${CASE_RESTART_EXIT:-0}"
         HOME="$case_home"
         OPENCLAW_BIN="$FAKE_OPENCLAW"
         OPENCLAW_STATE_DIR="$STATE_DIR"
@@ -217,7 +348,7 @@ run_case() {
     if [ -n "$config_path" ]; then
         env_args+=(OPENCLAW_CONFIG_PATH="$config_path" EXPECT_CONFIG_PATH="$config_path")
     fi
-    if env "${env_args[@]}" "$INSTALL_SCRIPT" >/dev/null 2>"$STDERR_LOG"; then
+    if env "${env_args[@]}" "$INSTALL_SCRIPT" >"$STDOUT_LOG" 2>"$STDERR_LOG"; then
         actual_rc=0
     else
         actual_rc=$?
@@ -296,7 +427,8 @@ for mode in modern legacy near-miss failure; do
         "config set --help" \
         "config set tools.alsoAllow $ALL_TOOLS_JSON --expect-current-absent" \
         "$install_expected" \
-        "plugins enable ws-ckpt"
+        "plugins enable ws-ckpt" \
+        "${ACCESS_CALLS[@]}"
     assert_written "absent/$mode" "$ALL_TOOLS_JSON"
 done
 
@@ -310,7 +442,8 @@ assert_calls "legacy unset response" \
     "config set --help" \
     "config set tools.alsoAllow $ALL_TOOLS_JSON --expect-current-absent" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "legacy unset response" "$ALL_TOOLS_JSON"
 
 setup_config simple
@@ -323,7 +456,8 @@ assert_calls "merge tools.alsoAllow" \
     "config set --help" \
     "config set tools.alsoAllow $MERGED_PARTIAL_JSON --expect-current-json $PARTIAL_JSON" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "merge tools.alsoAllow" "$MERGED_PARTIAL_JSON"
 
 setup_config simple
@@ -337,7 +471,8 @@ assert_calls "merge existing tools.allow" \
     "config set --help" \
     "config set tools.allow $MERGED_PARTIAL_JSON --expect-current-json $PARTIAL_JSON" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "merge existing tools.allow" "$MERGED_PARTIAL_JSON"
 
 setup_config simple
@@ -351,7 +486,8 @@ assert_calls "prefer non-empty tools.alsoAllow" \
     "config set --help" \
     "config set tools.alsoAllow $MERGED_PARTIAL_JSON --expect-current-json $PARTIAL_JSON" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "prefer non-empty tools.alsoAllow" "$MERGED_PARTIAL_JSON"
 
 setup_config simple
@@ -365,7 +501,8 @@ assert_calls "preserve unrestricted empty tools.allow" \
     "config set --help" \
     "config set tools.alsoAllow $ALL_TOOLS_JSON --expect-current-absent" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "preserve unrestricted empty tools.allow" "$ALL_TOOLS_JSON"
 
 setup_config simple
@@ -378,7 +515,12 @@ assert_calls "legacy config set" \
     "config set --help" \
     "config set tools.alsoAllow $MERGED_PARTIAL_JSON --json" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "config get $ACCESS_KEY --json" \
+    "config set --help" \
+    "config set $ACCESS_KEY true --json" \
+    "gateway status --json --no-probe" \
+    "gateway restart"
 assert_written "legacy config set" "$MERGED_PARTIAL_JSON"
 
 setup_config simple
@@ -443,7 +585,8 @@ assert_calls "already complete" \
     "config get tools.allow --json" \
     "config get tools.alsoAllow --json" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 
 setup_config malformed
 CASE_TOOLS_ALLOW_MODE=error CASE_EXPECTED_RC=1 \
@@ -473,7 +616,8 @@ assert_calls "nested include-owned config" \
     "config set --help" \
     "config set tools.alsoAllow $MERGED_CUSTOM_JSON --expect-current-json [\"custom-tool\"]" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "nested include-owned config" "$MERGED_CUSTOM_JSON"
 
 setup_config root-include
@@ -517,7 +661,8 @@ assert_calls "custom config path" \
     "config set --help" \
     "config set tools.alsoAllow $MERGED_PARTIAL_JSON --expect-current-json $PARTIAL_JSON" \
     "plugins install $PLUGIN_SRC --force --accept-capabilities" \
-    "plugins enable ws-ckpt"
+    "plugins enable ws-ckpt" \
+    "${ACCESS_CALLS[@]}"
 assert_written "custom config path" "$MERGED_PARTIAL_JSON"
 
 setup_config include "$CUSTOM_CONFIG"
@@ -533,6 +678,171 @@ if [ -e "$WRITTEN_ALLOW" ]; then
     exit 1
 fi
 grep -Fq "$CUSTOM_CONFIG uses \$include" "$STDERR_LOG"
+
+# Keep the tool allowlist complete to isolate hook permission and restart behavior.
+assert_hook_calls() {
+    local desc="$1"; shift
+    assert_calls "$desc" \
+        "--version" \
+        "plugins install --help" \
+        "config get tools.allow --json" \
+        "config get tools.alsoAllow --json" \
+        "plugins install $PLUGIN_SRC --force --accept-capabilities" \
+        "plugins enable ws-ckpt" "$@"
+}
+
+for version in 2026.2.13 2026.4.10 2026.4.23 2026.4.24-beta.1; do
+    setup_config simple
+    CASE_VERSION_OUTPUT="$version" CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+    assert_calls "old version rejects installation before mutation" "--version"
+    grep -Fq "turn-end auto-checkpoints are unavailable on OpenClaw $version" "$STDERR_LOG"
+    grep -Fq "Upgrade to 2026.4.24 or later, then reinstall" "$STDERR_LOG"
+    if [ -e "$ENABLED_PLUGIN" ] || [ -e "$WRITTEN_ACCESS" ] || [ -e "$WRITTEN_ALLOW" ]; then
+        echo "FAIL: old version mutated the integration" >&2
+        exit 1
+    fi
+done
+
+setup_config simple
+CASE_VERSION_OUTPUT=2026.4.24 CASE_SUPPORTS_EXPECT=0 \
+    run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "schema release grants permission in JSON mode" \
+    "config get $ACCESS_KEY --json" "config set --help" \
+    "config set $ACCESS_KEY true --json" "gateway status --json --no-probe" "gateway restart"
+
+for permission in true false; do
+    setup_config simple
+    CASE_VERSION_OUTPUT=2026.12.4 CASE_ACCESS_MODE="$permission" \
+        run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "existing permission $permission is updated conditionally" \
+        "config get $ACCESS_KEY --json" "config set --help" \
+        "config set $ACCESS_KEY true --expect-current-json $permission" \
+        "gateway status --json --no-probe" "gateway restart"
+    grep -Fq "interrupts active Agent turns" "$STDOUT_LOG"
+    grep -Fq "install or update while idle" "$STDOUT_LOG"
+done
+
+setup_config simple
+CASE_ENABLE_EXIT=8 CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "enable failure stops before granting permission"
+grep -Fq "ERROR: could not enable ws-ckpt" "$STDERR_LOG"
+
+setup_config simple
+CASE_ACCESS_MODE=error CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "permission read failure stops before write and restart" \
+    "config get $ACCESS_KEY --json"
+grep -Fq "ERROR: could not read $ACCESS_KEY" "$STDERR_LOG"
+
+setup_config simple
+CASE_SUPPORTS_EXPECT=failure CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "permission write capability failure" \
+    "config get $ACCESS_KEY --json" "config set --help"
+grep -Fq "could not grant ws-ckpt conversation access" "$STDERR_LOG"
+
+setup_config simple
+CASE_ACCESS_WRITE_EXIT=8 CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "permission write failure stops before restart" \
+    "config get $ACCESS_KEY --json" "config set --help" \
+    "config set $ACCESS_KEY true --expect-current-absent"
+grep -Fq "ERROR: could not set $ACCESS_KEY=true" "$STDERR_LOG"
+grep -Fq "simulated permission write failure" "$STDERR_LOG"
+if grep -Fq "installed and enabled successfully" "$STDOUT_LOG"; then
+    echo "FAIL: permission write failure reported installation success" >&2
+    exit 1
+fi
+
+for status_mode in empty-env port-only-env missing-command unknown-home inherited-config diagnostic-only; do
+    setup_config simple
+    CASE_GATEWAY_STATUS_MODE="$status_mode" run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "matching status paths allow sparse unit environment ($status_mode)" "${ACCESS_CALLS[@]}"
+    [ "$(cat "$RESTARTED_GATEWAY")" = "true" ]
+done
+
+for status_mode in uninstalled stopped; do
+    setup_config simple
+    CASE_GATEWAY_STATUS_MODE="$status_mode" run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "inactive gateway ($status_mode) does not require restart" \
+        "config get $ACCESS_KEY --json" "config set --help" \
+        "config set $ACCESS_KEY true --expect-current-absent" "gateway status --json --no-probe"
+    [ -e "$ENABLED_PLUGIN" ] && [ "$(cat "$WRITTEN_ACCESS")" = "true" ]
+    [ ! -e "$RESTART_ATTEMPT" ]
+    grep -Fq "takes effect at the next start" "$STDOUT_LOG"
+    grep -Fq "offline --local auto-checkpoints are ready" "$STDOUT_LOG"
+    grep -Fq "installed and enabled successfully" "$STDOUT_LOG"
+    CASE_GATEWAY_STATUS_MODE="$status_mode" run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "reinstall without a running gateway ($status_mode) converges" \
+        "config get $ACCESS_KEY --json" "config set --help" \
+        "config set $ACCESS_KEY true --expect-current-json true" "gateway status --json --no-probe"
+done
+
+for status_mode in mismatch saved-config-mismatch failure malformed missing-cli missing-daemon relative-daemon invalid-config uninstalled-listener unknown-activity; do
+    setup_config simple
+    setup_config simple "$CUSTOM_CONFIG"
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' '{}' >"$DEFAULT_CONFIG"
+    CASE_CONFIG_PATH="$CUSTOM_CONFIG" CASE_GATEWAY_STATUS_MODE="$status_mode" CASE_EXPECTED_RC=1 \
+        run_case modern value "$ALL_TOOLS_JSON"
+    assert_hook_calls "unverified service ($status_mode) does not restart" \
+        "config get $ACCESS_KEY --json" "config set --help" \
+        "config set $ACCESS_KEY true --expect-current-absent" "gateway status --json --no-probe"
+    grep -Fq "Automatic restart was skipped" "$STDERR_LOG"
+    grep -Fq "restart the gateway instance that uses this config" "$STDERR_LOG"
+    if [ -e "$RESTARTED_GATEWAY" ] || grep -Fq "installed and enabled successfully" "$STDOUT_LOG"; then
+        echo "FAIL: unverified gateway was restarted or reported ready" >&2
+        exit 1
+    fi
+    case "$status_mode" in
+        mismatch) grep -Fq "config.daemon.path resolves to $DEFAULT_CONFIG, expected $CUSTOM_CONFIG" "$STDERR_LOG" ;;
+        saved-config-mismatch) grep -Fq "service.command.environment.OPENCLAW_CONFIG_PATH resolves to $DEFAULT_CONFIG" "$STDERR_LOG" ;;
+        missing-cli) grep -Fq "config.cli.path is missing" "$STDERR_LOG" ;;
+        missing-daemon) grep -Fq "config.daemon.path is missing" "$STDERR_LOG" ;;
+        relative-daemon) grep -Fq "config.daemon.path=openclaw.json is not absolute" "$STDERR_LOG" ;;
+        invalid-config) grep -Fq "config.cli.valid=false for $CUSTOM_CONFIG" "$STDERR_LOG" ;;
+        uninstalled-listener) grep -Fq "port.status=busy" "$STDERR_LOG" ;;
+        unknown-activity) grep -Fq "port.status=unknown" "$STDERR_LOG" ;;
+    esac
+done
+
+setup_config simple
+CASE_RESTART_EXIT=1 CASE_RESTART_FAILURE_KIND=service-not-installed CASE_AFTER_RESTART_STATUS_MODE=uninstalled \
+    run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "service removed during restart leaves offline installation ready" \
+    "${ACCESS_CALLS[@]}" "gateway status --json --no-probe"
+[ -e "$ENABLED_PLUGIN" ] && [ "$(cat "$WRITTEN_ACCESS")" = "true" ]
+[ -e "$RESTART_ATTEMPT" ] && [ ! -e "$RESTARTED_GATEWAY" ]
+grep -Fq "Gateway service not loaded" "$STDERR_LOG"
+grep -Fq "offline --local auto-checkpoints are ready" "$STDOUT_LOG"
+
+setup_config simple
+CASE_RESTART_EXIT=1 CASE_RESTART_FAILURE_KIND=invalid-config CASE_AFTER_RESTART_STATUS_MODE=invalid-config \
+    CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "invalid config after failed restart remains fatal" \
+    "${ACCESS_CALLS[@]}" "gateway status --json --no-probe"
+grep -Fq "Gateway config invalid" "$STDERR_LOG"
+grep -Fq "config.cli.valid=false" "$STDERR_LOG"
+
+setup_config simple
+CASE_RESTART_EXIT=8 CASE_EXPECTED_RC=1 run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "restart health failure reports saved permission" \
+    "${ACCESS_CALLS[@]}" "gateway status --json --no-probe"
+grep -Fq "conversation access was saved, but gateway restart failed" "$STDERR_LOG"
+if grep -Fq "installed and enabled successfully" "$STDOUT_LOG"; then
+    echo "FAIL: gateway restart failure reported installation success" >&2
+    exit 1
+fi
+[ -e "$ENABLED_PLUGIN" ] && [ "$(cat "$WRITTEN_ACCESS")" = "true" ]
+[ ! -e "$RESTARTED_GATEWAY" ]
+grep -Fq "rerun plugin installation when idle with the same state dir and config" "$STDERR_LOG"
+
+# Retry against the saved permission and enable state, without resetting fixtures.
+run_case modern value "$ALL_TOOLS_JSON"
+assert_hook_calls "retry after failed restart reuses saved permission and restarts" \
+    "config get $ACCESS_KEY --json" "config set --help" \
+    "config set $ACCESS_KEY true --expect-current-json true" \
+    "gateway status --json --no-probe" "gateway restart"
+[ -e "$ENABLED_PLUGIN" ] && [ "$(cat "$WRITTEN_ACCESS")" = "true" ]
+[ "$(cat "$RESTARTED_GATEWAY")" = "true" ]
+grep -Fq "installed and enabled successfully" "$STDOUT_LOG"
 
 DISCOVERY_TARGET="$TMPDIR_TEST/discovery-target"
 DISCOVERY_PROJECT="$TMPDIR_TEST/discovery-project"

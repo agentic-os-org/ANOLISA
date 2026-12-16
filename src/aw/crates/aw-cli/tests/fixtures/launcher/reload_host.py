@@ -16,7 +16,8 @@ if sys.argv[1:] == ["--version"]:
     print(os.environ.get("FAKE_RELOAD_VERSION", "1.1.73" if adapter == "qoder" else "QwenPaw, version 2.2.2.post1"))
     raise SystemExit(0)
 root = Path(os.environ["FAKE_ROOT"])
-deadline = time.monotonic() + 10
+# The callback-limit test submits durable observations before the first command.
+deadline = time.monotonic() + int(os.environ.get("FAKE_HOLD_TIMEOUT_SECONDS", "10"))
 
 
 def publish(path, text):
@@ -40,10 +41,13 @@ if adapter == "qoder":
     def qoder_event(name, call="call", scenario="allow"):
         payload = {"hook_event_name": name, "cwd": str(root), "session_id": "session",
                    "tool_use_id": call, "tool_name": "custom_tool", "tool_input": {"x": 1},
-                   "notification_type": "idle_prompt",
+                   "notification_type": "idle_prompt", "prompt": "fixture prompt",
+                   "request_set_id": call,
                    "scenario": scenario}
         if name == "PostToolUse":
             payload["tool_response"] = "native result"
+        if name == "PostToolUseFailure" and scenario != "malformed":
+            payload.update(error="native failure", is_interrupt=False)
         outputs = []
         for group in settings["hooks"].get(name, []):
             for hook in group["hooks"]:
@@ -79,7 +83,7 @@ else:
     for name, values in {
         "agentscope.message": {"TextBlock": Text, "ToolResultState": SimpleNamespace(DENIED="denied")},
         "agentscope.middleware": {"MiddlewareBase": object},
-        "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("ToolChunk", (), {})},
+        "agentscope.tool": {"ToolResponse": Response, "ToolChunk": type("ToolChunk", (Response,), {})},
     }.items():
         module = ModuleType(name)
         module.__dict__.update(values)
@@ -108,14 +112,18 @@ async def main():
         if command["action"] == "stop":
             return
         if adapter == "qoder":
-            started = qoder_event("UserPromptSubmit")
+            started = qoder_event("UserPromptSubmit", f"request-{index}")
             assert all(item["code"] == 0 for item in started), started
             (root / f"entered-{index}").write_text("model wait")
             if command.get("hold"):
                 await wait(root / f"continue-{index}")
             before = qoder_event("PreToolUse", f"call-{index}", command.get("scenario", "allow"))
             executed = not any(item["code"] == 2 for item in before)
-            after = qoder_event("PostToolUse", f"call-{index}") if executed else []
+            terminal = "PostToolUseFailure" if command.get("failure") else "PostToolUse"
+            after = qoder_event(terminal, f"call-{index}", command.get("failure", "allow")) if executed else []
+            if command.get("hold_after"):
+                (root / f"terminal-{index}").touch()
+                await wait(root / f"finish-{index}")
             qoder_event("Notification")
             result = {"executed": executed, "before": before, "after": after}
         else:

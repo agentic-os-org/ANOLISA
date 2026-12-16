@@ -16,7 +16,7 @@ Version:        @VERSION@
 Release:        %{anolis_release}%{?dist}
 Summary:        Agent Security V2 runtime and sandbox
 
-License:        Apache-2.0
+License:        Apache-2.0 AND MIT
 URL:            https://github.com/alibaba/anolisa
 Source0:        %{name}-%{version}.tar.gz
 %if ! %{with nightly_online}
@@ -28,6 +28,7 @@ Source1:        %{name}-%{version}-vendor.tar.gz
 BuildRequires:  cargo = 1.93.1
 BuildRequires:  rust = 1.93.1
 BuildRequires:  gcc
+BuildRequires:  python3 >= 3.11
 BuildRequires:  glibc-static
 BuildRequires:  make
 BuildRequires:  nodejs
@@ -44,20 +45,29 @@ Requires:       bubblewrap
 Requires(pre):  rpm coreutils grep systemd
 Requires(post): systemd
 Requires(posttrans): coreutils systemd
+Requires:       rpm coreutils grep
+Requires(postun): rpm coreutils grep systemd
+# Installing the runtime alone leaves the Cosh/OpenClaw hooks and skills
+# missing. Weak dependencies pull them in by default without making the
+# subpackages, which already require this package, a dependency cycle.
+Recommends:     agent-sec-plugins = %{version}-%{release}
+Recommends:     agent-sec-skills = %{version}-%{release}
 Provides:       agent-sec-cli = %{version}-%{release}
 # Replace legacy packages from before the split.
 Obsoletes:      agent-sec-cli < 1.1.2
 
 %description
 Native V2 CLI, daemon, health helper, sandbox, configuration and system service.
-Framework integrations and skills are supplied separately by agent-sec-plugins
-and agent-sec-skills. ANOLISA discovery metadata belongs to the distribution.
+Includes opt-in secret gateway assets and a pinned mitmproxy installer;
+administrators provision mitmproxy separately and explicitly enable the gateway.
+Framework integrations and skills are supplied by agent-sec-plugins and
+agent-sec-skills, which this package recommends at the same version.
+ANOLISA discovery metadata belongs to the distribution.
 
-%pre
-# A virtual Provides does not preserve the old package's final-erase scriptlets.
-# Capture before unpacking; restore in posttrans, after old preun/postun ran.
+# Expand these helpers into scriptlets: rollback also needs them after
+# the runtime package (and any files it owned) has been removed.
+%define asc_capture_service() %{expand:
 set -eu
-state_dir=/run/agent-sec-core-rpm
 unit=agent-sec-core.service
 if [ -L "$state_dir" ] || { [ -e "$state_dir" ] && [ ! -d "$state_dir" ]; }; then
     echo "ERROR: unsafe AgentSec RPM migration directory: $state_dir" >&2
@@ -68,12 +78,7 @@ if [ -d "$state_dir" ]; then
     chmod 0700 "$state_dir"
     rm -f "$state_dir/state" "$state_dir/state.tmp"
 fi
-# Check the actual NAME, never --whatprovides (which would match the new core).
-installed_names=$(rpm -qa --qf '%%{NAME}\n') || {
-    echo 'ERROR: cannot inspect installed RPM identities; refusing to guess' >&2
-    exit 1
-}
-if ! printf '%s\n' "$installed_names" | grep -Fxq agent-sec-cli; then
+if [ "$capture" -eq 0 ]; then
     rmdir "$state_dir" 2>/dev/null || :
     exit 0
 fi
@@ -112,21 +117,11 @@ else
         mode=system
     fi
 fi
-printf '%s\n' "$mode" "$enabled" "$active" > "$state_dir/state.tmp"
+printf '%s\\n' "$mode" "$enabled" "$active" > "$state_dir/state.tmp"
 mv -f "$state_dir/state.tmp" "$state_dir/state"
+}
 
-%post
-# Transfers, including offline ones, must not be mistaken for fresh installs.
-if [ ! -f /run/agent-sec-core-rpm/state ] && [ -d /run/systemd/system ]; then
-    %systemd_post agent-sec-core.service
-    if [ "$1" -eq 1 ]; then
-        /usr/bin/systemctl enable --now agent-sec-core.service >/dev/null 2>&1 || \
-            echo 'WARNING: AgentSec initial service activation failed' >&2
-    fi
-fi
-
-%posttrans
-state_dir=/run/agent-sec-core-rpm
+%define asc_restore_service() %{expand:
 unit=agent-sec-core.service
 if [ ! -e "$state_dir/state" ]; then
     exit 0
@@ -242,25 +237,109 @@ if [ "$restore_failed" -ne 0 ]; then
     echo 'WARNING: AgentSec service state restoration failed; check the unit manually' >&2
     exit 1
 fi
+}
+
+%pre
+# Check the actual NAME, never --whatprovides (which would match the new core).
+installed_names=$(rpm -qa --qf '%%{NAME}\n') || {
+    echo 'ERROR: cannot inspect installed RPM identities; refusing to guess' >&2
+    exit 1
+}
+capture=0
+if printf '%s\n' "$installed_names" | grep -Fxq agent-sec-cli; then
+    capture=1
+fi
+state_dir=/run/agent-sec-core-rpm
+%{asc_capture_service}
+
+%post
+# Transfers, including offline ones, must not be mistaken for fresh installs.
+if [ ! -f /run/agent-sec-core-rpm/state ] && [ -d /run/systemd/system ]; then
+    %systemd_post agent-sec-core.service
+    if [ "$1" -eq 1 ]; then
+        /usr/bin/systemctl enable --now agent-sec-core.service >/dev/null 2>&1 || \
+            echo 'WARNING: AgentSec initial service activation failed' >&2
+    fi
+fi
+
+%posttrans
+state_dir=/run/agent-sec-core-rpm
+%{asc_restore_service}
+
+# The old CLI treats a rollback as a first installation and enables the unit.
+# Capture before its scripts run, only when the installed runtime owns the unit.
+%triggerprein -- agent-sec-cli < 1.1.2
+[ -e %{_unitdir}/agent-sec-core.service ] || exit 0
+owner=$(rpm -qf %{_unitdir}/agent-sec-core.service --qf '%%{NAME}\n') || exit 1
+printf '%s\n' "$owner" | grep -Fxq agent-sec-core || exit 0
+state_dir=/run/agent-sec-core-rpm-rollback
+capture=1
+%{asc_capture_service}
 
 %preun
+if [ "$1" -eq 0 ] && [ -d /run/systemd/system ] && {
+    [ -e /run/agent-sec-gateway/active.json ] ||
+    /usr/bin/systemctl is-active --quiet agent-sec-gateway.service
+}; then
+    /usr/bin/agent-sec-cli gateway disable || {
+        echo "Cannot withdraw gateway routing; start agent-sec-core.service, run gateway disable and retry removal." >&2
+        exit 1
+    }
+fi
+%ifarch x86_64
+runtime=/usr/lib/agent-sec-core/skill-score
+if [ "$1" -eq 0 ] && { [ -e "$runtime/.lifecycle.lock" ] || [ -d "$runtime/requests" ] || [ -d "$runtime/environments" ] || [ -d "$runtime/recovery" ]; }; then
+    /usr/bin/python3 -B "$runtime/uninstall.py" || exit 1
+fi
+%endif
 %systemd_preun agent-sec-core.service
+%systemd_preun agent-sec-gateway.service
 
 %postun
 %systemd_postun_with_restart agent-sec-core.service
+state_dir=/run/agent-sec-core-rpm-rollback
+if [ -f "$state_dir/state" ]; then
+    owner=$(rpm -qf %{_unitdir}/agent-sec-core.service --qf '%%{NAME}\n') || exit 1
+    if ! printf '%s\n' "$owner" | grep -Fxq agent-sec-cli; then
+        echo 'WARNING: legacy CLI did not take over; AgentSec rollback state was not restored' >&2
+        exit 1
+    fi
+    %{asc_restore_service}
+fi
 
 %files
 %defattr(0644,root,root,0755)
 %attr(0755,root,root) /usr/bin/agent-sec-cli
 %attr(0755,root,root) /usr/bin/agent-sec-daemon
 %attr(0755,root,root) /usr/bin/agent-sec-daemon-health
+%attr(0755,root,root) /usr/bin/asc-sandbox-docker-guard
 %attr(0755,root,root) /usr/bin/linux-sandbox
 %{_unitdir}/agent-sec-core.service
+%{_unitdir}/agent-sec-gateway.service
+%dir %{_unitdir}/agent-sec-core.service.d
+%{_unitdir}/agent-sec-core.service.d/gateway.conf
+%dir %{_datadir}/anolisa
+%dir %{_datadir}/anolisa/sec-core
+%dir %{_datadir}/anolisa/sec-core/gateway
+%{_datadir}/anolisa/sec-core/gateway/asc_gateway_addon.py
+%{_datadir}/anolisa/sec-core/gateway/asc_gateway_policy.py
+%{_datadir}/anolisa/sec-core/gateway/github.cedar
+%{_datadir}/anolisa/sec-core/gateway/mitmproxy.provenance
+%attr(0755,root,root) %{_datadir}/anolisa/sec-core/gateway/install-mitmproxy.sh
 %dir %{_sysconfdir}/agent-sec
+%dir %attr(0755,root,root) %{_sysconfdir}/agent-sec/sandbox
+%config(noreplace) %attr(0644,root,root) %{_sysconfdir}/agent-sec/sandbox/permissions.json.template
 %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/agent-sec/skillsec.json
+%ifarch x86_64
+%defattr(-,root,root,0755)
+/usr/lib/agent-sec-core/skill-score/
+%endif
 %license LICENSE
+%license v2/crates/asc-skill-score/assets/skill-score-NOTICE
+%license v2/crates/asc-skill-score/assets/masb-LICENSE
 
 %package -n agent-sec-plugins
+License:        Apache-2.0
 Summary:        Agent Security framework plugins and hooks
 Requires:       %{name} = %{version}-%{release}
 Requires:       python3 >= 3.11
@@ -305,6 +384,7 @@ Register them separately with the target Agent's user configuration.
 
 
 %package -n agent-sec-skills
+License:        Apache-2.0
 Summary:        Agent security skill definitions
 Requires:       %{name} = %{version}-%{release}
 
@@ -339,8 +419,31 @@ make build-all-v2-offline
 %install
 rm -rf $RPM_BUILD_ROOT
 make install-all-for-rpmbuild-v2 DESTDIR=$RPM_BUILD_ROOT
+%ifarch x86_64
+python3 packaging/skill-score/package-optional.py \
+    "$RPM_BUILD_ROOT/usr/lib/agent-sec-core/skill-score" --rpm-stage \
+    --version "%{version}" --source-commit "$(cat packaging/skill-score/rpm-source-commit)"
+%endif
 
 %changelog
+* Wed Dec 09 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.1-1
+- Update version to 1.4.1
+
+* Fri Dec 04 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.4.0-1
+- Update version to 1.4.0
+
+* Wed Nov 25 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.3.1-1
+- Update version to 1.3.1
+
+* Fri Nov 20 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.3.0-1
+- Update version to 1.3.0
+
+* Wed Nov 11 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.2.1-1
+- Update version to 1.2.1
+
+* Fri Nov 06 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.2.0-1
+- Update version to 1.2.0
+
 * Wed Oct 28 2026 Shirong Hao <shirong@linux.alibaba.com> - 1.1.1-1
 - Update version to 1.1.1
 

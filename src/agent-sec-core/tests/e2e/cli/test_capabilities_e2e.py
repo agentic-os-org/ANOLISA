@@ -10,6 +10,10 @@ from cli.conftest import run_cli
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 _CAPABILITY_ENV_NAMES = (
+    "ASC_INTENT_DRIFT_MODE",
+    "ASC_INTENT_DRIFT_AUDIT",
+    "ASC_INTENT_DRIFT_INCLUDE_CONTENT",
+    "AGENT_SEC_COSH_SANDBOX_ALL_SHELL",
     "CODE_SCANNER_HOOK_ENABLED",
     "CODE_SCANNER_MODE",
     "CODE_SCANNER_TIMEOUT",
@@ -211,11 +215,15 @@ def test_capabilities_json_lists_complete_default_matrix_in_stable_order() -> No
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
     payload = json.loads(result.stdout)
-    assert len(payload) == len(_AGENTS) * len(_CAPABILITIES)
+    assert len(payload) == len(_AGENTS) * len(_CAPABILITIES) + 2
     assert [(item["agent"], item["capability"]) for item in payload] == sorted(
-        (agent, capability) for agent in _AGENTS for capability in _CAPABILITIES
+        [(agent, capability) for agent in _AGENTS for capability in _CAPABILITIES]
+        + [("cosh", "sandbox"), ("cosh", "intent-drift")]
     )
-    assert all(item["enabled"] == "enabled" for item in payload)
+    assert all(
+        (item["enabled"] == "enabled") == (item["capability"] != "intent-drift")
+        for item in payload
+    )
     assert all(
         set(item)
         == {
@@ -637,6 +645,8 @@ _STATIC_DEFAULT_TIMEOUTS = {
     ("hermes", "skill-ledger"): "5",
 }
 _DEFAULT_TIMEOUTS = {
+    ("cosh", "intent-drift"): "5",
+    ("cosh", "sandbox"): "55",
     **{(agent, "observability"): "5" for agent in _AGENTS},
     **{(agent, "code-scan"): "10" for agent in ("qoder", "qwen", "codex")},
     **{(agent, "prompt-scan"): "10" for agent in ("qoder", "qwen", "codex")},
@@ -658,6 +668,32 @@ def test_capabilities_default_timeouts_match_every_hook_runtime() -> None:
     assert reported == _DEFAULT_TIMEOUTS
 
 
+def test_capabilities_cosh_sandbox_reports_command_source() -> None:
+    with _EnvPatch(
+        AGENT_SEC_COSH_SANDBOX_ALL_SHELL=" TRUE ",
+        AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE="command",
+        AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS="/Run time/Runtime.Cedar",
+    ):
+        result = run_cli("capabilities", "--capability", "sandbox", "--output", "json")
+    assert result.returncode == 0, result.stderr
+    records = json.loads(result.stdout)
+    assert len(records) == 1 and records[0]["agent"] == "cosh"
+    assert records[0]["mode"] == "all-shell"
+    assert records[0]["env"]["AGENT_SEC_COSH_SANDBOX_ALL_SHELL"] == {
+        "effective": True,
+        "default": False,
+    }
+    assert records[0]["env"]["AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE"] == {
+        "effective": "command",
+        "default": "fixed",
+    }
+    assert records[0]["env"]["AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS"] == {
+        "effective": "/Run time/Runtime.Cedar",
+        "default": "",
+    }
+    assert "AGENT_SEC_COSH_SANDBOX_PERMISSIONS" not in records[0]["env"]
+
+
 def test_capabilities_table_keeps_the_documented_column_order() -> None:
     with _EnvPatch(NO_COLOR="1", COLUMNS="200"):
         result = run_cli("capabilities", "--agent", "cosh")
@@ -674,7 +710,7 @@ def test_capabilities_table_keeps_the_documented_column_order() -> None:
         "DIAGNOSTICS",
     ]
     assert set(lines[2]) == {"-", " "}
-    assert len(lines) == 3 + len(_CAPABILITIES)
+    assert len(lines) == 3 + len(_CAPABILITIES) + 2
 
 
 @pytest.mark.parametrize("socket", [None, "relative.sock", "/nonexistent/daemon.sock"])
@@ -686,3 +722,25 @@ def test_capabilities_never_depends_on_a_daemon_endpoint(socket: str | None) -> 
 
     assert result.returncode == 0, result.stderr
     assert len(json.loads(result.stdout)) == len(_CAPABILITIES)
+
+
+def test_cosh_audit_only_exposes_content_opt_in() -> None:
+    with _EnvPatch(ASC_INTENT_DRIFT_AUDIT="1", ASC_INTENT_DRIFT_INCLUDE_CONTENT="1"):
+        result = run_cli(
+            "capabilities",
+            "--agent",
+            "cosh",
+            "--capability",
+            "intent-drift",
+            "--output",
+            "json",
+        )
+    assert result.returncode == 0, result.stderr
+    (row,) = json.loads(result.stdout)
+    assert row["enabled"] == "enabled"
+    assert row["mode"] == "-"
+    assert row["env"]["ASC_INTENT_DRIFT_AUDIT"] == {"effective": True, "default": False}
+    assert row["env"]["ASC_INTENT_DRIFT_INCLUDE_CONTENT"] == {
+        "effective": True,
+        "default": False,
+    }

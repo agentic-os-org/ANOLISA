@@ -39,14 +39,18 @@ pub(super) fn apply_prompt_boundary_evidence(
 
 /// Terminal display columns of candidate echo bytes: ANSI escape sequences
 /// are zero-width; other content is measured per Unicode width (CJK = 2).
-/// Keeps native erase math correct for multi-byte drafts (#1721 G9).
+/// The single-row erase uses this total; wrapped erasure retains the glyph
+/// layout computed when the candidate was drawn.
 pub(super) fn candidate_display_columns(bytes: &[u8]) -> usize {
-    // Sums real display widths (east-asian wide chars count 2), so the
-    // erase loop backspaces once per terminal column. Any terminal-specific
-    // wide-char overwrite quirk is covered by the `\x1b[K` clear plus the
-    // full-line rewrite that always follow the erase.
-    let text = String::from_utf8_lossy(bytes);
     let mut columns = 0;
+    for_each_candidate_char(bytes, |ch| {
+        columns += ch.width().unwrap_or(0);
+    });
+    columns
+}
+
+fn for_each_candidate_char(bytes: &[u8], mut visit: impl FnMut(char)) {
+    let text = String::from_utf8_lossy(bytes);
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
@@ -71,14 +75,51 @@ pub(super) fn candidate_display_columns(bytes: &[u8]) -> usize {
             }
             continue;
         }
-        columns += ch.width().unwrap_or(0);
+        visit(ch);
     }
-    columns
 }
 
 fn erase_native_columns<W: Write>(output: &mut W, columns: usize) -> io::Result<()> {
     for _ in 0..columns {
         write!(output, "\x08 \x08")?;
+    }
+    Ok(())
+}
+
+/// Rows above the cursor occupied by an echo starting after `prompt_columns`.
+/// With an uncaptured prompt, only echo self-wrapping is provable; guessing a
+/// prompt width could clear unrelated shell output. An over-wide prompt also
+/// makes the echo's first row underivable, so both cases stay conservative.
+fn wrapped_echo_extra_rows(prompt_columns: usize, bytes: &[u8], terminal_columns: usize) -> usize {
+    if terminal_columns == 0 || prompt_columns >= terminal_columns {
+        return 0;
+    }
+    let mut cursor_column = prompt_columns;
+    let mut extra_rows = 0;
+    for_each_candidate_char(bytes, |ch| {
+        let width = ch.width().unwrap_or(0);
+        if width == 0 {
+            return;
+        }
+        // A wide glyph that does not fit wraps before drawing and leaves the
+        // last cell blank. Keeping a full cursor column defers an exact-fit
+        // wrap until the next visible glyph, matching terminal auto-wrap.
+        if cursor_column + width > terminal_columns {
+            extra_rows += 1;
+            cursor_column = 0;
+        }
+        cursor_column += width;
+    });
+    extra_rows
+}
+
+/// Backspace cannot cross rows and erase-to-EOL only clears the cursor's row,
+/// so a wrapped echo needs whole-row clears. Callers replay a captured prompt
+/// afterwards; an uncaptured prompt cannot be restored.
+fn erase_wrapped_echo<W: Write>(output: &mut W, extra_rows: usize) -> io::Result<()> {
+    write!(output, "\r\x1b[2K")?;
+    for _ in 0..extra_rows {
+        write!(output, "\x1b[A\r\x1b[2K")?;
     }
     Ok(())
 }
@@ -133,14 +174,24 @@ pub(super) fn drain_raw_input_events<W: Write>(
     prompt: &str,
     native_candidate_echoed_len: &mut usize,
     prompt_replay: &mut PromptReplayTracker,
-    prompt_presentation: &PromptPresentation,
+    prompt_presentation: &mut PromptPresentation,
 ) -> io::Result<bool> {
     let native_mode = prompt.is_empty();
+    let terminal_columns = prompt_presentation.terminal_columns();
+    let erase_prompt: Vec<u8> = if native_mode {
+        prompt_replay_bytes(parser.last_prompt_display()).to_vec()
+    } else {
+        prompt.as_bytes().to_vec()
+    };
+    let prompt_columns = candidate_display_columns(&erase_prompt);
     let mut eof_shutdown_requested = false;
     while let Ok(event) = input_events.try_recv() {
         match event {
             RawInputEvent::ShellInputActivity { empty } => {
-                parser.push_shell_input_activity_event(empty)
+                parser.push_shell_input_activity_event(empty);
+                if !empty {
+                    prompt_presentation.selection_surface_mut().defer();
+                }
             }
             RawInputEvent::PtyUserWrite {
                 generation,
@@ -163,6 +214,7 @@ pub(super) fn drain_raw_input_events<W: Write>(
             RawInputEvent::EofShutdownRequested => eof_shutdown_requested = true,
             RawInputEvent::SyntheticPromptRepaint => parser.arm_synthetic_prompt_repaint(),
             RawInputEvent::PromptDraftOpen { text } => {
+                prompt_presentation.selection_surface_mut().note_draft();
                 let payload = serde_json::json!({ "text": text }).to_string();
                 parser.push_prompt_draft_event("open", Some(&payload));
             }
@@ -216,39 +268,40 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 parser.push_prompt_draft_event("cancel", Some(&payload));
             }
             RawInputEvent::CandidateRedraw { input, hint } => {
-                if native_mode {
-                    // Erase by display columns and rewrite the whole draft:
-                    // byte-offset math breaks on CJK and marker bytes (#1721).
-                    // Erase-to-EOL clears any stale inline hint residue.
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    // Byte-offset math breaks on CJK and marker bytes (#1721).
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    output.write_all(&input)?;
-                    if let Some(hint) = hint {
-                        write_inline_hint(output, &hint)?;
-                    }
-                    *native_candidate_echoed_len = candidate_display_columns(&input);
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
-                    output.write_all(&input)?;
-                    if let Some(hint) = hint {
-                        write_inline_hint(output, &hint)?;
-                    }
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
+                output.write_all(&input)?;
+                if let Some(hint) = hint {
+                    write_inline_hint(output, &hint)?;
+                }
+                *native_candidate_echoed_len = candidate_display_columns(&input);
+                prompt_presentation.set_native_candidate_echoed_extra_rows(
+                    wrapped_echo_extra_rows(prompt_columns, &input, terminal_columns),
+                );
                 output.flush()?;
             }
             RawInputEvent::CandidateCommit(input) => {
-                if native_mode {
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    output.write_all(&input)?;
-                    *native_candidate_echoed_len = 0;
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
-                    output.write_all(&input)?;
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
-                writeln!(output)?;
+                output.write_all(&input)?;
+                *native_candidate_echoed_len = 0;
+                prompt_presentation.set_native_candidate_echoed_extra_rows(0);
+                output.write_all(b"\r\n")?;
                 output.flush()?;
             }
             RawInputEvent::PromptGhostClear => {
@@ -263,16 +316,37 @@ pub(super) fn drain_raw_input_events<W: Write>(
             RawInputEvent::PromptGhostAccepted { suggestion_id } => {
                 parser.push_prompt_ghost_event("accepted", suggestion_id.as_deref());
             }
-            RawInputEvent::PromptGhostCycle { text } => {
-                clear_prompt_ghost_line(
-                    parser,
-                    output,
+            RawInputEvent::PromptGhostCycle {
+                text,
+                suggestion_id,
+                generation,
+            } => {
+                let (width, height) = ratatui::crossterm::terminal::size().unwrap_or((0, 0));
+                let plan = prompt_presentation.selection_surface_mut().plan_cycle(
+                    suggestion_id.as_deref(),
+                    generation,
                     prompt,
-                    native_candidate_echoed_len,
-                    prompt_presentation,
-                )?;
-                super::write_prompt_ghost(output, &text, true)?;
-                output.flush()?;
+                    parser.display_position(),
+                    width,
+                    height,
+                );
+                match plan {
+                    super::selection_surface::CyclePlan::RedrawList { lines } => {
+                        redraw_suggestion_list(output, &lines, prompt, &text, prompt_presentation)?;
+                    }
+                    super::selection_surface::CyclePlan::PromptLocal { label } => {
+                        clear_prompt_ghost_line(
+                            parser,
+                            output,
+                            prompt,
+                            native_candidate_echoed_len,
+                            prompt_presentation,
+                        )?;
+                        super::write_prompt_ghost_labeled(output, &text, true, Some(&label))?;
+                        output.flush()?;
+                    }
+                    super::selection_surface::CyclePlan::Ignore => {}
+                }
             }
             RawInputEvent::PromptGhostDismissed => {
                 parser.push_prompt_ghost_event("dismissed", None)
@@ -293,14 +367,17 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 parser.push_intercept_event(&session_id, input, None, &component);
             }
             RawInputEvent::CandidateClearLine => {
-                if native_mode {
-                    erase_native_columns(output, *native_candidate_echoed_len)?;
+                let echoed = *native_candidate_echoed_len;
+                let extra_rows = prompt_presentation.native_candidate_echoed_extra_rows();
+                if native_mode && extra_rows == 0 {
+                    erase_native_columns(output, echoed)?;
                     write!(output, "\x1b[K")?;
-                    *native_candidate_echoed_len = 0;
                 } else {
-                    write!(output, "\r\x1b[2K")?;
-                    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
+                    erase_wrapped_echo(output, extra_rows)?;
+                    prompt_presentation.write_replayed_prompt(output, &erase_prompt)?;
                 }
+                *native_candidate_echoed_len = 0;
+                prompt_presentation.set_native_candidate_echoed_extra_rows(0);
                 output.flush()?;
             }
             RawInputEvent::UserIntercept(input, reason) => {
@@ -328,17 +405,27 @@ pub(super) fn drain_raw_input_events<W: Write>(
                 input,
                 cwd,
                 sensitive,
+                hold_until_prompt_boundary,
             } => {
-                let session_id = parser.session_id.clone();
-                parser.push_intercept_event_with_routing(
-                    &session_id,
-                    input,
-                    Some(cwd),
-                    "path_prompt",
-                    None,
-                    false,
-                    sensitive,
-                )
+                if let Some(prompt_epoch) = hold_until_prompt_boundary {
+                    parser.push_path_prompt_intercept_at_prompt(
+                        input,
+                        cwd,
+                        sensitive,
+                        prompt_epoch,
+                    );
+                } else {
+                    let session_id = parser.session_id.clone();
+                    parser.push_intercept_event_with_routing(
+                        &session_id,
+                        input,
+                        Some(cwd),
+                        "path_prompt",
+                        None,
+                        false,
+                        sensitive,
+                    );
+                }
             }
             RawInputEvent::UserInterceptAtPrompt {
                 input,
@@ -396,6 +483,12 @@ pub(super) fn drain_raw_input_events<W: Write>(
             RawInputEvent::CardAlwaysTrust(id) => parser.push_card_event("always_trust", &id),
             RawInputEvent::CardDeny(id) => parser.push_card_event("deny", &id),
             RawInputEvent::CardDetails(id) => parser.push_card_event("details", &id),
+            RawInputEvent::CardDetailsScroll(id, forward) => {
+                parser.push_card_event("details_scroll", &format!("{id}:{}", u8::from(forward)))
+            }
+            RawInputEvent::TrialControl { id, action } => {
+                parser.push_card_event("trial_control", &format!("{id}:{action}"))
+            }
             RawInputEvent::CardCancel(id) => parser.push_card_event("cancel", &id),
             RawInputEvent::CardAnswer(answer) => parser.push_card_event("answer", &answer),
             RawInputEvent::QuestionSubmitAttempt(id) => {
@@ -406,6 +499,7 @@ pub(super) fn drain_raw_input_events<W: Write>(
             }
             RawInputEvent::QuestionCancel(id) => parser.push_card_event("question_cancel", &id),
             RawInputEvent::QuestionAbort(id) => parser.push_card_event("question_abort", &id),
+            RawInputEvent::GuideAuthNavigation(_) => {}
             RawInputEvent::EvidenceSend(id) => parser.push_card_event("evidence_send", &id),
             RawInputEvent::EvidenceIgnore(id) => parser.push_card_event("evidence_ignore", &id),
             RawInputEvent::EvidenceCancel(id) => parser.push_card_event("evidence_cancel", &id),
@@ -485,12 +579,31 @@ where
     Ok(action)
 }
 
+pub(super) fn redraw_suggestion_list<W: Write>(
+    output: &mut W,
+    lines: &[String],
+    prompt: &str,
+    ghost_text: &str,
+    prompt_presentation: &PromptPresentation,
+) -> io::Result<()> {
+    let rows = lines.len() + 1;
+    write!(output, "\x1b[?7l\x1b[{rows}A")?;
+    for line in lines {
+        write!(output, "\r\x1b[2K{line}\n")?;
+    }
+    write!(output, "\n\r\x1b[2K")?;
+    prompt_presentation.write_replayed_prompt(output, prompt.as_bytes())?;
+    super::write_prompt_ghost(output, ghost_text, true)?;
+    write!(output, "\x1b[?7h")?;
+    output.flush()
+}
+
 fn clear_prompt_ghost_line<W: Write>(
     parser: &OscParser,
     output: &mut W,
     fallback_prompt: &str,
     native_candidate_echoed_len: &mut usize,
-    prompt_presentation: &PromptPresentation,
+    prompt_presentation: &mut PromptPresentation,
 ) -> io::Result<()> {
     write!(output, "\r\x1b[2K")?;
     let replay = prompt_replay_bytes(parser.last_prompt_display());
@@ -500,5 +613,6 @@ fn clear_prompt_ghost_line<W: Write>(
         prompt_presentation.write_replayed_prompt(output, replay)?;
     }
     *native_candidate_echoed_len = 0;
+    prompt_presentation.set_native_candidate_echoed_extra_rows(0);
     output.flush()
 }

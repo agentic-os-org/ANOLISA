@@ -37,6 +37,7 @@ fn completed_agent_run_restores_prompt_through_the_pty_owner() {
         RawObserverAction::RestorePrompt {
             ghost_text: None,
             ghost_route: Default::default(),
+            suggestion_surface: None,
         }
     );
     assert!(
@@ -268,7 +269,8 @@ fn shell_handoff_timeout_notice_is_deferred_until_foreground_is_idle() {
         action,
         Some(RawObserverAction::RestorePrompt {
             ghost_text: None,
-            ghost_route: Default::default()
+            ghost_route: Default::default(),
+            suggestion_surface: None
         })
     );
     assert!(
@@ -368,6 +370,7 @@ fn deferred_handoff_timeout_notice_restores_native_prompt_without_input() {
         Some(RawObserverAction::RestorePrompt {
             ghost_text: None,
             ghost_route: Default::default(),
+            suggestion_surface: None,
         })
     );
     assert!(String::from_utf8_lossy(&output).contains("handoff timeout (2s)."));
@@ -418,4 +421,102 @@ fn terminal_capture_invalidation_precedes_unrelated_approved_handoff_emission() 
     let second =
         render_raw_inline_events(&[], &mut Vec::new(), &adapter, "bash", &mut state).unwrap();
     assert_eq!(second, RawObserverAction::EmitToPty(request));
+}
+
+fn pending_free_text_question(
+    id: &str,
+    text: &str,
+) -> crate::question::runtime::RuntimeUserQuestion {
+    crate::question::runtime::RuntimeUserQuestion {
+        id: id.to_string(),
+        question: text.to_string(),
+        options: Vec::new(),
+        selected_option: 0,
+        selected_options: Vec::new(),
+        custom_answer: String::new(),
+        allow_free_text: true,
+        selection_mode: QuestionSelectionMode::Single,
+        input_feedback: QuestionInputFeedback::None,
+        provider_request_id: None,
+        provider_owner_request_id: None,
+        origin: AgentRunOrigin::Standard,
+        answer: None,
+    }
+}
+
+/// #6717: a question queued while auth held the capture stays recorded but
+/// unpainted. Once auth releases it (here: no auth flow at all), the reconcile
+/// step at capture resolution must paint the card so the visible panel matches
+/// the owner of the keystrokes.
+#[test]
+fn a_queued_question_is_painted_once_it_owns_the_capture() {
+    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut state = InlineState::default();
+    state
+        .questions
+        .items
+        .push(pending_free_text_question("q-1", "Pick a color"));
+    state.questions.pending_id = Some("q-1".to_string());
+    let mut output = Vec::new();
+
+    let action = render_raw_inline_events(&[], &mut output, &adapter, "bash", &mut state)
+        .expect("render queued question");
+
+    assert!(matches!(
+        action,
+        RawObserverAction::CaptureInput(RawInputCapture::Question { .. })
+    ));
+    assert_eq!(state.questions.active_panel_id.as_deref(), Some("q-1"));
+    let text = String::from_utf8(output).expect("terminal bytes");
+    assert!(text.contains("Pick a color"), "{text:?}");
+}
+
+/// The reconcile step keys on the resolved capture, so an already-painted
+/// question that still owns the capture is left alone: a second render must not
+/// duplicate the card on screen.
+#[test]
+fn an_already_painted_queued_question_is_not_repainted() {
+    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut state = InlineState::default();
+    state
+        .questions
+        .items
+        .push(pending_free_text_question("q-1", "Pick a color"));
+    state.questions.pending_id = Some("q-1".to_string());
+    let mut output = Vec::new();
+    render_raw_inline_events(&[], &mut output, &adapter, "bash", &mut state)
+        .expect("first render paints question");
+    output.clear();
+
+    let action = render_raw_inline_events(&[], &mut output, &adapter, "bash", &mut state)
+        .expect("second render keeps question");
+
+    assert!(matches!(
+        action,
+        RawObserverAction::CaptureInput(RawInputCapture::Question { .. })
+    ));
+    assert!(
+        output.is_empty(),
+        "question card must not be repainted: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+#[test]
+fn access_copy_pending_provider_switch_holds_prompt_until_result() {
+    let adapter = AdapterInstance::Fake(FakeAgentAdapter);
+    let mut state = InlineState::default();
+    let (_send, receive) = std::sync::mpsc::channel();
+    state.auth.ecs_trial.preference_job = Some(receive);
+    state.trigger_pty_prompt = true;
+    let mut output = Vec::new();
+    let action = render_raw_inline_events(&[], &mut output, &adapter, "bash", &mut state).unwrap();
+    assert_eq!(action, RawObserverAction::HoldShellOutput);
+    assert!(output.is_empty());
+    state.auth.ecs_trial.preference_job = None;
+    state.trigger_pty_prompt = true;
+    assert!(matches!(
+        render_raw_inline_events(&[], &mut output, &adapter, "bash", &mut state).unwrap(),
+        RawObserverAction::RestorePrompt { .. }
+    ));
 }

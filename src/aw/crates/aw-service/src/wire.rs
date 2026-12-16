@@ -1,14 +1,24 @@
 //! Versioned local control messages; native identities are data, not authentication.
 
-use aw_provider::admission::AdapterCapabilities;
+use aw_core::admission::AdapterCapabilities;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, ffi::OsString};
 
 mod environment;
+mod registration;
+mod sdk_control;
+pub use registration::{
+    Availability, CallbackWindow, RegistrationCommand, RegistrationHandle, RegistrationKey,
+    RegistrationOwner, RegistrationRequest, REGISTRATION_VERSION, SDK_VERSION,
+};
+pub use sdk_control::{SdkControl, SdkIntent, SDK_CONTROL_VERSION};
 
 /// Experimental local protocol, separate from the Provider stdio protocol.
 pub const VERSION: &str = "aw-service/v1alpha7";
+
+/// Session observation reservations bound to the authenticated callback process.
+pub const SESSION_HOOK_VERSION: &str = "aw-session-hook/v1";
 
 /// Bootstrap configuration and daemon lifetime to which mutable requests bind.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -24,6 +34,9 @@ pub struct Identity {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Capabilities {
+    /// Whether this entrypoint adopts tool input after native permission checks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub post_permission: bool,
     /// Configured Adapter name.
     pub adapter: String,
     /// Validated native version; supplying it does not prove hook installation.
@@ -40,6 +53,7 @@ pub struct Capabilities {
 impl From<AdapterCapabilities> for Capabilities {
     fn from(value: AdapterCapabilities) -> Self {
         Self {
+            post_permission: value.post_permission,
             adapter: value.adapter,
             version: value.version,
             entrypoint: value.entrypoint,
@@ -52,6 +66,9 @@ impl From<AdapterCapabilities> for Capabilities {
 impl From<Capabilities> for AdapterCapabilities {
     fn from(value: Capabilities) -> Self {
         Self {
+            post_permission: value.post_permission
+                && aw_adapter::select(&value.adapter)
+                    .is_ok_and(|adapter| adapter.post_permission(&value.entrypoint)),
             adapter: value.adapter,
             version: value.version,
             entrypoint: value.entrypoint,
@@ -89,6 +106,31 @@ pub struct EventHandle {
     pub candidate_revision: String,
 }
 
+/// Caller-reported terminal tool outcome for a manually opened event.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultStatus {
+    /// The tool completed successfully.
+    Success,
+    /// The tool failed.
+    Error,
+    /// The tool was interrupted before completion.
+    Interrupted,
+    /// Execution was denied.
+    Denied,
+}
+
+impl ResultStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Error => "error",
+            Self::Interrupted => "interrupted",
+            Self::Denied => "denied",
+        }
+    }
+}
+
 /// Same-user launcher report; a PID is descriptive data, never process authentication.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -106,6 +148,7 @@ pub enum RunOutcome {
         signal: Option<i32>,
     },
     /// Launch or native readiness failed; no successful completion is implied.
+    #[serde(deserialize_with = "empty_fields")]
     Failed,
 }
 
@@ -157,9 +200,61 @@ impl Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    /// Exchange application-owned control intents over an authenticated peer.
+    SdkControl {
+        /// Negotiated cooperative control command.
+        command: SdkControl,
+    },
+    /// Coordinate an application-owned instance through an authenticated peer.
+    Registration {
+        /// Versioned independent lifecycle action.
+        command: RegistrationCommand,
+    },
+    /// Fetch the next request and cancellations for the authenticated root presenter.
+    ApprovalNext {
+        /// Presenter root.
+        instance_id: String,
+        /// Requests currently displayed by this presenter.
+        active: Vec<String>,
+    },
+    /// Resolve one request delivered to the authenticated presenter.
+    ApprovalReply {
+        /// Presenter root.
+        instance_id: String,
+        /// Single-use wire response.
+        response: Value,
+    },
+    /// Check the held call and consume its answer on the original event worker.
+    ApprovalPoll {
+        /// Execution owner.
+        instance_id: String,
+        /// Held event and its fresh approval identifier.
+        event_id: String,
+        /// Approval request being awaited.
+        request_id: String,
+        /// Current logical input snapshot.
+        raw_input_json: String,
+        /// Current effective directory, explicitly null for independent tools.
+        cwd: Value,
+    },
+    /// Execute one installed SDK callback through the canonical Adapter mapping.
+    SdkCallback {
+        /// Acknowledged task Scope of an SDK registration.
+        instance_id: String,
+        /// Admitted event name.
+        event: String,
+        /// Step from the immutable Scope routes, including the observation sentinel.
+        step_id: String,
+        /// Native callback object; normalized by the selected Adapter.
+        native_input: Value,
+        /// Close the correlation after native completion or cancellation.
+        close: bool,
+    },
     /// Discover identity and current bounded resource counts.
+    #[serde(deserialize_with = "empty_fields")]
     Status,
     /// Read at most 20 completed step metadata entries from this service start.
+    #[serde(deserialize_with = "empty_fields")]
     RecentExecutions,
     /// Pin context and perform real Provider discovery/private configuration checks.
     Bind {
@@ -227,6 +322,11 @@ pub enum Operation {
         /// Owned binding whose adapter supplies stable producer identities.
         instance_id: String,
     },
+    /// Enable sequenced input turns before the binding's first submission.
+    EnableSubmissions {
+        /// Owned binding whose input producer supplies monotonic turn IDs.
+        instance_id: String,
+    },
     /// Reserve one invocation before forwarding it to native dispatch.
     RegisterInvocation {
         /// Binding generation is carried by the outer request identity.
@@ -272,6 +372,15 @@ pub enum Operation {
         /// Request or tool identity; ready uses an empty identity.
         key: String,
     },
+    /// Reserve or finish a session observation for the authenticated callback process.
+    SessionHook {
+        /// Owning native instance.
+        instance_id: String,
+        /// Adapter-normalized event and session identity.
+        key: String,
+        /// Finish the reservation held by this peer.
+        finish: bool,
+    },
     /// Read the active Adapter callback plan; never activates a pending update.
     HookPlan {
         /// Owning instance with a ready stable bridge.
@@ -292,6 +401,13 @@ pub enum Operation {
     StartObservation {
         /// Prepared instance owned by this launcher.
         instance_id: String,
+    },
+    /// Associate a gated child with its managed launch before releasing it.
+    StartManaged {
+        /// Instance prepared before spawn.
+        instance_id: String,
+        /// Live child of the authenticated management peer.
+        pid: u32,
     },
     /// Record launcher-reported process state without claiming source process association.
     ReportRun {
@@ -323,11 +439,18 @@ pub enum Operation {
         instance_id: String,
     },
     /// Establish one shared event lifetime, without executing any step.
+    ///
+    /// Rust callers migrating existing constructors set `result_status: None`
+    /// to keep omitting this field from the serialized request.
     OpenEvent {
         /// Prepared service instance.
         instance_id: String,
         /// Normalized Provider event, including the matching instance ID.
         event: Value,
+        /// Terminal tool outcome when no result projection supplies it.
+        /// Valid only for `tool.after`. Must agree with projection and native status.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_status: Option<ResultStatus>,
     },
     /// Lease one native submission or tool callback shared by all its step processes.
     ///
@@ -339,7 +462,8 @@ pub enum Operation {
     /// its pinned completion view supplies native metadata without renewing claims.
     /// Sequenced bindings require a producer registration and reclaim both phases
     /// after FinishInvocation drains them. Unknown or retired identities fail closed.
-    /// Legacy bindings and submissions retain at most 1024 claims until unbind; exhaustion is explicit.
+    /// Sequenced inputs reclaim details after CloseInputEvent, retaining a high-water mark.
+    /// Legacy bindings retain at most 1024 claims until unbind; exhaustion is explicit.
     OpenHookEvent {
         /// Prepared service instance.
         instance_id: String,
@@ -409,7 +533,18 @@ pub enum Operation {
         key: String,
     },
     /// Request cancellation and graceful shutdown; process exit completes cleanup.
+    #[serde(deserialize_with = "empty_fields")]
     Stop,
+}
+
+// Serde's internally tagged unit visitor ignores unknown fields. Decode the
+// remaining map as an empty struct to enforce the same contract as other variants.
+fn empty_fields<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Empty {}
+
+    Empty::deserialize(decoder).map(|_| ())
 }
 
 impl Operation {
@@ -438,4 +573,65 @@ pub struct Response {
     pub error: Option<String>,
     /// Evidence for a failed preparation when no successful binding was returned.
     pub audit_key: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fieldless_operations_reject_unknown_fields_at_every_entrypoint() {
+        for (method, operation) in [
+            ("status", Operation::Status),
+            ("recent_executions", Operation::RecentExecutions),
+            ("stop", Operation::Stop),
+        ] {
+            let expected = json!({"method": method});
+            assert_eq!(serde_json::to_value(operation).unwrap(), expected);
+            for extra in [None, Some(Value::Null), Some(json!({"nested": true}))] {
+                let mut value = expected.clone();
+                if let Some(extra) = &extra {
+                    value["unknown"] = extra.clone();
+                }
+                let bytes = serde_json::to_vec(&value).unwrap();
+                assert_eq!(Operation::from_json(&bytes).is_ok(), extra.is_none());
+                assert_eq!(
+                    serde_json::from_slice::<Operation>(&bytes).is_ok(),
+                    extra.is_none()
+                );
+                let request = json!({
+                    "api_version": VERSION,
+                    "identity": null,
+                    "deadline_ns": 1,
+                    "operation": value,
+                });
+                assert_eq!(
+                    crate::ipc::decode::<Request>(&serde_json::to_vec(&request).unwrap()).is_ok(),
+                    extra.is_none()
+                );
+            }
+        }
+        assert!(Operation::from_json(
+            br#"{"method":"own_instance","instance_id":"i","pid":1,"unknown":null}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn failed_run_outcome_rejects_unknown_fields() {
+        let expected = json!({"state": "failed"});
+        assert_eq!(serde_json::to_value(RunOutcome::Failed).unwrap(), expected);
+        for extra in [None, Some(Value::Null), Some(json!({"nested": true}))] {
+            let mut outcome = expected.clone();
+            if let Some(extra) = &extra {
+                outcome["unknown"] = extra.clone();
+            }
+            let value = json!({"method": "report_run", "instance_id": "i", "outcome": outcome});
+            assert_eq!(
+                Operation::from_json(&serde_json::to_vec(&value).unwrap()).is_ok(),
+                extra.is_none()
+            );
+        }
+    }
 }

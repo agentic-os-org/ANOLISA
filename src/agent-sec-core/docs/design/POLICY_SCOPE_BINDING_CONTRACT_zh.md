@@ -1,9 +1,11 @@
 # Policy Template、Scope 与 Binding 生命周期契约
 
+当前 V2 只公开 Scope 和 Binding 的 get/list。daemon 从 Cedar 主体派生 Scope，并随来源 Policy 更新和撤回。下文涉及固定快照的手工分配、显式删除及其测试时，描述的是旧版数据模型及内部接口；旧版升级步骤见[用户指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。自动部署契约见[基于 Cedar 的统一策略管理与自动下发](CEDAR_PRINCIPAL_POLICY_DEPLOYMENT_zh.md)。
+
 文档类型：`[TARGET V2][IMPLEMENTED]` 对象与生命周期契约；第 7 节为 `[IMPLEMENTED]` 通用规则结构与首阶段执行边界。
 本契约的对象职责、revision 与快照生命周期与
 [AgentSecCore 安全策略语言](https://alidocs.dingtalk.com/i/nodes/20eMKjyp810mMdK4HrdLaNnXJxAZB1Gv)
-一致；策略内容已使用通用 rules 结构，执行能力仍限定为文件删除 block 子集，未实现完整语言语义。
+一致；策略内容已使用通用 rules 结构，原生 JSON 执行支持文件删除 block 子集，Cedar 执行支持删除/普通写入的 `forbid` 子集。
 本文替代旧设计中 Scope 仅表示 PID/cgroup、Scope 自身增版、用户手动
 Binding CRUD 和 Scope 引用阻止 Policy 更新/删除的目标语义；不改写已有测试的历史结果。
 
@@ -14,7 +16,7 @@ Binding CRUD 和 Scope 引用阻止 Policy 更新/删除的目标语义；不改
 
 **PolicyTemplate 是可被多个 Scope 引用和复用的策略。** 它具有独立身份、内容 revision
 和完整规则内容；Template 表示策略可以复用于不同主体分配。本文的 Policy 与 Policy Template
-指同一个受管理的策略对象，wire 中的 `template` 字段保存该策略的规则内容。
+指同一个受管理的策略对象，wire 中的 `template` 字段保存原生 JSON 规则或携带 schema 引用的 Cedar 源码。
 “禁止删除文件”是当前支持的规则场景，不是 PolicyTemplate 的概念定义。
 同一个 PolicyTemplate revision 可以被 Scope S1、S2 分别选用，两者各自保存完整快照、
 管理自己的 Binding；删除一个 Scope 不影响另一个 Scope，也不删除来源策略。
@@ -25,7 +27,7 @@ Binding CRUD 和 Scope 引用阻止 Policy 更新/删除的目标语义；不改
 | Scope（Assignment） | 独立 Scope ID；没有 Scope revision | 不可变 selector + 指定 Policy revision 的完整快照 | create、get、list、delete、retry |
 | Binding | 系统生成 Binding ID，归属于唯一 Scope | 一个策略快照、来源身份、具体执行实例和部署状态 | 只读查询；不提供手动 create/update/delete |
 
-策略语言中的 `spec_version` 是格式版本，当前 wire 在策略内容中使用 `specVersion`。Policy `revision` 是内容版本。Policy 内容变化沿用 ID 并
+原生 JSON 的 `specVersion` 是格式版本，Cedar 的 schema 引用选择应用 schema 版本。Policy `revision` 是内容版本。Policy 内容变化沿用 ID 并
 分配下一个 revision；相同内容的幂等写入不增版。某个 `(Policy ID, revision)` 对应
 的内容不可改写，但不要求模板库永久保存该版本。保留既有 revision 分配头，避免删除
 内容后复用版本号；不新增历史版本库、引用计数或历史 revision 的 CRUD。
@@ -54,10 +56,9 @@ StoredScope
 以上字段与当前 wire 一致；创建输入用 `policyTemplates`，保存结果用 `policySnapshots`。
 `PreparedPolicy` 只包含 `policyId`、`policyName`、`revision` 和 `template`，Scope 和 Binding
 保存同一个完整模板快照。
-每次 Apply 按 `Binding.policy.template → AgentSight Adapter → ActPlane DSL → Client`
-执行。Adapter 只读取 Binding 快照。
-当前策略内容的格式版本、规则、资源及条件目录校验在 `PolicyTemplate::validate()`；
-AgentSight 的 glob 子集、DSL 字面量、规则数和长度限制由 Adapter 拒绝检查。
+每次 Apply 按 `Binding.policy.template → Translator → 目标计划 → Client` 执行。
+Translator 只读取 Binding 快照：原生 JSON 翻译为 DSL，Cedar 经 `pst` 加载后翻译为
+结构化文件防护配置。PAP 校验源码，Translator 检查目标语义及编码限制，Client 检查运行时能力。
 Scope 没有 `revision`，消费它的请求/响应和 Binding 来源信息也不携带 `scopeRevision`。
 内部模型见 [PreparedPolicy](../../v2/crates/asc-policy-types/src/policy.rs)。
 
@@ -89,10 +90,27 @@ Binding 的 Apply/清理意图来自 Scope 生命周期及实例发现，不来�
 完整 Scope 再复制到每条 Binding，造成每个策略重复携带同 Scope 的所有其他策略。
 具体存储布局应保持执行输入自洽，并在 Scope 清理期间保留完成部署清理所需的内容。
 
+Binding 不按后端拆分。revision 2 的 HTTP/文件混合 Policy 为同一实例创建一个 Binding，
+其下分别保存 Gateway 和 AgentSight 的部署责任，所有必要目标均确认当前版本存在才
+报告 `READY`。任一端失败不能用另一端成功替代；删除按各自 Client 清理，未确认移除
+的目标继续保留。Sandbox 启动授权仍独立于此部署聚合。
+
 进程名称/path 是选择条件，具体执行实例是另一个字段。PID 实例至少区分 boot、PID
 namespace、PID、start time；发现、入队、重试和实际下发必须保持同一实例，不能在
 重试时重新解释为复用同一 PID 的新进程。进程退出或不再匹配由系统发起清理；局部
 扫描失败不能当作退出或清理完成。PID selector 固定首次发现的实例，不跟随 PID reuse；当前拒绝 cgroup assignment。
+
+主机重启恢复时，当前 boot ID 与保存实例不同即证明旧实例已退出；首次扫描前经 PAP
+持久化其 Binding 删除意图，不受 PID metadata 读取失败影响。相同 boot 的实例继续遵循
+局部读失败保留规则，PID pin 始终保留。Active Scope 和 Policy 快照继续用于后续匹配实例，
+后端删除和本地 Binding 回收由既有 Reconciler 异步完成。
+
+`[TARGET]`（尚未实现）：自动发现发起的退役按**每条既有 Binding** 接受后端原子排空
+证明。根进程不再作为发现实例出现、但后端报告该 Binding 仍有受管成员时，仅保留该
+Binding 的部署；同一进程上的其他 Binding 独立判定，保留结果不写回发现/准入集合。
+观测失败时保留并重试。§3.1 的显式删除不受此门控影响，仍立即撤回；缺少排空证明的后端
+维持 `[CURRENT]` 自动清理，不声称满足该目标。见
+[文件 Binding 受管成员生命周期](FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
 
 ### 3.1 Scope 删除与清理顺序
 
@@ -117,9 +135,7 @@ namespace、PID、start time；发现、入队、重试和实际下发必须保�
 重复删除合并到已有意图，不重复创建清理任务，不重置重试预算。完成后 get 返回 not_found，
 list 不再包含该 Scope。删除不存在的 Scope 返回 `completed:true`，重启后也可重复删除。
 
-有界自动重试继续适用，周期扫描不能重置终态失败预算。`policy.scopes.retry` / `scope retry`
-仅将所属 `APPLY_FAILED`/`DELETE_FAILED` 转回对应 pending，保留目标责任，不重启非终态工作。
-正在删除的 Scope 重试仍先停止发现，再请求清理；不能回到 ACTIVE，也不能改 assignment。
+自动 Scope 的可恢复部署错误在发现目标仍匹配后重新入队。后台协调器从持久化的 Binding 恢复可重试的清理工作，包括来源策略已删除以及服务重启的情况。永久错误继续保留供查询。
 
 ## 4. 与已有 Reconciler 的边界
 
@@ -151,12 +167,12 @@ Scope 替换采用不同 Scope/Binding 身份，不能伪装为修改旧 Scope �
 | discovery | `start(seed)`，恢复 Assignment、PID pin 和已知实例；每 2 秒扫描；缓存命中也重试失败准入 |
 | Binding | 系统去重创建，查询可见；单策略快照 + Scope ID/selector + 固定实例身份 |
 | 删除 | 关闭准入、join worker、复用 Reconciler 清理、失败可查、完成后回收 |
-| 协议 | 12 个 PAP 方法：Policy 5，Scope 5（含 retry），Binding 2（get/list） |
+| 协议 | 9 个 PAP 方法：Policy 5，Scope 和 Binding 各 2 个只读查询 |
 | 大小 | 编码后 Policy/Scope 最多 1 MiB，列表条目预算 3 MiB；offset 按实际返回条数推进 |
 | AgentSight | plan/apply 格式升级到 v2，跨次尝试及下发前校验固定进程身份 |
 | 存储 | `policy-state.db`；WAL/FULL、三表事务、内部 status CAS 和写回执；启动恢复 discovery 与未完成 reconcile |
 
-Scope update、手动 Binding create/update/delete 返回 `unknown_method`；旧 Scope revision
+Scope 和 Binding 的公开写操作返回 `unknown_method`；旧 Scope revision
 参数拒绝。CLI/daemon 必须成套升级；不导入旧进程内 PAP 记录或 V1 数据。
 SQLite 后端复用 workspace 已有依赖。discovery 容量仍为 32 个 Active Scope；未配置发现或
 Reconciler 不可用时新 Scope 返回 unavailable。Policy 写入、查询及 Scope 删除仍可执行。
@@ -216,7 +232,7 @@ RPM/systemd 部署、物理断电恢复或真实 kernel enforcement。
 | 未来实例使用旧快照、退出及 Scope 删除回收 | [procfs 组合](../../v2/apps/asc-daemon/tests/reconciliation.rs) | 同一生命周期 helper 的 SQLite 入口保留全部断言 |
 | CAS、ABA、UNKNOWN、部分失败、完整输入输出及有序 trace | [核心验收](../../v2/fixtures/reconciliation/ACCEPTANCE.md)及 [Repository 回归](../../v2/crates/asc-pcp/tests/repository_contract.rs) | 合成 changed-spec 意图不表示开放 Binding mutation |
 | 队列容量、补扫、重试、panic、shutdown 与实际执行所有权 | [队列验收](BINDING_QUEUE_ADMISSION_ACCEPTANCE_zh.md) | 次数/deadline 重建；持久责任不得丢失 |
-| 当前 12 个方法、严格参数、授权、唯一 requestId、安全错误、CLI 输出/退出码 | [真实 UDS](../../v2/apps/asc-daemon/tests/pap_protocol.rs)、[CLI process](../../v2/apps/asc-cli/tests/pap_process.rs)、[CLI 参数](../../v2/apps/asc-cli/tests/commands.rs) | 普通 UID 的正向授权另见 [真实进程用例](../../tests/v2/e2e/test_policy_cli_errors_e2e.py) |
+| 当前 9 个方法、严格参数、授权、唯一 requestId、安全错误、CLI 输出/退出码 | [真实 UDS](../../v2/apps/asc-daemon/tests/pap_protocol.rs)、[CLI process](../../v2/apps/asc-cli/tests/pap_process.rs)、[CLI 参数](../../v2/apps/asc-cli/tests/commands.rs) | 普通 UID 的正向授权另见 [真实进程用例](../../tests/v2/e2e/test_policy_cli_errors_e2e.py) |
 | LF/EOF、frame 上限、共享 deadline、不重放、非 UTF-8 路径 | [transport](../../v2/crates/asc-daemon-client/tests/transport.rs)与 CLI 参数测试 | 与存储后端无关，继续回归，不复制数据库版本 |
 | 单记录上限、真实 SQL LIST 字节预算及分页前进 | SQLite `oversized_policy_and_assignment_are_rejected_before_commit`、`sql_list_byte_budget_preserves_total_and_advances_every_page` | 不保留旧后端 clone 次数断言 |
 | 独立 CLI binary 构建、普通依赖树无 Tokio | `cargo build -p asc-cli --bin agent-sec-cli --locked`；`cargo tree -p asc-cli --edges normal` | workspace feature 合并不能替代独立构建 |
@@ -244,7 +260,7 @@ CRUD 按当前接口明确拒绝。WorkQueue、AttemptSchedule 和启动管理�
 
 保留 `PreparedPolicy {policyId, policyName, revision, template}`、现有 PAP 方法与 CLI 命令。
 身份、名称和内容 revision 由外层对象管理，不在规则内容中重复维护。
-下面的 `PolicyTemplate` 是现有 Rust 类型名，对应 wire 的 `template` 内容字段；
+下面的 `PolicyTemplate` 是原生 JSON 分支的 Rust 类型名，对应 `PolicySource::SecCore`；
 该类型使用通用规则结构，承载可复用策略的内容：
 
 ```text
@@ -288,7 +304,7 @@ require_confirmation 和合法历史 Event 验证该边界；保存不代表这�
 
 Scope 继续回答“谁受哪些策略约束”，选择主体并保存精确 revision 的完整快照。
 PolicyTemplate 回答“什么条件、动作、资源、效果及理由”。Binding 保存其中一个模板快照和
-固定实例身份；执行直接走 `Binding.policy.template → Adapter → DSL → Client`。
+固定实例身份；原生 JSON 执行走 `Binding.policy.template → Translator → DSL → Client`。
 PAP 进行目标无关的结构与语义校验；Adapter 检查目标能否完整实现全部规则，不重新读模板库。
 
 ### 7.3 首阶段可执行例子
@@ -320,7 +336,7 @@ PAP 进行目标无关的结构与语义校验；Adapter 检查目标能否完�
 }
 ```
 
-AgentSight Adapter 首阶段只支持上述单条 operation=delete 条件、block、file/write 和文件目标
+PEP Translator 对原生 JSON 只支持上述单条 operation=delete 条件、block、file/write 和文件目标
 的组合，不带 previous；每条规则生成 `block unlink file`，because 使用该规则的理由，
 省略时沿用现有固定理由。路径与理由必须通过 DSL 字面量检查，拒绝引号、反斜杠和控制字符，允许普通 Unicode；
 当前 ActPlane lexer 无转义语法，不使用 JSON 转义伪装成可表达的 DSL。
@@ -354,7 +370,7 @@ Scope 创建成功仅表示分配已保存，后续 Binding 可因目标不支�
 
 实现复用现有类型、Adapter、Repository 和 Runtime，没有新增 crate 或独立规则执行框架。
 领域校验回归见 [通用规则测试](../../v2/crates/asc-policy-types/tests/authoring.rs)，
-逐规则转换、拒绝及 DSL 注入边界见 [Adapter 测试](../../v2/crates/asc-policy-adapter-agentsight/tests/translation.rs)，
+逐规则转换、拒绝及 DSL 注入边界见 [Translator 测试](../../v2/crates/asc-policy-translator-agentsight/tests/translation.rs)，
 三处快照重开及旧编码拒绝见 [SQLite 契约测试](../../v2/crates/asc-policy-repository-sqlite/tests/contracts.rs)。
 [HTTP mock E2E](../../tests/v2/e2e/test_policy_delivery_e2e.py) 覆盖完整下发与含不支持规则时
 保存成功、Binding 失败且无 HTTP 调用。测试验证本地数据和 mock 请求，不代表真实内核执行。

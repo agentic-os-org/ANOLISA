@@ -2,6 +2,7 @@
 
 use super::super::data::{MessageTokenData, ResponseTokenData, TokenData};
 use super::utils::extract_model_from_json;
+use crate::analyzer::message::{OpenAIParser, ResponsesReasoningReplay, ResponsesToolCalls};
 use serde_json::Value;
 
 /// Extract token data from OpenAI format JSON
@@ -17,9 +18,17 @@ pub fn extract_token_data(
 
     // Extract from request
     if let Some(req) = request_json {
-        // Extract messages
-        if let Some(messages) = req.get("messages").and_then(|m| m.as_array()) {
-            for msg in messages {
+        // Extract messages across Chat Completions (`messages`), Responses API
+        // (`input` + `instructions`), DashScope native, Gemini, and `/v1/completions`.
+        if let Some((messages, instructions)) = crate::parser::llm::extract_messages_view(req) {
+            if let Some(inst) = instructions.filter(|text| !text.is_empty()) {
+                token_data.request_messages.push(MessageTokenData {
+                    role: "system".to_string(),
+                    content: inst,
+                });
+                has_content = true;
+            }
+            for msg in &messages {
                 if let Some((role, content)) = extract_message(msg) {
                     token_data
                         .request_messages
@@ -61,6 +70,17 @@ pub fn extract_token_data(
     if has_content { Some(token_data) } else { None }
 }
 
+/// OpenAI sends `arguments` as JSON text. Only inside a Qoder envelope does the
+/// gateway also send a complete object there; every other provider keeps the
+/// previous text-only read so its estimate is unchanged.
+fn tool_arguments(func: &Value, is_qoder: bool) -> String {
+    match func.get("arguments") {
+        Some(Value::String(text)) => text.clone(),
+        Some(object) if is_qoder => object.to_string(),
+        _ => String::new(),
+    }
+}
+
 /// Extract response content from OpenAI format response JSON
 ///
 /// Returns a tuple of (content, reasoning_content, tool_calls)
@@ -71,6 +91,9 @@ pub fn extract_response_content(
     response_json: Option<&Value>,
 ) -> Option<(String, Option<String>, Vec<String>)> {
     let resp = response_json?;
+    let envelope = crate::parser::llm::unwrap_qoder_envelope(resp);
+    let is_qoder = envelope.is_some();
+    let resp = envelope.as_ref().unwrap_or(resp);
 
     let mut content = String::new();
     let mut reasoning = None;
@@ -80,7 +103,7 @@ pub fn extract_response_content(
     if let Some(choices) = resp.get("choices").and_then(|c| c.as_array()) {
         for choice in choices {
             // Support both "message" (standard response) and "delta" (SSE streaming) formats
-            let msg_or_delta = choice.get("message").or_else(|| choice.get("delta"));
+            let msg_or_delta = message_or_delta(choice);
 
             if let Some(msg) = msg_or_delta {
                 // Extract content
@@ -119,8 +142,7 @@ pub fn extract_response_content(
                     for tool_call in calls {
                         if let Some(func) = tool_call.get("function") {
                             let name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            let arguments =
-                                func.get("arguments").and_then(|a| a.as_str()).unwrap_or("");
+                            let arguments = tool_arguments(func, is_qoder);
                             let tool_content = format!("{name}: {arguments}");
                             if !tool_content.is_empty() {
                                 tool_calls.push(tool_content);
@@ -389,19 +411,32 @@ pub fn extract_response_content(
             // delivered them, and counting both would double the call.
             "response.output_item.added" => {
                 if let Some(item) = resp.get("item") {
-                    // A custom (freeform) tool is announced the same way as a
-                    // function call; only the kind differs. The message parser
-                    // and the chatml reader both accept it, so a captured
-                    // turn that called one must count its name here too.
-                    if matches!(
-                        item.get("type").and_then(|t| t.as_str()),
-                        Some("function_call" | "custom_tool_call")
-                    ) {
-                        if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
-                            if !name.is_empty() {
-                                return Some((String::new(), None, vec![format!("{name}: ")]));
+                    match item.get("type").and_then(|t| t.as_str()) {
+                        // A custom (freeform) tool is announced the same way as a
+                        // function call; only the kind differs. The message parser
+                        // and the chatml reader both accept it, so a captured
+                        // turn that called one must count its name here too.
+                        Some("function_call" | "custom_tool_call") => {
+                            if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                                if !name.is_empty() {
+                                    return Some((String::new(), None, vec![format!("{name}: ")]));
+                                }
                             }
                         }
+                        // Codex's `local_shell_call` names the tool implicitly
+                        // and carries the whole argv in `action`. The live
+                        // message parser and the collector already read it, so
+                        // a shell-only turn must not count zero output tokens.
+                        Some("local_shell_call") => {
+                            if let Some(action) = item.get("action") {
+                                return Some((
+                                    String::new(),
+                                    None,
+                                    vec![format!("shell: {action}")],
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -416,7 +451,30 @@ pub fn extract_response_content(
                     }
                 }
             }
+            // Terminal Responses events carry the full `response.output[]`
+            // snapshot (answer, refusal, reasoning, and tool calls).
+            "response.completed" | "response.incomplete" => {
+                if let Some(output) = resp
+                    .get("response")
+                    .and_then(|response| response.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    let (answer, thinking, calls) = extract_responses_output_items(output);
+                    if !answer.is_empty() || !thinking.is_empty() || !calls.is_empty() {
+                        return Some((answer, (!thinking.is_empty()).then_some(thinking), calls));
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    // Non-streaming OpenAI Responses API bodies carry their output items in a
+    // top-level `output` array (disjoint from DashScope native's `output` object).
+    if let Some(output) = resp.get("output").and_then(Value::as_array) {
+        let (answer, thinking, calls) = extract_responses_output_items(output);
+        if !answer.is_empty() || !thinking.is_empty() || !calls.is_empty() {
+            return Some((answer, (!thinking.is_empty()).then_some(thinking), calls));
         }
     }
 
@@ -578,57 +636,100 @@ pub fn extract_response_content(
 /// repeats are missing, which keeps late-joined captures (only the closing
 /// events present) working.
 pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, Vec<String>) {
-    // An empty delta carries no text, so it must not suppress the closing
-    // event's full-text fallback.
-    let saw_delta = |kind: &str| {
-        chunks.iter().any(|chunk| {
-            chunk.get("type").and_then(|t| t.as_str()) == Some(kind)
-                && chunk
-                    .get("delta")
-                    .and_then(|d| d.as_str())
-                    .is_some_and(|delta| !delta.is_empty())
-        })
-    };
-    let saw_text_delta = saw_delta("response.output_text.delta");
-    // A reasoning item repeats the thinking, not the answer, and the two
-    // deltas are separate events: a capture cut after the reasoning item but
-    // before the first answer delta has a reasoning delta and no text delta,
-    // so the text rule alone let the item's thinking land in the answer buffer
-    // while the deltas had already counted it as reasoning.
-    let saw_reasoning_delta = saw_delta("response.reasoning_text.delta")
-        || saw_delta("response.reasoning_summary_text.delta");
-    // A refusal is the call's answer too, and it repeats the same way: the
-    // `response.refusal.done` event closes the deltas, so it is read only
-    // when no refusal delta was captured.
-    let saw_refusal_delta = saw_delta("response.refusal.delta");
-    let repeats_delivered_text = |chunk: &Value| -> bool {
-        match chunk.get("type").and_then(|t| t.as_str()) {
-            Some("response.output_text.done") => saw_text_delta,
-            Some("response.refusal.done") => saw_refusal_delta,
-            Some("response.output_item.done") => {
-                if chunk.get("item").is_some_and(is_reasoning_item) {
-                    saw_reasoning_delta
-                } else {
-                    // A message item repeats its refusal part too.
-                    saw_text_delta || saw_refusal_delta
-                }
-            }
-            _ => false,
-        }
-    };
+    let (responses_text, responses_refusal, _) =
+        OpenAIParser::extract_responses_sse_text_channels(chunks);
+    let mut reasoning_replay = ResponsesReasoningReplay::new(chunks);
+    let mut responses_calls = ResponsesToolCalls::default();
+    let mut orphan_responses_arg_deltas: Vec<(Option<String>, Option<u64>, String)> = Vec::new();
 
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    // A snapshot's tool calls are whole and repeat with every snapshot chunk,
-    // so the last one's calls are kept aside and used only when no delta
-    // fragment carried any — the same delta-wins rule the closing Responses
-    // events follow.
+    // A snapshot's tool calls (e.g. `choices[].message.tool_calls`) are whole
+    // and repeat what deltas delivered, so they are kept aside and used only
+    // when no delta fragment carried any.
     let mut snapshot_tool_calls: Vec<String> = Vec::new();
     for chunk in chunks {
-        if repeats_delivered_text(chunk) {
-            continue;
+        match chunk.get("type").and_then(Value::as_str) {
+            Some(
+                "response.output_text.delta"
+                | "response.output_text.done"
+                | "response.refusal.delta"
+                | "response.refusal.done",
+            ) => {
+                continue;
+            }
+            Some(
+                "response.output_item.added"
+                | "response.function_call_arguments.done"
+                | "response.custom_tool_call_input.done",
+            ) => {
+                responses_calls.observe(chunk);
+                continue;
+            }
+            Some(
+                "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta",
+            ) => {
+                let item_id = chunk.get("item_id").and_then(Value::as_str);
+                let output_index = chunk.get("output_index").and_then(Value::as_u64);
+                if !responses_calls.has_call(item_id, output_index) {
+                    if let Some(delta) = chunk
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .filter(|delta| !delta.is_empty())
+                    {
+                        orphan_responses_arg_deltas.push((
+                            item_id.map(str::to_owned),
+                            output_index,
+                            delta.to_owned(),
+                        ));
+                    }
+                }
+                responses_calls.observe(chunk);
+                continue;
+            }
+            Some("response.output_item.done") => {
+                responses_calls.observe(chunk);
+                if let Some(item) = chunk.get("item") {
+                    if is_reasoning_item(item) {
+                        if let Some(text) = reasoning_replay.take_closing_item_text(chunk) {
+                            reasoning.push_str(&text);
+                        }
+                    }
+                }
+                continue;
+            }
+            Some("response.completed" | "response.incomplete") => {
+                responses_calls.observe(chunk);
+                if let Some(output) = chunk
+                    .get("response")
+                    .and_then(|response| response.get("output"))
+                    .and_then(Value::as_array)
+                {
+                    for (index, item) in output.iter().enumerate() {
+                        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                            if let Some(text) =
+                                reasoning_replay.take_terminal_item_text(item, Some(index as u64))
+                            {
+                                reasoning.push_str(&text);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            None if chunk.get("output").is_some_and(Value::is_array) => {
+                responses_calls.observe(chunk);
+                if let Some(output) = chunk.get("output").and_then(Value::as_array) {
+                    let (answer, thinking, _) = extract_responses_output_items(output);
+                    content.push_str(&answer);
+                    reasoning.push_str(&thinking);
+                }
+                continue;
+            }
+            _ => {}
         }
+
         // A choice carrying `message` instead of `delta` speaks in cumulative
         // snapshots: each frame repeats the answer so far rather than an
         // increment (SysOM's Copilot stream sends nothing else, and an
@@ -637,22 +738,11 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
         // N times; accumulate it the way the SSE merger does — replace when
         // the snapshot extends what we have.
         let snapshot = carries_message_snapshot(chunk);
-        // A closing event replays the complete answer, and `output_text.done`
-        // and the message in `output_item.done` repeat each other when no
-        // delta was captured. Treat it as a replacement rather than another
-        // fragment so the same answer is not appended twice.
-        let closing = is_closing_response_event(chunk);
-        // Reasoning items are the exception: an agentic response interleaves
-        // one with each call it precedes, so several closing items carry
-        // different thinking rather than a repeat of one another.
-        let closing_reasoning = closing && chunk.get("item").is_some_and(is_reasoning_item);
         if let Some((chunk_content, chunk_reasoning, chunk_tool_calls)) =
             extract_response_content(Some(chunk))
         {
             if !chunk_content.is_empty() {
-                if closing {
-                    content = chunk_content;
-                } else if snapshot {
+                if snapshot {
                     accumulate_text(&mut content, &chunk_content);
                 } else {
                     content.push_str(&chunk_content);
@@ -660,9 +750,7 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
             }
             if let Some(reasoning_chunk) = chunk_reasoning {
                 if !reasoning_chunk.is_empty() {
-                    if closing && !closing_reasoning {
-                        reasoning = reasoning_chunk;
-                    } else if snapshot {
+                    if snapshot {
                         accumulate_text(&mut reasoning, &reasoning_chunk);
                     } else {
                         reasoning.push_str(&reasoning_chunk);
@@ -680,11 +768,66 @@ pub(crate) fn merge_response_output_text(chunks: &[Value]) -> (String, String, V
             }
         }
     }
+    content.push_str(&responses_text);
+    content.push_str(&responses_refusal);
+    for (item_id, output_index, delta) in orphan_responses_arg_deltas {
+        let covered = if item_id.is_some() || output_index.is_some() {
+            responses_calls.has_call(item_id.as_deref(), output_index)
+        } else {
+            !responses_calls.is_empty()
+        };
+        if !covered {
+            tool_calls.push(delta);
+        }
+    }
+    for (_, name, arguments) in responses_calls.into_calls() {
+        tool_calls.push(format!("{name}: {arguments}"));
+    }
     if tool_calls.is_empty() {
         tool_calls = snapshot_tool_calls;
     }
 
     (content, reasoning, tool_calls)
+}
+
+fn format_responses_tool_call_item(item: &Value) -> Option<String> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call" | "custom_tool_call") => {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = item
+                .get("arguments")
+                .or_else(|| item.get("input"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (!name.is_empty() || !arguments.is_empty()).then(|| format!("{name}: {arguments}"))
+        }
+        Some("local_shell_call") => {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or("shell");
+            item.get("action").map(|action| format!("{name}: {action}"))
+        }
+        _ => None,
+    }
+}
+
+fn extract_responses_output_items(output: &[Value]) -> (String, String, Vec<String>) {
+    let mut answer = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message" | "reasoning") => {
+                let (item_answer, item_thinking) = read_output_item(item);
+                answer.push_str(&item_answer);
+                thinking.push_str(&item_thinking);
+            }
+            _ => {
+                if let Some(call) = format_responses_tool_call_item(item) {
+                    calls.push(call);
+                }
+            }
+        }
+    }
+    (answer, thinking, calls)
 }
 
 /// Read a finished output item as `(answer text, thinking text)`.
@@ -742,13 +885,18 @@ fn is_reasoning_item(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("reasoning")
 }
 
-/// Whether a chunk is a Responses closing event that carries the complete
-/// answer rather than an incremental delta.
-fn is_closing_response_event(chunk: &Value) -> bool {
-    matches!(
-        chunk.get("type").and_then(Value::as_str),
-        Some("response.output_text.done" | "response.refusal.done" | "response.output_item.done")
-    )
+/// Returns the message or delta object of a choice, treating an explicit
+/// `"message": null` as absent.
+///
+/// Some OpenAI-compatible gateways include `"message": null` next to a
+/// streaming `delta`. Preferring the present-but-null value hid the delta's
+/// content, refusal, reasoning and tool calls from the manual counter and the
+/// drain estimate.
+fn message_or_delta(choice: &Value) -> Option<&Value> {
+    choice
+        .get("message")
+        .filter(|value| !value.is_null())
+        .or_else(|| choice.get("delta").filter(|value| !value.is_null()))
 }
 
 /// A choice that carries `message` instead of `delta` speaks in cumulative
@@ -769,9 +917,12 @@ fn carries_message_snapshot(chunk: &Value) -> bool {
         .get("choices")
         .and_then(|c| c.as_array())
         .is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice.get("message").is_some() && choice.get("delta").is_none())
+            choices.iter().any(|choice| {
+                choice
+                    .get("message")
+                    .is_some_and(|message| !message.is_null())
+                    && choice.get("delta").is_none_or(Value::is_null)
+            })
         })
 }
 
@@ -807,6 +958,7 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
     // applies inside one chunk; without it a stream described its call once per
     // chunk and the counters read the repeated arguments as separate calls.
     let mut native: BTreeMap<u64, String> = BTreeMap::new();
+    let mut gemini_calls = crate::analyzer::message::gemini::GeminiFunctionCallCollector::default();
     for chunk in chunks {
         responses.observe(chunk);
         if let Some(choices) = chunk.get("choices").and_then(Value::as_array) {
@@ -818,7 +970,7 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
                     .get("index")
                     .and_then(Value::as_u64)
                     .unwrap_or(choice_pos as u64);
-                let snapshot = choice.get("message");
+                let snapshot = choice.get("message").filter(|message| !message.is_null());
                 let message = snapshot.or_else(|| choice.get("delta"));
                 let Some(message) = message else {
                     continue;
@@ -894,6 +1046,11 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
         {
             continue;
         }
+        // Non-streaming OpenAI Responses payloads (`output: [...]`) are already
+        // observed by `ResponsesToolCalls::observe` above.
+        if chunk.get("output").is_some_and(Value::is_array) {
+            continue;
+        }
         // The native envelope repeats its answer per chunk, so its calls are
         // folded by slot instead of appended: an appended copy per chunk
         // counted one call several times.
@@ -901,11 +1058,12 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
             collect_native_call_slots(chunk, &mut native);
             continue;
         }
-        // Gemini's stream chunks repeat a candidate's parts, calls included,
-        // the same way; its calls are whole objects per chunk rather than
-        // deltas, so they fold by the same last-value-per-slot rule.
+        // Gemini's stream chunks can carry incremental calls at `parts[0]`,
+        // repeated snapshots, or `streamFunctionCallArguments` `partialArgs`
+        // fragments — reuse the shared assembler so token extraction agrees
+        // with message parsing and drained GenAI enrichment.
         if chunk.get("candidates").is_some_and(Value::is_array) {
-            collect_gemini_call_slots(chunk, &mut native);
+            collect_gemini_calls(chunk, &mut gemini_calls);
             continue;
         }
         // Retain the legacy fragment contract for other compatible providers;
@@ -931,6 +1089,16 @@ pub(crate) fn merge_response_tool_calls(chunks: &[Value]) -> Vec<String> {
         )
         .chain(compatible)
         .chain(native.into_values().filter(|call| !call.is_empty()))
+        .chain(
+            gemini_calls
+                .into_calls()
+                .into_iter()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| {
+                    let arguments = call.args.map(|args| args.to_string()).unwrap_or_default();
+                    format!("{}: {arguments}", call.name)
+                }),
+        )
         .collect()
 }
 
@@ -953,7 +1121,7 @@ fn collect_native_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
         .iter()
         .enumerate()
     {
-        let message = choice.get("message").or_else(|| choice.get("delta"));
+        let message = message_or_delta(choice);
         let Some(message) = message else {
             continue;
         };
@@ -989,12 +1157,11 @@ fn collect_native_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
     }
 }
 
-/// Record the `functionCall` parts of one Gemini stream chunk into `slots`.
-///
-/// Gemini streams by repeating a candidate's parts as whole objects, so a
-/// call arrives again in every chunk. The candidate position and the part
-/// position identify the call; the last value per slot folds the repeats.
-fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeMap<u64, String>) {
+/// Feed the `functionCall` parts of one Gemini stream chunk into `collector`.
+fn collect_gemini_calls(
+    chunk: &Value,
+    collector: &mut crate::analyzer::message::gemini::GeminiFunctionCallCollector,
+) {
     for (candidate_pos, candidate) in chunk
         .get("candidates")
         .and_then(Value::as_array)
@@ -1003,6 +1170,11 @@ fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
         .iter()
         .enumerate()
     {
+        let candidate_index = candidate
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(candidate_pos);
         for (part_pos, part) in candidate
             .get("content")
             .and_then(|content| content.get("parts"))
@@ -1012,25 +1184,36 @@ fn collect_gemini_call_slots(chunk: &Value, slots: &mut std::collections::BTreeM
             .iter()
             .enumerate()
         {
-            let Some(call) = part.get("functionCall") else {
-                continue;
-            };
-            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                continue;
+            if let Some(call) = part.get("functionCall") {
+                collector.push(candidate_index, part_pos, call);
             }
-            let arguments = call
-                .get("args")
-                .map(|args| args.to_string())
-                .unwrap_or_default();
-            let slot = (candidate_pos as u64) << 32 | part_pos as u64;
-            slots.insert(slot, format!("{name}: {arguments}"));
         }
     }
 }
 
-/// Extract role and content from OpenAI message JSON
+/// Extract role and content from OpenAI / Responses message JSON
 fn extract_message(msg: &Value) -> Option<(String, String)> {
+    // Handle Responses API non-message `input` items (`function_call`,
+    // `custom_tool_call`, `local_shell_call`, and their `*_output` replies).
+    if msg.get("role").is_none() {
+        match msg.get("type").and_then(Value::as_str) {
+            Some("function_call" | "custom_tool_call" | "local_shell_call") => {
+                return format_responses_tool_call_item(msg)
+                    .map(|call| ("assistant".to_string(), call));
+            }
+            Some(
+                "function_call_output" | "custom_tool_call_output" | "local_shell_call_output",
+            ) => {
+                let output = match msg.get("output") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) if !v.is_null() => v.to_string(),
+                    _ => String::new(),
+                };
+                return (!output.is_empty()).then(|| ("tool".to_string(), output));
+            }
+            _ => return None,
+        }
+    }
     let role = msg.get("role").and_then(|r| r.as_str())?;
     let mut content = extract_content(msg.get("content")).unwrap_or_default();
     // A replayed conversation keeps the assistant's tool request as a
@@ -1041,7 +1224,11 @@ fn extract_message(msg: &Value) -> Option<(String, String)> {
         for call in calls {
             if let Some(func) = call.get("function") {
                 let name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                let arguments = func.get("arguments").and_then(|a| a.as_str()).unwrap_or("");
+                let arguments = match func.get("arguments") {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(value) if !value.is_null() => value.to_string(),
+                    _ => String::new(),
+                };
                 if !name.is_empty() {
                     if !content.is_empty() {
                         content.push('\n');
@@ -1072,12 +1259,12 @@ fn extract_content(content: Option<&Value>) -> Option<String> {
         Value::Array(parts) => {
             let text: String = parts
                 .iter()
-                .filter_map(|p| {
-                    if p.get("type").and_then(|t| t.as_str()) == Some("text") {
+                .filter_map(|p| match p.get("type").and_then(|t| t.as_str()) {
+                    Some("text" | "input_text" | "output_text") => {
                         p.get("text").and_then(|t| t.as_str())
-                    } else {
-                        None
                     }
+                    Some("refusal") => p.get("refusal").and_then(|r| r.as_str()),
+                    _ => None,
                 })
                 .collect::<Vec<_>>()
                 .join("");
@@ -1459,6 +1646,61 @@ mod tests {
         assert!(tool_calls.is_empty());
     }
 
+    /// A gateway may emit `"message": null` alongside a streaming `delta`.
+    /// Treating the null value as a present message hid the delta's content
+    /// and tool calls from the manual counters and the drain estimate, while
+    /// the live message parser kept them.
+    #[test]
+    fn test_null_message_does_not_hide_delta() {
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "message": null, "delta": {"content": "hello there"}}]
+        });
+        let (content, reasoning, tool_calls) =
+            extract_response_content(Some(&chunk)).expect("the delta content must be extracted");
+        assert_eq!(content, "hello there");
+        assert!(reasoning.is_none());
+        assert!(tool_calls.is_empty());
+
+        let tool_chunk = serde_json::json!({
+            "choices": [{"index": 0, "message": null, "delta": {"tool_calls": [
+                {"index": 0, "function": {"name": "lookup", "arguments": "{}"}}
+            ]}}]
+        });
+        let (_, _, tool_calls) = extract_response_content(Some(&tool_chunk))
+            .expect("the delta tool call must be extracted");
+        assert_eq!(tool_calls, vec!["lookup: {}".to_string()]);
+        assert_eq!(
+            merge_response_tool_calls(&[tool_chunk]),
+            vec!["lookup: {}".to_string()]
+        );
+
+        assert_eq!(
+            merge_response_output_text(&[chunk]).0,
+            "hello there",
+            "a null message must not turn a delta chunk into a snapshot"
+        );
+    }
+
+    /// The mirror case: a gateway repeats a whole `message` frame beside
+    /// `"delta": null`. A present-but-null delta must count as absent, or the
+    /// cumulative snapshots are appended as increments and the answer is
+    /// counted twice.
+    #[test]
+    fn test_null_delta_does_not_hide_message_snapshot() {
+        let first = serde_json::json!({
+            "choices": [{"index": 0, "message": {"content": "hello"}, "delta": null}]
+        });
+        let second = serde_json::json!({
+            "choices": [{"index": 0, "message": {"content": "hello world"}, "delta": null}]
+        });
+        assert!(carries_message_snapshot(&first));
+        assert_eq!(
+            merge_response_output_text(&[first, second]).0,
+            "hello world",
+            "a cumulative snapshot repeated beside a null delta must not be appended"
+        );
+    }
+
     /// An OpenAI-compatible gateway's final frame can be a whole `message`
     /// after a run of deltas; the snapshot completes the text instead of
     /// appending to it.
@@ -1527,9 +1769,9 @@ mod tests {
             "every closing reasoning item carries different thinking and must be kept"
         );
 
-        // Accumulating the closing items must not weaken the delta-wins rule:
-        // when the thinking arrived as deltas, `repeats_delivered_text` drops
-        // every closing reasoning item whatever their number.
+        // Accumulating closing items must not weaken legacy identity-less
+        // suppression: when the thinking arrived as deltas, replay filtering
+        // drops every closing reasoning item whatever their number.
         let with_deltas = vec![
             serde_json::json!({"type": "response.reasoning_text.delta", "delta": "Check the logs. "}),
             serde_json::json!({"type": "response.reasoning_text.delta", "delta": "Then retry."}),
@@ -1541,8 +1783,22 @@ mod tests {
         let (_content, reasoning, _tool_calls) = merge_response_output_text(&with_deltas);
         assert_eq!(
             reasoning, "Check the logs. Then retry.",
-            "delivered deltas supersede every closing reasoning item"
+            "delivered identity-less deltas supersede every closing reasoning item"
         );
+    }
+
+    #[test]
+    fn test_merge_response_output_text_scopes_reasoning_replay_to_the_item() {
+        let chunks = vec![
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0,
+                "item": {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Inspect logs. "}]}}),
+            serde_json::json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_1", "output_index": 1, "summary_index": 0, "delta": "Then retry."}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 1,
+                "item": {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Then retry."}]}}),
+        ];
+
+        let (_content, reasoning, _tool_calls) = merge_response_output_text(&chunks);
+        assert_eq!(reasoning, "Inspect logs. Then retry.");
     }
 
     /// Reasoning and tool fragments pass through the same merge unchanged.
@@ -1802,6 +2058,45 @@ mod tests {
         // exact string they expect.
         let joined = "read_file: ".to_string() + "{\"path\":" + "\"/tmp/a.md\"}";
         assert_eq!(joined, "read_file: {\"path\":\"/tmp/a.md\"}");
+    }
+
+    /// Codex's Responses protocol announces a shell call as
+    /// `local_shell_call`, with the argv in `action` and the tool name
+    /// implicit. The live message parser and the collector already read that
+    /// shape, but the manual counter and drain estimate counted a shell-only
+    /// turn as zero output tokens.
+    #[test]
+    fn test_responses_api_local_shell_call_yields_a_tool_call() {
+        let added = serde_json::json!({
+            "type": "response.output_item.added",
+            "output_index": 0,
+            "item": {
+                "type": "local_shell_call",
+                "id": "lsc_1",
+                "call_id": "call_shell",
+                "action": {"type": "exec", "command": ["ls", "-l"]},
+            },
+        });
+        let (content, reasoning, tool_calls) =
+            extract_response_content(Some(&added)).expect("the shell call must be extracted");
+        assert_eq!(content, "");
+        assert!(reasoning.is_none());
+        assert_eq!(
+            tool_calls,
+            vec![format!(
+                "shell: {}",
+                serde_json::json!({"type": "exec", "command": ["ls", "-l"]})
+            )]
+        );
+
+        let (_, _, merged) = merge_response_output_text(&[added]);
+        assert_eq!(
+            merged,
+            vec![format!(
+                "shell: {}",
+                serde_json::json!({"type": "exec", "command": ["ls", "-l"]})
+            )]
+        );
     }
 
     /// A custom (freeform) tool call is announced and streamed exactly like a
@@ -2406,5 +2701,321 @@ mod tests {
         assert_eq!(content, "the answer");
         assert_eq!(tool_calls.len(), 1);
         assert!(tool_calls[0].starts_with("get_weather: "));
+    }
+
+    /// Qoder's gateway sends the tool-call arguments as a complete object
+    /// inside its `statusCode`/`body` envelope. The estimate used to read only
+    /// text arguments, so a fallback estimate counted `name: ` and dropped the
+    /// parameter text. Only the enveloped path gains the object read: a plain
+    /// OpenAI body keeps the text-only behaviour, so no other provider's
+    /// estimate moves.
+    #[test]
+    fn test_qoder_envelope_object_arguments_join_the_estimate() {
+        let inner = serde_json::json!({
+            "choices": [{"message": {
+                "content": "",
+                "tool_calls": [{"function": {
+                    "name": "lookup",
+                    "arguments": {"city": "Paris"}
+                }}]
+            }}]
+        });
+        let enveloped = serde_json::json!({
+            "statusCode": 200,
+            "statusCodeValue": 200,
+            "body": inner.to_string()
+        });
+        let (_, _, tool_calls) =
+            extract_response_content(Some(&enveloped)).expect("an enveloped call must extract");
+        assert_eq!(tool_calls, vec![r#"lookup: {"city":"Paris"}"#.to_string()]);
+
+        let plain = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [{"function": {
+                "name": "lookup", "arguments": {"city": "Paris"}
+            }}]}}]
+        });
+        let (_, _, tool_calls) =
+            extract_response_content(Some(&plain)).expect("the call name still extracts");
+        assert_eq!(tool_calls, vec!["lookup: ".to_string()]);
+    }
+
+    #[test]
+    fn responses_terminal_and_nonstreaming_extract_content_reasoning_and_tool_calls() {
+        let incomplete = serde_json::json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp_inc_1",
+                "status": "incomplete",
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_1",
+                        "content": [{"type": "reasoning_text", "text": "Think "}],
+                        "summary": [{"type": "summary_text", "text": "Plan"}]
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Partial"}]
+                    },
+                    {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_1",
+                        "name": "bash",
+                        "arguments": "{\"cmd\":\"ls\"}"
+                    },
+                    {
+                        "type": "local_shell_call",
+                        "id": "sh_1",
+                        "call_id": "call_2",
+                        "action": {"type": "exec", "command": ["pwd"]}
+                    }
+                ]
+            }
+        });
+        let (content, reasoning, calls) =
+            extract_response_content(Some(&incomplete)).expect("terminal event extracts");
+        assert_eq!(content, "Partial");
+        assert_eq!(reasoning.as_deref(), Some("Think Plan"));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], r#"bash: {"cmd":"ls"}"#);
+        assert!(calls[1].starts_with("shell: "));
+
+        // Non-streaming Responses JSON (top-level `output` array).
+        let non_streaming = serde_json::json!({
+            "id": "resp_ns_1",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Reason"}]
+                },
+                {
+                    "type": "message",
+                    "content": [
+                        {"type": "output_text", "text": "Hello "},
+                        {"type": "refusal", "refusal": "declined"}
+                    ]
+                },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_3",
+                    "name": "apply_patch",
+                    "input": "*** Begin Patch"
+                }
+            ]
+        });
+        let (content, reasoning, calls) =
+            extract_response_content(Some(&non_streaming)).expect("non-streaming body extracts");
+        assert_eq!(content, "Hello declined");
+        assert_eq!(reasoning.as_deref(), Some("Reason"));
+        assert_eq!(calls, vec!["apply_patch: *** Begin Patch"]);
+        // Non-streaming Responses passed through `merge_response_tool_calls` must emit once.
+        assert_eq!(
+            merge_response_tool_calls(&[non_streaming]),
+            vec!["apply_patch: *** Begin Patch"]
+        );
+    }
+
+    #[test]
+    fn merge_response_output_recovers_terminal_and_dedups_complete_streams() {
+        let terminal_only = vec![serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]},
+                    {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Part 1. "}]},
+                    {"type": "message", "id": "msg_2", "content": [{"type": "output_text", "text": "Part 2."}]},
+                    {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}
+                ]
+            }
+        })];
+        let (content, reasoning, calls) = merge_response_output_text(&terminal_only);
+        assert_eq!(content, "Part 1. Part 2.");
+        assert_eq!(reasoning, "Step 1");
+        assert_eq!(calls, vec!["read: {}"]);
+        assert_eq!(merge_response_tool_calls(&terminal_only), vec!["read: {}"]);
+
+        // Complete stream with deltas + output_item.done + response.completed must count once.
+        let complete = vec![
+            serde_json::json!({"type": "response.reasoning_summary_text.delta", "item_id": "rs_0", "output_index": 0, "summary_index": 0, "delta": "Step 1"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]}}),
+            serde_json::json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 1, "delta": "Answer"}),
+            serde_json::json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 1, "text": "Answer"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Answer"}]}}),
+            serde_json::json!({"type": "response.output_item.added", "output_index": 2, "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": ""}}),
+            serde_json::json!({"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 2, "delta": "{}"}),
+            serde_json::json!({"type": "response.output_item.done", "output_index": 2, "item": {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}}),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]},
+                        {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Answer"}]},
+                        {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}
+                    ]
+                }
+            }),
+        ];
+        let (content, reasoning, calls) = merge_response_output_text(&complete);
+        assert_eq!(content, "Answer");
+        assert_eq!(reasoning, "Step 1");
+        assert_eq!(calls, vec!["read: {}"]);
+        assert_eq!(merge_response_tool_calls(&complete), vec!["read: {}"]);
+    }
+
+    #[test]
+    fn merge_response_output_text_merges_partial_tool_announcement_and_sibling_terminal_items() {
+        let chunks = vec![
+            serde_json::json!({
+                "type": "response.output_text.delta",
+                "item_id": "msg_a",
+                "output_index": 0,
+                "delta": "First. "
+            }),
+            serde_json::json!({
+                "type": "response.output_item.added",
+                "output_index": 2,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_a",
+                    "call_id": "call_a",
+                    "name": "search",
+                    "arguments": ""
+                }
+            }),
+            serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "id": "msg_a",
+                            "content": [{"type": "output_text", "text": "First. "}]
+                        },
+                        {
+                            "type": "message",
+                            "id": "msg_b",
+                            "content": [{"type": "output_text", "text": "Second."}]
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_a",
+                            "call_id": "call_a",
+                            "name": "search",
+                            "arguments": "{\"q\":\"rust\"}"
+                        },
+                        {
+                            "type": "function_call",
+                            "id": "fc_b",
+                            "call_id": "call_b",
+                            "name": "read",
+                            "arguments": "{\"path\":\"lib.rs\"}"
+                        }
+                    ]
+                }
+            }),
+        ];
+        let (content, reasoning, calls) = merge_response_output_text(&chunks);
+        assert_eq!(content, "First. Second.");
+        assert!(reasoning.is_empty());
+        assert_eq!(
+            calls,
+            vec!["search: {\"q\":\"rust\"}", "read: {\"path\":\"lib.rs\"}"]
+        );
+    }
+
+    #[test]
+    fn extract_token_data_reads_responses_request_and_nonstreaming_response() {
+        let request = serde_json::json!({
+            "model": "gpt-5",
+            "instructions": "Be concise.",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Check files"}]},
+                {"type": "function_call", "call_id": "c1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "a.rs"}
+            ],
+            "tools": [{"type": "function", "name": "ls"}]
+        });
+        let response = serde_json::json!({
+            "id": "resp_1",
+            "object": "response",
+            "model": "gpt-5",
+            "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Found a.rs"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "Only a.rs exists."}]}
+            ]
+        });
+        let data = extract_token_data(Some(&request), Some(&response))
+            .expect("Responses request + response must extract");
+        assert_eq!(data.model, "gpt-5");
+        assert_eq!(data.request_messages.len(), 4);
+        assert_eq!(data.request_messages[0].role, "system");
+        assert_eq!(data.request_messages[0].content, "Be concise.");
+        assert_eq!(data.request_messages[1].content, "Check files");
+        assert_eq!(data.request_messages[2].role, "assistant");
+        assert_eq!(data.request_messages[2].content, "ls: {}");
+        assert_eq!(data.request_messages[3].role, "tool");
+        assert_eq!(data.request_messages[3].content, "a.rs");
+        assert_eq!(data.tools.len(), 1);
+        assert_eq!(data.reasoning_content.as_deref(), Some("Found a.rs"));
+        assert_eq!(data.response_content[0].content, "Only a.rs exists.");
+    }
+
+    #[test]
+    fn merge_response_output_text_recovers_full_refusal_after_partial_delta() {
+        for partial in ["I can't", "with that."] {
+            let chunks = vec![
+                serde_json::json!({"type": "response.refusal.delta", "item_id": "msg_1", "output_index": 0, "delta": partial}),
+                serde_json::json!({"type": "response.refusal.done", "item_id": "msg_1", "output_index": 0, "refusal": "I can't help with that."}),
+            ];
+            let (content, reasoning, tool_calls) = merge_response_output_text(&chunks);
+            assert_eq!(content, "I can't help with that.", "partial={partial:?}");
+            assert!(reasoning.is_empty());
+            assert!(tool_calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_merge_response_tool_calls_preserves_distinct_gemini_calls_and_partial_args() {
+        let chunks = vec![
+            serde_json::json!({
+                "candidates": [
+                    {"index": 0, "content": {"parts": []}},
+                    {"index": 1, "content": {"parts": [
+                        {"functionCall": {
+                            "id": "c1",
+                            "name": "write_file",
+                            "partialArgs": [{"jsonPath": "$.path", "stringValue": "a.rs"}],
+                            "willContinue": true
+                        }}
+                    ]}}
+                ]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"parts": [
+                    {"functionCall": {}}
+                ]}}]
+            }),
+            serde_json::json!({
+                "candidates": [{"index": 1, "content": {"parts": [
+                    {"functionCall": {"id": "c2", "name": "read_file", "args": {"path": "b.rs"}}}
+                ]}}]
+            }),
+        ];
+        let merged = merge_response_tool_calls(&chunks);
+        assert_eq!(
+            merged,
+            vec![
+                r#"write_file: {"path":"a.rs"}"#.to_string(),
+                r#"read_file: {"path":"b.rs"}"#.to_string(),
+            ]
+        );
     }
 }

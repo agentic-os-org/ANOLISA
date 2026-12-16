@@ -148,7 +148,22 @@ test("Post replacement returns the native directive after all observers", async 
   assert.equal(f.state.closes, 0);
 });
 
-test("failure callbacks reject a replacement instead of changing native error semantics", async () => {
+test("resident Bash failure adopts the reviewed reason once", async () => {
+  const f = fixture();
+  f.resident.config.hooks[0].replace_result = true;
+  const replacement = { decision: "block", reason: "Exit code 7\nsafe" };
+  let calls = 0;
+  f.resident.scope.invoke = async () => {
+    calls++;
+    return { code: 0, stdout: Buffer.from(JSON.stringify(replacement)) };
+  };
+  const payload = { hook_event_name: "PostToolUseFailure", tool_name: "Bash", error: "Exit code 7\noriginal" };
+  assert.deepEqual(await postTools(f.resident, payload), replacement);
+  assert.equal(calls, 1);
+  assert.equal(f.state.closes, 0);
+});
+
+test("failure callbacks reject a success directive", async () => {
   const f = fixture();
   f.resident.config.hooks[0].replace_result = true;
   f.resident.scope.invoke = async () => ({ code: 0, stdout: Buffer.from(JSON.stringify({

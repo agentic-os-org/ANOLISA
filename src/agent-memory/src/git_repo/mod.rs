@@ -276,10 +276,7 @@ pub fn revert(root: &Path, root_fd: BorrowedFd<'_>, path: &str) -> Result<String
         MemoryError::InvalidArgument(format!("'{path}' is not a regular file at HEAD"))
     })?;
 
-    // Write back through the sandbox. assert_no_symlink_traversal on the
-    // parent closes the gap that std::fs::create_dir_all leaves open;
-    // safe_fs::write itself uses openat2 with NO_SYMLINKS so the final
-    // open cannot follow a leaf symlink either (live or dangling).
+    // Keep parent creation and the final write on the existing sandbox paths.
     let rel_path = Path::new(path);
     if let Some(parent) = rel_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -288,7 +285,21 @@ pub fn revert(root: &Path, root_fd: BorrowedFd<'_>, path: &str) -> Result<String
             std::fs::create_dir_all(&parent_abs)?;
         }
     }
-    crate::safe_fs::write(root_fd, rel_path, blob.content())?;
+    match crate::safe_fs::write_create_new(root_fd, rel_path, blob.content()) {
+        Err(MemoryError::AlreadyExists(_)) => {
+            // Stage in private repository metadata so a failed write leaves
+            // the working copy intact. A linked worktree uses mount metadata.
+            let staging_dir = repo
+                .workdir()
+                .and_then(|workdir| repo.path().strip_prefix(workdir).ok())
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new(".anolisa"));
+            crate::safe_fs::write_atomic(root_fd, staging_dir, rel_path, blob.content())?;
+        }
+        result => {
+            result?;
+        }
+    }
 
     // Restoring HEAD content needs no new commit. Staging the whole mount
     // here would commit unrelated edits and consume their own undo.

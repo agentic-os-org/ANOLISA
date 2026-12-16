@@ -13,6 +13,7 @@
     "license",
     "install",
     "setup_workflow",
+    "contribution",
     "documentation",
     "components",
     "platform_support"
@@ -22,10 +23,38 @@
     "project": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "description"],
+      "required": ["name", "full_name", "description", "positioning", "not_a", "layers"],
       "properties": {
         "name": {"const": "ANOLISA"},
-        "description": {"type": "string", "minLength": 1}
+        "full_name": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "positioning": {"type": "string", "minLength": 1},
+        "not_a": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        },
+        "layers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "summary", "components"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+              "name": {"type": "string", "minLength": 1},
+              "summary": {"type": "string", "minLength": 1},
+              "components": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"type": "string", "pattern": "^[a-z0-9-]+$"},
+                "uniqueItems": true
+              }
+            }
+          }
+        }
       }
     },
     "repository": {"type": "string", "pattern": "^https://"},
@@ -80,6 +109,32 @@
         },
         "selection_rule": {"type": "string", "minLength": 1},
         "confirmation_rule": {"type": "string", "minLength": 1}
+      }
+    },
+    "contribution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "guide_url",
+        "tracks_url",
+        "workflow_url",
+        "governance_url",
+        "roadmap_url",
+        "good_first_issue_url",
+        "help_wanted_url",
+        "claim_command",
+        "claim_lifecycle_spec"
+      ],
+      "properties": {
+        "guide_url": {"type": "string", "pattern": "^https://"},
+        "tracks_url": {"type": "string", "pattern": "^https://"},
+        "workflow_url": {"type": "string", "pattern": "^https://"},
+        "governance_url": {"type": "string", "pattern": "^https://"},
+        "roadmap_url": {"type": "string", "pattern": "^https://"},
+        "good_first_issue_url": {"type": "string", "pattern": "^https://"},
+        "help_wanted_url": {"type": "string", "pattern": "^https://"},
+        "claim_command": {"const": "/claim"},
+        "claim_lifecycle_spec": {"type": "string", "pattern": "^https://"}
       }
     },
     "documentation": {

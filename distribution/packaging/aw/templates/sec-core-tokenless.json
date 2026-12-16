@@ -1,5 +1,19 @@
 {
   "format": 1,
+  "capabilities": {
+    "sec-core": {
+      "provider": "security",
+      "select": {
+        "shell_scan": "enforce"
+      }
+    },
+    "tokenless": {
+      "provider": "tokenless",
+      "select": {
+        "tool_output_compression": "best_effort"
+      }
+    }
+  },
   "packages": [],
   "constraints": [
     {
@@ -13,7 +27,7 @@
   ],
   "providers": {
     "security": {
-      "protocol": "aw-provider/v1alpha1",
+      "protocol": "aw-provider/v1alpha2",
       "transport": {
         "type": "stdio",
         "location": "agent",
@@ -44,7 +58,7 @@
       }
     },
     "tokenless": {
-      "protocol": "aw-provider/v1alpha1",
+      "protocol": "aw-provider/v1alpha2",
       "transport": {
         "type": "stdio",
         "location": "agent",
@@ -53,11 +67,7 @@
           "--cli",
           "${TOKENLESS_CLI}",
           "--data-dir",
-          "${STATE}/tokenless",
-          "--rtk",
-          "${RTK_BINARY}",
-          "--rtk-sha256",
-          "${RTK_SHA256}"
+          "${STATE}/tokenless"
         ]
       },
       "timeout_ms": 2000,
@@ -89,8 +99,27 @@
       "required": true,
       "steps": [
         {
+          "id": "rewrite-command",
+          "match": {
+            "tools": [
+              "native:qoder:Bash"
+            ]
+          },
+          "provider": "tokenless",
+          "operation": "pre_tool",
+          "effects": [
+            "replace_input"
+          ],
+          "on_error": "block"
+        },
+        {
           "id": "scan-code",
-          "match": {"tools": ["native:qoder:Bash", "native:openclaw:exec"]},
+          "match": {
+            "tools": [
+              "native:qoder:Bash",
+              "native:openclaw:exec"
+            ]
+          },
           "provider": "security",
           "operation": "scan_code",
           "effects": [
@@ -100,7 +129,12 @@
           "on_error": "block"
         },
         {
-          "id": "rewrite-command",
+          "id": "retry-command-openclaw",
+          "match": {
+            "tools": [
+              "native:openclaw:exec"
+            ]
+          },
           "provider": "tokenless",
           "operation": "pre_tool",
           "effects": [
@@ -116,7 +150,12 @@
       "steps": [
         {
           "id": "observe-completion",
-          "match": {"tools": ["native:qoder:Bash", "native:openclaw:exec"]},
+          "match": {
+            "tools": [
+              "native:qoder:Bash",
+              "native:openclaw:exec"
+            ]
+          },
           "provider": "security",
           "operation": "observe_tool",
           "effects": [

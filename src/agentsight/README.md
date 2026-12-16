@@ -248,7 +248,12 @@ npm install
 npm run dev          # starts webpack-dev-server on http://localhost:3004
 ```
 
-When finished, run `make build-frontend && cargo build --release` to embed the updated UI.
+Stop the dev server, then return to the AgentSight directory to rebuild the binary with the updated UI.
+
+```bash
+cd ..
+make build-frontend && cargo build --release
+```
 
 ### Resource Benchmarking (Linux)
 
@@ -319,6 +324,11 @@ sudo anolisa --install-mode system install agentsight
 AgentSight requires Linux system mode. This installs the AgentSight service and
 the `agentsight-enforcer` service together.
 
+Enforcer file open/write and connect blocking additionally requires an active BPF LSM and
+matching loaded hooks. Block policies for these operations are rejected when that support is
+unavailable; see the
+[integration guide](../../docs/user-guide/en/agentsight/integrations.md#agentsight-enforcer-risk-enforcement).
+
 ### Install via RPM
 
 ```bash
@@ -331,6 +341,8 @@ Installs:
 - `/usr/bin/agentsight-start` — trace/serve supervisor
 - `/usr/lib/systemd/system/agentsight.service` — AgentSight system unit
 - `/usr/lib/systemd/system/agentsight-enforcer.service` — enforcement system unit
+- `/usr/share/agentsight/adapters/dsh/` — DSH plugin resources, from the recommended
+  `agentsight-plugins` package; skipped when weak dependencies are disabled
 
 The RPM is a Linux system package. When both units run, AgentSight is ordered
 after the enforcer.
@@ -461,6 +473,16 @@ See the [CLI reference](../../docs/user-guide/en/agentsight/cli-reference.md) fo
 
 AgentSight is configured via `agentsight.json` (default path `/etc/agentsight/config.json`; falls back to embedded defaults if absent).
 
+Defaults include Qoder CLI discovery and its legacy `*.qoder.sh` gateway.
+On Linux, the existing TLS probes feed decoded requests, native session IDs,
+tool calls, and wrapped SSE token usage into the observation pipeline.
+See the [configuration guide](../../docs/user-guide/en/agentsight/configuration.md)
+for existing-config migration and protocol coverage limits.
+
+On Linux, the optional `ws_ckpt` settings connect AgentSight to a local checkpoint
+daemon. Rollback is disabled by default. See the
+[workspace snapshot configuration](../../docs/user-guide/en/agentsight/configuration.md#workspace-snapshot-backend-linux).
+
 ### SQLite Storage (`storage`)
 
 `agentsight.json` schema v5 gives every AgentSight-owned SQLite store the same three policy keys:
@@ -582,6 +604,7 @@ Token parsing supports multiple LLM API formats:
 ## Batch concurrency
 
 The batch script accepts opt-in `--jobs 1..8` (default 1), with bounded concurrent invocations and ordered output.
+`--limit` accepts non-negative integers; `0` selects no files.
 See the [CLI reference](../../docs/user-guide/en/agentsight/cli-reference.md) for usage and limits.
 
 ## Origins

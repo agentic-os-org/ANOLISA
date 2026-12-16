@@ -1,10 +1,10 @@
-//! Pure Hook policy admission over one exact configuration snapshot.
+//! Hook policy admission over one configuration and its pinned profile files.
 //!
-//! `aw_provider::admission` owns the event, effect, selector and failure-action
-//! rules. This module binds their output to the parsed configuration, target,
-//! Adapter evidence and exact-byte revision that produced it. Admission starts
-//! no process, opens no socket and writes no journal. Native Hook readiness,
-//! Agent authorization and tool dispatch checks remain caller responsibilities.
+//! This module owns the event, effect, selector and failure-action admission
+//! rules, and binds their output to the parsed configuration, target, Adapter
+//! evidence and exact-byte revision that produced it. Admission starts no
+//! process, opens no socket and writes no journal. Native Hook readiness, Agent
+//! authorization and tool dispatch checks remain caller responsibilities.
 //!
 //! Admitted types have private fields and no public constructor or
 //! deserializer:
@@ -15,6 +15,7 @@
 //!     revision: String::new(),
 //!     target: String::new(),
 //!     capabilities: unimplemented!(),
+//!     providers: unimplemented!(),
 //!     steps: Vec::new(),
 //! };
 //! ```
@@ -33,11 +34,128 @@
 //! }
 //! ```
 
+mod rules;
+mod selection;
+
+pub use aw_provider::ProviderEvidence;
+pub(crate) use rules::admitted_handoff;
+pub use rules::{admit, preflight};
+pub use selection::{matches_tool_selectors, projected_out_steps, ProjectedOutStep};
+
 use aw_config::{Configuration, Validator};
-use aw_provider::admission::{self, AdapterCapabilities, AdmittedStep, ProviderEvidence};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+
+/// Trusted Adapter evidence for a specific version and interaction entrypoint.
+///
+/// The embedding application supplies this evidence independently of Provider
+/// claims. Admission does not probe the Agent or certify the supplied version.
+#[derive(Clone, Debug)]
+pub struct AdapterCapabilities {
+    /// Whether this entrypoint adopts tool input after native permission checks.
+    pub post_permission: bool,
+    /// One of the adapters declared by the configuration contract.
+    pub adapter: String,
+    /// The actual Agent version whose capabilities were established by the caller.
+    pub version: String,
+    /// The validated interaction mode, such as a print or interactive entrypoint.
+    pub entrypoint: String,
+    /// Supported effects by event, restricted to this library's initial surface.
+    pub events: BTreeMap<String, Vec<String>>,
+    /// Additional failure actions supported by each event at this exact entrypoint.
+    pub failure_actions: BTreeMap<String, Vec<String>>,
+}
+
+impl AdapterCapabilities {
+    pub(crate) fn valid_handoff(&self) -> bool {
+        !self.post_permission
+            || self
+                .events
+                .get("tool.before")
+                .is_some_and(|effects| effects.iter().any(|effect| effect == "replace_input"))
+    }
+}
+
+/// One configured step checked against the implementation and Adapter.
+///
+/// Structured steps returned by [`admit`] have also passed Provider admission;
+/// native steps require no Provider handshake. Steps returned by [`preflight`]
+/// remain candidates, and public fields carry no proof
+/// of admission. This is not an executable Core plan or a Ready status. Runtime
+/// binding, budgets, process ownership and adoption remain Host concerns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmittedStep {
+    /// Explicit lifecycle assurance, absent on legacy steps.
+    pub assurance: Option<String>,
+    /// Whether this step adopts execution arguments after native permission checks.
+    pub post_permission: bool,
+    /// The event that selects this step.
+    pub event: String,
+    /// The step identifier within its event.
+    pub step_id: String,
+    /// The named Provider in the desired configuration.
+    pub provider: String,
+    /// Structured Provider evaluation or uninterpreted native hook execution.
+    pub execution: StepExecution,
+    /// The Host action required when Provider execution fails.
+    pub on_error: String,
+    /// Event-level tool selectors; intersected with the step selectors.
+    pub event_tools: Vec<String>,
+    /// Step-level tool selectors; omitted configuration admits all tools.
+    pub step_tools: Vec<String>,
+}
+
+impl AdmittedStep {
+    /// Match a validated normalized event against both configured tool selectors.
+    ///
+    /// Standard selectors compare `tool.name`; exact native selectors compare the
+    /// Adapter ID and retained `tool.native_name`. No aliases or globs are inferred.
+    /// A mismatch still consumes the step and participates in ordered completion.
+    pub fn matches_tool(&self, event: &Value) -> bool {
+        selection::matches_tool_selectors(
+            &self.event_tools,
+            &self.step_tools,
+            event["agent"]["adapter"].as_str(),
+            event["tool"]["name"].as_str(),
+            event["tool"]["native_name"].as_str(),
+        )
+    }
+}
+
+/// Execution contract selected by the configured protocol or its documented default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepExecution {
+    /// Invoke a boolean command once; the Host projects configured effects.
+    Hook {
+        /// Effects to request when the command returns true.
+        effects: Vec<String>,
+        /// Optional configured explanation for a match.
+        reason_code: Option<String>,
+    },
+    /// Validate requests and candidate effects with aw-provider/v1alpha2.
+    Provider {
+        /// Operation declared by the Provider.
+        operation: String,
+        /// Requested effects checked against Provider and Adapter evidence.
+        effects: Vec<String>,
+    },
+    /// Preserve raw callback input, output and process status for the Adapter.
+    Native,
+}
+
+impl StepExecution {
+    /// Whether this structured step requests a pre-tool input replacement.
+    pub fn replaces_input(&self) -> bool {
+        matches!(self, Self::Provider { effects, .. } if effects.iter().any(|effect| effect == "replace_input"))
+    }
+
+    /// Whether this structured step requests a model-visible text replacement.
+    pub fn replaces_result(&self) -> bool {
+        matches!(self, Self::Provider { effects, .. } if effects.iter().any(|effect| effect == "replace_result"))
+    }
+}
 
 /// Admission failures; diagnostics omit configuration values.
 #[derive(Debug, thiserror::Error)]
@@ -46,8 +164,8 @@ pub enum AdmissionError {
     #[error(transparent)]
     Configuration(#[from] aw_config::Error),
     /// Static or evidence-based capability admission rejected the policy.
-    #[error(transparent)]
-    Provider(#[from] aw_provider::Error),
+    #[error("policy admission rejected: {0}")]
+    Rejected(&'static str),
 }
 
 /// Stateless admission entrypoint holding the compiled configuration schema.
@@ -74,7 +192,7 @@ impl AdmissionEngine {
     ///
     /// # Errors
     /// Returns [`AdmissionError::Configuration`] for an invalid document and
-    /// [`AdmissionError::Provider`] for an unsupported target, event, effect,
+    /// [`AdmissionError::Rejected`] for an unsupported target, event, effect,
     /// selector, transport or failure action.
     pub fn preflight(
         &self,
@@ -82,14 +200,20 @@ impl AdmissionEngine {
         target: &str,
         capabilities: AdapterCapabilities,
     ) -> Result<PolicyCandidate, AdmissionError> {
+        self.load(bytes, target)?.preflight(capabilities)
+    }
+
+    /// Freeze the inputs before selecting Adapter evidence from the configured profiles.
+    ///
+    /// # Errors
+    /// Rejects invalid configuration, targets or profile assets.
+    pub fn load(&self, bytes: &[u8], target: &str) -> Result<AdmissionInput, AdmissionError> {
         let config = self.validator.parse(bytes)?;
-        let requirements = admission::preflight(&config, target, &capabilities)?;
-        Ok(PolicyCandidate {
+        Ok(AdmissionInput {
+            profiles: crate::instrumentation::Profiles::load(&config, target)?,
             config,
             revision: format!("{:x}", Sha256::digest(bytes)),
             target: target.to_owned(),
-            capabilities,
-            requirements,
         })
     }
 
@@ -100,54 +224,99 @@ impl AdmissionEngine {
     /// evidence. The candidate is consumed so its snapshot stays fixed.
     ///
     /// # Errors
-    /// Returns [`AdmissionError::Provider`] for missing or mismatched evidence or
-    /// any static rule rejected by the shared Provider admission.
+    /// Returns [`AdmissionError::Rejected`] for missing or mismatched evidence.
     pub fn admit(
         &self,
         candidate: PolicyCandidate,
         providers: &BTreeMap<String, ProviderEvidence>,
     ) -> Result<AdmittedPolicy, AdmissionError> {
         let PolicyCandidate {
+            input,
+            capabilities,
+            requirements,
+        } = candidate;
+        let AdmissionInput {
             config,
             revision,
             target,
-            capabilities,
-            requirements: _,
-        } = candidate;
-        let steps = admission::admit(&config, &target, &capabilities, providers)?;
+            ..
+        } = input;
+        let steps =
+            rules::admit_requirements(&config, requirements, &capabilities.adapter, providers)?;
         Ok(AdmittedPolicy {
             config,
             revision,
             target,
             capabilities,
+            providers: providers.clone(),
             steps,
+        })
+    }
+}
+
+/// A configuration and its target's pinned files, scoped to one admission.
+pub struct AdmissionInput {
+    profiles: crate::instrumentation::Profiles,
+    config: Configuration,
+    revision: String,
+    target: String,
+}
+
+impl AdmissionInput {
+    /// The configuration used to select the target.
+    pub fn configuration(&self) -> &Configuration {
+        &self.config
+    }
+
+    /// The exact files used to derive the capability ceiling.
+    pub fn profiles(&self) -> &crate::instrumentation::Profiles {
+        &self.profiles
+    }
+
+    /// Check Adapter evidence against this snapshot without reopening its files.
+    ///
+    /// # Errors
+    /// Rejects unsupported policy or incompatible Adapter evidence.
+    pub fn preflight(
+        self,
+        capabilities: AdapterCapabilities,
+    ) -> Result<PolicyCandidate, AdmissionError> {
+        let requirements =
+            rules::preflight_profiles(&self.config, &self.target, &capabilities, &self.profiles)?;
+        Ok(PolicyCandidate {
+            input: self,
+            capabilities,
+            requirements,
         })
     }
 }
 
 /// Statically checked policy awaiting Provider evidence for one configuration snapshot.
 pub struct PolicyCandidate {
-    config: Configuration,
-    revision: String,
-    target: String,
+    input: AdmissionInput,
     capabilities: AdapterCapabilities,
     requirements: Vec<AdmittedStep>,
 }
 
 impl PolicyCandidate {
+    /// Verified documents for the SDK bootstrap matching this candidate.
+    pub fn profiles(&self) -> &crate::instrumentation::Profiles {
+        self.input.profiles()
+    }
+
     /// The validated configuration parsed from the revision bytes.
     pub fn configuration(&self) -> &Configuration {
-        &self.config
+        self.input.configuration()
     }
 
     /// Lowercase hexadecimal SHA-256 of the exact configuration bytes.
     pub fn revision(&self) -> &str {
-        &self.revision
+        &self.input.revision
     }
 
     /// The configured Agent target that was checked.
     pub fn target(&self) -> &str {
-        &self.target
+        &self.input.target
     }
 
     /// Trusted Adapter evidence supplied by the caller.
@@ -170,6 +339,7 @@ pub struct AdmittedPolicy {
     revision: String,
     target: String,
     capabilities: AdapterCapabilities,
+    providers: BTreeMap<String, ProviderEvidence>,
     steps: Vec<AdmittedStep>,
 }
 
@@ -194,6 +364,11 @@ impl AdmittedPolicy {
         &self.capabilities
     }
 
+    /// Protocol-checked Provider evidence bound to this admitted policy.
+    pub fn providers(&self) -> &BTreeMap<String, ProviderEvidence> {
+        &self.providers
+    }
+
     /// Admitted steps in configured order within each event.
     pub fn steps(&self) -> &[AdmittedStep] {
         &self.steps
@@ -204,8 +379,8 @@ impl fmt::Debug for PolicyCandidate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Configuration may contain Provider-private values; omit it.
         f.debug_struct("PolicyCandidate")
-            .field("revision", &self.revision)
-            .field("target", &self.target)
+            .field("revision", &self.revision())
+            .field("target", &self.target())
             .field("capabilities", &self.capabilities)
             .field("requirements", &self.requirements)
             .finish_non_exhaustive()

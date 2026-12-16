@@ -32,7 +32,11 @@ mod file_protection_pinned_maps;
 #[cfg(test)]
 mod file_protection_rename_tests;
 #[cfg(test)]
+mod file_protection_tree_read_tests;
+#[cfg(test)]
 mod file_protection_write_tests;
+mod process_adoption;
+mod target_identity;
 use capability::{
     CapState, DeltaRequest, AUTH_ADD_LABEL, AUTH_BIND_RULE, AUTH_DECLASSIFY, AUTH_DELEGATE,
     AUTH_NARROW_SCOPE, AUTH_REQUIRE_GATE, TARGET_CHILD, TARGET_SELF,
@@ -48,6 +52,9 @@ pub use file_protection_map_writer::{
     FILE_PROTECTION_MAX_TARGETS, FILE_PROTECTION_NAME_MAX,
 };
 pub use file_protection_pinned_maps::PinnedFileProtectionMaps;
+pub use target_identity::{
+    procfs_start_time_from_boottime, resolve_process_identity, ProcessIdentity,
+};
 
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
@@ -105,13 +112,13 @@ const FEAT_BLOCK_CONNECT: u32 = 1 << 9;
 // the marker check loudly instead of being silently reused with mismatched
 // links.
 const PINNED_FILE_PROFILE_MARKER: &str =
-    "agentsight_profile_file_v4_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_file_v8_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_CREDENTIAL_PROFILE_MARKER: &str =
-    "agentsight_profile_credential_exfiltration_v5_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_credential_exfiltration_v9_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_FULL_PROFILE_MARKER: &str =
-    "agentsight_profile_full_v5_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_full_v9_a62e5d9d96f91101cda019519053e950d532380a";
 const PINNED_AGENT_FILE_GUARD_MARKER: &str =
-    "agentsight_profile_agent_file_guard_v5_a62e5d9d96f91101cda019519053e950d532380a";
+    "agentsight_profile_agent_file_guard_v10_a62e5d9d96f91101cda019519053e950d532380a";
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PinnedEnginePaths {
     root: PathBuf,
@@ -239,6 +246,8 @@ pub const INODE_GUARD_RENAME: u32 = 2;
 pub const INODE_GUARD_WRITE: u32 = 4;
 /// Reserved ABI flag for directory-tree guards, separate from per-target operation flags.
 pub const INODE_GUARD_TREE: u32 = 8;
+/// Denies reading or mapping the protected regular file.
+pub const INODE_GUARD_READ: u32 = 16;
 
 /// Must match BPF `struct inode_guard_val` layout.
 #[repr(C)]
@@ -316,6 +325,7 @@ struct PolicyDomainVal {
     tree_mask: u64,
     delete_mask: u64,
     ordinary_write_mask: u64,
+    read_mask: u64,
     protection_set_id: u64,
     guard: InodeGuardVal,
 }
@@ -333,7 +343,7 @@ const _: () = assert!(std::mem::align_of::<PolicySlotKey>() == 8);
 const _: () = assert!(std::mem::size_of::<PolicySlotVal>() == 24);
 const _: () = assert!(std::mem::size_of::<PolicyTargetKey>() == 16);
 const _: () = assert!(std::mem::size_of::<PolicyTargetVal>() == 24);
-const _: () = assert!(std::mem::size_of::<PolicyDomainVal>() == 56);
+const _: () = assert!(std::mem::size_of::<PolicyDomainVal>() == 64);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -385,6 +395,7 @@ struct Event {
     domain_id: u32,
     session_root: i32,
     timestamp_ns: u64,
+    process_start_boottime: u64,
     comm: [u8; COMM_LEN],
     filename: [u8; FILENAME_LEN],
     taint_rule_id: u32,
@@ -394,6 +405,7 @@ struct Event {
     matched_labels: u64,
     prov_label: u64,
     prov_timestamp_ns: u64,
+    prov_start_boottime: u64,
     prov_pid: i32,
     prov_op: u32,
     prov_ip: u32,
@@ -405,6 +417,8 @@ struct Event {
 pub struct Provenance {
     pub label: u64,
     pub timestamp_ns: u64,
+    /// Kernel start boot time in nanoseconds, captured with the provenance record.
+    pub process_start_boottime: u64,
     pub pid: i32,
     pub op: u32,
     pub target: String,
@@ -429,6 +443,8 @@ pub struct Violation {
     pub matched_labels: u64,
     pub provenance: Option<Provenance>,
     pub timestamp_ns: u64,
+    /// Kernel start boot time in nanoseconds for the violating process.
+    pub process_start_boottime: u64,
 }
 
 /// Parameters for creating a child runtime policy domain and binding a pid to it.
@@ -652,29 +668,22 @@ fn pin_profile_marker(
 ///
 /// Kernels before 5.15 attach tracepoints through the perf_event ioctl, which
 /// bpffs cannot pin, so the installing process keeps them attached for its
-/// lifetime. The `<pid>_<start_time>` suffix names that process; once it is
-/// gone the pinned layout is stale and gets rebuilt.
+/// lifetime. The `<pid>_<start_time>` suffix names that process by kernel TGID
+/// and raw boot-time clock ticks; once it is gone the layout is stale.
 const TRACEPOINT_HOLDER_PREFIX: &str = "tp_holder_";
-
-fn proc_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
 
 fn pin_tracepoint_holder(
     bpf: &Ebpf,
     paths: &PinnedEnginePaths,
     created: &mut Vec<PathBuf>,
 ) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    let start = proc_start_time(pid).ok_or_else(|| {
+    let cap_pending_fd = dup_array_map_fd(bpf, "cap_pending_submitter")?;
+    // A host-wide marker cannot use a namespace-local process ID or clock offset.
+    let pid =
+        capture_current_thread_identity_fd(cap_req_map_fd(bpf)?, cap_pending_fd.as_raw_fd())?.pid;
+    let start = target_identity::kernel_process_start_ticks(pid)?.ok_or_else(|| {
         err(format!(
-            "read /proc/{pid}/stat start time for tracepoint holder"
+            "kernel process {pid} disappeared while pinning the tracepoint holder"
         ))
     })?;
     let marker = paths.map(&format!("{TRACEPOINT_HOLDER_PREFIX}{pid}_{start}"));
@@ -700,8 +709,6 @@ fn tracepoint_holder_owned_by_current_process(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    let current_pid = std::process::id();
-    let current_start = proc_start_time(current_pid);
     for entry in entries {
         let name = entry?.file_name();
         let Some(owner) = name
@@ -713,14 +720,23 @@ fn tracepoint_holder_owned_by_current_process(
         let Some((pid, start)) = owner.split_once('_') else {
             continue;
         };
-        let (Ok(pid), Ok(start)) = (pid.parse::<u32>(), start.parse::<u64>()) else {
+        let (Ok(pid), Ok(start)) = (pid.parse::<i32>(), start.parse::<u64>()) else {
             continue;
         };
-        if proc_start_time(pid) != Some(start) {
+        if target_identity::kernel_process_start_ticks(pid)? != Some(start) {
             continue;
         }
-        if pid == current_pid && current_start == Some(start) && allow_current {
-            return Ok(true);
+        if allow_current {
+            let cap_req_fd = dup_pinned_map_fd(paths, "cap_req")?;
+            let cap_pending_fd = dup_pinned_map_fd(paths, "cap_pending_submitter")?;
+            let current_pid = capture_current_thread_identity_fd(
+                cap_req_fd.as_raw_fd(),
+                cap_pending_fd.as_raw_fd(),
+            )?
+            .pid;
+            if pid == current_pid {
+                return Ok(true);
+            }
         }
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -760,16 +776,26 @@ fn dup_pinned_map_fd(paths: &PinnedEnginePaths, name: &str) -> io::Result<OwnedF
     dup_cloexec_fd(data.fd().as_fd().as_raw_fd())
 }
 
-/// Declare to the BPF drain gate that this thread is about to submit to
-/// `cap_req`. The gate refuses to drain in any other thread's context.
-fn declare_drain_intent_fd(fd: std::os::fd::RawFd) -> io::Result<()> {
+const CAP_DRAIN_DECLARE_TID: i32 = -1;
+const CAP_DRAIN_DECLARE_FLAGS: u32 = 0x4143_5052;
+
+/// Drain declaration and kernel-captured identity shared with `capability.bpf.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CapPendingSubmitter {
+    tid: i32,
+    pid: i32,
+    token: u32,
+    _pad: u32,
+}
+
+fn write_drain_intent_fd(fd: RawFd, pending: &CapPendingSubmitter) -> io::Result<()> {
     let slot: u32 = 0;
-    let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
     let rc = unsafe {
         libbpf_sys::bpf_map_update_elem(
             fd,
             &slot as *const u32 as *const std::ffi::c_void,
-            &tid as *const i32 as *const std::ffi::c_void,
+            pending as *const CapPendingSubmitter as *const std::ffi::c_void,
             BPF_ANY,
         )
     };
@@ -779,21 +805,24 @@ fn declare_drain_intent_fd(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn clear_drain_intent_fd(fd: RawFd) -> io::Result<()> {
+fn read_drain_intent_fd(fd: RawFd) -> io::Result<CapPendingSubmitter> {
     let slot: u32 = 0;
-    let tid: i32 = 0;
+    let mut pending = CapPendingSubmitter::default();
     let rc = unsafe {
-        libbpf_sys::bpf_map_update_elem(
+        libbpf_sys::bpf_map_lookup_elem(
             fd,
             &slot as *const u32 as *const std::ffi::c_void,
-            &tid as *const i32 as *const std::ffi::c_void,
-            BPF_ANY,
+            &mut pending as *mut CapPendingSubmitter as *mut std::ffi::c_void,
         )
     };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    Ok(pending)
+}
+
+fn clear_drain_intent_fd(fd: RawFd) -> io::Result<()> {
+    write_drain_intent_fd(fd, &CapPendingSubmitter::default())
 }
 
 /// Capacity of the `cap_req` mailbox slot; must match `CAP_REQ_MAILBOX_BYTES`
@@ -866,10 +895,8 @@ fn submit_cap_req(cap_req_fd: RawFd, cap_pending_fd: RawFd, data: &[u8]) -> io::
     };
     slot.data[..data.len()].copy_from_slice(data);
 
-    // Check the trigger before publishing. This prevents a known seccomp or
-    // ENOSYS failure from leaving an already-committed record behind.
-    trigger_cap_req_drain()?;
-    declare_drain_intent_fd(cap_pending_fd)?;
+    let identity = capture_current_thread_identity_fd(cap_req_fd, cap_pending_fd)?;
+    write_drain_intent_fd(cap_pending_fd, &identity)?;
     if let Err(e) = write_cap_req_mailbox(cap_req_fd, &slot) {
         let _ = clear_drain_intent_fd(cap_pending_fd);
         return Err(e);
@@ -920,6 +947,100 @@ fn trigger_cap_req_drain() -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+fn drain_declaration_token() -> io::Result<u32> {
+    let mut token = 0u32;
+    loop {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_getrandom,
+                &mut token as *mut u32 as *mut std::ffi::c_void,
+                std::mem::size_of::<u32>(),
+                0,
+            )
+        };
+        if rc == std::mem::size_of::<u32>() as libc::c_long {
+            return Ok(token);
+        }
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err(format!("generate drain declaration token: {error}")));
+        }
+        return Err(err(format!(
+            "generate drain declaration token: short getrandom result {rc}"
+        )));
+    }
+}
+
+fn trigger_cap_identity_capture(token: u32) {
+    // QUERY rejects nonzero flags, but its sys_enter tracepoint still observes
+    // the declaration. The captured map value, not the syscall result, decides
+    // whether the current thread was registered.
+    unsafe {
+        libc::syscall(
+            libc::SYS_membarrier,
+            libc::MEMBARRIER_CMD_QUERY,
+            CAP_DRAIN_DECLARE_FLAGS,
+            token as libc::c_int,
+        )
+    };
+}
+
+/// Capture and confirm the current thread's init-namespace PID/TID.
+///
+/// The caller must hold the mailbox lock. An empty-mailbox drain proves that
+/// the captured TID belongs to this thread before any policy record is exposed
+/// to the drain hook.
+fn capture_current_thread_identity_fd(
+    cap_req_fd: RawFd,
+    cap_pending_fd: RawFd,
+) -> io::Result<CapPendingSubmitter> {
+    clear_cap_req_mailbox(cap_req_fd)?;
+    clear_drain_intent_fd(cap_pending_fd)?;
+    let result = (|| {
+        // Reject a known seccomp or ENOSYS failure before declaring intent.
+        trigger_cap_req_drain()?;
+        let token = drain_declaration_token()?;
+        write_drain_intent_fd(
+            cap_pending_fd,
+            &CapPendingSubmitter {
+                tid: CAP_DRAIN_DECLARE_TID,
+                pid: 0,
+                token,
+                _pad: 0,
+            },
+        )?;
+        trigger_cap_identity_capture(token);
+        let identity = read_drain_intent_fd(cap_pending_fd)
+            .map_err(|error| err(format!("read captured drain identity: {error}")))?;
+        if identity.tid <= 0 || identity.pid <= 0 || identity.token != token {
+            return Err(err(
+                "membarrier did not capture a valid identity for the submitting thread",
+            ));
+        }
+
+        // The tracepoint can run even when the syscall returns an error; the
+        // cleared declaration confirms ownership independently of that result.
+        let confirmation_error = trigger_cap_req_drain().err();
+        let pending = read_drain_intent_fd(cap_pending_fd)
+            .map_err(|error| err(format!("verify captured drain identity: {error}")))?;
+        if pending != CapPendingSubmitter::default() {
+            let detail = confirmation_error.map_or_else(String::new, |error| format!(": {error}"));
+            return Err(err(format!(
+                "another thread captured the drain declaration{detail}"
+            )));
+        }
+        Ok(identity)
+    })();
+    if result.is_err() {
+        let _ = clear_cap_req_mailbox(cap_req_fd);
+        let _ = clear_drain_intent_fd(cap_pending_fd);
+    }
+    result
 }
 
 fn cap_req_map_fd(bpf: &Ebpf) -> io::Result<RawFd> {
@@ -1937,6 +2058,7 @@ const LSM_PROGS: &[(&str, &str)] = &[
     ("enforce_path_rmdir", "path_rmdir"),
     ("enforce_path_rename", "path_rename"),
     ("enforce_path_rename_legacy", "path_rename"),
+    ("enforce_path_link", "path_link"),
     ("enforce_socket_connect", "socket_connect"),
     ("enforce_socket_recvmsg", "socket_recvmsg"),
     ("enforce_task_kill", "task_kill"),
@@ -2151,7 +2273,7 @@ fn lsm_needed(
         // mapping mediation. lsm_needed_for_budget decides whether the hook
         // set can actually carry it (verifier stack budget on the validated
         // kernels); do not read this arm as the production gate.
-        "enforce_mmap_file" | "enforce_file_mprotect" => block_file,
+        "enforce_mmap_file" | "enforce_file_mprotect" | "enforce_path_link" => block_file,
         "enforce_file_open"
         | "enforce_file_truncate"
         | "enforce_path_truncate"
@@ -2183,9 +2305,15 @@ fn lsm_needed_for_budget(
     }
     // Mapping mediation ships only with the advanced tracepoint budget: the
     // inode-only profile denies writable opens instead, which keeps these
-    // hooks out of its verifier stack budget.
-    if matches!(name, "enforce_mmap_file" | "enforce_file_mprotect") {
-        return budget.advanced_tracepoints && block_file;
+    // hooks out of its verifier stack budget. The link guard only serves
+    // directory-tree reads, which also require the mapping hooks.
+    if matches!(
+        name,
+        "enforce_mmap_file" | "enforce_file_mprotect" | "enforce_path_link"
+    ) {
+        return (budget.advanced_tracepoints
+            || budget.features == HookReserve::agent_file_guard().policy_features)
+            && block_file;
     }
     lsm_needed(name, block_exec, block_file, block_connect, recv_flow)
 }
@@ -2461,6 +2589,15 @@ fn config_has_file_write(cfg: &CConfig) -> bool {
             .iter()
             .take((cfg.n_rules as usize).min(MAX_RULES))
             .any(|r| r.op == OP_WRITE)
+}
+
+fn supported_policy_features(features: u32, lsm_active: bool) -> u32 {
+    if lsm_active {
+        features
+    } else {
+        // Reserving hooks cannot provide pre-operation blocking without BPF LSM.
+        features & !(FEAT_BLOCK_EXEC | FEAT_BLOCK_FILE | FEAT_BLOCK_CONNECT)
+    }
 }
 
 fn validate_supported_features(cfg: &CConfig, supported: u32, context: &str) -> io::Result<()> {
@@ -2758,13 +2895,23 @@ impl PinnedEngine {
         let _install_lock = acquire_install_lock()?;
         let paths = PinnedEnginePaths::from_env();
         let reserve = HookReserve::pinned_profile()?;
-        validate_pinned_runtime(reserve, bpf_lsm_active())?;
-        let policy_features = reserve.policy_features;
+        let lsm_active = bpf_lsm_active();
+        validate_pinned_runtime(reserve, lsm_active)?;
+        let policy_features = supported_policy_features(reserve.policy_features, lsm_active);
         let present = match pinned_engine_present(&paths, reserve) {
             Ok(present) => present,
             // Stale layout from an incompatible ActPlane revision: fall
             // through and rebuild instead of failing the process start.
             Err(e) if e.kind() == io::ErrorKind::InvalidData => false,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{e}; ActPlane left the pin root at {} unchanged because a tracepoint holder may still be alive. Stop the previous enforcer and confirm from its PID namespace or the host that the holder has exited; then manually remove only this pin root and restart the enforcer",
+                        paths.root.display()
+                    ),
+                ));
+            }
             Err(e) => return Err(e),
         };
         if present {
@@ -3336,7 +3483,8 @@ impl Loader {
         let enforce = bpf_lsm_active();
         let enforce_mode: u32 = if enforce { 1 } else { 0 };
         let hook_budget = HookBudget::from_config(&cfg, hook_reserve);
-        let policy_features = hook_budget.features;
+        let policy_features = supported_policy_features(hook_budget.features, enforce);
+        validate_supported_features(&cfg, policy_features, "initial policy")?;
         if let Some(paths) = pin_paths.as_ref() {
             ensure_pinned_engine_dirs(paths)?;
             if pinned_engine_present(paths, hook_reserve)? {
@@ -3967,6 +4115,7 @@ const _: () = assert!(
         && std::mem::size_of::<AppendRule>() <= CAP_REQ_MAILBOX_BYTES
         && std::mem::size_of::<DeltaRequest>() <= CAP_REQ_MAILBOX_BYTES
         && std::mem::size_of::<CapReqSlot>() == 8 + CAP_REQ_MAILBOX_BYTES
+        && std::mem::size_of::<CapPendingSubmitter>() == 16
 );
 
 /// A handle for appending runtime policy deltas into a running eBPF engine.
@@ -4007,6 +4156,24 @@ impl ReloadHandle {
             return Err(io::Error::last_os_error());
         }
         Ok(Some(FileLockGuard(file.as_raw_fd())))
+    }
+
+    /// Resolve the current process's init-namespace PID through the BPF hook.
+    ///
+    /// This works inside a PID namespace, where procfs does not expose the
+    /// process's outer PID. The result identifies the whole process and can be
+    /// reused by other threads for direct map operations.
+    pub fn current_process_kernel_pid(&self) -> io::Result<i32> {
+        let _guard = self
+            .append_lock
+            .lock()
+            .map_err(|e| err(format!("append lock poisoned: {e}")))?;
+        let _file_guard = self.lock_append_file()?;
+        capture_current_thread_identity_fd(
+            self.cap_req_fd.as_raw_fd(),
+            self.cap_pending_fd.as_raw_fd(),
+        )
+        .map(|identity| identity.pid)
     }
 
     fn submit_raw(&self, data: &[u8]) -> io::Result<()> {
@@ -4399,6 +4566,7 @@ fn decode(e: &Event) -> Violation {
         Some(Provenance {
             label: e.prov_label,
             timestamp_ns: e.prov_timestamp_ns,
+            process_start_boottime: e.prov_start_boottime,
             pid: e.prov_pid,
             op: e.prov_op,
             target,
@@ -4423,6 +4591,7 @@ fn decode(e: &Event) -> Violation {
         matched_labels: e.matched_labels,
         provenance,
         timestamp_ns: e.timestamp_ns,
+        process_start_boottime: e.process_start_boottime,
     }
 }
 
@@ -4522,7 +4691,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<PolicySlotVal>(), 24);
         assert_eq!(std::mem::size_of::<PolicyTargetKey>(), 16);
         assert_eq!(std::mem::size_of::<PolicyTargetVal>(), 24);
-        assert_eq!(std::mem::size_of::<PolicyDomainVal>(), 56);
+        assert_eq!(std::mem::size_of::<PolicyDomainVal>(), 64);
         assert_eq!(std::mem::size_of::<InodePathVal>(), 127);
         assert_eq!(std::mem::size_of::<ProcState>(), 16);
         assert_eq!(std::mem::size_of::<CapState>(), 56);
@@ -4534,7 +4703,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CRule>(), 224);
         assert_eq!(std::mem::size_of::<CConfig>(), 74_760);
         assert_eq!(std::mem::align_of::<Event>(), 8);
-        assert_eq!(std::mem::size_of::<Event>(), 384);
+        assert_eq!(std::mem::size_of::<Event>(), 400);
     }
 
     // Structured-policy map keys are hashed by their byte image, so the Rust
@@ -4633,6 +4802,7 @@ mod tests {
             tree_mask: covered,
             delete_mask: covered,
             ordinary_write_mask: 0,
+            read_mask: 0,
             protection_set_id: 7,
             guard: InodeGuardVal {
                 flags: INODE_GUARD_UNLINK,
@@ -4878,7 +5048,7 @@ mod tests {
     #[test]
     fn pinned_profile_marker_captures_revision_profile_and_schema() {
         let marker = HookReserve::file_enforcement().profile_marker();
-        assert!(marker.contains("file_v4"));
+        assert!(marker.contains("file_v8"));
         assert!(marker.contains("a62e5d9d96f91101cda019519053e950d532380a"));
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
     }
@@ -4908,13 +5078,16 @@ mod tests {
         let budget = HookBudget::for_pinned_reserve(reserve);
         // The path_unlink LSM gate must be attached so deletions are blocked.
         assert!(lsm_link_expected("enforce_path_unlink", budget, true));
+        assert!(lsm_link_expected("enforce_mmap_file", budget, true));
+        assert!(lsm_link_expected("enforce_file_mprotect", budget, true));
+        assert!(lsm_link_expected("enforce_path_link", budget, true));
         assert!(budget.suppress_dataflow_tracepoints);
     }
 
     #[test]
     fn agent_file_guard_profile_marker_is_distinct() {
         let marker = HookReserve::agent_file_guard().profile_marker();
-        assert!(marker.contains("agent_file_guard_v5"));
+        assert!(marker.contains("agent_file_guard_v10"));
         assert!(marker.contains("a62e5d9d96f91101cda019519053e950d532380a"));
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
         assert_ne!(marker, HookReserve::file_enforcement().profile_marker());
@@ -4966,7 +5139,7 @@ mod tests {
             .expect("credential exfiltration profile");
         let marker = reserve.profile_marker();
 
-        assert!(marker.contains("credential_exfiltration_v5"));
+        assert!(marker.contains("credential_exfiltration_v9"));
         assert_ne!(marker, HookReserve::file_enforcement().profile_marker());
         assert_ne!(marker, HookReserve::full_profile().profile_marker());
     }
@@ -5008,14 +5181,14 @@ mod tests {
             false,
             false
         ));
-        assert!(!lsm_needed_for_budget(
+        let file_flow_budget = HookBudget::for_pinned_reserve(HookReserve::runtime_file_delta());
+        for hook in [
             "enforce_mmap_file",
-            false,
-            true,
-            false,
-            false,
-            HookBudget::for_pinned_reserve(HookReserve::agent_file_guard()),
-        ));
+            "enforce_file_mprotect",
+            "enforce_path_link",
+        ] {
+            assert!(!lsm_link_expected(hook, file_flow_budget, true));
+        }
         assert!(lsm_needed(
             "enforce_file_permission",
             false,
@@ -5136,6 +5309,146 @@ mod tests {
         );
         validate_supported_features(&cfg, FEAT_BLOCK_EXEC, "runtime policy delta")
             .expect("block exec budget admits block exec rule");
+    }
+
+    #[test]
+    fn force_tracepoint_loader_rejects_initial_block_policy() {
+        // Run in a child so forcing the backend cannot race other tests' env reads.
+        if std::env::var_os("ACTPLANE_FORCE_TRACEPOINT").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::force_tracepoint_loader_rejects_initial_block_policy",
+                    "--nocapture",
+                ])
+                .env("ACTPLANE_FORCE_TRACEPOINT", "1")
+                .output()
+                .expect("run forced-tracepoint child");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_CONNECT;
+        cfg.rules[0].effect = EFFECT_BLOCK;
+        let blob = unsafe {
+            std::slice::from_raw_parts(
+                &cfg as *const CConfig as *const u8,
+                std::mem::size_of::<CConfig>(),
+            )
+        };
+        let error = match Loader::load_with_hook_reserve(blob, HookReserve::full_profile()) {
+            Err(error) => error,
+            Ok(_) => panic!("tracepoint backend must reject initial block connect policy"),
+        };
+        let text = error.to_string();
+        assert!(text.contains("initial policy"), "{text}");
+        assert!(text.contains("connect block hooks"), "{text}");
+        assert!(text.contains("active bpf LSM"), "{text}");
+    }
+
+    #[test]
+    fn tracepoint_budget_rejects_block_but_preserves_notify_and_kill() {
+        let budget = HookBudget {
+            features: ALL_POLICY_FEATURES,
+            ..HookBudget::default()
+        };
+        let tracepoint_features = supported_policy_features(budget.features, false);
+        for (op, hook) in [
+            (OP_EXEC, "exec block hooks"),
+            (OP_OPEN, "file block hooks"),
+            (OP_WRITE, "file block hooks"),
+            (OP_CONNECT, "connect block hooks"),
+        ] {
+            let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+            cfg.n_rules = 1;
+            cfg.rules[0].op = op;
+            cfg.rules[0].effect = EFFECT_BLOCK;
+            let error =
+                validate_supported_features(&cfg, tracepoint_features, "runtime policy delta")
+                    .expect_err("tracepoint-only backend cannot block this operation");
+            assert!(error.to_string().contains(hook), "{error}");
+            validate_supported_features(
+                &cfg,
+                supported_policy_features(budget.features, true),
+                "runtime policy delta",
+            )
+            .expect("active LSM with reserved hooks admits block policy");
+
+            for effect in [0, 2] {
+                cfg.rules[0].effect = effect;
+                validate_supported_features(&cfg, tracepoint_features, "runtime policy delta")
+                    .expect("notify and kill retain tracepoint support");
+            }
+        }
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 3;
+        for (update, op) in cfg.updates.iter_mut().zip([OP_OPEN, OP_CONNECT, OP_RECV]) {
+            update.op = op;
+            update.add = 1;
+        }
+        validate_supported_features(&cfg, tracepoint_features, "runtime policy delta")
+            .expect("file and network taint sources retain tracepoint support");
+    }
+
+    #[test]
+    fn tracepoint_reload_rejects_block_before_accessing_maps() {
+        let file = std::fs::File::open("/dev/null").expect("dummy non-BPF fd");
+        let duplicate = || file.try_clone().expect("duplicate dummy fd").into();
+        let handle = ReloadHandle {
+            cap_req_fd: duplicate(),
+            cap_pending_fd: duplicate(),
+            cap_task_fd: duplicate(),
+            cap_state_fd: duplicate(),
+            cap_policy_fd: duplicate(),
+            ts_counts_fd: duplicate(),
+            append_lock: Arc::new(Mutex::new(())),
+            append_lock_file: None,
+            policy_features: supported_policy_features(
+                HookReserve::full_profile().policy_features,
+                false,
+            ),
+        };
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_rules = 1;
+        cfg.rules[0].op = OP_CONNECT;
+        cfg.rules[0].effect = EFFECT_BLOCK;
+        let blob = unsafe {
+            std::slice::from_raw_parts(
+                &cfg as *const CConfig as *const u8,
+                std::mem::size_of::<CConfig>(),
+            )
+        };
+        let error = handle
+            .append_policy_delta(42, 7, blob)
+            .expect_err("reject unsupported block before reading or writing BPF maps");
+        let text = error.to_string();
+        assert!(text.contains("connect block hooks"), "{text}");
+        assert!(text.contains("active bpf LSM"), "{text}");
+    }
+
+    #[test]
+    fn credential_profile_does_not_admit_unloaded_recv_hooks() {
+        let reserve = HookReserve::credential_exfiltration();
+        let mut cfg: CConfig = unsafe { std::mem::zeroed() };
+        cfg.n_updates = 1;
+        cfg.updates[0].op = OP_RECV;
+        cfg.updates[0].add = 1;
+        for lsm_active in [false, true] {
+            let features = supported_policy_features(reserve.policy_features, lsm_active);
+            let error = validate_supported_features(&cfg, features, "runtime policy delta")
+                .expect_err("credential profile does not load recv hooks");
+            assert!(
+                error.to_string().contains("recv rules or sources"),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -5432,12 +5745,12 @@ mod tests {
         config_blob(&cfg)
     }
 
-    fn block_connect_endpoint_config_blob(ipv4: u32) -> Vec<u8> {
+    fn notify_connect_endpoint_config_blob(ipv4: u32) -> Vec<u8> {
         let mut cfg: CConfig = unsafe { std::mem::zeroed() };
         cfg.n_rules = 1;
         cfg.rules[0].op = OP_CONNECT;
         cfg.rules[0].m = 3; // TAINT_MATCH_ANY
-        cfg.rules[0].effect = EFFECT_BLOCK;
+        cfg.rules[0].effect = EFFECT_NOTIFY;
         cfg.rules[0].rule_id = 0;
         cfg.rules[0].ipv4 = ipv4;
         cfg.rules[0].ipv4_mask = u32::MAX;
@@ -5771,7 +6084,8 @@ os.execv({hit:?}, [{hit:?}])
         // which keeps this test loadable even where heavyweight programs such
         // as trace_openat_exit hit verifier limits.
         let mut loader = Loader::load(&empty_config_blob()).expect("load minimal engine");
-        let my_pid = std::process::id() as i32;
+        let handle = loader.reload_handle().expect("reload handle");
+        let my_pid = handle.current_process_kernel_pid().expect("kernel pid");
         let domain: u32 = 0x5eed;
         loader
             .bind_state(
@@ -5870,6 +6184,148 @@ os.execv({hit:?}, [{hit:?}])
         );
     }
 
+    /// Run the complete declaration and admission path where procfs cannot
+    /// reveal the enforcer's outer PID.
+    #[test]
+    #[ignore = "requires root/CAP_BPF/CAP_SYS_ADMIN and loads live eBPF programs"]
+    fn kernel_identity_admits_delta_in_nested_pid_namespace() {
+        const CHILD_ENV: &str = "ACTPLANE_TEST_NESTED_PIDNS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let test_binary = std::env::current_exe().expect("current test binary");
+            let status = std::process::Command::new("unshare")
+                .args(["--pid", "--fork", "--mount-proc"])
+                .arg(test_binary)
+                .args([
+                    "tests::kernel_identity_admits_delta_in_nested_pid_namespace",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn PID-namespaced test");
+            assert!(status.success(), "nested PID namespace probe failed");
+            return;
+        }
+
+        let mut loader = Loader::load(&empty_config_blob()).expect("load minimal engine");
+        let handle = loader.reload_handle().expect("reload handle");
+        let kernel_pid = handle.current_process_kernel_pid().expect("kernel pid");
+        assert_ne!(
+            kernel_pid,
+            std::process::id() as i32,
+            "the probe must distinguish kernel and namespace-local pids"
+        );
+        let domain: u32 = 0x5eed;
+        loader
+            .bind_state(
+                kernel_pid,
+                domain,
+                CapState {
+                    parent: 0,
+                    scope_id: 0,
+                    labels: 0,
+                    authority_mask: u64::MAX,
+                    target_mask: u64::MAX,
+                    restrict_mask: 0,
+                    gate_mask: u64::MAX,
+                    label_mask: u64::MAX,
+                },
+            )
+            .expect("bind_state");
+        let cap_stat = |slot: u32| -> u64 {
+            let m: Array<_, u64> =
+                Array::try_from(loader.bpf.map("cap_stats").expect("cap_stats map"))
+                    .expect("open cap_stats");
+            m.get(&slot, 0).expect("read cap_stats slot")
+        };
+        let accept0 = cap_stat(0);
+        let drop0 = cap_stat(3);
+        loader
+            .submit_delta(DeltaRequest {
+                caller_pid: kernel_pid,
+                target_id: domain,
+                new_scope_id: 0,
+                required_mask: 0,
+                add_restrict_mask: 1,
+                add_label_mask: 0,
+                add_gate_mask: 0,
+            })
+            .expect("submit_delta in nested PID namespace");
+        assert_eq!(cap_stat(3) - drop0, 0);
+        assert_eq!(cap_stat(0) - accept0, 1);
+    }
+
+    /// Keep host procfs mounted so the pre-5.15 holder path must use kernel identity.
+    #[test]
+    #[ignore = "requires root/CAP_BPF/CAP_SYS_ADMIN, BPF LSM and --test-threads=1; private pins only"]
+    fn pinned_engine_holder_uses_kernel_pid_in_nested_pid_namespace() {
+        const CHILD_ENV: &str = "ACTPLANE_TEST_NESTED_HOST_PROCFS";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let pins = std::path::PathBuf::from("/sys/fs/bpf").join(format!(
+                "pidns-host-procfs-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            struct PinCleanup(std::path::PathBuf);
+            impl Drop for PinCleanup {
+                fn drop(&mut self) {
+                    if self.0.exists() {
+                        std::fs::remove_dir_all(&self.0).expect("remove private pins");
+                    }
+                }
+            }
+            let _cleanup = PinCleanup(pins.clone());
+            // SAFETY: ignored live suites are explicitly run serially in their own test process.
+            unsafe {
+                std::env::set_var("ACTPLANE_BPF_PIN_ROOT", &pins);
+                std::env::set_var("ACTPLANE_PINNED_PROFILE", "agent-file-guard");
+            }
+            let test_binary = std::env::current_exe().expect("current test binary");
+            let status = std::process::Command::new("unshare")
+                .args(["--pid", "--fork"])
+                .arg(test_binary)
+                .args([
+                    "tests::pinned_engine_holder_uses_kernel_pid_in_nested_pid_namespace",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("spawn PID-namespaced test with host procfs");
+            assert!(status.success(), "nested PID namespace holder probe failed");
+            return;
+        }
+
+        let engine = PinnedEngine::open_or_install_singleton().expect("load private engine");
+        let reload = engine.reload_handle().expect("reload handle");
+        let kernel_pid = reload.current_process_kernel_pid().expect("kernel pid");
+        assert_ne!(kernel_pid, std::process::id() as i32);
+        let kernel_start = target_identity::kernel_process_start_ticks(kernel_pid)
+            .expect("resolve current kernel start time")
+            .expect("current process must be visible");
+        if let Some(holder) = &engine._tracepoint_holder {
+            let marker = holder
+                ._marker
+                .0
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("holder marker name");
+            let (pid, start) = marker
+                .strip_prefix(TRACEPOINT_HOLDER_PREFIX)
+                .and_then(|owner| owner.split_once('_'))
+                .expect("holder marker owner");
+            assert_eq!(pid.parse::<i32>(), Ok(kernel_pid));
+            assert_eq!(start.parse::<u64>(), Ok(kernel_start));
+        }
+    }
+
     /// The drain gate itself (#3021 follow-up 3): while this thread is the declared
     /// pending submitter, foreign processes and sibling threads must not enter
     /// the drain body (DRAIN stat frozen), and our own trigger must still drain
@@ -5879,7 +6335,8 @@ os.execv({hit:?}, [{hit:?}])
     #[ignore = "requires root/CAP_BPF and loads live eBPF programs"]
     fn drain_gate_ignores_foreign_triggers() {
         let mut loader = Loader::load(&empty_config_blob()).expect("load minimal engine");
-        let my_pid = std::process::id() as i32;
+        let handle = loader.reload_handle().expect("reload handle");
+        let my_pid = handle.current_process_kernel_pid().expect("kernel pid");
         loader
             .bind_state(
                 my_pid,
@@ -5904,8 +6361,8 @@ os.execv({hit:?}, [{hit:?}])
             m.get(&slot, 0).expect("read cap_stats slot")
         };
 
-        // Declare ourselves as the pending submitter (production submits do
-        // this right before publishing to cap_req).
+        // Recreate the confirmed declaration that production writes right
+        // before publishing to cap_req.
         let pending = loader
             .bpf
             .map("cap_pending_submitter")
@@ -5915,7 +6372,13 @@ os.execv({hit:?}, [{hit:?}])
             Map::Unsupported(data) => data,
             _ => panic!("cap_pending_submitter is not an array map"),
         };
-        declare_drain_intent_fd(pending_data.fd().as_fd().as_raw_fd()).expect("declare intent");
+        let pending_fd = pending_data.fd().as_fd().as_raw_fd();
+        let identity = capture_current_thread_identity_fd(
+            cap_req_map_fd(&loader.bpf).expect("cap_req fd"),
+            pending_fd,
+        )
+        .expect("capture identity");
+        write_drain_intent_fd(pending_fd, &identity).expect("declare intent");
 
         struct Spinners(Vec<std::process::Child>);
         impl Drop for Spinners {
@@ -6048,7 +6511,7 @@ os.execv({hit:?}, [{hit:?}])
     }
 
     #[test]
-    fn pinned_engine_present_rejects_pre_ordinary_write_layout() {
+    fn pinned_engine_present_rejects_stale_layout_markers() {
         let root = std::env::temp_dir().join(format!(
             "actplane-pin-write-{}-{}",
             std::process::id(),
@@ -6065,6 +6528,39 @@ os.execv({hit:?}, [{hit:?}])
             (
                 HookReserve::agent_file_guard(),
                 "agentsight_profile_agent_file_guard_v4_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::file_enforcement(),
+                "agentsight_profile_file_v6_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::credential_exfiltration(),
+                "agentsight_profile_credential_exfiltration_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::full_profile(),
+                "agentsight_profile_full_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::agent_file_guard(),
+                "agentsight_profile_agent_file_guard_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            // Pre-tree-read layouts carry a 56-byte te_policy_domains value.
+            (
+                HookReserve::file_enforcement(),
+                "agentsight_profile_file_v7_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::credential_exfiltration(),
+                "agentsight_profile_credential_exfiltration_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::full_profile(),
+                "agentsight_profile_full_v8_a62e5d9d96f91101cda019519053e950d532380a",
+            ),
+            (
+                HookReserve::agent_file_guard(),
+                "agentsight_profile_agent_file_guard_v9_a62e5d9d96f91101cda019519053e950d532380a",
             ),
         ] {
             let paths = PinnedEnginePaths::new(root.join(old));
@@ -6107,7 +6603,7 @@ os.execv({hit:?}, [{hit:?}])
                 }
             }
             std::fs::write(paths.map(old), b"").expect("old marker pin");
-            let error = pinned_engine_present(&paths, reserve).expect_err("v4 must be stale");
+            let error = pinned_engine_present(&paths, reserve).expect_err("old marker must be stale");
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             assert!(error.to_string().contains("pinned metadata mismatch"));
 
@@ -9760,13 +10256,13 @@ finally:
 
     #[test]
     #[ignore = "requires root/CAP_BPF and loads live eBPF tracepoints"]
-    fn tracepoint_block_connect_degrades_to_unblocked_violation_smoke() {
+    fn tracepoint_notify_connect_reports_violation_smoke() {
         let _guard = live_bpf_test_guard();
         let caller_pid = std::process::id() as i32;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
         let port = listener.local_addr().expect("listener addr").port();
         let loopback = 127u32 | (1u32 << 24);
-        let policy = block_connect_endpoint_config_blob(loopback);
+        let policy = notify_connect_endpoint_config_blob(loopback);
         let old_force = std::env::var_os("ACTPLANE_FORCE_TRACEPOINT");
         std::env::set_var("ACTPLANE_FORCE_TRACEPOINT", "1");
         let loaded = Loader::load(&policy);
@@ -9813,15 +10309,15 @@ finally:
         );
 
         // The matching connect must succeed (tracepoints cannot deny) but be
-        // reported as a degraded block violation: effect=block, blocked=false.
+        // reported as a notification: blocking requests require BPF LSM.
         let hit = std::net::TcpStream::connect(("127.0.0.1", port))
             .expect("tracepoint backend must not deny the connect");
         drop(hit);
         let v = rx
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("degraded connect block violation");
+            .expect("connect notification");
         assert_eq!(v.op, OP_CONNECT as u32, "unexpected op: {v:?}");
-        assert_eq!(v.effect, EFFECT_BLOCK as u32, "unexpected effect: {v:?}");
+        assert_eq!(v.effect, EFFECT_NOTIFY as u32, "unexpected effect: {v:?}");
         assert!(
             !v.blocked,
             "tracepoint backend cannot block; expected degraded report: {v:?}"

@@ -20,12 +20,26 @@ in the same round.
 | Sample size N | Independent observations behind compression/retention. Static categories compress deterministically, so repetitions of one sample count **once**; feeding every copy into bootstrap/Wilson would narrow the intervals without adding payload. Repetition count is sized from a 5-run pilot as `N = ceil((1.96·CV/0.05)²)` clamped to `[5, 50]` and still drives latency percentiles; bootstrap 95% CIs (10000 resamples, seed 42) |
 | Comparability | `code` is reported but **not** cross-side comparable: tokenless' engine only accepts JSON values, so that payload reaches it inside a `{"content": ...}` envelope while headroom sees raw text. The paired gap is withheld and the report says why; each side's own rate still stands |
 
+> **`json` sample shape:** author a `json` sample as an object or array at the
+> top level. The enforced rule is narrower — a **top-level string** is rejected
+> by both the asset check (`tests/l2_samples.rs`) and the tokenless entry point
+> (`wire_before`). When the quoted text parses as an object or array the
+> compressor unwraps it and is scored against the inner value while the
+> before-count still reports the quoted form (one rate over two bases); when it
+> does not, a bare string measures escaping rather than JSON compression. The
+> guard therefore rejects every top-level string — deliberately broader than the
+> engine's unwrap condition — while scalar top levels (number, bool, null) pass
+> through unchanged. Use `content_json` or JSON `content_path` to let the loader
+> normalize the payload to compact canonical wire form. When using `content_lines`,
+> the content must already match that serialization; the asset check asserts this
+> before comparing the two compressors.
+
 ### Latency bases (not cross-comparable)
 
 | Side | Basis |
 |---|---|
 | tokenless (json/code) | **in-process**: `Instant` around the `JsonCompressor` call |
-| tokenless (command/grep/diff) | **wrapped-minus-raw wall clock**: rtk-wrapped run minus raw run (includes rtk process startup) |
+| tokenless (command/grep/diff) | **wrapped-minus-raw wall clock**: `tokenless rtk` run minus raw run (includes its process startup) |
 | headroom | **worker-internal**: `perf_counter` around `router.compress` inside the worker (pipe/JSON framing excluded) |
 
 ## Running (three steps, all remote)
@@ -67,7 +81,7 @@ Extra arguments to `remote_run.sh` are forwarded to `l2_compare`:
 | `HEADROOM_SRC` | remote_sync | local headroom checkout, default `~/git_repo/headroom` |
 | `DASHSCOPE_API_KEY` | l2_compare | enables the semantic probe; unset ⇒ all S = None |
 | `HEADROOM_PYTHON` | l2_compare | python that can `import headroom`, default `python3` |
-| `RTK_BIN` | l2_compare | rtk binary; default discovery: vendored release build, then `PATH` |
+| `TOKENLESS_BIN` | l2_compare | tokenless run as `tokenless rtk`; default discovery: Tokenless release build, then `PATH` |
 
 ## Degradation matrix
 
@@ -77,7 +91,7 @@ degradation in the report:
 | Missing | Effect |
 |---|---|
 | headroom worker (spawn/import failure) | headroom side skipped everywhere; one-sided report |
-| rtk binary | tokenless side of command/grep/diff skipped; raw commands still feed headroom |
+| `tokenless` | tokenless side of command/grep/diff skipped; raw commands still feed headroom |
 | `DASHSCOPE_API_KEY` or `--no-probe` | all semantic scores reported as `None` |
 | `/models` discovery failure | silent fallback to `qwen-max` |
 
@@ -86,6 +100,13 @@ degradation in the report:
 * tokenless trailing headroom by **> 15pp** compression in a category ⇒ L1 candidate signal
 * semantic score **S < 0.85** ⇒ flagged
 * p99 over budget ⇒ flagged (json < 2 ms, code < 5 ms, command/grep/diff < 10 ms, each on its own basis)
+
+The Markdown report shows evaluated and unavailable counts for each check.
+A paired gap uses one measurement per category. Semantic score and p99 latency
+use one measurement per category and side. The report reserves an all-passed
+conclusion for a run with complete quality measurements and no findings.
+In `report.json`, `quality_gate` lists findings and `quality_gate_coverage`
+contains the evaluated and unavailable counts for each check.
 
 ## Security note
 

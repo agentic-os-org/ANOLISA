@@ -30,12 +30,21 @@ impl SkillManager {
     /// * `custom_paths` – already-expanded custom skill directory paths from
     ///   config (`skills.custom_paths`).
     /// * `extension_paths` – skill directories contributed by loaded extensions.
+    /// * `system_paths` – configured package directories at System priority.
     pub fn new(
         project_root: PathBuf,
         custom_paths: Vec<PathBuf>,
         extension_paths: Vec<PathBuf>,
+        system_paths: Vec<PathBuf>,
     ) -> Arc<Self> {
         let (change_tx, _) = broadcast::channel(16);
+        let resources = crate::paths::resource_dirs();
+        let mut package_paths = Vec::new();
+        for path in resources.system_skills.into_iter().chain(system_paths) {
+            if !package_paths.contains(&path) {
+                package_paths.push(path);
+            }
+        }
         Arc::new(Self {
             cache: RwLock::new(HashMap::new()),
             project_root,
@@ -43,15 +52,8 @@ impl SkillManager {
             extension_paths,
             change_tx,
             watcher_handle: RwLock::new(None),
-            user_paths: user_skill_dirs(
-                dirs::home_dir(),
-                std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
-            ),
-            system_paths: crate::paths::component_data_dirs()
-                .into_iter()
-                .chain(crate::paths::system_data_dirs())
-                .map(|dir| dir.join(SKILLS_DIR))
-                .collect(),
+            user_paths: resources.user_skills,
+            system_paths: package_paths,
         })
     }
 
@@ -64,7 +66,7 @@ impl SkillManager {
         user_dir: Option<PathBuf>,
         system_dir: Option<PathBuf>,
     ) -> Arc<Self> {
-        let mut manager = Self::new(project_root, custom_paths, Vec::new());
+        let mut manager = Self::new(project_root, custom_paths, Vec::new(), Vec::new());
         let inner = Arc::get_mut(&mut manager).unwrap();
         if let Some(dir) = user_dir {
             inner.user_paths = vec![dir];
@@ -218,29 +220,6 @@ impl SkillManager {
     }
 }
 
-// ANOLISA uses the XDG layout on both Linux and macOS, rather than the
-// platform-specific data directory returned by dirs::data_dir(). Match its
-// install layout by ignoring relative roots and explicit dot segments.
-fn user_skill_dirs(home: Option<PathBuf>, data_home: Option<PathBuf>) -> Vec<PathBuf> {
-    let data_home = data_home
-        .filter(|path| {
-            path.is_absolute()
-                && !path
-                    .to_string_lossy()
-                    .split(std::path::MAIN_SEPARATOR)
-                    .any(|segment| segment == "." || segment == "..")
-        })
-        .or_else(|| home.as_ref().map(|home| home.join(".local/share")));
-    home.into_iter()
-        .map(|home| home.join(COPILOT_CONFIG_DIR).join(SKILLS_DIR))
-        .chain(
-            data_home
-                .into_iter()
-                .flat_map(|data| [data.join("cosh-ng/skills"), data.join("anolisa/skills")]),
-        )
-        .collect()
-}
-
 /// Expand `~`, `${VAR}`, and `$VAR` in a path string.
 pub fn expand_path(raw: &str) -> Option<PathBuf> {
     let raw = raw.trim();
@@ -262,50 +241,52 @@ pub fn expand_path(raw: &str) -> Option<PathBuf> {
 }
 
 fn expand_env_vars(s: &str) -> String {
-    let mut result = s.to_string();
+    let mut out = String::with_capacity(s.len());
+    let mut remaining = s;
+    let mut braces_may_close = true;
 
-    // ${VAR}
-    let mut search_from = 0;
-    while let Some(pos) = result[search_from..].find("${") {
-        let start = search_from + pos;
-        if let Some(end) = result[start..].find('}') {
-            let var_name = &result[start + 2..start + end];
-            match std::env::var(var_name) {
-                Ok(val) => {
-                    result = format!("{}{}{}", &result[..start], val, &result[start + end + 1..]);
-                    search_from = start + val.len();
-                }
-                Err(_) => {
-                    search_from = start + end + 1;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-
-    // $VAR (only when not already handled as ${VAR})
-    let mut out = String::new();
-    let mut chars = result.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '$'
-            && chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+    // Scan only source text, so inserted environment values stay literal.
+    while let Some(start) = remaining.find('$') {
+        out.push_str(&remaining[..start]);
+        remaining = &remaining[start + 1..];
+        let end = if remaining.starts_with('{') && braces_may_close {
+            let end = remaining.find('}');
+            // A missing closer rules out all later braced tokens too.
+            braces_may_close = end.is_some();
+            end.map(|end| end + 1)
+        } else if remaining
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
         {
-            let mut var = String::new();
-            while chars
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-            {
-                var.push(chars.next().unwrap());
-            }
-            out.push_str(&std::env::var(&var).unwrap_or_else(|_| format!("${}", var)));
+            Some(
+                remaining
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    .count(),
+            )
         } else {
-            out.push(c);
+            None
+        };
+        let Some(end) = end else {
+            out.push('$');
+            continue;
+        };
+        let name = if remaining.starts_with('{') {
+            &remaining[1..end - 1]
+        } else {
+            &remaining[..end]
+        };
+        match std::env::var(name) {
+            Ok(value) => out.push_str(&value),
+            Err(_) => {
+                out.push('$');
+                out.push_str(&remaining[..end]);
+            }
         }
+        remaining = &remaining[end..];
     }
-
+    out.push_str(remaining);
     out
 }
 
@@ -423,6 +404,48 @@ mod tests {
         assert_eq!(skill.level, SkillLevel::System);
     }
 
+    #[tokio::test]
+    async fn configured_package_paths_keep_system_priority() {
+        let root = tempfile::tempdir().unwrap();
+        let package = root.path().join("package");
+        let user = root.path().join("user");
+        let custom = root.path().join("custom");
+        for directory in [&package, &user, &custom] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(
+                directory.join("shared.md"),
+                "---\nname: shared\ndescription: Shared skill\n---\n\nBody.",
+            )
+            .unwrap();
+        }
+        let defaults = crate::paths::resource_dirs().system_skills;
+        let mut manager = SkillManager::new(
+            root.path().join("project"),
+            vec![custom.clone()],
+            Vec::new(),
+            vec![package.clone(), package.clone()],
+        );
+        let inner = Arc::get_mut(&mut manager).unwrap();
+        assert!(inner.system_paths.starts_with(&defaults));
+        assert_eq!(inner.system_paths.last(), Some(&package));
+        assert_eq!(inner.system_paths.len(), defaults.len() + 1);
+        inner.system_paths = vec![package.clone()];
+        inner.user_paths = vec![user.clone()];
+
+        for (directory, level) in [
+            (&custom, SkillLevel::Custom),
+            (&user, SkillLevel::User),
+            (&package, SkillLevel::System),
+        ] {
+            manager.refresh().await;
+            let skill = manager.load("shared").await.unwrap();
+            assert_eq!(skill.level, level);
+            assert_eq!(skill.file_path, directory.join("shared.md"));
+            assert_eq!(manager.list().await[0].file_path, skill.file_path);
+            std::fs::remove_file(directory.join("shared.md")).unwrap();
+        }
+    }
+
     #[test]
     fn standalone_skills_follow_the_selected_xdg_data_root() {
         let root = tempfile::tempdir().unwrap();
@@ -434,7 +457,13 @@ mod tests {
             "---\nname: standalone\ndescription: Installed independently\n---\nUse this skill.\n",
         )
         .unwrap();
-        let directories = user_skill_dirs(Some(root.path().join("home")), Some(data));
+        let directories = crate::paths::resource_dirs_for(
+            None,
+            Some(&root.path().join("home")),
+            Some(data.as_os_str()),
+            None,
+        )
+        .user_skills;
         let loaded: Vec<_> = directories
             .iter()
             .flat_map(|path| loader::load_skills_from_dir(path, SkillLevel::User))
@@ -455,8 +484,12 @@ mod tests {
                 root.path().join("extension-1"),
                 root.path().join("extension-2"),
             ],
+            Vec::new(),
         );
         let inner = Arc::get_mut(&mut mgr).unwrap();
+        let resources =
+            crate::paths::resource_dirs_for(None, Some(&root.path().join("home")), None, None);
+        inner.system_paths = resources.system_skills;
         assert_eq!(
             inner.system_paths,
             vec![
@@ -466,7 +499,7 @@ mod tests {
                 PathBuf::from("/usr/share/anolisa/skills"),
             ]
         );
-        inner.user_paths = user_skill_dirs(Some(root.path().join("home")), None);
+        inner.user_paths = resources.user_skills;
         assert_eq!(
             inner.user_paths,
             vec![
@@ -519,7 +552,13 @@ mod tests {
 
         let mut mgr = isolated_manager(project_dir.path(), vec![custom_dir.path().to_path_buf()]);
         let inner = Arc::get_mut(&mut mgr).unwrap();
-        inner.user_paths = user_skill_dirs(Some(project_dir.path().join("home")), None);
+        inner.user_paths = crate::paths::resource_dirs_for(
+            None,
+            Some(&project_dir.path().join("home")),
+            None,
+            None,
+        )
+        .user_skills;
         inner.system_paths = vec![project_dir.path().join("usr/local/share/anolisa/skills")];
         let dirs = mgr.watch_dirs();
         for dir in &dirs {
@@ -573,6 +612,113 @@ mod tests {
         let p = expand_path("$COSH_TEST_BARE/dir").unwrap();
         assert_eq!(p, PathBuf::from("/bare/dir"));
         std::env::remove_var("COSH_TEST_BARE");
+    }
+
+    #[test]
+    fn expand_path_keeps_environment_values_literal() {
+        use crate::sls::tests::{EnvVarGuard, ENV_TEST_MUTEX};
+
+        let cases = {
+            let _lock = ENV_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _nested = EnvVarGuard::set("COSH_SKILL_NESTED", "unexpected");
+            let _leaf = EnvVarGuard::set("COSH_SKILL_LEAF", "skills");
+            let mut cases = Vec::new();
+            for value in [
+                "",
+                "/team-$COSH_SKILL_NESTED",
+                "/team-${COSH_SKILL_NESTED}",
+                "/团队/$COSH_SKILL_NESTED/${COSH_SKILL_NESTED}",
+            ] {
+                let _value = EnvVarGuard::set("COSH_SKILL_VALUE", value);
+                for (raw, suffix) in [
+                    ("${COSH_SKILL_VALUE}/$COSH_SKILL_LEAF", "/skills"),
+                    ("$COSH_SKILL_VALUE/${COSH_SKILL_LEAF}", "/skills"),
+                    ("${COSH_SKILL_VALUE}$COSH_SKILL_LEAF", "skills"),
+                    ("$COSH_SKILL_VALUE${COSH_SKILL_LEAF}", "skills"),
+                ] {
+                    cases.push((
+                        raw,
+                        value,
+                        expand_path(raw),
+                        PathBuf::from(format!("{value}{suffix}")),
+                    ));
+                }
+            }
+            cases
+        };
+        for (raw, value, result, expected) in cases {
+            assert_eq!(result, Some(expected), "input {raw:?}, value {value:?}");
+        }
+    }
+
+    #[test]
+    fn expand_path_preserves_unset_and_malformed_variables() {
+        use crate::sls::tests::{EnvVarGuard, ENV_TEST_MUTEX};
+
+        let cases = {
+            let _lock = ENV_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _unset = EnvVarGuard::set("COSH_SKILL_UNSET", "");
+            std::env::remove_var("COSH_SKILL_UNSET");
+            let mut cases: Vec<_> = [
+                "/tmp/$COSH_SKILL_UNSET",
+                "/tmp/${COSH_SKILL_UNSET}",
+                "/tmp/${COSH_SKILL_UNSET",
+                "/tmp/${}",
+                "/tmp/$5/$$",
+            ]
+            .into_iter()
+            .map(|raw| (raw, expand_path(raw), PathBuf::from(raw)))
+            .collect();
+            let _leaf = EnvVarGuard::set("COSH_SKILL_LEAF", "skills");
+            let raw = "/tmp/${unclosed/$COSH_SKILL_LEAF";
+            cases.push((
+                raw,
+                expand_path(raw),
+                PathBuf::from("/tmp/${unclosed/skills"),
+            ));
+            cases
+        };
+        for (raw, result, expected) in cases {
+            assert_eq!(result, Some(expected), "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_paths_load_skills_with_literal_dollars() {
+        use crate::sls::tests::{EnvVarGuard, ENV_TEST_MUTEX};
+
+        let custom_dir = tempfile::tempdir().unwrap();
+        let literal_dir = custom_dir.path().join("技能-$COSH_SKILL_DISCOVERY_NESTED");
+        let skill_dir = literal_dir.join("literal-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: literal-skill\ndescription: literal path\n---\n\nSkill body.",
+        )
+        .unwrap();
+        let expanded_paths = {
+            let _lock = ENV_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _nested = EnvVarGuard::set("COSH_SKILL_DISCOVERY_NESTED", "unexpected");
+            let _root =
+                EnvVarGuard::set("COSH_SKILL_DISCOVERY_ROOT", literal_dir.to_str().unwrap());
+            ["${COSH_SKILL_DISCOVERY_ROOT}", "$COSH_SKILL_DISCOVERY_ROOT"]
+                .map(|raw| expand_path(raw).unwrap())
+        };
+        let project_dir = tempfile::tempdir().unwrap();
+        for path in expanded_paths {
+            let manager = isolated_manager(project_dir.path(), vec![path.clone()]);
+            manager.refresh().await;
+            let skills = manager.list().await;
+            assert_eq!(skills.len(), 1, "custom directory {}", path.display());
+            assert_eq!(skills[0].name, "literal-skill");
+            assert_eq!(skills[0].base_dir, skill_dir);
+        }
     }
 
     #[test]

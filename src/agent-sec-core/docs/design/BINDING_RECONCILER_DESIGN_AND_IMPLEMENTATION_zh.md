@@ -21,7 +21,7 @@ Assignment，保存所选 Policy revision 的完整快照；Binding 由 Scope �
 接口”“prepared 跨重启持久化”“队列去重/容量/补扫仅留 TODO”的旧提案：部署独立局部更新，
 每次新远端尝试重新读取 Binding 并从头执行，plan/prepared 仅在本次远端尝试内使用，
 不跨调用缓存或落库；未确认 write 和实际 outcome 在 AttemptSchedule 中保留至确认或被取代，
-后续调用先处理存储确认，不重复已完成的远端调用。临时结果不跨进程保留。dirty 仅负责再次排队。
+后续调用先处理存储确认。整轮 Binding 结果可直接补交，多 PEP 中途回执按 Runtime 设计第 7.3 节恢复。临时结果不跨进程保留。dirty 仅负责再次排队。
 调度实现归 `asc-policy-runtime`，daemon 负责装配。具体流程见新设计第 7 节。
 本文的已有源码说明与历史测试证据保留，不代表新设计已实现；spec-only revision、删除及
 目标清理责任等未被替代的语义继续有效。
@@ -96,7 +96,7 @@ PAP API contract 修正、Binding 状态、持久化、Adapter/Client、Reconcil
 本节是旧可变 Binding spec 的内部状态机和原公开 CRUD 基线。新 Assignment 模型不
 从用户接收 Binding UPDATE/DELETE；Apply 来自发现，Delete 来自 Scope/实例生命周期。
 保留内部 revision/status 条件写、Apply 期间删除和清理责任；Scope 本身无 revision。
-失败后的显式重试由 `policy.scopes.retry` / `scope retry` 承接，仅重试所属终态失败。
+自动分配发生可恢复的终态失败时，daemon 重新调度部署或清理。
 
 ### 3.1 spec 与操作的关系
 
@@ -368,13 +368,13 @@ UNKNOWN 并保留 last_confirmed；确认 Absent 后移除部署记录。route �
 成功提交以实际写回执确定版本；新删除意图不继承旧 Apply 的重试预算。
 登记和完成的 CAS 竞争最多在一次调用内重试 16 次，耗尽返回 Contended，由调用方
 调度后续尝试。存储失败时保留未确认 write，结果写回失败或竞争耗尽时保留实际 outcome；
-下一次调用先处理存储续写，不重复已完成的远端调用。
+下一次调用先处理存储续写，已取得的 Binding 最终结果可直接补交。
 原 claim 过期则整笔取消旧结果，保留已登记的清理责任。
 
 核心在调用完成 CAS 前缓存精确 write ID、expected 和 write。存储保存最近一次 CAS
 写回执，PAP 更新不清除它；提交后 unwind 的相同写入返回 AlreadyApplied，避免再次
 处理已经删除的 Absent 行。回执只保证最近写入的重放。调用方由同一个 WorkQueue 调度，前次调用及异常收尾
-实际退出后才能再次执行同一 Binding；存储确认期间跨调用保留原结果及写入对象，不重复远端调用。
+实际退出后才能再次执行同一 Binding；最终结果提交期间跨调用保留原结果及写入对象。
 整个聚合删除时同时移除回执；缺失 ID 的删除重放返回 AlreadyApplied，替换返回 Conflict。
 此幂等性依赖 ID 永不复用，不引入无限保留的 tombstone。删除也比较全部协调字段，不能
 因旧任务 revision/status 匹配就抹掉新状态或 deployment。判定清理完成仍在核心。
@@ -441,19 +441,10 @@ Apply 检测到旧目标与本次目标跨 route 时，以 `Rejected / RECONCILE
 交给本次 Client；退出后释放。目标记录用于清理和决定 create/update，不作为步骤断点。
 
 
-Adapter 负责支持范围内的语义转换和 DSL 编码检查，不依赖单独固定版本的
-ActPlane compiler。目标 DSL 是否被接受，以实际部署的 AgentSight/ActPlane 为准。
-Client 当前下发前检查请求完整性、进程身份和目标 health/capability，没有远端
-validate-only 调用；编译拒绝由 Apply 响应报告。因此 update 仍可能在旧目标删除后
-才得知新 DSL 被拒绝。若需在删除旧目标前验证 DSL，须定义使用目标实际编译器的
-远端校验契约，不能用本地固定版本编译成功代替。
-本次移除 Adapter 的 `ACTPLANE_COMPILER_REJECTED_GENERATED_DSL` 本地故障路径；
-计划格式及 frozen DSL 输出不变，现有语义拒绝测试继续作为 Adapter 验收依据。
-此变更的验收类型为内部 Adapter 契约调整：Adapter、Client、PCP 三个 crate 的
-`cargo test -p asc-policy-adapter-agentsight -p asc-agentsight-client -p asc-pcp --locked --offline`
-应覆盖完整 Adapter golden、直接消费者及 loopback HTTP mock 组合测试；
-具体结果见验收报告，不代表真实部署版本的编译兼容性。回退须一起恢复编译器调用、依赖、lockfile 和
-编译断言，无 wire/state 格式迁移；不得恢复仅凭本地编译成功宣称目标兼容的结论。
+Translator 负责支持范围内的语义转换和编码检查，产出原生 JSON 对应的 DSL 或 Cedar
+对应的结构化文件防护配置。Client 下发前检查请求完整性、进程身份和目标 health/capability，
+没有远端 validate-only 调用。DSL 编译及结构化目标路径、拓扑校验在 PEP Apply 时完成，
+因此 update 仍可能在旧目标删除后才得知新策略被拒绝。
 
 当前 [AgentSight Client](../../v2/crates/asc-agentsight-client/README.md)
 实现 `asc-policy-target-contracts::TargetDeploymentClient`，只保留下列稳定准备/重放
@@ -480,7 +471,7 @@ delete(targets) -> DeploymentReport
 - `update` 封装具体 PEP 的更新机制；AgentSight 当前按先清理旧目标、再创建新目标
   实现。其他 PEP 可支持原地更新，不把先删后建固化成 Reconciler 的通用步骤。
 - AgentSight 本次准备固定 PID、start time、boot identity 和请求摘要，发送前再次校验。
-  下一次调用重新解析当前进程身份，不保留跨次比对依据，也不保证跨次仍为同一进程。
+  每次调用均与 Binding 中固定的进程身份比对；PID 复用或进程退出时拒绝下发。
 - `previous_targets` 含实际部署记录，必须按 target 身份去重并排除本次新目标身份。
   即使新目标已以 UNKNOWN 登记，也不能把它放入“先删除的旧目标”集合。
 - 旧 revision 记录只需可定位/可清理输入，不要求重新运行旧 Adapter。

@@ -8,14 +8,15 @@ def structure(metadata: dict, root: Path) -> None:
     """Keep the reviewed crate boundaries and source sizes explicit."""
     allowed = {
         "aw-cli": {
-            "aw-adapter", "aw-config", "aw-contracts", "aw-exec", "aw-host", "aw-package",
-            "aw-provider", "aw-service", "clap", "clap_complete", "libc", "serde", "serde_json",
-            "serde_yaml_ng", "sha2", "tempfile", "reqwest",
+            "aw-adapter", "aw-config", "aw-contracts", "aw-core", "aw-exec", "aw-host",
+            "aw-package", "aw-provider", "aw-service", "clap", "clap_complete", "libc", "serde",
+            "serde_json", "serde_yaml_ng", "sha2", "tempfile", "reqwest",
         },
         "aw-adapter": {
-            "aw-config", "aw-contracts", "aw-exec", "aw-provider",
+            "aw-config", "aw-contracts", "aw-core", "aw-exec", "aw-provider",
             "serde", "serde_json", "serde_yaml_ng", "sha2", "thiserror",
             "libc", "semver", "tempfile", "reqwest",
+            "shlex",  # Match the pinned Codex app-server's shell argv rendering.
         },
         "aw-package": {
             "serde",
@@ -29,6 +30,7 @@ def structure(metadata: dict, root: Path) -> None:
             "sha2",
             "thiserror",
         },
+        "aw-provider-ask": {"aw-provider", "serde_json"},
         "aw-provider-tokenless": {
             "aw-exec",
             "aw-provider",
@@ -41,9 +43,11 @@ def structure(metadata: dict, root: Path) -> None:
             "sha2",
             "aw-provider-sec-core",
         },
+        "aw-provider-ws-ckpt": {"aw-provider", "libc", "serde", "serde_json", "sha2", "tempfile", "tokio"},
         "aw-provider-sec-core": {
             "serde_yaml_ng",
             "aw-host",
+            "aw-config",
             "aw-adapter",
             "aw-package",
             "aw-exec",
@@ -53,15 +57,20 @@ def structure(metadata: dict, root: Path) -> None:
             "thiserror",
             "libc",
             "jsonschema",
+            "sha2",  # Bind existing Ledger manifests to the authenticated CLI digest.
         },
         "aw-contracts": {"jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-core": {
             "aw-config", "aw-contracts", "aw-provider", "serde_json", "sha2", "thiserror",
+            "rustix", "tempfile",  # Safe profile file opens and private test directories.
+            "libc",  # Read-only Journal open flags; Core still forbids unsafe code.
         },
-        "aw-config": {"jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
+        "aw-config": {"aw-contracts", "jsonschema", "serde", "serde_json", "serde_yaml_ng", "thiserror"},
         "aw-provider": {"aw-config", "jsonschema", "serde", "serde_json", "sha2", "thiserror"},
         "aw-exec": {"libc", "thiserror"},
-        "aw-host": {"aw-config", "aw-exec", "aw-provider", "serde_json", "sha2", "thiserror"},
+        "aw-host": {
+            "aw-config", "aw-core", "aw-exec", "aw-provider", "serde_json", "sha2", "thiserror",
+        },
         "aw-service": {
             "aw-adapter",
             "aw-contracts",
@@ -85,7 +94,12 @@ def structure(metadata: dict, root: Path) -> None:
     members = {
         p["name"]: p for p in metadata["packages"] if p["id"] in metadata["workspace_members"]
     }
-    providers = {"aw-provider-sec-core": "agent-sec-core", "aw-provider-tokenless": "tokenless"}
+    providers = {
+        "aw-provider-ask": "ask",
+        "aw-provider-sec-core": "agent-sec-core",
+        "aw-provider-tokenless": "tokenless",
+        "aw-provider-ws-ckpt": "ws-ckpt",
+    }
     if members.keys() != allowed.keys() - providers.keys():
         raise ValueError("AW workspace members changed; review the crate boundaries")
     independent = metadata.get("provider_workspaces", [])
@@ -123,7 +137,7 @@ def structure(metadata: dict, root: Path) -> None:
                 raise ValueError(f"{name}: Cargo target is outside the audited source layout")
         for dependency in package["dependencies"]:
             if (name == "aw-provider-sec-core"
-                    and dependency["name"] in {"aw-host", "aw-adapter", "aw-package", "serde_yaml_ng"}
+                    and dependency["name"] in {"aw-host", "aw-config", "aw-adapter", "aw-package", "serde_yaml_ng"}
                     and dependency.get("kind") != "dev"):
                 raise ValueError("sec-core coverage consumers must remain test-only dependencies")
             if dependency["name"] not in allowed[name]:
@@ -163,8 +177,7 @@ def source_sizes(root: Path) -> None:
             relative = file.relative_to(root).as_posix()
             if file.name == "mod.rs" and not relative.endswith("tests/common/mod.rs"):
                 raise ValueError(f"use named Rust modules instead of mod.rs: {relative}")
-            # Fixed pre-existing exception; new modules and fixtures share the same ceiling.
-            limit = 711 if relative == "crates/aw-contracts/src/validation.rs" else 699
+            limit = 699
             lines = len(file.read_text(encoding="utf-8").splitlines())
             if lines > limit:
                 raise ValueError(f"{relative}: {lines} lines exceed the reviewed limit {limit}")

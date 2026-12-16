@@ -100,8 +100,15 @@ cd anolisa/benchmark/terminal-runner
 `setup.sh` does:
 1. Checks Python version — if < 3.12, auto-detects conda (Miniconda/Anaconda) and creates a 3.12 environment (env name configurable via `CONDA_ENV_NAME`, default `terminal-runner-py312`)
 2. Creates a Python virtual environment at `.venv/`
-3. `git clone` harbor upstream → `harbor/`, **checks out the pinned release tag** (`v0.15.0`), then `pip install -e` into the venv
-4. `git clone` dataset (via Git LFS) from HuggingFace → `dataset/`
+3. Clones harbor upstream → `harbor/` if needed and selects `HARBOR_REF` (default `v0.15.0`)
+4. Clones the dataset (via Git LFS) from HuggingFace → `dataset/` if needed and selects `DATASET_REF` (default `main`)
+5. Installs harbor with `pip install -e` into the venv after both checkouts succeed
+
+Rerunning setup selects both refs in existing repositories. Existing clones fetch
+tags when the origin is available; locally cached refs can work when fetch fails.
+An unavailable ref or conflicting local edit stops setup before pip installation
+and prints the checkout error. Resolve local edits or choose an available ref,
+then rerun setup; checkout never forces away your edits.
 
 > **Note:** Harbor is pinned to a specific release (`v0.15.0`) for stability. Override with `HARBOR_REF` if needed.
 
@@ -111,6 +118,7 @@ Override sources:
 HARBOR_URL=git@github.com:your-fork/harbor.git \
 HARBOR_REF=v0.15.0 \
 DATASET_URL=https://huggingface.co/datasets/<org>/<dataset> \
+DATASET_REF=main \
   ./scripts/setup.sh
 ```
 
@@ -131,6 +139,16 @@ harbor run \
   --agent-env OPENAI_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
   --agent-env OPENAI_API_KEY=sk-xxxxx
 ```
+
+The external agent applies `-m` to the trial profile. It accepts either a model
+name or an object with `primary` and `fallbacks` in the host's
+`agents.defaults.model`. For an object, the trial overrides `primary` and keeps
+the configured fallbacks.
+
+The external agent attributes per-round token usage to the session ID returned
+by OpenClaw. When that ID is known, the matching session JSONL must be present
+to include `session_tokens` in the trial metadata. If OpenClaw returns no ID,
+the runner uses the newest session JSONL in the trial profile.
 
 ### Installed mode (harbor built-in)
 
@@ -177,7 +195,7 @@ cut short.
 
 ### Per-trial isolation
 
-Each trial gets its own `~/.openclaw-<profile>` directory (profile name derived from harbor session id), so concurrent trials don't collide.
+Each trial uses a fresh `~/.openclaw-<profile>` directory. If the name derived from the Harbor session ID is already in use, the runner leaves that path untouched and allocates a unique profile. Check `openclaw_profile_dir` in the trial metadata to locate the files after a run.
 
 ### Auto-skill
 

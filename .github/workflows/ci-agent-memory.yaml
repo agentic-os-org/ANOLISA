@@ -1,0 +1,91 @@
+name: CI / agent-memory tests
+
+on:
+  workflow_call:
+    secrets:
+      CI_SCCACHE_REDIS_WRITER_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_DIST_SERVER: https://static.rust-lang.org
+  RUSTUP_UPDATE_ROOT: https://static.rust-lang.org/rustup
+
+jobs:
+  test-agent-memory:
+    name: Test agent-memory
+    runs-on: anolisa-k8s-general-ci-x64
+    environment: >-
+      ${{ github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+          'ci-sccache-writer' || 'ci-sccache-reader' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+
+      # scripts/install.sh talks to the openclaw CLI, which cargo cannot
+      # cover; the stub-based negotiation test needs no Node/npm and runs
+      # in ~1 s using only the runner's bash + make, so it precedes all
+      # toolchain setup — cheapest check fails fastest.
+      - name: Test OpenClaw adapter installer script
+        run: |
+          cd src/agent-memory
+          make test-openclaw-install
+
+      - name: Test memory smoke failure detection
+        run: python3 src/agent-memory/tests/test_smoke.py -v
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.89.0'
+          components: 'rustfmt, clippy'
+
+      - name: Configure trusted compiler cache writes
+        if: >-
+          github.ref == 'refs/heads/main' && github.ref_protected && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: ./.github/actions/setup-sccache
+        with:
+          writer-password: ${{ secrets.CI_SCCACHE_REDIS_WRITER_PASSWORD }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: false
+          workspaces: src/agent-memory
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsystemd-dev cmake
+
+      - name: Check formatting
+        run: |
+          cd src/agent-memory
+          cargo fmt --all --check
+
+      - name: Lint
+        run: |
+          cd src/agent-memory
+          cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run tests
+        run: |
+          cd src/agent-memory
+          cargo test --locked
+
+      - name: Setup Node.js (agent-memory plugin tests)
+        uses: actions/setup-node@v4
+        with:
+          # Match the packaging suite's OpenClaw runtime requirement.
+          node-version: '22.23.2'
+
+      - name: Test OpenClaw plugin (TypeScript unit suite)
+        run: |
+          cd src/agent-memory
+          make test-openclaw-plugin
+
+      - name: Test automatic capture over MCP
+        run: make -C src/agent-memory test-auto-capture

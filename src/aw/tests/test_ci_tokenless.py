@@ -15,6 +15,8 @@ class TokenlessTests(GateFixture):
         upload = workflow.split("      - uses: actions/upload-artifact@v4\n", 1)[1]
         upload = upload.split("      - name:", 1)[0]
         condition = re.search(r"^\s+if: (.+)$", upload, re.MULTILINE).group(1)
+        self.assertIn("name: aw-tokenless-compatibility-${{ github.sha }}-${{ github.run_attempt }}",
+                      upload)
         self.assertIn("always()", condition)
         self.assertIn("if-no-files-found: error", upload)
         for outcome in ("", "skipped", "success", "failure", "cancelled"):
@@ -26,12 +28,14 @@ class TokenlessTests(GateFixture):
                     outcome in {"success", "failure", "cancelled"},
                 )
 
-    def test_public_backend_and_installer_changes_select_both_checks(self):
+    def test_backend_only_changes_select_the_consumer_check(self):
         for path in (
-            "src/tokenless/crates/tokenless-runtime/src/entry/rtk.rs",
+            "src/tokenless/crates/tokenless-runtime/src/entry.rs",
+            "src/tokenless/crates/tokenless-cli/build.rs",
             "src/tokenless/crates/tokenless-protocol/src/lib.rs",
             "src/tokenless/crates/tokenless-cli/src/main.rs",
             "src/tokenless/third_party/patches/rtk-tokenless-stats.patch",
+            "src/tokenless/third_party/patches/rtk-library.patch",
             "src/tokenless/packaging/build/setup-rtk.sh", "src/tokenless/Cargo.lock",
             "providers/tokenless/src/pretool/retry.rs",
             "distribution/packaging/aw/integration.py",
@@ -41,7 +45,7 @@ class TokenlessTests(GateFixture):
             "distribution/packaging/aw/templates/tokenless.json",
             "providers/tokenless/Makefile", "providers/tokenless/packaging/install.mk",
             "src/tokenless/Makefile",
-            "src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json",
+            "src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json",
             "src/aw/crates/aw-provider/src/protocol.rs",
             "src/aw/crates/aw-exec/src/linux/child.rs",
             "src/aw/crates/aw-exec/Cargo.toml",
@@ -52,12 +56,13 @@ class TokenlessTests(GateFixture):
         ):
             event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertTrue(gate.scope("pull_request", event, "c" * 40))
-                self.assertTrue(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertEqual(gate.scope("pull_request", event, "c" * 40).selected,
+                                 not path.startswith("src/tokenless/"))
+                self.assertTrue(gate.scope("pull_request", event, "c" * 40).tokenless)
         for path in ("src/tokenless/README.md", "src/tokenless/adapters/other.js", "src/agent-memory/src/lib.rs"):
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40))
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).selected)
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
         workflow = (AW.parents[1] / ".github/workflows/aw-ci.yml").read_text()
         for event in ("push", "pull_request"):
             block = re.split(r"\n  \w", workflow.split(f"  {event}:\n", 1)[1], maxsplit=1)[0]
@@ -81,21 +86,21 @@ class TokenlessTests(GateFixture):
         ):
             event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertTrue(gate.scope("pull_request", event, "c" * 40))
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertTrue(gate.scope("pull_request", event, "c" * 40).selected)
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
         for path in ("src/tokenless/crates/tokenless-runtime/tests/runtime.rs",
                      "src/tokenless/crates/tokenless-cli/README.md"):
             with self.subTest(path=path), patch.object(gate, "git", return_value=path):
-                self.assertFalse(gate.scope("pull_request", event, "c" * 40, compatibility=True))
+                self.assertFalse(gate.scope("pull_request", event, "c" * 40).tokenless)
 
     def test_real_backend_selection_keeps_mixed_changes_and_forced_acceptance(self):
         paths = "src/aw/README.md\0distribution/packaging/aw/integration.py\0"
         event = {"pull_request": {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}}
         with patch.object(gate, "git", return_value=paths):
-            self.assertTrue(gate.scope("pull_request", event, "c" * 40, compatibility=True))
-        self.assertTrue(gate.scope("workflow_dispatch", {}, "a" * 40, compatibility=True))
+            self.assertTrue(gate.scope("pull_request", event, "c" * 40).tokenless)
+        self.assertTrue(gate.scope("workflow_dispatch", {}, "a" * 40).tokenless)
         push = {"before": "b" * 40, "after": "a" * 40, "forced": True}
-        self.assertTrue(gate.scope("push", push, "a" * 40, compatibility=True))
+        self.assertTrue(gate.scope("push", push, "a" * 40).tokenless)
 
     def test_required_check_rejects_missing_skipped_failed_or_stale_consumer_results(self):
         env = {"GITHUB_SHA": "a" * 40, "CANDIDATE_SHA": "a" * 40,
@@ -110,7 +115,7 @@ class TokenlessTests(GateFixture):
                 gate.required({**env, key: value})
 
     def test_result_rejects_empty_ignored_and_renamed_rust_tests(self):
-        name = check_tokenless.CASES["managed_rtk"]
+        name = check_tokenless.CASES["linked_rtk"]
         good = f"test {name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 3 filtered out;\n"
         check_tokenless.verify_result(good, name)
         for bad in ("", good.replace(name, "different"),
@@ -122,9 +127,9 @@ class TokenlessTests(GateFixture):
 
     def test_consumer_build_and_tests_propagate_failure_and_bind_the_candidate(self):
         aw = self.root / "src/aw"
-        for file in (self.root / "src/tokenless/target/release/tokenless", aw / "target/release/rtk"):
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(b"fixture binary")
+        cli = self.root / "src/tokenless/target/release/tokenless"
+        cli.parent.mkdir(parents=True, exist_ok=True)
+        cli.write_bytes(b"fixture binary")
         for mode in ("pass", "empty", "failure", "build-failure"):
             calls = []
 

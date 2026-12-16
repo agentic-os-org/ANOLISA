@@ -7,6 +7,27 @@ Coordinator interfaces, verified with QwenPaw `2.2.2.post1` / AgentScope `2.0.10
 `aw run` admits each Agent request into the shared SDK task scope. Native
 permissions, scheduling and model configuration remain owned by QwenPaw.
 
+## Application-owned attachment
+
+The [lifecycle contract](../architecture-boundaries.md#lifecycle-ownership)
+limits the configured public attachment to one request Scope. A tool-only
+request may start reasoning before attachment. The first protected boundary
+allows a bounded startup wait. After timeout or a successful attachment,
+unavailable requests return a local tool refusal until the controller reconnects.
+An enabled input check can still refuse an unchecked submission.
+
+Once a Task has a verified policy, loss of its remote watch, invocation ledger
+or callback leaves native cleanup in place. AW denies required checks that
+cannot run and hides unverified protected output, including intermediate
+chunks. Unrelated tools keep working under that snapshot. A fresh reply obtains
+its own policy. Failure to confirm remote release retires the drained Task
+from dispatch and leaves release with the SDK controller.
+
+The process-wide cleanup fence described below applies to managed execution
+and private credential ownership. Public SDK requests do not consult it.
+Native assembly, identity and drain checks still protect the affected resources.
+An Agent with live native work cannot reuse that work as a fresh request.
+
 ## Admission and identity
 
 The App startup receipt confirms plugin loading. Before an Agent is returned by
@@ -16,6 +37,8 @@ and one Coordinator. A required factory exception, skipped middleware or missing
 Coordinator rejects construction even though QwenPaw logs and skips ordinary
 plugin factory failures. The resident middleware runs before the Coordinator.
 
+QwenPaw 2.1.0 exposes the conversation ID as `agent.state.session_id`. The plugin observes `session.start` at the first admitted `on_reply` for that ID. It shares the set of observed IDs across Agent middleware factories for the plugin lifetime. A tool-free reply can start a session.
+
 Each request acquires an acknowledged child scope through the same CLI transport
 and service invocation ledger used by Claude SDK. Each native dispatch receives
 a fresh UUID in `aw_invocation_id`; `tool_call.id` retains QwenPaw's original ID.
@@ -24,10 +47,22 @@ ownership records. Arguments are compared exactly at the native execution
 boundary, including integers above `2**53`, before the shared wire normalization.
 Admission uses the native Toolkit parser and tool schema, including native empty
 input and repair semantics. The Toolkit parser corroborates the effective mapping
-again immediately before the admitted dispatch; a later rewrite fences the owner.
-The dispatch guard is consumed before the tool body, allowing nested Toolkit
-calls to use their own arguments.
-Changed inputs, stale native callback identities and retired scopes fail closed.
+again immediately before dispatch. If the invocation identity is intact and the
+arguments differ before execution, AW skips the tool and returns an error for that
+call. Foreground clients receive the reviewed error text once as a final chunk,
+and the model receives the tool response so it can continue the same turn.
+An identity change or an argument change detected after execution fails the owning
+Agent. Stale callbacks and retired scopes cannot dispatch. Nested Toolkit calls
+use their own arguments after the outer dispatch guard is consumed.
+
+When no configured pre-tool step selects a public native call, application
+middleware may prepare an execution copy for an after-tool policy. AW binds
+the prepared arguments immediately before dispatch and uses them for the
+result check. The Coordinator retains its original request. A selected
+precondition, MCP binding or private execution still pins the admitted input.
+If input exceeds the registration limit, AW denies a required input check
+locally. An ordinary post-only call can run, with its result withheld if a
+selected output check cannot be performed.
 
 A request scope stays alive while any tool is offloaded. Completion retires the
 invocation after the native stream, native Hooks and Coordinator cleanup finish.
@@ -50,8 +85,10 @@ after-Hook tasks, holds terminal responses until generator exhaustion, and keeps
 an offload's ownership through background processing and completion callbacks.
 Background results stay in a private completion entry until the processor and all
 completion handlers succeed. Handlers receive that entry with the original context,
-task and stream; public HTTP getters and next-Agent hints see no terminal result
-before publication. Offload notification callbacks are part of this barrier.
+task and stream. The tool closes that native stream after its Hooks drain, so a
+completion handler can join readers started by an offload handler. Public output
+subscribers receive SSE `done` after the result is published or the failed entry
+is removed. Offload notification callbacks are part of this publication barrier.
 Failed callbacks publish neither cached output nor hints. Publication commits the
 validated result before ledger retirement: a later finish/release failure fences
 future worker activity while already-committed output remains readable.
@@ -61,23 +98,34 @@ failed acknowledgements fence the worker. Local credentials are released after
 confirmed native drain even if the service acknowledgement fails; unfinished native
 work retains its lease and blocks new worker admissions.
 Public `reply_stream.aclose()` and `agent.close()` join interrupted foreground work
-before releasing its scope. Normal request closure preserves offloaded work until
+before releasing its scope. Cancellation of the waiter propagates to the current
+request after successful cleanup. A fresh Agent in the same worker remains
+admissible. Failed cleanup or an expired cleanup deadline stops worker admission.
+Normal request closure preserves offloaded work until
 its original callbacks complete. Offload and completion callback exceptions are
 sanitized before native logging and mark the owning request as failed.
 
-`on_error: report` reports AW callback transport, size and Provider failures and
-preserves the original result. Structured Provider and boolean Hook after steps
-may use `on_error: withhold_result`: the prepared ordinary resident adapter declares
-that failure action to shared admission, the Host records it on failure, and the
-native boundary rejects final delivery and subsequent dispatch. `tool.after block`
-is invalid; reloadable and native-command steps cannot request withholding.
+For an audited Provider failure under `on_error: report`, an SDK observer
+records the failure and processing continues. A failed result replacement
+discards the unchecked response and delivers a fixed tool error to the model
+and foreground stream. The next tool can run in the same reply. During lazy
+SDK attachment, a timeout before task admission returns a tool error without
+dispatch. Cancellation, uncertain ownership and cleanup failures keep their
+existing isolation boundaries.
+
+Explicit `withhold_result` still enforces strict delivery. A failed strict
+check can stop subsequent dispatch. Reloadable and native-command steps
+cannot request this action. `tool.after block` is invalid.
 Event and step selectors jointly determine which tools withhold streaming chunks.
-Every configured callback still reaches the Host so skipped steps advance ordered
-execution. Transport failure before the Host confirms a skip retains the admitted
+Public attachment can skip an entire tool event when no check or observation
+matches. Managed execution retains its registered callbacks. Once an event
+opens, every configured callback reaches the Host so skipped steps advance
+ordered execution. If a matching strict check cannot be registered
+because the input is too large, AW stops dispatch before execution. Transport failure before the Host confirms a skip retains the admitted
 failure action, including withholding; local stream selection does not waive it.
 Supported text replacements retain the response envelope, state and structured fields.
 
-Native application Hook, ownership and cleanup exceptions always fence the Agent.
+In managed execution, native application Hook, ownership and cleanup exceptions fence the Agent.
 This deliberately strengthens QwenPaw's log-and-continue behavior: an uncertain
 credential finalizer or original Hook cannot become a successful result through
 an exception-swallowing boundary. Other native Hooks retain their order and normal
@@ -128,11 +176,26 @@ Before downgrading AW, detach caller-owned App attachments with the version that
 created them. For an AW-owned launch, stop the App and let AW remove its temporary
 plugin before switching binaries.
 
+Use `--reloadable` only when downstream acting middleware preserves the tool name and call ID.
+AW selects protection at middleware entry. Redirecting an alias to another tool later can expose
+its chunks and final result. Resolve aliases before AW, or use resident mode for dispatch identity checks.
+
+For `--reloadable`, the tool-start receipt carries the active replacement selectors.
+The tool claim pins that revision. Only matching tools hold intermediate, error
+and interrupted chunks until native cleanup. The bridge publishes one reviewed
+chunk and the final response. A completed check may explicitly preserve the
+original text. A failed or unconfirmed check, including a stream without a final
+response, produces a fixed tool error. Observer-only and unrelated calls keep
+native streaming. This covers output delivered through the acting middleware.
+Upgrade the Service, CLI and plugin together and restart the App before enabling
+replacement. Older plugins can publish chunks before the callback runs.
+
 `--reloadable` retains the previous whole-request/tool busy tracking and policy
 update behavior. Its binding cannot open resident child scopes; attempting to
-combine both modes fails explicitly. Native evidence capture is rejected for an
-ordinary resident launch because the shared child-scope observation contract is
-unavailable. Reloadable evidence behavior is unchanged.
+combine both modes fails explicitly. Each acknowledged ordinary resident scope
+starts its configured bounded observation and releases source claims on close.
+Native callback association uses the existing QwenPaw identity checks; unavailable
+source queries retain unknown coverage. Reloadable evidence behavior is unchanged.
 
 Native permission denials and externally executed tools complete before acting
 middleware and therefore produce no AW tool callbacks. A zero-step ordinary

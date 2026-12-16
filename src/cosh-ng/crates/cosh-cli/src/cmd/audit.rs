@@ -29,7 +29,7 @@ pub enum AuditCommands {
     Check(CheckArgs),
     /// View audit log entries for the current session (or filtered).
     Log(LogArgs),
-    /// Report audit storage, retention, and reader health.
+    /// Report audit storage, retention, reader health, and the local integrity boundary.
     Status,
     /// Query a bounded page of canonical audit events.
     Events(EventArgs),
@@ -142,7 +142,7 @@ pub struct ExportArgs {
     /// Explicit output directory.
     #[arg(long)]
     output: PathBuf,
-    /// Replace only a directory containing a valid cosh audit manifest.
+    /// Replace only an intact four-file cosh audit export.
     #[arg(long)]
     force: bool,
     /// Inclusive lower bound as duration or RFC 3339 timestamp.
@@ -327,7 +327,7 @@ fn run_check(args: CheckArgs, distro: &Distro, start: Instant) -> i32 {
         }
         BuiltAction::Malformed(msg) => print_failure(
             CoshError::new(ErrorCode::AuditActionMalformed, msg, "audit")
-                .with_hint("see `cosh audit check --help` for valid argument combinations"),
+                .with_hint("see `cosh-cli audit check --help` for valid argument combinations"),
             build_meta("audit", distro, start, false),
         ),
     }
@@ -359,7 +359,6 @@ fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
         since: args.since,
         event_types: vec!["policy.decision".to_string()],
         identity: args.session,
-        limit: audit::query::MAX_PAGE_SIZE,
         ..EventArgs::default()
     };
     if let Some(outcome) = args.outcome {
@@ -382,7 +381,11 @@ fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
         Ok(root) => root,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
     };
-    let page = match audit::query::query_events(&root.path, filter, event_args.limit, None) {
+    // One read of the store, not one `query_events` page: a page holds at
+    // most 1000 oldest-first events, which answered `--limit N` with the
+    // newest N of the *oldest* thousand decisions and silently capped the
+    // unlimited listing at 1000.
+    let page = match audit::query::query_newest_events(&root.path, filter, requested_limit) {
         Ok(page) => page,
         Err(error) => return print_failure(error, build_meta("audit", distro, start, false)),
     };
@@ -391,8 +394,8 @@ fn run_log(args: LogArgs, distro: &Distro, start: Instant) -> i32 {
         .into_iter()
         .map(|stored| stored.event)
         .collect::<Vec<_>>();
-    if let Some(limit) = requested_limit {
-        entries = entries.into_iter().rev().take(limit).collect();
+    if requested_limit.is_some() {
+        entries.reverse();
     }
     let total = entries.len();
     print_success(

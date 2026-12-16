@@ -34,6 +34,7 @@ fn serial_steps_share_one_absolute_event_deadline_and_remaining_budget() {
         Err(Failure::Transport(aw_exec::Error::DeadlineExceeded))
     ));
     assert!(Instant::now() < deadline + CLEANUP_ALLOWANCE);
+    assert!(second.record.provider_execution_failed);
     assert_eq!(first.record.event_id, second.record.event_id);
     assert_ne!(first.record.request_id, second.record.request_id);
     let first_budget = fixture.call(&first.record.request_id)["request"]["budget_ms"]
@@ -49,6 +50,7 @@ fn serial_steps_share_one_absolute_event_deadline_and_remaining_budget() {
         expired.result,
         Err(Failure::Transport(aw_exec::Error::DeadlineExceeded))
     ));
+    assert!(!expired.record.provider_execution_failed);
     assert!(expired.record.process.is_none());
     assert_eq!(fixture.calls("invoke").len(), calls_before_expired_attempt);
     fixture.assert_reaped();
@@ -134,7 +136,7 @@ fn cancellation_of_one_concurrent_event_does_not_cancel_its_neighbor() {
     assert_ne!(failed.record.request_id, survived.record.request_id);
     assert_eq!(
         fixture.call(&survived.record.request_id)["request"]["event"],
-        survivor_value
+        fixture.provider_event(&survivor_value)
     );
     fixture.assert_reaped();
 }

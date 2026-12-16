@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -104,8 +110,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "23b62fc65de8e4e7f52534fb52b0f3ed04746ae267519eef2a83941e8085068b"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+
+[[package]]
 name = "asc-action-runtime"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-types",
  "asc-observability",
@@ -117,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "asc-action-types"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -126,8 +138,9 @@ dependencies = [
 
 [[package]]
 name = "asc-agentsight-client"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
+ "asc-agentsight-protocol",
  "asc-policy-target-contracts",
  "asc-policy-types",
  "serde",
@@ -141,13 +154,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-agentsight-protocol"
+version = "1.4.1"
+dependencies = [
+ "asc-file-policy",
+ "serde",
+]
+
+[[package]]
 name = "asc-capability-code-scan"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
  "asc-model-client",
  "fancy-regex",
+ "regex",
  "serde",
  "serde_json",
  "thiserror",
@@ -157,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-pii-scan"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -178,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-prompt-scan"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -190,6 +212,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "thiserror",
  "unicode-normalization",
  "unicode-properties",
@@ -197,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-skill-sec"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -219,13 +242,14 @@ dependencies = [
 
 [[package]]
 name = "asc-cli"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
  "asc-capability-pii-scan",
  "asc-capability-prompt-scan",
  "asc-capability-skill-sec",
+ "asc-credential-store",
  "asc-daemon",
  "asc-daemon-client",
  "asc-daemon-core",
@@ -233,23 +257,34 @@ dependencies = [
  "asc-daemon-protocol",
  "asc-daemon-service",
  "asc-foundation-types",
+ "asc-intent",
+ "asc-landlock",
  "asc-model-client",
  "asc-observability",
+ "asc-os-permission-types",
  "asc-pap",
  "asc-pep-runtime",
  "asc-persistence-sqlite",
+ "asc-policy-cedar",
  "asc-policy-repository-sqlite",
  "asc-policy-types",
+ "asc-sandbox-docker",
  "asc-security-events",
+ "asc-skill-score",
  "asc-telemetry",
  "chrono",
  "clap",
  "crossterm",
  "dirs",
+ "libc",
+ "nix",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -259,8 +294,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-credential-store"
+version = "1.4.1"
+dependencies = [
+ "ring",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "asc-daemon"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -275,15 +322,22 @@ dependencies = [
  "asc-daemon-service",
  "asc-event-sink",
  "asc-foundation-types",
+ "asc-gateway-plan",
+ "asc-gateway-runtime",
+ "asc-lua-lsm-client",
+ "asc-lua-lsm-protocol",
  "asc-model-client",
  "asc-observability",
  "asc-pap",
  "asc-pcp",
+ "asc-pdp-runtime",
  "asc-persistence-sqlite",
- "asc-policy-adapter-agentsight",
+ "asc-policy-cedar",
  "asc-policy-repository",
  "asc-policy-repository-sqlite",
  "asc-policy-runtime",
+ "asc-policy-translator-agentsight",
+ "asc-policy-translator-lua-lsm",
  "asc-policy-types",
  "asc-security-events",
  "asc-telemetry",
@@ -309,13 +363,14 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-client"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-protocol",
  "asc-observability",
  "nix",
  "opentelemetry",
  "opentelemetry_sdk",
+ "serde",
  "serde_json",
  "socket2",
  "thiserror",
@@ -327,24 +382,29 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-core"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
+ "asc-daemon-protocol",
  "asc-foundation-types",
+ "asc-intent",
+ "asc-model-client",
  "asc-observability",
  "asc-pap",
  "asc-policy-types",
  "asc-security-events",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
 name = "asc-daemon-handler"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -355,12 +415,14 @@ dependencies = [
  "asc-daemon-core",
  "asc-daemon-protocol",
  "asc-daemon-service",
+ "asc-intent",
  "asc-model-client",
  "asc-observability",
  "asc-pap",
  "asc-persistence-sqlite",
  "asc-policy-repository-sqlite",
  "asc-security-events",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -370,18 +432,21 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-protocol"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-policy-types",
+ "asc-sandbox-types",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
 name = "asc-daemon-service"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
  "thiserror",
@@ -390,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "asc-event-log"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-observability",
  "asc-security-events",
@@ -405,7 +470,7 @@ dependencies = [
 
 [[package]]
 name = "asc-event-sink"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-event-log",
  "asc-observability",
@@ -425,8 +490,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-file-policy"
+version = "1.4.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "asc-foundation-types"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -434,20 +506,138 @@ dependencies = [
 ]
 
 [[package]]
-name = "asc-model-client"
-version = "1.1.2"
+name = "asc-gateway-plan"
+version = "1.4.1"
 dependencies = [
- "log",
+ "asc-credential-store",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "cedar-policy",
  "serde",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "asc-gateway-runtime"
+version = "1.4.1"
+dependencies = [
+ "asc-agentsight-client",
+ "asc-credential-store",
+ "asc-gateway-plan",
+ "asc-pap",
+ "asc-pcp",
+ "asc-policy-cedar",
+ "asc-policy-repository",
+ "asc-policy-repository-sqlite",
+ "asc-policy-target-contracts",
+ "asc-policy-translator-agentsight",
+ "asc-policy-types",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "asc-intent"
+version = "1.4.1"
+dependencies = [
+ "asc-model-client",
+ "asc-pdp-runtime",
+ "asc-policy-cedar",
+ "asc-policy-translator-agentsight",
+ "asc-policy-types",
+ "cedar-policy",
+ "cedar-policy-core",
+ "cedar-policy-formatter",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "asc-landlock"
+version = "1.4.1"
+dependencies = [
+ "asc-os-permission-types",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "cedar-policy",
+ "close_fds",
+ "landlock",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "asc-lua-lsm"
+version = "1.4.1"
+dependencies = [
+ "asc-lua-lsm-client",
+ "asc-lua-lsm-protocol",
+ "asc-policy-target-contracts",
+ "asc-policy-translator-lua-lsm",
+ "asc-policy-types",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "asc-lua-lsm-client"
+version = "1.4.1"
+dependencies = [
+ "asc-file-policy",
+ "asc-lua-lsm-protocol",
+ "asc-policy-target-contracts",
+ "asc-policy-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "asc-lua-lsm-protocol"
+version = "1.4.1"
+dependencies = [
+ "asc-file-policy",
+ "asc-policy-types",
+ "serde",
+]
+
+[[package]]
+name = "asc-model-client"
+version = "1.4.1"
+dependencies = [
+ "log",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
  "ureq",
  "url",
 ]
 
 [[package]]
 name = "asc-observability"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-security-events",
  "chrono",
@@ -464,16 +654,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "asc-pap"
-version = "1.1.2"
+name = "asc-os-permission-types"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "asc-pap"
+version = "1.4.1"
+dependencies = [
+ "asc-foundation-types",
+ "asc-gateway-plan",
  "asc-policy-cedar",
  "asc-policy-repository",
  "asc-policy-repository-sqlite",
+ "asc-policy-translator-agentsight",
  "asc-policy-types",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tracing",
  "uuid",
@@ -481,15 +683,15 @@ dependencies = [
 
 [[package]]
 name = "asc-pcp"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-client",
  "asc-foundation-types",
  "asc-pap",
- "asc-policy-adapter-agentsight",
  "asc-policy-repository",
  "asc-policy-repository-sqlite",
  "asc-policy-target-contracts",
+ "asc-policy-translator-agentsight",
  "asc-policy-types",
  "serde",
  "serde_json",
@@ -497,20 +699,43 @@ dependencies = [
 ]
 
 [[package]]
-name = "asc-pep-runtime"
-version = "1.1.2"
+name = "asc-pdp-runtime"
+version = "1.4.1"
 dependencies = [
+ "asc-daemon-protocol",
+ "asc-policy-cedar",
  "asc-policy-types",
+ "cedar-policy",
+ "cedar-policy-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "asc-pep-runtime"
+version = "1.4.1"
+dependencies = [
+ "asc-daemon-client",
+ "asc-daemon-protocol",
+ "asc-pdp-runtime",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "asc-sandbox-types",
+ "cedar-policy",
+ "clap",
  "linux-sandbox",
  "rustix",
  "serde_json",
  "tempfile",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
 name = "asc-persistence-sqlite"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-core",
  "asc-observability",
@@ -526,29 +751,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "asc-policy-adapter-agentsight"
-version = "1.1.2"
-dependencies = [
- "asc-policy-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "asc-policy-cedar"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
+ "asc-file-policy",
  "asc-policy-types",
  "cedar-policy",
- "cedar-policy-core",
  "miette",
+ "serde",
  "serde_json",
  "thiserror",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
 name = "asc-policy-repository"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-policy-types",
@@ -561,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-repository-sqlite"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-client",
  "asc-foundation-types",
@@ -569,9 +787,11 @@ dependencies = [
  "asc-pcp",
  "asc-policy-cedar",
  "asc-policy-repository",
+ "asc-policy-repository-sqlite",
  "asc-policy-types",
  "asc-sqlite-kernel",
  "fail",
+ "nix",
  "rusqlite",
  "rustix",
  "serde",
@@ -584,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-runtime"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-pap",
@@ -598,15 +818,39 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-target-contracts"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-policy-types",
  "serde_json",
 ]
 
 [[package]]
+name = "asc-policy-translator-agentsight"
+version = "1.4.1"
+dependencies = [
+ "asc-agentsight-protocol",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "cedar-policy",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "asc-policy-translator-lua-lsm"
+version = "1.4.1"
+dependencies = [
+ "asc-file-policy",
+ "asc-lua-lsm-protocol",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "cedar-policy",
+ "serde_json",
+]
+
+[[package]]
 name = "asc-policy-types"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "serde",
@@ -615,8 +859,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-sandbox-docker"
+version = "1.4.1"
+dependencies = [
+ "asc-pep-runtime",
+ "asc-sandbox-types",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
+name = "asc-sandbox-types"
+version = "1.4.1"
+dependencies = [
+ "asc-os-permission-types",
+ "serde",
+]
+
+[[package]]
 name = "asc-security-events"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "chrono",
  "rustix",
@@ -629,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "asc-security-summary"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "asc-security-events",
  "chrono",
@@ -637,8 +903,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-skill-score"
+version = "1.4.1"
+dependencies = [
+ "asc-capability-code-scan",
+ "asc-capability-pii-scan",
+ "asc-capability-prompt-scan",
+ "asc-model-client",
+ "base64 0.22.1",
+ "bzip2",
+ "flate2",
+ "liblzma",
+ "regex",
+ "rust_decimal",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "unicode-casefold",
+ "uuid",
+]
+
+[[package]]
 name = "asc-sqlite-kernel"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "rusqlite",
  "rustix",
@@ -649,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "asc-telemetry"
-version = "1.1.2"
+version = "1.4.1"
 dependencies = [
  "nix",
  "serde",
@@ -664,6 +956,12 @@ checksum = "ef1e3e699d84ab1b0911a1010c5c106aa34ae89aeac103be5ce0c3859db1e891"
 dependencies = [
  "term",
 ]
+
+[[package]]
+name = "atomic-waker"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "autocfg"
@@ -725,8 +1023,22 @@ version = "1.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
 dependencies = [
+ "borsh-derive",
  "bytes",
  "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -751,12 +1063,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "bzip2"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3a53fac24f34a81bc9954b5d6cfce0c21e18ec6959f44f56e8e90e4bb7c346c"
+dependencies = [
+ "libbz2-rs-sys",
+]
+
+[[package]]
 name = "cc"
 version = "1.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ad534f4357a5264cce5019c989cf66a4f0dc4e0d1b1d15f8aacec0ff7360273"
 dependencies = [
  "find-msvc-tools",
+ "jobserver",
+ "libc",
  "shlex",
 ]
 
@@ -837,6 +1160,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -889,6 +1223,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
+name = "close_fds"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc416f33de9d59e79e57560f450d21ff8393adcf1cdfc3e6d8fb93d5f88a2ed"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "colorchoice"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -913,6 +1257,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ba106e844045ddc02c20768ac4b0b7cb45f2cc2ecbd833ac9f5dacb183c2055"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
@@ -1134,6 +1496,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1190,6 +1572,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "filetime"
+version = "0.2.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c287a33c7f0a620c38e641e7f60827713987b3c0f26e8ddc9462cc69cf75759"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1200,6 +1592,17 @@ name = "fixedbitset"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
+
+[[package]]
+name = "flate2"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+dependencies = [
+ "crc32fast",
+ "miniz_oxide",
+ "zlib-rs",
+]
 
 [[package]]
 name = "fnv"
@@ -1229,6 +1632,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
+ "futures-sink",
 ]
 
 [[package]]
@@ -1247,6 +1651,12 @@ dependencies = [
  "futures-task",
  "futures-util",
 ]
+
+[[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
 name = "futures-macro"
@@ -1278,9 +1688,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
 dependencies = [
  "futures-core",
+ "futures-io",
  "futures-macro",
  "futures-sink",
  "futures-task",
+ "memchr",
  "pin-project-lite",
  "slab",
 ]
@@ -1302,8 +1714,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1325,8 +1739,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 6.0.0",
+ "rand_core 0.10.1",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -1388,6 +1805,104 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
+
+[[package]]
+name = "http"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0"
+dependencies = [
+ "bytes",
+ "itoa",
+]
+
+[[package]]
+name = "http-body"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca2a8f2913ee65f60facd6a5905613afaa448497a0230cc41ce022d93290bc2c"
+dependencies = [
+ "bytes",
+ "http",
+]
+
+[[package]]
+name = "http-body-util"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23169fe34a5fbcdd3f3862e78fb9b6fccd5f02a6dc6f732547005d45631ce71c"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
+
+[[package]]
+name = "hyper"
+version = "1.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c3e324da4c95177d6291d4c8730197c0d1822f8a9766814a4a44fa5ab797c9c"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "httparse",
+ "itoa",
+ "pin-project-lite",
+ "smallvec",
+ "tokio",
+ "want",
+]
+
+[[package]]
+name = "hyper-rustls"
+version = "0.27.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dfa8e654703247911e29c23fbeaa261834bd9bb74efba2f9acddc37bfb127f53"
+dependencies = [
+ "http",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "hyper-util"
+version = "0.1.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ddc03d96684f9226b8a787cdb71488417b53ab5ea8fdb1dac946cb9431cc8bff"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures-channel",
+ "futures-util",
+ "http",
+ "http-body",
+ "httparse",
+ "hyper",
+ "ipnet",
+ "libc",
+ "percent-encoding",
+ "pin-project-lite",
+ "socket2",
+ "tokio",
+ "tower-service",
+ "tracing",
+]
 
 [[package]]
 name = "iana-time-zone"
@@ -1547,6 +2062,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipnet"
+version = "2.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1631,6 +2152,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jobserver"
+version = "0.1.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.103"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1647,7 +2178,7 @@ version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
 dependencies = [
- "cpufeatures",
+ "cpufeatures 0.2.17",
 ]
 
 [[package]]
@@ -1683,16 +2214,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "landlock"
+version = "0.4.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cca98e95f35b29d469dade6724c6f96cec9236640f745a0e99b0334ec320ab1"
+dependencies = [
+ "enumflags2",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
+name = "libbz2-rs-sys"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34b357333733e8260735ba5894eb928c02ecc69c78715f01a8019e7fa7f2db4c"
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "liblzma"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa980ea6744074a5b5e0ac6b164aca94fc970121869b3e78ae12a2b0097dbea7"
+dependencies = [
+ "liblzma-sys",
+]
+
+[[package]]
+name = "liblzma-sys"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7e3581f367a78d7b7e7ae948d023310556f0cfc13156c2e4e00e25616492b9"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+]
 
 [[package]]
 name = "libredox"
@@ -1742,11 +2310,13 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 name = "linux-sandbox"
 version = "0.0.0"
 dependencies = [
- "asc-policy-types",
+ "asc-sandbox-types",
  "clap",
  "dirs",
+ "landlock",
  "libc",
  "path-absolutize",
+ "rustix",
  "schemars 0.8.22",
  "seccompiler",
  "serde",
@@ -1816,6 +2386,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lru-slab"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1860,6 +2436,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+ "simd-adler32",
 ]
 
 [[package]]
@@ -2145,9 +2731,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0d22152487193190344590e4f30e219cf3fe140d9e7a3fdb683d82aa2c5f4156"
 dependencies = [
- "arrayvec",
+ "arrayvec 0.5.2",
  "typed-arena",
  "unicode-width 0.2.2",
+]
+
+[[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit",
 ]
 
 [[package]]
@@ -2167,6 +2762,62 @@ checksum = "4dcd034599e63b970727f70d79e02d62390a4a84f7c6b827c27c46d5ac3fa622"
 dependencies = [
  "ar_archive_writer",
  "cc",
+]
+
+[[package]]
+name = "quinn"
+version = "0.11.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
+dependencies = [
+ "bytes",
+ "cfg_aliases",
+ "pin-project-lite",
+ "quinn-proto",
+ "quinn-udp",
+ "rustc-hash",
+ "rustls",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn-proto"
+version = "0.11.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
+dependencies = [
+ "bytes",
+ "getrandom 0.4.3",
+ "lru-slab",
+ "rand 0.10.3",
+ "rand_pcg",
+ "ring",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn-udp"
+version = "0.5.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af66907df18639dcf4db56ca65490cabc4b27a97dbadd96f2926cca73298f016"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "once_cell",
+ "socket2",
+ "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2212,6 +2863,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rand"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
+dependencies = [
+ "chacha20",
+ "getrandom 0.4.3",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "rand_chacha"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2247,6 +2909,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
+]
+
+[[package]]
+name = "rand_core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "rand_pcg"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
+dependencies = [
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2319,6 +2996,46 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "reqwest"
+version = "0.12.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-channel",
+ "futures-core",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "webpki-roots 1.0.9",
+]
+
+[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2345,6 +3062,29 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
+
+[[package]]
+name = "rust_decimal"
+version = "1.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7653272e75dcac41dc199fbea6f5797633994fafd339943c06c9af16bf29cd3a"
+dependencies = [
+ "arrayvec 0.7.8",
+ "borsh",
+ "bytes",
+ "num-traits",
+ "rand 0.8.8",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc-literal-escaper"
@@ -2386,6 +3126,7 @@ version = "1.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
 dependencies = [
+ "web-time",
  "zeroize",
 ]
 
@@ -2546,6 +3287,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_urlencoded"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd"
+dependencies = [
+ "form_urlencoded",
+ "itoa",
+ "ryu",
+ "serde",
+]
+
+[[package]]
 name = "serde_with"
 version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2604,7 +3357,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
 dependencies = [
  "cfg-if",
- "cpufeatures",
+ "cpufeatures 0.2.17",
  "digest",
 ]
 
@@ -2663,6 +3416,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "simd-adler32"
+version = "0.3.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simdutf8"
@@ -2774,6 +3533,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sync_wrapper"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bf256ce5efdfa370213c1dabab5935a12e49f2c58d15e9eac2870d3b4f27263"
+dependencies = [
+ "futures-core",
+]
+
+[[package]]
 name = "synstructure"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2782,6 +3550,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
 ]
 
 [[package]]
@@ -2909,6 +3688,91 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.2+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.17+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
+dependencies = [
+ "indexmap 2.14.2",
+ "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.5+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "tower"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebe5ef63511595f1344e2d5cfa636d973292adc0eec1f0ad45fae9f0851ab1d4"
+dependencies = [
+ "futures-core",
+ "futures-util",
+ "pin-project-lite",
+ "sync_wrapper",
+ "tokio",
+ "tower-layer",
+ "tower-service",
+]
+
+[[package]]
+name = "tower-http"
+version = "0.6.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cfcf7e2740e6fc6d4d688b4ef00650406bb94adf4731e43c096c3a19fe40840"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "futures-util",
+ "http",
+ "http-body",
+ "pin-project-lite",
+ "tower",
+ "tower-layer",
+ "tower-service",
+ "url",
+]
+
+[[package]]
+name = "tower-layer"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "121c2a6cda46980bb0fcd1647ffaf6cd3fc79a013de288782836f6df9c48780e"
+
+[[package]]
+name = "tower-service"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2997,6 +3861,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "try-lock"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
 name = "typed-arena"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,6 +3877,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-casefold"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7f66b1c8f8caa2ab31dc6d3f35386f16efdab89668f93411e565ac368908e8f"
 
 [[package]]
 name = "unicode-ident"
@@ -3157,6 +4033,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "want"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+dependencies = [
+ "try-lock",
+]
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3180,8 +4065,19 @@ dependencies = [
  "cfg-if",
  "once_cell",
  "rustversion",
+ "serde",
  "wasm-bindgen-macro",
  "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-futures"
+version = "0.4.76"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c62df1340f32221cb9c54d6a27b030e3dba64361d4a95bed55f9aacb44da291d"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3214,6 +4110,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc1b4cb0cc549fcf58d7dfc081778139b3d283a081644e833e84682ad71cea24"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-sys"
+version = "0.3.103"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8622dcb61c0bcc9fffa6938bed81210af2da9a7e4a1a834b2e37a59b6dfb6141"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -3395,6 +4301,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
+name = "winnow"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b97319f7b8343df12cc98938e5c3eb436064524c8d2b4e30a1d3a36eecdf81"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3405,6 +4320,16 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xattr"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+dependencies = [
+ "libc",
+ "rustix",
+]
 
 [[package]]
 name = "yaml-rust2"
@@ -3519,6 +4444,12 @@ dependencies = [
  "quote",
  "syn 3.0.4",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zmij"

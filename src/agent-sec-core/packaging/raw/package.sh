@@ -60,6 +60,8 @@ normalize_modes() {
         -type f -exec chmod 0755 {} +
     find "$stage/adapters" "$stage/share/anolisa/skills" \
         -type f \( -name '*.sh' -o -name '*.py' \) -exec chmod 0755 {} +
+    chmod 0755 "$stage/share/anolisa/sec-core/gateway/install-mitmproxy.sh" \
+        "$stage/share/anolisa/sec-core/pre-uninstall-gateway.sh.in"
 }
 
 stage_payload() {
@@ -88,12 +90,32 @@ stage_payload() {
     install -p -m 0755 "$BUILD_DIR/v2/bin/agent-sec-cli" "$stage/bin/agent-sec-cli"
     install -p -m 0755 "$BUILD_DIR/v2/bin/agent-sec-daemon" "$stage/bin/agent-sec-daemon"
     install -p -m 0755 "$BUILD_DIR/v2/bin/agent-sec-daemon-health" "$stage/bin/agent-sec-daemon-health"
+    install -p -m 0755 "$BUILD_DIR/v2/bin/asc-sandbox-docker-guard" "$stage/bin/asc-sandbox-docker-guard"
     install -p -m 0755 "$ROOT/packaging/raw/assets/bin/agent-sec-python" \
         "$stage/bin/agent-sec-python"
     install -p -m 0644 \
         "$ROOT/packaging/systemd/agent-sec-core-v2.service.in" \
         "$stage/share/anolisa/sec-core/agent-sec-core.service.in"
     install -p -m 0644 "$ROOT/LICENSE" "$stage/share/doc/sec-core/LICENSE"
+    local notices="$ROOT/v2/crates/asc-skill-score/assets"
+    printf '\n' >> "$stage/share/doc/sec-core/LICENSE"
+    cat "$notices/skill-score-NOTICE" "$notices/masb-LICENSE" >> "$stage/share/doc/sec-core/LICENSE"
+    install -d -m 0755 "$stage/share/anolisa/sec-core/sandbox"
+    install -p -m 0644 "$ROOT/packaging/sandbox/permissions.json.template" \
+        "$stage/share/anolisa/sec-core/sandbox/permissions.json.template"
+    install -d -m 0755 "$stage/share/anolisa/sec-core/gateway"
+    install -p -m 0644 "$BUILD_DIR/gateway/asc_gateway_addon.py" \
+        "$BUILD_DIR/gateway/asc_gateway_policy.py" \
+        "$BUILD_DIR/gateway/github.cedar" "$BUILD_DIR/gateway/mitmproxy.provenance" \
+        "$stage/share/anolisa/sec-core/gateway/"
+    install -p -m 0755 "$BUILD_DIR/gateway/install-mitmproxy.sh" \
+        "$stage/share/anolisa/sec-core/gateway/"
+    sed 's|{datadir}/asc_gateway_addon.py|"{datadir}/sec-core/gateway/asc_gateway_addon.py"|g' \
+        "$BUILD_DIR/gateway/agent-sec-gateway.service.in" \
+        > "$stage/share/anolisa/sec-core/agent-sec-gateway.service.in"
+    install -p -m 0644 "$BUILD_DIR/gateway/gateway.conf" "$stage/share/anolisa/sec-core/"
+    install -p -m 0755 "$ROOT/packaging/raw/assets/pre-uninstall-gateway.sh.in" \
+        "$stage/share/anolisa/sec-core/"
 
     validate_bundled_python "$BUILD_DIR/python-runtime"
     copy_tree_dereferenced "$BUILD_DIR/python-runtime" \
@@ -110,6 +132,12 @@ stage_payload() {
     copy_tree "$BUILD_DIR/cosh-extension" "$stage/adapters/sec-core/cosh"
     copy_tree "$BUILD_DIR/skills" "$stage/share/anolisa/skills"
 
+    # Render only the path module; the rest of the Python bundle is copied verbatim.
+    sed 's|/etc/agent-sec/sandbox/permissions.json.template|{etcdir}/sec-core/sandbox/permissions.json.template|g' \
+        "$ROOT/cosh-extension/hooks/sandbox_paths.py" \
+        > "$stage/share/anolisa/sec-core/sandbox_paths.py.in"
+    rm -f "$stage/adapters/sec-core/cosh/hooks/sandbox_paths.py"
+
     python3 "$ROOT/packaging/raw/adapt_payload.py" "$stage"
 
     validate_bundled_python \
@@ -121,6 +149,15 @@ stage_payload() {
     normalize_modes "$stage"
     python3 "$ROOT/packaging/raw/verify_release.py" \
         "$ROOT" "$CONTRACT" --payload-root "$stage" > /dev/null
+    if [ -n "${RAW_PREVIEW_VERSION:-}" ]; then
+        python3 - "$stage/.anolisa/component.toml" "$VERSION" <<'PYVERSION'
+import pathlib, re, sys
+path = pathlib.Path(sys.argv[1])
+text, count = re.subn(r'(?m)^version = "[^"]+"$', 'version = "' + sys.argv[2] + '"', path.read_text(), count=1)
+assert count == 1
+path.write_text(text)
+PYVERSION
+    fi
 }
 
 resolve_epoch() {
@@ -159,9 +196,16 @@ TARGET_ARCH="${TARGET_ARCH:-$(uname -m)}"
     die "missing V2 build output $BUILD_DIR/v2/bin/agent-sec-daemon"
 [ -x "$BUILD_DIR/v2/bin/agent-sec-daemon-health" ] || \
     die "missing V2 build output $BUILD_DIR/v2/bin/agent-sec-daemon-health"
+[ -x "$BUILD_DIR/v2/bin/asc-sandbox-docker-guard" ] || \
+    die "missing V2 build output $BUILD_DIR/v2/bin/asc-sandbox-docker-guard"
 [ -x "$BUILD_DIR/linux-sandbox" ] || die "missing build output $BUILD_DIR/linux-sandbox"
 
 VERSION="$(python3 "$ROOT/packaging/raw/verify_release.py" "$ROOT" "$CONTRACT")"
+[ -z "${RAW_SKILL_SCORE_PAYLOAD:-}" ] || die "install sec-core-skill-score separately; base packages cannot embed assessment payloads"
+if [ -n "${RAW_PREVIEW_VERSION:-}" ]; then
+    [[ "$RAW_PREVIEW_VERSION" =~ ^${VERSION//./\.}-skillscore\.[a-f0-9]{12}(\.base\.[a-f0-9]{12})?$ ]] || die "invalid preview version"
+    VERSION="$RAW_PREVIEW_VERSION"
+fi
 
 if [ "$COMMAND" = "stage" ]; then
     [ -n "${DESTDIR:-}" ] || die "DESTDIR is required by stage-raw"

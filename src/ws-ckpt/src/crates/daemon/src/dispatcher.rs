@@ -95,6 +95,18 @@ pub(crate) async fn dispatch_with_context(
         _ => {}
     }
 
+    // Keep legacy control-bearing IDs addressable for recovery and deletion.
+    // Refuse new ones before bootstrap or auto-init can mutate the workspace.
+    if let Request::Checkpoint { id, .. } = &request {
+        if id.chars().any(char::is_control) {
+            return Response::Error {
+                code: ErrorCode::InvalidPath,
+                message: format!("snapshot id must not contain control characters: {id:?}"),
+            };
+        }
+    }
+
+    let reverse_list = matches!(request, Request::ListPageReverse { .. });
     let result = match request {
         Request::Init { workspace } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
@@ -206,6 +218,12 @@ pub(crate) async fn dispatch_with_context(
             workspace,
             limit,
             cursor,
+        }
+        | Request::ListPageReverse {
+            orphans_only,
+            workspace,
+            limit,
+            cursor,
         } => {
             if limit == 0 || limit > MAX_LIST_PAGE_ITEMS {
                 return Response::Error {
@@ -219,6 +237,7 @@ pub(crate) async fn dispatch_with_context(
                 limit as usize,
                 cursor.as_deref(),
                 orphans_only,
+                reverse_list,
             )
             .await
         }
@@ -277,6 +296,7 @@ pub(crate) async fn dispatch_with_context(
             Ok(()) => crate::workspace_mgr::unregister_missing_workspace(state, &workspace).await,
         },
         Request::HealthAdvisory => Ok(handle_health_advisory(state).await),
+        Request::WatcherHealth => Ok(handle_watcher_health(state).await),
         Request::WorkspaceIdentityV2 { registration_path } => {
             return crate::guarded_checkpoint::workspace_identity(state, &registration_path).await;
         }
@@ -474,6 +494,31 @@ async fn handle_status(
     })
 }
 
+/// Handle the WatcherHealth request: name the workspaces running without a
+/// live file watcher and report inotify queue overflows on the shared
+/// watcher instance (#7233).
+///
+/// A dedicated request rather than a `StatusReport` field: the report
+/// crosses the IPC in bincode frames, which encode positionally, so an
+/// inserted field would break older clients and the cosh-ng mirror of the
+/// status layout (#7592 review).
+async fn handle_watcher_health(state: &Arc<DaemonState>) -> Response {
+    // Watcher health: a workspace whose watcher failed to start (or was
+    // never started) silently loses change detection unless something
+    // names it (#7233).
+    let workspaces_without_watcher: Vec<String> = state
+        .get_all_workspace_info()
+        .await
+        .into_iter()
+        .map(|ws| ws.ws_id)
+        .filter(|ws_id| !state.has_watcher(ws_id))
+        .collect();
+    Response::WatcherHealthOk {
+        workspaces_without_watcher,
+        watcher_queue_overflows: crate::fs_watcher::shared_queue_overflows().unwrap_or(0),
+    }
+}
+
 /// Handle the Config request: return the current daemon configuration.
 fn handle_config(state: &Arc<DaemonState>) -> Response {
     Response::ConfigOk {
@@ -608,6 +653,20 @@ fn apply_global_config(state: &Arc<DaemonState>, file_config: &FileConfig) {
         .health_check_interval_secs
         .unwrap_or(DEFAULT_HEALTH_CHECK_INTERVAL_SECS);
     cfg.backend_type = file_config.backend.r#type.clone();
+
+    let new_btrfs_mount = file_config
+        .backend
+        .btrfs_base
+        .as_ref()
+        .and_then(|b| b.btrfs_mount.as_ref());
+    if new_btrfs_mount != cfg.btrfs_mount.as_ref() {
+        tracing::warn!(
+            "BtrfsBase btrfs_mount changed from {:?} to {:?}; restart ws-ckpt to apply. \
+             The active storage root is unchanged until restart.",
+            cfg.btrfs_mount,
+            new_btrfs_mount
+        );
+    }
 
     // img_* are bootstrap-only: warn if changed but don't mutate cfg
     // (loop image size is fixed until the next restart, where
@@ -911,6 +970,7 @@ mod tests {
         snapshots_root_path: PathBuf,
         creates: std::sync::Mutex<Vec<String>>,
         deletes: std::sync::Mutex<Vec<String>>,
+        rollbacks: std::sync::Mutex<Vec<String>>,
         diffs: std::sync::Mutex<Vec<String>>,
     }
 
@@ -921,6 +981,7 @@ mod tests {
                 snapshots_root_path: root.join("mount/snapshots"),
                 creates: std::sync::Mutex::new(Vec::new()),
                 deletes: std::sync::Mutex::new(Vec::new()),
+                rollbacks: std::sync::Mutex::new(Vec::new()),
                 diffs: std::sync::Mutex::new(Vec::new()),
             }
         }
@@ -982,8 +1043,9 @@ mod tests {
             tokio::fs::create_dir_all(self.snapshots_root().join(ws_id).join(snapshot_id)).await?;
             Ok(())
         }
-        async fn rollback(&self, _: &str, _: &str) -> anyhow::Result<PathBuf> {
-            unimplemented!()
+        async fn rollback(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<PathBuf> {
+            self.rollbacks.lock().unwrap().push(snapshot_id.to_string());
+            Ok(self.data_root().join(ws_id))
         }
         async fn delete_snapshot(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<()> {
             self.deletes.lock().unwrap().push(snapshot_id.to_string());
@@ -1097,6 +1159,42 @@ mod tests {
             state.all_workspaces().is_empty(),
             "an unsafe id must not even auto-initialize the workspace"
         );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_refuses_control_ids_before_auto_init() {
+        for id in [
+            "evil\nINJECTED-ROW",
+            "tab\there",
+            "carriage\rreturn",
+            "esc\u{1b}[31m",
+            "del\u{7f}",
+            "c1\u{85}",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(JoinRecordingBackend::new(temp.path()));
+            let state = legacy_id_state(temp.path(), backend.clone());
+            let ws = legacy_workspace(temp.path());
+
+            let response = dispatch(&state, checkpoint_request(&ws, id)).await;
+            match response {
+                Response::Error { code, message } => {
+                    assert_eq!(code, ErrorCode::InvalidPath, "{id:?}");
+                    assert!(message.contains("control characters"), "{message}");
+                    assert!(!message.chars().any(char::is_control), "{message:?}");
+                }
+                other => panic!("expected rejection for {id:?}, got {other:?}"),
+            }
+            assert!(backend.create_ids().is_empty());
+            assert!(state.all_workspaces().is_empty());
+            assert!(!ws.symlink_metadata().unwrap().file_type().is_symlink());
+            assert_eq!(
+                std::fs::read(ws.join("payload")).unwrap(),
+                b"workspace data"
+            );
+            assert!(!backend.data_root().exists());
+            assert!(!backend.snapshots_root().exists());
+        }
     }
 
     #[tokio::test]
@@ -1304,6 +1402,77 @@ mod tests {
                 index.snapshots.insert(id.to_string(), stub_meta(None));
             }
         });
+    }
+
+    #[tokio::test]
+    async fn legacy_control_ids_remain_addressable() {
+        for id in [
+            "evil\nINJECTED-ROW",
+            "tab\there",
+            "esc\u{1b}[31m",
+            "c1\u{85}",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let backend = Arc::new(JoinRecordingBackend::new(temp.path()));
+            let state = legacy_id_state(temp.path(), backend.clone());
+            register_stub_workspace(temp.path(), &state, "ws-controls", &[id, "normal"]);
+            let snapshot = backend.snapshots_root().join("ws-controls").join(id);
+            std::fs::create_dir_all(&snapshot).unwrap();
+
+            let preview = dispatch(
+                &state,
+                Request::RollbackPreview {
+                    workspace: "ws-controls".into(),
+                    to: Some(id.into()),
+                    num_ancestors: None,
+                },
+            )
+            .await;
+            assert!(matches!(preview, Response::RollbackPreviewOk { to, .. } if to == id));
+            let diff = dispatch(
+                &state,
+                Request::Diff {
+                    workspace: "ws-controls".into(),
+                    from: id.into(),
+                    to: None,
+                },
+            )
+            .await;
+            assert!(matches!(diff, Response::DiffOk { .. }));
+            assert_eq!(
+                backend.diff_from_ids(),
+                vec![id.to_string(), id.to_string()]
+            );
+
+            let rollback = dispatch(
+                &state,
+                Request::Rollback {
+                    workspace: "ws-controls".into(),
+                    to: Some(id.into()),
+                    num_ancestors: None,
+                },
+            )
+            .await;
+            assert!(matches!(rollback, Response::RollbackOk { to, .. } if to == id));
+            assert_eq!(*backend.rollbacks.lock().unwrap(), vec![id.to_string()]);
+
+            let delete = dispatch(
+                &state,
+                Request::Delete {
+                    workspace: Some("ws-controls".into()),
+                    snapshot: id.into(),
+                    force: false,
+                },
+            )
+            .await;
+            assert!(matches!(delete, Response::DeleteOk { .. }), "{delete:?}");
+            assert_eq!(backend.delete_ids(), vec![id.to_string()]);
+            assert!(!snapshot.exists());
+            let ws = state.resolve_workspace("ws-controls").await.unwrap();
+            let ws = ws.read().await;
+            assert!(!ws.index.snapshots.contains_key(id));
+            assert!(ws.index.snapshots.contains_key("normal"));
+        }
     }
 
     #[tokio::test]
@@ -1540,11 +1709,45 @@ mod tests {
             auto_cleanup_interval_secs: 86_400,
             health_check_interval_secs: 300,
             backend_type: "auto".to_string(),
+            btrfs_mount: None,
             img_size: 30,
             img_max_percent: 40.0,
             min_free_bytes: 512 * 1024 * 1024,
             min_free_percent: 1.0,
         }
+    }
+
+    #[test]
+    fn reload_keeps_active_btrfs_mount_until_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = test_config();
+        config.btrfs_mount = Some(PathBuf::from("/old-mount"));
+        let state = Arc::new(DaemonState::new(
+            config,
+            test_backend(),
+            temp.path().to_path_buf(),
+        ));
+        let original_root = state.backend.data_root().to_path_buf();
+        let file = FileConfig {
+            backend: ws_ckpt_common::BackendConfig {
+                btrfs_base: Some(ws_ckpt_common::BtrfsBaseConfig {
+                    btrfs_mount: Some(PathBuf::from("/new-mount")),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        apply_global_config(&state, &file);
+        assert_eq!(
+            state.config_snapshot().btrfs_mount.as_deref(),
+            Some(std::path::Path::new("/old-mount"))
+        );
+        assert_eq!(state.backend.data_root(), original_root);
+        apply_global_config(&state, &FileConfig::default());
+        assert_eq!(
+            state.config_snapshot().btrfs_mount.as_deref(),
+            Some(std::path::Path::new("/old-mount"))
+        );
     }
 
     // The dispatcher routes all Request variants to handlers. For handlers that
@@ -2075,6 +2278,53 @@ mod tests {
             }
             other => panic!("expected StatusOk, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn watcher_health_names_workspaces_without_a_live_watcher() {
+        // #7233: a watcher that failed to start (or was never started) used
+        // to be invisible; the watcher-health surface must name the degraded
+        // workspaces. It is a dedicated request so the bincode status layout
+        // stays byte-compatible with older clients (#7592 review).
+        let (state, _ws_id, _ws_link, _temp) = live_topology("ws-no-watch");
+        let resp = dispatch(&state, Request::WatcherHealth).await;
+        let Response::WatcherHealthOk {
+            workspaces_without_watcher,
+            watcher_queue_overflows,
+        } = resp
+        else {
+            panic!("{resp:?}")
+        };
+        assert_eq!(
+            workspaces_without_watcher,
+            vec!["ws-no-watch".to_string()],
+            "watcher health must name workspaces running without a file watcher"
+        );
+        assert_eq!(
+            watcher_queue_overflows, 0,
+            "no inotify queue overflow has occurred in this daemon"
+        );
+    }
+
+    #[tokio::test]
+    async fn watcher_health_omits_workspaces_with_a_live_watcher() {
+        let (state, ws_id, ws_link, _temp) = live_topology("ws-live-watch");
+        state.register_watcher(
+            ws_id.clone(),
+            crate::fs_watcher::WorkspaceWatcher::start(&ws_link).unwrap(),
+        );
+        let resp = dispatch(&state, Request::WatcherHealth).await;
+        let Response::WatcherHealthOk {
+            workspaces_without_watcher,
+            ..
+        } = resp
+        else {
+            panic!("{resp:?}")
+        };
+        assert!(
+            workspaces_without_watcher.is_empty(),
+            "a workspace with a live watcher must not be listed degraded: {workspaces_without_watcher:?}"
+        );
     }
 
     fn recovery_snapshot() -> ws_ckpt_common::SnapshotMeta {

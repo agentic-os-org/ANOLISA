@@ -15,13 +15,14 @@ use crate::response_map::ResponseSessionMapper;
 use std::collections::HashMap;
 
 impl GenAIBuilder {
+    /// Return the call and whether its session was resolved from the wire or mapper.
     pub(super) fn build_llm_call_with_raw(
         &self,
         results: &[AnalysisResult],
         response_mapper: &ResponseSessionMapper,
         pid_agent_name_cache: &impl PidAgentNameCache,
         copy_raw: bool,
-    ) -> Option<LLMCall> {
+    ) -> Option<(LLMCall, bool)> {
         // Extract components from analysis results
         let token_record = results.iter().find_map(|r| match r {
             AnalysisResult::Token(t) => Some(t),
@@ -29,7 +30,6 @@ impl GenAIBuilder {
         });
 
         let http_record = results.iter().find_map(|r| match r {
-            AnalysisResult::Http(h) => Some(h),
             AnalysisResult::HttpContext(context) => Some(&context.http),
             _ => None,
         });
@@ -39,8 +39,11 @@ impl GenAIBuilder {
             _ => None,
         });
 
-        // Need at least HttpRecord to build LLMCall
+        // Need at least the HTTP context to build LLMCall
         let http = http_record?;
+        if crate::parser::llm::is_non_inference_operation(&http.method, &http.path) {
+            return None;
+        }
         let context = results.iter().find_map(|result| match result {
             AnalysisResult::HttpContext(context) => Some(context),
             _ => None,
@@ -70,100 +73,76 @@ impl GenAIBuilder {
         let path_match = crate::parser::llm::is_llm_api_path(&http.path);
         let body_match = !path_match && Self::is_sysom_pop_request(&http.request_body);
         let is_llm = path_match || body_match;
-        if !is_llm && !http.is_sse {
+        if http.path.split('?').next() == Some("/api/v1/qcs/config/stream")
+            || (!is_llm && !http.is_sse)
+        {
             return None;
         }
 
         let internal_id = self.generate_id();
 
-        // Build request from parsed message or HTTP record
-        let cached_request = if parsed_message.is_none() {
-            context
-                .and_then(|context| context.request.as_ref())
-                .and_then(Self::parse_request_value)
-                .map(|mut request| {
-                    request.raw_body = copy_raw.then(|| http.request_body.clone()).flatten();
-                    request
-                })
-        } else {
-            None
-        };
-        let request =
-            cached_request.unwrap_or_else(|| self.build_request(&parsed_message, http, copy_raw));
-        // Build response from parsed message or HTTP record
-        let mut response = self.build_response(
+        // Build request from parsed message, cached request JSON value, or HTTP record
+        let request = self.build_request(
             &parsed_message,
+            context.and_then(|context| context.request.as_ref()),
             http,
-            &token_record,
-            context.is_some(),
             copy_raw,
         );
+        // Build response from parsed message or HTTP record. A context without
+        // parsed response JSON (the legacy raw path) must still allow the SSE
+        // body fallback below.
+        let cached_json = context.is_some_and(|context| context.response.is_some());
+        let mut response =
+            self.build_response(&parsed_message, http, &token_record, cached_json, copy_raw);
 
-        if let Some(context) = context
-            .filter(|_| http.is_sse || crate::parser::llm::is_dashscope_native_path(&http.path))
-        {
-            if let Some(value) = &context.response {
-                let chunks = value
+        let cached_chunks = context
+            .and_then(|context| context.response.as_ref())
+            .map(|value| {
+                value
                     .as_array()
-                    .map_or_else(|| std::slice::from_ref(value), Vec::as_slice);
-                let (parts, finish) = Self::merge_sse_chunks(chunks);
-                let merged = if parts.is_empty() {
-                    Self::extract_dashscope_native_parts(chunks)
-                        .or_else(|| finish.map(|reason| (parts, Some(reason))))
-                } else {
-                    Some((parts, finish))
-                };
-                if let Some((parts, finish_reason)) = merged {
-                    if response.messages.is_empty() {
-                        response.messages = vec![OutputMessage {
-                            role: "assistant".into(),
-                            parts,
-                            name: None,
-                            finish_reason,
-                        }];
-                    } else if let Some(message) = response
-                        .messages
-                        .first_mut()
-                        .filter(|message| message.role == "assistant")
+                    .map_or_else(|| std::slice::from_ref(value), Vec::as_slice)
+            })
+            .unwrap_or_default();
+        if !cached_chunks.is_empty()
+            && (http.is_sse || crate::parser::llm::is_dashscope_native_path(&http.path))
+        {
+            let (parts, finish) = Self::merge_sse_chunks(cached_chunks);
+            let merged = if parts.is_empty() {
+                Self::extract_dashscope_native_parts(cached_chunks)
+                    .or_else(|| finish.map(|reason| (parts, Some(reason))))
+            } else {
+                Some((parts, finish))
+            };
+            if let Some((parts, finish_reason)) = merged {
+                if response.messages.is_empty() {
+                    response.messages = vec![OutputMessage {
+                        role: "assistant".into(),
+                        parts,
+                        name: None,
+                        finish_reason,
+                    }];
+                } else if let Some(message) = response
+                    .messages
+                    .first_mut()
+                    .filter(|message| message.role == "assistant")
+                {
+                    // Match raw delivery's enrichment without flattening multiple
+                    // choices or reordering Anthropic content blocks.
+                    if !message
+                        .parts
+                        .iter()
+                        .any(|part| matches!(part, MessagePart::Reasoning { .. }))
                     {
-                        // Match raw delivery's enrichment without flattening multiple
-                        // choices or reordering Anthropic content blocks.
-                        if !message
-                            .parts
+                        if let Some(reasoning) = parts
                             .iter()
-                            .any(|part| matches!(part, MessagePart::Reasoning { .. }))
+                            .find(|part| matches!(part, MessagePart::Reasoning { .. }))
                         {
-                            if let Some(reasoning) = parts
-                                .iter()
-                                .find(|part| matches!(part, MessagePart::Reasoning { .. }))
-                            {
-                                message.parts.insert(0, reasoning.clone());
-                            }
+                            message.parts.insert(0, reasoning.clone());
                         }
-                        let missing_ids = message
-                            .parts
-                            .iter()
-                            .any(|part| matches!(part, MessagePart::ToolCall { id: None, .. }));
-                        if missing_ids
-                            || !message
-                                .parts
-                                .iter()
-                                .any(|part| matches!(part, MessagePart::ToolCall { .. }))
-                        {
-                            if missing_ids {
-                                message.parts.retain(|part| {
-                                    !matches!(part, MessagePart::ToolCall { id: None, .. })
-                                });
-                            }
-                            message.parts.extend(
-                                parts
-                                    .into_iter()
-                                    .filter(|part| matches!(part, MessagePart::ToolCall { .. })),
-                            );
-                        }
-                        if message.finish_reason.is_none() {
-                            message.finish_reason = finish_reason;
-                        }
+                    }
+                    Self::merge_sse_tool_calls(&mut message.parts, parts);
+                    if message.finish_reason.is_none() {
+                        message.finish_reason = finish_reason;
                     }
                 }
             }
@@ -210,8 +189,14 @@ impl GenAIBuilder {
             .or_else(|| Self::extract_model_from_body(&http.request_body, &http.response_body))
             .or_else(|| {
                 context
-                    .and_then(|context| context.request.as_ref()?.get("model")?.as_str())
+                    .and_then(|context| context.request.as_ref())
+                    .and_then(crate::parser::llm::extract_request_model_from_json)
                     .map(str::to_owned)
+            })
+            .or_else(|| {
+                cached_chunks
+                    .iter()
+                    .find_map(|chunk| Self::chunk_field(chunk, "model"))
             })
             // Gemini names the model in the URL path
             // (`/v1beta/models/{model}:generateContent`) while its body carries
@@ -237,21 +222,11 @@ impl GenAIBuilder {
         // 同时作为 call_id 的首选值：trace_id 有值时直接复用，避免两套 ID；
         // SysOM / 解析失败等无 response_id 的场景 fallback 到内部生成的 internal_id。
         let response_id = Self::extract_response_id(&parsed_message, http).or_else(|| {
-            context
-                .and_then(|context| context.response.as_ref())
-                .and_then(serde_json::Value::as_array)
-                .and_then(|events| {
-                    events.iter().find_map(|event| {
-                        event
-                            .get("id")
-                            .and_then(serde_json::Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .map(str::to_owned)
-                    })
-                })
+            cached_chunks
+                .iter()
+                .find_map(|chunk| Self::chunk_field(chunk, "id"))
         });
         let call_id = response_id.clone().unwrap_or_else(|| internal_id.clone());
-        let response_id = response_id.unwrap_or_else(|| call_id.clone());
 
         // 提前解析 agent_name，后面调用 IdResolver 需要它作为 LRU key 维度，
         // 避免同机不同 agent 在同一 user query 下撞同一 session_id。
@@ -266,20 +241,25 @@ impl GenAIBuilder {
             .as_ref()
             .and_then(|m| m.request_metadata_session_id())
             .or_else(|| {
-                context
-                    .and_then(|context| context.request.as_ref()?.get("metadata"))
-                    .and_then(crate::analyzer::message::types::session_id_from_metadata)
+                let raw;
+                let request = match context.and_then(|context| context.request.as_ref()) {
+                    Some(request) => request,
+                    None => {
+                        raw = serde_json::from_str(http.request_body.as_deref()?).ok()?;
+                        &raw
+                    }
+                };
+                crate::analyzer::message::types::session_id_from_request(request, &http.path)
             });
-        let parsed_response_id = parsed_message
-            .as_ref()
-            .and_then(|m| m.response_id())
-            .map(|s| s.to_string());
-        let mapper_session = parsed_response_id
-            .as_deref()
-            .and_then(|rid| response_mapper.get_session_by_response_id(rid))
-            .or_else(|| response_mapper.get_session_by_pid(http.pid))
-            .map(|s| s.to_string());
-        let session_id = metadata_session.or(mapper_session);
+        let session_id = metadata_session.or_else(|| {
+            response_id
+                .as_deref()
+                .and_then(|id| response_mapper.get_session_by_response_id(id))
+                .or_else(|| response_mapper.get_session_by_pid(http.pid))
+                .map(str::to_owned)
+        });
+        let session_resolved = session_id.is_some();
+        let response_id = response_id.unwrap_or_else(|| call_id.clone());
         let (session_key, conversation_key) = self.id_resolver.message_keys(
             &agent_name,
             pid_i32,
@@ -407,7 +387,7 @@ impl GenAIBuilder {
             None
         };
 
-        Some(LLMCall {
+        let call = LLMCall {
             call_id,
             start_timestamp_ns: http.timestamp_ns,
             end_timestamp_ns: http.timestamp_ns + http.duration_ns,
@@ -487,6 +467,21 @@ impl GenAIBuilder {
                     meta.insert("operation_name".to_string(), "text_completion".to_string());
                 } else if http.path.contains("/api/v1/copilot/generate_copilot") {
                     meta.insert("operation_name".to_string(), "chat".to_string());
+                } else if http.path.contains("/v1/responses")
+                    || crate::parser::llm::is_dashscope_native_path(&http.path)
+                    || crate::parser::llm::is_qoder_path(&http.path)
+                    || crate::analyzer::message::MessageParser::gemini_model_from_path(&http.path)
+                        .is_some()
+                {
+                    // The Responses API (codex CLI) and the DashScope/Bailian
+                    // native generation endpoints are chat-shaped inference —
+                    // a message list in, answer text out — like the copilot
+                    // gateway above. Both are in the shared LLM path set that
+                    // decides a row is created at all (parser::llm::
+                    // is_llm_api_path), so leaving them unlabeled here stores
+                    // NULL in genai_events.operation_name while the iLogtail
+                    // exporter substitutes "chat" for the same call.
+                    meta.insert("operation_name".to_string(), "chat".to_string());
                 }
                 // conversation_id: 对话ID，同一 user query 触发的所有调用共享
                 if let Some(ref cid) = conversation_id {
@@ -507,7 +502,8 @@ impl GenAIBuilder {
                 meta.insert("call_kind".to_string(), call_kind.to_string());
                 meta
             },
-        })
+        };
+        Some((call, session_resolved))
     }
 
     /// Returns whether a `finish_reason` value *by itself* marks the end of a turn.
@@ -608,10 +604,11 @@ impl GenAIBuilder {
         }
     }
 
-    /// Build LLMRequest from parsed message or HTTP record
+    /// Build LLMRequest from parsed message, cached request JSON, or HTTP record
     fn build_request(
         &self,
         message: &Option<&ParsedApiMessage>,
+        cached_request: Option<&serde_json::Value>,
         http: &HttpRecord,
         copy_raw: bool,
     ) -> LLMRequest {
@@ -775,14 +772,14 @@ impl GenAIBuilder {
                         messages: msgs,
                         temperature: generation.and_then(|config| config.temperature),
                         max_tokens: generation.and_then(|config| config.max_output_tokens),
-                        frequency_penalty: None,
-                        presence_penalty: None,
+                        frequency_penalty: generation.and_then(|config| config.frequency_penalty),
+                        presence_penalty: generation.and_then(|config| config.presence_penalty),
                         top_p: generation.and_then(|config| config.top_p),
                         top_k: generation.and_then(|config| config.top_k.map(f64::from)),
-                        seed: None,
+                        seed: generation.and_then(|config| config.seed),
                         stop_sequences: generation.and_then(|config| config.stop_sequences.clone()),
                         stream: req.stream,
-                        tools: None,
+                        tools: req.tools.clone(),
                         raw_body: raw_body(),
                     };
                 }
@@ -790,7 +787,11 @@ impl GenAIBuilder {
             _ => {}
         }
 
-        // Fallback: no parsed message — parse request_body directly
+        // Fallback: no structured request on ParsedApiMessage — parse cached JSON or request_body
+        if let Some(mut req) = cached_request.and_then(Self::parse_request_value) {
+            req.raw_body = raw_body();
+            return req;
+        }
         if let Some(ref body) = http.request_body {
             let parsed = if copy_raw {
                 Self::parse_request_body(body)
@@ -852,16 +853,14 @@ impl GenAIBuilder {
                 .filter(|call| !call.name.is_empty())
             {
                 converted.push(MessagePart::ToolCall {
-                    // Gemini identifies a call by name; the provider does not
-                    // assign an id on the wire.
-                    id: None,
+                    id: call.id.clone(),
                     name: call.name.clone(),
                     arguments: call.args.clone(),
                 });
             }
             if let Some(result) = part.function_response.as_ref() {
                 converted.push(MessagePart::ToolCallResponse {
-                    id: None,
+                    id: result.id.clone(),
                     response: result.response.clone().unwrap_or(serde_json::Value::Null),
                 });
             }
@@ -889,6 +888,51 @@ impl GenAIBuilder {
         }
     }
 
+    fn non_empty_id(id: &str) -> Option<String> {
+        (!id.is_empty()).then(|| id.to_owned())
+    }
+
+    /// Merge SSE-recovered `ToolCall` parts into `parts` without duplicating existing identified
+    /// calls or dropping orphan calls when enrichment cannot supply any new ID.
+    fn merge_sse_tool_calls(parts: &mut Vec<MessagePart>, sse_parts: Vec<MessagePart>) {
+        let has_tool_calls = parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::ToolCall { .. }));
+        let has_missing_ids = parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::ToolCall { id: None, .. }));
+        if has_tool_calls && !has_missing_ids {
+            return;
+        }
+        let sse_calls: Vec<MessagePart> = sse_parts
+            .into_iter()
+            .filter(|part| matches!(part, MessagePart::ToolCall { .. }))
+            .collect();
+        if !has_tool_calls {
+            parts.extend(sse_calls);
+            return;
+        }
+        let existing_ids: std::collections::HashSet<String> = parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::ToolCall { id: Some(id), .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let supplies_new_id = sse_calls.iter().any(|part| match part {
+            MessagePart::ToolCall { id: Some(id), .. } => !existing_ids.contains(id),
+            _ => false,
+        });
+        if !supplies_new_id {
+            return;
+        }
+        parts.retain(|part| !matches!(part, MessagePart::ToolCall { id: None, .. }));
+        parts.extend(sse_calls.into_iter().filter(|part| match part {
+            MessagePart::ToolCall { id: Some(id), .. } => !existing_ids.contains(id),
+            _ => true,
+        }));
+    }
+
     fn anthropic_content_block_to_part(
         block: &crate::analyzer::message::AnthropicContentBlock,
     ) -> Option<MessagePart> {
@@ -904,7 +948,7 @@ impl GenAIBuilder {
             }
             crate::analyzer::message::AnthropicContentBlock::ToolUse { id, name, input } => {
                 Some(MessagePart::ToolCall {
-                    id: Some(id.clone()),
+                    id: Self::non_empty_id(id),
                     name: name.clone(),
                     arguments: Some(input.clone()),
                 })
@@ -923,7 +967,7 @@ impl GenAIBuilder {
                     (None, None) => serde_json::Value::Null,
                 };
                 Some(MessagePart::ToolCallResponse {
-                    id: Some(tool_use_id.clone()),
+                    id: Self::non_empty_id(tool_use_id),
                     response,
                 })
             }
@@ -987,7 +1031,7 @@ impl GenAIBuilder {
                                 } => {
                                     // Anthropic tool_use: convert to MessagePart::ToolCall
                                     parts.push(MessagePart::ToolCall {
-                                        id: Some(id.clone()),
+                                        id: Self::non_empty_id(id),
                                         name: name.clone(),
                                         arguments: Some(input.clone()),
                                     });
@@ -1009,7 +1053,7 @@ impl GenAIBuilder {
                                         (None, None) => serde_json::Value::Null,
                                     };
                                     parts.push(MessagePart::ToolCallResponse {
-                                        id: Some(tool_use_id.clone()),
+                                        id: Self::non_empty_id(tool_use_id),
                                         response: response_val,
                                     });
                                 }
@@ -1138,16 +1182,6 @@ impl GenAIBuilder {
                             .parts
                             .iter()
                             .any(|p| matches!(p, MessagePart::Reasoning { .. }));
-                        // Check if any tool_call is missing id
-                        let has_tool_calls_without_id = msg
-                            .parts
-                            .iter()
-                            .any(|p| matches!(p, MessagePart::ToolCall { id, .. } if id.is_none()));
-                        let has_tool_calls = msg
-                            .parts
-                            .iter()
-                            .any(|p| matches!(p, MessagePart::ToolCall { .. }));
-
                         if let Some((extra, sse_finish)) = Self::extract_parts_from_sse_body(body) {
                             if !has_reasoning {
                                 if let Some(r) = extra
@@ -1157,19 +1191,7 @@ impl GenAIBuilder {
                                     msg.parts.insert(0, r.clone());
                                 }
                             }
-                            // Always try to enrich tool_calls if missing id or no tool_calls
-                            if !has_tool_calls || has_tool_calls_without_id {
-                                // Remove existing tool_calls without id, replace with SSE ones
-                                if has_tool_calls_without_id {
-                                    msg.parts.retain(|p| !matches!(p, MessagePart::ToolCall { id, .. } if id.is_none()));
-                                }
-                                for p in extra
-                                    .into_iter()
-                                    .filter(|p| matches!(p, MessagePart::ToolCall { .. }))
-                                {
-                                    msg.parts.push(p);
-                                }
-                            }
+                            Self::merge_sse_tool_calls(&mut msg.parts, extra);
                             // Enrich finish_reason if missing
                             if msg.finish_reason.is_none() {
                                 msg.finish_reason = sse_finish;
@@ -1254,7 +1276,7 @@ mod tests {
         AnthropicUsage, MessageRole, OpenAIChatMessage, OpenAIChoice, OpenAIContent, OpenAIRequest,
         OpenAIResponse,
     };
-    use crate::analyzer::{AnalysisResult, HttpRecord, ParsedApiMessage, TokenRecord};
+    use crate::analyzer::{AnalysisResult, HttpContext, HttpRecord, ParsedApiMessage, TokenRecord};
     use crate::interruption::{InterruptionDetector, InterruptionType};
     use crate::response_map::ResponseSessionMapper;
     use std::collections::HashMap;
@@ -1282,10 +1304,61 @@ mod tests {
         }
     }
 
+    fn http_result(http: HttpRecord) -> AnalysisResult {
+        AnalysisResult::HttpContext(HttpContext::new(true, http, None, None))
+    }
+
     fn build_call(builder: &GenAIBuilder, results: &[AnalysisResult]) -> Option<LLMCall> {
         let mapper = ResponseSessionMapper::new();
         let cache = HashMap::new();
-        builder.build_llm_call_with_raw(results, &mapper, &cache, true)
+        builder
+            .build_llm_call_with_raw(results, &mapper, &cache, true)
+            .map(|(call, _)| call)
+    }
+
+    #[test]
+    fn wrapped_qoder_response_identifies_raw_and_compact_calls() {
+        use serde_json::json;
+        let id = "chatcmpl-qoder";
+        let session = "550e8400-e29b-41d4-a716-446655440000";
+        let mut mapper = ResponseSessionMapper::new();
+        mapper.process_filewrite(&crate::probes::FileWriteEvent {
+            pid: 999,
+            tid: 1,
+            uid: 0,
+            timestamp_ns: 0,
+            write_size: 0,
+            comm: "fixture".into(),
+            filename: format!("{session}.jsonl"),
+            cgroup_id: 0,
+            buf: json!({"responseId": id}).to_string().into_bytes(),
+        });
+        let frame = json!({"statusCode":"OK", "body": json!({"model":"fixture","id":id,"choices":[{"delta":{"content":"done"}}]}).to_string()});
+        let path = "/algo/api/v2/service/pro/sse/agent_chat_generation";
+        for raw in [false, true] {
+            let mut http = make_http(
+                path,
+                None,
+                raw.then(|| format!("data: {frame}\n\ndata: [DONE]")),
+            );
+            http.is_sse = true;
+            let result = AnalysisResult::HttpContext(HttpContext::new(
+                raw,
+                http,
+                None,
+                (!raw).then(|| json!([frame])),
+            ));
+            let (call, resolved) = GenAIBuilder::new()
+                .build_llm_call_with_raw(&[result], &mapper, &HashMap::new(), raw)
+                .unwrap();
+            assert!(resolved);
+            assert_eq!(call.metadata["session_id"], session);
+            assert_eq!(call.call_id, id);
+            assert_eq!(call.model, "fixture");
+            assert!(
+                matches!(&call.response.messages[0].parts[0], MessagePart::Text { content } if content == "done")
+            );
+        }
     }
 
     fn empty_chat_msg(role: MessageRole, content: Option<&str>) -> OpenAIChatMessage {
@@ -1307,7 +1380,7 @@ mod tests {
     fn test_build_llm_call_returns_none_for_non_llm() {
         let builder = GenAIBuilder::new();
         let http = make_http("/api/health", None, None);
-        assert!(build_call(&builder, &[AnalysisResult::Http(http)]).is_none());
+        assert!(build_call(&builder, &[http_result(http)]).is_none());
     }
 
     #[test]
@@ -1329,7 +1402,7 @@ mod tests {
             Some(r#"{"input_tokens":1256}"#.to_string()),
         );
         assert!(
-            build_call(&builder, &[AnalysisResult::Http(http)]).is_none(),
+            build_call(&builder, &[http_result(http)]).is_none(),
             "count_tokens is not an inference call and must not build an llm_call"
         );
     }
@@ -1354,7 +1427,7 @@ mod tests {
         );
         http.method = "GET".to_string();
         assert!(
-            build_call(&builder, &[AnalysisResult::Http(http)]).is_none(),
+            build_call(&builder, &[http_result(http)]).is_none(),
             "a retrieval poll is not an inference call and must not build an llm_call"
         );
     }
@@ -1373,7 +1446,7 @@ mod tests {
             ),
         );
         assert!(
-            build_call(&builder, &[AnalysisResult::Http(http)]).is_none(),
+            build_call(&builder, &[http_result(http)]).is_none(),
             "cancel is not an inference call and must not build an llm_call"
         );
     }
@@ -1392,8 +1465,8 @@ mod tests {
             Some("this is not a valid chat-completions body".to_string()),
             Some("neither is this a parseable response".to_string()),
         );
-        let call = build_call(&builder, &[AnalysisResult::Http(http)])
-            .expect("LLM path still builds an LLMCall");
+        let call =
+            build_call(&builder, &[http_result(http)]).expect("LLM path still builds an LLMCall");
         assert!(
             call.is_semantically_empty(),
             "unparsable LLM body must yield a semantically-empty call (→ HTTPS fallback)"
@@ -1427,7 +1500,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .expect("valid LLM call builds");
         assert!(
@@ -1476,7 +1549,7 @@ mod tests {
             Some(request_body),
             Some(response_body),
         );
-        let call = build_call(&builder, &[AnalysisResult::Http(http)])
+        let call = build_call(&builder, &[http_result(http)])
             .expect("native non-streaming call must build an LLMCall");
 
         assert_eq!(call.provider, "dashscope");
@@ -1517,11 +1590,8 @@ mod tests {
         // Simulates the pre-fix mislabelling reaching build_llm_call.
         let token = TokenRecord::new(100, "python3".to_string(), "anthropic".to_string(), 30, 12)
             .with_model(String::new());
-        let call = build_call(
-            &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Token(token)],
-        )
-        .expect("native call builds");
+        let call = build_call(&builder, &[http_result(http), AnalysisResult::Token(token)])
+            .expect("native call builds");
         assert_eq!(call.provider, "dashscope");
         assert_eq!(call.model, "qwen3-vl-plus");
     }
@@ -1532,7 +1602,7 @@ mod tests {
         let body = r#"{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{"host":"api.openai.com:443"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.provider, "openai");
         assert_eq!(call.model, "gpt-4");
         assert_eq!(
@@ -1551,7 +1621,7 @@ mod tests {
         let body = r#"{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{"Host":"example.com"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.metadata.get("server.address").unwrap(), "example.com");
         assert!(!call.metadata.contains_key("server.port"));
         assert_eq!(call.metadata.get("http.domain").unwrap(), "example.com");
@@ -1568,7 +1638,7 @@ mod tests {
         let body = r#"{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{":method":"POST",":path":"/v1/chat/completions",":authority":"api.openai.com:443","content-type":"application/json"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("server.address").unwrap(),
             "api.openai.com",
@@ -1588,7 +1658,7 @@ mod tests {
         let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{":method":"POST",":path":"/v1/chat/completions",":scheme":"http",":authority":"127.0.0.1:11434","content-type":"application/json"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("url.scheme").unwrap(),
             "http",
@@ -1606,7 +1676,7 @@ mod tests {
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers =
             r#"{"host":"api.openai.com","content-type":"application/json"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert!(!call.metadata.contains_key("url.scheme"));
     }
 
@@ -1618,7 +1688,7 @@ mod tests {
         let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{"host":"[::1]:11434"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.metadata.get("server.address").unwrap(), "::1");
         assert_eq!(call.metadata.get("server.port").unwrap(), "11434");
         assert_eq!(call.metadata.get("http.domain").unwrap(), "::1");
@@ -1632,7 +1702,7 @@ mod tests {
         let body = r#"{"model":"qwen","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let mut http = make_http("/v1/chat/completions", Some(body), None);
         http.request_headers = r#"{"host":"[2001:db8::1]"}"#.to_string();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.metadata.get("server.address").unwrap(), "2001:db8::1");
         assert!(!call.metadata.contains_key("server.port"));
     }
@@ -1642,7 +1712,7 @@ mod tests {
         let builder = GenAIBuilder::new();
         let body = r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let http = make_http("/v1/completions", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("operation_name").unwrap(),
             "text_completion"
@@ -1658,9 +1728,54 @@ mod tests {
             Some(body),
             None,
         );
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.metadata.get("operation_name").unwrap(), "chat");
         assert_eq!(call.provider, "sysom");
+    }
+
+    /// The Responses API is in the shared LLM path set (its calls create rows
+    /// and are audited), but the operation_name derivation never learned it,
+    /// so a codex CLI call's row kept `genai_events.operation_name` NULL while
+    /// the iLogtail exporter substituted "chat" for the same call.
+    #[test]
+    fn test_build_llm_call_responses_path_operation_name() {
+        let builder = GenAIBuilder::new();
+        let body = r#"{"model":"gpt-5","instructions":"Be terse.","input":[{"type":"message","role":"user","content":"hi"}]}"#.to_string();
+        for path in [
+            "/v1/responses",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/responses",
+        ] {
+            let http = make_http(path, Some(body.clone()), None);
+            let call = build_call(&builder, &[http_result(http)])
+                .unwrap_or_else(|| panic!("{path}: a Responses call must build"));
+            assert_eq!(
+                call.metadata.get("operation_name").unwrap(),
+                "chat",
+                "{path}: a chat-shaped Responses call must be labeled"
+            );
+        }
+    }
+
+    /// The DashScope/Bailian native generation endpoints are the other
+    /// admitted path set members the derivation skipped: a native call row
+    /// also kept `operation_name` NULL.
+    #[test]
+    fn test_build_llm_call_dashscope_native_operation_name() {
+        let builder = GenAIBuilder::new();
+        let body = r#"{"model":"qwen3-max","input":{"messages":[{"role":"user","content":"hi"}]},"parameters":{"result_format":"message"}}"#.to_string();
+        for path in [
+            "/api/v1/services/aigc/text-generation/generation",
+            "/api/v1/services/aigc/multimodal-generation/generation",
+        ] {
+            let http = make_http(path, Some(body.clone()), None);
+            let call = build_call(&builder, &[http_result(http)])
+                .unwrap_or_else(|| panic!("{path}: a native call must build"));
+            assert_eq!(
+                call.metadata.get("operation_name").unwrap(),
+                "chat",
+                "{path}: a chat-shaped native call must be labeled"
+            );
+        }
     }
 
     #[test]
@@ -1668,7 +1783,7 @@ mod tests {
         let builder = GenAIBuilder::new();
         let body = r#"{"llmParamString":"{\"model\":\"qwen\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"}"#.to_string();
         let http = make_http("/some/proxy/path", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.provider, "sysom");
     }
 
@@ -1681,7 +1796,7 @@ mod tests {
             Some(r#"{"error":{"message":"rate limit"}}"#.to_string()),
         );
         http.status_code = 429;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.error.as_deref(), Some("rate limit"));
     }
 
@@ -1691,7 +1806,7 @@ mod tests {
         let body = "b6\r\n{\"error\":{\"message\":\"oops\"}}\r\n0\r\n\r\n";
         let mut http = make_http("/v1/messages", None, Some(body.to_string()));
         http.status_code = 500;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.error.as_deref(), Some("oops"));
     }
 
@@ -1707,7 +1822,7 @@ mod tests {
         );
         http.status_code = 500;
 
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).expect("call is built");
+        let call = build_call(&builder, &[http_result(http)]).expect("call is built");
         // Nothing parses, so the raw body is reported as the error.
         assert_eq!(call.error.as_deref(), Some("} trailing {"));
     }
@@ -1718,7 +1833,7 @@ mod tests {
         let body = r#"{"error":"{\"error\":{\"message\":\"inner_msg\"}}"}"#;
         let mut http = make_http("/v1/chat/completions", None, Some(body.to_string()));
         http.status_code = 400;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.error.as_deref(), Some("inner_msg"));
     }
 
@@ -1728,7 +1843,7 @@ mod tests {
         let body = r#"{"message":"top msg"}"#;
         let mut http = make_http("/v1/chat/completions", None, Some(body.to_string()));
         http.status_code = 503;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.error.as_deref(), Some("top msg"));
     }
 
@@ -1738,7 +1853,7 @@ mod tests {
         let body = "Internal Server Error";
         let mut http = make_http("/v1/messages", None, Some(body.to_string()));
         http.status_code = 502;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(call.error.as_deref(), Some("Internal Server Error"));
     }
 
@@ -1747,7 +1862,7 @@ mod tests {
         let builder = GenAIBuilder::new();
         let body = r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#.to_string();
         let http = make_http("/v1/chat/completions", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert!(call.error.is_none());
     }
 
@@ -1764,8 +1879,9 @@ mod tests {
         let mut http = make_http(path, None, Some(body.to_string()));
         http.is_sse = true;
 
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&builder, &[http_result(http)]).expect("call");
 
+        assert_eq!(call.metadata["operation_name"], "chat");
         assert_eq!(call.provider, "gemini");
         assert_eq!(call.model, "gemini-2.5-pro");
     }
@@ -1782,7 +1898,7 @@ mod tests {
         let response = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"4"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11},"modelVersion":"gemini-2.5-flash"}"#;
         let http = make_http(path, Some(request.to_string()), Some(response.to_string()));
 
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&builder, &[http_result(http)]).expect("call");
 
         assert_eq!(call.response.messages.len(), 1);
         assert!(
@@ -1831,6 +1947,7 @@ mod tests {
                         ..Default::default()
                     }],
                 }),
+                tools: None,
                 generation_config: Some(GeminiGenerationConfig {
                     temperature: Some(0.2),
                     max_output_tokens: Some(64),
@@ -1854,6 +1971,7 @@ mod tests {
                             },
                             GeminiPart {
                                 function_call: Some(GeminiFunctionCall {
+                                    id: None,
                                     name: "lookup".to_string(),
                                     args: Some(serde_json::json!({"value": 4})),
                                 }),
@@ -1869,7 +1987,7 @@ mod tests {
         };
         let parsed = Some(&message);
 
-        let request = builder.build_request(&parsed, &http, false);
+        let request = builder.build_request(&parsed, None, &http, false);
         let response = builder.build_response(&parsed, &http, &None, true, false);
 
         assert_eq!(request.messages.len(), 2);
@@ -1893,6 +2011,54 @@ mod tests {
             "functionCall parts must be tool calls, got {parts:?}"
         );
         assert_eq!(response.messages[0].finish_reason.as_deref(), Some("STOP"));
+    }
+
+    /// A prompt blocked by Gemini's safety filter arrives as
+    /// `promptFeedback.blockReason` with no candidates. The parser used to
+    /// drop that signal, leaving the built call with no finish reason, so the
+    /// detector reported `empty_response` instead of `safety_filter`.
+    #[test]
+    fn blocked_gemini_prompt_reaches_the_built_response_as_a_safety_stop() {
+        use crate::analyzer::message::gemini::{
+            GeminiContent, GeminiParser, GeminiPart, GeminiRequest,
+        };
+
+        let builder = GenAIBuilder::new();
+        let path = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent";
+        let http = make_http(path, None, None);
+        let response = GeminiParser::parse_response(&serde_json::json!({
+            "promptFeedback": {"blockReason": "SAFETY"}
+        }))
+        .expect("a blocked prompt is a Gemini response");
+        let message = ParsedApiMessage::GeminiMessage {
+            request: Some(GeminiRequest {
+                model: "gemini-2.5-flash".to_string(),
+                contents: vec![GeminiContent {
+                    role: Some("user".to_string()),
+                    parts: vec![GeminiPart {
+                        text: Some("blocked input".to_string()),
+                        ..Default::default()
+                    }],
+                }],
+                system_instruction: None,
+                tools: None,
+                generation_config: None,
+                stream: false,
+            }),
+            response: Some(response),
+        };
+        let parsed = Some(&message);
+
+        let built = builder.build_response(&parsed, &http, &None, true, false);
+
+        assert_eq!(
+            built
+                .messages
+                .last()
+                .and_then(|message| message.finish_reason.as_deref()),
+            Some("SAFETY"),
+            "the detector reads the last output message's finish reason"
+        );
     }
 
     /// The original defect was not just an empty builder: the whole call was
@@ -1920,6 +2086,7 @@ mod tests {
                     }],
                 }],
                 system_instruction: None,
+                tools: None,
                 generation_config: None,
                 stream: false,
             }),
@@ -1963,12 +2130,11 @@ mod tests {
         assert_eq!(call.response.messages[0].parts.len(), 1);
     }
 
-    /// Exercise the remaining Gemini part shapes and the absent-response
-    /// branch: a `functionResponse` becomes a tool result, an empty
-    /// `functionCall` name is ignored, and `response: None` yields no
+    /// The typed path preserves parallel calls and responses in wire order;
+    /// an empty call name is ignored, and a missing HTTP response yields no
     /// messages instead of panicking.
     #[test]
-    fn gemini_function_response_and_missing_response_are_handled() {
+    fn gemini_parallel_function_parts_and_missing_response_are_handled() {
         use crate::analyzer::message::gemini::{
             GeminiContent, GeminiFunctionCall, GeminiFunctionResponse, GeminiPart, GeminiRequest,
         };
@@ -1984,26 +2150,47 @@ mod tests {
             contents: vec![
                 GeminiContent {
                     role: Some("model".to_string()),
-                    parts: vec![GeminiPart {
-                        function_call: Some(GeminiFunctionCall {
-                            name: "lookup".to_string(),
-                            args: Some(serde_json::json!({"q": "x"})),
-                        }),
-                        ..Default::default()
-                    }],
+                    parts: vec![
+                        GeminiPart {
+                            function_call: Some(GeminiFunctionCall {
+                                id: None,
+                                name: "lookup".to_string(),
+                                args: Some(serde_json::json!({"q": "x"})),
+                            }),
+                            ..Default::default()
+                        },
+                        GeminiPart {
+                            function_call: Some(GeminiFunctionCall {
+                                id: None,
+                                name: "read".to_string(),
+                                args: Some(serde_json::json!({"path": "/tmp/a"})),
+                            }),
+                            ..Default::default()
+                        },
+                    ],
                 },
                 GeminiContent {
                     role: Some("user".to_string()),
                     parts: vec![
                         GeminiPart {
                             function_response: Some(GeminiFunctionResponse {
+                                id: None,
                                 name: "lookup".to_string(),
                                 response: Some(serde_json::json!({"ok": true})),
                             }),
                             ..Default::default()
                         },
                         GeminiPart {
+                            function_response: Some(GeminiFunctionResponse {
+                                id: None,
+                                name: "read".to_string(),
+                                response: Some(serde_json::json!({"content": "a body"})),
+                            }),
+                            ..Default::default()
+                        },
+                        GeminiPart {
                             function_call: Some(GeminiFunctionCall {
+                                id: None,
                                 name: String::new(),
                                 args: None,
                             }),
@@ -2013,6 +2200,7 @@ mod tests {
                 },
             ],
             system_instruction: None,
+            tools: None,
             generation_config: None,
             stream: false,
         };
@@ -2022,22 +2210,172 @@ mod tests {
         };
         let parsed = Some(&message);
 
-        let built = builder.build_request(&parsed, &http, false);
+        let built = builder.build_request(&parsed, None, &http, false);
         assert_eq!(built.messages.len(), 2);
         assert_eq!(built.messages[0].role, "assistant");
+        assert_eq!(built.messages[0].parts.len(), 2);
         assert!(matches!(
             &built.messages[0].parts[0],
-            MessagePart::ToolCall { name, .. } if name == "lookup"
+            MessagePart::ToolCall { id: None, name, .. } if name == "lookup"
         ));
-        assert_eq!(built.messages[1].parts.len(), 1);
+        assert!(matches!(
+            &built.messages[0].parts[1],
+            MessagePart::ToolCall { id: None, name, .. } if name == "read"
+        ));
+        assert_eq!(built.messages[1].parts.len(), 2);
         assert!(matches!(
             &built.messages[1].parts[0],
-            MessagePart::ToolCallResponse { response, .. }
+            MessagePart::ToolCallResponse { id: None, response }
                 if response == &serde_json::json!({"ok": true})
+        ));
+        assert!(matches!(
+            &built.messages[1].parts[1],
+            MessagePart::ToolCallResponse { id: None, response }
+                if response == &serde_json::json!({"content": "a body"})
         ));
 
         let response = builder.build_response(&parsed, &http, &None, true, false);
         assert!(response.messages.is_empty());
+    }
+
+    /// The live typed Gemini path (`ParsedApiMessage::GeminiMessage`) returns
+    /// before the fallback JSON parser runs, so it must carry `tools`,
+    /// `frequency_penalty`, `presence_penalty`, and `seed` straight onto
+    /// `LLMRequest` even on compact captures that discard raw HTTP bodies.
+    #[test]
+    fn typed_gemini_request_preserves_tools_penalties_and_seed() {
+        use crate::analyzer::HttpContext;
+        use crate::analyzer::message::MessageParser;
+
+        let path = "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse";
+        let request_body = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "Be concise."}]},
+            "contents": [{"role": "user", "parts": [{"text": "List open files"}]}],
+            "tools": [
+                {
+                    "functionDeclarations": [{
+                        "name": "list_dir",
+                        "description": "List directory entries",
+                        "parameters": {
+                            "type": "OBJECT",
+                            "properties": {"path": {"type": "STRING"}}
+                        }
+                    }]
+                },
+                {"googleSearch": {}}
+            ],
+            "generationConfig": {
+                "temperature": 0.3,
+                "maxOutputTokens": 512,
+                "topP": 0.9,
+                "topK": 40,
+                "frequencyPenalty": 0.2,
+                "presencePenalty": 0.4,
+                "seed": 1337,
+                "stopSequences": ["STOP"]
+            }
+        });
+        let response_body = serde_json::json!([
+            {
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{"functionCall": {"name": "list_dir", "args": {"path": "/tmp"}}}]
+                    },
+                    "finishReason": "STOP",
+                    "index": 0
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 42,
+                    "candidatesTokenCount": 12,
+                    "totalTokenCount": 54
+                }
+            }
+        ]);
+
+        let parser = MessageParser::new();
+        let message = parser
+            .parse_by_path(path, Some(&request_body), Some(&response_body))
+            .expect("MessageParser parses Gemini exchange");
+
+        // Compact delivery: raw bodies are omitted so only the typed
+        // ParsedApiMessage can supply request metadata.
+        let context = HttpContext {
+            retain_raw: false,
+            http: make_http(path, None, None),
+            request: None,
+            response: None,
+        };
+        let call = build_call(
+            &GenAIBuilder::new(),
+            &[
+                AnalysisResult::HttpContext(context),
+                AnalysisResult::Message(message),
+            ],
+        )
+        .expect("typed Gemini call builds");
+
+        assert!(call.request.stream);
+        assert_eq!(call.request.temperature, Some(0.3));
+        assert_eq!(call.request.max_tokens, Some(512));
+        assert_eq!(call.request.top_p, Some(0.9));
+        assert_eq!(call.request.top_k, Some(40.0));
+        assert_eq!(call.request.frequency_penalty, Some(0.2));
+        assert_eq!(call.request.presence_penalty, Some(0.4));
+        assert_eq!(call.request.seed, Some(1337));
+        assert_eq!(call.request.stop_sequences, Some(vec!["STOP".to_string()]));
+
+        let tools = call
+            .request
+            .tools
+            .as_ref()
+            .expect("Gemini tools must survive onto LLMRequest");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["functionDeclarations"][0]["name"], "list_dir");
+        assert_eq!(tools[1], serde_json::json!({"googleSearch": {}}));
+
+        // ProtoJSON string-encoded token caps / seed / penalties and snake_case
+        // protobuf aliases on `:streamGenerateContent` must keep the typed
+        // streaming request (`stream: true`) rather than dropping to the
+        // generic fallback (`stream: false`).
+        let quoted_body = serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "tools": [{"googleSearch": {}}],
+            "generation_config": {
+                "temperature": 0.3,
+                "max_output_tokens": "256",
+                "frequency_penalty": "0.2",
+                "presence_penalty": "0.4",
+                "seed": "4.2e1"
+            }
+        });
+        let quoted_message = parser
+            .parse_by_path(path, Some(&quoted_body), Some(&response_body))
+            .expect("quoted ProtoJSON config parses on streaming path");
+        let quoted_context = HttpContext {
+            retain_raw: false,
+            http: make_http(path, None, None),
+            request: None,
+            response: None,
+        };
+        let quoted_call = build_call(
+            &GenAIBuilder::new(),
+            &[
+                AnalysisResult::HttpContext(quoted_context),
+                AnalysisResult::Message(quoted_message),
+            ],
+        )
+        .expect("quoted ProtoJSON streaming call builds");
+        assert!(quoted_call.request.stream);
+        assert_eq!(quoted_call.request.temperature, Some(0.3));
+        assert_eq!(quoted_call.request.max_tokens, Some(256));
+        assert_eq!(quoted_call.request.frequency_penalty, Some(0.2));
+        assert_eq!(quoted_call.request.presence_penalty, Some(0.4));
+        assert_eq!(quoted_call.request.seed, Some(42));
+        assert_eq!(
+            quoted_call.request.tools,
+            Some(vec![serde_json::json!({"googleSearch": {}})])
+        );
     }
 
     #[test]
@@ -2048,7 +2386,7 @@ mod tests {
             None,
             Some(r#"{"candidates":[{"finishReason":"SAFETY","index":0}]}"#.to_string()),
         );
-        let call = build_call(&GenAIBuilder::new(), &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&GenAIBuilder::new(), &[http_result(http)]).expect("call");
 
         assert_eq!(call.response.messages.len(), 1);
         assert!(call.response.messages[0].parts.is_empty());
@@ -2072,7 +2410,7 @@ mod tests {
             None,
             Some(r#"{"candidates":[{"finishReason":"MALFORMED_RESPONSE","index":0}]}"#.to_string()),
         );
-        let call = build_call(&GenAIBuilder::new(), &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&GenAIBuilder::new(), &[http_result(http)]).expect("call");
 
         assert_eq!(
             call.response.messages[0].finish_reason.as_deref(),
@@ -2101,7 +2439,7 @@ mod tests {
             Some(r#"[{"choices":[{"delta":{},"finish_reason":"content_filter"}]}]"#.to_string()),
         );
         http.is_sse = true;
-        let call = build_call(&GenAIBuilder::new(), &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&GenAIBuilder::new(), &[http_result(http)]).expect("call");
 
         assert_eq!(
             call.response.messages[0].finish_reason.as_deref(),
@@ -2129,7 +2467,7 @@ mod tests {
             Some(r#"[{"candidates":[{"content":{"parts":[{"text":"partial"}]},"index":0}]},{"candidates":[{"finishReason":"SAFETY","index":0}]}]"#.to_string()),
         );
         http.is_sse = true;
-        let call = build_call(&GenAIBuilder::new(), &[AnalysisResult::Http(http)]).expect("call");
+        let call = build_call(&GenAIBuilder::new(), &[http_result(http)]).expect("call");
 
         assert!(matches!(
             &call.response.messages[0].parts[0],
@@ -2162,7 +2500,7 @@ mod tests {
         let http = make_http(path, None, None);
         let call = build_call(
             &GenAIBuilder::new(),
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .expect("call");
 
@@ -2199,11 +2537,8 @@ mod tests {
             tool_calls: vec![],
             reasoning_content: None,
         };
-        let call = build_call(
-            &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Token(token)],
-        )
-        .unwrap();
+        let call =
+            build_call(&builder, &[http_result(http), AnalysisResult::Token(token)]).unwrap();
         assert_eq!(call.model, "token-model");
         let tu = call.token_usage.unwrap();
         assert_eq!(tu.input_tokens, 10);
@@ -2222,11 +2557,8 @@ mod tests {
         let token = TokenRecord::new(100, "openclaw".to_string(), "anthropic".to_string(), 6, 105)
             .with_cache_tokens(100, 20_565);
 
-        let call = build_call(
-            &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Token(token)],
-        )
-        .expect("Anthropic call builds");
+        let call = build_call(&builder, &[http_result(http), AnalysisResult::Token(token)])
+            .expect("Anthropic call builds");
         let usage = call.token_usage.expect("token usage is present");
         assert_eq!(usage.input_tokens, 20_671);
         assert_eq!(usage.output_tokens, 105);
@@ -2265,7 +2597,7 @@ mod tests {
         let http = make_http("/v1/chat/completions", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.request.temperature, Some(0.7));
@@ -2308,7 +2640,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.provider, "anthropic");
@@ -2350,7 +2682,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.request.messages.len(), 2);
@@ -2393,7 +2725,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.request.messages.len(), 1);
@@ -2447,7 +2779,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
 
@@ -2528,7 +2860,7 @@ mod tests {
         let http = make_http("/api/v1/copilot/generate_copilot", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.provider, "sysom");
@@ -2616,7 +2948,7 @@ mod tests {
         let http = make_http("/v1/messages", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.response.messages.len(), 1);
@@ -2669,7 +3001,7 @@ mod tests {
         let http = make_http("/v1/chat/completions", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert_eq!(call.response.messages.len(), 1);
@@ -2710,7 +3042,7 @@ mod tests {
         let http = make_http("/api/v1/copilot/generate_copilot", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         let msg = &call.response.messages[0];
@@ -2746,7 +3078,7 @@ mod tests {
         let http = make_http("/api/v1/copilot/generate_copilot", None, None);
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         assert!(call.response.messages.is_empty());
@@ -2764,7 +3096,7 @@ mod tests {
         );
         http.is_sse = true;
         http.sse_event_count = 1;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert!(call.response.streamed);
         assert!(!call.response.messages.is_empty());
         let msg = &call.response.messages[0];
@@ -2801,7 +3133,7 @@ mod tests {
         http.is_sse = true;
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         let msg = &call.response.messages[0];
@@ -2844,7 +3176,7 @@ mod tests {
         http.is_sse = true;
         let call = build_call(
             &builder,
-            &[AnalysisResult::Http(http), AnalysisResult::Message(parsed)],
+            &[http_result(http), AnalysisResult::Message(parsed)],
         )
         .unwrap();
         let msg = &call.response.messages[0];
@@ -2858,7 +3190,7 @@ mod tests {
         let builder = GenAIBuilder::new();
         let mut http = make_http("/v1/chat/completions", None, None);
         http.is_sse = true;
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert!(call.request.messages.is_empty());
         assert!(!call.request.stream);
     }
@@ -2882,7 +3214,7 @@ mod tests {
         http.sse_event_count = 4;
 
         let builder = GenAIBuilder::new();
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("first_output_timestamp_ns"),
             Some(&"1100000000".to_string())
@@ -2926,7 +3258,7 @@ mod tests {
         })
         .to_string();
         let http = make_http("/v1/chat/completions", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("call_kind").map(|s| s.as_str()),
             Some("main")
@@ -2945,7 +3277,7 @@ mod tests {
         })
         .to_string();
         let http = make_http("/v1/chat/completions", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("call_kind").map(|s| s.as_str()),
             Some("recap")
@@ -2963,7 +3295,7 @@ mod tests {
         })
         .to_string();
         let http = make_http("/v1/chat/completions", Some(body), None);
-        let call = build_call(&builder, &[AnalysisResult::Http(http)]).unwrap();
+        let call = build_call(&builder, &[http_result(http)]).unwrap();
         assert_eq!(
             call.metadata.get("call_kind").map(|s| s.as_str()),
             Some("recap")
@@ -3025,7 +3357,7 @@ mod tests {
             response: Some(response),
         };
         let http = make_http("/v1/chat/completions", None, None);
-        vec![AnalysisResult::Http(http), AnalysisResult::Message(parsed)]
+        vec![http_result(http), AnalysisResult::Message(parsed)]
     }
 
     fn conv_id(builder: &GenAIBuilder, results: &[AnalysisResult]) -> String {
@@ -3132,7 +3464,7 @@ mod tests {
         );
         let mut http = make_http("/v1/chat/completions", Some(request_body), Some(sse_body));
         http.is_sse = true;
-        vec![AnalysisResult::Http(http)]
+        vec![http_result(http)]
     }
 
     #[test]
@@ -3190,7 +3522,7 @@ mod tests {
             response: Some(response),
         };
         let http = make_http("/api/v1/copilot/generate_copilot", None, None);
-        vec![AnalysisResult::Http(http), AnalysisResult::Message(parsed)]
+        vec![http_result(http), AnalysisResult::Message(parsed)]
     }
 
     #[test]
@@ -3349,5 +3681,232 @@ mod tests {
             MessagePart::ToolCall { name, .. } => assert_eq!(name, ""),
             _ => panic!("expected ToolCall"),
         }
+    }
+
+    #[test]
+    fn test_compact_delivery_keeps_request_when_message_has_response_only() {
+        let req_val: serde_json::Value = serde_json::from_str(
+            r#"{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"compact-check"}]}"#,
+        )
+        .unwrap();
+        let resp_val: serde_json::Value = serde_json::from_str(
+            r#"{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"model":"claude-sonnet-4-5","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#,
+        )
+        .unwrap();
+        let message = crate::analyzer::message::MessageParser::new()
+            .parse_by_path("/v1/messages", Some(&req_val), Some(&resp_val))
+            .expect("response-only ParsedApiMessage");
+        assert!(matches!(
+            message,
+            ParsedApiMessage::AnthropicMessage {
+                request: None,
+                response: Some(_)
+            }
+        ));
+
+        let http = make_http("/v1/messages", None, None);
+        let results = vec![
+            AnalysisResult::HttpContext(crate::analyzer::HttpContext {
+                http,
+                request: Some(req_val),
+                response: Some(resp_val),
+                retain_raw: false,
+            }),
+            AnalysisResult::Message(message),
+        ];
+
+        let mapper = ResponseSessionMapper::default();
+        let pid_cache = std::collections::HashMap::new();
+        let (output, _) =
+            GenAIBuilder::new().build_for_owned_delivery(&results, &mapper, &pid_cache, false);
+        let call = output
+            .events
+            .iter()
+            .find_map(|event| match event {
+                crate::genai::GenAISemanticEvent::LLMCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("LLMCall should be built");
+
+        assert_eq!(call.request.messages.len(), 1);
+    }
+
+    #[test]
+    fn empty_anthropic_tool_use_id_maps_to_none() {
+        let block = crate::analyzer::message::AnthropicContentBlock::ToolUse {
+            id: String::new(),
+            name: String::new(),
+            input: serde_json::json!({"cmd": "pwd"}),
+        };
+        let Some(MessagePart::ToolCall {
+            id,
+            name,
+            arguments,
+        }) = GenAIBuilder::anthropic_content_block_to_part(&block)
+        else {
+            panic!("expected MessagePart::ToolCall");
+        };
+        assert_eq!(id, None);
+        assert_eq!(name, "");
+        assert_eq!(arguments, Some(serde_json::json!({"cmd": "pwd"})));
+
+        let result_block = crate::analyzer::message::AnthropicContentBlock::ToolResult {
+            tool_use_id: String::new(),
+            content: Some(serde_json::json!("ok")),
+            is_error: None,
+        };
+        let Some(MessagePart::ToolCallResponse { id, .. }) =
+            GenAIBuilder::anthropic_content_block_to_part(&result_block)
+        else {
+            panic!("expected MessagePart::ToolCallResponse");
+        };
+        assert_eq!(id, None);
+    }
+
+    #[test]
+    fn mixed_orphan_and_identified_anthropic_calls_are_not_duplicated() {
+        let chunks = serde_json::json!([
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_mixed",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-5",
+                    "content": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 0}
+                }
+            },
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"cmd\":\"pwd\"}"}
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}
+            },
+            {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"Cargo.toml\"}"}
+            },
+            {"type": "content_block_stop", "index": 1},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 12}
+            }
+        ]);
+        let req_val = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let parsed = crate::analyzer::message::MessageParser::new()
+            .parse_by_path("/v1/messages", Some(&req_val), Some(&chunks))
+            .expect("parsed mixed stream");
+
+        // 1. Compact delivery path (`HttpContext` with `context.response = Some(chunks)`)
+        let mut http = make_http("/v1/messages", None, None);
+        http.is_sse = true;
+        let compact_results = vec![
+            AnalysisResult::HttpContext(crate::analyzer::HttpContext {
+                http: http.clone(),
+                request: Some(req_val.clone()),
+                response: Some(chunks.clone()),
+                retain_raw: false,
+            }),
+            AnalysisResult::Message(parsed.clone()),
+        ];
+        let mapper = ResponseSessionMapper::default();
+        let pid_cache = std::collections::HashMap::new();
+        let (output, _) = GenAIBuilder::new().build_for_owned_delivery(
+            &compact_results,
+            &mapper,
+            &pid_cache,
+            false,
+        );
+        let call = output
+            .events
+            .iter()
+            .find_map(|event| match event {
+                crate::genai::GenAISemanticEvent::LLMCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("compact LLMCall");
+        let compact_tool_ids: Vec<Option<&str>> = call.response.messages[0]
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                MessagePart::ToolCall { id, .. } => Some(id.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compact_tool_ids, vec![None, Some("toolu_1")]);
+
+        // 2. Raw-body SSE path (`http.response_body`, no `context.response`)
+        let raw_sse_body = chunks
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| format!("data: {c}\n\n"))
+            .collect::<String>();
+        let mut raw_http = make_http(
+            "/v1/messages",
+            Some(req_val.to_string()),
+            Some(raw_sse_body),
+        );
+        raw_http.is_sse = true;
+        let raw_results = vec![http_result(raw_http), AnalysisResult::Message(parsed)];
+        let raw_call = build_call(&GenAIBuilder::new(), &raw_results).expect("raw LLMCall");
+        let raw_tool_ids: Vec<Option<&str>> = raw_call.response.messages[0]
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                MessagePart::ToolCall { id, .. } => Some(id.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raw_tool_ids, vec![None, Some("toolu_1")]);
+
+        // 3. Enrichment that actually recovers a missing ID still avoids duplicating existing IDs
+        let mut parts = vec![
+            MessagePart::ToolCall {
+                id: None,
+                name: "Bash".into(),
+                arguments: Some(serde_json::json!({"cmd": "pwd"})),
+            },
+            MessagePart::ToolCall {
+                id: Some("call_1".into()),
+                name: "Read".into(),
+                arguments: Some(serde_json::json!({"path": "Cargo.toml"})),
+            },
+        ];
+        GenAIBuilder::merge_sse_tool_calls(
+            &mut parts,
+            vec![
+                MessagePart::ToolCall {
+                    id: Some("call_0".into()),
+                    name: "Bash".into(),
+                    arguments: Some(serde_json::json!({"cmd": "pwd"})),
+                },
+                MessagePart::ToolCall {
+                    id: Some("call_1".into()),
+                    name: "Read".into(),
+                    arguments: Some(serde_json::json!({"path": "Cargo.toml"})),
+                },
+            ],
+        );
+        let recovered_ids: Vec<Option<&str>> = parts
+            .iter()
+            .filter_map(|p| match p {
+                MessagePart::ToolCall { id, .. } => Some(id.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(recovered_ids, vec![Some("call_1"), Some("call_0")]);
     }
 }

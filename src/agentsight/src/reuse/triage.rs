@@ -38,7 +38,10 @@ pub const DEFAULT_MAX_AGENT_LEN: usize = 2_000;
 ///   no longer called empty.
 /// - `triage-4` no deterministic finding accuses at all; `bad` needs a model
 ///   review or a person. See `super::summarize`.
-const TRIAGE_RULES_VERSION: &str = "triage-4";
+/// - `triage-5` a single recorded step still counts its answer and tool work.
+/// - `triage-6` system-injected user steps no longer count as user turns.
+/// - `triage-7` system-injected user steps no longer split grounding rounds.
+const TRIAGE_RULES_VERSION: &str = "triage-7";
 
 /// Thresholds for [`classify`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,7 +96,11 @@ impl TriageMetrics {
         };
         for step in &trajectory.steps {
             match step.source {
-                StepSource::User => metrics.n_user_turns += 1,
+                StepSource::User => {
+                    if super::summarize::is_user_turn(step) {
+                        metrics.n_user_turns += 1;
+                    }
+                }
                 StepSource::Agent => {
                     metrics.max_agent_len = metrics.max_agent_len.max(step.message.chars().count());
                 }
@@ -196,7 +203,7 @@ pub fn classify(
     // or assistant text anywhere — so keying on the answer length alone called a
     // 71-step, 84-call trajectory empty. Tool activity is work, and a long chain
     // of real calls and results is the most reusable shape there is.
-    if metrics.n_steps <= 1 || (metrics.max_agent_len == 0 && metrics.n_tool_calls == 0) {
+    if metrics.max_agent_len == 0 && metrics.n_tool_calls == 0 {
         return outcome(
             TrajectoryLabel::Useless,
             "轨迹既无 Agent 回答也无工具调用，没有可复用内容".to_string(),
@@ -405,7 +412,65 @@ mod tests {
         let a = TriageConfig::default();
         let b = TriageConfig { max_agent_len: 900 };
         assert_ne!(a.version(), b.version());
-        assert!(a.version().starts_with("triage-4/"));
+        assert!(a.version().starts_with("triage-7/"));
+    }
+
+    #[test]
+    fn measure_ignores_system_injected_user_steps() {
+        let json = r#"{
+            "schema_version": "ATIF-v1.7",
+            "agent": {"name": "test"},
+            "steps": [
+                {"step_id": 1, "source": "user", "message": "1+1?"},
+                {"step_id": 2, "source": "agent", "message": "2"},
+                {"step_id": 3, "source": "user", "message": "<command-message>clear</command-message>"},
+                {"step_id": 4, "source": "user", "message": "<system-reminder>ctx</system-reminder>\n  "},
+                {"step_id": 5, "source": "user", "message": null},
+                {"step_id": 6, "source": "user", "message": [{"type": "text", "text": "<system-reminder>structured</system-reminder>"}]}
+            ]
+        }"#;
+        let trajectory: AtifTrajectory = serde_json::from_str(json).unwrap();
+        let measured = TriageMetrics::measure(&trajectory);
+        assert_eq!(measured.n_user_turns, 1);
+        assert_eq!(
+            triage(&trajectory, &clean(), &TriageConfig::default()).label,
+            TrajectoryLabel::Useless
+        );
+    }
+
+    #[test]
+    fn measure_keeps_genuine_followup_turns() {
+        let json = r#"{
+            "schema_version": "ATIF-v1.7",
+            "agent": {"name": "test"},
+            "steps": [
+                {"step_id": 1, "source": "user", "message": "1+1?"},
+                {"step_id": 2, "source": "agent", "message": "2"},
+                {"step_id": 3, "source": "user", "message": "<system-reminder>context</system-reminder>why?"}
+            ]
+        }"#;
+        let trajectory: AtifTrajectory = serde_json::from_str(json).unwrap();
+        let measured = TriageMetrics::measure(&trajectory);
+        assert_eq!(measured.n_user_turns, 2);
+        assert_eq!(
+            triage(&trajectory, &clean(), &TriageConfig::default()).label,
+            TrajectoryLabel::Good
+        );
+    }
+
+    #[test]
+    fn measure_ignores_unterminated_system_tag_without_user_text() {
+        let json = r#"{
+            "schema_version": "ATIF-v1.7",
+            "agent": {"name": "test"},
+            "steps": [
+                {"step_id": 1, "source": "user", "message": "1+1?"},
+                {"step_id": 2, "source": "agent", "message": "2"},
+                {"step_id": 3, "source": "user", "message": "<system-reminder>unclosed"}
+            ]
+        }"#;
+        let trajectory: AtifTrajectory = serde_json::from_str(json).unwrap();
+        assert_eq!(TriageMetrics::measure(&trajectory).n_user_turns, 1);
     }
 
     #[test]
@@ -443,5 +508,27 @@ mod tests {
         }"#;
         let trajectory: AtifTrajectory = serde_json::from_str(json).unwrap();
         assert_eq!(TriageMetrics::measure(&trajectory).max_agent_len, 3);
+    }
+
+    #[test]
+    fn content_parts_follow_the_calibration_message_length_contract() {
+        // The calibration script must measure the same shared ATIF decoding:
+        // compact Unicode JSON for content parts, not the number of parts.
+        for text in ["x".repeat(2500), "中".repeat(2500)] {
+            let document = serde_json::json!({
+                "schema_version":"ATIF-v1.7", "agent":{"name":"fixture"},
+                "steps":[
+                    {"step_id":1,"source":"user","message":"question"},
+                    {"step_id":2,"source":"agent","message":[{"type":"text","text":text}]}
+                ]
+            });
+            let trajectory: AtifTrajectory = serde_json::from_value(document).unwrap();
+            let measured = TriageMetrics::measure(&trajectory);
+            assert_eq!(measured.max_agent_len, 2527);
+            assert_eq!(
+                classify(&measured, &clean(), &TriageConfig::default()).label,
+                TrajectoryLabel::Good
+            );
+        }
     }
 }

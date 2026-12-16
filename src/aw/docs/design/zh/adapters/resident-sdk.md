@@ -6,12 +6,30 @@ Pi 和 Claude SDK 可在同一客户端/session 内连续
 执行多轮，不同客户端在同一前台 worker 中并发。一份配置通过
 `aw run --config aw.yaml --agent pi` 或 `--agent claude` 选择目标。SYSOM 接入集中在镜像、
 启动和公共客户端/MCP 工厂，应用继续负责调度、凭据、HTTP/SSE、业务工具及会话存储。
-已验证基线为 Pi 0.84.2 和 Claude SDK 0.2.88 / bundled CLI 2.1.161，其他版本沿用
+已验证 Pi 基线为 0.84.2、1.3.0 和 1.5.2；Claude SDK 为 0.2.88 / bundled CLI 2.1.161，其他版本沿用
 相同的原生工厂、transport 与生命周期检查。
 
 普通 Qoder SDK Query（已验证基线为 SDK 1.0.56 / Worker 1.1.78）复用相同的子 scope 和递增 invocation 服务合同。
 每个 Query 持有一个 execution，直到关闭；Query 保持开启时持续回收已完成工具身份。
 其 `--reloadable` 模式使用独立的请求准入路径，详见下文。
+
+## Claude 模型传输
+
+Claude Python Resident 默认使用 `relay`。Relay 独立登记模型发出的工具与参数，并在已识别的结果发往上游前检查回调完成顺序。
+应用信任固定版本的 CLI 和模型网关时，可以在目标配置中显式选择直连。
+
+```yaml
+spec:
+  agents:
+    claude:
+      adapter: claude-sdk
+      claude_sdk:
+        model_transport: direct
+```
+
+直连沿用 CLI 实际生效的 Messages 端点和配置中的明文地址授权，保留 Hook 准入、原生权限与托管 MCP。CLI 负责 HTTP 交互和参数校验。
+AW 在当前执行内跟踪原生工具身份，收到原生结果或执行排空时回收。选择直连的 Descriptor 须以只读权限交付。
+需要独立核对模型调用身份或在上游请求发出前检查顺序时选择 Relay。两种 Resident 模式均不提供最终正文严格扣留能力。
 
 ## 运行时归属
 
@@ -40,9 +58,20 @@ binding 内按严格递增序号登记；回调到达时不能靠名称或参数
 大于 2^53 的整数遵循原生舍入语义。字符串、布尔值、工具名及结构变化仍严格区分。
 AW 保留原始工具载荷；此比较规则保持 AW 元数据的独立整数编码合同。需要精确大整数的工具
 应在 schema 中将其定义为字符串。
-Pi 使用公开模型 stream 及其产生的工具对象。Claude 使用私有 loopback Anthropic Messages
+Pi 使用公开模型 stream 及其产生的工具对象。Claude 默认使用私有 loopback Anthropic Messages
 转发层和原生 SDK 传输的回调调度上下文。MCP `_meta.claudecode/toolUseId` 在 SDK 移除
 handler 参数中的元数据前，将原生帧关联到同一个身份。
+转发层支持 SSE 流中的 CRLF、LF 和 CR 行尾，跳过注释和空白数据，允许省略
+`message_start.message.content` 及严格递增的非连续内容块索引（仍拒绝预填充内容和重开块），
+并仅在收到终态 `message_stop` 或 `error` 事件后丢弃尾随的 `[DONE]`。与原生 Claude CLI
+恢复行为一致，损坏或非对象的累积工具输入 JSON 登记 `{}` 并原样转发载荷，使 CLI 参数校验错误沿 `is_error: true`
+路径回收（CLI 回退解析为 `{}` 的损坏输入仍以 `{}` 匹配 `PreToolUse`）；流中 SSE `error` 事件会清理尚未登记的
+打开工具块、标记流终止并原样转发错误，而不会中止会话。丢弃尾随标记、跳过空白数据、空白增量回退到
+初始输入、非法或非对象工具输入 JSON 及上游流错误时，stderr 对每种情况每个请求最多告警一次。
+失败时记录解码或协议处理阶段及结构信息，不记录消息正文、工具输入和凭据。转发层在工具块结束时交付累积的参数。
+非标准 JSON 常量沿用损坏输入的回退规则，溢出数值按 CLI 回调中的 null 值登记。
+含有孤立 UTF-16 代理项或嵌套超出服务 IPC 上限的输入只产生该次调用的工具错误，
+跳过服务登记和工具执行，后续调用可复用同一常驻客户端。
 Qoder 使用 Worker 私有 partial 输出中的完整模型工具块，并按原生 control 调度上下文
 核验每个 Hook。子工具的私有 stream-start 帧在活动且已授权的父 Agent 下预留原生 ID。
 PreTool 或权限回调可能早于完整 assistant 帧到达；回调在原生取消边界内等待该帧及其登记
@@ -90,9 +119,13 @@ SDK session_store、存储镜像和 resume 临时目录仍由 SDK 管理：AW �
 
 转发层使用随机 loopback 端口和每客户端秘密路径，转发原鉴权和请求字节，投射响应工具 ID，
 并在工具结果进入下一次请求前核对采纳状态，不记录凭据和模型内容。
-非 loopback HTTP 被拒绝；HTTPS 使用系统信任及 SSL_CERT_FILE/SSL_CERT_DIR，支持 HTTP(S)
+非回环上游默认要求 TLS。受管启动和应用自主管理的常驻 worker 均可在目标配置中为精确主机或主机与端口组合授权 HTTP。
+详见[配置参考](../../../../../../docs/developer-guide/zh/aw/configuration.md#claude-sdk-模型网关)。
+HTTPS 使用系统信任及 SSL_CERT_FILE/SSL_CERT_DIR，支持 HTTP(S)
 代理与 NO_PROXY，包含按端口匹配的 NO_PROXY=host:port 规则与 IPv6 主机。
-重定向、SOCKS、Bedrock/Vertex/Foundry、未知响应块和非法/中断工具流
+AW 将本次回环地址和端口加入 Claude CLI 的代理排除列表，在提交提示前核对直连规则。
+转发层沿用原有代理配置访问上游模型。
+重定向、SOCKS、Bedrock/Vertex/Foundry、未知响应块、损坏的 SSE 帧和截断流
 明确失败，没有绕过登记的直连后备路径。支持 JSON/SSE Messages 的 text、thinking、
 redacted_thinking 和客户端 tool_use。
 未认证的连接关闭或非法 header 被直接丢弃，保持会话状态。已认证下游断开时取消并等待
@@ -148,8 +181,9 @@ Qoder 准入 `tool.before` observe/block 和 `tool.after` observe。普通 resid
 获取逐工具凭据，见[私有执行租约](private-execution.md)。原生 close、租约排空与
 原始回调清理共用 60 秒期限。工具失败且凭据已确认撤销时仍释放 scope；凭据清理未确认时
 保留所有权并封锁 worker。
-普通 Query 要求 evidence `mode: off`；子 scope 无法继承观测根 binding，启动准入明确
-拒绝启用的 AgentSight evidence。常驻 scope 拒绝策略 reload。
+普通 Query 在 scope 确认后启动已配置的有界观测，关闭时排空读取并释放来源关联声明。
+Qoder SDK 回调事实保留 unverified 来源身份和 unknown 覆盖。活动任务快照保持不变；
+根实例空闲更新应用于后续 Query。
 独立的[可更新 Qoder SDK 路径](../runtime/policy-reload.md#qoder-sdk-请求准入)保留
 1,024 个关联边界及请求/功能限制。
 
@@ -163,11 +197,23 @@ status/stop/close/release 操作。过载直接拒绝准入，不绕过、
 不隐式重试、不重开预算。旧调用排空后，新身份可使用回收容量。注册因过载失败也消耗序号，
 原序号不能在容量恢复后重新开工。
 
-aw status --config aw.yaml 展示 limits、bindings/invocations/correlations/calls/connections
+aw service status --config aw.yaml 展示 limits、bindings/invocations/correlations/calls/connections
 当前用量、单 binding 活动 invocation 峰值、拒绝总数与原因计数。AW 关联内存随活动工作量增长，
 审计磁盘和 SDK 会话历史需要独立保留策略。生产并发数需实测，调大这些配置只增加并发容量。
 
-Pi 和 Claude 的回调/Provider/身份错误会停止常驻 execution，即使步骤配置 on_error: report。
+Claude 常驻 `tool.after` 的 report 步骤可恢复已完成的 Provider 非零退出、输入未写完、
+Provider 错误响应、协议错误及已验证清理的执行超时。服务保留 `failure: transport` 分类，
+在终态审计和响应中补充 `failure_detail`（`deadline_exceeded`、`cancelled`、`cleanup`、
+`other`）；响应采用层仅放行其中的超时，未知或缺失详情仍作为故障。中性回复保留原生
+HTTP MCP 和内置工具的原始结果，常驻回调在结果进入模型前确认调用完成；排空后的同一
+客户端可接收下一任务。
+
+前置检查无法确认放行时，只要 scope 和调用归属仍然可信，常驻客户端就会在工具执行前拒绝本次调用。
+托管 MCP 处理函数返回无效结果时，适配器会在 `tool.after` 前将结果转成工具错误，Hook 和模型收到相同的错误状态。
+这两种情况下，客户端都可在同一会话中继续调用。scope 或调用归属失信、原生结果指令损坏、
+取消或清理后仍有回调无法排空时，当前执行会中断。
+Pi 沿用已有的后置 report 审计故障恢复行为。
+
 正常策略拒绝与 Tokenless 重试建议保留拒绝语义，新调用重新经过原生权限和 PreTool；成功分类
 为不支持压缩的结果保持原样，安全拒绝保留优先级。Pi 关闭或调用公开 `session.abort()` 时，
 先拦截回调/模型发送，再等待 abort。显式 abort 使该 session 失效，应关闭后创建新 session；
@@ -193,10 +239,13 @@ launcher 在目标的 `shutdown_grace_ms` 宽限期结束后开始
 实际镜像必须验收排空、强制退出、worker 更换和监督器重启。PostTool 无法撤回已经发生的工具
 副作用，包括远端副作用。
 
-活动 scope 仍拒绝策略 reload 和 AgentSight observation，后续需要独立 binding 合同。升级和回退都先排空、停止旧 daemon，再安装匹配
+活动 scope 保留已准入的策略快照；根实例更新要求空闲，并应用于后续 scope。
+升级和回退都先排空、停止旧 daemon，再安装匹配
 构建并重启。wire v1alpha7 拒绝旧活动 binding，配置和 Provider 协议仍为 v1alpha1。
 
-常驻入口在发布 ready 前拒绝启用的 AgentSight evidence，`evidence.mode: off` 继续支持。
+已确认的常驻 scope 独立持有已配置的观测 worker。Pi 和 Claude 记录已配置 Hook
+产生的回调元数据，来源身份保持 unverified，覆盖保持 unknown；空策略不会新增观测
+回调。`evidence.mode: off` 关闭采集。
 Claude 两种消息消费方式均在回调排空后交付 ResultMessage，缺少终态消息的 EOF 会报错。
 Claude 显式持有并关闭响应与 transport 迭代器。调用身份上下文仅由设置它的 reader task
 恢复。SDK 的 transport 迭代器在原生进程清理前接收取消，避免其 GeneratorExit
@@ -233,7 +282,7 @@ daemon 和 hosted Worker 验收。
 | 受管 scope 与常驻工厂（#8953/#8954） | 客户端上下文、owner 死亡、有界释放、统一启动 |
 | 受管 MCP（#8955） | 明确 handler 来源、原生权限、成功单文本结果采纳 |
 | 长期会话（#8956） | 生产端调用身份、回调排空、状态回收、并发预算 |
-| Qoder 常驻接入（#9069） | 普通 Query 支持严格 Post、逐 handler 私有租约和 Hook 可见脱敏。MCP 父工具关联、Post 替换及 resident 热更新仍待交付；普通 Query 要求 evidence `mode: off`。 |
+| Qoder 常驻接入（#9069） | 普通 Query 支持严格 Post、逐 handler 私有租约和 Hook 可见脱敏。MCP 父工具关联和 Post 替换仍待交付；根实例空闲更新使用不可变 Query 快照，已配置 Hook 事实保留 unverified 来源身份。 |
 | Schema / BeforeModel（#8952） | 准入请求事件/效果；分类 resume/compaction 后实际 tools/context；保留路由和缓存/签名语义；验收模型实际采纳。转发层提供请求位置，这些合同仍需实现。 |
 | Retrieve（#8952） | 有损输出前注册恢复工具；marker 鉴权；租户/任务存储、TTL/配额、逐字恢复、禁止重复压缩。 |
 
