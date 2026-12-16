@@ -6,11 +6,8 @@ static VALIDATOR: LazyLock<Validator> = LazyLock::new(|| Validator::new().unwrap
 const EXAMPLE: &str = include_str!("../examples/aw.yaml");
 
 fn example() -> Value {
-    VALIDATOR
-        .parse(EXAMPLE.as_bytes())
-        .unwrap()
-        .as_value()
-        .clone()
+    let configuration = VALIDATOR.parse(EXAMPLE.as_bytes()).unwrap();
+    configuration.as_value().clone()
 }
 
 fn parse(value: &Value) -> Result<aw_config::Configuration, Error> {
@@ -689,6 +686,9 @@ fn daemon_limits_accept_concurrent_budgets_and_reject_invalid_values() {
     value["spec"]["daemon"]["limits"] = json!({"history_calls":1024});
     assert!(parse(&value).is_err());
 }
+
+#[path = "configuration/daemon.rs"]
+mod daemon;
 
 #[path = "configuration/submission.rs"]
 mod submission;
