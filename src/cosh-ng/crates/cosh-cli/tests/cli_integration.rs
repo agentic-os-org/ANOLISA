@@ -2688,6 +2688,27 @@ fn test_svc_list_fixture_reports_unit_file_query_failure() {
 }
 
 #[test]
+fn test_svc_list_fixture_strips_failed_unit_marker() {
+    // systemctl prefixes failed units with a status marker even with --no-legend.
+    for marker in ["●", "*"] {
+        let stdout = format!(
+            "demo.service loaded active running Fixture Service\n\
+             {marker} w3-failed.service loaded failed failed Failing Fixture\n"
+        );
+        let (output, _) = svc_list_with_systemctl_fixture(&stdout, "", 0, Some("failed"));
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(0), "marker: {marker:?}");
+        assert_eq!(json["data"]["total"], 2, "marker: {marker:?}");
+        let services = json["data"]["services"].as_array().unwrap();
+        assert_eq!(services[0]["name"], "demo");
+        assert_eq!(services[1]["name"], "w3-failed", "marker: {marker:?}");
+        assert_eq!(services[1]["state"], "Failed");
+        assert_eq!(services[1]["description"], "Failing Fixture");
+    }
+}
+
+#[test]
 fn test_svc_list_json_envelope() {
     if !systemctl_query_available() {
         eprintln!("skipping: systemctl service queries are unavailable");
