@@ -2,17 +2,19 @@
 
 import asyncio
 from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from contextvars import copy_context
 from unittest.mock import AsyncMock
+
+from test_profile_eval import capability, document, field, target
+from test_profile_source import BLOCK, CONTINUE, MODULE, ProfileFixture, tool_target
+from tid_carrier_fixture import CarrierCase
 
 from aw_sdk import AwError
 from aw_sdk._execution_context import tool_execution
 from aw_sdk._profile_process import ProcessProfile
 from aw_sdk.profile_source import function_code_sha256
 from aw_sdk.sources import ExecutionContext, SourceDenied, current_execution_context
-from test_profile_eval import capability, document, field
-from test_profile_source import BLOCK, CONTINUE, ProfileFixture, tool_target
-from tid_carrier_fixture import CarrierCase
 
 
 class ProfileExecutionTests(ProfileFixture):
@@ -89,7 +91,7 @@ class ProfileExecutionTests(ProfileFixture):
         seen = []
 
         def operation() -> None:
-            seen.append(current_execution_context().call_id)
+            seen.append(current_execution_context())
 
         async def run(payload: dict, host: dict) -> None:
             operation()
@@ -134,33 +136,118 @@ class ProfileExecutionTests(ProfileFixture):
             ("chunks", anext),
             ("items", lambda value: asyncio.to_thread(next, value)),
         ):
-            for key in ("session", "call", "name"):
-                for implicit in (False, True):
-                    host = {"session": "a", "call": "one", "name": "run"}
-                    tool = getattr(self.module, name)
-                    if implicit:
-                        entered.clear()
-                        resume.clear()
-                        pending = asyncio.ensure_future(first(tool({}, host)))
-                        await asyncio.wait_for(entered.wait(), 2)
-                        host[key] = "changed"
-                        resume.set()
-                        with self.assertRaisesRegex(AwError, "source_input_mutated"):
-                            await pending
-                    else:
-                        resume.set()
-                        async with profile.request():
-                            pending = first(tool({}, host))
+            tool = getattr(self.module, name)
+            original = {"session": "a", "call": "one", "name": "run"}
+            for key in original:
+                with self.subTest(name=name, key=key, phase="scope"):
+                    entered.clear()
+                    resume.clear()
+                    host = original.copy()
+                    pending = asyncio.ensure_future(first(tool({}, host)))
+                    await asyncio.wait_for(entered.wait(), 2)
+                    host[key] = "changed"
+                    resume.set()
+                    with self.assertRaisesRegex(AwError, "source_input_mutated"):
+                        await pending
+
+            for request in (profile.request, nullcontext):
+                for key in original:
+                    with self.subTest(name=name, key=key, request=request.__name__):
+                        async with request():
+                            host = original.copy()
+                            pending = tool({}, host)
                             host[key] = "changed"
                             with self.assertRaisesRegex(
                                 AwError, "source_input_mutated"
                             ):
-                                await pending
-        handler.assert_not_awaited()
-        self.assertEqual(seen, [])
-        await self.module.run({}, {"session": "a", "call": "one", "name": "run"})
-        self.assertEqual(seen, ["one"])
-        handler.assert_awaited_once()
+                                await first(pending)
+                handler.assert_not_awaited()
+                self.assertEqual(seen, [])
+
+                async with request():
+                    pending = tool({}, original)
+                    await first(pending)
+                    if name == "chunks":
+                        await pending.aclose()
+                    elif name == "items":
+                        await asyncio.to_thread(pending.close)
+                    task = self.tasks[-1]
+                    [(event, payload)] = task.events
+                    self.assertEqual(event, "tool.before")
+                    self.assertEqual(payload["session_id"], "a")
+                    self.assertEqual(payload["call_id"], "one")
+                    self.assertEqual(payload["name"], "run")
+                    expected = ExecutionContext(
+                        task.binding["instance_id"], "a", "one", "run"
+                    )
+                    self.assertEqual(seen, [expected])
+                    handler.assert_awaited_once()
+                    handler.reset_mock()
+                    seen.clear()
+
+    async def test_lazy_identity_errors_wait_for_admission(self) -> None:
+        async def run(payload: dict, host: dict) -> str:
+            self.assertIsNone(current_execution_context())
+            return "native"
+
+        self.module.run = run
+        spec = tool_target()
+        spec["fields"]["tool_name"] = field("arg.1.name")
+        profile = await self.activate(
+            [spec], AsyncMock(return_value=CONTINUE), availability="native_fallback"
+        )
+        async with profile.request() as session:
+            for host, code in (
+                ({}, "source_profile_field_missing"),
+                ({"name": 1}, "source_profile_text_required"),
+                ({"name": ""}, "source_invalid_identity"),
+            ):
+                pending = self.module.run({}, host)
+                with self.assertRaises(AwError) as caught:
+                    await pending
+                self.assertEqual(caught.exception.code, code)
+            pending = self.module.run({}, {"name": 1})
+            session.task.fallback = True
+            self.assertEqual(await pending, "native")
+            self.assertEqual(await self.module.run({}, {}), "native")
+            self.assertEqual(session.task.events, [])
+
+    async def test_lazy_turn_rejects_drift_before_session_start(self) -> None:
+        async def run(prompt: str, host: dict) -> None:
+            self.fail("changed turn reached native execution")
+
+        self.module.run = run
+        spec = target(
+            MODULE,
+            call="async",
+            hooks={
+                e: capability() for e in ("session.start", "input.submit", "turn.stop")
+            },
+            fields={
+                "prompt": field("arg.0"),
+                "session_id": field("arg.1.session"),
+                "turn_id": field("arg.1.turn"),
+            },
+        )
+        profile = ProcessProfile.probe(document(spec))
+        profile.cooperative = True
+        self.addAsyncCleanup(profile.teardown)
+        profile.install()
+        profile.verify()
+        await profile.activate(
+            self.fake_language(profile, AsyncMock(return_value=CONTINUE), None)
+        )
+        for request in (profile.request, nullcontext):
+            for change in ("session", "turn"):
+                with self.subTest(change=change, request=request.__name__):
+                    async with request():
+                        host = {"session": "a", "turn": "first"}
+                        pending = self.module.run("hello", host)
+                        host[change] = "late"
+                        with self.assertRaises(AwError) as caught:
+                            await pending
+                        self.assertEqual(caught.exception.code, "source_input_mutated")
+                        self.assertEqual(self.tasks[-1].events, [])
 
     async def test_draining_stream_keeps_nested_tool_entry_identity(self) -> None:
         async def nested(payload: dict, host: dict) -> str:

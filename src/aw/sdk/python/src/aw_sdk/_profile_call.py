@@ -181,7 +181,7 @@ class Invocation:
         entry = self.fields.entry_identity
         if entry is not None and identity != entry:
             raise AwError("source_input_mutated")
-        mapped_session, mapped_id, tool_name = identity
+        mapped_session, mapped_id, tool_name, turn_id = identity
         dynamic = mapped_session
         if dynamic is None:
             context = self.identity_context
@@ -206,7 +206,6 @@ class Invocation:
         if "session.start" in self.hooks:
             await self.session.session_start(session_id=self.session_id)
         if "input.submit" in self.hooks or "turn.stop" in self.hooks:
-            turn_id = self._field("turn_id", optional=True)
             turn_id = str(uuid4()) if turn_id is None else validate_identity(turn_id)
             if "input.submit" in self.hooks:
                 await self.session.submit(
@@ -608,13 +607,6 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
             "tool_name" not in bindings or current_execution_context() is None
         ):
             return fn(*fields.args, **fields.kwargs)
-        if (
-            request is not None
-            and not request.session.fallback
-            and "tool_name" in bindings
-            and fields.entry_identity is None
-        ):
-            fields.capture_identity(bindings)
         if shape == "async":
             return run_async(request, fields)
         if shape == "sync_iter":
@@ -656,11 +648,9 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         fields = CallFields(seam.signature, seam.receiver, args, kwargs)
         # An implicit Scope can suspend before dispatch sees the request.
-        if (
-            "tool_name" in bindings
-            and getattr(source, "cooperative", False)
-            and source._current_request() is None
-        ):
+        request = source._current_request()
+        implicit = request is None and getattr(source, "cooperative", False)
+        if implicit or (request is not None and not request.session.fallback):
             fields.capture_identity(bindings)
         return invoke(fields)
 
