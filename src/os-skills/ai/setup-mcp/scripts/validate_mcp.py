@@ -346,17 +346,16 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        print(__doc__)
-        sys.exit(1)
+    if len(args) == 2 and args[0] == "--check":
+        check(os.path.expanduser(args[1]))
+        return
 
-    if args[0] == "--check":
-        check(os.path.expanduser(args[1]) if len(args) > 1 else "")
-    elif len(args) >= 3 and args[1] == "--merge":
+    if len(args) == 3 and args[0] != "--check" and args[1] == "--merge":
         merge(args[0], os.path.expanduser(args[2]))
-    else:
-        print(__doc__)
-        sys.exit(1)
+        return
+
+    print(__doc__)
+    sys.exit(1)
 
 
 if __name__ == "__main__":
