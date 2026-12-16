@@ -1210,14 +1210,16 @@ def ensure_openclaw(args):
 
 
 def tail_file(path, max_bytes=4000):
-    if not path.exists():
+    try:
+        with path.open("rb") as fh:
+            try:
+                fh.seek(-max_bytes, os.SEEK_END)
+            except OSError:
+                fh.seek(0)
+            return fh.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        # The gateway may rotate its fallback log while we report diagnostics.
         return ""
-    with path.open("rb") as fh:
-        try:
-            fh.seek(-max_bytes, os.SEEK_END)
-        except OSError:
-            fh.seek(0)
-        return fh.read().decode("utf-8", errors="replace")
 
 
 def gateway_port_listeners(args):
@@ -1361,9 +1363,9 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = expand_config_path(args.gateway_log)
-    if log_path.exists():
-        print(tail_file(log_path))
+    log_tail = tail_file(expand_config_path(args.gateway_log))
+    if log_tail:
+        print(log_tail)
 
 
 def gateway_check_env(args):
