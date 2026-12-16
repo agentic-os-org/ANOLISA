@@ -717,11 +717,27 @@ def _persist_plugin_yaml(**fields: Any) -> str:
 
 
 def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
-    """Resolve workspace from args (explicit override) or config (fallback)."""
-    explicit = (args.get("workspace") or "").strip()
-    if explicit:
-        return explicit, None
-    return _require_workspace()
+    """Resolve the workspace selector for a tool call.
+
+    An omitted ``workspace`` (or a JSON null, which callers use for "not
+    supplied") selects the configured default workspace. A present but blank
+    selector is a malformed argument instead: falling back to the default made
+    checkpoint, rollback and delete act on a workspace the caller never named,
+    so an empty value produced by a partially filled tool argument could roll
+    back or delete snapshots in the default workspace (#13343).
+    """
+    if args.get("workspace") is None:
+        return _require_workspace()
+    explicit = args["workspace"]
+    if not isinstance(explicit, str):
+        return "", _err("'workspace' must be a string")
+    explicit = explicit.strip()
+    if not explicit:
+        return "", _err(
+            "'workspace' must be a non-empty absolute path or registered ID; "
+            "omit it to use the configured default workspace"
+        )
+    return explicit, None
 
 
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
@@ -905,3 +921,4 @@ TOOLS = (
     ("ws-ckpt-delete", WS_CKPT_DELETE_SCHEMA, handle_ws_ckpt_delete, "🗑"),
     ("ws-ckpt-status", WS_CKPT_STATUS_SCHEMA, handle_ws_ckpt_status, "📊"),
 )
+
