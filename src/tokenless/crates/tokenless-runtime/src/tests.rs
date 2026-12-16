@@ -1141,17 +1141,27 @@ fn toon_declines_numbers_it_cannot_retain() {
     assert!(control.applied());
     assert!(control.after_tokens < control.before_tokens);
 
-    // `1e-400` underflows, `1.234567890123456789` rounds and
-    // `18446744073709551617` exceeds `u64`, so the literal scan rejects
-    // all three. `-0.0` and `1e3` survive the scan and are caught only by
-    // the decode round trip: TOON writes them as `0` and `1000`, losing
-    // the sign and the float type.
+    // `1e-400` underflows, `1.234567890123456789` rounds, and the remaining
+    // integer literals exceed `i64`/`u64`. In particular, `serde_json` writes
+    // some out-of-range powers of ten back with the same exact decimal value
+    // (`10^39` becomes `1e39`), so comparing only those values misses the
+    // integer-to-float coercion. `-0.0` and `1e3` survive the scan and are
+    // caught only by the decode round trip: TOON writes them as `0` and
+    // `1000`, losing the sign and the float type.
     for ratio in [
         "1e-400",
+        "-0",
         "-0.0",
         "1e3",
         "1.234567890123456789",
+        "18446744073709551616",
         "18446744073709551617",
+        "18446744073709552000",
+        "100000000000000000000",
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "-9223372036854775809",
+        "-9223372036854776000",
     ] {
         let input = keyed_records(ratio);
         let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
@@ -1189,6 +1199,25 @@ fn toon_declines_repeated_json_members_even_in_dry_run() {
         compress_toon(r#"{"code":1,"code":}"#, true, 0),
         Err(RuntimeError::InvalidJson(_))
     ));
+}
+
+#[test]
+fn toon_retains_in_range_integer_boundaries() {
+    for literal in [
+        "9007199254740993",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let input = keyed_records(literal);
+        let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
+        assert!(result.applied(), "integer {literal} should still encode");
+        let decoded: serde_json::Value =
+            toon_format::decode_default(&result.output).expect("valid TOON output");
+        assert_eq!(
+            decoded,
+            serde_json::from_str::<serde_json::Value>(&input).unwrap()
+        );
+    }
 }
 
 #[test]
