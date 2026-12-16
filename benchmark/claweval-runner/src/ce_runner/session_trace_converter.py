@@ -59,6 +59,12 @@ except ImportError:
     sys.exit(1)
 
 
+if __package__:
+    from .mcp_mock_services import _shift_url
+else:  # Also support running session_trace_converter.py directly.
+    from mcp_mock_services import _shift_url
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -173,13 +179,7 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     if not isinstance(reset_ep, str) or not reset_ep:
         return ""
     audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
-    if port_offset:
-        audit_url = re.sub(
-            r"localhost:(\d+)",
-            lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-            audit_url,
-        )
-    return audit_url
+    return _shift_url(audit_url, port_offset)
 
 
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:

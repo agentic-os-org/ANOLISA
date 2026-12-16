@@ -269,9 +269,11 @@ must wait for service readiness. Services with a health URL retain health-based 
 
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
-Parallel worker port offsets apply to service health, reset, and tool URLs using
-`localhost`, `127.0.0.1`, or `[::1]`. Only an explicit URL authority port is shifted;
-remote hosts and URL paths, queries, and fragments are preserved.
+Parallel workers use the same port offset for health checks, resets, tool calls,
+and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
+the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
+are preserved. When the converter uses saved data, it records the same worker URL
+in `audit_snapshot` without making another request.
 
 ### Batch Cross-Task Isolation
 
