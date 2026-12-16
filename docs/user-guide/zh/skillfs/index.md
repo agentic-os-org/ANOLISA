@@ -283,7 +283,8 @@ skillfs stop /mnt/skillfs
 SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。更新同一 Skill 目录内的文件后，
 重新打开文件即可读取最新内容。已打开的句柄保留打开时的转换结果。
 替换 Skill 目录或更改目录链接的目标后，SkillFS 会在插件包和扁平投影中同时隐藏该 Skill。
-请重新挂载以加载新目录。挂载期间，每个已接受的 Skill 占用一个目录句柄。
+请重新挂载以加载新目录。离线运行 `skillfs explain --config` 时，SkillFS 在扫描过程中
+逐个释放 Skill 目录句柄。挂载期间，每个已接受的 Skill 占用一个目录句柄。
 如果启动时提示 `Too many open files`，请提高进程的文件描述符上限或减少挂载的插件包。
 
 Skill 目录链接的目标必须位于包内。指向 `skills` 目录本身或其任一上级目录

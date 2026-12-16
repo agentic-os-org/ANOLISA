@@ -318,7 +318,8 @@ Reopen a file to read edits within the same Skill directory. Open handles
 keep the transformed text they received at open. If you replace a Skill
 directory or change its link target, SkillFS hides that Skill in both the
 package and its flat projection. Remount to load the new directory.
-The mount keeps one directory handle per accepted Skill. If startup reports
+Offline `skillfs explain --config` releases Skill directory handles as it
+scans the package. The mount keeps one handle per accepted Skill. If startup reports
 `Too many open files`, raise the open file limit or mount fewer packages.
 
 A Skill directory link must resolve inside the package. SkillFS skips a

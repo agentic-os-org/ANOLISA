@@ -203,8 +203,8 @@ pub(super) fn load_packages(
     packages: &[PackageConfig],
     flat: &mut SkillStore,
     observer: &mut impl Observer,
-) -> Result<PackageStore> {
-    let mut store = PackageStore::new();
+    store: &mut PackageStore,
+) -> Result<()> {
     for config in packages {
         let validation = load_package(&config.root, None);
         for d in &validation.diagnostics {
@@ -253,7 +253,7 @@ pub(super) fn load_packages(
             flat.upsert(entry);
         }
     }
-    Ok(store)
+    Ok(())
 }
 
 const MAX_SYMLINK_DEPTH: usize = 40;
@@ -632,10 +632,12 @@ mod tests {
         assert!(load(&config).is_err());
         std::fs::remove_file(&alias)?;
         let replay = toml::from_str::<MountFile>(&frozen)?.validate()?;
-        let packages = load_packages(
+        let mut packages = PackageStore::new();
+        load_packages(
             &replay.packages,
             &mut SkillStore::new(),
             &mut IgnoreObservations,
+            &mut packages,
         )?;
         let selected = packages
             .resolve_skill(&alias.join("skills/demo"))?
