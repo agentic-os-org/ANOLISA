@@ -118,7 +118,14 @@ build_srpm() {
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
         kernel_ver="$(uname -r)"
     fi
-    local spec_file="$OUTPUT_DIR/SPECS/kernel.spec"
+    # uname -r includes the binary architecture, but a source RPM normally
+    # uses just the version and release. Also accept the old cache spelling.
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    local package="kernel-$release"
+    local srpm="$OUTPUT_DIR/SRPMS/$package.src.rpm"
     
     info "Building kernel: $kernel_ver"
     info "Output directory: $OUTPUT_DIR"
@@ -127,18 +134,35 @@ build_srpm() {
     # Create RPM build directory structure
     mkdir -p "$OUTPUT_DIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     
-    # Download SRPM if not exists
-    if [ ! -f "$OUTPUT_DIR/SRPMS/kernel-${kernel_ver}.src.rpm" ]; then
-        info "Downloading SRPM for $kernel_ver"
-        cd "$OUTPUT_DIR/SRPMS"
-        yumdownloader --source kernel --releasever=4 2>/dev/null || {
-            error "Failed to download SRPM"
-            exit 1
-        }
+    if [ ! -f "$srpm" ] && [ -f "$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm" ]; then
+        srpm="$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm"
     fi
-    
-    # Install SRPM to extract spec and sources
-    rpm -ivh "$OUTPUT_DIR/SRPMS/"*.src.rpm 2>/dev/null || true
+    if [ ! -f "$srpm" ]; then
+        info "Downloading SRPM for $kernel_ver"
+        if ! (cd "$OUTPUT_DIR/SRPMS" && yumdownloader --source "$package" --releasever=4) ||
+            [ ! -f "$srpm" ]; then
+            error "Failed to download $package.src.rpm"
+            exit 1
+        fi
+    fi
+
+    # A filename alone cannot establish what will replace SPECS/kernel.spec.
+    local identity
+    if ! identity=$(rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}:%{SOURCEPACKAGE}' "$srpm") ||
+        [ "$identity" != "$package:1" ]; then
+        error "Expected a source RPM for $package, got $srpm"
+        exit 1
+    fi
+    if ! rpm -qpl "$srpm" | grep -Fx 'kernel.spec' >/dev/null; then
+        error "Cannot find kernel.spec in $srpm"
+        exit 1
+    fi
+    # A custom _specdir can otherwise leave rpmbuild reading an old spec.
+    if ! rpm -ivh --define "_topdir $OUTPUT_DIR" \
+        --define "_specdir $OUTPUT_DIR/SPECS" "$srpm"; then
+        error "Failed to extract $srpm"
+        exit 1
+    fi
     
     # Prepare build
     info "Preparing build environment..."
