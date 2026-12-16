@@ -155,14 +155,62 @@ fn summary_json_saturates_totals_and_positive_net() {
     let expected = i64::try_from(usize::MAX - 400).unwrap_or(i64::MAX);
     assert_eq!(parsed["attribution"]["net_savings_tokens"], expected);
 
-    // Even when both counters exceed i64::MAX, their difference can be small.
+    // Two oversized records total 2 * usize::MAX - 400 gross savings, so
+    // subtracting usize::MAX retrieval still exceeds i64::MAX.
     let retrieve = RetrieveTotals {
         retrieved_tokens: usize::MAX as u64,
         ..Default::default()
     };
     let json = format_summary_json(&records, None, Some(&retrieve));
     let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(parsed["attribution"]["net_savings_tokens"], -400);
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], i64::MAX);
+
+    // For a single oversized record, both counters exceed i64::MAX while their
+    // difference remains a small negative integer.
+    let json = format_summary_json(&records[..1], None, Some(&retrieve));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], -200);
+}
+
+#[test]
+fn summary_preserves_gross_and_net_difference_when_totals_saturate() {
+    let mut base = test_record();
+    base.before_tokens = i64::MAX as usize;
+    base.after_tokens = (i64::MAX - 100) as usize;
+    let records = [base.clone(), base.clone(), base];
+    let retrieve = RetrieveTotals {
+        hits: 1,
+        retrieved_tokens: 200,
+        ..Default::default()
+    };
+
+    let text = format_summary(&records, None, None, Some(&retrieve));
+    assert!(text.contains("Gross Savings:  300 tokens"));
+    assert!(text.contains("Retrieved:      200 tokens"));
+    assert!(text.contains("Net Savings:    100 tokens"));
+
+    let json = format_summary_json(&records, None, Some(&retrieve));
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["total"]["tokens_saved"], 300);
+    assert_eq!(parsed["attribution"]["gross_savings_tokens"], 300);
+    assert_eq!(parsed["attribution"]["retrieved_tokens"], 200);
+    assert_eq!(parsed["attribution"]["net_savings_tokens"], 100);
+}
+
+#[test]
+fn compare_preserves_difference_when_both_sides_saturate() {
+    let mut base = test_record();
+    base.before_tokens = i64::MAX as usize;
+    base.after_tokens = (i64::MAX - 100) as usize;
+    let records = [base.clone(), base.clone(), base];
+
+    let text = format_compare(&records, &records);
+    assert!(text.contains("300"));
+    let compare: serde_json::Value =
+        serde_json::from_str(&format_compare_json(&records, &records)).unwrap();
+    assert_eq!(compare["baseline_tokens"], usize::MAX);
+    assert_eq!(compare["tokenless_tokens"], usize::MAX);
+    assert_eq!(compare["saved_tokens"], 300);
 }
 
 #[test]
