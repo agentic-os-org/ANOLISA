@@ -25,10 +25,12 @@ pub(crate) const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The mode literal that selects the LLM engine.
 ///
-/// Dispatch is exact-match, exactly as V1: only this literal selects the LLM
-/// path, and every other value — a misspelling, a different case — falls
-/// through to regex.
+/// Dispatch is exact-match: only `regex` and `llm` are served, and any other
+/// value is rejected rather than falling through to regex.
 const LLM_MODE: &str = "llm";
+
+/// The mode literal that selects the regex engine.
+const REGEX_MODE: &str = "regex";
 
 /// Outcome of one scan, serialized to the wire contract V1 established.
 ///
@@ -81,8 +83,8 @@ impl ScanResult {
 /// `Some`, only rules whose id appears in it are run; `None` runs the language's
 /// rules plus Bash rules for direct Python command literals. The action executor routes `"llm"` to the
 /// injected local-model client; this direct regex entry point returns its
-/// V1-compatible unavailable result for that mode. Any other value runs the
-/// regex engine.
+/// V1-compatible unavailable result for that mode. Only `"regex"` runs the
+/// regex engine; any other value is an error result naming the supported modes.
 ///
 /// Never returns `Err`: every failure is folded into an error [`ScanResult`],
 /// because the caller must always be able to act on a verdict.
@@ -99,6 +101,14 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
             language,
             elapsed_ms(start),
             &CodeScanError::LlmUnavailable("LLM model not available".to_owned()),
+        );
+    }
+
+    if mode != REGEX_MODE {
+        return ScanResult::error(
+            language,
+            elapsed_ms(start),
+            &CodeScanError::InvalidMode(mode.to_owned()),
         );
     }
 
@@ -247,13 +257,18 @@ mod tests {
     }
 
     #[test]
-    fn unknown_mode_falls_through_to_regex() {
-        // Only the literal "llm" selects the LLM path; a typo runs regex.
-        let typo = scan("rm -rf /tmp/test", Language::Bash, None, "Llm");
-        let regex = scan("rm -rf /tmp/test", Language::Bash, None, "regex");
-        assert_eq!(typo.ok, regex.ok);
-        assert_eq!(typo.verdict, regex.verdict);
-        assert_eq!(typo.findings, regex.findings);
+    fn unknown_mode_is_an_error_result() {
+        for mode in ["bogus", "", "Llm", "Regex", " llm "] {
+            let result = scan("rm -rf /tmp/test", Language::Bash, None, mode);
+            assert!(!result.ok, "{mode:?} must not run regex");
+            assert_eq!(result.verdict, Verdict::Error, "{mode:?}");
+            assert_eq!(
+                result.summary,
+                format!("scan error: invalid mode '{mode}'. Choose from: regex, llm"),
+                "{mode:?}"
+            );
+            assert!(result.findings.is_empty(), "{mode:?}");
+        }
     }
 
     #[test]

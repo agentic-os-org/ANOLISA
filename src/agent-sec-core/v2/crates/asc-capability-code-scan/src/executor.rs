@@ -74,6 +74,16 @@ impl CapabilityExecutor for CodeScanExecutor {
             }
         };
         let mode = request.mode.as_deref().unwrap_or("regex");
+        if !matches!(mode, "regex" | "llm") {
+            let error = crate::CodeScanError::InvalidMode(mode.to_owned());
+            return ActionOutcome {
+                success: false,
+                exit_code: 1,
+                error: Some(format!("scan error: {error}")),
+                error_type: "ErrInvalidMode".to_owned(),
+                data: Map::new(),
+            };
+        }
         let result = if mode == "llm" {
             match (&self.model_client, &self.initialization_error) {
                 (Some(model_client), _) => {
@@ -161,6 +171,34 @@ mod tests {
             base_url: base_url.to_owned(),
             reason: "invalid port number".to_owned(),
         })
+    }
+
+    #[test]
+    fn invalid_mode_is_rejected_without_scanning() {
+        let executor = CodeScanExecutor::default();
+        let control = ExecutionControl {
+            deadline: Instant::now() + Duration::from_secs(5),
+            cancelled: false,
+        };
+        for mode in ["bogus", ""] {
+            let request = CodeScanRequest {
+                code: "rm -rf /tmp/test".to_owned(),
+                language: "bash".to_owned(),
+                rules: None,
+                mode: Some(mode.to_owned()),
+            };
+            let outcome = executor.execute(&control, &request);
+            assert!(!outcome.success);
+            assert_eq!(outcome.exit_code, 1);
+            assert_eq!(outcome.error_type, "ErrInvalidMode");
+            assert_eq!(
+                outcome.error.as_deref(),
+                Some(
+                    format!("scan error: invalid mode '{mode}'. Choose from: regex, llm").as_str()
+                )
+            );
+            assert!(outcome.data.is_empty());
+        }
     }
 
     #[test]

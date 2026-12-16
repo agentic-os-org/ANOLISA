@@ -297,13 +297,15 @@ failed item 导致 `success=false, exit_code=1`，但 `error_type` 为空，因�
 | --- | --- | --- |
 | `code` | string | `""`；空/纯空白产生 error verdict |
 | `language` | string | `bash`；恰好 `bash/python` |
-| `mode` | string | `regex`；`llm`（大小写/首尾空白不敏感，`strip().lower()`）使用模型；其它未知值保留 regex compatibility path |
+| `mode` | string | `regex`；V1 中 `llm`（大小写/首尾空白不敏感，`strip().lower()`）使用模型；其它未知值保留 regex compatibility path |
 
-未知字段当前忽略。新增实现应保留非 `llm` mode 的 regex 兼容行为，若未来收紧值域必须
-版本化并修改 CLI validation。
+未知字段当前忽略。V1 保留非 `llm` mode 的 regex 兼容行为；V2 已收紧 `mode` 值域：
+CLI 只接受 `regex`/`llm`，其它值在本地以退出码 1 返回
+`Error: Invalid mode '<value>'. Choose from: regex, llm`，daemon 对直接请求以
+`ErrInvalidMode` 投影 `invalid_argument`。
 
-当前 `mode` 归一（`strip().lower()`）为 `[CURRENT]` V1 可观察行为；V2 Rust 执行器仍精确匹配
-`llm`，另行跟踪，不在本次变更范围。
+当前 `mode` 归一（`strip().lower()`）为 `[CURRENT]` V1 可观察行为；V2 Rust 执行器只精确
+匹配 `regex`/`llm`，大小写或首尾空白变体按非法 mode 拒绝。归一化差异仍另行跟踪。
 
 ### 7.2 Data schema
 

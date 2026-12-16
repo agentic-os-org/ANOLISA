@@ -47,6 +47,7 @@ fn unknown_source() -> String {
 /// missing value runs the whole set for the language. `mode` selects the
 /// engine and defaults to `regex`; `llm` uses the configured local model and
 /// returns a completed error verdict when that model cannot serve the scan.
+/// Any mode other than `regex` or `llm` is rejected as `invalid_argument`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CodeScanParams {
@@ -57,7 +58,7 @@ pub struct CodeScanParams {
     /// Optional allowlist of rule ids to run.
     #[serde(default)]
     pub rules: Option<Vec<String>>,
-    /// Engine mode; defaults to `regex` when absent.
+    /// Engine mode; defaults to `regex` when absent, and must be `regex` or `llm`.
     #[serde(default)]
     pub mode: Option<String>,
 }
