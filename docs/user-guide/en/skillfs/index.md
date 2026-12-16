@@ -1136,6 +1136,12 @@ priority:
 2. `[control_socket].path` in the config file
 3. the default per-user endpoint `/run/user/<uid>/skillfs/control.sock`
 
+Use a dedicated directory for the control socket. Before binding, SkillFS
+creates missing directories with mode `0700`. If the parent already exists,
+SkillFS checks its owner and sets its mode to `0700`. This change persists
+after unmount. Startup fails if another user owns the parent or SkillFS
+cannot secure it. The socket has mode `0600`.
+
 An executable peer with no explicit path uses the default endpoint; HMAC mode
 requires an explicit path. An explicit path with no peer mode is a
 configuration error; neither leaves the control plane off. The default endpoint
