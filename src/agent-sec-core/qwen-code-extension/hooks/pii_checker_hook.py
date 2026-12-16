@@ -31,7 +31,7 @@ from trace_context import with_trace_context
 
 _DEFAULT_TIMEOUT_SECONDS = 5.0
 _MAX_TIMEOUT_SECONDS = 8.0
-_MAX_PAYLOAD_SIZE = 1024 * 1024
+_MAX_SCAN_BYTES = 1024 * 1024
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _VALID_VERDICTS = {"pass", "warn", "deny", "error"}
@@ -87,12 +87,10 @@ def _timeout_seconds() -> float:
 
 
 def _read_hook_input() -> dict[str, Any] | None:
-    """Read one bounded Qwen Code HookInput object from stdin."""
+    """Read one Qwen Code HookInput object from stdin."""
     try:
         stream = getattr(sys.stdin, "buffer", sys.stdin)
-        payload = stream.read(_MAX_PAYLOAD_SIZE + 1)
-        if len(payload) > _MAX_PAYLOAD_SIZE:
-            return None
+        payload = stream.read()
         input_data = json.loads(payload)
     except (json.JSONDecodeError, EOFError, OSError, TypeError, ValueError):
         return None
@@ -135,6 +133,8 @@ def _scan_pii(
         "--format",
         "json",
         "--redact-output",
+        "--max-bytes",
+        str(_MAX_SCAN_BYTES),
         "--source",
         source,
     ]
@@ -233,12 +233,49 @@ def _risk_summary(
     return f"Detected {total} {risk} sensitive data {noun}"
 
 
+def _validated_scanned_bytes(summary: Any) -> int | None:
+    if not isinstance(summary, dict):
+        return None
+    scanned = summary.get("scanned_bytes")
+    if type(scanned) is int and 0 < scanned <= _MAX_SCAN_BYTES:
+        return scanned
+    return None
+
+
+def _truncation_summary(summary: Any, *, force: bool) -> dict[str, Any] | None:
+    if not isinstance(summary, dict):
+        summary = {}
+    if not force and summary.get("truncated") is not True:
+        return None
+    normalized = dict(summary)
+    normalized["truncated"] = True
+    if _validated_scanned_bytes(normalized) is None:
+        normalized.pop("scanned_bytes", None)
+    return normalized
+
+
+def _truncation_notice(summary: Any) -> str | None:
+    if not isinstance(summary, dict) or summary.get("truncated") is not True:
+        return None
+    scanned = _validated_scanned_bytes(summary)
+    if scanned is None:
+        return "Input was truncated for scanning; remaining content was not scanned."
+    return (
+        f"Input was truncated to the first {scanned} bytes for scanning; "
+        "remaining content was not scanned."
+    )
+
+
 def _notice(
     verdict: str, findings: list[dict[str, str]], action: str, summary: Any = None
 ) -> str:
-    return (
-        f"[pii-checker] {_risk_summary(verdict, findings, summary=summary)}. {action}"
-    )
+    risk = _risk_summary(verdict, findings, summary=summary)
+    parts = [f"{risk}."]
+    truncation = _truncation_notice(summary)
+    if truncation:
+        parts.append(truncation)
+    parts.append(action)
+    return f"[pii-checker] {' '.join(parts)}"
 
 
 def _warning_action(event_name: str) -> str:
@@ -392,6 +429,20 @@ def _decision(
     return _noop()
 
 
+def _truncation_output(event_name: str, summary: Any) -> dict[str, Any]:
+    """Report truncation when a scan without findings completes."""
+    if event_name in {"PostToolUseFailure", "StopFailure"}:
+        return _noop()
+    if _policy() == "observe":
+        return _noop()
+    notice = _truncation_notice(summary)
+    if notice is None:
+        return _noop()
+    return {
+        "systemMessage": f"[pii-checker] {notice} {_warning_action(event_name)}",
+    }
+
+
 def main() -> None:
     """Run the Qwen Code PII checker hook with fail-open behavior."""
     try:
@@ -423,17 +474,27 @@ def main() -> None:
             print(json.dumps(_noop()))
             return
         verdict, findings = validated
-        output = (
-            _noop()
-            if verdict == "pass"
-            else _decision(
+        text_truncated = len(text.encode("utf-8")) > _MAX_SCAN_BYTES
+        summary = _truncation_summary(scan_result.get("summary"), force=text_truncated)
+        if summary is None:
+            summary = scan_result.get("summary")
+        truncation = _truncation_notice(summary)
+        if truncation:
+            print(f"[pii-checker] {truncation}", file=sys.stderr)
+        if verdict == "pass":
+            output = (
+                _noop()
+                if truncation is None
+                else _truncation_output(event_name, summary)
+            )
+        else:
+            output = _decision(
                 input_data,
                 event_name,
                 verdict,
                 findings,
-                summary=scan_result.get("summary"),
+                summary=summary,
             )
-        )
         print(json.dumps(output, ensure_ascii=False))
     except Exception:  # noqa: BLE001 - hook failures must remain silent and fail-open
         print(json.dumps(_noop()))
