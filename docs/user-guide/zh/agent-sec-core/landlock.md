@@ -92,6 +92,12 @@ agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Ac
 去掉 `--check` 即可运行目标。由上层程序监督启动时，可以通过 `--status-fd FD`
 把逐行 JSON 报告写入继承的管道。读取到 EOF，可收到随后发生的 exec 失败。
 
+如果授权路径经过符号链接（例如部分系统上的 `/bin`），严格模式会拒绝该策略。
+`--best-effort` 会跳过该授权，不跟随链接，并记录 `skipped_grant` 诊断信息，继续安装其余规则。
+该模式也会跳过不支持的字符设备（例如 `/dev/urandom`），仍支持对 `/dev/null` 的授权。
+如果没有剩余授权，受管权限仍默认拒绝。即使规则安装成功，目标程序也可能无法运行。
+如需授权访问链接指向的目录，请使用真实目录路径。
+
 ### 执行规则
 
 用静态 Cedar `file.exec` 规则授权具体的可执行文件路径或目录树。策略应包含目标程序和

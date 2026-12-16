@@ -692,6 +692,10 @@ fn kernel_launcher_rejects_missing_symlink_and_shared_inode_grants() {
     let policy = fixture.root.join("alias.cedar");
     fs::write(&policy, statement("permit", READ, "when", &file(&link))).unwrap();
     verify_rejection(&mut launch(&policy), "cannot pin Landlock path");
+    verify_rejection(
+        launch(&policy).arg("--best-effort"),
+        "cannot pin Landlock path",
+    );
     symlink(&target, &link).unwrap();
     verify_rejection(&mut launch(&policy), "cannot pin Landlock path");
     fs::remove_file(&link).unwrap();

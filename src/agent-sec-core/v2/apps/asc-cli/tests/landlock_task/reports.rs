@@ -62,6 +62,135 @@ fn inline_cedar_and_envelopes_match_policy_files() {
 }
 
 #[test]
+fn best_effort_skips_symlink_grants_without_granting_the_target() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("alias");
+    let target = fixture.root.join("denied");
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+    let policy = fixture.root.join("symlink.cedar");
+    let grant = format!(
+        "@id(\"alias-read\")\n{}",
+        statement("permit", READ, "when", &tree(&alias))
+    );
+    fs::write(&policy, &grant).unwrap();
+    let check = || {
+        let output = launch(&policy)
+            .args(["--check", "--best-effort", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(output.status.success(), "{report}");
+        assert_eq!(report["installation"], "installed");
+        assert_eq!(report["diagnostics"][0]["kind"], "skipped_grant");
+        assert_eq!(report["diagnostics"][0]["statement_id"], "alias-read");
+        assert!(
+            report["diagnostics"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains(alias.to_str().unwrap())
+        );
+        report
+    };
+    assert_eq!(check()["projected"], serde_json::json!([]));
+
+    let mixed = grant + &statement("permit", READ, "when", &tree(Path::new("/usr")));
+    fs::write(&policy, mixed).unwrap();
+    let report = check();
+    assert_eq!(report["projected"].as_array().unwrap().len(), 1);
+    assert_eq!(report["projected"][0]["path"], "/usr");
+    let output = launch(&policy)
+        .args(["--best-effort", "--", "/usr/bin/cat"])
+        .arg(target.join("entry"))
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("alias-read"), "{stderr}");
+    assert!(stderr.contains("entry: Permission denied"), "{stderr}");
+}
+
+#[test]
+fn skipped_grants_do_not_mask_later_pin_errors() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let alias = fixture.root.join("alias");
+    std::os::unix::fs::symlink(fixture.root.join("denied"), &alias).unwrap();
+    let child = file(&alias.join("entry"));
+    let missing = fixture.root.join("missing");
+    let policy = statement("permit", READ, "when", &file(Path::new("/dev/urandom")))
+        + &statement("permit", READ, "when", &child)
+        + &statement("permit", EXEC, "when", &child)
+        + &statement("permit", READ, "when", &file(&missing));
+    let output = launch(Path::new(&policy))
+        .args(["--check", "--best-effort", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["installation"], "not_attempted");
+    assert_eq!(report["error"]["stage"], "policy");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(missing.to_str().unwrap()),
+        "{report}"
+    );
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 3, "{report}");
+    assert!(
+        diagnostics
+            .iter()
+            .all(|item| item["kind"] == "skipped_grant")
+    );
+    assert_ne!(
+        diagnostics[1]["statement_id"],
+        diagnostics[2]["statement_id"]
+    );
+}
+
+#[test]
+fn unsupported_character_device_is_withheld_only_in_best_effort() {
+    if !kernel_tests_enabled() {
+        return;
+    }
+    let device = Path::new("/dev/urandom");
+    let policy = statement("permit", READ, "when", &file(device));
+    for best_effort in [false, true] {
+        let mut command = launch(Path::new(&policy));
+        if best_effort {
+            command.arg("--best-effort");
+        }
+        let output = command
+            .args(["--check", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), best_effort, "{report}");
+        if best_effort {
+            assert_eq!(report["installation"], "installed");
+            assert_eq!(report["projected"], serde_json::json!([]));
+            assert_eq!(report["diagnostics"][0]["kind"], "skipped_grant");
+            assert!(
+                report["diagnostics"][0]["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("/dev/urandom")
+            );
+        } else {
+            assert_eq!(report["error"]["stage"], "policy");
+        }
+    }
+}
+
+#[test]
 fn strict_check_reports_read_conflict_and_candidate_rules() {
     let fixture = Fixture::new();
     let policy = fixture.root.join("mixed.cedar");
