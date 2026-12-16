@@ -287,6 +287,32 @@ def test_scan_near_miss_option_cluster_stays_linear() -> None:
     assert "shell-recursive-delete" in findings
 
 
+def test_scan_leading_whitespace_runs_stay_linear() -> None:
+    """Long leading space/tab runs must stay linear and preserve findings."""
+    for prefix in (" " * 1_000, "\t" * 1_000, " " * 10_000, "\t" * 10_000):
+        benign = scan(f"{prefix}echo hi", Language.BASH)
+        assert benign.ok is True
+        assert benign.verdict == Verdict.PASS
+        assert benign.findings == []
+        assert benign.elapsed_ms < 2_000
+
+        for command, expected_rule in (
+            ("rm -rf /", "shell-recursive-delete"),
+            ("cat /etc/shadow", "shell-read-sensitive-file"),
+            ("systemctl enable demo.service", "shell-persistence"),
+        ):
+            result = scan(f"{prefix}{command}", Language.BASH)
+            assert result.ok is True
+            assert result.verdict == Verdict.WARN
+            assert expected_rule in {finding.rule_id for finding in result.findings}
+            assert result.elapsed_ms < 2_000
+
+        commented = scan(f"{prefix}# systemctl enable demo.service", Language.BASH)
+        assert commented.ok is True
+        assert commented.verdict == Verdict.PASS
+        assert commented.findings == []
+
+
 def test_scan_with_long_uv_options_still_checks_bash() -> None:
     flags = "--with=pkg " * 2_000
     result = scan(f"rm -rf /tmp/fixture # uv run {flags}script.py", Language.BASH)
