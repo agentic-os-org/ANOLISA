@@ -111,7 +111,7 @@ Version 2.1.1 corrects fixture-word boundaries in confidence scoring, as describ
 
 Version 2.1.2 recognizes supported API keys, email addresses, Chinese IDs, Alibaba Cloud
 access key IDs and `Bearer` labels directly beside Han, kana or Hangul prose. For example,
-`中文sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ中文` detects the complete key
+`中文sk-abcdefghijklmnop中文` detects the complete key
 and leaves the surrounding Chinese text outside its span. Trailing `_`, `-` and `=` remain
 part of an API key before such prose. Other Unicode letters retain the existing continuation
 checks: the scanner does not extract `lise@company.cn` from `élise@company.cn`, and an ASCII
@@ -240,6 +240,11 @@ adjustment.
 | Alibaba Cloud AccessKey ID | `aliyun_access_key_id` | `warn` |
 | Alibaba Cloud AccessKey secret | `aliyun_access_key_secret` | `deny` |
 | Secret fields | `generic_secret_field` | `deny` |
+
+The Python V1 scanner also reports Basic, Digest and Negotiate credentials in HTTP
+`Authorization` and `Proxy-Authorization` headers as `bearer_token`. With `--redact-output`,
+the header name and scheme stay visible. One finding covers the Digest parameter list.
+Standalone Bearer tokens still use the existing 16-character minimum.
 
 Credit card, Chinese ID, and JWT candidates are validated before becoming findings. Surrounding
 security keywords can increase confidence. Fixture markers `example`, `dummy`, `test`, and
