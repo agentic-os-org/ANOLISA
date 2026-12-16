@@ -144,6 +144,10 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
 gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
 
+批量评测每轮开始前，任务声明的所有 `reset_endpoint` 都须返回 HTTP 2xx。
+如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
+智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace

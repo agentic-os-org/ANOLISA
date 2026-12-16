@@ -438,8 +438,8 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         task_wall_start = time.time()
 
         try:
-            # Unconditional reset — ensures clean state even for trial 1
-            reset_services_with_offset(task_yaml, port_offset)
+            # Services are already running and may hold a previous trial's actions.
+            reset_services_with_offset(task_yaml, port_offset, require_success=True)
 
             # Clear stale session files to prevent _find_session_file mtime
             # fallback from returning a previous trial's session

@@ -154,6 +154,11 @@ Batch inputs must select each task YAML only once and declare unique, nonempty s
 and unreadable or invalid task YAMLs produce an error before gateway or worker setup.
 Use `--trials` to execute a task repeatedly.
 
+Before each batch trial, every declared `reset_endpoint` must return HTTP 2xx.
+If a reset fails, the runner records a trial error in `batch_results.json`
+and skips the agent and grader for that trial. Later trials attempt their own
+resets. This prevents a previous trial's actions from earning credit again.
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # Converted trace
