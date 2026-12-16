@@ -1195,7 +1195,7 @@ def ensure_openclaw(args):
         print("  [OK] OpenClaw requirement satisfied")
         return
 
-    if not command_exists("npm"):
+    if not args.dry_run and not command_exists("npm"):
         raise SystemExit("npm is required to install OpenClaw.")
 
     print("  # installing OpenClaw")
