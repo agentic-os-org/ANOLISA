@@ -67,7 +67,7 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             env.update(extra)
         return env
 
-    def run_install(self, *, dry_run: bool = False, extra_env=None, prepend_bin=None):
+    def run_install(self, *, dry_run: bool = False, extra_env=None, prepend_bin=None, cwd=None):
         env = self._base_env(
             include_hermes_bin=False,
             extra=extra_env,
@@ -77,6 +77,7 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         return subprocess.run(
             ["bash", str(SCRIPTS / "install-hermes.sh")],
             env=env,
+            cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
             timeout=30,
@@ -88,8 +89,12 @@ class TestHermesInstallAndDetect(unittest.TestCase):
                 return line[len(prefix):]
         self.fail(f"expected line starting with {prefix!r} in output:\n{text}")
 
-    def run_detect(self, *, extra_env=None):
-        env = self._base_env(include_hermes_bin=True, extra=extra_env)
+    def run_detect(self, *, include_hermes_bin: bool = True, extra_env=None, prepend_bin=None):
+        env = self._base_env(
+            include_hermes_bin=include_hermes_bin,
+            extra=extra_env,
+            prepend_bin=prepend_bin,
+        )
         return subprocess.run(
             ["bash", str(SCRIPTS / "detect-hermes.sh")],
             env=env,
@@ -325,6 +330,171 @@ class TestHermesInstallAndDetect(unittest.TestCase):
             '{"sigterm": true}\n',
         )
 
+    def test_install_prints_backup_path_before_mv_for_immediate_sigterm(self):
+        self.plugin_dst.mkdir(parents=True)
+        (self.plugin_dst / "local-settings.json").write_text(
+            '{"mv_sigterm": true}\n', encoding="utf-8"
+        )
+
+        real_mv = shutil.which("mv")
+        self.assertIsNotNone(real_mv)
+        stub_bin = self.root / "mv-sigterm-bin"
+        stub_bin.mkdir()
+        mv_stub = stub_bin / "mv"
+        mv_stub.write_text(
+            f'#!/bin/sh\n"{real_mv}" "$@" || exit $?\nkill -TERM "$PPID"\nexit 0\n',
+            encoding="utf-8",
+        )
+        mv_stub.chmod(0o755)
+
+        proc = self.run_install(prepend_bin=stub_bin)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.plugin_dst.exists())
+        backup_path = Path(
+            self._extract_prefixed_line(proc.stdout, "Backing up existing ws-ckpt path to: ")
+        )
+        self.assertTrue(backup_path.is_dir())
+        self.assertEqual(
+            (backup_path / "local-settings.json").read_text(encoding="utf-8"),
+            '{"mv_sigterm": true}\n',
+        )
+
+    def test_install_cleans_up_new_backup_root_when_backup_slot_reservation_fails(self):
+        self.plugin_dst.mkdir(parents=True)
+        (self.plugin_dst / "local-settings.json").write_text('{"enospc": true}\n', encoding="utf-8")
+
+        real_mkdir = shutil.which("mkdir")
+        self.assertIsNotNone(real_mkdir)
+        stub_bin = self.root / "enospc-mkdir-bin"
+        stub_bin.mkdir()
+        mkdir_stub = stub_bin / "mkdir"
+        mkdir_stub.write_text(
+            f'#!/bin/sh\n'
+            f'for arg in "$@"; do\n'
+            f'    case "$arg" in\n'
+            f'        *ws-ckpt.backup.*)\n'
+            f'            echo "mkdir: cannot create directory: No space left on device" >&2\n'
+            f'            exit 28\n'
+            f'            ;;\n'
+            f'    esac\n'
+            f'done\n'
+            f'exec "{real_mkdir}" "$@"\n',
+            encoding="utf-8",
+        )
+        mkdir_stub.chmod(0o755)
+
+        # 1. Newly created empty plugins-backups is removed on slot failure.
+        proc = self.run_install(prepend_bin=stub_bin)
+        self.assertEqual(proc.returncode, 28, proc.stdout + proc.stderr)
+        self.assertFalse(self.backup_root.exists())
+        self.assertTrue(self.plugin_dst.is_dir())
+        self.assertEqual(
+            (self.plugin_dst / "local-settings.json").read_text(encoding="utf-8"),
+            '{"enospc": true}\n',
+        )
+
+        # 2. Pre-existing plugins-backups directory is preserved on slot failure.
+        self.backup_root.mkdir(parents=True)
+        proc2 = self.run_install(prepend_bin=stub_bin)
+        self.assertEqual(proc2.returncode, 28, proc2.stdout + proc2.stderr)
+        self.assertTrue(self.backup_root.is_dir())
+        self.assertTrue(self.plugin_dst.is_dir())
+
+    def test_install_backs_up_existing_symlink_to_different_target_and_rolls_back(self):
+        custom_plugin = self.root / "custom-plugin"
+        custom_plugin.mkdir()
+        (custom_plugin / "marker.txt").write_text("custom target\n", encoding="utf-8")
+        self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
+        self.plugin_dst.symlink_to(custom_plugin, target_is_directory=True)
+
+        # Dry-run previews moving the existing symlink without mutating.
+        dry = self.run_install(dry_run=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn(f"DRY-RUN: mv {self.plugin_dst} ", dry.stdout)
+        self.assertEqual(Path(os.readlink(self.plugin_dst)), custom_plugin)
+        self.assertFalse(self.backup_root.exists())
+
+        # Rollback on ln failure restores the original symlink target intact.
+        fail_bin = self.root / "fail-ln-symlink-bin"
+        fail_bin.mkdir()
+        ln_stub = fail_bin / "ln"
+        ln_stub.write_text("#!/bin/sh\nexit 73\n", encoding="utf-8")
+        ln_stub.chmod(0o755)
+        failed = self.run_install(prepend_bin=fail_bin)
+        self.assertEqual(failed.returncode, 73, failed.stdout + failed.stderr)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(Path(os.readlink(self.plugin_dst)), custom_plugin)
+        self.assertFalse(self.backup_root.exists())
+
+        # Successful install preserves the old symlink itself in backup without moving its target.
+        proc = self.run_install()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+        backup_path = Path(
+            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        self.assertTrue(backup_path.is_symlink())
+        self.assertEqual(Path(os.readlink(backup_path)), custom_plugin)
+        self.assertEqual((custom_plugin / "marker.txt").read_text(encoding="utf-8"), "custom target\n")
+
+    def test_install_reuses_existing_symlink_pointing_to_same_source_without_backup(self):
+        first = self.run_install()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+
+        dry = self.run_install(dry_run=True)
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertNotIn("DRY-RUN: mv ", dry.stdout)
+        self.assertNotIn("DRY-RUN: ln ", dry.stdout)
+        self.assertFalse(self.backup_root.exists())
+
+        second = self.run_install()
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("already in place", second.stdout)
+        self.assertTrue(self.plugin_dst.is_symlink())
+        self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+        self.assertFalse(self.backup_root.exists())
+
+    def test_install_resolves_relative_plugin_source_to_absolute_symlink(self):
+        # 1. Relative ANOLISA_TARGET_DIR
+        with self.subTest(source="ANOLISA_TARGET_DIR"):
+            proc = self.run_install(
+                cwd=self.root,
+                extra_env={"ANOLISA_TARGET_DIR": "payload", "ANOLISA_PROJECT_ROOT": ""},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(self.plugin_dst.is_symlink())
+            self.assertTrue(Path(os.readlink(self.plugin_dst)).is_absolute())
+            self.assertTrue((self.plugin_dst / "plugin.yaml").is_file())
+            self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
+            detect = self.run_detect()
+            self.assertEqual(detect.returncode, 0, detect.stdout + detect.stderr)
+
+        # 2. Relative ANOLISA_PROJECT_ROOT
+        with self.subTest(source="ANOLISA_PROJECT_ROOT"):
+            self.plugin_dst.unlink()
+            project_root = self.root / "project"
+            project_plugin = project_root / "src/ws-ckpt/src/plugins/hermes"
+            project_plugin.mkdir(parents=True)
+            (project_plugin / "plugin.yaml").write_text("name: ws-ckpt\n", encoding="utf-8")
+            (project_plugin / "__init__.py").write_text("# project plugin\n", encoding="utf-8")
+
+            proc = self.run_install(
+                cwd=self.root,
+                extra_env={"ANOLISA_TARGET_DIR": "", "ANOLISA_PROJECT_ROOT": "project"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(self.plugin_dst.is_symlink())
+            self.assertTrue(Path(os.readlink(self.plugin_dst)).is_absolute())
+            self.assertTrue((self.plugin_dst / "plugin.yaml").is_file())
+            self.assertEqual(self.plugin_dst.resolve(), project_plugin.resolve())
+            detect = self.run_detect(
+                extra_env={"ANOLISA_TARGET_DIR": "", "ANOLISA_PROJECT_ROOT": str(project_root)}
+            )
+            self.assertEqual(detect.returncode, 0, detect.stdout + detect.stderr)
+
     def test_install_dry_run_reports_backup_plan_without_mutating(self):
         self.plugin_dst.mkdir(parents=True)
         settings_file = self.plugin_dst / "local-settings.json"
@@ -363,14 +533,19 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertFalse(next_slot.exists())
 
     def test_install_replaces_existing_dangling_symlink(self):
+        broken_target = self.root / "removed-target"
         self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
-        self.plugin_dst.symlink_to(self.root / "removed-target")
+        self.plugin_dst.symlink_to(broken_target)
 
         proc = self.run_install()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.plugin_dst.is_symlink())
         self.assertEqual(self.plugin_dst.resolve(), self.plugin_src.resolve())
-        self.assertFalse(self.backup_root.exists())
+        backup_path = Path(
+            self._extract_prefixed_line(proc.stdout, "Preserved existing ws-ckpt path at: ")
+        )
+        self.assertTrue(backup_path.is_symlink())
+        self.assertEqual(Path(os.readlink(backup_path)), broken_target)
 
     def test_install_preserves_source_when_dst_is_same_physical_directory(self):
         self.plugin_dst.mkdir(parents=True)
@@ -488,17 +663,113 @@ class TestHermesInstallAndDetect(unittest.TestCase):
         self.assertIn("installed", proc.stdout)
         self.assertIn("hermes: ready", proc.stdout)
 
-    def test_detect_allows_skill_fallback_while_reporting_broken_plugin_symlink(self):
-        self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
-        self.plugin_dst.symlink_to(self.root / "deleted-plugin-target")
+    def test_detect_and_install_reject_directory_as_hermes_cli(self):
+        hermes_dir = self.root / "hermes-is-a-directory"
+        hermes_dir.mkdir()
+        hermes_dir.chmod(0o755)
+
+        # 1. Explicit HERMES_BIN pointing to an executable directory
+        detect_env = self.run_detect(extra_env={"HERMES_BIN": str(hermes_dir)})
+        self.assertEqual(detect_env.returncode, 2, detect_env.stdout + detect_env.stderr)
+        self.assertIn("hermes CLI", detect_env.stdout)
+        self.assertIn("missing", detect_env.stdout)
+        self.assertNotIn(f"present ({hermes_dir})", detect_env.stdout)
+
+        install_dry = self.run_install(dry_run=True, extra_env={"HERMES_BIN": str(hermes_dir)})
+        self.assertEqual(install_dry.returncode, 0, install_dry.stderr)
+        self.assertIn("hermes CLI not found", install_dry.stdout)
+        self.assertNotIn("plugins enable ws-ckpt", install_dry.stdout)
+
+        install_live = self.run_install(extra_env={"HERMES_BIN": str(hermes_dir)})
+        self.assertEqual(install_live.returncode, 0, install_live.stderr)
+        self.assertIn("hermes CLI not found", install_live.stdout)
+
+        # 2. Executable directory named `hermes` on PATH with HERMES_BIN unset
+        fake_path_bin = self.root / "dir-on-path-bin"
+        (fake_path_bin / "hermes").mkdir(parents=True)
+        (fake_path_bin / "hermes").chmod(0o755)
+        detect_path = self.run_detect(include_hermes_bin=False, prepend_bin=fake_path_bin)
+        self.assertEqual(detect_path.returncode, 2, detect_path.stdout + detect_path.stderr)
+        self.assertIn("missing", detect_path.stdout)
+
+        install_path = self.run_install(prepend_bin=fake_path_bin)
+        self.assertEqual(install_path.returncode, 0, install_path.stderr)
+        self.assertIn("hermes CLI not found", install_path.stdout)
+
+    def test_detect_requires_plugin_despite_skill_fallback_when_plugin_resource_present(self):
         self.skill_dst.mkdir(parents=True)
         (self.skill_dst / "SKILL.md").write_text("# skill\n", encoding="utf-8")
 
-        proc = self.run_detect()
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertIn("broken symlink", proc.stdout)
-        self.assertIn("skill fallback", proc.stdout)
-        self.assertIn("hermes: ready", proc.stdout)
+        # 1. Plugin missing while plugin resource is available -> not installed (exit 1)
+        with self.subTest(plugin_state="missing"):
+            proc = self.run_detect()
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("missing", proc.stdout)
+            self.assertIn("skill fallback", proc.stdout)
+            self.assertNotIn("hermes: ready", proc.stdout)
+
+        # 2. Broken plugin symlink while plugin resource is available -> not installed (exit 1)
+        with self.subTest(plugin_state="broken_symlink"):
+            self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
+            self.plugin_dst.symlink_to(self.root / "deleted-plugin-target")
+            proc = self.run_detect()
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("broken symlink", proc.stdout)
+            self.assertIn("skill fallback", proc.stdout)
+            self.assertNotIn("hermes: ready", proc.stdout)
+
+        # 3. Incomplete plugin directory while plugin resource is available -> not installed (exit 1)
+        with self.subTest(plugin_state="incomplete"):
+            self.plugin_dst.unlink()
+            self.plugin_dst.mkdir(parents=True)
+            proc = self.run_detect()
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("incomplete", proc.stdout)
+            self.assertNotIn("hermes: ready", proc.stdout)
+
+        # Re-running install repairs the plugin so detect reports ready.
+        repaired = self.run_install()
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        after = self.run_detect()
+        self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
+        self.assertIn("hermes: ready", after.stdout)
+
+    def test_detect_allows_skill_fallback_when_only_skill_resource_is_available(self):
+        system_plugin_paths = (
+            Path("/usr/share/anolisa/plugins/ws-ckpt/hermes"),
+            Path("/usr/local/share/anolisa/plugins/ws-ckpt/hermes"),
+            Path("/usr/local/libexec/ws-ckpt/plugins/hermes"),
+            Path("/usr/libexec/ws-ckpt/plugins/hermes"),
+        )
+        if any(
+            (p / "plugin.yaml").is_file() and (p / "__init__.py").is_file()
+            for p in system_plugin_paths
+        ):
+            self.skipTest("host has system-installed Hermes plugin resources")
+
+        skill_only_payload = self.root / "skill-only-payload"
+        skill_src = skill_only_payload / "share/anolisa/skills/ws-ckpt"
+        skill_src.mkdir(parents=True)
+        (skill_src / "SKILL.md").write_text("# skill resource\n", encoding="utf-8")
+
+        self.skill_dst.mkdir(parents=True)
+        (self.skill_dst / "SKILL.md").write_text("# installed skill\n", encoding="utf-8")
+
+        extra = {"ANOLISA_TARGET_DIR": str(skill_only_payload), "ANOLISA_PROJECT_ROOT": ""}
+        with self.subTest(plugin_state="missing"):
+            proc = self.run_detect(extra_env=extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("skill fallback", proc.stdout)
+            self.assertIn("hermes: ready", proc.stdout)
+
+        with self.subTest(plugin_state="broken_symlink"):
+            self.plugin_dst.parent.mkdir(parents=True, exist_ok=True)
+            self.plugin_dst.symlink_to(self.root / "deleted-plugin-target")
+            proc = self.run_detect(extra_env=extra)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("broken symlink", proc.stdout)
+            self.assertIn("skill fallback", proc.stdout)
+            self.assertIn("hermes: ready", proc.stdout)
 
     def test_install_recovers_stale_directory_so_detect_passes(self):
         self.plugin_dst.mkdir(parents=True)
