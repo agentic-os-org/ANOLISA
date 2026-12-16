@@ -17,6 +17,51 @@ fn kernel_tests_enabled() -> bool {
 }
 
 #[test]
+fn inline_cedar_and_envelopes_match_policy_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("permit.cedar");
+    let cedar = format!("permit(principal, {READ}, resource);");
+    let check = |input: &Path| {
+        let output = launch(input)
+            .args(["--check", "--", "/bin/true"])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.success(), report["decision"] == "allow");
+        report
+    };
+    for input in [
+        cedar.clone(),
+        format!("  // policy\n@id(\"read\")\n{cedar}"),
+        format!("forbid (principal, {READ}, resource);"),
+        serde_json::json!({
+            "language": "cedar",
+            "content": {
+                "schema": asc_policy_cedar::schema::embedded_reference(),
+                "text": cedar
+            }
+        })
+        .to_string(),
+    ] {
+        fs::write(&path, &input).unwrap();
+        let report = check(&path);
+        assert_ne!(report["error"]["stage"], "policy", "{report}");
+        if kernel_tests_enabled() {
+            assert_eq!(report["installation"], "installed", "{report}");
+        }
+        assert_eq!(check(Path::new(&input)), report);
+    }
+    assert_eq!(
+        check(Path::new("permit(broken);"))["error"]["stage"],
+        "policy"
+    );
+    assert_eq!(
+        check(&tmp.path().join("missing.cedar"))["error"]["stage"],
+        "policy"
+    );
+}
+
+#[test]
 fn strict_check_reports_read_conflict_and_candidate_rules() {
     let fixture = Fixture::new();
     let policy = fixture.root.join("mixed.cedar");

@@ -82,6 +82,17 @@ agent-sec-cli landlock --check --policy policy.cedar -- /bin/true
 agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
 ```
 
+`--policy` also accepts inline Cedar text or a Cedar source envelope as one
+argument. For example, to check a policy that allows reads across the filesystem,
+run the following command.
+
+```bash
+agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Action::"file.read", resource);' -- /bin/true
+```
+
+Use a file for large policies or to keep policy text out of process arguments.
+Prefix a filename that looks like inline policy text with `./`.
+
 `--check` rehearses projection and kernel installation without executing the
 target. Its JSON lists the proposed path grants in `projected` and the
 projection outcomes in `diagnostics`. Exit status `0` confirms successful

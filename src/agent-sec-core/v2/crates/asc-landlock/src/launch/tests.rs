@@ -4,6 +4,29 @@ use crate::{KernelLimitation, Mode, Operation, Report};
 use landlock::AccessFs;
 
 #[test]
+fn inline_input_preserves_comments_and_enforces_the_size_limit() {
+    use std::path::Path;
+
+    let policy = "// comment\npermit (principal, action, resource);";
+    assert_eq!(super::read_policy(Path::new(policy)).unwrap(), policy);
+    for path in [
+        "//etc/policy",
+        "./permit(x)",
+        "forbidden.cedar",
+        "@policies",
+    ] {
+        assert!(!super::inline_policy(path));
+    }
+    let oversized = format!("{{{}}}", " ".repeat(4 * 1024 * 1024));
+    assert!(
+        super::read_policy(Path::new(&oversized))
+            .unwrap_err()
+            .to_string()
+            .contains("4 MiB")
+    );
+}
+
+#[test]
 fn best_effort_accepts_older_abis_and_strict_requires_truncate_support() {
     let strict = Report::new(Operation::Check, Mode::Strict);
     let best_effort = Report::new(Operation::Check, Mode::BestEffort);
