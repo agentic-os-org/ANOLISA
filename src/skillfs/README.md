@@ -305,7 +305,8 @@ heuristic command normalizations, for example:
   arguments, including line continuations and command substitutions, stay unchanged.
   Descriptor redirections do not end the argument scan. Inline code spans in lists
   or prose are independent; trailing parenthetical notes do not prevent rewriting.
-- `python -m venv` -> `uv venv`
+- `python -m venv .venv` -> `uv venv .venv`. Commands that create multiple
+  environments, such as `python3 -m venv build test`, keep Python.
 - `npm install` -> `pnpm install` / `yarn install`
 
 ## Read-Time Transform Pipeline

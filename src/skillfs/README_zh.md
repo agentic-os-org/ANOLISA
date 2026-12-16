@@ -278,7 +278,8 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
   独立调用使用保守的命令位置启发式判断；未结束的
   参数（包括续行和命令替换）保持原样。文件描述符重定向不会终止参数检查。
   列表或散文中的行内代码片段单独处理；命令后的括号说明不会阻止改写。
-- `python -m venv` -> `uv venv`
+- `python -m venv .venv` -> `uv venv .venv`。一次创建多个环境的命令保留 Python，
+  例如 `python3 -m venv build test`。
 - `npm install` -> `pnpm install` / `yarn install`
 
 ## 读时转换流水线
