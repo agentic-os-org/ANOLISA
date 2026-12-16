@@ -154,6 +154,26 @@ describe("handlers — validation", () => {
     pluginState.rollbackWorkspacesBySession.clear();
   });
 
+  it.each(["", " \t ", " \u0085 "])("rejects a blank explicit workspace %j before dispatch", async (workspace) => {
+    mockManager.createCheckpoint.mockResolvedValue({ success: true, message: "created" });
+    mockManager.rollback.mockResolvedValue({ success: true, message: "restored" });
+    promisifiedMock.mockResolvedValue({ stdout: "", stderr: "" });
+
+    const results = [
+      await handleCheckpoint(JSON.stringify({ id: "s1", workspace })),
+      await handleRollback(undefined, workspace, 1),
+      await handleRollback("s1", workspace, undefined, true),
+      await handleDelete("s1", workspace),
+    ];
+    for (const result of results) {
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain("workspace");
+    }
+    expect(mockManager.createCheckpoint).not.toHaveBeenCalled();
+    expect(mockManager.rollback).not.toHaveBeenCalled();
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
   it("handleCheckpoint requires id", async () => {
     const r = await handleCheckpoint(JSON.stringify({}));
     expect(r.isError).toBe(true);

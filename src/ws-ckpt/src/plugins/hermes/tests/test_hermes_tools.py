@@ -499,6 +499,26 @@ class TestHandlers:
 
 
 class TestResolveWorkspace:
+    @pytest.mark.parametrize("workspace", ["", " \t "])
+    @pytest.mark.parametrize(
+        "handler, args",
+        [
+            (handle_ws_ckpt_checkpoint, {"id": "s1"}),
+            (handle_ws_ckpt_rollback, {"num_ancestors": 1}),
+            (handle_ws_ckpt_rollback, {"target": "s1", "preview": True}),
+            (handle_ws_ckpt_delete, {"snapshot": "s1"}),
+        ],
+    )
+    def test_blank_explicit_workspace(self, handler, args, workspace):
+        with patch("hermes.tools.get_manager") as manager, patch(
+            "hermes.tools._run_ws_ckpt_cmd", return_value=(True, "ok")
+        ) as run:
+            manager.return_value.config.workspace = "/ws"
+            result = json.loads(handler({**args, "workspace": workspace}))
+        assert result["success"] is False
+        assert "workspace" in result["error"]
+        run.assert_not_called()
+
     @patch("hermes.tools.get_manager")
     def test_explicit_workspace(self, mock_mgr):
         mock_mgr.return_value.config.workspace = "/ws"

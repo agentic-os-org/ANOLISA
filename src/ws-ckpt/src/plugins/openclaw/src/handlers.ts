@@ -30,6 +30,14 @@ export function textToolResult(
   };
 }
 
+// Only an omitted selector may use the default, especially for rollback and delete.
+function explicitWorkspaceError(workspace: unknown) {
+  // JS trim() alone misses U+0085, which the CLI treats as whitespace.
+  if (workspace !== undefined && (typeof workspace !== "string" || /^[\s\u0085]*$/u.test(workspace))) {
+    return { text: "'workspace' must be a non-blank string", isError: true };
+  }
+}
+
 async function workspaceCwdError(selector: string): Promise<string | undefined> {
   try {
     const workspace = await new CommandExecutor().resolveWorkspacePath(selector);
@@ -60,6 +68,8 @@ export async function handleCheckpoint(
   if (!id) {
     return { text: "Missing required parameter: id", isError: true };
   }
+  const selectorError = explicitWorkspaceError(args.workspace);
+  if (selectorError) return selectorError;
   const message = args.message?.trim() || "manual checkpoint";
   const explicitWs = (args.workspace as string | undefined)?.trim();
 
@@ -135,6 +145,8 @@ export async function handleRollback(
     return { text: "'numAncestors' must be an integer >= 1", isError: true };
   }
 
+  const selectorError = explicitWorkspaceError(workspace);
+  if (selectorError) return selectorError;
   const explicitWs = workspace?.trim();
   const resolvedWs = explicitWs || pluginState.resolvedConfig?.workspace;
   if (!resolvedWs) {
@@ -276,11 +288,13 @@ export async function handleDelete(
       isError: true,
     };
   }
-  const ws = workspace || pluginState.resolvedConfig?.workspace;
+  const selectorError = explicitWorkspaceError(workspace);
+  if (selectorError) return selectorError;
+  const ws = workspace ?? pluginState.resolvedConfig?.workspace;
   if (!ws) {
     return { text: "No workspace path available", isError: true };
   }
-  if (!workspace) {
+  if (workspace === undefined) {
     const workspaceError = defaultWorkspaceError();
     if (workspaceError) return { text: workspaceError, isError: true };
   }

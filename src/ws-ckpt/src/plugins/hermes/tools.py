@@ -725,11 +725,13 @@ def _persist_plugin_yaml(**fields: Any) -> str:
 
 
 def _resolve_workspace(args: Dict[str, Any]) -> Tuple[str, Optional[str]]:
-    """Resolve workspace from args (explicit override) or config (fallback)."""
-    explicit = (args.get("workspace") or "").strip()
-    if explicit:
-        return explicit, None
-    return _require_workspace()
+    """Use the configured workspace only when the caller omitted the selector."""
+    if "workspace" not in args:
+        return _require_workspace()
+    explicit = args["workspace"]
+    if not isinstance(explicit, str) or not explicit.strip():
+        return "", _err("'workspace' must be a non-blank string")
+    return explicit.strip(), None
 
 
 def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
