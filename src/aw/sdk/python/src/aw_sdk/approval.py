@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import json
+import re
 from copy import deepcopy
 from decimal import Decimal
 from threading import Event
@@ -94,7 +95,9 @@ def resolve_acp_permission_response(
     request_id: str, offered_options: list[dict], response: Any
 ) -> dict:
     if (
-        len(offered_options) != 2
+        not isinstance(request_id, str)
+        or not re.fullmatch(r"[!-~]{1,128}", request_id)
+        or len(offered_options) != 2
         or not isinstance(response, dict)
         or set(response) - {"outcome", "_meta"}
     ):

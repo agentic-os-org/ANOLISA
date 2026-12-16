@@ -106,7 +106,12 @@ export function resolveAcpPermissionResponse(
   offeredOptions,
   response,
 ) {
-  if (offeredOptions.length !== 2) throw invalid();
+  if (
+    typeof requestId !== "string" ||
+    !/^[!-~]{1,128}$/.test(requestId) ||
+    offeredOptions.length !== 2
+  )
+    throw invalid();
   const options = SingleUseAcpOptions.fromNative(offeredOptions);
   const body = response?.outcome;
   if (
