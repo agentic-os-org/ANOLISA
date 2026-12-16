@@ -91,12 +91,14 @@ Core 策略。Hook 只把宿主对象映射为 v2 字段；它可以跳过明显
 
 原生 Shell 包装中的主要 `stdout` 或 `stderr` 字段从 200 字符起进入文本路由，让短日志
 与纯文本使用相同的领域压缩器；Qoder 原生 Bash 只选择字符串 `stdout`，包括较短或为空的值。
-`stdout` 与 `stderr` 都缺失或均无可用文本时，不替换原始结果。千问办公会在 Shell
+`stdout` 与 `stderr` 都缺失或均无可用文本时，不替换原始结果。Claude Code 的 Bash 在
+`stderr` 为空时直接选择字符串 `stdout`，不限长度，因为宿主已把成功命令的两个流合并。千问办公会在 Shell
 调用中透传 `exit_code`，在不存在未识别元数据、中断或图片且具备净收益时，
 按需组合本地 `[stderr]`、`[stdout]` 与 `[exit code: N]` 并以文本字符串替换；其余异常、拒绝或未识别
 Shell 包装保持透传，并为非 Shell 的结构化 MCP 结果保留对象和数组类型。
 OpenCode 保留字符串输出契约，并把整型 `metadata.exit` 作为 `exit_code` 透传给 Core。Cosh-NG 解包 `llmContent` 内的 Shell JSON 后，会把更新后的包装
-序列化为其要求的字符串替换值。
+序列化为其要求的字符串替换值；带宿主框架的 Shell 文本不限长度地按框架拆分，只把主流交给 Core，
+捕获不完整时的状态行、`[stderr]` 段、退出状态行和宿主的输出截断提示都在替换值周围原样恢复。
 
 Common BeforeModel Hook 同样没有 Marker 授权恢复路径。当前 Schema 变换均为有损，因此 Core
 原样返回 Tools，OpenCode V1 的逐工具定义路径也如此。直接 `compress-schema` 命令仍可使用。
@@ -271,7 +273,9 @@ PreTool RTK 改写（`tools/pre-execute`）默认关闭（`rtkEnabled: false`）
 保持不变。再次提交完全相同的建议命令会获准执行，结果保留 RTK 归属以避免重复压缩。
 
 Plugin 在 DSH 的 `tools/post-execute` Waterfall 上运行，把包含一个文本块、可替换的
-根调用结果——以及非 `isError`、无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 一起发送给 `tokenless compress`。内容检测、JSON / Build Log / 诊断错误日志压缩、
+根调用结果——以及非 `isError`、无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 一起发送给 `tokenless compress`。
+成功的前台 Shell 结果若在结构化 `result.value` 中同时带有非空且未截断的 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架开头，则只提交 `stdout` 流；替换值重新接回 `stderr` 段及其后的宿主内容（如 `[exit code: N]`），并且只在整体变短时采用。其余结果仍提交渲染文本。
+内容检测、JSON / Build Log / 诊断错误日志压缩、
 TOON 选择、大小门禁、基于工具来源的阈值和最终接受均由 Core 负责（环境错误归因已下线）。不受支持的内容域与文件内容结果会
 透传。当裸
 `tokenless` 能从 DSH Shell 的 `PATH` 解析到 Core 调用选中的同一个可执行文件时，Marker

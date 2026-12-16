@@ -98,13 +98,18 @@ Native shell envelopes expose their dominant `stdout` or `stderr` text from 200 
 onward, so short logs reach the same domain compressors as plain text. Qoder's native Bash
 selects only string `stdout`, including short or empty values. If `stdout` is missing or is
 not a string, the original result is not replaced. `stderr` and other fields stay unchanged.
-Qoder's native Bash stdout and Claude Code keep object replacements. QwenWork forwards
-`exit_code` on shell results, composes any local `[stderr]`, `[stdout]`, and `[exit code: N]`
-into a single text string only when net benefit holds and no unrecognized metadata, interruption,
-or image is present, passes through non-replaceable envelopes untouched, and keeps object and array types for structured non-shell MCP results. Cosh-NG
-unwraps shell JSON carried in `llmContent` and serializes the updated envelope into its required
-string replacement; OpenCode keeps its string output contract and forwards integer `metadata.exit`
-as `exit_code`.
+Claude Code's Bash selects string `stdout` at any length when `stderr` is empty, because the
+host has already merged both streams for a successful command. Qoder's native Bash stdout and
+Claude Code keep object replacements. QwenWork forwards `exit_code` on shell results, composes
+any local `[stderr]`, `[stdout]`, and `[exit code: N]` into a single text string only when net
+benefit holds and no unrecognized metadata, interruption, or image is present, passes through
+non-replaceable envelopes untouched, and keeps object and array types for structured non-shell
+MCP results. Cosh-NG unwraps shell JSON carried in `llmContent` and serializes the updated
+envelope into its required string replacement; shell text that carries host framing is split
+around it at any length, so only the primary stream goes to Core and the framing — status
+lines for an incomplete capture, the `[stderr]` section, exit-status lines, and the host's
+output-truncation notice — is restored verbatim around the replacement. OpenCode keeps its
+string output contract and forwards integer `metadata.exit` as `exit_code`.
 
 The Common BeforeModel hook likewise has no marker-authorized recovery path. Current schema
 transformations are lossy, so Core passes the tools through unchanged, including OpenCode's V1
@@ -319,7 +324,12 @@ repeated compression.
 
 The plugin runs on DSH's `tools/post-execute` waterfall and sends replaceable
 root results containing one text block — as well as replaceable non-`isError`, non-signaled,
-non-timed-out structured command failures — to `tokenless compress`, forwarding `exit_code`. Core owns
+non-timed-out structured command failures — to `tokenless compress`, forwarding `exit_code`. A
+successful foreground shell result whose structured `result.value` holds non-empty, untruncated
+`stdout` beside non-empty `stderr` sends only the stdout stream when the rendered text starts with
+the host's frame for those streams; the replacement re-attaches the stderr section and whatever the
+host rendered after it, such as `[exit code: N]`, and is applied only when the whole text shrinks.
+Every other result sends the rendered text. Core owns
 content detection, JSON, Build Log, and diagnostic error compression, TOON selection, size gates,
 tool-origin thresholds, and final acceptance (`additional_context` attribution is retired). Unsupported content domains and
 file-content results pass through. When bare `tokenless` resolves on DSH's shell `PATH` to the same
