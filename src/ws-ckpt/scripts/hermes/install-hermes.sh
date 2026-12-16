@@ -35,8 +35,13 @@ reserve_backup_slot() {
         fi
         if [ ! -e "$candidate" ] && [ ! -L "$candidate" ]; then
             # Surface the real OS error (e.g. permission denied or ENOSPC).
-            mkdir "$candidate"
-            return 1
+            local rc=0
+            mkdir "$candidate" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+            return "$rc"
         fi
         candidate="${base}.${suffix}"
         suffix=$((suffix + 1))
@@ -49,20 +54,20 @@ fi
 
 # 1. Try plugin install (preferred)
 if PLUGIN_SRC=$(find_plugin_src hermes); then
+    PLUGIN_SRC="$(cd "$PLUGIN_SRC" && pwd -P)"
     backup_existing_dst=0
     same_plugin_dir=0
-    if [ -d "$PLUGIN_DST" ] && [ ! -L "$PLUGIN_DST" ]; then
-        src_real="$(cd "$PLUGIN_SRC" && pwd -P)"
+    if [ -d "$PLUGIN_DST" ]; then
         dst_real="$(cd "$PLUGIN_DST" && pwd -P)"
-        if [ "$src_real" = "$dst_real" ]; then
+        if [ "$PLUGIN_SRC" = "$dst_real" ]; then
             same_plugin_dir=1
-        elif [[ "$src_real" == "${dst_real%/}"/* ]]; then
+        elif [ ! -L "$PLUGIN_DST" ] && [[ "$PLUGIN_SRC" == "${dst_real%/}"/* ]]; then
             echo "ERROR: plugin source '$PLUGIN_SRC' is inside destination directory '$PLUGIN_DST'; refusing to replace destination." >&2
             exit 1
         else
             backup_existing_dst=1
         fi
-    elif [ -e "$PLUGIN_DST" ] && [ ! -L "$PLUGIN_DST" ]; then
+    elif [ -e "$PLUGIN_DST" ] || [ -L "$PLUGIN_DST" ]; then
         backup_existing_dst=1
     fi
 
@@ -84,7 +89,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
         if [ -n "$backup_dst" ]; then
             echo "DRY-RUN: preserve existing ws-ckpt path at $backup_dst (automatic rollback on link failure)"
         fi
-        if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+        if [ -n "$HERMES_BIN" ] && [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
             echo "DRY-RUN: HERMES_HOME=${HERMES_HOME%/} timeout --kill-after=5s 30s $HERMES_BIN plugins enable ws-ckpt"
         else
             echo "DRY-RUN: hermes CLI not found; plugin would need manual enable"
@@ -101,8 +106,16 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
         fi
         mkdir -p "$PLUGIN_BACKUP_ROOT"
         backup_stamp="$(date +%Y%m%d-%H%M%S)"
-        backup_slot="$(reserve_backup_slot "${PLUGIN_BACKUP_ROOT}/ws-ckpt.backup.${backup_stamp}")"
+        slot_rc=0
+        backup_slot="$(reserve_backup_slot "${PLUGIN_BACKUP_ROOT}/ws-ckpt.backup.${backup_stamp}")" || slot_rc=$?
+        if [ "$slot_rc" -ne 0 ]; then
+            if [ "$backup_root_existed" = "0" ]; then
+                rmdir "$PLUGIN_BACKUP_ROOT" 2>/dev/null || true
+            fi
+            exit "$slot_rc"
+        fi
         backup_dst="${backup_slot}/ws-ckpt"
+        echo "Backing up existing ws-ckpt path to: $backup_dst"
         mv_rc=0
         mv "$PLUGIN_DST" "$backup_dst" || mv_rc=$?
         if [ "$mv_rc" -ne 0 ]; then
@@ -136,7 +149,7 @@ if PLUGIN_SRC=$(find_plugin_src hermes); then
             exit "$ln_rc"
         fi
     fi
-    if [ -n "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
+    if [ -n "$HERMES_BIN" ] && [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ]; then
         # Gateway reload can stall; bound even a CLI that ignores SIGTERM.
         HERMES_HOME="${HERMES_HOME%/}" timeout --kill-after=5s 30s "$HERMES_BIN" plugins enable ws-ckpt || {
             echo "Warning: hermes plugins enable failed or timed out; enable ws-ckpt manually." >&2
