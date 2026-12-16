@@ -1540,6 +1540,17 @@ def test_capture_maximum_one_never_divides_by_zero() -> None:
     assert capture.thin(rows, 1, 0) == rows[:1]
 
 
+def test_capture_thin_keeps_nul_distinct_tool_result_pairs() -> None:
+    capture = load_analysis("extract_tool_results")
+    prefix = "path/" * 50
+    pairs = [(prefix, "a\0b"), (prefix + "\0a", "b"), (prefix, "a\0b")]
+    rows = [
+        {"original": original, "compressed": compressed, "call_id": index}
+        for index, (original, compressed) in enumerate(pairs)
+    ]
+    assert [row["call_id"] for row in capture.thin(rows, 400, 200)] == [0, 1]
+
+
 @pytest.mark.parametrize("dry", ["0", "1"])
 def test_dry_run_never_creates_an_experiment_success_verdict(dry: str) -> None:
     source = (SCRIPTS / "remote_run.sh").read_text()
