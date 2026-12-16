@@ -17,7 +17,7 @@ pub mod selection;
 mod validation;
 
 pub use rewrite::{render_credential_grants, rewrite_token_files};
-pub use validation::check_source_budget;
+pub use validation::{check_source_budget, is_displayable_annotation};
 
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::ValidationWarning;

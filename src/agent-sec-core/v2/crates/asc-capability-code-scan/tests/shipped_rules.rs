@@ -312,7 +312,10 @@ const RECURSIVE_DELETE_CASES: &[(&str, bool)] = &[
     ("rm -f --recursive /home/user", true),
     ("rm -i -v -f -r /home/user", true),
     ("rm --interactive --force --recursive /home/user", true),
-    ("rm --interactive=never --force --recursive /home/user", true),
+    (
+        "rm --interactive=never --force --recursive /home/user",
+        true,
+    ),
     ("rm -R /home/user", true),
     ("rm -fR /home/user", true),
     ("rm --recursive /tmp/build", true),
@@ -334,7 +337,10 @@ const RECURSIVE_DELETE_CASES: &[(&str, bool)] = &[
     ("echo rm | xargs -rf", false),
     ("echo rm && echo -rf /path", false),
     ("printf %s 'rm -f -r example-directory'", false),
-    ("printf '%s' \"rm --force --recursive example-directory\"", false),
+    (
+        "printf '%s' \"rm --force --recursive example-directory\"",
+        false,
+    ),
     ("printf '%s\\n' 'ls && rm -rf /tmp'", false),
     ("echo rm -rf /tmp/build", false),
     ("echo 'x && rm -rf /tmp'", false),

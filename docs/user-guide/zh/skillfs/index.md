@@ -286,6 +286,10 @@ SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。更新同�
 请重新挂载以加载新目录。挂载期间，每个已接受的 Skill 占用一个目录句柄。
 如果启动时提示 `Too many open files`，请提高进程的文件描述符上限或减少挂载的插件包。
 
+Skill 目录链接的目标必须位于包内。指向 `skills` 目录本身或其任一上级目录
+（包括包根）的链接会被跳过。其他 Skill 仍可用。挂载前，请从 `project`
+移除被跳过的名称，或修正链接。
+
 重复添加 `[[packages]]` 可挂载多个包。`id` 默认取清单名称，须为唯一的单个路径段。
 各包根、来源和挂载点之间不得重叠。避免硬链接和绑定挂载别名。
 混合挂载时在首个包之前添加 `sources`。仅传统来源提供视图配置和安装收件箱。
@@ -892,7 +896,8 @@ cp src/skillfs/crates/skillfs-core/assets/ubuntu-alinux.yaml \
   只有 substitution 自身的 mode 命中当前输入时才优先，否则命中的 protection 仍会
   保留整个 span。
 - 多对一的正向映射必须显式解决反向歧义：将一条标为 `bidirectional`（规范反向），
-  其余标为 `ubuntu_to_alinux_only`。在反向目标上冲突的 `bidirectional` 会被拒绝。
+  其余标为 `ubuntu_to_alinux_only`。无论 `target_os` 取何值，SkillFS 都会在启动时
+  检查两个方向的有效映射。每个方向上，同一源模式只能有一条有效映射。
 
 启用后，缺失或不可读的外部 `rules_path`、留空的 `rules_path`、YAML 格式错误、缺失或
 非法的 `direction`/`auto_apply` 值、非法的 `match` 值、重复或冲突的模式，或
@@ -990,6 +995,10 @@ control plane 是 opt-in 且需认证的。endpoint 按优先级解析：
 1. CLI `--control-socket <PATH>`
 2. 配置文件 `[control_socket].path`
 3. 默认的每用户 endpoint `/run/user/<uid>/skillfs/control.sock`
+
+请为控制套接字指定专用目录。绑定前，SkillFS 以 `0700` 权限创建缺失的目录。
+如果父目录已存在，SkillFS 会检查属主，并将权限设为 `0700`。卸载后该权限仍然生效。
+如果父目录属于其他用户，或 SkillFS 无法保护该目录，启动会失败。套接字权限为 `0600`。
 
 executable peer 未给显式 path 时使用默认 endpoint；HMAC mode 要求显式 path。仅给
 显式 path 而未配置 peer mode 为配置错误；两者都没有则 control plane 保持关闭。默认

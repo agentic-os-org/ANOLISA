@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
 import { LanguageSource, SourceDenied, currentExecutionContext } from "@anolisa/aw-sdk/sources";
 
 class BrandNewJsAgent {
@@ -46,7 +47,21 @@ async function checkToolSnapshots(session) {
       assert.equal(identity.sessionId, session.sessionId);
       assert.equal(identity.toolName, "readTool");
       assert.ok(identity.callId);
-      yield value.command;
+      const marks = [];
+      const carrier = new SessionCarrier((marker) => {
+        marks.push(marker);
+        return true;
+      });
+      const result = carrier.runToolSync(session.task, identity.sessionId, "first", () => {
+        assert.deepEqual(marks, [{
+          instanceId: session.task.connection.handle.binding.instance_id,
+          sessionId: session.sessionId,
+          sessionEpoch: "first",
+        }]);
+        return value.command;
+      });
+      assert.equal(marks.at(-1), null);
+      yield result;
     }
     const options = { extractInput: (value) => ({ command: value.command }) };
     if (request instanceof Request) {

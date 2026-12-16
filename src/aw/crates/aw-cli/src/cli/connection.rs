@@ -159,13 +159,23 @@ fn lock(path: &Path, deadline: Instant) -> Result<File> {
     Err("AW connection is being changed; retry explicitly".into())
 }
 
-pub(super) fn connect_recorded(config: &Path, deadline: Instant) -> Result<Option<Client>> {
+pub(super) fn connect_recorded(
+    config: &Path,
+    expected: Option<&launch_service::ServicePaths>,
+    deadline: Instant,
+) -> Result<Option<Client>> {
     let Some((configuration, path)) = location(config, false)? else {
         return Ok(None);
     };
     let Some(connection) = read(&path, &configuration)? else {
         return Ok(None);
     };
+    if expected.is_some_and(|paths| {
+        paths.socket != connection.socket
+            || paths.config_revision != connection.identity.config_revision
+    }) {
+        return Err("--binding does not match the recorded AW service".into());
+    }
     let client = Client::connect(&connection.socket, deadline)?;
     if client.identity() != &connection.identity {
         return Err("recorded AW service changed; reconnect explicitly before updating".into());

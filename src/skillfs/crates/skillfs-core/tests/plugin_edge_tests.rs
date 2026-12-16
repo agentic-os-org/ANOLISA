@@ -27,6 +27,32 @@ fn write_skill(root: &Path, name: &str) {
 }
 
 #[test]
+fn a_skill_link_to_an_ancestor_cannot_claim_its_siblings() {
+    for (target, base) in [("..", ""), (".", "skills")] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_manifest(root);
+        write_skill(root, "other");
+        fs::write(
+            root.join(base).join("SKILL.md"),
+            "---\nname: demo\ndescription: Example\n---\n",
+        )
+        .unwrap();
+        symlink(target, root.join("skills/demo")).unwrap();
+
+        let result = load_package(root, None);
+        let package = result.package.unwrap();
+        assert_eq!(package.child_names(Path::new("skills")).unwrap(), ["other"]);
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].severity,
+            DiagnosticSeverity::SkipSkill
+        );
+        assert_eq!(result.diagnostics[0].path, "skills/demo");
+    }
+}
+
+#[test]
 fn traverses_search_only_roots_and_skill_directories_without_listing_them() {
     // SAFETY: geteuid has no preconditions and does not retain anything.
     if unsafe { libc::geteuid() } == 0 {

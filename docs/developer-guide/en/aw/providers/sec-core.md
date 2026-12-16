@@ -60,12 +60,49 @@ session.start:
 Registry contract (`aw-sec-session-registry/v1alpha2`):
 - Keys join root `identity.instance.instance_id` and native session ID with `\u0000` (callback scopes create no extra rows; reads `v1alpha1` and upgrades on next write—drain active sessions before upgrades or rollbacks).
 - Starts return `session_bound` (idempotent on identical metadata; conflicting metadata or re-opening a retired ID returns `session_binding_conflict`); ends return `session_ended`. Stores `session_binding_epoch` (fallback `session_epoch`) as `session_epoch`.
-- With `notify_daemon: true`, calls V2 daemon `session.bind` using `identity.session.binding_generation`, holding new slots as `pending: true, active: false` until confirmed (if a reply is lost after rename, replay the exact event with the same ownership and epoch).
+- With `notify_daemon: true`, the Provider calls V2 daemon `session.bind` with `identity.session.binding_generation`. New slots stay `pending: true, active: false` until confirmation. After a lost reply, check the binding even if the event reports `coverage=checked`. If the event has closed, retry on a fresh Task under the same registration with the original session ID, ownership and epoch. Reusing the closed event returns `native_event_closed`.
 - See [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h) and [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
 
 ### Attribute custom SDK tools
 
-Run trusted application code in the host PID namespace with an acknowledged `availability: required` SDK Task. Emit `session.start` with `session_id` and a fresh `session_epoch` (kept through `session.end`), invoke the carrier inside the tool body after `tool.before`, and keep Task, session, and BPF pin alive until all attributed children finish.
+Use a trusted Linux application and an acknowledged SDK Task with
+`availability: required`. Send `session.start` with a fresh `session_epoch` for
+the `session_id`. Keep that epoch through `session.end`. Call the carrier inside
+the tool body after `tool.before`. Keep the Task, session and map available
+until all attributed children finish.
+
+The SDK writes the process and thread IDs visible to the worker. Use the host
+PID namespace for consumers that compare host IDs. To use a different PID
+namespace, the launcher must supply a separate, zeroed map for each process
+instance. The consumer must select that map by process instance and compare
+IDs in the worker's namespace. A PID alone can recur across workers or restarts.
+
+A trusted launcher can pass a writable BPF array descriptor (`fd`) to a worker
+that cannot open the pin. The launcher must verify the association between the
+map, worker and consumer. The SDK checks the [array layout](../../../../../providers/agent-sec-core/include/tid_session_abi.h)
+through `/proc/self/fdinfo` or a BPF information query if procfs is unavailable.
+For userspace tests only, both descriptor factories also accept a 16384-byte
+regular file with mode `0600` owned by the worker. Keep the file size fixed.
+File tests verify publication and cleanup only. Kernel enforcement requires
+a BPF consumer with the corresponding session policy.
+
+| Map source | Python | Node.js |
+| --- | --- | --- |
+| Launcher descriptor | `TidCarrier.from_fd(fd, resolver)` | `TidCarrier.fromFd(fd, registryPath)` |
+| BPF pin | `TidCarrier.from_bpf_pin(pin, resolver)` | `TidCarrier.fromBpfPin(pin, registryPath)` |
+| Test file | `TidCarrier.from_mmap_file(file, resolver)` | `TidCarrier.fromMmapFile(file, registryPath)` |
+
+Use absolute paths. Set `resolver` to `SessionSlotResolver(registry_path)`.
+Keep the descriptor open during construction. The caller owns the original
+descriptor and can close it when the factory returns or raises an error.
+Node.js opens a path on the first admitted call. Both SDKs reuse the mapping
+until `carrier.close()`, even if the path or descriptor number changes.
+Each tool call still checks the session binding. After a fork, create a new
+carrier with the child's own map. Drain outstanding work before closing.
+An active thread marker prevents close and raises `tid_carrier_busy`.
+A suspended Python coroutine can have no active marker. Wait for all such
+coroutines to finish before closing. Repeated closes are safe.
+After close, a new call raises `tid_carrier_closed`.
 
 **Python** (for `async def` tools, `await carrier.run_tool(...)`; call `carrier.close()` after draining):
 
@@ -78,7 +115,11 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
 
-**Node.js** (compile the optional native addon once; set `NODE_INCLUDE` if `node_api.h` is outside `/usr/include/node`):
+Return the completed result from the tool. Python `run_tool` rejects async iterables with `tid_carrier_unsupported_tool`.
+
+**Node.js**. Compile the optional native addon in the application directory
+after each SDK upgrade. Set `NODE_INCLUDE` if `node_api.h` is outside
+`/usr/include/node`.
 
 ```bash
 sdk="$(npm root)/@anolisa/aw-sdk/dist"

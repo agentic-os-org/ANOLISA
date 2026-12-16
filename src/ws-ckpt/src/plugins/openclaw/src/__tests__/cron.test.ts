@@ -17,9 +17,11 @@ vi.mock("../commands.js", () => ({
 import { accessSync, statSync, mkdirSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
+  LOCK_DIR,
   validateCronExpr,
   parseSchedulesUpdate,
   CrontabManager,
+  type CronSyncDiagnostics,
 } from "../cron.js";
 
 const mockRunCrontab = runCrontab as ReturnType<typeof vi.fn>;
@@ -641,5 +643,213 @@ describe("withLock recovery", () => {
     mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
     await expect(CrontabManager.syncWithRetry("/ws", [])).resolves.toBe(true);
     expect(mockRmdirSync).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses the coordinated per-user lockdir path with 0o700 mode so legacy lock files never block sync", async () => {
+    const uid = typeof process.getuid === "function" ? process.getuid() : "user";
+    expect(LOCK_DIR).toMatch(new RegExp(`ws-ckpt-cron-${uid}\\.lockdir$`));
+    expect(LOCK_DIR).not.toMatch(/ws-ckpt-cron\.lock$/);
+
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+    expect(await CrontabManager.sync("/ws", [])).toBe(true);
+    expect(mockMkdirSync).toHaveBeenCalledWith(LOCK_DIR, { mode: 0o700 });
+    expect(mockRmdirSync).toHaveBeenCalledWith(LOCK_DIR);
+  });
+});
+
+describe("withLock failure diagnostics", () => {
+  it("timeout logs and reports exact lockdir path and rmdir recovery without evicting foreign lock", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+      const diagnostics: CronSyncDiagnostics = {};
+      const pending = CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics });
+      await vi.advanceTimersByTimeAsync(5100);
+
+      expect(await pending).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(mockRmdirSync).not.toHaveBeenCalled();
+
+      expect(diagnostics.lockError).toBeDefined();
+      expect(diagnostics.lockError?.kind).toBe("timeout");
+      expect(diagnostics.lockError?.lockPath).toBe(LOCK_DIR);
+      expect(diagnostics.lockError?.osError).toBeUndefined();
+      expect(diagnostics.lockError?.message).toContain("Timed out acquiring cron lock directory");
+      expect(diagnostics.lockError?.message).toContain(LOCK_DIR);
+      expect(diagnostics.lockError?.message).toContain("Confirm no live holder process is running");
+      expect(diagnostics.lockError?.message).toContain(`\`rmdir ${LOCK_DIR}\``);
+      expect(diagnostics.lockError?.message).not.toContain("crontab -e");
+
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls[0][0]).toContain(LOCK_DIR);
+      expect(warnSpy.mock.calls[0][0]).toContain(`\`rmdir ${LOCK_DIR}\``);
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    { code: "EACCES", message: "permission denied", expectedDetail: "EACCES: permission denied" },
+    { code: "EROFS", message: "read-only file system", expectedDetail: "EROFS: read-only file system" },
+    { code: "EACCES", message: "EACCES", expectedDetail: "EACCES" },
+    { code: "EPERM", message: "", expectedDetail: "EPERM" },
+  ])(
+    "non-contention OS error ($code / $message) fails immediately with lockdir path, error detail, and recovery step",
+    async ({ code, message, expectedDetail }) => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        mockMkdirSync.mockImplementation(() => {
+          throw Object.assign(new Error(message), { code });
+        });
+        mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+
+        const diagnostics: CronSyncDiagnostics = {};
+        expect(await CrontabManager.sync("/ws", ["0 * * * *"], { diagnostics })).toBe(false);
+        expect(mockMkdirSync).toHaveBeenCalledTimes(1);
+        expect(mockRmdirSync).not.toHaveBeenCalled();
+        expect(mockRunCrontab).not.toHaveBeenCalled();
+
+        expect(diagnostics.lockError).toBeDefined();
+        expect(diagnostics.lockError?.kind).toBe("os_error");
+        expect(diagnostics.lockError?.lockPath).toBe(LOCK_DIR);
+        expect(diagnostics.lockError?.osError).toBe(expectedDetail);
+        expect(diagnostics.lockError?.message).toContain(
+          `Failed to create cron lock directory ${LOCK_DIR} (${expectedDetail})`,
+        );
+        expect(diagnostics.lockError?.message).toContain(
+          "confirming no live holder process is running",
+        );
+        expect(diagnostics.lockError?.message).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(diagnostics.lockError?.message).not.toContain("crontab -e");
+
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(warnSpy.mock.calls[0][0]).toContain(LOCK_DIR);
+        expect(warnSpy.mock.calls[0][0]).toContain(expectedDetail);
+        expect(warnSpy.mock.calls[0][0]).toContain(`\`rmdir ${LOCK_DIR}\``);
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
+
+  it("syncWithRetry stops early on lock failures but still retries crontab command failures", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      // Non-contention OS error fails on attempt 1 without retrying 3 times.
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+      });
+      const osDiag: CronSyncDiagnostics = {};
+      expect(await CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: osDiag })).toBe(false);
+      expect(mockMkdirSync).toHaveBeenCalledTimes(1);
+      expect(osDiag.lockError?.kind).toBe("os_error");
+
+      // Timeout fails after one wait window instead of burning 3 x 5s.
+      mockMkdirSync.mockReset();
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+      const timeoutDiag: CronSyncDiagnostics = {};
+      const pendingTimeout = CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: timeoutDiag });
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(await pendingTimeout).toBe(false);
+      expect(timeoutDiag.lockError?.kind).toBe("timeout");
+      // 1 initial attempt + 100 poll retries (5000ms / 50ms) = 101 calls, not 303.
+      expect(mockMkdirSync).toHaveBeenCalledTimes(101);
+
+      // Crontab failure (lock acquired) still retries all 3 times with no lockError or lock warning.
+      warnSpy.mockClear();
+      mockMkdirSync.mockImplementation(() => undefined);
+      mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "crontab failed" });
+      const crontabDiag: CronSyncDiagnostics = {};
+      expect(await CrontabManager.syncWithRetry("/ws", ["0 * * * *"], 3, { diagnostics: crontabDiag })).toBe(false);
+      expect(mockRunCrontab).toHaveBeenCalledTimes(3);
+      expect(crontabDiag.lockError).toBeUndefined();
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("migrate surfaces lock timeout diagnostics instead of crontab -e / manual retry advice", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
+      });
+
+      const pending = CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      // Two operations in migrate (remove old + install new), each fails after one 5s window.
+      await vi.advanceTimersByTimeAsync(10_500);
+      const warnings = await pending;
+
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toContain("Failed to remove cron entries for old workspace /old");
+      expect(warnings[1]).toContain("Failed to install cron entries for /new");
+      for (const warning of warnings) {
+        expect(warning).toContain(LOCK_DIR);
+        expect(warning).toContain("Timed out acquiring cron lock directory");
+        expect(warning).toContain("Confirm no live holder process is running");
+        expect(warning).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(warning).not.toContain("crontab -e");
+        expect(warning).not.toContain("manual retry");
+      }
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+      expect(mockRmdirSync).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("migrate surfaces non-contention OS error diagnostics", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockMkdirSync.mockImplementation(() => {
+        throw Object.assign(new Error("read-only file system"), { code: "EROFS" });
+      });
+
+      const warnings = await CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      expect(warnings).toHaveLength(2);
+      for (const warning of warnings) {
+        expect(warning).toContain(LOCK_DIR);
+        expect(warning).toContain("EROFS: read-only file system");
+        expect(warning).toContain(`\`rmdir ${LOCK_DIR}\``);
+        expect(warning).not.toContain("crontab -e");
+        expect(warning).not.toContain("manual retry");
+      }
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("migrate keeps crontab-command warnings distinct from lock diagnostics", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      mockRunCrontab.mockResolvedValue({ exitCode: 2, stdout: "", stderr: "crontab error" });
+
+      const warnings = await CrontabManager.migrate("/old", "/new", ["0 * * * *"]);
+      expect(warnings).toHaveLength(2);
+      expect(warnings[0]).toContain("crontab -e");
+      expect(warnings[1]).toContain("manual retry");
+      for (const warning of warnings) {
+        expect(warning).not.toContain(LOCK_DIR);
+        expect(warning).not.toContain("rmdir");
+        expect(warning).not.toContain("cron lock directory");
+      }
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

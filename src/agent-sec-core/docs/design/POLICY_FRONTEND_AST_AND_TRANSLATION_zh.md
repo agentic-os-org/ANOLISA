@@ -607,7 +607,8 @@ when {
 若要求完整参数列表相等，还需限制 `context.input.arg_count`。
 旧 `where.file` 可用 `resource.path` 表达，`cwd` 保留在 `context.input`。
 
-前端接受非空静态策略集、主体条件、非空 `@id` 和 permit 上经过校验的 `@advice`。
+前端接受非空静态策略集、主体条件、非空 `@id`、permit 上经过校验的 `@advice`
+以及 forbid 上可选的静态 `@message`。仅 Sandbox PDP 使用该文案解释拒绝原因。
 未知 schema 版本、模板 slot 和不支持的注解会被拒绝。各后端分别检查可执行的规则。
 
 系统操作分别使用 `FileReadContext`、`FileWriteContext`、`FileExecContext`。

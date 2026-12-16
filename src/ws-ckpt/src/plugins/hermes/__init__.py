@@ -93,13 +93,21 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         schedules = manager.config.cron_schedules
         if schedules:
             try:
+                CrontabManager.clear_last_lock_error()
                 if CrontabManager.sync_with_retry(ws, schedules):
                     print(
                         f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)",
                         flush=True,
                     )
                 else:
-                    print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
+                    lock_err = CrontabManager.last_lock_error()
+                    if lock_err is not None:
+                        print(
+                            f"[ws-ckpt] Cron sync failed due to cron lock failure: {lock_err.message}",
+                            flush=True,
+                        )
+                    else:
+                        print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
             except Exception as e:
                 print(f"[ws-ckpt] Cron sync error: {e}", flush=True)
 

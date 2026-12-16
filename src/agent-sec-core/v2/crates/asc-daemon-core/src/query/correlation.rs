@@ -196,7 +196,9 @@ fn values<'a>(value: &'a Value, keys: &[&str]) -> Vec<&'a str> {
 }
 
 fn observation_values(record: &QueryObservation, category: &str) -> Vec<String> {
-    let values = if record.hook == "before_agent_run" {
+    let values = if category == "prompt_scan" {
+        values(&record.metrics, &["prompt", "user_input", "text", "input"])
+    } else if record.hook == "before_agent_run" {
         values(
             &record.metrics,
             &[
@@ -222,6 +224,16 @@ fn observation_values(record: &QueryObservation, category: &str) -> Vec<String> 
 
 fn hash_rank(record: &QueryObservation, event: &SecurityEvent) -> Option<u8> {
     let hash = event.details.get("request")?.get("text_sha256")?.as_str()?;
+    if event.category == "prompt_scan" {
+        // Only older observations need a fallback from potentially redacted text.
+        if let Some(input) = record.metrics["prompt_scan_input_sha256"].as_str() {
+            return (input == hash).then_some(0);
+        }
+        return observation_values(record, "prompt_scan")
+            .iter()
+            .any(|text| format!("{:x}", Sha256::digest(text.trim().as_bytes())) == hash)
+            .then_some(0);
+    }
     observation_values(record, "pii_scan")
         .iter()
         .any(|value| {
@@ -239,7 +251,10 @@ fn field_rank(record: &QueryObservation, event: &SecurityEvent) -> Option<u8> {
     if event.category == "skill_ledger" {
         return None;
     }
-    if event.category == "pii_scan" {
+    if event.category == "pii_scan"
+        || (event.category == "prompt_scan"
+            && event.details.get("request")?.get("text_sha256").is_some())
+    {
         return hash_rank(record, event);
     }
     let request = event.details.get("request")?;
@@ -317,6 +332,66 @@ mod tests {
             })).collect();
             assert_eq!(json!(actual), case["expected"], "{}", case["name"]);
         }
+    }
+
+    #[test]
+    fn zero_run_prompt_and_pii_use_distinct_scan_inputs() {
+        let timestamp = "2026-01-01T00:00:00Z";
+        let mut record = timed_record(timestamp, 0.0);
+        record.hook = "before_agent_run".into();
+        record.run_id = ZERO_RUN_ID.into();
+        let prompt = " \t联系  alice@example.com\r\n";
+        let original = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+        let trimmed = format!("{:x}", Sha256::digest(prompt.trim().as_bytes()));
+        let candidates = [
+            ("wrong-prompt", "prompt_scan", &original, 0.0),
+            ("wrong-pii", "pii_scan", &trimmed, 0.0),
+            ("prompt", "prompt_scan", &trimmed, 0.5),
+            ("pii", "pii_scan", &original, 0.5),
+        ]
+        .map(|(id, category, digest, epoch)| {
+            let mut candidate = timed_candidate(id, timestamp, epoch);
+            candidate.event.category = category.into();
+            candidate
+                .event
+                .details
+                .insert("request".into(), json!({"text_sha256": digest}));
+            candidate
+        });
+        for metrics in [
+            json!({"prompt": prompt, "pii_scan_input_sha256": original}),
+            json!({"prompt": "[REDACTED]", "prompt_scan_input_sha256": trimmed,
+                   "pii_scan_input_sha256": original}),
+        ] {
+            record.metrics = metrics;
+            let control = QueryControl::new(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                || false,
+            );
+            let matches = correlate(&record, &candidates, &control).unwrap();
+            assert_eq!(matches.len(), 2);
+            assert_eq!(matches[0]["event"]["event_id"], "prompt");
+            assert_eq!(matches[0]["match"]["reason"], "field+time");
+            assert_eq!(matches[1]["event"]["event_id"], "pii");
+        }
+    }
+
+    #[test]
+    fn prompt_hash_correlates_without_storing_input() {
+        let mut record = timed_record("2026-01-01T00:00:00Z", 0.0);
+        record.hook = "before_agent_run".into();
+        record.metrics = json!({"prompt": "hello"});
+        let mut event = timed_candidate("id", "2026-01-01T00:00:00Z", 0.0).event;
+        event.category = "prompt_scan".into();
+        event.details.insert(
+            "request".into(),
+            json!({
+                "text_sha256": format!("{:x}", Sha256::digest(b"hello"))
+            }),
+        );
+        assert_eq!(field_rank(&record, &event), Some(0));
+        record.metrics = json!({"prompt": "other"});
+        assert_eq!(field_rank(&record, &event), None);
     }
 
     fn timed_record(timestamp: &str, epoch: f64) -> QueryObservation {

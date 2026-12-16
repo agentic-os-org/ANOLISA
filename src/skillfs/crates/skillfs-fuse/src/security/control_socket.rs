@@ -4176,32 +4176,30 @@ mod tests {
 
         #[test]
         fn socket_parent_permissions_are_0700() {
-            let dir = private_tempdir();
-            let subdir = dir.path().join("sock-parent");
-            let socket_path = subdir.join("test.sock");
-            let config = ControlSocketConfig {
-                socket_path: socket_path.clone(),
-                trusted_peer: self_exe_config(),
-            };
-            let server = ControlSocketServer::new(config);
-            let handle = server.start().unwrap();
-
             use std::os::unix::fs::PermissionsExt;
-            let parent_meta = std::fs::metadata(&subdir).unwrap();
-            let parent_mode = parent_meta.permissions().mode() & 0o777;
-            assert_eq!(
-                parent_mode, 0o700,
-                "socket parent directory must be 0700, got {parent_mode:o}"
-            );
 
-            let sock_meta = std::fs::metadata(&socket_path).unwrap();
-            let sock_mode = sock_meta.permissions().mode() & 0o777;
-            assert_eq!(
-                sock_mode, 0o600,
-                "socket file must still be 0600, got {sock_mode:o}"
-            );
+            for initial in [None, Some(0o755), Some(0o777)] {
+                let dir = private_tempdir();
+                let parent = dir.path().join("sock-parent");
+                if let Some(mode) = initial {
+                    std::fs::create_dir(&parent).unwrap();
+                    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(mode))
+                        .unwrap();
+                }
+                let socket_path = parent.join("test.sock");
+                let handle = ControlSocketServer::new(ControlSocketConfig {
+                    socket_path: socket_path.clone(),
+                    trusted_peer: self_exe_config(),
+                })
+                .start()
+                .unwrap();
 
-            handle.shutdown();
+                let mode =
+                    |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode(&parent), 0o700, "initial mode {initial:?}");
+                assert_eq!(mode(&socket_path), 0o600);
+                handle.shutdown();
+            }
         }
 
         #[test]
@@ -4232,32 +4230,6 @@ mod tests {
             std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
             secure_socket_parent(&private.join("skillfs").join("control.sock"))
                 .expect("a private ancestor chain must be accepted");
-        }
-
-        #[test]
-        fn socket_parent_existing_gets_tightened_to_0700() {
-            let dir = private_tempdir();
-            let subdir = dir.path().join("loose-parent");
-            std::fs::create_dir(&subdir).unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&subdir, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-            let socket_path = subdir.join("test.sock");
-            let config = ControlSocketConfig {
-                socket_path: socket_path.clone(),
-                trusted_peer: self_exe_config(),
-            };
-            let server = ControlSocketServer::new(config);
-            let handle = server.start().unwrap();
-
-            let parent_meta = std::fs::metadata(&subdir).unwrap();
-            let parent_mode = parent_meta.permissions().mode() & 0o777;
-            assert_eq!(
-                parent_mode, 0o700,
-                "existing parent must be tightened to 0700, got {parent_mode:o}"
-            );
-
-            handle.shutdown();
         }
 
         #[test]

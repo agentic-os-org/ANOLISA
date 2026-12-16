@@ -182,11 +182,15 @@ blocking hook result.
 ## Security Events and Observability
 
 Every scan follows the existing `prompt_scan` Security Event path. Events contain the source,
-verdict, summary, threat type, confidence, and sanitized rule or ML findings. They do not contain
-the raw prompt text.
+verdict, threat type, confidence, and rule or ML finding IDs. The event summary reports
+the verdict and finding count. Events use `details.request.text_sha256` for correlation
+and omit the prompt, conversation history, assistant response, and matched excerpts.
+The direct scan result can still include excerpts. This change does not rewrite older events.
 
 Host hooks remain fail-open on scanner errors: an `error` verdict is audited but is not used to
 block the underlying operation.
 
-Observability uses the existing trace context and input hash to correlate telemetry with the
-Security Event instead of storing another copy of finding details.
+When Qwen Code supplies an all-zero run ID, the timeline matches scans by time and
+`metrics.prompt_scan_input_sha256`. The hook computes this digest before redaction,
+removing leading and trailing whitespace as `scan-prompt` does for stdin. Internal
+whitespace is preserved. The separate PII digest still covers the original input.

@@ -17,6 +17,7 @@ Run `aw commands --json` for machine-readable command discovery and `<subcommand
 | `run` | Preserves native Agent stdio, exit code, and signals; forwards args after `--` |
 
 `--quiet` and `--verbose` are mutually exclusive, and all human-output options conflict with `--json`. `--quiet` retains errors and cleanup warnings.
+After removal, `aw uninstall --keep-changed --quiet` writes one `KEPT PATH` line to stdout for each preserved path.
 
 ## Management reports
 

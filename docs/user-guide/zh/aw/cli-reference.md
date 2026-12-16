@@ -8,7 +8,7 @@
 ## 语法与帮助
 
 - 大写占位符（`FILE`、`DIR`、`TARGET`）须替换为实际值；`ABS_FILE`、`ABS_DIR`、`ABS_PATH` 要求绝对路径。
-- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。除可重复的 `--template-var` 和位置参数外，每个选项只提供一次。
+- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。`--template-var`、`aw plan` 的 `--source` 和位置参数可重复使用。其他选项只提供一次。
 - 公开命令均支持 `-h` / `--help`，根命令支持 `-V` / `--version`；帮助或版本标志只能出现一次且放在末尾，不会加载配置或启动服务。
 - `--agent TARGET` 选择 `spec.agents` 下的目标名（如 `qoder`），不会安装该 Agent。AW 不展开 YAML 内的 Shell 变量；向命令传参时请由 Shell 先展开。
 
@@ -192,6 +192,22 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 不加筛选时输出完整 JSON 配置（短策略输出展开后的 `aw/v1alpha1`）。输出含 Provider 私有值，分享前请先检查。
 所有加载短策略的运行与查询命令（`run`、`plan`、`connect`、`instance setup`、`instance prepare`、`update`、`service`、`inspect`、`config descriptor`）均支持 `--binding FILE`（默认同目录 `.deployment.json`）。
 
+### `aw plan`
+
+在启动 Agent 前检查 Hook 静态覆盖情况。每个候选来源用一个 `--source FILE`
+传入 `SourceCapability` JSON 文件。使用短策略时，可以通过 `--binding FILE`
+指定部署绑定。
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+默认生成计划后退出码为 0。加上 `--require-complete` 后，若
+`hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook 存在跳过的可选步骤
+`unavailable_optional_steps`，AW 仍输出原有 JSON，退出码为 1。
+两种模式下，缺少必需 Hook 均报错。规划过程不会启动 Agent 或 Provider，
+`source_readiness` 保持为 `unknown`。
+
 ### 配置编辑命令
 
 以下修改命令均要求当前用户所有、无符号链接的 `--config ABS_FILE`，支持[共用输出选项](#输出选项)，并以原子方式重写整份文件（如需保留注释与排版，请先备份）。定义文件须包含一个完整 YAML/JSON 对象。
@@ -220,7 +236,10 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 ### `aw service status` 与 `aw service stop`
 
-在 `--config FILE` 与 `--socket ABS_PATH` 中二选一。两者均不启动服务且返回 JSON。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
+用 `--config FILE` 定位服务。使用短策略时，可加上 `--binding FILE` 指定部署绑定。仅指定 `--binding` 时，AW 读取当前目录的 `aw.yaml`。如果使用完整配置，或绑定指定的服务与已记录的连接不一致，AW 会拒绝该绑定。
+直接使用 socket 时，单独指定 `--socket ABS_PATH`，不同时传入 `--config` 或 `--binding`。
+
+两条命令均返回 JSON，且不会启动服务。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
 
 ### `aw update`
 

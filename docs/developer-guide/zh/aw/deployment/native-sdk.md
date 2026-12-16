@@ -490,6 +490,10 @@ asyncio.run(main())
   （支持 `required` 与 `native_fallback`）。每次请求开启一个独立会话（TypeScript 用
   `source.withSession(...)`／`source.session(...)`，Python 用 `async with source.session(...)`），
   持有单一 `Admission` 与不可变 `Task`。缩小会话事件列表无法跳过已准入路由（报 `source_route_coverage_incomplete`）。
+- **审批事件**。在 `LanguageSource.create` 中设置 `onApprovalRequested`（TypeScript）或
+  `on_approval_requested`（Python）后，省略 `events` 或按任意顺序传入默认集合
+  （`input.submit`、`tool.before`、`tool.after`），SDK 会自动加入 `permission.request`。
+  使用其他事件集合时，如需处理原生审批提示，请显式加入 `permission.request`。
 - **压缩观察**：在 Source 事件列表中加入 `compact.before`，配置 `observe` 步骤与 `on_error: report`。
   选定压缩内容后、首次折叠或生成摘要前调用 `await session.compactBefore("automatic")`（TypeScript）或
   `await session.compact_before("automatic")`（Python），按需使用 `manual` 或 `unknown`。
@@ -512,6 +516,10 @@ asyncio.run(main())
   `task_id`、`session_id`、`call_id` 和 `tool_name`，在 Node.js 中包含
   `taskId`、`sessionId`、`callId` 和 `toolName`。任务 ID 标识已准入的子 Scope。
   这些字段仅用于关联操作。SDK 在被包装的原生工具调用及其管理的每次流操作期间设置上下文。
+  对于 `ProfileSource` 工具，上下文沿用 Hook 选定的会话 ID 和调用 ID。
+  如果映射的 ID 在准入期间发生变化，SDK 会在原生执行前拒绝已变更的调用。
+  嵌套的同步操作可按会话 ID 选择宿主已有的[线程归属绑定](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
+  宿主须保留该绑定已确认的 Task 和会话 epoch。
   嵌套调用结束时恢复调用方的上下文。被拒绝的调用不会发布身份。原生回退期间、调用范围外，
   或异步工作在所属操作结束后恢复执行时，读取函数返回 `None`（Python）或 `undefined`（Node.js）。
 - **流与结果收集**：在 TypeScript 中，如需 SDK 管理流清理或收集工具结果，使用 `wrapInputStream`、
@@ -537,7 +545,9 @@ asyncio.run(main())
 
 - **开启选项**：在 `LanguageSource.create(...)` 中传入 `replaceInput: true`、`replaceResult: true`、
   `withholdResult: true`（Python 为 `replace_input=True`、`replace_result=True`、`withhold_result=True`）。
-  路由确认会拒绝未声明对应效果或故障动作的策略步骤。
+  路由确认会拒绝未声明对应效果或故障动作的策略步骤。审批步骤要求对应事件声明 `ask`，
+  `on_error: block` 要求对应事件声明 `block`。SDK 仅接受 `report`、`block` 和
+  `withhold_result` 三种 `on_error` 值。路由省略 `on_error` 时，SDK 按 `report` 处理。
 - **`replace_input`**：`tool.before` 返回获准修改后的参数时，`wrapTool`／`wrap_tool` 安全重建普通 JSON
   object/dict（或调用 `applyInput`／`apply_input`）并在执行前复核投影；不支持的形态以
   `source_input_replace_unsupported` 失败关闭。
@@ -663,6 +673,39 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 - **事件清理**：Service 仍可达时，失败或取消的回调 RPC 会先排空该事件再抛出错误。原生代码在有序步骤间提前结束时，
   调用 `await task.closeEvent(hook, originalPayload)`（即使调用方 signal 已取消，仍使用独立有界请求执行清理）。
   成功关闭后 Task 保持可用，且阻止迟到步骤重开该事件。
+
+## 在工具执行线程上标记派发身份
+
+运行时提供同步线程写入函数并负责确认策略就绪时，使用 `SessionCarrier`。每个写入函数复用一个实例。
+首次访问私有数据前，确认策略已生效且 SDK Task 已获确认。使用可信派发携带的会话 ID 和代次。
+任务恢复时沿用原代次。写入函数须核对 SDK 实例并拒绝过期代次。
+
+示例中的文件读取函数由应用提供，在调用线程上同步执行。`publish` 接收只读身份。
+Python 字段为 `instance_id`、`session_id`、`session_epoch`，Node.js 字段为
+`instanceId`、`sessionId`、`sessionEpoch`。将身份写入当前线程。收到 `None` 或 `null` 时清除标记。
+仅在写入成功后返回 `true`（Python 使用 `True`）。拒绝写入时保留原状态。
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+在运行时管理的线程上调用同步工具。若任务由其他线程执行，在实际工作线程内调用载体。
+工具返回或抛出异常时，SDK 恢复上一层标记。恢复失败时立即停用该 Worker，防止其他任务复用该线程。
+异步调度、生成器和 Node.js 的 `fs.promises` 需在此边界之外处理。
+若工具返回异步可迭代对象，SDK 会在读取前抛出 `tid_carrier_unsupported_tool` 错误。
+
+此路径无需 Slot 注册表或策略 RPC。应用提供写入函数，并单独验证防护效果。
+使用现有 Linux 数组 ABI 时，参见 [TidCarrier](../providers/sec-core.md)。
 
 ## 协作式 attach 与 detach
 

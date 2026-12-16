@@ -53,9 +53,9 @@ Matching modes (highest priority first)
       ``pii_scan``          Hash-only — ``sha256(obs prompt text)`` or
                             ``obs.metrics.pii_scan_input_sha256`` equals
                             ``event.request.text_sha256``.
-      ``prompt_scan``       String similarity between obs
-                            ``metrics.{prompt,user_input,text,input}`` and event
-                            ``request.{text,prompt,user_input,input}``.
+      ``prompt_scan``       Use the prompt scanner digest or hash trimmed
+                            observation text for older records. Compare strings
+                            for historical events that only stored raw text.
       ``code_scan``         String similarity between obs
                             ``metrics.parameters.{command,cmd,code,script,input}``
                             and event ``request.{code,command,cmd,script}``.
@@ -478,7 +478,7 @@ def _pii_exact_match_rank(
         return 0 if source == expected_source else None
 
     record_values = _observability_match_values(record, event.category)
-    return _pii_hash_match_rank(record_values, event)
+    return _input_hash_match_rank(record_values, event)
 
 
 def _has_tool_call_correlation(record: ObservabilityRecordFields) -> bool:
@@ -547,8 +547,25 @@ def _field_match_rank(
         return None
 
     record_values = _observability_match_values(record, event.category)
+    request = event.details.get("request")
     if event.category == "pii_scan":
-        return _pii_hash_match_rank(record_values, event)
+        return _input_hash_match_rank(record_values, event)
+    if (
+        event.category == "prompt_scan"
+        and isinstance(request, Mapping)
+        and "text_sha256" in request
+    ):
+        expected = request["text_sha256"]
+        metrics = record.metrics
+        if isinstance(metrics, Mapping):
+            digest = metrics.get("prompt_scan_input_sha256")
+            if isinstance(digest, str):
+                return 0 if digest == expected else None
+        # Older observations may still carry the original stdin whitespace.
+        for value in record_values:
+            if hashlib.sha256(value.strip().encode()).hexdigest() == expected:
+                return 0
+        return None
 
     event_values = _security_event_match_values(event)
     ranks = [
@@ -572,6 +589,10 @@ def _observability_match_values(
         return []
 
     if record.hook == "before_agent_run":
+        if category == "prompt_scan":
+            return _strings_from_mapping(
+                metrics, ("prompt", "user_input", "text", "input")
+            )
         return _strings_from_mapping(
             metrics,
             ("pii_scan_input_sha256", "prompt", "user_input", "text", "input"),
@@ -658,7 +679,9 @@ def _normalize_match_text(value: str) -> str:
     return " ".join(value.split())
 
 
-def _pii_hash_match_rank(record_values: list[str], event: SecurityEvent) -> int | None:
+def _input_hash_match_rank(
+    record_values: list[str], event: SecurityEvent
+) -> int | None:
     request = event.details.get("request")
     if not isinstance(request, Mapping):
         return None

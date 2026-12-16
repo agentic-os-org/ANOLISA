@@ -977,9 +977,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         async def post_tool(request):
             seen.append(request)
             if request.exit_code == 127:
-                return _post_response(
-                    request.content, additional_context="ENV_DEPENDENCY_MISSING"
-                )
+                return _post_response(request.content)
             return _post_response("E1-summary")
 
         self.sdk.pre_tool = pre_tool
@@ -1032,10 +1030,7 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0].exit_code, 127)
         self.assertEqual(
             items_127[0].content,
-            [
-                _TextBlock(text=raw_127),
-                _TextBlock(text="ENV_DEPENDENCY_MISSING"),
-            ],
+            [_TextBlock(text=raw_127)],
         )
 
     async def test_shell_exit_zero_framing_unwraps_primary_stream_and_reattaches_stderr(

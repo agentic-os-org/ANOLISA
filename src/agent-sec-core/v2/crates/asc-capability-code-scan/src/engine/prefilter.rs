@@ -31,9 +31,7 @@ impl Prefilter {
             .backtrack_limit(VERIFY_STEPS)
             .build()
             .ok()?;
-        let has_evidence_group = exact
-            .capture_names()
-            .any(|name| name == Some("evidence"));
+        let has_evidence_group = exact.capture_names().any(|name| name == Some("evidence"));
         Some(Self {
             candidates,
             exact,
@@ -176,10 +174,7 @@ mod tests {
     }
 
     fn expected_matches(pattern: &Regex, code: &str) -> Vec<String> {
-        if pattern
-            .capture_names()
-            .any(|name| name == Some("evidence"))
-        {
+        if pattern.capture_names().any(|name| name == Some("evidence")) {
             pattern
                 .captures_iter(code)
                 .map(|captures| {
@@ -273,7 +268,9 @@ mod tests {
         let pattern = r"(?m:^(?:sudo )?(?P<evidence>rm -rf))";
         let prefilter = Prefilter::new(pattern).unwrap();
         assert_eq!(
-            prefilter.find_all("rm -rf /tmp\nsudo rm -rf /var/cache").unwrap(),
+            prefilter
+                .find_all("rm -rf /tmp\nsudo rm -rf /var/cache")
+                .unwrap(),
             ["rm -rf", "rm -rf"]
         );
     }

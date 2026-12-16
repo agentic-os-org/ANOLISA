@@ -29,6 +29,26 @@ function parseRegistry(fd) {
   return sessions;
 }
 
+function deferred(fn) {
+  return types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
+    Object.prototype.toString.call(fn) !== "[object Function]";
+}
+
+// A synchronous wrapper can still return a rejected promise. The caller gets
+// the synchronous contract error and cannot handle that promise itself.
+function discardPromise(result) {
+  if (types.isPromise(result)) Promise.prototype.then.call(result, undefined, () => {});
+}
+
+function eager(result) {
+  if (typeof result?.then === "function" || typeof result?.next === "function" ||
+      typeof result?.[Symbol.asyncIterator] === "function") {
+    discardPromise(result);
+    throw new AwError("tid_carrier_unsupported_tool");
+  }
+  return result;
+}
+
 function identity(task, sessionId, sessionEpoch) {
   if (!(task instanceof Task) || !task._activeScope())
     throw new AwError("tid_carrier_session_unacknowledged");
@@ -46,8 +66,16 @@ function identity(task, sessionId, sessionEpoch) {
 }
 
 export class TidCarrier {
+  #open;
   #run;
   #registry;
+
+  /** Borrow a descriptor from the trusted launcher during construction. */
+  static fromFd(fd, registryPath) {
+    if (!Number.isInteger(fd) || fd < 0 || fd > 0x7fffffff)
+      throw new AwError("tid_carrier_invalid_fd");
+    return new TidCarrier(fd, registryPath);
+  }
 
   static fromBpfPin(pin, registryPath) {
     return new TidCarrier(pin, registryPath, true);
@@ -58,8 +86,8 @@ export class TidCarrier {
     return new TidCarrier(file, registryPath, false);
   }
 
-  constructor(path, registryPath, pinned) {
-    if (!isAbsolute(path) || !isAbsolute(registryPath))
+  constructor(source, registryPath, pinned) {
+    if ((pinned !== undefined && !isAbsolute(source)) || !isAbsolute(registryPath))
       throw new AwError("tid_carrier_path_must_be_absolute");
     this.#registry = registryPath;
     let native;
@@ -71,7 +99,15 @@ export class TidCarrier {
         cause,
       });
     }
-    this.#run = (slot, fn) => native(path, pinned, slot, fn);
+    // Path callers can provision the map before the first admitted tool.
+    // A borrowed FD is valid only for the duration of this constructor.
+    if (pinned === undefined) this.#run = native(source, pinned);
+    else this.#open = () => native(source, pinned);
+  }
+
+  close() {
+    this.#run?.();
+    this.#open = this.#run = undefined;
   }
 
   #row(sessionId, instanceId) {
@@ -91,9 +127,9 @@ export class TidCarrier {
 
   /** The caller must keep all attributed work on this thread until fn returns. */
   runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (!this.#run && !this.#open) throw new AwError("tid_carrier_closed");
     if (typeof fn !== "function" || types.isProxy(fn) ||
-        types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
-        Object.prototype.toString.call(fn) !== "[object Function]")
+        deferred(fn))
       throw new AwError("tid_carrier_unsupported_tool");
     const expected = identity(task, sessionId, sessionEpoch);
     let row;
@@ -107,12 +143,53 @@ export class TidCarrier {
       throw new AwError("tid_carrier_session_unbound");
     for (const [key, value] of Object.entries(expected))
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
+    this.#run ??= this.#open();
     return this.#run(row.slot, () => {
-      const result = fn();
-      if (typeof result?.then === "function" || typeof result?.next === "function" ||
-          typeof result?.[Symbol.asyncIterator] === "function")
-        throw new AwError("tid_carrier_unsupported_tool");
-      return result;
+      return eager(fn());
     });
+  }
+}
+
+/** Publish the dispatch identity on the calling thread for a synchronous tool. */
+export class SessionCarrier {
+  #publish;
+  #current = null;
+  #failed = false;
+
+  constructor(publish) {
+    if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
+      throw new AwError("tid_carrier_invalid_writer");
+    this.#publish = publish;
+  }
+
+  #write(marker) {
+    const result = this.#publish(marker);
+    if (result !== true) {
+      discardPromise(result);
+      throw new AwError("tid_carrier_publication_failed");
+    }
+  }
+
+  runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (typeof fn !== "function" || types.isProxy(fn) ||
+        deferred(fn))
+      throw new AwError("tid_carrier_unsupported_tool");
+    if (this.#failed) throw new AwError("tid_carrier_publication_failed");
+    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
+    const marker = Object.freeze({ instanceId, sessionId, sessionEpoch });
+    const previous = this.#current;
+    this.#write(marker);
+    this.#current = marker;
+    try {
+      return eager(fn());
+    } finally {
+      this.#current = previous;
+      try {
+        this.#write(previous);
+      } catch (error) {
+        this.#failed = true;
+        throw error;
+      }
+    }
   }
 }

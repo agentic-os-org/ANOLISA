@@ -622,6 +622,11 @@ asyncio.run(main())
   `source.session(...)` in TypeScript; `async with source.session(...)` in
   Python), owning one `Admission` and immutable `Task`. Narrowing session events
   cannot skip admitted Task routes (`source_route_coverage_incomplete`).
+- **Approval events**. When you supply `onApprovalRequested` (TypeScript) or
+  `on_approval_requested` (Python), `LanguageSource.create` adds
+  `permission.request` if you omit `events` or pass the default set
+  (`input.submit`, `tool.before`, `tool.after`) in any order. For other event
+  sets, include `permission.request` explicitly to handle native prompts.
 - **Compaction observation**: Include `compact.before` in the Source events and
   configure an `observe` step with `on_error: report`. After selecting content
   and before the first fold or summary, call
@@ -659,7 +664,13 @@ asyncio.run(main())
   and `tool_name` in Python and `taskId`, `sessionId`, `callId` and `toolName`
   in Node.js. The task ID identifies the admitted child Scope. Use these
   fields for correlation only. The SDK sets the context during a wrapped
-  native call and each SDK-managed stream operation. Nested calls restore
+  native call and each SDK-managed stream operation. For `ProfileSource`
+  tools, the context uses the session and call IDs selected for the Hook.
+  If a mapped ID changes during admission, the SDK rejects the changed
+  call before native execution. A nested synchronous operation can use
+  the session ID to select a [carrier binding](../providers/sec-core.md#attribute-custom-sdk-tools)
+  that the host already owns. Keep the acknowledged Task and session epoch
+  for that binding in the host. Nested calls restore
   the caller's context. Denied calls publish no identity. During native
   fallback, outside a call, or in work that resumes after its operation
   ends, the getter returns `None` (Python) or `undefined` (Node.js).
@@ -701,7 +712,10 @@ Opt in per `LanguageSource` so existing observe/block callers stay unchanged:
   and/or `withholdResult: true` (TypeScript) or `replace_input=True`,
   `replace_result=True`, `withhold_result=True` (Python) to
   `LanguageSource.create(...)`. Route confirmation rejects any policy step that
-  requires an undeclared effect or failure action.
+  requires an undeclared effect or failure action. Each event must declare
+  `ask` for an approval step and `block` for `on_error: block`. The SDK
+  accepts only `report`, `block` and `withhold_result` for `on_error`.
+  If the route omits `on_error`, the SDK assumes `report`.
 - **`replace_input`**: When `tool.before` returns approved revised arguments,
   `wrapTool` / `wrap_tool` rebuilds plain JSON object/dict arguments (or calls
   `applyInput` / `apply_input` for custom shapes) and re-verifies the projection
@@ -879,6 +893,47 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
   (it uses an independent bounded request even when the caller signal is
   aborted). Closing an interrupted event keeps the Task usable and prevents late
   steps from reopening that event.
+
+## Mark a tool thread with the dispatch identity
+
+Use `SessionCarrier` when your runtime supplies a synchronous thread writer and
+manages policy readiness. Use one carrier per writer. Before the first private
+access, confirm that the policy is active and the SDK Task is acknowledged.
+Pass the session ID and epoch from the trusted dispatch. Keep the original
+epoch when work resumes. The writer must check the SDK instance and reject
+stale generations.
+
+The examples use application functions that read a file on the calling thread.
+`publish` receives an immutable identity with `instance_id`, `session_id` and
+`session_epoch` in Python or `instanceId`, `sessionId` and `sessionEpoch` in Node.js.
+Write the identity on the current thread. Clear it on `None` or `null`. Return
+`true` (Python `True`) only after the write succeeds. A rejected write must leave
+the previous state intact.
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+Call the carrier inside the synchronous operation on a runtime-owned thread.
+For work on another thread, call the carrier in that worker. The SDK restores
+the previous marker on return or error. If restoration fails, retire the worker
+before any other job can use the thread. Keep async scheduling, generators and
+Node.js `fs.promises` outside this boundary. If the tool returns an async
+iterable, the SDK raises `tid_carrier_unsupported_tool` without reading it.
+
+This path requires no slot registry or policy RPC. The application supplies the
+writer and verifies enforcement separately. For the existing Linux array ABI,
+use [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 ## Cooperative attach and detach
 

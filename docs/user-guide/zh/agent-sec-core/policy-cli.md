@@ -761,6 +761,24 @@ PDP 装载 Sandbox 选中的 Cedar 语句或片段。PAP 策略集版本不变�
 PDP 复用已装载的规则，由 Cedar 根据每次请求的属性求值。使用
 `principal is SecCore::Subject` 和可选的 `agentType` 属性匹配请求。
 
+要说明 Sandbox 拒绝的原因，可以在 PAP 管理的 `forbid` 上添加静态 `@message`。
+例如，在已有本地操作授权的策略中增加以下限制。
+
+```cedar
+@id("R4")
+@message("This task is limited to local data.")
+forbid(principal is SecCore::Subject,
+       action == SecCore::Action::"network.use", resource);
+```
+
+文案须为单行文本，最多 512 个 UTF-8 字节，且至少包含一个显示宽度大于零的非空白字符。
+文案不能含控制字符或双向文本控制符。
+用户和模型都可能看到文案，请勿写入敏感信息。PDP 去除首尾空白后对文案去重、排序，
+最多展示三条，超出时追加省略号。未提供文案时，PDP 会说明禁止的操作。
+注解不改变授权结果，也不会把权限收窄变成拒绝。请仅在托管策略中使用。
+回退到不支持 `@message` 的旧版 daemon 时，请恢复兼容的升级前备份。
+即使已从当前策略移除注解，Scope 和 Binding 快照中仍可能保留该注解。
+
 更新和删除对后续请求生效。策略集为空时拒绝授权，读取或校验失败时停止新授权。
 已有 Scope/Binding 快照和已经接收的决定保留各自绑定的版本。操作方式见 [Sandbox 指南](sandbox.md#接入策略授权)。
 

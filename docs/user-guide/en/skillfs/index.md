@@ -321,6 +321,11 @@ package and its flat projection. Remount to load the new directory.
 The mount keeps one directory handle per accepted Skill. If startup reports
 `Too many open files`, raise the open file limit or mount fewer packages.
 
+A Skill directory link must resolve inside the package. SkillFS skips a
+link to the `skills` directory itself or any of its ancestors, including
+the package root. Other Skills remain available. Remove the skipped name
+from `project` or correct the link before mounting.
+
 Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
 name and must be a unique path segment. Package roots must be separate
 from each other, sources and the mountpoint. Avoid hard links and bind aliases.
@@ -1021,7 +1026,9 @@ overlay, hot reload, per-rule identifier, or export command.
   matches the input, otherwise matching protection still preserves the span.
 - A many-to-one forward mapping must resolve reverse ambiguity explicitly: mark
   one pair `bidirectional` (canonical reverse) and the alternates
-  `ubuntu_to_alinux_only`. Colliding `bidirectional` reverses are rejected.
+  `ubuntu_to_alinux_only`. SkillFS checks active mappings in
+  both directions at startup, regardless of `target_os`. Each source can
+  have at most one active mapping per direction.
 
 When enabled, a missing/unreadable external `rules_path`, a blank `rules_path`,
 malformed YAML, a missing or invalid `direction`/`auto_apply` value, an invalid
@@ -1128,6 +1135,12 @@ priority:
 1. CLI `--control-socket <PATH>`
 2. `[control_socket].path` in the config file
 3. the default per-user endpoint `/run/user/<uid>/skillfs/control.sock`
+
+Use a dedicated directory for the control socket. Before binding, SkillFS
+creates missing directories with mode `0700`. If the parent already exists,
+SkillFS checks its owner and sets its mode to `0700`. This change persists
+after unmount. Startup fails if another user owns the parent or SkillFS
+cannot secure it. The socket has mode `0600`.
 
 An executable peer with no explicit path uses the default endpoint; HMAC mode
 requires an explicit path. An explicit path with no peer mode is a

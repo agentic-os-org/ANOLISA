@@ -9,7 +9,13 @@ const UNSAFE_SCHEDULE_RE = /[\n\r%]/;
 // Cron pairs backslashes before %, so a literal backslash before % cannot be
 // escaped reliably; such workspaces are rejected instead.
 const UNSAFE_WORKSPACE_RE = /\\%/;
-const LOCK_DIR = join(tmpdir(), "ws-ckpt-cron.lock");
+// Per-user lock directory shared with the Hermes plugin. A dedicated `.lockdir`
+// path avoids colliding with legacy Hermes `ws-ckpt-cron.lock` regular files
+// left on upgraded hosts and isolates crontabs owned by different UIDs.
+export const LOCK_DIR = join(
+  tmpdir(),
+  `ws-ckpt-cron-${typeof process.getuid === "function" ? process.getuid() : "user"}.lockdir`,
+);
 const SYNC_RETRIES = 3;
 
 export function validateCronExpr(expr: string): boolean {
@@ -59,29 +65,104 @@ function buildCronLine(workspace: string, schedule: string, binary: string): str
   return `${schedule} ${shellQuote(binary)} ${snapshotArgs(workspace, "-s")}`;
 }
 
-async function withLock(fn: () => Promise<boolean>): Promise<boolean> {
+export interface CronLockError {
+  kind: "timeout" | "os_error";
+  lockPath: string;
+  message: string;
+  osError?: string;
+}
+
+export interface CronSyncDiagnostics {
+  lockError?: CronLockError;
+}
+
+export interface CronSyncOptions {
+  /** Per-call sink populated when cron lock acquisition fails. */
+  diagnostics?: CronSyncDiagnostics;
+  /** Suppress default console.warn inside withLock when the caller logs the diagnostic itself. */
+  suppressLockWarning?: boolean;
+}
+
+type LockOutcome =
+  | { ok: true }
+  | { ok: false; lockError?: CronLockError };
+
+function formatOsError(error: unknown): string {
+  const err = error as NodeJS.ErrnoException | undefined;
+  const code = typeof err?.code === "string" && err.code ? err.code : undefined;
+  const message = error instanceof Error ? error.message : String(error);
+  if (code && !message.includes(code)) {
+    return message ? `${code}: ${message}` : code;
+  }
+  return message || code || "unknown OS error";
+}
+
+function formatLockTimeoutError(lockPath: string): string {
+  return (
+    `Timed out acquiring cron lock directory ${lockPath}: another sync may ` +
+    "be running or a previous holder exited without releasing it. Confirm " +
+    `no live holder process is running, then run \`rmdir ${lockPath}\`.`
+  );
+}
+
+function formatLockOsError(lockPath: string, osError: string): string {
+  return (
+    `Failed to create cron lock directory ${lockPath} (${osError}). ` +
+    "Check parent directory permissions and filesystem state; if a stale " +
+    "lock directory exists after confirming no live holder process is " +
+    `running, run \`rmdir ${lockPath}\`.`
+  );
+}
+
+async function withLock(
+  fn: () => Promise<boolean>,
+  options?: CronSyncOptions,
+): Promise<LockOutcome> {
   const maxWait = 5000;
   const interval = 50;
   let waited = 0;
   let acquired = false;
+  if (options?.diagnostics) options.diagnostics.lockError = undefined;
   while (!acquired) {
     try {
-      mkdirSync(LOCK_DIR);
+      mkdirSync(LOCK_DIR, { mode: 0o700 });
       acquired = true;
     } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
       // A read-modify-write without ownership can overwrite another caller.
-      if (
-        (error as NodeJS.ErrnoException).code !== "EEXIST" ||
-        waited >= maxWait
-      ) {
-        return false;
+      if (code !== "EEXIST") {
+        const osError = formatOsError(error);
+        const lockError: CronLockError = {
+          kind: "os_error",
+          lockPath: LOCK_DIR,
+          message: formatLockOsError(LOCK_DIR, osError),
+          osError,
+        };
+        if (options?.diagnostics) options.diagnostics.lockError = lockError;
+        if (!options?.suppressLockWarning) {
+          console.warn(`[ws-ckpt] ${lockError.message}`);
+        }
+        return { ok: false, lockError };
+      }
+      if (waited >= maxWait) {
+        const lockError: CronLockError = {
+          kind: "timeout",
+          lockPath: LOCK_DIR,
+          message: formatLockTimeoutError(LOCK_DIR),
+        };
+        if (options?.diagnostics) options.diagnostics.lockError = lockError;
+        if (!options?.suppressLockWarning) {
+          console.warn(`[ws-ckpt] ${lockError.message}`);
+        }
+        return { ok: false, lockError };
       }
       await new Promise((r) => setTimeout(r, interval));
       waited += interval;
     }
   }
   try {
-    return await fn();
+    const succeeded = await fn();
+    return succeeded ? { ok: true } : { ok: false };
   } finally {
     // Acquisition failures return before entering the operation or its cleanup.
     if (acquired) {
@@ -176,11 +257,19 @@ function queueUpdate<T>(update: () => Promise<T>): Promise<T> {
 }
 
 export class CrontabManager {
-  static async sync(workspace: string, schedules: string[]): Promise<boolean> {
-    return queueUpdate(() => this.syncOnce(workspace, schedules));
+  static async sync(
+    workspace: string,
+    schedules: string[],
+    options?: CronSyncOptions,
+  ): Promise<boolean> {
+    return queueUpdate(async () => (await this.syncOnce(workspace, schedules, options)).ok);
   }
 
-  private static async syncOnce(workspace: string, schedules: string[]): Promise<boolean> {
+  private static async syncOnce(
+    workspace: string,
+    schedules: string[],
+    options?: CronSyncOptions,
+  ): Promise<LockOutcome> {
     return withLock(async () => {
       // Fail closed: never touch the crontab when an interpolated value
       // could split a line or inject stdin via % (see buildCronLine).
@@ -205,26 +294,41 @@ export class CrontabManager {
         kept.push(buildCronLine(workspace, s, binary));
       }
       return writeCrontab(kept);
-    });
+    }, options);
   }
 
-  static async remove(workspace: string): Promise<boolean> {
-    return CrontabManager.sync(workspace, []);
+  static async remove(workspace: string, options?: CronSyncOptions): Promise<boolean> {
+    return CrontabManager.sync(workspace, [], options);
   }
 
-  static async syncWithRetry(workspace: string, schedules: string[], retries = SYNC_RETRIES): Promise<boolean> {
-    return queueUpdate(() => this.retrySync(workspace, schedules, retries));
+  static async syncWithRetry(
+    workspace: string,
+    schedules: string[],
+    retries = SYNC_RETRIES,
+    options?: CronSyncOptions,
+  ): Promise<boolean> {
+    return queueUpdate(async () => (await this.retrySync(workspace, schedules, retries, options)).ok);
   }
 
-  private static async retrySync(workspace: string, schedules: string[], retries: number): Promise<boolean> {
+  private static async retrySync(
+    workspace: string,
+    schedules: string[],
+    retries: number,
+    options?: CronSyncOptions,
+  ): Promise<LockOutcome> {
     for (let i = 0; i < retries; i++) {
-      if (await this.syncOnce(workspace, schedules)) return true;
+      const outcome = await this.syncOnce(workspace, schedules, options);
+      if (outcome.ok || outcome.lockError) return outcome;
     }
-    return false;
+    return { ok: false };
   }
 
-  static async removeWithRetry(workspace: string, retries = SYNC_RETRIES): Promise<boolean> {
-    return CrontabManager.syncWithRetry(workspace, [], retries);
+  static async removeWithRetry(
+    workspace: string,
+    retries = SYNC_RETRIES,
+    options?: CronSyncOptions,
+  ): Promise<boolean> {
+    return CrontabManager.syncWithRetry(workspace, [], retries, options);
   }
 
   static async migrate(
@@ -235,19 +339,35 @@ export class CrontabManager {
     return queueUpdate(async () => {
       const warnings: string[] = [];
       if (oldWorkspace && oldWorkspace !== newWorkspace) {
-        if (!(await this.retrySync(oldWorkspace, [], SYNC_RETRIES))) {
-          warnings.push(
-            `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
-            `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`
-          );
+        const removeResult = await this.retrySync(oldWorkspace, [], SYNC_RETRIES);
+        if (!removeResult.ok) {
+          if (removeResult.lockError) {
+            warnings.push(
+              `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}: ` +
+              removeResult.lockError.message,
+            );
+          } else {
+            warnings.push(
+              `WARNING: Failed to remove cron entries for old workspace ${oldWorkspace}. ` +
+              `Run \`crontab -e\` to manually remove lines containing -w '${oldWorkspace}'.`,
+            );
+          }
         }
       }
       if (schedules.length > 0) {
-        if (!(await this.retrySync(newWorkspace, schedules, SYNC_RETRIES))) {
-          warnings.push(
-            `WARNING: Failed to install cron entries for ${newWorkspace}. ` +
-            `Cron snapshots will not run until next session start or manual retry.`
-          );
+        const installResult = await this.retrySync(newWorkspace, schedules, SYNC_RETRIES);
+        if (!installResult.ok) {
+          if (installResult.lockError) {
+            warnings.push(
+              `WARNING: Failed to install cron entries for ${newWorkspace}: ` +
+              installResult.lockError.message,
+            );
+          } else {
+            warnings.push(
+              `WARNING: Failed to install cron entries for ${newWorkspace}. ` +
+              `Cron snapshots will not run until next session start or manual retry.`,
+            );
+          }
         }
       }
       return warnings;

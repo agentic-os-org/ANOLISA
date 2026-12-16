@@ -60,12 +60,37 @@ session.start:
 注册表合同（`aw-sec-session-registry/v1alpha2`）：
 - 键由根 `identity.instance.instance_id` 与原生会话 ID 以 `\u0000` 拼接（回调 Scope 不新建行；兼容读取 `v1alpha1` 并在下次写入升级——升级或回滚前排空活跃会话）。
 - 开始返回 `session_bound`（重复相同元数据幂等，元数据冲突或复用已结束 ID 返回 `session_binding_conflict`）；结束返回 `session_ended`。将原生 `session_binding_epoch`（缺省回退 `session_epoch`）记为 `session_epoch`。
-- 开启 `notify_daemon: true` 时调用 V2 daemon `session.bind`（使用 `identity.session.binding_generation`），确认前新槽保持 `pending: true, active: false`（重命名后若回复丢失，用原归属与 epoch 重放同一事件即可对账）。
+- 开启 `notify_daemon: true` 后，Provider 用 `identity.session.binding_generation` 调用 V2 daemon 的 `session.bind`。新槽在确认前保持 `pending: true, active: false`。回复丢失时，即使事件显示 `coverage=checked`，也要核对绑定状态。若事件已关闭，在同一注册下新建 Task，使用原会话 ID、归属和代次重试。复用已关闭的事件会返回 `native_event_closed`。
 - 详见 [ABI 头文件](../../../../../providers/agent-sec-core/include/tid_session_abi.h)与 [Python 线程归属配置](../deployment/python-sdk.md#发布原生工具线程归属)。
 
 ### 自定义 SDK 工具的线程归属
 
-在宿主机 PID 命名空间内使用已确认的 `availability: required` SDK Task。发送带 `session_id` 和新 `session_epoch` 的 `session.start`（保留至 `session.end`），在工具体采纳 `tool.before` 后通过载体执行实际读写，并保持 Task、会话与 BPF pin 存活直至全部归属子进程退出。
+使用受信任的 Linux 应用和已确认的 `availability: required` SDK Task。
+为 `session_id` 生成新的 `session_epoch`，随 `session.start` 发送并保留至 `session.end`。
+在工具体采纳 `tool.before` 后调用载体。保持 Task、会话和映射可用，直至所有归属子进程退出。
+
+SDK 写入工作进程可见的进程 ID 和线程 ID。如果消费者比对宿主机 ID，请在宿主机 PID 命名空间中运行应用。
+如需在其他 PID 命名空间中运行，启动器必须为每个进程实例提供独立的全零映射。
+消费者必须按进程实例选择映射，并在工作进程的命名空间内比对 ID。不同工作进程或重启后的进程可能使用相同的 PID。
+
+如果工作进程无法打开 BPF pin，受信任的启动器可以传入可写的 BPF 数组描述符（`fd`）。
+启动器必须确认映射、工作进程和消费者的对应关系。SDK 通过 `/proc/self/fdinfo` 检查[数组布局](../../../../../providers/agent-sec-core/include/tid_session_abi.h)。
+如果无法访问 procfs，SDK 会查询 BPF 对象信息。用户态测试时，两种 SDK 的描述符入口也接受工作进程所有、
+权限为 `0600` 的 16384 字节普通文件。保持文件大小不变。文件测试仅验证发布和清理。
+内核强制执行要求 BPF 消费者加载对应的会话策略。
+
+| 映射来源 | Python | Node.js |
+| --- | --- | --- |
+| 启动器传入的描述符 | `TidCarrier.from_fd(fd, resolver)` | `TidCarrier.fromFd(fd, registryPath)` |
+| BPF pin | `TidCarrier.from_bpf_pin(pin, resolver)` | `TidCarrier.fromBpfPin(pin, registryPath)` |
+| 测试文件 | `TidCarrier.from_mmap_file(file, resolver)` | `TidCarrier.fromMmapFile(file, registryPath)` |
+
+使用绝对路径。将 `resolver` 设为 `SessionSlotResolver(registry_path)`。
+构造期间保持描述符打开。调用方拥有原描述符，可在构造成功或抛出异常后关闭它。
+Node.js 在首次获准调用时打开路径。即使路径或描述符编号被复用，两种 SDK 也会使用原映射，直至调用 `carrier.close()`。
+每次工具调用仍会检查会话绑定。fork 后，请用子进程自己的映射新建载体。
+线程标记生效时关闭载体会报 `tid_carrier_busy`。挂起的 Python 协程可能没有活跃标记。请等待所有工作完成后再关闭载体。可以重复关闭。
+关闭后再次调用会报 `tid_carrier_closed`。
 
 **Python**（`async def` 工具使用 `await carrier.run_tool(...)`，排空后调用 `carrier.close()`）：
 
@@ -78,7 +103,9 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
 
-**Node.js**（安装核心包后在应用目录编译一次可选扩展；若 `node_api.h` 不在 `/usr/include/node`，设置 `NODE_INCLUDE`）：
+让工具返回已完成的结果。若工具返回异步可迭代对象，Python 的 `run_tool` 会抛出 `tid_carrier_unsupported_tool` 错误。
+
+**Node.js**。每次升级 SDK 后，在应用目录编译可选原生扩展。如果 `node_api.h` 不在 `/usr/include/node`，请设置 `NODE_INCLUDE`。
 
 ```bash
 sdk="$(npm root)/@anolisa/aw-sdk/dist"

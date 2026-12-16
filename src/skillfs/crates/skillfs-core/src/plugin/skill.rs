@@ -30,8 +30,7 @@ pub struct PackageSkill {
     pub directory: PathBuf,
     /// Resolved physical skill document.
     pub document: PathBuf,
-    // Only registered Skills pin directories. Offline discovery must
-    // not consume a file descriptor per Skill.
+    // Only mounted Skills retain a directory handle.
     pub(super) pin: Option<std::fs::File>,
     entry: SkillEntry,
 }
@@ -125,6 +124,17 @@ fn discover_one(
         Err(OpenError::Absent | OpenError::WrongKind) => return None,
     };
 
+    // A Skill that owns its container would also own every sibling.
+    if container.path.starts_with(&directory.path) {
+        emit(
+            diagnostics,
+            &format!("skills/{}", name.to_string_lossy()),
+            None,
+            "§7.1",
+            "skill directory resolves to the skills container or an ancestor",
+        );
+        return None;
+    }
     let path = logical_path();
     let Some(name) = name.to_str() else {
         emit(

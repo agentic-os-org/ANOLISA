@@ -72,6 +72,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+If the Service rejects an SDK callback with `event_size_limit` or
+`native_input_limit`, the Python SDK raises `AwError` with `code` set to
+`input_limit`. For `tool.before`, the instrumented tool does not run.
+Reduce the input size before you try again.
+
 For resident Claude Agent SDK workers (`anolisa-aw-sdk-claude`,
 `ResidentClaude.from_config`, `--profile claude-resident-hooks`, and
 `aw connect --sdk-pid`), see the [Claude SDK guide](../agents/claude-sdk.md).
@@ -176,7 +181,9 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 Enable the
 [sec-core session registry](../providers/sec-core.md#bind-linux-tool-sessions)
-and run the trusted Linux process in the host PID namespace.
+and run the trusted Linux process in the host PID namespace for a host-ID
+consumer. For delegated maps, follow the [descriptor ownership and local PID
+requirements](../providers/sec-core.md#attribute-custom-sdk-tools).
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` must point to a writable, initially zeroed

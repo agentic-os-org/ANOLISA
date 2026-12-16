@@ -76,17 +76,39 @@ agent-sec-cli landlock --check --policy policy.cedar -- /bin/true
 agent-sec-cli landlock --check --best-effort --policy policy.cedar -- /bin/true
 ```
 
+`--policy` 也接受以单个参数传入的内联 Cedar 文本或 Cedar 源封装。以下命令预检一条
+允许读取整个文件系统的策略。
+
+```bash
+agent-sec-cli landlock --check --policy 'permit(principal, action == SecCore::Action::"file.read", resource);' -- /bin/true
+```
+
+策略较长或需要避免在进程参数中暴露策略内容时，请使用文件。文件名形似内联策略时，
+可在文件名前加 `./`。
+
 `--check` 演练规则映射和内核安装，不启动目标。JSON 的 `projected` 列出拟授予的路径权限，
 `diagnostics` 记录规则映射结果。退出码 `0` 表示预检安装成功。拒绝时返回 `1`，并报告
 `error.stage`。依赖 best-effort 结果前，请检查诊断信息。
 去掉 `--check` 即可运行目标。由上层程序监督启动时，可以通过 `--status-fd FD`
 把逐行 JSON 报告写入继承的管道。读取到 EOF，可收到随后发生的 exec 失败。
 
+如果授权路径经过符号链接（例如部分系统上的 `/bin`），严格模式会拒绝该策略。
+`--best-effort` 会跳过该授权，不跟随链接，并记录 `skipped_grant` 诊断信息，继续安装其余规则。
+该模式也会跳过不支持的字符设备（例如 `/dev/urandom`），仍支持对 `/dev/null` 的授权。
+如果没有剩余授权，受管权限仍默认拒绝。即使规则安装成功，目标程序也可能无法运行。
+如需授权访问链接指向的目录，请使用真实目录路径。
+
 ### 执行规则
 
 用静态 Cedar `file.exec` 规则授权具体的可执行文件路径或目录树。策略应包含目标程序和
 所需的可执行文件，包括适用的解释器。规则覆盖目标及其子进程。具备读取权限时，已获授权的
 解释器可以把脚本当作输入读取。
+
+授权目录树时，在同一条规则中同时匹配目录本身和它的子路径，例如
+`resource.path == "/usr" || resource.path like "/usr/*"`。
+`agent-sec-cli policy default` 输出的策略对 `/bin`、`/usr`、`/lib` 和 `/lib64`
+使用这种写法，不授予 `/tmp` 下的程序执行权限。默认策略还包含 Landlock 无法完整实施的
+读取限制，例如匹配私钥路径的规则。使用 `--best-effort` 时，请先检查诊断信息再运行程序。
 
 参数和工作目录谓词需要运行时授权。严格模式会拒绝无法映射的适用执行规则。
 `--best-effort` 继续由 Landlock 管控执行，并撤去无法映射的执行授权。如果无法映射的是

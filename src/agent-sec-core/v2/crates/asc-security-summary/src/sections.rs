@@ -31,6 +31,19 @@ fn succeeded(event: &SecurityEvent) -> bool {
     event.result == EventResult::Succeeded
 }
 
+/// The skill-ledger command: legacy events record it in `details.result`, V2
+/// audit projections only in `details.request`.
+fn skill_ledger_command(event: &SecurityEvent) -> Option<&str> {
+    [
+        result_of(event).get("command"),
+        request_of(event).get("command"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .find(|command| !command.is_empty())
+}
+
 fn render_counts(counts: &Counts) -> String {
     counts
         .iter()
@@ -321,7 +334,7 @@ pub(crate) fn skill_ledger(events: &[&SecurityEvent]) -> String {
     let mut checks: Vec<&SecurityEvent> = Vec::new();
     let mut certifications: Vec<&SecurityEvent> = Vec::new();
     for event in events {
-        match result_of(event).get("command").and_then(Value::as_str) {
+        match skill_ledger_command(event) {
             Some("check") => checks.push(event),
             Some("certify") => certifications.push(event),
             _ => {}
@@ -434,7 +447,7 @@ pub(crate) fn skill_ledger_latest_statuses(events: &[&SecurityEvent]) -> Counts 
     let checks: Vec<&SecurityEvent> = events
         .iter()
         .copied()
-        .filter(|event| result_of(event).get("command").and_then(Value::as_str) == Some("check"))
+        .filter(|event| skill_ledger_command(event) == Some("check"))
         .collect();
     let mut counts = Counts::new();
     for (_, event) in latest_check_per_skill(&checks) {
@@ -804,6 +817,67 @@ mod tests {
         let rendered = skill_ledger(&[&anonymous]);
         assert!(rendered.contains("  Checks performed: 1 (succeeded: 1, failed: 0)"));
         assert!(!rendered.contains("Skills tracked"));
+    }
+
+    #[test]
+    fn v2_events_resolve_the_command_from_the_request() {
+        let passed = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "pass"},
+            }),
+        );
+        let failed_check = failed(event(
+            "skill_ledger",
+            "2026-01-02T02:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 0},
+                "result": {"success": false, "exitCode": 1},
+            }),
+        ));
+        let certified = event(
+            "skill_ledger",
+            "2026-01-02T01:00:00+00:00",
+            json!({
+                "request": {"command": "certify", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "scanStatus": "pass", "verdict": "pass"},
+            }),
+        );
+
+        let rendered = skill_ledger(&[&passed, &failed_check, &certified]);
+        assert!(rendered.contains("  Checks performed: 2 (succeeded: 1, failed: 1)"));
+        assert!(rendered.contains("  Certifications:   1 (pass: 1)"));
+        assert!(!rendered.contains("Skills tracked"));
+    }
+
+    #[test]
+    fn a_legacy_result_command_wins_over_the_request_command() {
+        let mixed = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "scan"},
+                "result": {"command": "check", "status": "pass"},
+            }),
+        );
+        let rendered = skill_ledger(&[&mixed]);
+        assert!(rendered.contains("  Checks performed: 1 (succeeded: 1, failed: 0)"));
+    }
+
+    #[test]
+    fn the_latest_statuses_helper_resolves_the_request_command() {
+        let check = event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skill_dir": "/s/a"},
+                "result": {"status": "pass"},
+            }),
+        );
+        let counts = skill_ledger_latest_statuses(&[&check]);
+        assert_eq!(counts.get("pass"), Some(&1));
     }
 
     #[test]

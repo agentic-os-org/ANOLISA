@@ -333,7 +333,10 @@ opaque strings for path validation.
 
 Resolve package-supplied paths against the filesystem-resolved package
 root and enforce component-wise containment on the resolved target.
-Contained symlinks are allowed. At the fixed JSON paths, C1 presents the
+Contained symlinks are allowed. A Skill directory that resolves to the
+physical `skills/` directory or one of its ancestors receives `skip-skill`.
+Such a directory would claim the resources of all sibling Skills.
+At the fixed JSON paths, C1 presents the
 validated bytes and their size as regular files, including when a source
 symlink points into a dot-hidden directory inside the package. C2 presents
 the validated `skills/` directory and Skill subdirectories by their logical

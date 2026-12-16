@@ -14,7 +14,7 @@ import {
 } from "./state.js";
 import { parseWorkspaceCleanupJson } from "./config.js";
 import { persistConfig } from "./persist.js";
-import { CrontabManager, parseSchedulesUpdate } from "./cron.js";
+import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -236,9 +236,16 @@ export async function handleListCheckpoints(): Promise<{
         ? `summary (omitted: ${(cp.omittedFields ?? []).join(", ") || "details"})`
         : "full",
     ]);
-    const widths = header.map((h, i) =>
-      Math.max(h.length, ...rows.map((r) => r[i].length)),
-    );
+    // The CLI aggregates pages. Spreading every row into Math.max can
+    // exceed the runtime's argument limit. Bound only alignment padding:
+    // padEnd preserves longer values without expanding every other row.
+    const maxAlignmentWidth = 96;
+    const widths = header.map((h) => h.length);
+    for (const row of rows) {
+      for (let i = 0; i < row.length; i++) {
+        widths[i] = Math.max(widths[i], Math.min(row[i].length, maxAlignmentWidth));
+      }
+    }
     const fmt = (cols: string[]) =>
       cols.map((c, i) => c.padEnd(widths[i])).join("  ");
     const lines: string[] = [
@@ -246,8 +253,8 @@ export async function handleListCheckpoints(): Promise<{
       "",
       fmt(header),
       widths.map((w) => "-".repeat(w)).join("  "),
-      ...rows.map(fmt),
     ];
+    for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -611,9 +618,15 @@ export async function handleConfig(
       if (persistErr) {
         warnings += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
       }
-      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules))) {
-        warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-          "Config saved but cron snapshots will not run until next session start or manual retry.";
+      const diagnostics: CronSyncDiagnostics = {};
+      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
+        if (diagnostics.lockError) {
+          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
+            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
+        } else {
+          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
+            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        }
       }
       return {
         text: `cronSchedules updated: ${parsed.schedules.length > 0 ? JSON.stringify(parsed.schedules) : "(disabled)"}` + warnings,
