@@ -3237,3 +3237,25 @@ fn unsupported_vfs_uri_leaves_database_path_untouched() {
     }
     drop(recorder);
 }
+
+#[test]
+fn retrieve_totals_aggregates_hits_past_i64_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let rec = StatsRecorder::new(dir.path().join("stats.db")).unwrap();
+    for cost in [i64::MAX, 1] {
+        rec.record_retrieve_event(
+            "0123456789abcdef01234567",
+            "hit",
+            "cli",
+            Some(cost),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    }
+    let totals = rec.retrieve_totals().unwrap();
+    assert_eq!(totals.hits, 2);
+    assert_eq!(totals.retrieved_tokens, 9_223_372_036_854_775_808);
+}

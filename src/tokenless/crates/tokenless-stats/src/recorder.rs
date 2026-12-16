@@ -1898,30 +1898,30 @@ impl StatsRecorder {
     }
 
     fn read_retrieve_totals(conn: &Connection) -> StatsResult<RetrieveTotals> {
-        let mut stmt = conn.prepare(
-            "SELECT outcome, COUNT(*), COALESCE(SUM(payload_tokens), 0)
-             FROM retrieve_events GROUP BY outcome",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT outcome, COALESCE(payload_tokens, 0) FROM retrieve_events")?;
         let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;
         let mut totals = RetrieveTotals::default();
+        let mut hit_tokens: i128 = 0;
         for row in rows {
-            let (outcome, count, tokens) = row?;
+            let (outcome, tokens) = row?;
             match outcome.as_str() {
                 "hit" => {
-                    totals.hits = count as u64;
-                    totals.retrieved_tokens = u64::try_from(tokens).unwrap_or(0);
+                    totals.hits = totals.hits.saturating_add(1);
+                    hit_tokens += i128::from(tokens);
                 }
-                "miss" => totals.misses = count as u64,
-                "error" => totals.errors = count as u64,
+                "miss" => totals.misses = totals.misses.saturating_add(1),
+                "error" => totals.errors = totals.errors.saturating_add(1),
                 _ => {}
             }
         }
+        totals.retrieved_tokens = if hit_tokens <= 0 {
+            0
+        } else {
+            u64::try_from(hit_tokens).unwrap_or(u64::MAX)
+        };
         Ok(totals)
     }
 
