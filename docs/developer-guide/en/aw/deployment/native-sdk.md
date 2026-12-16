@@ -886,6 +886,47 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
   aborted). Closing an interrupted event keeps the Task usable and prevents late
   steps from reopening that event.
 
+## Mark a tool thread with the dispatch identity
+
+Use `SessionCarrier` when your runtime supplies a synchronous thread writer and
+manages policy readiness. Use one carrier per writer. Before the first private
+access, confirm that the policy is active and the SDK Task is acknowledged.
+Pass the session ID and epoch from the trusted dispatch. Keep the original
+epoch when work resumes. The writer must check the SDK instance and reject
+stale generations.
+
+The examples use application functions that read a file on the calling thread.
+`publish` receives an immutable identity with `instance_id`, `session_id` and
+`session_epoch` in Python or `instanceId`, `sessionId` and `sessionEpoch` in Node.js.
+Write the identity on the current thread. Clear it on `None` or `null`. Return
+`true` (Python `True`) only after the write succeeds. A rejected write must leave
+the previous state intact.
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+Call the carrier inside the synchronous operation on a runtime-owned thread.
+For work on another thread, call the carrier in that worker. The SDK restores
+the previous marker on return or error. If restoration fails, retire the worker
+before any other job can use the thread. Keep async scheduling, generators and
+Node.js `fs.promises` outside this boundary. If the tool returns an async
+iterable, the SDK raises `tid_carrier_unsupported_tool` without reading it.
+
+This path requires no slot registry or policy RPC. The application supplies the
+writer and verifies enforcement separately. For the existing Linux array ABI,
+use [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools).
+
 ## Cooperative attach and detach
 
 An application can publish its installed SDK listener with `instance.listen()`

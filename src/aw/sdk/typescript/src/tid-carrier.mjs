@@ -29,6 +29,26 @@ function parseRegistry(fd) {
   return sessions;
 }
 
+function deferred(fn) {
+  return types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
+    Object.prototype.toString.call(fn) !== "[object Function]";
+}
+
+// A synchronous wrapper can still return a rejected promise. The caller gets
+// the synchronous contract error and cannot handle that promise itself.
+function discardPromise(result) {
+  if (types.isPromise(result)) Promise.prototype.then.call(result, undefined, () => {});
+}
+
+function eager(result) {
+  if (typeof result?.then === "function" || typeof result?.next === "function" ||
+      typeof result?.[Symbol.asyncIterator] === "function") {
+    discardPromise(result);
+    throw new AwError("tid_carrier_unsupported_tool");
+  }
+  return result;
+}
+
 function identity(task, sessionId, sessionEpoch) {
   if (!(task instanceof Task) || !task._activeScope())
     throw new AwError("tid_carrier_session_unacknowledged");
@@ -109,8 +129,7 @@ export class TidCarrier {
   runToolSync(task, sessionId, sessionEpoch, fn) {
     if (!this.#run && !this.#open) throw new AwError("tid_carrier_closed");
     if (typeof fn !== "function" || types.isProxy(fn) ||
-        types.isAsyncFunction(fn) || types.isGeneratorFunction(fn) ||
-        Object.prototype.toString.call(fn) !== "[object Function]")
+        deferred(fn))
       throw new AwError("tid_carrier_unsupported_tool");
     const expected = identity(task, sessionId, sessionEpoch);
     let row;
@@ -126,11 +145,51 @@ export class TidCarrier {
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
     this.#run ??= this.#open();
     return this.#run(row.slot, () => {
-      const result = fn();
-      if (typeof result?.then === "function" || typeof result?.next === "function" ||
-          typeof result?.[Symbol.asyncIterator] === "function")
-        throw new AwError("tid_carrier_unsupported_tool");
-      return result;
+      return eager(fn());
     });
+  }
+}
+
+/** Publish the dispatch identity on the calling thread for a synchronous tool. */
+export class SessionCarrier {
+  #publish;
+  #current = null;
+  #failed = false;
+
+  constructor(publish) {
+    if (typeof publish !== "function" || types.isProxy(publish) || deferred(publish))
+      throw new AwError("tid_carrier_invalid_writer");
+    this.#publish = publish;
+  }
+
+  #write(marker) {
+    const result = this.#publish(marker);
+    if (result !== true) {
+      discardPromise(result);
+      throw new AwError("tid_carrier_publication_failed");
+    }
+  }
+
+  runToolSync(task, sessionId, sessionEpoch, fn) {
+    if (typeof fn !== "function" || types.isProxy(fn) ||
+        deferred(fn))
+      throw new AwError("tid_carrier_unsupported_tool");
+    if (this.#failed) throw new AwError("tid_carrier_publication_failed");
+    const { instance_id: instanceId } = identity(task, sessionId, sessionEpoch);
+    const marker = Object.freeze({ instanceId, sessionId, sessionEpoch });
+    const previous = this.#current;
+    this.#write(marker);
+    this.#current = marker;
+    try {
+      return eager(fn());
+    } finally {
+      this.#current = previous;
+      try {
+        this.#write(previous);
+      } catch (error) {
+        this.#failed = true;
+        throw error;
+      }
+    }
   }
 }

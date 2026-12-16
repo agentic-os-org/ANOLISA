@@ -1,7 +1,7 @@
 """Attribute trusted Python tool execution to AW sessions on Linux (TID ABI v1)."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -31,6 +31,7 @@ from aw_sdk._tid_map import (
 )
 from aw_sdk._tid_streams import AsyncGeneratorSteps, GeneratorSteps, StreamLifetimes
 from aw_sdk.client import Task
+from aw_sdk.session_carrier import _async_tool, _eager, _tool_identity
 from aw_sdk.transport import AwError
 
 __all__ = [
@@ -231,17 +232,7 @@ class TidCarrier:
 
     def _tool_request(self, task: Task, session_id: str, session_epoch: str):
         self._check()
-        if not isinstance(task, Task) or not task._active_scope():
-            raise AwError("tid_carrier_session_unacknowledged")
-        identity = dict(
-            cwd=task.cwd,
-            adapter=task.instance.capabilities.get("adapter"),
-            binding_id=task.instance.target,
-            instance_id=task.connection["handle"]["binding"]["instance_id"],
-            session_epoch=session_epoch,
-        )
-        if any(not isinstance(v, str) or not v.strip() for v in (session_id, *identity.values())):
-            raise AwError("tid_carrier_binding_mismatch")
+        identity = _tool_identity(task, session_id, session_epoch)
         try:
             bound = self.bind_request(session_id, **identity)
         except FileNotFoundError as error:
@@ -264,33 +255,19 @@ class TidCarrier:
         Keep the Scope and carrier open through completion of all tool work.
         An active registry row proves identity only, not kernel policy readiness.
         """
-        call = function if inspect.isroutine(function) else getattr(function, "__call__", None)
-        if not callable(function) or any(
-            inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn)
-            for fn in (function, call)
-        ):
-            raise AwError("tid_carrier_unsupported_tool")
-
-        def eager(result):
-            if inspect.isawaitable(result) or isinstance(result, (Iterator, AsyncIterator)):
-                if inspect.iscoroutine(result):
-                    result.close()
-                raise AwError("tid_carrier_unsupported_tool")
-            return result
-
-        if inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(call):
+        if _async_tool(function):
 
             async def run():
                 with self._tool_request(task, session_id, session_epoch):
                     slot = self._session()
                     result = await self._await(slot, function, *args, **kwargs)
                     with self._scope(slot):
-                        return eager(result)
+                        return _eager(result)
 
             return run()
 
         with self._tool_request(task, session_id, session_epoch), self._scope(self._session()):
-            return eager(function(*args, **kwargs))
+            return _eager(function(*args, **kwargs))
 
     def _register(self) -> int:
         tid = threading.get_native_id()

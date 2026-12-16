@@ -668,6 +668,39 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
   调用 `await task.closeEvent(hook, originalPayload)`（即使调用方 signal 已取消，仍使用独立有界请求执行清理）。
   成功关闭后 Task 保持可用，且阻止迟到步骤重开该事件。
 
+## 在工具执行线程上标记派发身份
+
+运行时提供同步线程写入函数并负责确认策略就绪时，使用 `SessionCarrier`。每个写入函数复用一个实例。
+首次访问私有数据前，确认策略已生效且 SDK Task 已获确认。使用可信派发携带的会话 ID 和代次。
+任务恢复时沿用原代次。写入函数须核对 SDK 实例并拒绝过期代次。
+
+示例中的文件读取函数由应用提供，在调用线程上同步执行。`publish` 接收只读身份。
+Python 字段为 `instance_id`、`session_id`、`session_epoch`，Node.js 字段为
+`instanceId`、`sessionId`、`sessionEpoch`。将身份写入当前线程。收到 `None` 或 `null` 时清除标记。
+仅在写入成功后返回 `true`（Python 使用 `True`）。拒绝写入时保留原状态。
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+在运行时管理的线程上调用同步工具。若任务由其他线程执行，在实际工作线程内调用载体。
+工具返回或抛出异常时，SDK 恢复上一层标记。恢复失败时立即停用该 Worker，防止其他任务复用该线程。
+异步调度、生成器和 Node.js 的 `fs.promises` 需在此边界之外处理。
+若工具返回异步可迭代对象，SDK 会在读取前抛出 `tid_carrier_unsupported_tool` 错误。
+
+此路径无需 Slot 注册表或策略 RPC。应用提供写入函数，并单独验证防护效果。
+使用现有 Linux 数组 ABI 时，参见 [TidCarrier](../providers/sec-core.md)。
+
 ## 协作式 attach 与 detach
 
 应用调用 `instance.listen()` 即可发布 SDK 监听，可在 AW 启动前运行。后台控制只能在 `start()` 与

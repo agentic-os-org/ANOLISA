@@ -60,7 +60,7 @@ session.start:
 Registry contract (`aw-sec-session-registry/v1alpha2`):
 - Keys join root `identity.instance.instance_id` and native session ID with `\u0000` (callback scopes create no extra rows; reads `v1alpha1` and upgrades on next write—drain active sessions before upgrades or rollbacks).
 - Starts return `session_bound` (idempotent on identical metadata; conflicting metadata or re-opening a retired ID returns `session_binding_conflict`); ends return `session_ended`. Stores `session_binding_epoch` (fallback `session_epoch`) as `session_epoch`.
-- With `notify_daemon: true`, calls V2 daemon `session.bind` using `identity.session.binding_generation`, holding new slots as `pending: true, active: false` until confirmed (if a reply is lost after rename, replay the exact event with the same ownership and epoch).
+- With `notify_daemon: true`, the Provider calls V2 daemon `session.bind` with `identity.session.binding_generation`. New slots stay `pending: true, active: false` until confirmation. After a lost reply, check the binding even if the event reports `coverage=checked`. If the event has closed, retry on a fresh Task under the same registration with the original session ID, ownership and epoch. Reusing the closed event returns `native_event_closed`.
 - See [ABI header](../../../../../providers/agent-sec-core/include/tid_session_abi.h) and [Python carrier setup](../deployment/python-sdk.md#attribute-native-tool-threads).
 
 ### Attribute custom SDK tools
@@ -114,6 +114,8 @@ carrier = TidCarrier.from_bpf_pin(pin, SessionSlotResolver(registry_path))
 # Inside an admitted tool
 text = carrier.run_tool(task, session_id, epoch, Path(path).read_text)
 ```
+
+Return the completed result from the tool. Python `run_tool` rejects async iterables with `tid_carrier_unsupported_tool`.
 
 **Node.js**. Compile the optional native addon in the application directory
 after each SDK upgrade. Set `NODE_INCLUDE` if `node_api.h` is outside
