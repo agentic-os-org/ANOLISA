@@ -852,6 +852,22 @@ fn record_selection_preserves_numeric_outliers_with_enough_samples() {
 }
 
 #[test]
+fn record_selection_keeps_outliers_when_finite_values_overflow_raw_moments() {
+    let mut values = (0..100)
+        .map(|index| format!(r#"{{"id":{index},"latency":1e308}}"#))
+        .collect::<Vec<_>>();
+    let baseline_text = format!("[{}]", values.join(","));
+    let baseline = select_record_indices(items(&parsed(&baseline_text)));
+    let outlier = (RECORD_HEAD_ITEMS..values.len() - RECORD_TAIL_ITEMS)
+        .find(|index| !baseline.contains(index))
+        .unwrap();
+    values[outlier] = format!(r#"{{"id":{outlier},"latency":1.7e308}}"#);
+
+    let input = format!("[{}]", values.join(","));
+    assert!(select_record_indices(items(&parsed(&input))).contains(&outlier));
+}
+
+#[test]
 fn critical_records_can_exceed_the_normal_budget() {
     let mut values = records(80);
     for record in values.iter_mut().take(60).skip(20) {
