@@ -146,8 +146,19 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
 /// Parse a single line from `systemctl list-units --no-legend` output.
 ///
 /// Expected columns: UNIT  LOAD  ACTIVE  SUB  DESCRIPTION...
+///
+/// Failed units carry a leading status marker column (`●`, or `*` when UTF-8
+/// output is disabled) that `--no-legend` does not suppress; it is never part
+/// of a unit name, so a standalone marker token is dropped before parsing.
 fn parse_svc_list_line(line: &str) -> Option<SvcStatus> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
+    let mut parts = line.split_whitespace().peekable();
+    if parts
+        .peek()
+        .is_some_and(|first| *first == "●" || *first == "*")
+    {
+        parts.next();
+    }
+    let parts: Vec<&str> = parts.collect();
     if parts.len() < 4 {
         return None;
     }
@@ -628,6 +639,43 @@ mod tests {
         assert_eq!(svc.name, "apt-daily");
         assert!(svc.active);
         assert_eq!(svc.state, SvcState::Stopped);
+    }
+
+    #[test]
+    fn test_parse_svc_list_line_failed_without_marker() {
+        let line = "w3-failed.service loaded failed failed Failing fixture";
+        let svc = parse_svc_list_line(line).unwrap();
+        assert_eq!(svc.name, "w3-failed");
+        assert!(!svc.active);
+        assert_eq!(svc.state, SvcState::Failed);
+        assert_eq!(svc.description, Some("Failing fixture".to_string()));
+    }
+
+    #[test]
+    fn test_parse_svc_list_line_failed_with_utf8_marker() {
+        let line = "● w3-failed.service loaded failed failed Failing fixture";
+        let svc = parse_svc_list_line(line).unwrap();
+        assert_eq!(svc.name, "w3-failed");
+        assert!(!svc.active);
+        assert_eq!(svc.state, SvcState::Failed);
+        assert_eq!(svc.description, Some("Failing fixture".to_string()));
+    }
+
+    #[test]
+    fn test_parse_svc_list_line_failed_with_ascii_marker() {
+        // systemctl prints "*" instead of "●" when UTF-8 output is disabled.
+        let line = "* w3-failed.service loaded failed failed Failing fixture";
+        let svc = parse_svc_list_line(line).unwrap();
+        assert_eq!(svc.name, "w3-failed");
+        assert!(!svc.active);
+        assert_eq!(svc.state, SvcState::Failed);
+        assert_eq!(svc.description, Some("Failing fixture".to_string()));
+    }
+
+    #[test]
+    fn test_parse_svc_list_line_marker_without_unit_columns_is_skipped() {
+        let line = "● failed.service loaded failed";
+        assert!(parse_svc_list_line(line).is_none());
     }
 
     // --- validate_state_filter tests ---
