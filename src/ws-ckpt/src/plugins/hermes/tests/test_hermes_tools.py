@@ -5,7 +5,9 @@ _json/_ok/_err, check_ws_ckpt_available, map helpers) and handler dispatch
 with subprocess mocked out.
 """
 
+import errno
 import json
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -899,6 +901,142 @@ class TestHandleWsCkptConfig:
         result = json.loads(handle_ws_ckpt_config({"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}))
         assert result["success"] is True
         assert "WARNING" in result["output"]
+        assert "after 3 attempts" in result["output"]
+
+    def test_cronSchedules_lock_timeout_surfaces_lockdir_and_recovery_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab due to cron lock failure" in output
+        assert lock_dir in output
+        assert "Timed out acquiring cron lock directory" in output
+        assert "Confirm no live holder process is running" in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "after 3 attempts" not in output
+        assert "manual retry" not in output
+        assert os.path.isdir(lock_dir)
+
+    def test_cronSchedules_lock_os_error_surfaces_detail_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch(
+                "hermes.cron.os.mkdir",
+                side_effect=OSError(errno.EROFS, "Read-only file system"),
+            ),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab due to cron lock failure" in output
+        assert lock_dir in output
+        assert "EROFS" in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "after 3 attempts" not in output
+
+    def test_cronSchedules_crontab_command_failure_remains_distinct_from_lock_failure(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/ws"
+        mock_mgr.config.cron_schedules = []
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.cron.shutil.which", return_value="/usr/bin/ws-ckpt"),
+            patch("hermes.cron._read_crontab", return_value=None),
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "cronSchedules", "value": 'add "0 * * * *"'}
+                )
+            )
+
+        assert result["success"] is True
+        output = result["output"]
+        assert "WARNING: Failed to sync crontab after 3 attempts" in output
+        assert lock_dir not in output
+        assert "rmdir" not in output
+
+    def test_workspace_update_surfaces_migrate_lock_timeout_in_tool_output(
+        self, tmp_path, monkeypatch
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-test.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        mock_mgr = MagicMock()
+        mock_mgr.config.workspace = "/old"
+        mock_mgr.config.cron_schedules = ["0 * * * *"]
+        with (
+            patch("hermes.tools.get_manager", return_value=mock_mgr),
+            patch("hermes.tools._persist_plugin_yaml", return_value=""),
+            patch("hermes.tools._reject_if_cwd_inside_workspace", return_value=None),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            result = json.loads(
+                handle_ws_ckpt_config(
+                    {"action": "update", "key": "workspace", "value": "/new"}
+                )
+            )
+            mock_read.assert_not_called()
+
+        assert result["success"] is True
+        output = result["output"]
+        assert lock_dir in output
+        assert f"`rmdir {lock_dir}`" in output
+        assert "crontab -e" not in output
+        assert "manual retry" not in output
 
     @patch("hermes.tools._persist_plugin_yaml", return_value="save error")
     @patch("hermes.tools.get_manager")
