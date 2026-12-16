@@ -391,6 +391,15 @@ command、path 等原始 request。兼容迁移不得无意改变；进一步数
 - result 删除 `redacted_text`；
 - error message 固定为 `pii_scan error details omitted from audit`，保留 error type。
 
+#### `prompt_scan`
+
+本地 event 绝不能保存原始 `text`、`history` 或 `assistant_response`：
+
+- request 只保留 `mode`、`source`、`model`、`text_length`、`text_bytes`、`text_sha256`；
+- result finding 删除包含匹配原文的 `evidence`，保留 `rule_id`、`title`、`message`、`category`；
+- result `summary` 删除引用的匹配原文片段；
+- sanitizer 不得修改返回给调用方的原始 `ActionResult.data/stdout`。
+
 #### `skill_ledger`
 
 - request 中非 null `passphrase` 必须替换为 `[REDACTED]`；
