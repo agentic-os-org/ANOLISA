@@ -365,6 +365,9 @@ async fn run(
         );
     }
     let cleanup = pap.clone();
+    // After a burst of scope removals, resident memory can stay high even after
+    // discovery workers exit. Measure live allocations and allocator retention before
+    // considering idle reclamation. Keep reclamation off the policy revocation path.
     if let Err(error) = policy_runtime.set_scope_cleanup(move || {
         if let Err(error) = cleanup.sweep_deleting_scopes() {
             tracing::warn!(target: "asc_process_diagnostic", %error,

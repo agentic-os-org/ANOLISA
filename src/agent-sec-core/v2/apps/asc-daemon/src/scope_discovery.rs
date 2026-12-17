@@ -78,6 +78,9 @@ impl asc_pap::ScopeDiscovery for ScopeDiscoveryRegistry {
         if jobs.len() >= MAX_DISCOVERY_JOBS {
             return Err(PapError::Unavailable);
         }
+        // Each scope currently owns a worker that scans /proc. A future implementation
+        // could share one scan across scopes while keeping process matching, generation
+        // checks and cancellation independent for each scope.
         let job = ScopeDiscoveryJob::spawn(
             scope.clone(),
             PathBuf::from("/proc"),

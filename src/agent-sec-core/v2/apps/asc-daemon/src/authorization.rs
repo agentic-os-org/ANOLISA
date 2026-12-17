@@ -43,6 +43,8 @@ impl<R: PapRepository> PapAuthorizationPolicy<R> {
             {
                 return Ok(Arc::clone(runtime));
             }
+            // The old generation is no longer usable. In-flight requests retain their own Arc.
+            *active = None;
             let runtime = Arc::new(load(&policies)?);
             *active = Some((policies.generation, Arc::clone(&runtime)));
             Ok(runtime)
@@ -167,6 +169,22 @@ mod tests {
             empty.evaluate(&request(), 100).unwrap().verdict,
             asc_daemon_protocol::authorization::DecisionVerdict::Deny
         );
+    }
+
+    #[test]
+    fn releases_the_retired_runtime_before_compiling_its_replacement() {
+        let (pap, authorization) = fixture();
+        let retired = Arc::downgrade(&authorization.current_runtime().unwrap());
+        assert!(retired.upgrade().is_some());
+        let policy = &pap.list_policies(1, 0).unwrap().items[0];
+        pap.delete_policy_revision(&policy.policy_id, policy.revision)
+            .unwrap();
+        authorization
+            .current_runtime_with(|policies| {
+                assert!(retired.upgrade().is_none());
+                compile(policies)
+            })
+            .unwrap();
     }
 
     #[test]

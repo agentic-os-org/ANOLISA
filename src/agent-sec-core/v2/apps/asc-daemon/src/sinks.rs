@@ -234,6 +234,12 @@ mod tests {
         assert_eq!(decision.reason, "Launch restricted.");
         pap.delete_policy_revision(&policy.policy_id, policy.revision)
             .unwrap();
+        // Force the cache to retire the old runtime before its receipt arrives.
+        let mut next = request.clone();
+        next.request_id = "r2".into();
+        next.context.execution_id = "e2".into();
+        let current = service.evaluate(peer, &next, 101).unwrap();
+        assert_ne!(current.policy_version, decision.policy_version);
         let receipt = ExecutionReceipt {
             decision_id: decision.decision_id,
             request_id: decision.request_id,
