@@ -650,6 +650,8 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
+在 Python 使用 ASCII 文件系统编码的 POSIX 系统上，脚本按 UTF-8 编码查找配置中
+`trace_dir` 指定的目录，并在写入成功后正确显示 UTF-8 输出文件名。
 
 | 问题 | 修复 |
 |---|---|

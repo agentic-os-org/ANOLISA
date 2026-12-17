@@ -66,6 +66,7 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_BASE_DIR = REPO_DIR
+_ASCII_FS = os.name == "posix" and sys.getfilesystemencoding() == "ascii"
 
 
 def find_latest_trace_dir(base: Path) -> Path | None:
@@ -95,6 +96,9 @@ def resolve_input(args) -> Path:
             directory = (defaults or {}).get("trace_dir")
             if directory is not None and not isinstance(directory, str):
                 raise ValueError("defaults.trace_dir must be a string or null")
+            if directory and _ASCII_FS:
+                # Match the filesystem representation of UTF-8 paths passed via argv.
+                directory = os.fsdecode(directory.encode("utf-8"))
         except (OSError, ValueError, yaml.YAMLError) as error:
             print(f"Error reading {config_path}: {error}", file=sys.stderr)
             sys.exit(1)
@@ -262,7 +266,11 @@ def main():
     if args.output:
         newline = "" if args.format == "csv" else None
         write_summary(args.output, output, newline, sources, parser)
-        print(f"Written to {args.output}")
+        display_path = args.output
+        if _ASCII_FS:
+            # Recover the original bytes for display only, after the file is closed.
+            display_path = os.fsencode(display_path).decode("utf-8", "backslashreplace")
+        print(f"Written to {display_path}")
     elif args.format == "csv":
         # csv.writer already terminated every record, including the last.
         if hasattr(sys.stdout, "reconfigure"):
