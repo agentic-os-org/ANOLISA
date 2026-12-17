@@ -38,8 +38,16 @@ from pathlib import Path
 
 # Matches a per-plugin failure line from ``openclaw plugins doctor``, e.g.
 #   - lmstudio [load]: No "exports" main defined in .../package.json
-#   - foo [init]: boom
-_PLUGIN_ERROR_RE = re.compile(r"^- (\S+) \[(load|init)\]: (.+)$", re.MULTILINE)
+#     - foo [init]: boom
+_PLUGIN_ERROR_RE = re.compile(
+    r"^[ \t]*-[ \t]+(\S+)[ \t]+\[(load|init)\]:[ \t]*(.+)$",
+    re.MULTILINE,
+)
+
+# Strips ANSI CSI/OSC color & terminal control sequences before pattern matching.
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))"
+)
 
 # Substrings that, if present in doctor output, indicate a broken install.
 _FATAL_MARKERS = (
@@ -52,6 +60,11 @@ _DOCTOR_TIMEOUT = 30
 _DOCKER_TIMEOUT = 15
 
 
+def _clean_cli_output(text: str) -> str:
+    """Strip ANSI escape sequences and normalize CRLF line endings."""
+    return _ANSI_ESCAPE_RE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+
+
 def check_openclaw_plugins() -> list[str]:
     """Run ``openclaw plugins doctor`` and report plugin load failures.
 
@@ -62,14 +75,18 @@ def check_openclaw_plugins() -> list[str]:
             ["openclaw", "plugins", "doctor"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_DOCTOR_TIMEOUT,
         )
     except FileNotFoundError:
         return ["'openclaw' command not found (is openclaw installed?)"]
     except subprocess.TimeoutExpired:
         return [f"'openclaw plugins doctor' timed out after {_DOCTOR_TIMEOUT}s"]
+    except OSError as exc:
+        return [f"failed to execute 'openclaw plugins doctor': {exc}"]
 
-    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    output = _clean_cli_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
 
     errors: list[str] = []
     for plugin, phase, msg in _PLUGIN_ERROR_RE.findall(output):
@@ -96,15 +113,20 @@ def check_docker() -> list[str]:
             ["docker", "info"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_DOCKER_TIMEOUT,
         )
     except FileNotFoundError:
         return ["'docker' command not found (is Docker installed?)"]
     except subprocess.TimeoutExpired:
         return [f"'docker info' timed out after {_DOCKER_TIMEOUT}s"]
+    except OSError as exc:
+        return [f"failed to execute 'docker info': {exc}"]
 
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        combined = _clean_cli_output(proc.stderr or proc.stdout or "").strip()
+        detail = [line.strip() for line in combined.splitlines() if line.strip()]
         tail = detail[-1] if detail else f"exit code {proc.returncode}"
         return [f"docker daemon not reachable: {tail}"]
 
@@ -141,6 +163,42 @@ def _resolve_project_root(task_dir: Path) -> Path:
     return project_root
 
 
+def _fixture_exists_within_root(base: Path, rel_path: str, allowed_root: Path) -> bool:
+    """Return True if *base / rel_path* exists and stays within *allowed_root*."""
+    try:
+        rel = Path(rel_path)
+    except (TypeError, ValueError):
+        return False
+    if rel.is_absolute() or rel.drive or rel.root:
+        return False
+    candidate = base / rel
+    try:
+        resolved = candidate.resolve(strict=False)
+        if not resolved.is_relative_to(allowed_root):
+            return False
+        return candidate.exists()
+    except OSError:
+        return False
+
+
+def _extract_declared_fixtures(ty: object) -> list[object]:
+    """Safely extract declared sandbox/fixture entries from parsed task.yaml."""
+    if not isinstance(ty, dict):
+        return []
+    raw_files = ty.get("sandbox_files")
+    if not raw_files:
+        env = ty.get("environment")
+        if isinstance(env, dict):
+            raw_files = env.get("fixtures")
+    if not raw_files:
+        return []
+    if isinstance(raw_files, str):
+        return [raw_files]
+    if isinstance(raw_files, list):
+        return raw_files
+    return [raw_files]
+
+
 def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
     """Report declared ``sandbox_files`` that cannot be resolved on disk.
 
@@ -164,22 +222,24 @@ def find_missing_fixtures(task_dirs: list[str]) -> dict[str, list[str]]:
         except Exception:
             continue
 
-        file_list = ty.get("sandbox_files") or []
-        if not file_list:
-            env = ty.get("environment") or {}
-            file_list = env.get("fixtures") or []
+        file_list = _extract_declared_fixtures(ty)
         if not file_list:
             continue
 
         task_root = Path(td)
         project_root = _resolve_project_root(task_root)
+        allowed_root = project_root.resolve(strict=False)
         not_found: list[str] = []
-        for rel_path in file_list:
-            if (task_root / rel_path).exists():
+        for entry in file_list:
+            if not isinstance(entry, str) or not entry.strip():
+                not_found.append(entry if isinstance(entry, str) else repr(entry))
                 continue
-            if (project_root / rel_path).exists():
+            rel_path = entry.strip()
+            if _fixture_exists_within_root(task_root, rel_path, allowed_root):
                 continue
-            not_found.append(rel_path)
+            if _fixture_exists_within_root(project_root, rel_path, allowed_root):
+                continue
+            not_found.append(entry)
 
         if not_found:
             missing[task_yaml] = not_found
