@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1806,20 +1807,66 @@ pub async fn sweep_zombie_subvolumes(
 ///
 /// Uses `std::process::Command` (blocking) inside `spawn_blocking` to avoid
 /// tokio setting the pipe fd to O_NONBLOCK, which causes `btrfs receive --dump`
-/// to fail with EAGAIN ("Resource temporarily unavailable").
+/// to fail with EAGAIN ("Resource temporarily unavailable"). Dropping the
+/// returned future signals the blocking pipeline to kill and reap both children.
 pub async fn diff_between_snapshots(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
+    let cancel = DiffCancellation::new();
+    let _guard = cancel.guard();
+    diff_between_snapshots_with_cancel(snap_from, snap_to, &cancel).await
+}
+
+#[derive(Clone, Default)]
+struct DiffCancellation(Arc<AtomicBool>);
+
+impl DiffCancellation {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn guard(&self) -> DiffCancellationGuard {
+        DiffCancellationGuard(self.clone())
+    }
+}
+
+struct DiffCancellationGuard(DiffCancellation);
+
+impl Drop for DiffCancellationGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+async fn diff_between_snapshots_with_cancel(
+    snap_from: &Path,
+    snap_to: &Path,
+    cancel: &DiffCancellation,
+) -> Result<Vec<DiffEntry>> {
     info!(
         "computing diff between {} and {}",
         snap_from.display(),
         snap_to.display()
     );
+    if cancel.is_cancelled() {
+        bail!("snapshot diff cancelled");
+    }
 
     let snap_from = snap_from.to_path_buf();
     let snap_to = snap_to.to_path_buf();
+    let cancel = cancel.clone();
 
-    tokio::task::spawn_blocking(move || diff_between_snapshots_blocking(&snap_from, &snap_to))
-        .await
-        .context("diff task panicked")?
+    tokio::task::spawn_blocking(move || {
+        diff_between_snapshots_blocking(&snap_from, &snap_to, &cancel)
+    })
+    .await
+    .context("diff task panicked")?
 }
 
 /// Name of the daemon-owned directory under the backend data root that
@@ -2075,7 +2122,8 @@ pub(crate) async fn warn_legacy_diff_tmp_snapshots(snapshots_root: &Path) {
 /// Creates a temporary read-only snapshot of `live_subvol` inside `tmp_dir`
 /// (the workspace's daemon-owned directory under `<data-root>/.diff-tmp/`),
 /// runs the diff, then removes the temporary snapshot and the now-empty
-/// directory regardless of outcome.
+/// directory regardless of outcome. If the caller is cancelled, a detached
+/// inner task observes the cancellation signal and still performs that cleanup.
 ///
 /// `fs_root` is the backend filesystem root used for space-risk assessment:
 /// the temp snapshot is read-only and shares extents (little space to free),
@@ -2088,55 +2136,79 @@ pub async fn diff_against_live(
     tmp_dir: &Path,
     fs_root: &Path,
 ) -> Result<Vec<DiffEntry>> {
-    use std::hash::{BuildHasher, Hasher, RandomState};
+    let cancel = DiffCancellation::new();
+    let _guard = cancel.guard();
+    let snap_from = snap_from.to_path_buf();
+    let live_subvol = live_subvol.to_path_buf();
+    let tmp_dir = tmp_dir.to_path_buf();
+    let fs_root = fs_root.to_path_buf();
 
-    // Sweep leftovers from an interrupted prior diff BEFORE creating the new
-    // one. Both daemon diff entry points hold the workspace mutation lock
-    // across this call, so nothing else can own a live entry here; entries
-    // whose space-aware delete fails warn and stay for the next sweep
-    // instead of being treated as cleaned.
-    sweep_diff_tmp_dir(tmp_dir, fs_root).await;
+    // Keep cleanup in a detached inner task. Dropping the caller's future sets
+    // the cancellation flag, but this task still removes the temporary snapshot
+    // after the cancellable diff pipeline stops its children.
+    tokio::spawn(async move {
+        use std::hash::{BuildHasher, Hasher, RandomState};
 
-    // The temp snapshot is a subvolume creation too (#7234).
-    ensure_create_allowed(fs_root).await?;
+        if cancel.is_cancelled() {
+            bail!("snapshot diff cancelled");
+        }
 
-    tokio::fs::create_dir_all(tmp_dir).await.with_context(|| {
-        format!(
-            "failed to create internal diff temp directory {}",
-            tmp_dir.display()
-        )
-    })?;
+        // Sweep leftovers from an interrupted prior diff BEFORE creating the new
+        // one. Both daemon diff entry points hold the workspace mutation lock
+        // across this call, so nothing else can own a live entry here; entries
+        // whose space-aware delete fails warn and stay for the next sweep
+        // instead of being treated as cleaned.
+        sweep_diff_tmp_dir(&tmp_dir, &fs_root).await;
 
-    let h = RandomState::new().build_hasher().finish();
-    let tmp_snap = tmp_dir.join(format!("{:06x}", h & 0xFFFFFF));
+        // The temp snapshot is a subvolume creation too (#7234).
+        ensure_create_allowed(&fs_root).await?;
 
-    if let Err(e) = create_snapshot(live_subvol, &tmp_snap, true).await {
-        // Best-effort removal of whatever a partially failed create left
-        // behind; the directory itself only disappears when empty.
-        let _ = delete_subvolume_space_aware(&tmp_snap, fs_root).await;
-        let _ = tokio::fs::remove_dir(tmp_dir).await;
-        return Err(e).context("failed to create temporary snapshot of live workspace for diff");
-    }
+        tokio::fs::create_dir_all(&tmp_dir).await.with_context(|| {
+            format!(
+                "failed to create internal diff temp directory {}",
+                tmp_dir.display()
+            )
+        })?;
 
-    let result = diff_between_snapshots(snap_from, &tmp_snap).await;
+        let h = RandomState::new().build_hasher().finish();
+        let tmp_snap = tmp_dir.join(format!("{:06x}", h & 0xFFFFFF));
 
-    // Reassess after the diff because send/receive activity can materially
-    // change free data or metadata space. Cleanup still runs when diff fails.
-    if let Err(e) = delete_subvolume_space_aware(&tmp_snap, fs_root).await {
-        warn!(
-            error = %e,
-            path = %tmp_snap.display(),
-            "failed to remove temp diff snapshot; will retry on the next diff or bootstrap"
-        );
-    }
-    // Remove the per-diff directory when empty; a temp snapshot whose delete
-    // failed above stays put and is retried by the next sweep.
-    let _ = tokio::fs::remove_dir(tmp_dir).await;
-    result
+        if let Err(e) = create_snapshot(&live_subvol, &tmp_snap, true).await {
+            // Best-effort removal of whatever a partially failed create left
+            // behind; the directory itself only disappears when empty.
+            let _ = delete_subvolume_space_aware(&tmp_snap, &fs_root).await;
+            let _ = tokio::fs::remove_dir(&tmp_dir).await;
+            return Err(e)
+                .context("failed to create temporary snapshot of live workspace for diff");
+        }
+
+        let result = diff_between_snapshots_with_cancel(&snap_from, &tmp_snap, &cancel).await;
+
+        // Reassess after the diff because send/receive activity can materially
+        // change free data or metadata space. Cleanup still runs when diff fails
+        // or the outer caller was cancelled.
+        if let Err(e) = delete_subvolume_space_aware(&tmp_snap, &fs_root).await {
+            warn!(
+                error = %e,
+                path = %tmp_snap.display(),
+                "failed to remove temp diff snapshot; will retry on the next diff or bootstrap"
+            );
+        }
+        // Remove the per-diff directory when empty; a temp snapshot whose delete
+        // failed above stays put and is retried by the next sweep.
+        let _ = tokio::fs::remove_dir(&tmp_dir).await;
+        result
+    })
+    .await
+    .context("diff cleanup task panicked")?
 }
 
 /// Blocking implementation of snapshot diff using `btrfs send | btrfs receive --dump`.
-fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<Vec<DiffEntry>> {
+fn diff_between_snapshots_blocking(
+    snap_from: &Path,
+    snap_to: &Path,
+    cancel: &DiffCancellation,
+) -> Result<Vec<DiffEntry>> {
     use std::process::{Command as StdCommand, Stdio};
 
     let sender = StdCommand::new("btrfs")
@@ -2150,7 +2222,7 @@ fn diff_between_snapshots_blocking(snap_from: &Path, snap_to: &Path) -> Result<V
 
     let mut receiver = StdCommand::new("btrfs");
     receiver.args(["receive", "--dump"]);
-    let parsed = run_btrfs_diff_pipeline(sender, receiver)?;
+    let parsed = run_btrfs_diff_pipeline(sender, receiver, cancel)?;
     Ok(drop_unchanged_capability_entries(parsed, |path| {
         capability_xattr_unchanged(snap_from, snap_to, path)
     }))
@@ -2235,9 +2307,11 @@ fn read_capability_xattr(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 fn run_btrfs_diff_pipeline(
     mut sender: std::process::Child,
     mut receiver: std::process::Command,
+    cancel: &DiffCancellation,
 ) -> Result<ParsedDiff> {
     use std::io::Read;
     use std::process::Stdio;
+    use std::thread;
 
     let Some(sender_stdout) = sender.stdout.take() else {
         terminate_and_reap(&mut sender);
@@ -2251,7 +2325,7 @@ fn run_btrfs_diff_pipeline(
     // Drain diagnostics concurrently: a full stderr pipe otherwise prevents
     // send from closing its stdout, so receive can never reach EOF.
     const MAX_SEND_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
-    let diagnostic_reader = std::thread::Builder::new().spawn(move || {
+    let diagnostic_reader = thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
         sender_stderr
             .by_ref()
@@ -2268,36 +2342,125 @@ fn run_btrfs_diff_pipeline(
         }
     };
 
-    // std::process::ChildStdout implements Into<Stdio>, keeping the fd in blocking mode
-    let receiver_output = receiver
+    // Keep the pipe fd in blocking mode, but spawn the receiver explicitly so
+    // the blocking task can poll cancellation instead of waiting inside
+    // Child::output() while the caller has already gone away.
+    let mut receiver = match receiver
         .stdin(sender_stdout)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output();
-
-    let receiver_output = match receiver_output {
-        Ok(output) => output,
+        .spawn()
+    {
+        Ok(receiver) => receiver,
         Err(err) => {
             terminate_and_reap(&mut sender);
             let _ = diagnostic_reader.join();
             return Err(err).context("failed to run btrfs receive --dump");
         }
     };
+    let Some(mut receiver_stdout) = receiver.stdout.take() else {
+        terminate_and_reap(&mut sender);
+        terminate_and_reap(&mut receiver);
+        let _ = diagnostic_reader.join();
+        bail!("Failed to capture btrfs receive stdout");
+    };
+    let Some(mut receiver_stderr) = receiver.stderr.take() else {
+        terminate_and_reap(&mut sender);
+        terminate_and_reap(&mut receiver);
+        let _ = diagnostic_reader.join();
+        bail!("Failed to capture btrfs receive stderr");
+    };
 
-    // A failing receiver will no longer consume the stream. Do not wait for
-    // a sender that may still be running or blocked on that stream.
-    if !receiver_output.status.success() {
-        let _ = sender.kill();
-    }
-
-    let sender_status = match sender.wait() {
-        Ok(status) => status,
+    let receiver_stdout_reader = thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        receiver_stdout.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let receiver_stdout_reader = match receiver_stdout_reader {
+        Ok(reader) => reader,
         Err(err) => {
             terminate_and_reap(&mut sender);
+            terminate_and_reap(&mut receiver);
             let _ = diagnostic_reader.join();
-            return Err(err).context("failed to wait for btrfs send");
+            return Err(err).context("failed to start btrfs receive stdout reader");
         }
     };
+    let receiver_stderr_reader = thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        receiver_stderr.read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    });
+    let receiver_stderr_reader = match receiver_stderr_reader {
+        Ok(reader) => reader,
+        Err(err) => {
+            terminate_and_reap(&mut sender);
+            terminate_and_reap(&mut receiver);
+            let _ = receiver_stdout_reader.join();
+            let _ = diagnostic_reader.join();
+            return Err(err).context("failed to start btrfs receive stderr reader");
+        }
+    };
+
+    let mut sender_status = None;
+    let mut receiver_status = None;
+    loop {
+        if cancel.is_cancelled() {
+            terminate_and_reap(&mut sender);
+            terminate_and_reap(&mut receiver);
+            let _ = receiver_stdout_reader.join();
+            let _ = receiver_stderr_reader.join();
+            let _ = diagnostic_reader.join();
+            bail!("snapshot diff cancelled");
+        }
+
+        if receiver_status.is_none() {
+            match receiver.try_wait() {
+                Ok(Some(status)) => receiver_status = Some(status),
+                Ok(None) => {}
+                Err(err) => {
+                    terminate_and_reap(&mut sender);
+                    terminate_and_reap(&mut receiver);
+                    let _ = receiver_stdout_reader.join();
+                    let _ = receiver_stderr_reader.join();
+                    let _ = diagnostic_reader.join();
+                    return Err(err).context("failed to wait for btrfs receive --dump");
+                }
+            }
+        }
+        if sender_status.is_none() {
+            match sender.try_wait() {
+                Ok(Some(status)) => sender_status = Some(status),
+                Ok(None) => {}
+                Err(err) => {
+                    terminate_and_reap(&mut sender);
+                    terminate_and_reap(&mut receiver);
+                    let _ = receiver_stdout_reader.join();
+                    let _ = receiver_stderr_reader.join();
+                    let _ = diagnostic_reader.join();
+                    return Err(err).context("failed to wait for btrfs send");
+                }
+            }
+        }
+
+        if receiver_status.is_some_and(|status| !status.success()) && sender_status.is_none() {
+            let _ = sender.kill();
+        }
+        if receiver_status.is_some() && sender_status.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let receiver_status = receiver_status.expect("receiver status was collected");
+    let sender_status = sender_status.expect("sender status was collected");
+    let receiver_stdout = receiver_stdout_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("btrfs receive stdout reader panicked"))?
+        .context("failed to read btrfs receive stdout")?;
+    let receiver_stderr = receiver_stderr_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("btrfs receive stderr reader panicked"))?
+        .context("failed to read btrfs receive stderr")?;
     let (sender_stderr, truncated) = diagnostic_reader
         .join()
         .map_err(|_| anyhow::anyhow!("btrfs send diagnostic reader panicked"))?
@@ -2306,8 +2469,8 @@ fn run_btrfs_diff_pipeline(
     let sender_message = sender_stderr.trim();
     let truncation_note = if truncated { " [truncated]" } else { "" };
 
-    if !receiver_output.status.success() {
-        let stderr = String::from_utf8_lossy(&receiver_output.stderr);
+    if !receiver_status.success() {
+        let stderr = String::from_utf8_lossy(&receiver_stderr);
         error!("btrfs receive --dump failed: {}", stderr);
         if !sender_message.is_empty() {
             bail!(
@@ -2328,7 +2491,7 @@ fn run_btrfs_diff_pipeline(
         bail!("btrfs send failed: {}{}", sender_message, truncation_note);
     }
 
-    parse_btrfs_diff_bytes_detailed(&receiver_output.stdout)
+    parse_btrfs_diff_bytes_detailed(&receiver_stdout)
 }
 
 fn terminate_and_reap(child: &mut std::process::Child) {
@@ -3169,8 +3332,8 @@ mod tests {
         let pid = sender.id();
         let dir = tempfile::tempdir().expect("create temporary directory");
         let receiver = Command::new(dir.path().join("missing-receiver"));
-        let error =
-            run_btrfs_diff_pipeline(sender, receiver).expect_err("receiver spawn must fail");
+        let error = run_btrfs_diff_pipeline(sender, receiver, &DiffCancellation::new())
+            .expect_err("receiver spawn must fail");
         assert!(error.to_string().contains("failed to run btrfs receive"));
         assert!(
             !Path::new("/proc").join(pid.to_string()).exists(),
