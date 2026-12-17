@@ -489,6 +489,10 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
+If multiple paths point to the same OpenClaw profile directory, collection
+reads it once per invocation. Distinct profile directories still count
+separately even when they contain matching session IDs.
+
 The JSONL reader accepts content blocks in both `message.content` and
 top-level `content` arrays. It uses the prompt's `Issue ID` for time-window
 collection and includes tool calls and responses in the trace metrics.

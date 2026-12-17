@@ -463,6 +463,9 @@ swe-runner evaluate --namespace none
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 
+如果多个路径指向同一个 OpenClaw profile 目录，每次执行补录时只读取该目录一次。
+不同 profile 目录中的会话即使 ID 相同，也会分别计入统计。
+
 JSONL 读取器支持 `message.content` 和顶层 `content` 数组中的内容块。
 按时间窗口采集时，读取器会从提示词中提取 `Issue ID`，并将工具调用和返回结果计入轨迹指标。
 
