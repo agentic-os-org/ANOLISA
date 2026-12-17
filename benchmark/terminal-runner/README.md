@@ -200,11 +200,14 @@ retained while those limits permit it. The total-timeout guard is
 `max(OPENCLAW_TIMEOUT, 600)` seconds; the no-output guard applies only while no
 stdout has been received.
 
-When a guard fires, the runner stops collecting output, closes its pipe readers,
-and kills the direct process if it is still running. It does not terminate the
-whole descendant process group. The guard is reported in the runner log; a direct
-process that already exited retains its exit code, even if remaining output was
-cut short.
+When a guard fires, the runner logs the reason, stops collecting output
+and closes its pipe readers. It stops the running OpenClaw process and, on
+POSIX, attempts to stop its dedicated process group. If the direct process
+has already exited, it retains its exit code even when output was cut short.
+
+If Harbor cancels a trial during an OpenClaw call or its retry, the external
+agent stops that call and waits for the worker to finish cleanup before
+propagating cancellation. A call still queued for a worker is skipped.
 
 ### Per-trial isolation
 
