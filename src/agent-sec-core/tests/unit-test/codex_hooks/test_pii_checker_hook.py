@@ -1142,3 +1142,37 @@ class TestFormatWarningMessage:
         assert "工具已经执行" in message
         assert "原始工具结果仍会进入模型上下文" in message
         assert "外部副作用不会撤销" in message
+
+
+class TestMalformedFindings:
+    """Malformed non-dict findings must fail open instead of emitting 0-finding decisions."""
+
+    @pytest.mark.parametrize("policy", ("block", "warn"))
+    @pytest.mark.parametrize(
+        "malformed_findings",
+        (["not-a-dict"], [None, 123, ["nested"]]),
+    )
+    def test_non_dict_findings_fail_open(
+        self,
+        mock_cli: Any,
+        policy: str,
+        malformed_findings: list[Any],
+    ) -> None:
+        scan_output = json.dumps({"verdict": "deny", "findings": malformed_findings})
+        env = mock_cli(output=scan_output, extra={"PII_CHECKER_MODE": policy})
+        output = _run_hook(_USER_PROMPT_EVENT, env_override=env)
+        assert output == {}
+
+    def test_mixed_valid_and_non_dict_findings_keeps_valid_entries(
+        self, mock_cli: Any
+    ) -> None:
+        scan_output = json.dumps(
+            {
+                "verdict": "deny",
+                "findings": ["not-a-dict", None, {"severity": "deny"}],
+            }
+        )
+        env = mock_cli(output=scan_output, extra={"PII_CHECKER_MODE": "block"})
+        output = _run_hook(_USER_PROMPT_EVENT, env_override=env)
+        assert output["decision"] == "block"
+        assert "检测到 1 项高风险敏感信息" in output["reason"]
