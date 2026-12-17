@@ -34,23 +34,49 @@ fn output_value(outcome: &JsonOutcome) -> Value {
 }
 
 #[test]
-fn repeated_object_members_keep_the_original_json() {
+fn repeated_object_members_only_remove_insignificant_whitespace() {
     let store = InMemoryStore::new();
     let mut context = context(Some(&store));
     context.allow_toon = true;
     context.min_toon_chars = 0;
-    for input in [
-        " { \"id\": \"item-101\", \"id\": \"warehouse-01\" } \n",
-        r#"[{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"}}]"#,
-    ] {
-        let outcome = JsonCompressor::new(JsonCompressionConfig::default())
-            .compress(input, &context)
-            .unwrap();
-        assert_eq!(outcome.output, input);
-        assert!(outcome.operations.is_empty());
+    let cases = [
+        (
+            "\r\n{\t \"id\": \"item-101\",\r\n\"id\": \"warehouse-01\" }\n",
+            r#"{"id":"item-101","id":"warehouse-01"}"#,
+        ),
+        (
+            r#"[ { "record": { "code": "inventory   A", "\u0063ode": "warehouse \\ \" B", "amount": 1.2500, "note": "A\u00a0 B" } } ]"#,
+            r#"[{"record":{"code":"inventory   A","\u0063ode":"warehouse \\ \" B","amount":1.2500,"note":"A\u00a0 B"}}]"#,
+        ),
+    ];
+    let compressor = JsonCompressor::default();
+    for (input, expected) in cases {
+        let outcome = compressor.compress(input, &context).unwrap();
+        assert_eq!(outcome.output, expected);
+        assert_eq!(outcome.operations, [JsonOperation::Cleanup]);
+        assert_eq!(outcome.recoverability, Recoverability::Lossless);
         assert!(outcome.stash_writes.is_empty());
+
+        let already_compact = compressor.compress(expected, &context).unwrap();
+        assert_eq!(already_compact.output, expected);
+        assert!(already_compact.operations.is_empty());
+        assert!(already_compact.stash_writes.is_empty());
     }
     assert_eq!(store.len(), 0);
+}
+
+#[test]
+fn invalid_suffix_after_a_repeated_member_is_not_salvaged() {
+    for input in [
+        r#"{ "id": 1, "id": 2, "tail": tru e }"#,
+        r#"{ "id": 1, "id": 2, "tail": 1 2 }"#,
+        r#"{ "id": 1, "id": 2, "tail": 1e400 }"#,
+    ] {
+        assert!(matches!(
+            JsonCompressor::default().compress(input, &context(None)),
+            Err(JsonError::InvalidJson(_))
+        ));
+    }
 }
 
 #[test]

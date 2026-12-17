@@ -2148,6 +2148,41 @@ fn post_tool_request_json(content: &str, recovery_available: bool, session_id: &
     .to_string()
 }
 
+#[test]
+fn post_tool_repeated_json_members_saves_tokens_without_a_store() {
+    let fixture = TempDataDir::new().expect("isolated Tokenless configuration");
+    // Compare raw JSON payloads: a map-based assertion would hide dropped
+    // columns or collapsed escaped names.
+    let content = r#"[
+        {"id": "product-1", "id": "warehouse-1", "price": 1.2500},
+        {"id": "product-2", "id": "warehouse-2", "price": -0.0},
+        {"address": {"code": "north  hub", "\u0063ode": "south \"zone\""}}
+    ]"#;
+    let expected = r#"[{"id":"product-1","id":"warehouse-1","price":1.2500},{"id":"product-2","id":"warehouse-2","price":-0.0},{"address":{"code":"north  hub","\u0063ode":"south \"zone\""}}]"#;
+    let result = spawn_with_stdin(
+        fixture
+            .command()
+            .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0"),
+        &["compress"],
+        &post_tool_request_json(content, false, "v2-post-tool-repeated-members"),
+    );
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["result"]["output"], expected);
+    assert_eq!(response["result"]["disposition"], "applied");
+    assert_eq!(
+        response["result"]["applied_operations"],
+        serde_json::json!(["json_cleanup"])
+    );
+    assert_eq!(response["result"]["recoverability"], "lossless");
+    assert!(
+        tokenless_protocol::estimate_tokens(expected)
+            < tokenless_protocol::estimate_tokens(content)
+    );
+}
+
 fn debug_laden_content() -> String {
     serde_json::to_string_pretty(&serde_json::json!({
         "url": "https://registry.example.com/packages",

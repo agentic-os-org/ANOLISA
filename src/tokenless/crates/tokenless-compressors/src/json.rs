@@ -202,7 +202,7 @@ impl JsonCompressor {
         let source = input.strip_prefix('\u{feff}').unwrap_or(input);
         let document = match exact::parse(source) {
             Ok(document) => document,
-            Err(exact::ScanRejected) => return rejected(source, input),
+            Err(rejection) => return rejected(source, input, rejection),
         };
         // Unwrap one string envelope carrying an object or array. Measure every
         // candidate against the received wire form so unwrapping counts toward
@@ -382,22 +382,54 @@ fn build_candidate(
     }
 }
 
-/// Outcome for a document the exact scanner does not accept.
-///
-/// A syntax error uses `serde_json`'s diagnostic. Valid JSON that cannot be
-/// represented exactly, such as an object with repeated member names, keeps
-/// the source response unchanged.
-fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
-    match serde_json::from_str::<Value>(source) {
-        Err(error) => Err(JsonError::InvalidJson(error)),
-        Ok(_) => Ok(JsonOutcome {
-            output: input.to_owned(),
-            operations: Vec::new(),
-            recoverability: Recoverability::Lossless,
-            stash_writes: Vec::new(),
-            metrics: JsonMetrics::default(),
-        }),
+/// Preserve unrepresentable documents, with a whitespace-only candidate for
+/// repeated member names after the original source passes syntax validation.
+fn rejected(
+    source: &str,
+    input: &str,
+    rejection: exact::ScanRejected,
+) -> Result<JsonOutcome, JsonError> {
+    serde_json::from_str::<Value>(source).map_err(JsonError::InvalidJson)?;
+    let mut output = input.to_owned();
+    let mut operations = Vec::new();
+    if matches!(rejection, exact::ScanRejected::RepeatedMember) {
+        let compact = compact_json_source(source);
+        if strictly_smaller(&compact, input) {
+            output = compact;
+            operations.push(JsonOperation::Cleanup);
+        }
     }
+    Ok(JsonOutcome {
+        output,
+        operations,
+        recoverability: Recoverability::Lossless,
+        stash_writes: Vec::new(),
+        metrics: JsonMetrics::default(),
+    })
+}
+
+/// Remove only JSON grammar whitespace outside strings. Re-serialization
+/// would lose repeated members and the original spelling of value tokens.
+fn compact_json_source(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in source.chars() {
+        if in_string {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if !matches!(character, ' ' | '\t' | '\n' | '\r') {
+            output.push(character);
+            in_string = character == '"';
+        }
+    }
+    output
 }
 
 /// Reports whether every numeric literal in `input` keeps its exact decimal
