@@ -94,6 +94,12 @@ fi
 
 # ── 步骤 3: 创建目录结构 ──────────────────────────────────
 echo "[3/6] 创建目录结构..."
+for qwenpaw_path in "$QWENPAW_DIR" "$QWENPAW_DIR/media" "$QWENPAW_DIR/active_skills" "$QWENPAW_DIR/customized_skills"; do
+  if [ -L "$qwenpaw_path" ]; then
+    echo "错误: 配置目录不能是符号链接: $qwenpaw_path" >&2
+    exit 1
+  fi
+done
 for secret_path in "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"; do
   if [ -L "$secret_path" ]; then
     echo "错误: 密钥目录不能是符号链接: $secret_path" >&2
@@ -286,6 +292,10 @@ if pgrep -f "qwenpaw app" > /dev/null 2>&1; then
   sleep 2
 fi
 
+if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
+  echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
+  exit 1
+fi
 nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
 QWENPAW_PID=$!
 echo "  QwenPaw 已启动 (PID: $QWENPAW_PID)"
