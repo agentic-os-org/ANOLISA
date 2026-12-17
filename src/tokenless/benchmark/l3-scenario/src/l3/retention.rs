@@ -39,6 +39,10 @@ pub enum Check {
     Text(String),
     /// Value that must still appear, within a relative tolerance.
     Number(f64),
+    /// Exact name of a callable tool in the request.
+    ToolName(String),
+    /// Parameter that the original tool must still require.
+    RequiredParam { tool: String, param: String },
 }
 
 impl std::fmt::Display for Check {
@@ -46,6 +50,8 @@ impl std::fmt::Display for Check {
         match self {
             Check::Text(t) => write!(f, "{t}"),
             Check::Number(n) => write!(f, "{n}"),
+            Check::ToolName(name) => write!(f, "{name}"),
+            Check::RequiredParam { tool, param } => write!(f, "{tool}.{param}"),
         }
     }
 }
@@ -90,8 +96,8 @@ const MAX_MISSING_REPORTED: usize = 5;
 /// Check every critical item against the compressed conversation.
 ///
 /// Text first matches verbatim within one decoded unit, never across messages.
-/// Ordinary content then allows Markdown-escape and whitespace retries; diagnostics,
-/// tool/parameter identity and path-like needles stay exact, a conservative false-negative class.
+/// Ordinary content allows Markdown-escape and whitespace retries. Diagnostics
+/// and path-like needles stay exact. Schema checks use only the declared tools.
 pub fn check(
     items: &[CriticalItem],
     messages: &[Message],
@@ -99,6 +105,7 @@ pub fn check(
 ) -> RetentionScore {
     let haystack = haystack(messages, tools);
     let decoded = decoded_text(messages, tools);
+    let schemas: Vec<_> = tool_schemas(tools).collect();
     let mut normalized: Option<Vec<String>> = None;
     // Numbers are scanned once: a payload can hold thousands of them and each
     // item would otherwise rescan the whole text.
@@ -125,6 +132,10 @@ pub fn check(
                             .any(|unit| unit.contains(normalize_format(needle).as_str())))
             }
             Check::Number(value) => numbers.iter().any(|n| close_enough(*n, *value)),
+            Check::ToolName(name) => schemas.iter().any(|(tool, _)| *tool == name),
+            Check::RequiredParam { tool, param } => schemas.iter().any(|(name, required)| {
+                *name == tool && required.iter().any(|p| p.as_str() == Some(param.as_str()))
+            }),
         };
         if found {
             score.passed += 1;
@@ -266,6 +277,22 @@ pub(crate) fn normalize_format(text: &str) -> String {
     unescaped.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Read both wrapped and bare function schemas. A description or property
+/// mentioning a parameter cannot establish that the tool still requires it.
+fn tool_schemas(tools: Option<&[Value]>) -> impl Iterator<Item = (&str, &[Value])> {
+    tools.unwrap_or_default().iter().filter_map(|tool| {
+        let function = tool.get("function").unwrap_or(tool);
+        let name = function.get("name")?.as_str()?;
+        let required = function
+            .get("parameters")
+            .and_then(|p| p.get("required"))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        Some((name, required))
+    })
+}
+
 /// Derive the critical items of a scenario from its own payload.
 ///
 /// Selection is deliberately conservative: only facts an agent would plausibly
@@ -298,23 +325,18 @@ pub fn critical_items(scenario: &Scenario) -> Vec<CriticalItem> {
     // Tool schemas: the name and first required parameter of each tool. A model
     // cannot call a tool whose name was dropped, nor call it correctly without
     // its required parameters.
-    for tool in scenario.tools.iter().flatten() {
-        let function = tool.get("function").unwrap_or(tool);
-        if let Some(name) = function.get("name").and_then(Value::as_str) {
-            items.push(CriticalItem {
-                kind: "tool_name",
-                check: Check::Text(name.to_string()),
-            });
-        }
-        if let Some(required) = function
-            .get("parameters")
-            .and_then(|p| p.get("required"))
-            .and_then(Value::as_array)
-            && let Some(first) = required.first().and_then(Value::as_str)
-        {
+    for (name, required) in tool_schemas(scenario.tools.as_deref()) {
+        items.push(CriticalItem {
+            kind: "tool_name",
+            check: Check::ToolName(name.to_owned()),
+        });
+        if let Some(first) = required.first().and_then(Value::as_str) {
             items.push(CriticalItem {
                 kind: "required_param",
-                check: Check::Text(first.to_string()),
+                check: Check::RequiredParam {
+                    tool: name.to_owned(),
+                    param: first.to_owned(),
+                },
             });
         }
     }
@@ -642,6 +664,59 @@ mod tests {
 
         let score = check(&items, &s.messages, Some(&[tool]));
         assert_eq!(score.passed, score.total);
+    }
+
+    #[test]
+    fn tool_mentions_cannot_replace_a_callable_schema() {
+        let tool = serde_json::json!({"function": {
+            "name": "read_file",
+            "parameters": {"required": ["path"]},
+        }});
+        let s = scenario(
+            vec![msg("user", "use read_file with path")],
+            Some(vec![tool.clone()]),
+        );
+        let items = critical_items(&s);
+        assert_eq!(items.len(), 2);
+        assert_eq!(check(&items, &s.messages, None).passed, 0);
+
+        let mut renamed = tool;
+        renamed["function"]["name"] = Value::from("read_file_v2");
+        assert_eq!(check(&items, &[], Some(&[renamed])).passed, 0);
+    }
+
+    #[test]
+    fn required_parameter_belongs_to_its_original_tool() {
+        let mut read = serde_json::json!({
+            "name": "read_file",
+            "parameters": {"properties": {"path": {"type": "string"}}, "required": ["path"]},
+        });
+        let write = serde_json::json!({"function": {
+            "name": "write_file",
+            "parameters": {"required": ["path"]},
+        }});
+        let s = scenario(vec![], Some(vec![read.clone(), write.clone()]));
+        let items = critical_items(&s);
+        assert_eq!(items.len(), 4);
+        read["parameters"]["required"] = serde_json::json!(["path_suffix"]);
+        let result = check(&items, &[], Some(&[read, write]));
+        assert_eq!(result.passed, 3);
+        assert_eq!(result.missing, ["required_param: read_file.path"]);
+    }
+
+    #[test]
+    fn schema_retention_allows_tool_and_parameter_reordering() {
+        let mut first = serde_json::json!({
+            "name": "search",
+            "parameters": {"required": ["pattern", "path"]},
+        });
+        let second = serde_json::json!({"name": "help"});
+        let s = scenario(vec![], Some(vec![first.clone(), second.clone()]));
+        let items = critical_items(&s);
+        assert_eq!(items.len(), 3);
+        first["parameters"]["required"] = serde_json::json!(["path", "pattern"]);
+        let reordered = [second, serde_json::json!({"function": first})];
+        assert_eq!(check(&items, &[], Some(&reordered)).passed, 3);
     }
 
     #[test]
