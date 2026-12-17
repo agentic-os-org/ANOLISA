@@ -42,10 +42,12 @@ pub(crate) fn response(id: RequestId, result: Result<Value, AuthorizationError>)
             let code = match error {
                 AuthorizationError::InvalidArgument => error_code::INVALID_ARGUMENT,
                 AuthorizationError::Forbidden => error_code::PERMISSION_DENIED,
+                AuthorizationError::NotFound => error_code::NOT_FOUND,
                 AuthorizationError::Conflict => error_code::CONFLICT,
                 AuthorizationError::Unavailable => error_code::UNAVAILABLE,
                 AuthorizationError::ResourceExhausted => error_code::RESOURCE_EXHAUSTED,
-                AuthorizationError::Storage | AuthorizationError::Internal => error_code::INTERNAL,
+                AuthorizationError::Storage => error_code::RECEIPT_STORAGE_FAILED,
+                AuthorizationError::Internal => error_code::INTERNAL,
             };
             DaemonResponse::error(id, code, &error.to_string())
         }

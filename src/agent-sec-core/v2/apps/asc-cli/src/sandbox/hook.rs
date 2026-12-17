@@ -9,6 +9,7 @@ use asc_daemon_protocol::authorization::{
     AgentPrincipal, BackendSelection, ClaimPhase, ClaimResponse, Decision, DecisionClaim,
     DecisionVerdict, ExecutionPlan, LaunchSpec, LinuxSandboxOptions,
 };
+use asc_daemon_protocol::{DaemonResponse, error_code};
 use asc_pep_runtime::{
     ApprovalHandler, DaemonAuthorizationClient, LinuxSandboxBackend, PepError, PepRuntime,
     PermissionInput, prepare_launch,
@@ -22,6 +23,8 @@ mod additional;
 mod guardian;
 mod message;
 mod template;
+
+pub(super) use message::approval_items;
 
 /// Private entry points called by the packaged Cosh hook and its rewritten command.
 #[derive(Debug, Subcommand)]
@@ -71,6 +74,14 @@ struct HostApproved;
 impl ApprovalHandler for HostApproved {
     fn ask(&mut self, _: &Decision) -> Result<bool, PepError> {
         // This entry point is the command Cosh runs only after its native approval gate.
+        Ok(true)
+    }
+}
+
+struct ApprovalBound;
+impl ApprovalHandler for ApprovalBound {
+    fn ask(&mut self, _: &Decision) -> Result<bool, PepError> {
+        // The daemon consumed the native one-time approval before releasing this STEP_UP decision.
         Ok(true)
     }
 }
@@ -152,7 +163,14 @@ pub(super) fn execute_accepted(
     } else {
         backend
     };
-    let outcome = PepRuntime::new(backend).resume(accepted, client, host_approval)?;
+    let step_up = accepted.decision.verdict == DecisionVerdict::StepUp;
+    let mut approval_bound = ApprovalBound;
+    let approval: Option<&mut dyn ApprovalHandler> = match host_approval {
+        Some(handler) => Some(handler),
+        None if step_up => Some(&mut approval_bound),
+        None => None,
+    };
+    let outcome = PepRuntime::new(backend).resume(accepted, client, approval)?;
     if let Some(error) = outcome.receipt_error {
         return Err(SandboxError::Execution(format!(
             "execution completed but receipt failed; do not rerun: {error}"
@@ -168,29 +186,135 @@ pub(super) fn claim(
     execution: Option<ExecutionPlan>,
     run_id: Option<String>,
 ) -> Result<ClaimResponse, SandboxError> {
-    let response = asc_daemon_client::authorization_claim(
-        &client.socket,
+    let response = send_claim(
+        client,
         &DecisionClaim {
             decision_id: id.into(),
+            execution_id: String::new(),
+            shell_input_digest: None,
             phase,
             run_id,
             execution,
         },
-        client.timeout,
-    )
-    .map_err(|error| SandboxError::Execution(error.to_string()))?;
+    )?;
     match response {
-        asc_daemon_protocol::DaemonResponse::Success(response)
-            if response.result.decision_id == id =>
+        DaemonResponse::Success(response) if response.result.decision_id == id => {
+            Ok(response.result)
+        }
+        DaemonResponse::Success(_) => Err(SandboxError::Execution(
+            "handoff response ID mismatch".into(),
+        )),
+        DaemonResponse::Error(response) => {
+            Err(SandboxError::Execution(response.error.message().into()))
+        }
+    }
+}
+
+fn send_claim(
+    client: &DaemonAuthorizationClient,
+    claim: &DecisionClaim,
+) -> Result<DaemonResponse<ClaimResponse>, SandboxError> {
+    asc_daemon_client::authorization_claim(&client.socket, claim, client.timeout)
+        .map_err(|error| SandboxError::Execution(error.to_string()))
+}
+
+pub(super) fn prepare_shell(
+    client: &DaemonAuthorizationClient,
+    decision: &Decision,
+    execution: ExecutionPlan,
+    digest: &str,
+) -> Result<ClaimResponse, SandboxError> {
+    let response = send_claim(
+        client,
+        &DecisionClaim {
+            decision_id: decision.decision_id.clone(),
+            execution_id: String::new(),
+            shell_input_digest: Some(digest.into()),
+            phase: ClaimPhase::PrepareShell,
+            run_id: None,
+            execution: Some(execution),
+        },
+    )?;
+    match response {
+        DaemonResponse::Success(response)
+            if response.result.decision_id == decision.decision_id
+                && !response.result.decision_id.is_empty() =>
         {
             Ok(response.result)
         }
-        asc_daemon_protocol::DaemonResponse::Success(_) => Err(SandboxError::Execution(
+        DaemonResponse::Success(_) => Err(SandboxError::Execution(
             "handoff response ID mismatch".into(),
         )),
-        asc_daemon_protocol::DaemonResponse::Error(response) => {
+        DaemonResponse::Error(response)
+            if response.error.code.as_str() == error_code::RECEIPT_STORAGE_FAILED =>
+        {
+            Err(SandboxError::ShellDenialReceipt {
+                verdict: decision.verdict,
+                error: response.error.message().into(),
+            })
+        }
+        DaemonResponse::Error(response) => {
             Err(SandboxError::Execution(response.error.message().into()))
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum ShellResumeError {
+    MissingApproval(String),
+    Failed(SandboxError),
+}
+
+pub(super) fn resume_shell(
+    client: &DaemonAuthorizationClient,
+    execution_id: &str,
+    digest: &str,
+) -> Result<ClaimResponse, ShellResumeError> {
+    let response = send_claim(
+        client,
+        &DecisionClaim {
+            decision_id: String::new(),
+            execution_id: execution_id.into(),
+            shell_input_digest: Some(digest.into()),
+            phase: ClaimPhase::ResumeShell,
+            run_id: None,
+            execution: None,
+        },
+    )
+    .map_err(ShellResumeError::Failed)?;
+    match response {
+        DaemonResponse::Success(response)
+            if !response.result.decision_id.is_empty()
+                && response.result.decision_id.len() <= 256 =>
+        {
+            Ok(response.result)
+        }
+        DaemonResponse::Success(_) => Err(ShellResumeError::Failed(SandboxError::Execution(
+            "handoff response ID mismatch".into(),
+        ))),
+        DaemonResponse::Error(response)
+            if response.error.code.as_str() == error_code::RECEIPT_STORAGE_FAILED =>
+        {
+            // Only an expired, prepared STEP_UP writes a receipt during resume.
+            // The daemon retains it for retry.
+            Err(ShellResumeError::Failed(SandboxError::ShellDenialReceipt {
+                verdict: DecisionVerdict::StepUp,
+                error: response.error.message().into(),
+            }))
+        }
+        DaemonResponse::Error(response)
+            if matches!(
+                response.error.code.as_str(),
+                error_code::NOT_FOUND | error_code::CONFLICT
+            ) =>
+        {
+            Err(ShellResumeError::MissingApproval(
+                response.error.message().into(),
+            ))
+        }
+        DaemonResponse::Error(response) => Err(ShellResumeError::Failed(SandboxError::Execution(
+            response.error.message().into(),
+        ))),
     }
 }
 

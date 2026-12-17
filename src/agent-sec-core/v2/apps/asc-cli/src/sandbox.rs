@@ -298,6 +298,12 @@ pub enum SandboxError {
         /// Failure returned by the receipt client.
         error: String,
     },
+    /// A `STEP_UP` handoff arrived without the one-time native approval bound to it.
+    #[error("STEP_UP approval is unavailable for this invocation: {error}")]
+    ShellApprovalNotBound {
+        /// Failure returned while consuming the native approval.
+        error: String,
+    },
     /// The backend reported a failed installation or launch.
     #[error("sandbox execution failed: {0}")]
     Execution(String),
