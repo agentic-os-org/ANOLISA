@@ -658,13 +658,59 @@ def l4_snapshot(tmp_path, run_id=None):
     return root
 
 
-def score_l4_snapshot(root, resolved):
+def score_l4_snapshot(root, resolved, errors=None, empty_patches=None):
     arm = root / "out/repeat-1/arm-b"
     evaluation = root / "eval/repeat-1-arm-b"
-    save(evaluation / "evaluate/model.run.json", {"resolved_ids": resolved})
+    save(
+        evaluation / "evaluate/model.run.json",
+        {
+            "resolved_ids": resolved,
+            "error_ids": errors or [],
+            "empty_patch_ids": empty_patches or [],
+        },
+    )
     (evaluation / ".eval-complete").write_text(
         digest((arm / "run/preds.json").read_text()) + " run\n"
     )
+
+
+def test_l4_harness_errors_render_as_unscored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["fixture", "graded-failure", "harness-error"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    score_l4_snapshot(root, ["fixture"], ["harness-error"])
+
+    row = load(root)[0]
+    assert row.task["selected"] == 3
+    assert row.task["resolved"] is None
+    assert row.task["status"] == "unscored"
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "官方已评分" not in text
+    assert "未评分" in text
+    assert "33.3%" not in text
+
+
+@pytest.mark.parametrize(
+    ("resolved", "errors", "empty_patches", "message"),
+    [
+        (["fixture"], ["outsider"], [], "评分任务与选定任务集不一致"),
+        (["fixture"], ["fixture"], [], "评分任务与选定任务集不一致"),
+        ([], ["fixture"], ["fixture"], "评分任务与选定任务集不一致"),
+    ],
+)
+def test_l4_rejects_invalid_error_ids(tmp_path, resolved, errors, empty_patches, message):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    score_l4_snapshot(root, resolved, errors, empty_patches)
+    with pytest.raises(ReportError, match=message):
+        load(root)
 
 
 def test_copied_l4_windows_count_usage_once_and_keep_changed_evidence(tmp_path):

@@ -289,6 +289,7 @@ def test_harness_errors_are_unscored_not_model_failures(tmp_path: Path) -> None:
     output = tmp_path / "reports" / "solve_rate.json"
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["pooled_by_arm_over_repeats"]["a"]["solve_rate_pct"] is None
+    assert report["prediction_verification"] == "current"
     assert (
         next(
             row["failed_cells"]
@@ -297,6 +298,9 @@ def test_harness_errors_are_unscored_not_model_failures(tmp_path: Path) -> None:
         )
         == 1
     )
+    assert report["instances_erroring_most_often"] == [
+        {"instance_id": "harness-error", "errored_cells": 1}
+    ]
 
     # A later successful grade turns the harness error back into a normal
     # unresolved instance and restores the affected repeat's rate.
@@ -325,14 +329,15 @@ def test_harness_errors_are_unscored_not_model_failures(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("error_ids", "message"),
+    ("error_ids", "empty_patch_ids", "message"),
     [
-        (["outsider"], "error IDs are outside the selected task set"),
-        (["target-solved"], "both resolved and errored"),
+        (["outsider"], [], "error IDs are outside the selected task set"),
+        (["target-solved"], [], "both resolved and errored"),
+        (["target-timeout"], ["target-timeout"], "empty patch as errored"),
     ],
 )
 def test_solve_rate_rejects_invalid_error_ids(
-    tmp_path: Path, error_ids: list[str], message: str
+    tmp_path: Path, error_ids: list[str], empty_patch_ids: list[str], message: str
 ) -> None:
     evals = tmp_path / "evals"
     runs = tmp_path / "runs"
@@ -340,6 +345,7 @@ def test_solve_rate_rejects_invalid_error_ids(
     report_path = evals / "host1/eval/repeat-1-arm-a/evaluate/model.local-run.json"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     report["error_ids"] = error_ids
+    report["empty_patch_ids"] = empty_patch_ids
     write_json(report_path, report)
     output = tmp_path / "solve.json"
 

@@ -48,28 +48,40 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
     marker = evaluation / ".eval-complete"
     predictions = arm / "run" / "preds.json"
     if not marker.is_file() or not predictions.is_file():
-        return None
+        return None, None
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
         or completed[0] != (predictions_hash or read_predictions(predictions)[1])
     ):
-        return None
+        return None, None
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
     report = read_json(matches[0])
     resolved = report.get("resolved_ids")
+    errors = report.get("error_ids") or []
+    empty_patches = report.get("empty_patch_ids") or []
     if (
         not isinstance(resolved, list)
         or not all(isinstance(iid, str) and iid for iid in resolved)
         or len(set(resolved)) != len(resolved)
+        or not isinstance(errors, list)
+        or not all(isinstance(iid, str) and iid for iid in errors)
+        or len(set(errors)) != len(errors)
+        or not isinstance(empty_patches, list)
+        or not all(isinstance(iid, str) and iid for iid in empty_patches)
+        or len(set(empty_patches)) != len(empty_patches)
         or selected is None
         or not set(resolved) <= selected
+        or not set(errors) <= selected
+        or not set(empty_patches) <= selected
+        or set(resolved) & set(errors)
+        or set(empty_patches) & set(errors)
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
-    return sorted(resolved)
+    return sorted(resolved), sorted(errors)
 
 
 def usage(arm, selected=None):
@@ -160,7 +172,9 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
-                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                resolved_ids, error_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                if error_ids:
+                    resolved_ids = None
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
                 no_predictions = finished and submitted == 0

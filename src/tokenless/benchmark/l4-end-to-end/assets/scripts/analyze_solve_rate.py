@@ -192,6 +192,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
         errors = set(doc.get("error_ids") or [])
+        empty_patches = set(doc.get("empty_patch_ids") or [])
         if selected is not None and not resolved <= selected:
             raise SystemExit(
                 f"evaluation resolved IDs are outside the selected task set: {path}"
@@ -203,6 +204,10 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if resolved & errors:
             raise SystemExit(
                 f"evaluation report marks an instance both resolved and errored: {path}"
+            )
+        if empty_patches & errors:
+            raise SystemExit(
+                f"evaluation report marks an empty patch as errored: {path}"
             )
         unresolved = (
             selected - resolved - errors
@@ -230,7 +235,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "completed": doc.get("completed_instances"),
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
-                "empty_patch": sorted(doc.get("empty_patch_ids") or []),
+                "empty_patch": sorted(empty_patches),
                 "error": sorted(errors),
             }
         )
@@ -292,6 +297,7 @@ def main():
         }
     )
     fail_counter = collections.Counter()
+    error_counter = collections.Counter()
     seen_cells = collections.Counter()
     for r in reports:
         k = (r["repeat"], r["arm"])
@@ -311,6 +317,8 @@ def main():
         seen_cells[k] += 1
         for iid in r["unresolved"]:
             fail_counter[iid] += 1
+        for iid in r["error"]:
+            error_counter[iid] += 1
 
     per_arm = {}
     for (rep, arm), acc in sorted(by_repeat_arm.items()):
@@ -372,7 +380,9 @@ def main():
             if any(
                 row["prediction_verification"] == "legacy_unverified" for row in reports
             )
-            else "incomplete" if any(row["unscored"] for row in reports) else "current"
+            else "incomplete"
+            if any(row["evaluation_status"] == "unscored" for row in reports)
+            else "current"
         ),
         "cells": reports,
         "per_repeat_arm": per_arm,
@@ -380,6 +390,10 @@ def main():
         "instances_failing_most_often": [
             {"instance_id": iid, "failed_cells": n}
             for iid, n in fail_counter.most_common(20)
+        ],
+        "instances_erroring_most_often": [
+            {"instance_id": iid, "errored_cells": n}
+            for iid, n in error_counter.most_common(20)
         ],
     }
     os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
@@ -390,6 +404,14 @@ def main():
         print(
             f"  arm {arm}: {v['resolved']}/{v['selected']} selected tasks = {v['solve_rate_pct']}%"
         )
+    print(
+        "  most frequent harness errors:",
+        ", ".join(
+            f"{i['instance_id']}({i['errored_cells']})"
+            for i in doc["instances_erroring_most_often"][:6]
+        )
+        or "none",
+    )
     print(
         "  most frequent failures:",
         ", ".join(
