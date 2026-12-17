@@ -359,11 +359,13 @@ WS_CKPT_ROLLBACK_SCHEMA: Dict[str, Any] = {
 WS_CKPT_LIST_SCHEMA: Dict[str, Any] = {
     "name": "ws-ckpt-list",
     "description": (
-        "List workspace snapshots, oldest first. For large histories, prefer a bounded "
+        "List workspace snapshots, oldest first by default. Set reverse to true to "
+        "list the newest snapshots first. For large histories, prefer a bounded "
         "first page with limit (for example 20). Copy next_cursor unchanged into a "
-        "continuation request when more results are needed; stop only when next_cursor "
-        "is null, even if a page is short or empty. Paged results contain snapshots "
-        "and next_cursor; preserve detail and omitted_fields markers on summary entries. "
+        "continuation request when more results are needed; repeat the same reverse "
+        "value on every continuation request and stop only when next_cursor is null, "
+        "even if a page is short or empty. Paged results contain snapshots and "
+        "next_cursor; preserve detail and omitted_fields markers on summary entries. "
         "Without limit or cursor, return the existing complete table in output."
     ),
     "parameters": {
@@ -379,8 +381,17 @@ WS_CKPT_LIST_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "minLength": 1,
                 "description": (
-                    "Opaque next_cursor from the same workspace. Pass unchanged. "
-                    "Without limit, use the CLI default page size of 1000."
+                    "Opaque next_cursor from the same workspace and direction. Pass "
+                    "unchanged with the same reverse value. Without limit, use the "
+                    "CLI default page size of 1000."
+                ),
+            },
+            "reverse": {
+                "type": "boolean",
+                "description": (
+                    "Optional: list newest snapshots first when true. Defaults to "
+                    "false (oldest first). Repeat this value on every continuation "
+                    "request; changing or omitting it with an existing cursor is an error."
                 ),
             },
         },
@@ -837,11 +848,15 @@ def handle_ws_ckpt_list(args: Dict[str, Any], **_kwargs) -> str:
         cursor = args["cursor"]
         if not isinstance(cursor, str) or not cursor:
             return _err("'cursor' must be a non-empty string")
+    if "reverse" in args and not isinstance(args["reverse"], bool):
+        return _err("'reverse' must be a boolean")
 
     workspace, ws_err = _require_workspace()
     if ws_err:
         return ws_err
     cmd = ["ws-ckpt", "list", "-w", workspace, "--format", "json" if paged else "table"]
+    if args.get("reverse") is True:
+        cmd.append("--reverse")
     if "limit" in args:
         cmd.extend(["--limit", str(args["limit"])])
     if "cursor" in args:
