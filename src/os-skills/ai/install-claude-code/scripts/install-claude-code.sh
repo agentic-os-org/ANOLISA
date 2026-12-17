@@ -33,6 +33,17 @@ ok()    { echo -e "${GREEN}[OK]${NC}    $*"; }
 warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 err()   { echo -e "${RED}[ERROR]${NC} $*"; }
 
+usage() {
+  cat <<'EOF'
+Usage: install-claude-code.sh [--config] [--skip-tokenless] [-h|--help]
+
+Options:
+  --config          Write DashScope/Qwen configuration to ~/.claude/settings.json
+  --skip-tokenless  Skip tokenless plugin auto-installation
+  -h, --help        Show this help message and exit
+EOF
+}
+
 # --- Flags ---
 WRITE_CONFIG=false
 SKIP_TOKENLESS=false
@@ -44,6 +55,7 @@ for arg in "$@"; do
   case "$arg" in
     --config) WRITE_CONFIG=true ;;
     --skip-tokenless) SKIP_TOKENLESS=true ;;
+    -h|--help) usage; exit 0 ;;
     *) warn "Unknown argument: $arg" ;;
   esac
 done
