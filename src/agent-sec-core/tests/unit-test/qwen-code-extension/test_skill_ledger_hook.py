@@ -954,8 +954,6 @@ def test_error_payload_cannot_hide_behind_unmanaged(monkeypatch, capsys):
     assert "private failure" not in diagnostic
 
 
-
-
 def test_indented_frontmatter_keys_do_not_override_top_level_fields(tmp_path):
     skill = tmp_path / "SKILL.md"
     skill.write_text(
