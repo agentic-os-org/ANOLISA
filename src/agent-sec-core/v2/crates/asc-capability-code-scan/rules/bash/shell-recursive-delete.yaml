@@ -1,11 +1,10 @@
 rule_id: shell-recursive-delete
 cwe_id: CWE-78
 desc_en: >-
-  Recursive deletion using rm with a recursive option (-r, -R, or --recursive)
-  at a shell command position is a high-risk operation that can cause
-  irreversible data loss.
+  Recursive deletion using rm with -r flag is a high-risk operation
+  that can cause irreversible data loss.
 desc_zh: >-
-  在 shell 命令位置使用 rm 的递归选项（-r、-R 或 --recursive）进行递归删除是高风险操作，可能导致不可逆的数据丢失。
+  使用 rm -r 进行递归删除是高风险操作，可能导致不可逆的数据丢失。
 regex: |-
   (?m:^[ \t]*(?!#)(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?(?:(?:[^"'#\n]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+(?:&&|\|\||;|\||&|\$\(|`|[({])[ \t]*)?(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?(?:(?:then|else|do|time)\b[ \t]+|![ \t]+){0,8}(?:(?:(?:sudo|env|xargs|command|exec|builtin|nohup|as_root)\b|[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^ \t;|&\n"']+))(?:[ \t]+(?:[^ \t"'\\#;|&\n]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+){0,32}?[ \t]+)?(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?(?:(?:(?:(?:/usr/bin/|/bin/)?(?:bash|sh|zsh|dash|ksh)\b[ \t]+-[A-Za-z0-9]{0,8}c[A-Za-z0-9]{0,8}[ \t]+["'][ \t]*|eval\b[ \t]+["'][ \t]*|(?:/usr/bin/|/bin/)?find\b(?:[ \t]+(?:[^ \t"'\\#;|&\n]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+){0,64}?[ \t]+-exec(?:dir)?\b[ \t]+))(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?(?:(?:[^"'#\n]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+(?:&&|\|\||;|\||&|\$\(|`|[({])[ \t]*)?(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?(?:(?:then|else|do|time)\b[ \t]+|![ \t]+){0,8}(?:(?:(?:sudo|env|xargs|command|exec|builtin|nohup|as_root)\b|[A-Za-z_][A-Za-z0-9_]*=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^ \t;|&\n"']+))(?:[ \t]+(?:[^ \t"'\\#;|&\n]|\\.|"(?:\\.|[^"\\])*"|'[^']*')+){0,32}?[ \t]+)?(?:(?:[({][ \t]*|(?:/usr/bin/|/bin/)))?)?(?P<evidence>\brm\b(?:[ \t]+(?:--[a-z][a-z0-9-]*(?:=[^ \t;|&\n]+)?|-[A-Za-z]+))*?[ \t]+(?:--recursive\b|-[A-Za-z]*[rR][A-Za-z]*\b))(?![A-Za-z0-9_]))
 severity: warn

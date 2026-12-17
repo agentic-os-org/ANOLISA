@@ -65,18 +65,14 @@ def test_scan_evidence_is_list() -> None:
 def test_scan_recursive_delete_evidence_excludes_command_prefix() -> None:
     result = scan("sudo rm -rf /var/cache/*", Language.BASH)
     assert result.ok is True
-    finding = next(
-        f for f in result.findings if f.rule_id == "shell-recursive-delete"
-    )
+    finding = next(f for f in result.findings if f.rule_id == "shell-recursive-delete")
     assert finding.evidence == ["rm -rf"]
 
 
 def test_scan_recursive_delete_reports_each_command_on_one_line() -> None:
     result = scan("rm -rf /a && rm -r /b", Language.BASH)
     assert result.ok is True
-    finding = next(
-        f for f in result.findings if f.rule_id == "shell-recursive-delete"
-    )
+    finding = next(f for f in result.findings if f.rule_id == "shell-recursive-delete")
     assert finding.evidence == ["rm -rf", "rm -r"]
 
 
