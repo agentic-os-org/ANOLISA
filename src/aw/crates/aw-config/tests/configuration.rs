@@ -693,5 +693,7 @@ fn daemon_limits_accept_concurrent_budgets_and_reject_invalid_values() {
 #[path = "configuration/submission.rs"]
 mod submission;
 
+#[path = "configuration/error_locations.rs"]
+mod error_locations;
 #[path = "configuration/http_hosts.rs"]
 mod http_hosts;
