@@ -122,13 +122,18 @@ subagent 等无法交互的场景会按 Qwen Code 规则退化为拒绝。
 
 敏感原文只通过 stdin 传给
 `agent-sec-cli scan-pii --stdin --format json --redact-output`，不会作为命令行参数。
-非阻断告警和阻断理由只使用 `evidence_redacted`。CLI 缺失、超时、非零退出、非法
-JSON、`error` 或未知 verdict 均 fail-open。hook 会完整读取并解析超过 1 MiB 的输入，
-通过 `--max-bytes` 将扫描文本限制为前 1 MiB；发生截断时向 stderr 输出诊断，并在告警
-`systemMessage` 或阻断理由中说明截断（`PostToolUseFailure` / `StopFailure` 仍只输出
-诊断）。若扫描器返回有效的 `summary.scanned_bytes`，提示会报告实际送入检测器的精确
-UTF-8 前缀字节数；否则只报告截断而不声称具体字节数，不以旧字段 `bytes_scanned` 或配置
-上限代替。
+非阻断告警和阻断理由只使用 `evidence_redacted`。完整 hook 输入 JSON 信封使用独立的
+4 MiB（4,194,304 字节）读取预算：在 JSON 解析和文本提取前最多读取预算加 1 字节，超限时
+向 stderr 输出不含输入内容的诊断并 fail-open（不调用扫描器）。信封未超限时，hook 解析
+输入并通过 `--max-bytes` 将扫描文本限制为前 1 MiB；成功扫描发生截断时向 stderr 输出
+诊断，并在告警 `systemMessage` 或阻断理由中说明截断（`PostToolUseFailure` /
+`StopFailure` 仍只输出诊断）。若扫描器返回有效的 `summary.scanned_bytes`，诊断会报告实际
+送入检测器的精确 UTF-8 前缀字节数；否则只报告截断而不声称具体字节数，不以旧字段
+`bytes_scanned` 或配置上限代替。截断本身不会阻断，只有 scanner finding 和 hook policy
+决定是否阻断。CLI 缺失、超时、非零退出、非法 JSON、`error` 或未知 verdict 均
+fail-open；若扫描文本本身超过 1 MiB，还会输出不含输入内容的“扫描不完整”诊断，不声称
+已扫描任何字节。输入与扫描器管道显式使用 UTF-8 编解码；编码或解码失败同样 fail-open，
+并输出不含输入或扫描器输出的诊断，不声称已扫描任何字节。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
