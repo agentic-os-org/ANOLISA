@@ -1,5 +1,7 @@
 """Native parsing, Hook policies, bounded cleanup and private streaming regressions."""
 
+import errno
+
 from native_resident_support import *
 from agentscope.tool import FunctionTool, Toolkit, _toolkit
 from agentscope._utils._common import _json_loads_with_repair
@@ -331,15 +333,56 @@ class ReviewResidentTests(NativeFixture):
             with self.assertRaises(SCOPE.ScopeTransportFailure):
                 await asyncio.wait_for(SCOPE.command({"executable": str(executable), "binding": "unused"}, "invoke", {}, 1), 2)
 
+    async def test_native_permission_denial_is_local_to_one_call(self):
+        entered, completed = [], []
+
+        async def before(arguments, ctx):
+            if ctx.tool_call_id == "blocked":
+                raise PermissionError("private denial detail")
+
+        async def tool(call):
+            entered.append(call.id)
+            yield response()
+
+        async def after(result, ctx):
+            completed.append(ctx.tool_call_id)
+
+        hook = {"event": "tool.after", "step": "observe", "on_error": "report", "budget_ms": 1000}
+        mw, agent, coordinator = self.setup_agent(tool, hooks=[hook])
+        coordinator.hooks.register("tool", before=before, after=after)
+        try:
+            with self.assertLogs("qwenpaw.tool_calls._coordinator", level="WARNING") as logs:
+                chunk, denied, allowed = await self.request(mw, agent, [self.call("blocked"), self.call("next")])
+            self.assertEqual(entered, ["next"])
+            self.assertEqual(completed, ["next"])
+            self.assertTrue(chunk.is_last)
+            for item in (chunk, denied):
+                self.assertEqual(item.id, "blocked")
+                self.assertEqual(item.state.value, "error")
+                self.assertEqual(item.content[0].text, "The native Hook denied permission to run the tool.")
+            self.assertEqual(allowed.content[0].text, "native result")
+            self.assertEqual([p["tool_call"]["id"] for _, p in mw.scope.callbacks], ["blocked", "next"])
+            self.assertNotIn("private denial detail", str((logs.output, mw.scope.callbacks)))
+            self.assertFalse(mw.failed)
+            self.assertFalse(mw.active)
+            self.assertTrue(mw.scope.closed)
+        finally:
+            await coordinator.shutdown()
+
     async def test_native_user_hook_failure_poisoning_preserves_cleanup(self):
-        for phase in ("before", "after"):
-            with self.subTest(phase=phase):
+        for phase, error in (
+            ("before", ValueError("private hook detail")),
+            ("after", ValueError("private hook detail")),
+            ("before", PermissionError(errno.EACCES, "private hook detail")),
+            ("after", PermissionError("private hook detail")),
+        ):
+            with self.subTest(phase=phase, error=type(error).__name__):
                 seen = []
                 async def tool(tool_call):
                     seen.append(True)
                     yield response()
                 async def broken(*args):
-                    raise ValueError("private hook detail")
+                    raise error
                 coordinator = ToolCoordinator()
                 coordinator.hooks.register("tool", **{phase: broken})
                 mw, agent, _ = self.setup_agent(tool, coordinator=coordinator)
@@ -347,7 +390,7 @@ class ReviewResidentTests(NativeFixture):
                     with self.assertRaises(ResidentFailure):
                         await self.request(mw, agent, [self.call()])
                 self.assertIn(f"stage={phase}_call", logs.output[0])
-                self.assertIn("ValueError", logs.output[0])
+                self.assertIn(type(error).__name__, logs.output[0])
                 self.assertNotIn("private hook detail", str(logs.output))
                 self.assertFalse(aw_resident.cleanup_failed)
                 self.assertEqual(bool(seen), phase == "after")
