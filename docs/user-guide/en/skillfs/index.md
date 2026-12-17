@@ -749,6 +749,12 @@ Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
 estimate usage from requests, even if a read later fails. The script shipped
 with v0.6.1 only checks shell commands.
 
+For JSON export with the script in this source tree, set `--output` to a
+separate report file. The script replaces an existing report but rejects
+`openclaw.json`, session logs and links to those inputs, including a hard
+link to a log rotated during the scan. If the script reports a conflict,
+choose a different output file and run it again.
+
 For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
 decreasing call count, then by ascending name before applying `--top N`
 (default: 50). The optional `--all-tools` list uses the same rule separately.

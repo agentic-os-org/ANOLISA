@@ -658,6 +658,11 @@ skillfs classify /path/to/skills --dry-run
 `file_path`。读取 `docs/soft-skills/communication/SKILL.md` 不计入技能调用。
 报告按请求估算使用量，即使读取最终失败也会计数。v0.6.1 随附的脚本只检查 shell 命令。
 
+使用当前源码中的脚本导出 JSON 时，请用 `--output` 指定独立的报告文件。
+脚本会覆盖已有报告，但会拒绝覆盖 `openclaw.json`、会话日志及其链接，
+即使日志在扫描期间发生轮转，其硬链接也受保护。若提示输出文件与输入冲突，
+请更换输出文件后重试。
+
 对于 copilot-shell 聊天日志，`skill_usage_from_chat_logs.py` 按技能调用次数从高到低排列，
 次数相同时按名称升序排列，再截取 `--top N`（默认 50）项。
 `--all-tools` 增加的工具列表也单独按此规则展示。
