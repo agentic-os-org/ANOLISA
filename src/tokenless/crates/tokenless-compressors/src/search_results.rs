@@ -45,10 +45,8 @@ impl SearchResultsCompressor {
         for line in input.split_inclusive('\n') {
             let (path, suffix) = split_numbered_match_path(line)?;
             let has_drive = has_windows_drive_prefix(path);
-            if path.is_empty()
-                || (!has_drive && !(path.contains('/') || path.contains('.')))
-                || path.contains(['\r', '\n'])
-            {
+            let has_path_shape = has_drive || path.contains('/') || path.contains('.');
+            if path.is_empty() || !has_path_shape || path.contains(['\r', '\n']) {
                 return None;
             }
             let (number, _) = suffix.split_once(':')?;

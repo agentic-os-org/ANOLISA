@@ -32,12 +32,13 @@ fn line_is_search_hit(line: &str) -> bool {
     let colon = colon_search_start + relative_colon;
     let path = &line[..colon];
     // Require a path-looking prefix so `12:30:00` timestamps do not match.
-    if path.is_empty() || (!has_drive_prefix && !(path.contains('/') || path.contains('.'))) {
+    let has_path_shape = has_drive_prefix || path.contains('/') || path.contains('.');
+    if path.is_empty() || !has_path_shape {
         return false;
     }
     let rest = &line[colon + 1..];
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if !(digits >= 1 && rest.as_bytes().get(digits) == Some(&b':')) {
+    if digits == 0 || rest.as_bytes().get(digits) != Some(&b':') {
         return false;
     }
     !is_compiler_diagnostic_body(&rest[digits + 1..])
