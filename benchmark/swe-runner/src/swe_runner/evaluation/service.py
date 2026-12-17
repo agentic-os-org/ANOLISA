@@ -32,6 +32,7 @@ from typing import Any
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from swe_runner.common.dataset_registry import DATASET_MAPPING, get_dataset_name
 from swe_runner.evaluation.models import EvalReport
@@ -379,10 +380,11 @@ def generate_report_text(report: EvalReport) -> str:
     table.add_column("Patch Applied", justify="center")
     table.add_column("Resolution Status", justify="center")
 
+    status_styles = {"RESOLVED_FULL": "green", "RESOLVED_PARTIAL": "yellow", "RESOLVED_NO": "red"}
     for result in report.instance_results:
         patch_str = "Yes" if result.patch_applied else "No"
-        status_str = "[green]RESOLVED_FULL[/green]" if result.resolved else "[red]RESOLVED_NO[/red]"
-        table.add_row(result.instance_id, patch_str, status_str)
+        status = result.resolution_status
+        table.add_row(result.instance_id, patch_str, Text(status, style=status_styles.get(status, "")))
 
     buf = StringIO()
     console = Console(file=buf, force_terminal=True)
