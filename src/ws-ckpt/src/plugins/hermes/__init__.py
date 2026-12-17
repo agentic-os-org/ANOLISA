@@ -26,7 +26,7 @@ from .checkpoint_manager import (
     resolve_workspace_path,
     workspace_registration_path,
 )
-from .config import MSG_TRUNCATE_LEN
+from .config import MSG_TRUNCATE_LEN, emit_diagnostic
 from .cron import CrontabManager
 from .tools import TOOLS, check_ws_ckpt_available
 
@@ -50,10 +50,9 @@ def _has_configured_workspace(workspace: Any) -> bool:
 
 def _warn_checkpoint_skipped(reason: str) -> None:
     """Record a skipped checkpoint in the host's diagnostic output."""
-    print(
+    emit_diagnostic(
         f"[ws-ckpt] Automatic checkpoint skipped: {reason.rstrip('.')}. "
-        "Run ws-ckpt-config view to check the configuration.",
-        flush=True,
+        "Run ws-ckpt-config view to check the configuration."
     )
 
 
@@ -96,21 +95,19 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
             try:
                 CrontabManager.clear_last_lock_error()
                 if CrontabManager.sync_with_retry(ws, schedules):
-                    print(
-                        f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)",
-                        flush=True,
+                    emit_diagnostic(
+                        f"[ws-ckpt] Cron synced: {len(schedules)} schedule(s)"
                     )
                 else:
                     lock_err = CrontabManager.last_lock_error()
                     if lock_err is not None:
-                        print(
-                            f"[ws-ckpt] Cron sync failed due to cron lock failure: {lock_err.message}",
-                            flush=True,
+                        emit_diagnostic(
+                            f"[ws-ckpt] Cron sync failed due to cron lock failure: {lock_err.message}"
                         )
                     else:
-                        print("[ws-ckpt] Cron sync failed after 3 attempts", flush=True)
+                        emit_diagnostic("[ws-ckpt] Cron sync failed after 3 attempts")
             except Exception as e:
-                print(f"[ws-ckpt] Cron sync error: {e}", flush=True)
+                emit_diagnostic(f"[ws-ckpt] Cron sync error: {e}")
         auto_checkpoint = manager.config.auto_checkpoint
 
     if not auto_checkpoint:
@@ -133,9 +130,8 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     # so eager-init here avoids the implicit init-on-first-checkpoint cost.
     init_output = manager.init_workspace(workspace=resolved_workspace)
     if init_output.exit_code != 0:
-        print(
-            f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}",
-            flush=True,
+        emit_diagnostic(
+            f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}"
         )
         return
 
@@ -155,10 +151,13 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         workspace=ws,
     )
 
-    if result.success:
-        print(f"[ws-ckpt] Initial snapshot saved ✓ {result.snapshot}", flush=True)
+    if result.skipped:
+        reason = result.reason or result.message
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot skipped: {reason}")
+    elif result.success:
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot saved ✓ {result.snapshot}")
     else:
-        print(f"[ws-ckpt] Initial snapshot failed ✗ {result.message}", flush=True)
+        emit_diagnostic(f"[ws-ckpt] Initial snapshot failed ✗ {result.message}")
 
 
 def _on_pre_llm_call(
@@ -238,10 +237,13 @@ def _on_session_end(
         workspace=ws,
     )
 
-    if result.success:
-        print(f"[ws-ckpt] Turn {turn} snapshot saved ✓ {result.snapshot}", flush=True)
+    if result.skipped:
+        reason = result.reason or result.message
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot skipped: {reason}")
+    elif result.success:
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot saved ✓ {result.snapshot}")
     else:
-        print(f"[ws-ckpt] Turn {turn} snapshot failed ✗ {result.message}", flush=True)
+        emit_diagnostic(f"[ws-ckpt] Turn {turn} snapshot failed ✗ {result.message}")
 
 
 # ---------------------------------------------------------------------------
