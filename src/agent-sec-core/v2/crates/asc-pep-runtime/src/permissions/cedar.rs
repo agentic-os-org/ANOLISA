@@ -168,7 +168,7 @@ pub(super) fn requests_network(source: &CedarPolicySource) -> Result<bool> {
         .map_err(|error| unsupported(error.to_string()))?;
     Evaluator {
         policies,
-        schema: asc_policy_cedar::schema::load_schema(&source.schema)?,
+        schema: asc_policy_cedar::schema::shared_schema(&source.schema)?,
     }
     .requests_network()
 }
@@ -190,7 +190,7 @@ fn project_parsed(
         PolicySet::from_pst(parsed.pst).map_err(|error| unsupported(error.to_string()))?;
     let evaluator = Evaluator {
         policies,
-        schema: asc_policy_cedar::schema::load_schema(&source.schema)?,
+        schema: asc_policy_cedar::schema::shared_schema(&source.schema)?,
     };
     if parsed.invocation {
         evaluator.check_invocation(launch)?;
@@ -817,7 +817,7 @@ fn references_principal(value: &Value) -> bool {
 
 struct Evaluator {
     policies: PolicySet,
-    schema: Schema,
+    schema: &'static Schema,
 }
 struct Outcome {
     allowed: bool,
@@ -875,13 +875,13 @@ impl Evaluator {
         let action = uid("Action", action)?;
         let principal = uid("Subject", "sandbox-input")?;
         let resource = uid(kind, id)?;
-        let context = Context::from_json_value(context, Some((&self.schema, &action)))
+        let context = Context::from_json_value(context, Some((self.schema, &action)))
             .map_err(|error| unsupported(error.to_string()))?;
         let entities = Entities::from_json_value(json!([
             {"uid": {"type": "SecCore::Subject", "id": "sandbox-input"}, "attrs": {}, "parents": []},
             {"uid": {"type": format!("SecCore::{kind}"), "id": id}, "attrs": attributes, "parents": []}
-        ]), Some(&self.schema)).map_err(|error| unsupported(error.to_string()))?;
-        let request = Request::new(principal, action, resource, context, Some(&self.schema))
+        ]), Some(self.schema)).map_err(|error| unsupported(error.to_string()))?;
+        let request = Request::new(principal, action, resource, context, Some(self.schema))
             .map_err(|error| unsupported(error.to_string()))?;
         let response = Authorizer::new().is_authorized(&request, &self.policies, &entities);
         if let Some(error) = response.diagnostics().errors().next() {

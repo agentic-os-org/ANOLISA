@@ -769,6 +769,7 @@ dependencies = [
  "asc-policy-types",
  "cedar-policy",
  "miette",
+ "once_cell",
  "serde",
  "serde_json",
  "thiserror",

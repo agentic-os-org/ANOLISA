@@ -24,7 +24,7 @@ pub const DECISION_TTL_SECONDS: u64 = 60;
 /// A version-pinned PDP.
 pub struct PdpRuntime {
     version: String,
-    schema: Schema,
+    schema: &'static Schema,
     policy: CompiledPolicySet,
 }
 
@@ -61,8 +61,9 @@ impl PdpRuntime {
                 "policy set version is required".into(),
             ));
         }
-        let schema =
-            asc_policy_cedar::schema::load_schema(&asc_policy_cedar::schema::embedded_reference())?;
+        let schema = asc_policy_cedar::schema::shared_schema(
+            &asc_policy_cedar::schema::embedded_reference(),
+        )?;
         Ok(Self {
             version,
             schema,

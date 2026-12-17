@@ -121,3 +121,38 @@ fn runtime_advice_rejects_unknown_or_unfulfillable_shapes() {
         .is_err()
     );
 }
+
+#[test]
+fn concurrent_schema_users_share_one_revision_and_reject_foreign_references() {
+    use asc_policy_cedar::schema::{embedded_reference, shared_schema};
+    use std::sync::Barrier;
+
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    shared_schema(&embedded_reference()).unwrap()
+                })
+            })
+            .collect();
+        for worker in workers {
+            let shared = worker.join().unwrap();
+            assert!(std::ptr::eq(
+                shared,
+                shared_schema(&embedded_reference()).unwrap()
+            ));
+        }
+    });
+    let mut unknown = embedded_reference();
+    unknown.schema_id = ResourceId::new("another.system").unwrap();
+    let mut stale = embedded_reference();
+    stale.revision = Revision::new(1).unwrap();
+    for invalid in [unknown, stale] {
+        assert!(matches!(
+            shared_schema(&invalid),
+            Err(CedarError::UnsupportedSchema { .. })
+        ));
+    }
+}

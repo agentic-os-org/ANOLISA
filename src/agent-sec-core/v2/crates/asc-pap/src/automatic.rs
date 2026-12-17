@@ -409,7 +409,7 @@ pub(super) fn derive(
                 continue;
             };
             let backend = selector.backend;
-            for (rule, row) in parsed.statements.iter().zip(selections) {
+            for (rule, row) in parsed.statements().zip(selections) {
                 let mut diagnose = |state: &str, reason: String| {
                     diagnostics.push(AutomaticDiagnostic {
                         policy_id: policy.policy_id.clone(),
