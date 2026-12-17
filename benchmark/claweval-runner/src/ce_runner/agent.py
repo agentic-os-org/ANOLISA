@@ -30,6 +30,7 @@ import httpx
 
 from ._common import (OPENCLAW_CONFIG, SESSIONS_DIR, _agent_sessions_dir,
                        load_task_yaml, log)
+from .session_files import SessionSnapshot
 
 
 # ── Last-error reporting (per-thread) ────────────────────────────────────────
@@ -69,9 +70,8 @@ def _run_first_turn_via_api(text: str,
 
     Uses POST /v1/chat/completions (OpenAI-compatible) to send images as
     data URIs.  After the call, finds the new session entry in sessions.json
-    by comparing ``updatedAt`` timestamps — the deterministic way to locate
-    the session file created by this request, even when multiple trials
-    share the same agent directory.
+    by comparing ``updatedAt`` timestamps. Verify that the transcript itself
+    changed during this request, even when the index was updated.
 
     *text_attachments* are inlined as additional ``text`` content blocks
     after the prompt text so mixed image/text payloads survive a single
@@ -136,9 +136,6 @@ def _run_first_turn_via_api(text: str,
     agent_prefix = (agent_id or "main").lower()
     key_prefix = f"agent:{agent_prefix}:openai:"
 
-    # Snapshot the highest updatedAt for *openai* entries of this agent
-    max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
-
     body = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
@@ -187,8 +184,10 @@ def _run_first_turn_via_api(text: str,
                 break
             log(f"  [RETRY] attempt {attempt}/{max_retries + 1} after {backoff}s backoff")
             time.sleep(backoff)
-            max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
 
+        # Each retry must exclude transcripts left by a timed-out attempt.
+        max_ts_before = _max_updated_at_for_prefix(sessions_dir, key_prefix)
+        before = SessionSnapshot(Path(sessions_dir))
         if time.monotonic() > deadline:
             log(f"  [WARNING] Wall-clock timeout ({timeout}s) exceeded")
             break
@@ -270,19 +269,12 @@ def _run_first_turn_via_api(text: str,
         _set_agent_error(reason)
         return ""
 
-    # Find the new session entry via sessions.json timestamps
-    session_file = _find_new_session_by_timestamp(sessions_dir, key_prefix,
-                                                  max_ts_before)
-    if session_file:
-        return session_file
-
-    # Fallback: most recently modified .jsonl session file (exclude trajectory)
-    sdir = Path(sessions_dir)
-    sessions = _session_jsonl_files(sdir)
-    if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
-    _set_agent_error("session_file_missing")
-    return ""
+    session_file = _find_new_session_by_timestamp(before, key_prefix, max_ts_before)
+    if not session_file:
+        session_file = before.latest()
+    if not session_file:
+        _set_agent_error("session_file_missing")
+    return session_file
 
 
 def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int:
@@ -303,15 +295,16 @@ def _max_updated_at_for_prefix(sessions_dir: str, key_prefix: str) -> int:
     return max_ts
 
 
-def _find_new_session_by_timestamp(sessions_dir: str, key_prefix: str,
-                                   after_ts: int) -> str:
+def _find_new_session_by_timestamp(
+    before: SessionSnapshot, key_prefix: str, after_ts: int
+) -> str:
     """Find a session file via sessions.json by looking for new entries
     whose ``updatedAt`` is strictly greater than *after_ts*.
 
     Retries briefly because sessions.json may not be flushed to disk
     immediately after the API response is sent.
     """
-    index_path = Path(sessions_dir) / "sessions.json"
+    index_path = before.directory / "sessions.json"
 
     for _ in range(10):
         try:
@@ -331,10 +324,9 @@ def _find_new_session_by_timestamp(sessions_dir: str, key_prefix: str,
                 best_ts = ts
                 best_sid = entry.get("sessionId", "")
 
-        if best_sid:
-            sf = Path(sessions_dir) / f"{best_sid}.jsonl"
-            if sf.exists():
-                return str(sf)
+        session = before.by_id(best_sid)
+        if session:
+            return session
 
         time.sleep(0.1)
 
@@ -448,6 +440,8 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
     if agent_id:
         cmd.extend(["--agent", agent_id])
 
+    sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
+    before = SessionSnapshot(Path(sessions_dir))
     timed_out = False
     with open(result_json, "w") as out, open(err_log, "w") as err:
         proc = subprocess.Popen(cmd, stdout=out, stderr=err,
@@ -480,8 +474,7 @@ def run_agent(session_id: str, task_yaml: str, timeout: int,
 
     # Extract actual session ID and find the session file
     actual_session_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_session_id or session_id,
-                                      agent_id=agent_id)
+    session_file = _find_session_file(actual_session_id or session_id, first_turn=before)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
@@ -502,28 +495,18 @@ def _extract_session_id_from_result(result_json: str) -> str:
         return ""
 
 
-def _session_jsonl_files(sdir: Path) -> list[Path]:
-    """Return session .jsonl files, excluding .trajectory.jsonl snapshots."""
-    if not sdir.is_dir():
-        return []
-    return [p for p in sdir.glob("*.jsonl")
-            if not p.name.endswith(".trajectory.jsonl")]
-
-
-def _find_session_file(session_id: str, agent_id: str | None = None, *,
-                       allow_latest: bool = True) -> str:
-    """Look up a transcript by ID, with an optional first-turn fallback."""
+def _find_session_file(
+    session_id: str,
+    agent_id: str | None = None,
+    *,
+    first_turn: SessionSnapshot | None = None,
+) -> str:
+    """Only a first turn may fall back to a different transcript."""
+    if first_turn is not None:
+        return first_turn.by_id(session_id) or first_turn.latest()
     sessions_dir = _agent_sessions_dir(agent_id) if agent_id else SESSIONS_DIR
-    if session_id:
-        session_file = Path(sessions_dir) / f"{session_id}.jsonl"
-        if session_file.exists():
-            return str(session_file)
-    if not allow_latest:
-        return ""
-    sessions = _session_jsonl_files(Path(sessions_dir))
-    if sessions:
-        return str(max(sessions, key=lambda p: p.stat().st_mtime))
-    return ""
+    session_file = Path(sessions_dir) / f"{session_id}.jsonl"
+    return str(session_file) if session_id and session_file.exists() else ""
 
 
 def _get_last_assistant_has_tool_calls(session_file: str) -> bool:
@@ -742,8 +725,7 @@ def _run_agent_continue(session_id: str, message: str, timeout: int,
         return ""
 
     actual_id = _extract_session_id_from_result(result_json)
-    session_file = _find_session_file(actual_id or target_id, agent_id=agent_id,
-                                      allow_latest=False)
+    session_file = _find_session_file(actual_id or target_id, agent_id=agent_id)
     if not session_file and not last_agent_error():
         _set_agent_error("session_file_missing")
     return session_file
