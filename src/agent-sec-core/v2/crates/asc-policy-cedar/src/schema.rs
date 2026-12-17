@@ -2,7 +2,8 @@
 
 use asc_policy_types::cedar::CedarSchemaReference;
 use asc_policy_types::identifiers::{ResourceId, Revision};
-use cedar_policy::Schema;
+use cedar_policy::{Schema, Validator};
+use once_cell::sync::OnceCell;
 
 use crate::CedarError;
 
@@ -45,7 +46,25 @@ pub fn validate_reference(reference: &CedarSchemaReference) -> Result<(), CedarE
 /// # Errors
 /// Rejects unknown identities/revisions and malformed embedded definitions.
 pub fn load_schema(reference: &CedarSchemaReference) -> Result<Schema, CedarError> {
+    shared_schema(reference).cloned()
+}
+
+/// Borrows the same immutable schema used for policy admission.
+///
+/// # Errors
+/// Rejects unknown references and malformed embedded definitions.
+pub fn shared_schema(reference: &CedarSchemaReference) -> Result<&'static Schema, CedarError> {
+    Ok(validator(reference)?.schema())
+}
+
+pub(super) fn validator(
+    reference: &CedarSchemaReference,
+) -> Result<&'static Validator, CedarError> {
+    // The binary embeds one revision. A hit must still reject other identities and revisions.
+    static VALIDATOR: OnceCell<Validator> = OnceCell::new();
     validate_reference(reference)?;
-    let (schema, _) = Schema::from_cedarschema_str(SCHEMA_TEXT).map_err(Box::new)?;
-    Ok(schema)
+    VALIDATOR.get_or_try_init(|| {
+        let (schema, _) = Schema::from_cedarschema_str(SCHEMA_TEXT).map_err(Box::new)?;
+        Ok(Validator::new(schema))
+    })
 }
