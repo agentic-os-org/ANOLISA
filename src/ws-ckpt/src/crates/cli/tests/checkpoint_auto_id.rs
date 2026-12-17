@@ -50,6 +50,7 @@ struct MockState {
     seen_ids: HashSet<String>,
     requests: Vec<RecordedCheckpoint>,
     remaining_collisions: usize,
+    drop_reply: bool,
 }
 
 struct MockCheckpointDaemon {
@@ -70,6 +71,7 @@ impl MockCheckpointDaemon {
             seen_ids: HashSet::new(),
             requests: Vec::new(),
             remaining_collisions: forced_collisions,
+            drop_reply: false,
         }));
 
         let stop_flag = Arc::clone(&stop);
@@ -169,6 +171,9 @@ fn handle_peer(mut stream: UnixStream, state: Arc<Mutex<MockState>>) {
                     code: ErrorCode::SnapshotAlreadyExists,
                     message: format!("snapshot id '{}' already exists in workspace", id),
                 }
+            } else if guard.drop_reply {
+                // The snapshot exists but the client never receives its receipt.
+                return;
             } else {
                 Response::CheckpointOk { snapshot_id: id }
             }
@@ -326,4 +331,45 @@ fn explicit_snapshot_id_still_fails_with_snapshot_already_exists() {
         3,
         "explicit duplicate IDs must not trigger collision retries"
     );
+}
+
+#[test]
+fn checkpoint_json_reports_the_final_auto_id_and_never_retries_a_lost_reply() {
+    let dir = SocketDir::new();
+    let socket = dir.0.join("ckpt.sock");
+    let daemon = MockCheckpointDaemon::start(socket.clone(), 2);
+    let run = |exit| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .env("WS_CKPT_SOCKET", &socket)
+            .args([
+                "checkpoint",
+                "--json",
+                "-w",
+                "ws-demo",
+                "-m",
+                "note",
+                "--metadata",
+                r#"{"k":1}"#,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let created = run(0);
+    daemon.state.lock().unwrap().drop_reply = true;
+    let lost = run(1);
+    let (ids, attempts) = daemon.shutdown();
+    assert_eq!(attempts.len(), 4);
+    assert_eq!(created["snapshot_id"], attempts[2].id);
+    assert!(ids.contains(&attempts[2].id));
+    assert!(ids.contains(&attempts[3].id));
+    for req in attempts {
+        assert_eq!(req.workspace, "ws-demo");
+        assert_eq!(req.message.as_deref(), Some("note"));
+        assert_eq!(req.metadata.as_deref(), Some(r#"{"k":1}"#));
+    }
+    assert_eq!(lost["status"], "unknown");
+    assert_eq!(lost["code"], "IpcError");
+    assert!(lost.get("created").unwrap().is_null());
 }

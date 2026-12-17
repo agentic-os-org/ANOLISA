@@ -135,6 +135,146 @@ fn run_cli_with_stdin(
     child.wait_with_output().unwrap()
 }
 
+fn checkpoint_output(output: Output, exit: i32, status: &str, created: Value) -> Value {
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt.checkpoint.v1");
+    assert_eq!(body["status"], status);
+    assert_eq!(body.get("created"), Some(&created));
+    assert!(body["elapsed_secs"].is_number());
+    body
+}
+
+#[test]
+fn checkpoint_json_distinguishes_creation_skip_and_daemon_failures() {
+    let dir = SocketDir::new();
+    let args = ["checkpoint", "-w", "ws-demo", "-s", "snap", "--json"];
+    let run = |response| run_cli_with_input(&dir, &args, vec![response], None);
+    let ok = run(Response::CheckpointOk {
+        snapshot_id: "snap".into(),
+    });
+    let body = checkpoint_output(ok, 0, "succeeded", json!(true));
+    assert_eq!(body["snapshot_id"], "snap");
+
+    let skip = run(Response::CheckpointSkipped {
+        reason: "Empty workspace".into(),
+    });
+    let body = checkpoint_output(skip, 0, "skipped", json!(false));
+    assert_eq!(body["reason"], "Empty workspace");
+    assert!(body.get("snapshot_id").is_none());
+
+    for (code, status, created) in [
+        (
+            ErrorCode::SnapshotAlreadyExists,
+            "known_no_effect",
+            json!(false),
+        ),
+        (
+            ErrorCode::WriteLockConflict,
+            "known_no_effect",
+            json!(false),
+        ),
+        (ErrorCode::InternalError, "unknown", Value::Null),
+    ] {
+        let expected = format!("{code:?}");
+        let output = run(Response::Error {
+            code,
+            message: "failed".into(),
+        });
+        let body = checkpoint_output(output, 1, status, created);
+        assert_eq!(body["code"], expected);
+        assert_eq!(body["message"], "failed");
+    }
+    let wrong = run(Response::CheckpointOk {
+        snapshot_id: "other".into(),
+    });
+    assert_eq!(
+        checkpoint_output(wrong, 1, "unknown", Value::Null)["code"],
+        "UnexpectedResponse"
+    );
+}
+
+#[test]
+fn checkpoint_json_rejects_invalid_input_before_connecting() {
+    let dir = SocketDir::new();
+    for (args, exit, code) in [
+        (
+            vec!["-w", "ws-demo", "--metadata", "{"],
+            1,
+            "PreflightFailed",
+        ),
+        (vec!["-w", "ws-demo", "-s", "../bad"], 2, "PreflightFailed"),
+        (vec!["-w", ""], 2, "PreflightFailed"),
+        (vec!["-w", "ws-demo"], 1, "IpcError"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .env("WS_CKPT_SOCKET", dir.0.join("missing.sock"))
+            .args(["checkpoint", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let body = checkpoint_output(output, exit, "known_no_effect", json!(false));
+        assert_eq!(body["code"], code);
+        assert!(!body["message"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn guarded_checkpoint_still_reads_stdin_and_returns_evidence() {
+    use ws_ckpt_common::{GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2};
+    let dir = SocketDir::new();
+    let op = json!({"ws_id":"ws-demo", "generation":vec![7;32], "checkpoint_id":"snap",
+        "operation_digest":vec![3;32]});
+    let evidence = GuardedCheckpointEvidenceV2 {
+        ws_id: "ws-demo".into(),
+        registered_path: "/workspace".into(),
+        generation: WorkspaceGenerationTokenV2::from_bytes([7; 32]),
+        checkpoint_id: "snap".into(),
+        operation_digest: [3; 32],
+        caller_uid: std::fs::metadata(&dir.0).unwrap().uid(),
+        outcome: GuardedCheckpointOutcomeV2::Created {
+            snapshot_id: "snap".into(),
+        },
+    };
+    let output = run_cli_with_input(
+        &dir,
+        &["checkpoint", "--guarded", "--json", "-w", "ws-demo"],
+        vec![Response::GuardedCheckpointV2Ok {
+            evidence: evidence.clone(),
+        }],
+        Some(&op),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt.checkpoint.v1");
+    assert_eq!(body["status"], "succeeded");
+    assert_eq!(
+        body["evidence"]["outcome"]["Created"]["snapshot_id"],
+        "snap"
+    );
+    assert!(body.get("created").is_none());
+
+    let result = run_cli_with_input(
+        &dir,
+        &[
+            "checkpoint",
+            "--guarded",
+            "--json",
+            "--result",
+            "-w",
+            "ws-demo",
+        ],
+        vec![Response::CheckpointEvidenceV2Ok {
+            evidence: Some(evidence),
+        }],
+        Some(&op),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["status"], "result");
+    assert_eq!(receipt["evidence"], body["evidence"]);
+}
+
 #[test]
 fn rollback_json_reports_plain_success_preview_and_rejection() {
     let socket_dir = SocketDir::new();

@@ -11,7 +11,7 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | Command | Description |
 |---------|-------------|
 | `ws-ckpt init -w <workspace>` | Initialize a workspace for checkpointing |
-| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
+| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
 | `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | Check a registration, create a snapshot for that generation, or query its receipt. |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | Restore a workspace to a checkpoint, optionally using JSON output |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | Rollback N ancestors |
@@ -28,10 +28,8 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | `ws-ckpt reload` | Reload daemon configuration |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
 
-On an empty workspace, `checkpoint` without `--guarded` reports
-`Empty workspace, no snapshot created.` and skips creation, but still exits 0.
-Exit code 0 does not prove a snapshot was created; confirm the target ID with
-`list` before proceeding to rollback.
+An ordinary checkpoint skips an empty workspace and exits 0. Use
+[`checkpoint --json`](#checkpoint-json-output) to check whether it created a snapshot.
 
 From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
 with the current files. From an immediate child directory, use `-w ..` for the
@@ -63,6 +61,12 @@ ws-ckpt init -w /home/user/projects/my-project
 # Create a checkpoint
 ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refactor"
 
+# Create a checkpoint with an automatic ID and JSON output
+ws-ckpt checkpoint -w /home/user/projects/my-project --json
+
+# Specify the ID, message and metadata and get JSON output
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-002 -m "before edit" --metadata '{"source":"cli"}' --json
+
 # List checkpoints
 ws-ckpt list -w /home/user/projects/my-project
 
@@ -88,6 +92,45 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 If the daemon returns an unexpected reply, the text rollback preview exits
 nonzero and reports the error on stderr.
 
+### Checkpoint JSON output
+
+`ws-ckpt checkpoint --json` writes one JSON object to stdout. Without
+`--guarded`, it reads no operation from stdin. When the CLI creates a
+snapshot, it returns the actual snapshot ID.
+
+```json
+{
+  "created": true,
+  "elapsed_secs": 0.214,
+  "schema": "ws-ckpt.checkpoint.v1",
+  "snapshot_id": "snap-002",
+  "status": "succeeded"
+}
+```
+
+An empty workspace also gives exit code 0. Check `created` before using
+the snapshot. A skipped checkpoint returns a reason and omits `snapshot_id`.
+
+```json
+{
+  "created": false,
+  "elapsed_secs": 0.203,
+  "reason": "Empty workspace, no snapshot created.",
+  "schema": "ws-ckpt.checkpoint.v1",
+  "status": "skipped"
+}
+```
+
+| `status` | `created` | Exit | Meaning |
+|---|---|---|---|
+| `succeeded` | `true` | 0 | `snapshot_id` is the actual ID, including after automatic ID retries. |
+| `skipped` | `false` | 0 | No snapshot was created. See `reason`. |
+| `known_no_effect` | `false` | 1 or 2 | No new snapshot was created. Argument parsing errors exit 2. Invalid metadata, duplicate explicit IDs and connection failures exit 1. |
+| `unknown` | `null` | 1 | Creation could not be confirmed, for example after a lost reply. Check `list` before retrying. |
+
+Failures include `code` and `message`. The result describes snapshot creation only.
+The daemon may have initialized the workspace. Only guarded mode supports
+`--check` and `--result`.
 
 ### Guarded checkpoints
 
