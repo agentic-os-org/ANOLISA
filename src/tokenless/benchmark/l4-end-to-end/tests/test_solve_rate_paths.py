@@ -332,6 +332,7 @@ def test_harness_errors_are_unscored_not_model_failures(tmp_path: Path) -> None:
     ("error_ids", "empty_patch_ids", "message"),
     [
         (["outsider"], [], "error IDs are outside the selected task set"),
+        ([], ["outsider"], "empty patch IDs are outside the selected task set"),
         (["target-solved"], [], "both resolved and errored"),
         (["target-timeout"], ["target-timeout"], "empty patch as errored"),
     ],
@@ -371,4 +372,50 @@ def test_solve_rate_rejects_invalid_error_ids(
 
     assert result.returncode == 1
     assert message in result.stderr
+    assert not output.exists()
+
+
+def test_solve_rate_rejects_harness_error_without_submitted_patch(tmp_path: Path) -> None:
+    evals = tmp_path / "evals"
+    runs = tmp_path / "runs"
+    seed_run_tree(evals, runs, "target")
+    run = runs / "host1/out/repeat-1/arm-a"
+    write_json(run / "selection.json", {"instance_ids": ["x", "y"], "attempt_complete": True})
+    write_json(run / "run/preds.json", [])
+    evaluation = evals / "host1/eval/repeat-1-arm-a"
+    write_json(
+        evaluation / "evaluate/model.local-run.json",
+        {
+            "submitted_instances": 1,
+            "completed_instances": 1,
+            "resolved_ids": [],
+            "error_ids": ["x"],
+        },
+    )
+    digest = hashlib.sha256((run / "run/preds.json").read_bytes()).hexdigest()
+    (evaluation / ".eval-complete").write_text(f"{digest} local-run\n", encoding="utf-8")
+    output = tmp_path / "solve.json"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(SOLVE_RATE),
+            "--evals",
+            str(evals),
+            "--runs",
+            str(runs),
+            "--out",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "error IDs are outside the submitted task set" in result.stderr
     assert not output.exists()

@@ -777,6 +777,19 @@ def test_l4_harness_errors_render_as_unscored(tmp_path):
     assert "33.3%" not in text
 
 
+def test_l4_rejects_harness_error_without_submitted_patch(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["x", "y"], "attempt_complete": True})
+    save(arm / "run/preds.json", {})
+    score_l4_snapshot(root, [], ["x"])
+
+    with pytest.raises(ReportError, match="没有对应已提交补丁"):
+        load(root)
+
+
 @pytest.mark.parametrize(
     ("resolved", "errors", "empty_patches", "message"),
     [
@@ -855,6 +868,49 @@ def test_conflicting_l4_scores_are_not_order_dependent(tmp_path):
     for paths in ((first, second), (second, first)):
         with pytest.raises(ReportError, match="评分.*不一致"):
             combine(load(paths[0]) + load(paths[1]))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_matching_harness_error_snapshot_retains_verified_score(tmp_path, reverse):
+    import shutil
+
+    from reportgen.l4 import load
+
+    errored = l4_snapshot(tmp_path / "errored", run_id="shared-run")
+    arm = errored / "out/repeat-1/arm-b"
+    ids = ["fixture", "harness-error"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    scored = tmp_path / "scored"
+    shutil.copytree(errored, scored)
+    score_l4_snapshot(errored, ["fixture"], ["harness-error"])
+    score_l4_snapshot(scored, ["fixture"])
+    paths = [errored, scored] if reverse else [scored, errored]
+
+    rows = combine(load(paths[0]) + load(paths[1]))
+    assert len(rows) == 1 and rows[0].observations == 2
+    assert rows[0].task["resolved"] == 1 and rows[0].task["status"] == "scored"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_harness_error_score_conflicts_with_scored_copy(tmp_path, reverse):
+    import shutil
+
+    from reportgen.l4 import load
+
+    first = l4_snapshot(tmp_path / "first", run_id="shared-run")
+    arm = first / "out/repeat-1/arm-b"
+    ids = ["r", "g", "e"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    second = tmp_path / "second"
+    shutil.copytree(first, second)
+    score_l4_snapshot(first, ["r"])
+    score_l4_snapshot(second, [], ["r"])
+    paths = [second, first] if reverse else [first, second]
+
+    with pytest.raises(ReportError, match="评分.*不一致"):
+        combine(load(paths[0]) + load(paths[1]))
 
 
 def test_l3_source_document_is_fingerprinted_once(tmp_path, monkeypatch):

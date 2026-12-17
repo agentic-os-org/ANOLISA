@@ -43,6 +43,17 @@ def read_predictions(path):
     return doc, hashlib.sha256(raw).hexdigest()
 
 
+def submitted_instance_ids(predictions):
+    if isinstance(predictions, dict):
+        return set(predictions)
+    return {
+        item if isinstance(item, str) else item.get("instance_id")
+        for item in predictions
+        if isinstance(item, str)
+        or (isinstance(item, dict) and isinstance(item.get("instance_id"), str))
+    }
+
+
 def verified_score(root, repeat, arm, selected, predictions_hash=None):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
@@ -173,6 +184,10 @@ def load(path, input_index=1):
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
                 resolved_ids, error_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                if error_ids and not set(error_ids) <= submitted_instance_ids(prediction_doc):
+                    raise ReportError("L4 harness error 任务没有对应已提交补丁")
+                # 评分报告的 resolved 集合仍是冲突证据；harness error 只阻止发布解决率。
+                scored_ids = resolved_ids
                 if error_ids:
                     resolved_ids = None
                 resolved = len(resolved_ids) if resolved_ids is not None else None
@@ -230,8 +245,8 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
-                if resolved_ids is not None:
-                    row.resolved_set_hash = digest(json.dumps(resolved_ids))
+                if scored_ids is not None:
+                    row.resolved_set_hash = digest(json.dumps(scored_ids))
                 row.task = {
                     "selected": len(selected) if selected is not None else None,
                     "resolved": resolved,

@@ -156,8 +156,10 @@ def combine(rows):
                     and row.resolved_set_hash is not None
                     and existing.resolved_set_hash != row.resolved_set_hash
                 )
-                if first is not None and later is not None and (first != later or conflicting_ids):
+                if conflicting_ids or (first is not None and later is not None and first != later):
                     raise ReportError("L4 同一输入窗口的评分证据不一致")
+                if existing.resolved_set_hash is None:
+                    existing.resolved_set_hash = row.resolved_set_hash
                 if later is not None and (first is None or row.task.get("status") == "scored"):
                     existing.task = deepcopy(row.task)
                     existing.resolved_set_hash = row.resolved_set_hash

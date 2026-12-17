@@ -59,6 +59,17 @@ def selected_tasks(run_dir):
     return None, False
 
 
+def submitted_instance_ids(predictions):
+    if isinstance(predictions, dict):
+        return set(predictions)
+    return {
+        item if isinstance(item, str) else item.get("instance_id")
+        for item in predictions
+        if isinstance(item, str)
+        or (isinstance(item, dict) and isinstance(item.get("instance_id"), str))
+    }
+
+
 def unscored_cells(evals, runs, seen_runs):
     """保留没有评分报告的选定任务；尚未完成的尝试不能发布解决率。"""
     roots = {runs or evals}
@@ -162,17 +173,28 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             run_root, "out", f"repeat-{m.group(1)}", f"arm-{m.group(2)}", "run"
         )
         verified = False
+        submitted_ids = None
+        predictions_digest = None
+        preds_path = os.path.join(run_dir, "preds.json")
+        if os.path.isfile(preds_path):
+            with open(preds_path, "rb") as predictions:
+                raw_predictions = predictions.read()
+            predictions_digest = hashlib.sha256(raw_predictions).hexdigest()
+            try:
+                prediction_doc = json.loads(raw_predictions)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise SystemExit(f"invalid predictions document: {preds_path}") from None
+            if not isinstance(prediction_doc, (dict, list)):
+                raise SystemExit(f"invalid predictions document: {preds_path}")
+            submitted_ids = submitted_instance_ids(prediction_doc)
         if marker:
             completed = marker.split()
             if len(completed) != 2 or not re.fullmatch(r"[0-9a-f]{64}", completed[0]):
                 raise SystemExit(f"invalid evaluation completion marker: {marker_path}")
             if not os.path.basename(path).endswith(f".{completed[1]}.json"):
                 continue
-            preds_path = os.path.join(run_dir, "preds.json")
-            if os.path.isfile(preds_path):
-                with open(preds_path, "rb") as predictions:
-                    digest = hashlib.sha256(predictions.read()).hexdigest()
-                if digest != completed[0]:
+            if predictions_digest is not None:
+                if predictions_digest != completed[0]:
                     continue
                 verified = True
         if not verified and not allow_legacy:
@@ -201,6 +223,10 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             raise SystemExit(
                 f"evaluation error IDs are outside the selected task set: {path}"
             )
+        if selected is not None and not empty_patches <= selected:
+            raise SystemExit(
+                f"evaluation empty patch IDs are outside the selected task set: {path}"
+            )
         if resolved & errors:
             raise SystemExit(
                 f"evaluation report marks an instance both resolved and errored: {path}"
@@ -208,6 +234,10 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if empty_patches & errors:
             raise SystemExit(
                 f"evaluation report marks an empty patch as errored: {path}"
+            )
+        if errors and submitted_ids is not None and not errors <= submitted_ids:
+            raise SystemExit(
+                f"evaluation error IDs are outside the submitted task set: {path}"
             )
         unresolved = (
             selected - resolved - errors
