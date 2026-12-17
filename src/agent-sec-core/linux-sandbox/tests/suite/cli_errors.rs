@@ -23,6 +23,10 @@ fn assert_clean_failure(output: &Output, expected_code: i32, expected_message: &
         "internal source location leaked: {stderr}"
     );
     assert!(
+        stderr.contains("linux-sandbox:"),
+        "missing linux-sandbox prefix: {stderr}"
+    );
+    assert!(
         stderr.contains(expected_message),
         "expected {expected_message:?} in stderr: {stderr}"
     );
