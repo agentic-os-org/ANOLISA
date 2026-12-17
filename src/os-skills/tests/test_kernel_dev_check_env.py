@@ -59,7 +59,11 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             )
 
     def test_valid_directory_succeeds(self) -> None:
-        proc = self._run_check_env(lambda _root, build: build.mkdir())
+        def setup(_root: Path, build: Path) -> None:
+            build.mkdir()
+            (build / "Makefile").write_text("all:\n", encoding="utf-8")
+
+        proc = self._run_check_env(setup)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("All dependencies are installed!", proc.stdout)
 
@@ -67,11 +71,18 @@ class TestCheckEnvBuildDir(unittest.TestCase):
         def setup(root: Path, build: Path) -> None:
             target = root / "kernel-src"
             target.mkdir()
+            (target / "Makefile").write_text("all:\n", encoding="utf-8")
             build.symlink_to(target)
 
         proc = self._run_check_env(setup)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("All dependencies are installed!", proc.stdout)
+
+    def test_directory_without_makefile_fails_as_incomplete(self) -> None:
+        proc = self._run_check_env(lambda _root, build: build.mkdir())
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("missing Makefile", proc.stdout)
+        self.assertIn(f"sudo yum install -y kernel-devel-{KERNEL_VER}", proc.stdout)
 
     def test_dangling_symlink_fails_and_suggests_kernel_devel(self) -> None:
         proc = self._run_check_env(

@@ -73,11 +73,13 @@ echo ""
 echo "Kernel Build Directory:"
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 BUILD_DIR_MISSING=false
-if [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
     REAL_PATH=$(readlink -f "$BUILD_DIR" 2>/dev/null || echo "$BUILD_DIR")
     echo -e "  ${GREEN}✓${NC} $BUILD_DIR -> $REAL_PATH"
 else
-    if [ -L "$BUILD_DIR" ]; then
+    if [ -d "$BUILD_DIR" ]; then
+        echo -e "  ${RED}✗${NC} $BUILD_DIR (incomplete: missing Makefile)"
+    elif [ -L "$BUILD_DIR" ]; then
         echo -e "  ${RED}✗${NC} $BUILD_DIR (broken or non-directory link)"
     else
         echo -e "  ${RED}✗${NC} $BUILD_DIR (not found)"
