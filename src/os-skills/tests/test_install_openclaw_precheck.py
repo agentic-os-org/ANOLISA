@@ -53,7 +53,7 @@ class OpenClawPrecheckTests(unittest.TestCase):
             *options,
         ]
 
-        def command_output(command: list[str]) -> str:
+        def command_output(command: list[str], *, check: bool = False) -> str:
             return "22" if command[0] == "node" and "-p" in command else "test-version"
 
         output = io.StringIO()
@@ -146,6 +146,51 @@ class OpenClawPrecheckTests(unittest.TestCase):
                     for action in actions.values():
                         action.assert_not_called()
                     self.assertEqual(self.snapshot(directory), before)
+
+    @unittest.skipUnless(os.name == "posix", "requires a shell launcher")
+    def test_broken_cli_stops_required_actions_before_config(self) -> None:
+        cli = self.root / "openclaw"
+        config = self.home / "openclaw.json"
+        config.write_bytes(b'{"sentinel": true}\n')
+        for body in ("echo 2026.12; exit 1", "echo failed >&2; exit 1", "exit 0"):
+            cli.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            cli.chmod(0o755)
+            for options in (
+                ("--precheck-only",),
+                ("--skip-gateway", "--install-dingtalk-plugin"),
+            ):
+                with self.subTest(body=body, options=options):
+                    output = io.StringIO()
+                    argv = [
+                        str(SCRIPT),
+                        "--skip-install-openclaw",
+                        "--skip-preflight",
+                        "--api-key",
+                        "test-placeholder-key",
+                        "--config",
+                        str(config),
+                        *options,
+                    ]
+                    before = self.snapshot(self.home)
+                    with (
+                        patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+                        patch.object(sys, "argv", argv),
+                        patch.object(
+                            self.installer,
+                            "find_command",
+                            side_effect=lambda name, **_: {
+                                "openclaw": str(cli),
+                                "ps": "/bin/ps",
+                            }.get(name, ""),
+                        ),
+                        redirect_stdout(output),
+                        self.assertRaisesRegex(
+                            SystemExit, "Dependency precheck failed"
+                        ),
+                    ):
+                        self.installer.main()
+                    self.assertIn("openclaw --version", output.getvalue())
+                    self.assertEqual(self.snapshot(self.home), before)
 
     def test_available_cli_supports_skipped_install_actions(self) -> None:
         scenarios = (
