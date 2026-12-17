@@ -118,6 +118,85 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         )
 
 
+@pytest.mark.parametrize(
+    "extra_kind", ["repetition", "qps", "duplicate", "invalid_repetition"]
+)
+def test_final_report_excludes_unplanned_matrix_runs(
+    tmp_path: Path, extra_kind: str
+) -> None:
+    import aggregate_report
+
+    campaign_data, items, capacities, recovery, faults, regression = complete_formal_evidence(1)
+    campaign_data["versions"] = {
+        version: {} for version in ("baseline", "optimized")
+    }
+    for _, run in items:
+        if run["scenario"] == "matrix":
+            run["summary"] = {
+                "latency_ms": {"p99": 500 if run["version"] == "baseline" else 120}
+            }
+    if extra_kind in {"repetition", "duplicate", "invalid_repetition"}:
+        extras = [
+            {
+                "scenario": "matrix",
+                "version": "optimized",
+                "label": "qps-500",
+                "qps": 500,
+                "repetition": {
+                    "repetition": 2,
+                    "duplicate": 1,
+                    "invalid_repetition": True,
+                }[extra_kind],
+                "duration_seconds": 900,
+                "warmup_seconds": 180,
+                "evaluation": {"verdict": "PASS"},
+                "summary": {"latency_ms": {"p99": 2}},
+            }
+        ]
+    else:
+        extras = [
+            {
+                "scenario": "matrix",
+                "version": version,
+                "label": "qps-800",
+                "qps": 800,
+                "repetition": 1,
+                "duration_seconds": 900,
+                "warmup_seconds": 180,
+                "evaluation": {"verdict": "FAIL"},
+                "summary": {"latency_ms": {"p99": 500 if version == "baseline" else 120}},
+            }
+            for version in ("baseline", "optimized")
+        ]
+    items = [(tmp_path / path.relative_to("/"), run) for path, run in items]
+    items.extend((tmp_path / f"extra-{index}.json", run) for index, run in enumerate(extras))
+    aggregate_report.write_run_inventory(tmp_path, items)
+    with (tmp_path / "run-inventory.csv").open(encoding="utf-8", newline="") as handle:
+        assert len(list(csv.DictReader(handle))) == 20 + len(extras)
+
+    rows = aggregate_report.matrix_rows(items, campaign_data, capacities)
+    (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
+    final = aggregate_report.write_final(
+        tmp_path, campaign_data, rows, capacities, items, recovery, faults, regression
+    )
+
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert final["optimization_claim_allowed"] is False
+    if extra_kind == "duplicate":
+        assert any("matrix 500 QPS rep 1 is missing" in issue for issue in final["issues"])
+    else:
+        unexpected = [
+            issue for issue in final["issues"] if issue.startswith("unexpected matrix run")
+        ]
+        assert len(unexpected) == len(extras)
+    assert final["comparison"]["highest_common_qps"] == (
+        400 if extra_kind == "duplicate" else 500
+    )
+    latency = final["comparison"]["metrics"]["latency_p99_ms"]
+    assert latency["baseline"] == 500
+    assert latency["optimized"] == 120
+
+
 def test_report_writers_tolerate_partial_run_records(tmp_path: Path) -> None:
     import aggregate_report
 

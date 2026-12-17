@@ -139,8 +139,29 @@ def write_run_inventory(
             writer.writerow(row)
 
 
-def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]]:
-    """Aggregate matrix repetitions by absolute QPS and version."""
+def matrix_rows(
+    items: list[tuple[Path, dict[str, Any]]],
+    campaign_data: dict[str, Any] | None = None,
+    capacities: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Aggregate matrix repetitions by absolute QPS and version.
+
+    When the frozen campaign is supplied, only uniquely recorded planned slots
+    contribute to the comparison. Unplanned runs remain in the inventory and
+    make the audit inconclusive, but cannot move the headline or medians.
+    """
+    expected_slots: set[tuple[str, int, int]] | None = None
+    slot_counts: dict[tuple[str, int, int], int] = defaultdict(int)
+    if campaign_data is not None:
+        matrix_qps = campaign_data["matrix"].get("qps") or campaign_evidence.matrix_qps_levels(
+            campaign_data, capacities or {}
+        )
+        expected_slots = {
+            (version, qps, repetition)
+            for version in campaign_evidence.VERSIONS
+            for qps in matrix_qps
+            for repetition in range(1, campaign_data["matrix"]["repetitions"] + 1)
+        } if matrix_qps else None
     grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
     for _, run in items:
         if run.get("scenario") == "matrix":
@@ -160,9 +181,29 @@ def matrix_rows(items: list[tuple[Path, dict[str, Any]]]) -> list[dict[str, Any]
             version = run.get("version")
             if not isinstance(version, str):
                 continue
+            if expected_slots is not None:
+                repetition = campaign_evidence.matrix_repetition(run)
+                if (
+                    repetition is None
+                    or (version, qps, repetition) not in expected_slots
+                    or run.get("label") != f"qps-{qps}"
+                ):
+                    continue
+                slot_counts[(version, qps, repetition)] += 1
             grouped[(qps, version)].append(run)
     rows = []
     for (qps, version), runs in sorted(grouped.items()):
+        if expected_slots is not None:
+            runs = [
+                run
+                for run in runs
+                if slot_counts[
+                    (version, qps, campaign_evidence.matrix_repetition(run))
+                ]
+                == 1
+            ]
+            if not runs:
+                continue
         row: dict[str, Any] = {
             "qps": qps,
             "version": version,
@@ -994,9 +1035,9 @@ def main() -> int:
     campaign.validate_campaign(campaign_data)
     items = discover(args.results)
     write_run_inventory(args.results, items)
-    rows = matrix_rows(items)
-    write_performance(args.results, rows)
     capacities = write_capacity(args.results)
+    rows = matrix_rows(items, campaign_data, capacities)
+    write_performance(args.results, rows)
     write_soak(args.results, items)
     recovery = write_recovery(
         args.results,

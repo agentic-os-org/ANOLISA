@@ -162,7 +162,15 @@ def test_final_report_requires_an_exact_repetition_number(
         tmp_path, campaign_data, [], capacities, items, recovery, faults, regression
     )
 
-    expected_issues = [] if valid else ["baseline matrix 100 QPS rep 1 is missing"]
+    expected_issues = (
+        []
+        if valid
+        else [
+            "baseline matrix 100 QPS rep 1 is missing",
+            "unexpected matrix run outside the frozen plan: "
+            f"{Path('/baseline/100/1/run-result.json')}",
+        ]
+    )
     assert final["issues"] == expected_issues
     assert final["verdict"] == ("PASS" if valid else "INCONCLUSIVE")
     assert (tmp_path / "final-report.md").is_file()
