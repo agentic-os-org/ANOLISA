@@ -1767,6 +1767,17 @@ def print_summary(metadata, args):
         print(f"  {prefix}openclaw channels status --probe")
 
 
+
+def positive_concurrency_limit(value):
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if count <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return count
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Install and configure OpenClaw non-interactively for Alibaba Cloud Model Studio."
@@ -1800,8 +1811,8 @@ def parse_args():
     parser.add_argument("--context-window", type=int, default=1_000_000)
     parser.add_argument("--max-tokens", type=int, default=65_536)
     parser.add_argument("--reasoning", action="store_true")
-    parser.add_argument("--max-concurrent", type=int, default=4)
-    parser.add_argument("--subagent-max-concurrent", type=int, default=8)
+    parser.add_argument("--max-concurrent", type=positive_concurrency_limit, default=4)
+    parser.add_argument("--subagent-max-concurrent", type=positive_concurrency_limit, default=8)
     parser.add_argument(
         "--gateway-auth-mode",
         default="none",
