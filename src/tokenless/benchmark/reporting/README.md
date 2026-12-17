@@ -83,6 +83,11 @@ label scored, unrelated Headroom or inapplicable rows as unscored; row limits
 retain only their specific binding reason. Empty and unrelated directories are
 still visible even when no measurement row can be associated with them.
 
+When both `started_at` and `ended_at` are present in L4 run metadata, the
+report checks both UTC offsets before calculating elapsed time. An offset
+with minutes or seconds above 59 (such as `+00:60`) stops generation with
+exit code 2. A missing endpoint leaves the duration unmeasured.
+
 L4 input/output/cache-read/request fields must be non-negative integers; null,
 strings, booleans and known aggregate mismatches are not valid billing observations.
 L4 compares raw-byte fingerprints of selection, metadata, predictions, instance

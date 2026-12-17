@@ -133,6 +133,17 @@ def input_window_hash(arm, locator=None):
     return digest(json.dumps(fingerprints, sort_keys=True))
 
 
+def _duration_timestamp(value: str) -> datetime:
+    instant = datetime.fromisoformat(value)
+    # fromisoformat checks the total offset but carries +00:60 into +01:00.
+    # Check the original minute and second fields before subtracting instants.
+    if instant.tzinfo is not None and not re.search(
+        r"(?:Z|[+-][0-9]{2}(?::?[0-5][0-9]){0,2}(?:[.,][0-9]+)?)\Z", value
+    ):
+        raise ValueError("invalid UTC offset")
+    return instant
+
+
 def load(path, input_index=1):
     path = Path(path)
     roots = (
@@ -174,8 +185,8 @@ def load(path, input_index=1):
                 if meta.get("started_at") and meta.get("ended_at"):
                     try:
                         duration = (
-                            datetime.fromisoformat(meta["ended_at"])
-                            - datetime.fromisoformat(meta["started_at"])
+                            _duration_timestamp(meta["ended_at"])
+                            - _duration_timestamp(meta["started_at"])
                         ).total_seconds()
                     except (ValueError, TypeError) as error:
                         raise ReportError("L4 时间记录不可解析") from error
