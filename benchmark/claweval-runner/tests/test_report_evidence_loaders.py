@@ -16,6 +16,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -446,3 +447,64 @@ def test_invalid_grade_is_isolated(
     assert bad["status"] == "error"
     assert bad["scores"] == {} and bad["task_score"] == 0
     assert expected_field in bad["failure_reason"][0]["message"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX C locale")
+@pytest.mark.parametrize("entry", ["analyze.py", "generate_trial_reports.py"])
+@pytest.mark.parametrize("conversation", ["hello", "你好 😀"], ids=["ascii", "utf8"])
+def test_cli_reads_utf8_trace_under_ascii_locale(tmp_path, entry, conversation):
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    output = tmp_path / "reports"
+    name = "T001_example_abc123"
+    events = [
+        {"type": "conversation", "messages": [{"role": "assistant", "content": conversation}]},
+        {
+            "type": "grading_result",
+            "task_id": "T001_example",
+            "passed": True,
+            "task_score": 1,
+        },
+        {"type": "trace_end", "total_turns": 1},
+    ]
+    (traces / f"{name}.jsonl").write_text(
+        "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+        encoding="utf-8",
+    )
+    (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+    args = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--trace-dir", str(traces),
+        "--tasks-dir", str(tmp_path / "tasks"),
+        "--output-dir", str(output),
+    ]
+    report_dir = output
+    if entry == "analyze.py":
+        # A passing trace does not classify failures or call a judge.
+        args.extend([
+            "--judge-api-key", "unused",
+            "--judge-model", "unused",
+            "--judge-base-url", "http://127.0.0.1:1",
+        ])
+        report_dir = output / traces.name / "reports"
+    else:
+        args.append("--no-llm")
+    result = subprocess.run(
+        args,
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "LC_ALL": "C",
+            "PYTHONCOERCECLOCALE": "0",
+            "PYTHONUTF8": "0",
+            "PYTHONIOENCODING": "utf-8",
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads((report_dir / f"{name}.json").read_text(encoding="utf-8"))
+    assert (report["status"], report["task_score"]) == ("succ", 1)
