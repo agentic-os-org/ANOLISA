@@ -94,7 +94,64 @@ fn sequential_rpcs_release_the_only_connection_slot_before_reply() {
 }
 
 #[test]
+fn incomplete_semantic_frames_leave_workers_for_management_status() {
+    use std::io::{Read, Write};
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = aw_config::Validator::new()
+        .unwrap()
+        .parse(include_bytes!(
+            "../../../aw-config/examples/aw.minimal.yaml"
+        ))
+        .unwrap();
+    let mut document = config.as_value().clone();
+    let limit = 1;
+    let semantic_limit = limit + SEMANTIC_CONTROL_RESERVE;
+    document["spec"]["daemon"]["limits"] = json!({"connections": limit});
+    let server = Server::bind(
+        serde_json::to_vec(&document).unwrap(),
+        directory.path().join("state"),
+    )
+    .unwrap();
+    let socket = server.socket_path();
+    let semantic = server.semantic_socket_path();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    thread::scope(|scope| {
+        let stop = Arc::clone(&cancelled);
+        let worker = scope.spawn(move || server.run(&stop));
+        let cleanup = Stop {
+            cancelled,
+            socket: socket.clone(),
+        };
+        // The listener accepts these connections in order. Keep each prefix incomplete.
+        let held: Vec<_> = (0..semantic_limit)
+            .map(|_| {
+                let mut stream = UnixStream::connect(&semantic).unwrap();
+                stream.write_all(&[0]).unwrap();
+                stream
+            })
+            .collect();
+        let mut excess = UnixStream::connect(&semantic).unwrap();
+        excess
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(excess.read(&mut [0]).unwrap(), 0);
+        let (_, status) =
+            Client::connect_with_status(&socket, Instant::now() + Duration::from_secs(2)).unwrap();
+        let resources = &status["resources"];
+        assert_eq!(resources["usage"]["connections"], semantic_limit + 1);
+        assert_eq!(resources["rejection_reasons"]["connection_limit"], 1);
+        drop(held);
+        drop(cleanup);
+        worker.join().unwrap().unwrap();
+    });
+}
+
+#[test]
 fn backpressured_ordinary_reply_preserves_control_capacity() {
+    use std::io::Write;
+
     let directory = tempfile::tempdir().unwrap();
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let config = aw_config::Validator::new()
@@ -121,6 +178,7 @@ fn backpressured_ordinary_reply_preserves_control_capacity() {
     )
     .unwrap();
     let socket = server.socket_path();
+    let semantic = server.semantic_socket_path();
     let cancelled = Arc::new(AtomicBool::new(false));
     thread::scope(|scope| {
         let stop = Arc::clone(&cancelled);
@@ -181,8 +239,8 @@ fn backpressured_ordinary_reply_preserves_control_capacity() {
                 .unwrap()
             })
             .collect();
-        let send_unread = |event: &EventHandle| {
-            let mut stream = UnixStream::connect(&socket).unwrap();
+        let send_unread = |path: &Path, event: &EventHandle| {
+            let mut stream = UnixStream::connect(path).unwrap();
             let deadline = expires();
             ipc::write(
                 &mut stream,
@@ -230,9 +288,12 @@ fn backpressured_ordinary_reply_preserves_control_capacity() {
                 panic!("expected a large reply, got {length} bytes: {response:?}");
             }
         };
-        let mut slow = send_unread(&events[0]);
+        let mut slow = send_unread(&socket, &events[0]);
         assert_large_frame(&mut slow);
-        let rejected: Vec<_> = events[1..].iter().map(send_unread).collect();
+        let rejected: Vec<_> = events[1..]
+            .iter()
+            .map(|event| send_unread(&socket, event))
+            .collect();
         for op in [
             Operation::ApprovalNext {
                 instance_id: binding.instance_id.clone(),
@@ -268,8 +329,41 @@ fn backpressured_ordinary_reply_preserves_control_capacity() {
             let response: Response = ipc::read(&mut stream, expires()).unwrap();
             assert_eq!(response.error.as_deref(), Some("connection_limit"));
         }
-        let mut slow = send_unread(&events[1]);
+        client
+            .call(
+                Operation::OwnInstance {
+                    instance_id: binding.instance_id.clone(),
+                    pid: std::process::id(),
+                },
+                expires(),
+            )
+            .unwrap();
+        let mut slow = send_unread(&semantic, &events[1]);
         assert_large_frame(&mut slow);
+        // Hold the only ordinary slot and an unclassified semantic worker.
+        let mut partial = UnixStream::connect(&semantic).unwrap();
+        partial.write_all(&[0]).unwrap();
+        let (io, status) = Client::connect_with_status(&semantic, expires()).unwrap();
+        assert_eq!(status["sdk_protocol"], crate::SDK_VERSION);
+        let callback = Operation::SdkCallback {
+            instance_id: binding.instance_id.clone(),
+            event: "tool.before".into(),
+            step_id: "raw".into(),
+            native_input: json!({}),
+            close: false,
+        };
+        assert_eq!(
+            io.call(callback, expires()).unwrap_err().to_string(),
+            "AW service: connection_limit"
+        );
+        let close = Operation::CloseEvent {
+            instance_id: binding.instance_id.clone(),
+            event_id: events[2].event_id.clone(),
+        };
+        assert_eq!(io.call(close, expires()).unwrap()["closed"], true);
+        let status = client.call(Operation::Status, expires()).unwrap();
+        assert_eq!(status["resources"]["usage"]["connections"], 3);
+        drop(partial);
         client.call(Operation::Stop, expires()).unwrap();
         drop(slow);
         worker.join().unwrap().unwrap();
