@@ -68,6 +68,25 @@ def get_page_content(url):
         print(f"  ❌ 获取失败: {e}")
         return None
 
+def _separate_cell_paragraphs(body):
+    """Keep adjacent paragraphs distinct without splitting a Markdown row."""
+    for cell in body.find_all(["td", "th"]):
+        previous_paragraph = False
+        for child in list(cell.children):
+            if isinstance(child, str) and not child.strip():
+                continue
+            if getattr(child, "name", None) != "p":
+                previous_paragraph = False
+                continue
+            if not child.get_text(strip=True):
+                continue
+            if previous_paragraph:
+                # A real HTML br is flattened by markdownify in inline mode.
+                # A text node leaves a literal break in the Markdown cell.
+                child.insert_before("<br>")
+            previous_paragraph = True
+
+
 def extract_markdown(html, url):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     if not isinstance(html, str) or not html.strip():
@@ -120,6 +139,8 @@ def extract_markdown(html, url):
                 except ValueError:
                     # Keep malformed source targets rather than aborting the page.
                     continue
+
+    _separate_cell_paragraphs(markdown_body)
 
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
