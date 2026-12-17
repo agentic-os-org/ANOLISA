@@ -83,11 +83,12 @@ capability IDs, environment variables and stored data are unchanged.
 The Rust V2 core exposes **SkillSec** through `agent-sec-cli skillsec`: local scanners,
 system-key signing, version history, decisions, rollback and SkillFS activation share one root
 daemon. All local users may manage all Skills within the enabled defaults, administrator-configured
-directories or authenticated SkillFS mounts. Default system directories and standard Skill directories
-for all local account homes are authorized and scanned in the background after daemon startup.
-No directory configuration is needed for these locations. Set `enableDefaultSkillDirs: false` to disable
-this scope; `managedSkillDirs` remains available for additional absolute paths, direct children (`/*`)
-and recursive trees (`/**`). Homes come from `/etc/passwd`, not caller environment variables.
+directories or authenticated SkillFS mounts. Fresh V2 RPM and core source installs disable
+automatic discovery of system and user Skill directories. Before relying on Hooks, set
+`managedSkillDirs` or enable `enableDefaultSkillDirs` in the
+[system configuration](../../docs/user-guide/en/agent-sec-core/skillsec-v2.md#system-configuration-and-trust).
+Upgrades retain existing settings. Raw deployments without a configuration retain discovery.
+When enabled, discovery uses home directories from `/etc/passwd`.
 Account/configuration changes require a daemon restart. Read-only packaged system Skills remain
 visibly skipped, not certified.
 Successful scan/certify operations remember canonical Skill paths in that same configuration;

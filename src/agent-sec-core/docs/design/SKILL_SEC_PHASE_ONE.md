@@ -523,7 +523,8 @@ must remove the saved entry and restart the daemon to revoke it.
 A save error appends to business `warnings` without hiding scan findings or activation results.
 Startup, status and aggregate requests share this one configured discovery set.
 
-Default scope is enabled by `enableDefaultSkillDirs` (also true when omitted). Daemon startup
+Fresh V2 RPM and core source installations set `enableDefaultSkillDirs` to false.
+Omitting the field retains true for compatibility. When enabled, daemon startup
 reads local `/etc/passwd` homes and adds the system and standard user patterns documented in the
 [V2 guide](../../../../docs/user-guide/en/agent-sec-core/skillsec-v2.md#system-configuration-and-trust).
 No caller environment or CLI discovery participates. Default-only discovery is bounded to 10,000
