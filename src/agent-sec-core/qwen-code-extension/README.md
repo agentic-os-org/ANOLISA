@@ -57,8 +57,9 @@ SKILL_LEDGER_MODE=block qwen
 ```
 
 支持的来源按 Qwen Code 优先级为项目 `.qwen/skills`、个人
-`$QWEN_HOME/skills`（未设置 `QWEN_HOME` 时为 `~/.qwen/skills`）。Skill 必须先通过
-`scan` 或 `certify` 加入 `managedSkillDirs`，之后才进入保护范围：
+`$QWEN_HOME/skills`（未设置 `QWEN_HOME` 时为 `~/.qwen/skills`）。使用 V2 时先检查
+[daemon 的目录范围](../../../docs/user-guide/zh/agent-sec-core/skillsec-v2.md#系统配置与信任)。
+将范围外的 Skill 绝对目录加入 `managedSkillDirs` 并重启 daemon，再扫描或认证并核查状态。
 
 ```bash
 agent-sec-cli skill-ledger scan .qwen/skills/<skill>
@@ -67,7 +68,7 @@ agent-sec-cli skill-ledger show .qwen/skills/<skill>
 agent-sec-cli skill-ledger show "${QWEN_HOME:-$HOME/.qwen}/skills/<skill>"
 ```
 
-`scan` / `certify` 会 best-effort 记住技能目录。`show` 仅在 Skill 未纳管时返回
+V2 的 `scan` / `certify` 无法为范围外的目录授权。`show` 仅在 Skill 未纳管时返回
 `managed=false`；不含该标记的正常 exposure summary 表示已纳管。hook 复用 `show`
 的 exposure `message`：`message` 为空时不覆盖 Qwen Code 原有权限；非空时，
 `observe` 记录后放行，`warn` 返回非阻断 `systemMessage` 后放行，`ask` 请求用户确认，
