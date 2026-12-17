@@ -710,6 +710,11 @@ show `ERROR` in the Overall column and exclude the task from the pass count,
 even if it retains successful trials. In `report.json`, `overall_passed` is
 `null` for that task. Scores and individual trial results stay unchanged.
 
+In table and CSV summaries, the Trial column uses the recorded trial numbers
+when each trial in a task has a distinct positive integer number. With
+`--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
+Otherwise both scripts number that task's rows from #1 in file order.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.

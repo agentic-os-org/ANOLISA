@@ -613,6 +613,10 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 在 `report.json` 中，该任务的 `overall_passed` 为 `null`。
 分数和各次试验结果保持不变。
 
+在表格和 CSV 汇总中，如果同一任务的每次试验都有唯一的正整数编号，Trial 列会沿用这些编号。
+例如，使用 `--retry-failed` 时，如果第 1 次试验仍在等待重试，首行可能显示为 #2。
+如果编号不满足上述条件，两个脚本都会按文件中的行序从 #1 开始为该任务编号。
+
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 
