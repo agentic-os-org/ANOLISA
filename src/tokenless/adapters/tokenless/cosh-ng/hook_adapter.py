@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Callable
 
 from hook_utils import (
     SHELL_TOOLS,
@@ -80,32 +81,44 @@ def pre_tool_input(data: dict) -> tuple[str, dict | None]:
     return data.get("tool_name", ""), None
 
 
-_TRAILING_EXIT_CODE_RE = re.compile(r"\n\[exit code: -?\d+\]\n?$")
-# Notice `OutputTruncator::truncate` appends when a tool result exceeds the
-# host's context budget.
+# The framing below is read from cosh-core at agentic-os-org/ANOLISA 460dd464:
+# ``format_shell_output`` (the ``shell`` tool) and ``format_public_command_output``
+# (``run_command``) in ``src/cosh-ng/crates/cosh-core/src/tool/shell.rs``, the
+# ``[exit code: N]`` line ``CoshCore`` appends to a truncated ``run_command``
+# result in ``src/cosh-ng/crates/cosh-core/src/core.rs``, and the notice
+# ``OutputTruncator::truncate`` appends in
+# ``src/cosh-ng/crates/cosh-core/src/truncator.rs`` when a tool result exceeds
+# the host's context budget.
+_TRAILING_EXIT_CODE_RE = re.compile(r"\n\[exit code: (-?\d+)\]\n?$")
 _ENGINE_TRUNCATION_RE = re.compile(
     r"\n\n\[output truncated: \d+ bytes / \d+ lines → \d+ bytes\]$"
 )
 _STDERR_SECTION_SEP = "\n[stderr]\n"
 _STDERR_SECTION_HEAD = "[stderr]\n"
-# Status lines the shell formatters prepend when the capture is incomplete.
-# They say why the output is incomplete and must never be compressed.
+# Status lines ``format_public_command_output`` prepends when the capture is
+# incomplete. They say why the output is incomplete and must never be
+# compressed.
 _PUBLIC_BANNERS = (
-    "command output exceeded the 32 MiB pipe limit; the session was killed\n",
-    "command output drain timed out; showing the collected head\n",
+    re.compile(r"command output exceeded the \d+ MiB pipe limit; [^\n]*\n"),
+    re.compile(r"command output drain timed out; [^\n]*\n"),
 )
 _SHELL_DRAIN_BANNER = "[command output drain timed out; showing the collected head]\n"
 _SHELL_TRUNCATION_BANNER_RE = re.compile(
     r"\[shell (?:stdout and stderr|stdout|stderr) exceeded the \d+-byte limit;"
     r" [^\n]*\]\n\n"
 )
-_SHELL_EXIT_CODE_LINE_RE = re.compile(r"\[exit code: -?\d+\]\n")
+_SHELL_EXIT_CODE_LINE_RE = re.compile(r"\[exit code: (-?\d+)\]\n")
 
 
-def _peel_status_header(text: str) -> tuple[str, str]:
-    """Split the status lines ``format_shell_output`` prepends to the output."""
+def _peel_status_header(text: str) -> tuple[str, str, int | None]:
+    """Split the status lines ``format_shell_output`` prepends to the output.
+
+    Returns the header, the remaining body and the exit status the host
+    printed in it, or ``None`` when it printed none.
+    """
     header = ""
     body = text
+    exit_code = None
     if body.startswith(_SHELL_DRAIN_BANNER):
         header += _SHELL_DRAIN_BANNER
         body = body[len(_SHELL_DRAIN_BANNER) :]
@@ -118,23 +131,31 @@ def _peel_status_header(text: str) -> tuple[str, str]:
         if exit_line is not None:
             header += exit_line.group()
             body = body[exit_line.end() :]
-    return header, body
+            exit_code = int(exit_line.group(1))
+    return header, body, exit_code
 
 
-def _unwrap_cosh_shell_text(text: str):
-    """Unwrap Cosh-NG shell framing around the primary stdout stream.
+def _unwrap_cosh_shell_text(
+    text: str,
+) -> tuple[str, Callable[[str], str], int | None] | None:
+    """Unwrap Cosh-NG shell framing around the primary stream.
 
-    Returns ``(primary, recompose)`` or ``None`` when *text* has no shell
-    framing or nothing is left to compress. The framing is kept out of the
-    stream and restored verbatim by ``recompose``:
+    Returns ``(primary, recompose, exit_code)`` or ``None`` when *text* has no
+    shell framing or nothing is left to compress. The framing is kept out of
+    the stream and restored verbatim by ``recompose``:
 
     - the status lines ``format_public_command_output`` (``run_command``) and
       ``format_shell_output`` (``shell``) prepend for an incomplete capture;
     - the ``[stderr]`` section, which opens at the last ``\\n[stderr]\\n``
       marker and may start a stderr-only ``shell`` body as ``[stderr]\\n``;
-    - the trailing ``\\n[exit code: N]\\n`` of ``run_command`` output;
+    - the ``\\n[exit code: N]\\n`` that ends ``run_command`` output;
     - the ``[output truncated: ...]`` notice the host appends when a result
-      exceeds its context budget.
+      exceeds its context budget, with the exit-status line it adds behind
+      that notice when the cut result is retained.
+
+    ``exit_code`` is the status the host printed in one of its exit-status
+    lines, or ``None`` when it printed none. The ``shell`` tool prints one only
+    for an incomplete capture, so an ordinary failure has no exit status here.
 
     Stdout that prints a ``[stderr]`` marker line itself is split at the last
     one: the primary stream ends early and the rest is kept verbatim in the
@@ -144,20 +165,22 @@ def _unwrap_cosh_shell_text(text: str):
     prefix = ""
     body = text
     for banner in _PUBLIC_BANNERS:
-        if body.startswith(banner):
-            prefix += banner
-            body = body[len(banner) :]
-    header, body = _peel_status_header(body)
+        matched = banner.match(body)
+        if matched is not None:
+            prefix += matched.group()
+            body = body[matched.end() :]
+    header, body, exit_code = _peel_status_header(body)
     prefix += header
     suffix = ""
-    truncated = _ENGINE_TRUNCATION_RE.search(body)
-    if truncated is not None:
-        suffix = body[truncated.start() :]
-        body = body[: truncated.start()]
     exit_match = _TRAILING_EXIT_CODE_RE.search(body)
     if exit_match is not None:
-        suffix = body[exit_match.start() :] + suffix
+        suffix = body[exit_match.start() :]
         body = body[: exit_match.start()]
+        exit_code = int(exit_match.group(1))
+    truncated = _ENGINE_TRUNCATION_RE.search(body)
+    if truncated is not None:
+        suffix = body[truncated.start() :] + suffix
+        body = body[: truncated.start()]
 
     if _STDERR_SECTION_SEP in body:
         stdout_part, stderr_part = body.rsplit(_STDERR_SECTION_SEP, 1)
@@ -167,20 +190,23 @@ def _unwrap_cosh_shell_text(text: str):
                 lambda compressed: (
                     f"{prefix}{compressed}{_STDERR_SECTION_SEP}{stderr_part}{suffix}"
                 ),
+                exit_code,
             )
         if stderr_part:
             return (
                 stderr_part,
                 lambda compressed: f"{prefix}{_STDERR_SECTION_SEP}{compressed}{suffix}",
+                exit_code,
             )
     elif body.startswith(_STDERR_SECTION_HEAD) and body != _STDERR_SECTION_HEAD:
         stderr_part = body[len(_STDERR_SECTION_HEAD) :]
         return (
             stderr_part,
             lambda compressed: f"{prefix}{_STDERR_SECTION_HEAD}{compressed}{suffix}",
+            exit_code,
         )
     if body and (prefix or suffix):
-        return body, lambda compressed: f"{prefix}{compressed}{suffix}"
+        return body, lambda compressed: f"{prefix}{compressed}{suffix}", exit_code
     return None
 
 
@@ -227,10 +253,11 @@ def response(data: dict) -> ToolResult:
         skip()
     original_value = value
     recompose = None
+    exit_code = None
     if tool in SHELL_TOOLS and isinstance(value, str):
         framed = _unwrap_cosh_shell_text(value)
         if framed is not None:
-            value, recompose = framed
+            value, recompose, exit_code = framed
     envelope = value
     if tool in SHELL_TOOLS and isinstance(value, str) and recompose is None:
         parsed = try_parse_json(value)
@@ -273,6 +300,11 @@ def response(data: dict) -> ToolResult:
         status,
         can_replace,
         True,
+        exit_code=exit_code,
+        # The peeled stream is whatever the command printed. It may parse as
+        # JSON, including JSON with shell-shaped keys, and is never a host
+        # envelope.
+        text_slot=recompose is not None,
         recompose=recompose,
     )
 

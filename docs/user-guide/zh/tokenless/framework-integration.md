@@ -99,6 +99,7 @@ Shell 包装保持透传，并为非 Shell 的结构化 MCP 结果保留对象�
 OpenCode 保留字符串输出契约，并把整型 `metadata.exit` 作为 `exit_code` 透传给 Core。Cosh-NG 解包 `llmContent` 内的 Shell JSON 后，会把更新后的包装
 序列化为其要求的字符串替换值；带宿主框架的 Shell 文本不限长度地按框架拆分，只把主流交给 Core，
 捕获不完整时的状态行、`[stderr]` 段、退出状态行和宿主的输出截断提示都在替换值周围原样恢复。
+宿主打印的退出状态作为 `exit_code` 透传；拆出的流即使能解析为 JSON 也按文本处理。
 
 Common BeforeModel Hook 同样没有 Marker 授权恢复路径。当前 Schema 变换均为有损，因此 Core
 原样返回 Tools，OpenCode V1 的逐工具定义路径也如此。直接 `compress-schema` 命令仍可使用。
