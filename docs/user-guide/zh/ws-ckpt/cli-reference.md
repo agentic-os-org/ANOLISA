@@ -10,7 +10,7 @@
 | 命令 | 说明 |
 |------|------|
 | `ws-ckpt init -w <workspace>` | 初始化工作区 |
-| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
+| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
 | `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | 查询登记身份，按指定代次创建快照，或回查执行凭据。 |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
 | `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | 回滚 N 个祖先版本 |
@@ -27,8 +27,8 @@
 | `ws-ckpt reload` | 重载 daemon 配置 |
 | `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | 启动 daemon 进程 |
 
-空工作区执行 `checkpoint` 会提示 `Empty workspace, no snapshot created.` 并跳过创建，
-但退出码仍为 0。退出码为 0 不代表一定生成了快照；继续回滚前应通过 `list` 确认目标 ID。
+普通检查点遇到空工作区会跳过创建，退出码仍为 0。可通过
+[`checkpoint --json`](#检查点的-json-输出) 判断是否创建了快照。
 
 在工作区根目录运行 `ws-ckpt diff -w . -f snap-001`，可以比较该快照与当前文件。
 在工作区的直接子目录中，使用 `-w ..` 可指定同一个工作区。两种写法都以 CLI 进程的
@@ -59,6 +59,12 @@ ws-ckpt init -w /home/user/projects/my-project
 # 创建检查点
 ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refactor"
 
+# 自动生成快照 ID，以 JSON 格式返回创建结果
+ws-ckpt checkpoint -w /home/user/projects/my-project --json
+
+# 指定快照 ID、消息和元数据，以 JSON 格式返回创建结果
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-002 -m "before edit" --metadata '{"source":"cli"}' --json
+
 # 列出检查点
 ws-ckpt list -w /home/user/projects/my-project
 
@@ -83,12 +89,54 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 
 如果 daemon 返回了非预期的响应，文本格式的回滚预览会以非零状态退出，并在 stderr 报错。
 
+### 检查点的 JSON 输出
+
+`ws-ckpt checkpoint --json` 向 stdout 输出一个 JSON 对象。不带 `--guarded` 时，
+CLI 不从标准输入读取操作。创建成功时，返回实际创建的快照 ID。
+
+```json
+{
+  "created": true,
+  "elapsed_secs": 0.214,
+  "schema": "ws-ckpt.checkpoint.v1",
+  "snapshot_id": "snap-002",
+  "status": "succeeded"
+}
+```
+
+空工作区跳过创建时，退出码同样为 0。使用快照前请先检查 `created`。
+跳过时返回 `reason`，不包含 `snapshot_id`。
+
+```json
+{
+  "created": false,
+  "elapsed_secs": 0.203,
+  "reason": "Empty workspace, no snapshot created.",
+  "schema": "ws-ckpt.checkpoint.v1",
+  "status": "skipped"
+}
+```
+
+| `status` | `created` | 退出码 | 含义 |
+|---|---|---|---|
+| `succeeded` | `true` | 0 | `snapshot_id` 是实际创建的快照 ID，包括自动生成 ID 冲突后重试成功的情况。 |
+| `skipped` | `false` | 0 | 已跳过，未创建快照。原因见 `reason`。 |
+| `known_no_effect` | `false` | 1 或 2 | 未创建新快照。参数解析失败退出 2，metadata 无效、显式 ID 重复或连接失败退出 1。 |
+| `unknown` | `null` | 1 | 无法确认是否创建，例如响应丢失。重试前请先用 `list` 核对。 |
+
+失败时返回 `code` 和 `message`。结果只说明快照是否创建，daemon 可能已自动初始化工作区。
+只有 guarded 模式支持 `--check` 和 `--result`。
+
 ### 按工作区代次创建快照
 
 自动化调用先用准确的登记路径执行 `ws-ckpt checkpoint --guarded --json --check -w <registered_path>`。
 创建和 `--result` 回查时，向 `-w` 传入返回的工作区 ID，两次都从标准输入读取
 [同一份 JSON 请求](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2_zh.md#guarded-checkpoint-cli-json-契约)。
 创建时子卷代次已变化，daemon 会拒绝请求。创建响应丢失时，先用 `--result` 回查凭据。
+
+使用 `--guarded` 时，任务可以为空工作区创建快照，以便日后回滚到空目录。
+请查看 `evidence.outcome.Created.snapshot_id` 确认快照 ID。旧版 daemon 即使返回
+`status` 为 `succeeded`，`evidence.outcome` 中也可能包含 `Skipped`，表示本次操作没有创建快照。
 
 每个工作区最多保留 1000 条 Guarded 快照凭据。全部名额被有效快照占用时，创建会返回
 `EvidenceCapacityReached`。清理前请先核对需要保留的快照。例如，
