@@ -27,6 +27,10 @@ Resident Pi, Claude SDK, Qoder SDK, and QwenPaw tasks report `instances[].scope_
 - Idle health checks run 2 seconds after the previous check finishes; the service blocks a scope after 15 seconds without a successful check.
 - If `covered_bridge` enters `failed`, AW blocks covered calls on that task while healthy sibling tasks keep running. Drain and close the failed task, then start a new managed task. If native cleanup cannot be confirmed, restart the task owner. AW never replays failed calls automatically.
 
+If a native QwenPaw Hook refuses a tool call, the tool stays unexecuted.
+The Agent can continue the reply after the result checks. See
+[QwenPaw resident behavior](../../../developer-guide/en/aw/agents/qwenpaw.md#resident-behavior-strict-output-skill-checks-and-compaction).
+
 ## Check installation
 
 For local Provider extensions, check inventory and file integrity against your `AW_EXTENSION_PREFIX`:

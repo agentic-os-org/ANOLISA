@@ -45,10 +45,49 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Collapse repeated slashes and `.`/`..` segments so non-canonical
+/// spellings such as `//etc/shadow` or `/etc/../etc/shadow` cannot bypass
+/// the literal path checks below.
+fn lexically_normalize(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| *last != "..") {
+                    segments.pop();
+                } else if !absolute {
+                    segments.push("..");
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let joined = segments.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        path.to_owned()
+    } else {
+        joined
+    }
+}
+
+/// A target is sensitive when either its literal spelling or its lexically
+/// normalized spelling matches. Checking both keeps literal matches that
+/// normalization would drop (for example `.ssh/..`) while still catching
+/// non-canonical spellings such as `//etc/shadow`.
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
     let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
     let lower = token.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let normalized = lexically_normalize(&lower);
+    matches_sensitive_spelling(&lower)
+        || (normalized != lower && matches_sensitive_spelling(&normalized))
+}
+
+fn matches_sensitive_spelling(lower: &str) -> bool {
+    let basename = lower.rsplit('/').next().unwrap_or(lower);
     basename == ".env"
         || basename.starts_with(".env.")
         || basename == "id_rsa"

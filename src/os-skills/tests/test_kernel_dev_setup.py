@@ -56,7 +56,11 @@ echo 'Copyright (C) 2022 Free Software Foundation, Inc.'
 
 
 def build_env(
-    root: Path, with_gcc: bool, *, build_dir_mode: str = "dir"
+    root: Path,
+    with_gcc: bool,
+    *,
+    build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
 ) -> Path:
     """Create the redirected filesystem plus a hermetic mock PATH."""
     bindir = root / "bin"
@@ -73,7 +77,7 @@ def build_env(
 
     if with_gcc:
         gcc = bindir / "gcc"
-        gcc.write_text(GCC_STUB)
+        gcc.write_text(gcc_stub)
         gcc.chmod(0o755)
 
     for tool in REAL_TOOLS:
@@ -135,9 +139,10 @@ def run_setup(
     common_install_status: int = 0,
     kernel_install_status: int = 0,
     build_dir_mode: str = "dir",
+    gcc_stub: str = GCC_STUB,
 ) -> subprocess.CompletedProcess[str]:
     """Run the redirected setup.sh with PATH limited to the mock bin dir."""
-    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode)
+    bindir = build_env(root, with_gcc, build_dir_mode=build_dir_mode, gcc_stub=gcc_stub)
     script = redirected_script(root)
     env = {
         "PATH": str(bindir),
@@ -318,6 +323,38 @@ class TestKernelDevSetup(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, output)
         self.assertIn(str(root / "usr" / "src" / "kernels" / KERNEL_VER), proc.stdout)
         self.assertIn("Setup Complete", proc.stdout)
+
+    def test_failing_gcc_version_probe_fails_setup(self) -> None:
+        """A gcc binary on PATH whose --version exits non-zero must fail setup."""
+        failing_gcc = "#!/bin/sh\necho 'gcc: error while loading shared libraries' >&2\nexit 127\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=failing_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
+
+    def test_empty_gcc_version_output_fails_setup(self) -> None:
+        """A gcc binary that exits 0 without printing a version line must fail setup."""
+        empty_gcc = "#!/bin/sh\nexit 0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_setup(
+                Path(tmp),
+                with_gcc=True,
+                bash=self.bash,
+                gcc_stub=empty_gcc,
+            )
+
+        output = proc.stdout + proc.stderr
+        self.assertEqual(proc.returncode, 1, output)
+        self.assertIn("gcc --version failed", proc.stderr)
+        self.assertNotIn("Setup Complete", output)
 
 
 if __name__ == "__main__":

@@ -275,6 +275,13 @@ OpenAI `{"function": {...}}` Wrapper、Gemini `{"functionDeclarations": [...]}` 
 或裸 `{name, description, parameters}` 定义。该结构不要传 `--batch`；非函数工具及
 `tools` 之外的字段会原样保留。
 
+如果任一数字在 Schema 解析时无法保留精确值（例如 `18446744073709551617`、
+`1.234567890123456789` 或 `1e-400`），CLI 仅在有 Token 收益时移除格式化空白。
+全部数字和字符串字面量、描述及批次条目都会保留。该规则也适用于 `--no-stash` 和
+dry-run 模式：不暂存描述，实际或预测节省仅来自无损压紧。字符串中的数字文本不会
+触发此检查。Rust/Python 的原始字符串 API `compress_schema` 以 `passthrough` 返回
+完整原始字节，不预测节省。两个入口均无法恢复调用方传入 JSON 前已经丢失的精度。
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -317,7 +324,7 @@ tokenless compress-schema -f tools.json --batch \
 tokenless compress-response -f response.json
 ```
 
-JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
+JSON 格式压紧保留全部字段，包括 `debug`/`trace`/`logs`，并在每层保留 `null`、空字符串/数组/对象。数组空项保留原来的位置。任意对象内出现同名成员时，整份 JSON 响应逐字节原样透传。Record Reduction 和显式字符串、数组、深度限制仍可在既有恢复策略下省略内容。常用参数：
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
@@ -384,7 +391,7 @@ tokenless decompress-toon --file payload.toon
 
 `-f` 是 `--file` 的简写形式。不指定时从标准输入读取，这正是上面示例的用法。
 
-`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。当负载低于最小长度、含有 TOON 无法精确承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数），或编码后无收益时会输出原 JSON，且不记录该次统计。这类透传场景退出码仍为 `0`，stderr 上的提示仅供参考：在脚本等自动化场景中，请通过比较 stdout 与输入负载来判断是否发生了编码，不要依赖 stderr。透传和无收益场景会在 stdout 上逐字节原样复现输入（不添加、不去除末尾换行符），任何字节差异都说明负载已被编码；作为兜底，也可以检查 stdout 是否仍为合法 JSON。
+`compress-toon` 支持 `--agent-id`、`--session-id`、`--tool-use-id` 和 `--min-toon-chars`。当负载低于最小长度、任意对象内出现同名成员、含有 TOON 无法精确承载的数值（`1e-400`、`-0.0`、`1e3`，或超出 `f64` 精度的小数），或编码后无收益时会输出原 JSON，且不记录该次统计。这类透传场景退出码仍为 `0`，stderr 上的提示仅供参考：在脚本等自动化场景中，请通过比较 stdout 与输入负载来判断是否发生了编码，不要依赖 stderr。透传和无收益场景会在 stdout 上逐字节原样复现输入（不添加、不去除末尾换行符），任何字节差异都说明负载已被编码；作为兜底，也可以检查 stdout 是否仍为合法 JSON。
 
 ## `retrieve`
 

@@ -176,6 +176,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+The runner reports `BATCH COMPLETE` after publishing the final checkpoint,
+results, session map and summary. Each JSON file is replaced atomically in
+UTF-8. This applies to individual files. A failed save can leave them at
+different stages of the run. If final publication fails, check the error
+and resume from the same trace directory after fixing the write problem.
+
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.
@@ -389,6 +395,10 @@ supplied token count is not a non-negative integer. Other trials still appear
 in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
+
+For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
+file. If the destination is a selected session or trace, even through a hard
+link or symlink, the command exits with an error and preserves the input.
 
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.

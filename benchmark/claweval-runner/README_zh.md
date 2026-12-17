@@ -165,6 +165,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
+每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
+可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
+
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
@@ -356,6 +360,10 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+
+使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
+如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+命令也会报错退出并保留原始内容。
 
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。

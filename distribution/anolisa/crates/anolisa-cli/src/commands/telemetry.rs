@@ -17,7 +17,9 @@ use self::application::{
     TelemetryApplicationOutcome, TelemetryApplied, TelemetryPreview, TelemetryRequest,
 };
 
-mod application;
+// Shared with the self-update refresh path, which rewrites the unit when a
+// CLI-only update retires the sibling worker.
+pub(crate) mod application;
 
 /// systemd unit that runs the resident upload loop.
 const SERVICE_NAME: &str = "anolisa-telemetry";
@@ -69,6 +71,11 @@ pub enum TelemetryCommands {
         /// Skip writing and enabling the resident systemd unit
         #[arg(long)]
         no_service: bool,
+        /// Rewrite the resident unit alone: no ops channel setup and no
+        /// change to its enablement state (internal, used by installers
+        /// repointing a unit whose worker a CLI-only update retired)
+        #[arg(long, conflicts_with = "no_service")]
+        no_enable: bool,
     },
 }
 
@@ -99,9 +106,14 @@ fn mutation_request(command: TelemetryCommands, intent: ExecutionIntent) -> Tele
         TelemetryCommands::Unlink => TelemetryRequest::Unlink { intent },
         TelemetryCommands::Upload { loop_flag } => TelemetryRequest::Upload { loop_flag, intent },
         TelemetryCommands::Init => TelemetryRequest::Init { intent },
-        TelemetryCommands::Prepare { no_service } => {
-            TelemetryRequest::Prepare { no_service, intent }
-        }
+        TelemetryCommands::Prepare {
+            no_service,
+            no_enable,
+        } => TelemetryRequest::Prepare {
+            no_service,
+            no_enable,
+            intent,
+        },
         TelemetryCommands::Status { .. } => {
             unreachable!("status is dispatched through the read-only handler")
         }
@@ -842,12 +854,32 @@ mod tests {
     fn test_parse_prepare_no_service() {
         assert!(matches!(
             parse(&["t", "prepare"]),
-            TelemetryCommands::Prepare { no_service: false }
+            TelemetryCommands::Prepare {
+                no_service: false,
+                no_enable: false
+            }
         ));
         assert!(matches!(
             parse(&["t", "prepare", "--no-service"]),
-            TelemetryCommands::Prepare { no_service: true }
+            TelemetryCommands::Prepare {
+                no_service: true,
+                no_enable: false
+            }
         ));
+    }
+
+    #[test]
+    fn test_parse_prepare_no_enable() {
+        assert!(matches!(
+            parse(&["t", "prepare", "--no-enable"]),
+            TelemetryCommands::Prepare {
+                no_service: false,
+                no_enable: true
+            }
+        ));
+        // The flags describe mutually exclusive unit handling; clap must
+        // reject combining them instead of silently picking a winner.
+        assert!(TestCli::try_parse_from(["t", "prepare", "--no-service", "--no-enable",]).is_err());
     }
 
     #[test]
@@ -888,11 +920,15 @@ mod tests {
         ));
         assert!(matches!(
             mutation_request(
-                TelemetryCommands::Prepare { no_service: true },
+                TelemetryCommands::Prepare {
+                    no_service: false,
+                    no_enable: true
+                },
                 ExecutionIntent::Apply
             ),
             TelemetryRequest::Prepare {
-                no_service: true,
+                no_service: false,
+                no_enable: true,
                 intent: ExecutionIntent::Apply
             }
         ));
@@ -1027,10 +1063,12 @@ mod tests {
     fn test_unit_template_declares_exec_lines_and_install_target() {
         const UNIT_TEMPLATE: &str =
             include_str!("../../../../systemd/anolisa-telemetry.service.in");
-        // The template keeps the bare placeholder; quoting belongs to the
-        // renderer (`systemd_exec_path`), so this only checks the lines exist.
-        assert!(UNIT_TEMPLATE.contains("ExecStartPre=@@ANOLISA_BIN@@ telemetry init"));
-        assert!(UNIT_TEMPLATE.contains("ExecStart=@@ANOLISA_BIN@@ telemetry upload --loop"));
+        // The template keeps the bare placeholders; quoting and the
+        // worker-vs-CLI argument shapes belong to the renderer
+        // (`systemd_exec_path` / `write_unit_file`), so this only checks the
+        // lines exist.
+        assert!(UNIT_TEMPLATE.contains("ExecStartPre=@@ANOLISA_BIN@@ @@INIT_ARGS@@"));
+        assert!(UNIT_TEMPLATE.contains("ExecStart=@@ANOLISA_BIN@@ @@UPLOAD_ARGS@@"));
         assert!(UNIT_TEMPLATE.contains("WantedBy=multi-user.target"));
     }
 }

@@ -255,14 +255,13 @@ def load_resume_state(
     return retained_entries, pending_trials_by_task
 
 
-def _build_incremental_outputs(
+def _build_incremental_results(
     entries: list[dict[str, Any]],
     *,
-    trace_dir: str,
     task_meta: Mapping[str, Mapping[str, Any]],
     web_real_warned_tasks: Iterable[str],
     pass_at_k_fn: Callable[[int, int, int], float],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+) -> list[dict[str, Any]]:
     warned = set(web_real_warned_tasks)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for entry in entries:
@@ -297,6 +296,10 @@ def _build_incremental_outputs(
             ),
         })
 
+    return results_payload
+
+
+def _build_session_map(entries: list[dict[str, Any]], trace_dir: str) -> dict[str, Any]:
     session_entries: list[dict[str, Any]] = []
     for entry in entries:
         tid = entry["task_id"]
@@ -318,12 +321,11 @@ def _build_incremental_outputs(
             "original_session_path": t.get("session_origin_file") or "",
         })
 
-    session_map_payload = {
+    return {
         "trace_dir": trace_dir,
         "sessions_dir": "sessions",
         "entries": session_entries,
     }
-    return results_payload, session_map_payload
 
 
 def write_batch_checkpoint(
@@ -336,8 +338,9 @@ def write_batch_checkpoint(
     n_chunks: int,
     web_real_warned_tasks: Iterable[str] = (),
     pass_at_k_fn: Callable[[int, int, int], float] | None = None,
+    final_results: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Persist an atomic batch checkpoint plus incremental results and session map."""
+    """Publish each file atomically, using final scores when already computed."""
     trace_dir_str = str(trace_dir)
     snapshot = [
         {"task_id": item["task_id"], "trial": copy.deepcopy(item["trial"])}
@@ -358,13 +361,14 @@ def write_batch_checkpoint(
     checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
     atomic_write_json(checkpoint_path, checkpoint_payload)
 
-    results_payload, session_map_payload = _build_incremental_outputs(
-        snapshot,
-        trace_dir=trace_dir_str,
-        task_meta=task_meta,
-        web_real_warned_tasks=web_real_warned_tasks,
-        pass_at_k_fn=estimator,
-    )
-    atomic_write_json(Path(trace_dir_str) / "batch_results.json", results_payload)
-    atomic_write_json(Path(trace_dir_str) / "session_map.json", session_map_payload)
+    if final_results is None:
+        final_results = _build_incremental_results(
+            snapshot,
+            task_meta=task_meta,
+            web_real_warned_tasks=web_real_warned_tasks,
+            pass_at_k_fn=estimator,
+        )
+    atomic_write_json(Path(trace_dir_str) / "batch_results.json", final_results)
+    session_map = _build_session_map(snapshot, trace_dir_str)
+    atomic_write_json(Path(trace_dir_str) / "session_map.json", session_map)
     return str(checkpoint_path)

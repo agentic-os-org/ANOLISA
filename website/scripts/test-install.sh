@@ -97,6 +97,16 @@ if [ "${ANOLISA_TEST_LAYOUT:-legacy}" = packaged ]; then
     mv "$payload_dir/share" "$payload_dir/linked-share"
     ln -s linked-share "$payload_dir/share"
   fi
+  # Release archives ship the telemetry worker beside the CLI.
+  if [ "${ANOLISA_TEST_WORKER:-0}" = 1 ]; then
+    if [ "${ANOLISA_TEST_WORKER_SYMLINK:-0}" = 1 ]; then
+      ln -s anolisa "$payload_dir/bin/anolisa-telemetry"
+    else
+      printf '#!/usr/bin/env bash\necho worker-fixture\n' \
+        >"$payload_dir/bin/anolisa-telemetry"
+      chmod +x "$payload_dir/bin/anolisa-telemetry"
+    fi
+  fi
 fi
 cat >"$binary" <<'SCRIPT'
 #!/usr/bin/env bash
@@ -363,6 +373,38 @@ for component in cosh-ng sec-core agentsight tokenless skillfs ws-ckpt agent-mem
   test -f "${TEST_ROOT}/packaged-cli/share/anolisa/components/$component/component.toml"
 done
 test ! -e "${TEST_ROOT}/packaged-cli/system/share/anolisa"
+
+# The worker ships beside the CLI, replaces the one an earlier release
+# installed, and a CLI-only archive retires that leftover so the CLI cannot
+# keep discovering an outdated worker.
+name=packaged-worker
+ANOLISA_TEST_LAYOUT=packaged ANOLISA_TEST_WORKER=1 run_case "$name" ""
+test -x "${TEST_ROOT}/$name/install/anolisa-telemetry" ||
+  fail "release worker was not installed beside the CLI"
+test "$("${TEST_ROOT}/$name/install/anolisa-telemetry")" = "worker-fixture"
+
+name=packaged-worker-replaces-old
+mkdir -p "${TEST_ROOT}/$name/install"
+printf '#!/usr/bin/env bash\necho old-worker\n' >"${TEST_ROOT}/$name/install/anolisa-telemetry"
+chmod +x "${TEST_ROOT}/$name/install/anolisa-telemetry"
+ANOLISA_TEST_LAYOUT=packaged ANOLISA_TEST_WORKER=1 run_case "$name" ""
+test "$("${TEST_ROOT}/$name/install/anolisa-telemetry")" = "worker-fixture" ||
+  fail "outdated worker was kept beside the new CLI"
+
+name=packaged-cli-only-retires-worker
+mkdir -p "${TEST_ROOT}/$name/install"
+printf '#!/usr/bin/env bash\necho old-worker\n' >"${TEST_ROOT}/$name/install/anolisa-telemetry"
+chmod +x "${TEST_ROOT}/$name/install/anolisa-telemetry"
+ANOLISA_TEST_LAYOUT=packaged run_case "$name" ""
+test ! -e "${TEST_ROOT}/$name/install/anolisa-telemetry" ||
+  fail "CLI-only archive kept an outdated worker"
+
+name=packaged-worker-symlink
+ANOLISA_TEST_LAYOUT=packaged ANOLISA_TEST_WORKER=1 ANOLISA_TEST_WORKER_SYMLINK=1 \
+  run_install_case "$name" "$BASE_PATH"
+test "$LAST_STATUS" -ne 0 || fail "symlinked archive worker was accepted"
+assert_contains "${TEST_ROOT}/$name/stderr" "must be a regular file" "$name"
+test ! -e "${TEST_ROOT}/$name/install/anolisa-telemetry"
 ANOLISA_TEST_LAYOUT=packaged ANOLISA_TEST_EXPECT_DATA=1 \
   run_case packaged-user "--install-mode user install ws-ckpt --backend raw" \
     --component ws-ckpt --install-mode user

@@ -29,8 +29,8 @@ SHORT_CASES = (
     "compression_recoverable_failure",
 )
 CAPABILITIES = {
-    "shell_scan": {"provider": "security", "version": "0.3.0"},
-    "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"},
+    "shell_scan": {"provider": "security", "version": "0.3.1"},
+    "tool_output_compression": {"provider": "tokenless", "version": "0.3.1"},
 }
 
 
@@ -327,7 +327,7 @@ def run(args, mode, root):
     if getattr(args, "short_policy", False):
         report.update(
             policy_sha256=digest(),
-            provider_versions={"sec-core": "0.3.0", "tokenless": "0.3.0"},
+            provider_versions={"sec-core": "0.3.1", "tokenless": "0.3.1"},
         )
     ports = []
     try:

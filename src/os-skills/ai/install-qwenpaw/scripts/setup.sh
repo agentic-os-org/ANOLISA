@@ -113,116 +113,101 @@ mkdir -p "$QWENPAW_DIR/customized_skills"
 chmod 700 "$SECRET_DIR" "$SECRET_DIR/providers" "$SECRET_DIR/providers/builtin" "$SECRET_DIR/providers/custom"
 echo "  目录创建完成"
 
-# ── 辅助函数：安全渲染 JSON 模板并原子写入（0600）──────────
-# 通过环境变量传递敏感值，避免 sed 转义/分隔符破坏、命令行泄露以及明文 0644 窗口。
-render_json_template() {
-  local template_path="$1"
-  local dest_path="$2"
-  shift 2
-  python3 - "$template_path" "$dest_path" "$@" <<'PY'
+# ── 步骤 4: 写入配置文件 ──────────────────────────────────
+echo "[4/6] 写入配置文件..."
+
+# Stage all three files before replacing any working configuration.
+QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
+QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
+QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
+QP_MODEL_NAME="$MODEL_NAME" \
+python3 - "$SKILL_DIR/reference" "$QWENPAW_DIR" "$SECRET_DIR/providers" <<'PY'
 import json
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-template_path = Path(sys.argv[1])
-dest_path = Path(sys.argv[2])
-assignments = sys.argv[3:]
 
-if len(assignments) % 2 != 0:
-    raise SystemExit("render_json_template requires <dotted.key> <env_var> pairs")
+def render_template(template: Path, assignments: dict) -> str:
+    if not template.is_file():
+        raise SystemExit(f"错误: 找不到模板文件 {template}")
+    try:
+        with template.open(encoding="utf-8-sig") as fh:
+            data = json.load(fh)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise SystemExit(f"{template}: {exc}") from exc
 
-with template_path.open("r", encoding="utf-8-sig") as fh:
-    data = json.load(fh)
+    for dotted_key, env_var in assignments.items():
+        parts = dotted_key.split(".")
+        cursor = data
+        for part in parts[:-1]:
+            if not isinstance(cursor, dict) or part not in cursor:
+                raise SystemExit(f"{template}: missing key path: {dotted_key}")
+            cursor = cursor[part]
+        if not isinstance(cursor, dict) or parts[-1] not in cursor:
+            raise SystemExit(f"{template}: missing key path: {dotted_key}")
+        cursor[parts[-1]] = os.environ[env_var]
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
-for i in range(0, len(assignments), 2):
-    dotted_key = assignments[i]
-    env_var = assignments[i + 1]
-    value = os.environ[env_var]
-    parts = dotted_key.split(".")
-    cursor = data
-    for part in parts[:-1]:
-        if not isinstance(cursor, dict) or part not in cursor:
-            raise SystemExit(f"template missing key path: {dotted_key}")
-        cursor = cursor[part]
-    if not isinstance(cursor, dict) or parts[-1] not in cursor:
-        raise SystemExit(f"template missing key path: {dotted_key}")
-    cursor[parts[-1]] = value
 
-payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-dest_path.parent.mkdir(parents=True, exist_ok=True)
-fd = None
-tmp_name = None
+reference, workspace, providers = map(Path, sys.argv[1:])
+configs = (
+    (
+        reference / "config.json.example",
+        workspace / "config.json",
+        {
+            "channels.dingtalk.client_id": "QP_DINGTALK_CLIENT_ID",
+            "channels.dingtalk.client_secret": "QP_DINGTALK_CLIENT_SECRET",
+        },
+    ),
+    (
+        reference / "dashscope.json",
+        providers / "builtin" / "dashscope.json",
+        {"api_key": "QP_DASHSCOPE_API_KEY"},
+    ),
+    (
+        reference / "active_model.json",
+        providers / "active_model.json",
+        {"model": "QP_MODEL_NAME"},
+    ),
+)
+
+staged = {}
 try:
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest_path.name}.", dir=dest_path.parent)
-    with os.fdopen(fd, "w", encoding="utf-8") as out:
-        fd = None
-        if hasattr(os, "fchmod"):
-            os.fchmod(out.fileno(), 0o600)
-        out.write(payload)
-        out.flush()
-        os.fsync(out.fileno())
-    if not hasattr(os, "fchmod"):
-        os.chmod(tmp_name, 0o600)
-    os.replace(tmp_name, dest_path)
-    tmp_name = None
+    for template, dest, assignments in configs:
+        if not dest.is_symlink() and dest.is_dir():
+            raise SystemExit(f"错误: 配置文件路径是目录: {dest}")
+        payload = render_template(template, assignments)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=f".{dest.name}.",
+            dir=dest.parent,
+            delete=False,
+        ) as out:
+            staged[dest] = out.name
+            if hasattr(os, "fchmod"):
+                os.fchmod(out.fileno(), 0o600)
+            else:
+                os.chmod(out.name, 0o600)
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+
+    # Each rename is atomic. A crash between renames can still leave a mixed set.
+    for _, dest, _ in configs:
+        os.replace(staged[dest], dest)
+        del staged[dest]
 finally:
-    if fd is not None:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-    if tmp_name is not None:
+    for tmp_name in staged.values():
         try:
             os.unlink(tmp_name)
-        except OSError:
+        except FileNotFoundError:
             pass
 PY
-}
-
-# ── 步骤 4: 写入配置文件 ──────────────────────────────────
-echo "[4/6] 写入配置文件..."
-
-# 3a: config.json — 从模板安全写入（含钉钉密钥，保持 0600）
-CONFIG_TEMPLATE="$SKILL_DIR/reference/config.json.example"
-if [ ! -f "$CONFIG_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $CONFIG_TEMPLATE"
-  exit 1
-fi
-QP_DINGTALK_CLIENT_ID="$DINGTALK_CLIENT_ID" \
-QP_DINGTALK_CLIENT_SECRET="$DINGTALK_CLIENT_SECRET" \
-render_json_template \
-  "$CONFIG_TEMPLATE" \
-  "$QWENPAW_DIR/config.json" \
-  "channels.dingtalk.client_id" "QP_DINGTALK_CLIENT_ID" \
-  "channels.dingtalk.client_secret" "QP_DINGTALK_CLIENT_SECRET"
 echo "  config.json 已写入"
-
-# 3b: dashscope.json — 百炼提供商
-DASHSCOPE_TEMPLATE="$SKILL_DIR/reference/dashscope.json"
-if [ ! -f "$DASHSCOPE_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $DASHSCOPE_TEMPLATE"
-  exit 1
-fi
-QP_DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
-render_json_template \
-  "$DASHSCOPE_TEMPLATE" \
-  "$SECRET_DIR/providers/builtin/dashscope.json" \
-  "api_key" "QP_DASHSCOPE_API_KEY"
 echo "  dashscope.json 已写入"
-
-# 3c: active_model.json — 活跃模型
-ACTIVE_MODEL_TEMPLATE="$SKILL_DIR/reference/active_model.json"
-if [ ! -f "$ACTIVE_MODEL_TEMPLATE" ]; then
-  echo "  错误: 找不到模板文件 $ACTIVE_MODEL_TEMPLATE"
-  exit 1
-fi
-QP_MODEL_NAME="$MODEL_NAME" \
-render_json_template \
-  "$ACTIVE_MODEL_TEMPLATE" \
-  "$SECRET_DIR/providers/active_model.json" \
-  "model" "QP_MODEL_NAME"
 echo "  active_model.json 已写入"
 
 # 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）

@@ -56,10 +56,19 @@ echo ""
 echo "Verifying installation..."
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
 build_dir_ready=1
-if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
+if [ -d "$BUILD_DIR" ] && [ -f "$BUILD_DIR/Makefile" ]; then
     echo -e "${GREEN}✓ Kernel build directory verified${NC}"
+elif [ -L "$BUILD_DIR" ] && [ ! -e "$BUILD_DIR" ]; then
+    echo -e "${YELLOW}⚠ Kernel build directory symlink is broken: $BUILD_DIR${NC}"
+    build_dir_ready=0
+elif [ -d "$BUILD_DIR" ]; then
+    echo -e "${YELLOW}⚠ Kernel build directory is missing Kbuild Makefile: $BUILD_DIR${NC}"
+    build_dir_ready=0
+elif [ -e "$BUILD_DIR" ]; then
+    echo -e "${YELLOW}⚠ Kernel build path is not a directory: $BUILD_DIR${NC}"
+    build_dir_ready=0
 else
-    echo -e "${YELLOW}⚠ Kernel build directory not found${NC}"
+    echo -e "${YELLOW}⚠ Kernel build directory not found: $BUILD_DIR${NC}"
     build_dir_ready=0
 fi
 

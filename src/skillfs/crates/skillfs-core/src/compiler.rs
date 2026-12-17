@@ -361,6 +361,7 @@ fn apply_heuristic_normalization(content: &str, env: &EnvironmentProfile) -> Str
                 has_uv,
                 &node_pm,
                 env.has_env("PIP_USER"),
+                &shell,
             ));
         } else {
             output.push_str(body);
@@ -743,7 +744,7 @@ fn rewrite_invocation_tokens_if(
 /// Normalize bare pip invocations without changing interpreter module calls.
 /// The historical `Run: ` documentation label is transparent only at the
 /// beginning of a line; other prose and shell arguments stay untouched.
-fn rewrite_pip_install_invocations(line: &str) -> String {
+fn rewrite_pip_install_invocations(line: &str, shell: &shell::MultilineGuard) -> String {
     rewrite_after_doc_label(line, |commands| {
         rewrite_invocation_tokens_if(
             commands,
@@ -752,7 +753,9 @@ fn rewrite_pip_install_invocations(line: &str) -> String {
                 ("pip3 install", "uv pip install"),
                 ("pip install", "uv pip install"),
             ],
-            |prefix, _, tail| pip_install_can_use_uv(prefix, tail),
+            |prefix, _, tail| {
+                !shell.in_command_substitution(prefix) && pip_install_can_use_uv(prefix, tail)
+            },
         )
     })
 }
@@ -761,11 +764,11 @@ fn rewrite_pip_install_invocations(line: &str) -> String {
 // several independent inline spans, including spans delimited by double ticks.
 //
 // Backticks inside shell quotes cannot start or end the surrounding span.
-fn inline_code_delimiter(prefix: &str) -> Option<usize> {
-    let mut delimiter = None;
+fn inline_code_span(prefix: &str) -> Option<(usize, &str)> {
+    let mut span = None;
     let mut quote: Option<char> = None;
-    let mut chars = prefix.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut chars = prefix.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
         if let Some(q) = quote {
             if q == '"' && ch == '\\' {
                 chars.next();
@@ -775,26 +778,30 @@ fn inline_code_delimiter(prefix: &str) -> Option<usize> {
             continue;
         }
         match ch {
-            '\\' if delimiter.is_none() => {
+            '\\' if span.is_none() => {
                 chars.next();
             }
             '\'' | '"' => quote = Some(ch),
             '`' => {
                 let mut length = 1;
-                while chars.peek() == Some(&'`') {
+                while matches!(chars.peek(), Some((_, '`'))) {
                     chars.next();
                     length += 1;
                 }
-                if delimiter == Some(length) {
-                    delimiter = None;
-                } else if delimiter.is_none() {
-                    delimiter = Some(length);
+                match span {
+                    None => span = Some((length, &prefix[start + length..])),
+                    Some((open, _)) if open == length => span = None,
+                    _ => {}
                 }
             }
             _ => {}
         }
     }
-    delimiter
+    span
+}
+
+fn inline_code_delimiter(prefix: &str) -> Option<usize> {
+    inline_code_span(prefix).map(|(length, _)| length)
 }
 
 // These pip options either fail in uv or request behavior uv cannot preserve.
@@ -928,14 +935,20 @@ fn rewrite_python_venv_invocations(line: &str) -> String {
 }
 
 /// Apply heuristic substitutions to a single line.
-fn normalize_line(line: &str, has_uv: bool, node_pm: &str, has_pip_user: bool) -> String {
+fn normalize_line(
+    line: &str,
+    has_uv: bool,
+    node_pm: &str,
+    has_pip_user: bool,
+    shell: &shell::MultilineGuard,
+) -> String {
     let mut result = line.to_string();
 
     if has_uv {
         // Preserve `python -m pip`: uv availability does not imply that
         // the selected interpreter can import the uv Python module.
         if !has_pip_user {
-            result = rewrite_pip_install_invocations(&result);
+            result = rewrite_pip_install_invocations(&result, shell);
         }
 
         // python -m venv / python3 -m venv → uv venv — only when it is the
@@ -1839,6 +1852,22 @@ Run: pip install requests
     }
 
     #[test]
+    fn pip_substitutions_preserve_only_the_nested_installs() {
+        let input = concat!(
+            "See #42 for `echo $(pip install requests)` and `pip install y`.\n",
+            "## Example ``echo $(pip install requests)``\n",
+            "PIP_USER=1 before `pip install requests`\n",
+            "```sh\n",
+            "echo $(case \"$v\" in x) true && pip install requests ;; esac); pip install y\n",
+            "echo $(case $v in a) : ;; esac-test) true && pip install b ;; esac)\n",
+            "echo $((pip install requests); echo done); pip install y\n",
+            "```\n",
+        );
+        let expected = input.replace("pip install y", "uv pip install y");
+        assert_eq!(compile(input, &env_darwin_uv()), expected);
+    }
+
+    #[test]
     fn test_heuristic_pip_redirects_spans_and_prose() {
         let env = env_darwin_uv();
         let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
@@ -1912,6 +1941,19 @@ Run: pip install requests
             (
                 "pip install requests --user (optional)",
                 "pip install requests --user (optional)",
+            ),
+            (
+                "echo $(pip install requests)",
+                "echo $(pip install requests)",
+            ),
+            (
+                "```sh\nX=`pip install a`; pip install b\n```",
+                "```sh\nX=`pip install a`; uv pip install b\n```",
+            ),
+            ("X=$(pip install requests)", "X=$(pip install requests)"),
+            (
+                "pip install a; echo $(echo $(date) ')'; pip3 install b); (pip install c)",
+                "uv pip install a; echo $(echo $(date) ')'; pip3 install b); (uv pip install c)",
             ),
             (
                 "pip install $(printf -- --user) requests",

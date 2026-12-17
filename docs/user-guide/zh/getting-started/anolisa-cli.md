@@ -342,6 +342,31 @@ driver 旁加载 receipt 归属文件，不修改桌面应用的激活状态。e
 应用 Bundle。已有脚本安装需先用原卸载器移除，再通过 CLI 启用。修改过的文件和无关文件
 会保留。依赖、迁移及 1.2.5 原生 Bash / 1.3.2 工作区 Shell 兼容性基线详见[千问办公集成](../tokenless/framework-integration.md#千问办公macos)。
 
+### telemetry
+
+管理遥测采集与上报：
+
+```bash
+sudo anolisa telemetry enable
+sudo anolisa telemetry disable
+anolisa telemetry status [--json]
+sudo anolisa telemetry link
+sudo anolisa telemetry unlink
+```
+
+`enable` 需要 root：它会移除 opt-out 标记、准备 ops 通道、重写
+`anolisa-telemetry.service` unit、启用并重启服务（未运行时会启动），使
+升级立即生效。`disable` 写入 opt-out 标记，随后停止并禁用 unit。
+`status` 报告采集状态及具名上报的 link id。`link` 与 `unlink` 建立
+或移除具名上报链接及缓存的身份信息。systemd 不可用时，`enable` 回退
+为直接启动 uploader，并以警告形式报告。
+
+#### 常驻 worker
+
+安装会在 CLI 旁交付常驻 worker `bin/anolisa-telemetry`。服务 unit 优先
+使用它；未包含 worker 的安装改由 CLI 执行同一 unit，两种布局对用户的
+表现完全一致。
+
 ### logs 与 bug report
 
 查看组件日志或生成诊断包：

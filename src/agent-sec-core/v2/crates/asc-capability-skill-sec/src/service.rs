@@ -720,15 +720,22 @@ fn prepare(
         Err(SkillSecError::Timeout) => return Err(SkillSecError::Timeout),
         Err(_) => "tampered",
     };
+    let ids = ledger.ids(deadline)?;
     let previous = ledger.newest(key, &root.identity, true, deadline)?;
     let mut manifest = Manifest::initial(root.identity.clone(), hashes);
     manifest.version_id = ledger.next_id(previous.as_ref(), deadline)?;
     if let Some(previous) = previous {
+        let inherit_always_allow = state == "drifted"
+            && ids
+                .last()
+                .is_some_and(|highest| highest == &previous.version_id);
         manifest.previous_version_id = Some(previous.version_id);
         manifest.previous_manifest_signature = previous.signature.map(|s| s.value);
-        manifest.user_decision = previous
-            .user_decision
-            .filter(|d| d.action == DecisionAction::AlwaysAllow);
+        if inherit_always_allow {
+            manifest.user_decision = previous
+                .user_decision
+                .filter(|d| d.action == DecisionAction::AlwaysAllow);
+        }
     }
     Ok((manifest, state, true))
 }

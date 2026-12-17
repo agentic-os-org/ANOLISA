@@ -391,6 +391,34 @@ script installations must be removed with their original uninstaller before CLI
 enable. Modified and unrelated files are preserved. See [QwenWork integration](../tokenless/framework-integration.md#qwenwork-macos)
 for dependencies, migration, and the 1.2.5 native Bash / 1.3.2 workspace Shell baselines.
 
+### telemetry
+
+Manage telemetry collection and reporting:
+
+```bash
+sudo anolisa telemetry enable
+sudo anolisa telemetry disable
+anolisa telemetry status [--json]
+sudo anolisa telemetry link
+sudo anolisa telemetry unlink
+```
+
+`enable` requires root: it removes any opt-out marker, prepares the ops
+channel, rewrites the `anolisa-telemetry.service` unit, enables it, and
+restarts the service (starting it if stopped) so an upgrade takes effect
+immediately. `disable` writes the opt-out marker, then stops and disables the
+unit. `status` reports the collection state and the named-reporting link id.
+`link` and `unlink` attach or remove the named-reporting link and its cached
+identity. When the systemd manager is unavailable, `enable` falls back to
+starting the uploader directly and reports it as a warning.
+
+#### Resident worker
+
+Installations ship a resident worker, `bin/anolisa-telemetry`, next to the
+CLI. The service unit prefers it when present; installations without the
+worker run the same unit through the CLI instead, so both layouts behave
+identically from the user side.
+
 ### logs and bug reports
 
 Inspect component logs or generate a diagnostic bundle:

@@ -27,6 +27,9 @@
 - 空闲巡检在上次检查结束 2 秒后执行；连续 15 秒未成功检查时，服务阻止该 Scope 执行。
 - 若 `covered_bridge` 变为 `failed`，AW 阻断该任务覆盖范围内的调用，健康的兄弟任务不受影响。排空并关闭失败任务后创建新受管任务；若原生清理无法确认，重启任务 owner。AW 不会自动重放失败调用。
 
+QwenPaw 原生前置 Hook 拒绝工具调用时，工具不会执行。结果检查完成后，Agent 可继续当前回复。
+详见 [QwenPaw 常驻行为](../../../developer-guide/zh/aw/agents/qwenpaw.md)。
+
 ## 检查安装
 
 沿用安装时的 `AW_EXTENSION_PREFIX` 检查本地 Provider 扩展清单与文件完整性：

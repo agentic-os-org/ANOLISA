@@ -610,6 +610,7 @@ class AgentScopeV1Test(unittest.IsolatedAsyncioTestCase):
                         core.OutputOptimization.NONE,
                     )
                     self.assertIsNone(observed[0].command)
+                    self.assertEqual(observed[0].capabilities.recovery.kind, "none")
                     self.assertNotIn(call_id, self.toolkit.output_optimizations)
 
     async def test_retrieve_bypasses_pre_acting_contracts(self) -> None:

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
@@ -89,6 +90,104 @@ class ReportFailureTextTests(unittest.TestCase):
         result = json.loads(json.dumps(result))
         self.assertEqual(result["tasks"][0]["trials"][0]["failure_reason"], REASON)
         self.assertEqual(result["failure_distribution"], {"tool_error": 1})
+
+    def test_mixed_results_preserve_only_the_failed_trial_error(self) -> None:
+        data = [
+            {
+                "task_id": "T001",
+                "avg_score": 1.0,
+                "avg_passed": True,
+                "pass_at_1": 1.0,
+                "pass_hat_k": 0.5,
+                "trials": [
+                    {"trial": 0, "task_score": 0.0, "passed": False, "error": REASON},
+                    {
+                        "trial": 1,
+                        "trace": TRACE,
+                        "task_score": 1.0,
+                        "passed": True,
+                        "input_tokens": 17,
+                        "output_tokens": 5,
+                        "wall_time_s": 2.5,
+                    },
+                ],
+            },
+            {"task_id": "T002", "trials": [], "error": "worker did not start"},
+        ]
+        without_error = deepcopy(data)
+        del without_error[0]["trials"][0]["error"]
+        for reports in ({}, {"unrelated.jsonl": failure_report()}):
+            with self.subTest(reports=reports):
+                for module, builder in (
+                    (self.summarize, self.summarize.build_table),
+                    (self.analyze, self.analyze.build_summary_table),
+                ):
+                    rows = builder(data[:1], reports)
+                    self.assertEqual(rows[0][-1], "Failure Reason")
+                    self.assertEqual(rows[1][-1], REASON)
+                    self.assertEqual(rows[2][-1], "N/A")
+                    self.assertIn(REASON, module.render_table(rows))
+                    baseline = builder(without_error[:1], reports)
+                    self.assertEqual(
+                        [row[:-1] for row in rows],
+                        [row[:-1] for row in baseline] if reports else baseline,
+                    )
+                    rows = builder(data, reports)
+                    csv_bytes = module.render_csv(rows).encode("utf-8")
+                    with io.TextIOWrapper(
+                        io.BytesIO(csv_bytes), encoding="utf-8", newline=""
+                    ) as stream:
+                        parsed = list(csv.reader(stream))
+                    self.assertEqual(parsed, rows)
+                    self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
+                    self.assertEqual([row[3] for row in rows[1:]], ["#1", "#2", ""])
+                    self.assertEqual(rows[3][-1], "worker did not start")
+
+                expected = self.analyze.build_structured_data(
+                    without_error, reports, "example"
+                )
+                result = self.analyze.build_structured_data(data, reports, "example")
+                result = json.loads(json.dumps(result, ensure_ascii=False))
+                self.assertEqual(result["tasks"][0]["trials"][0].pop("error"), REASON)
+                self.assertNotIn("error", result["tasks"][0])
+                self.assertEqual(result["tasks"][1]["trials"], [])
+                self.assertEqual(result, expected)
+
+    def test_execution_error_takes_priority_over_matching_judge_report(self) -> None:
+        data = deepcopy(DATA)
+        data[0]["trials"][0]["error"] = "worker timeout"
+        classification_unavailable = failure_report()
+        classification_unavailable["failure_classification"] = {
+            "category": "other",
+            "key_reason_zh": "LLM error: judge unavailable",
+        }
+        for report in (failure_report(), classification_unavailable):
+            with self.subTest(report=report):
+                reports = {TRACE: report}
+                rows = self.summarize.build_table(data, reports)
+                self.assertEqual(rows[1][-1], "worker timeout")
+                parsed = list(csv.reader(io.StringIO(self.summarize.render_csv(rows))))
+                self.assertEqual(parsed[1][-1], "worker timeout")
+                expected = self.analyze.build_structured_data(DATA, reports, "example")
+                result = self.analyze.build_structured_data(data, reports, "example")
+                self.assertEqual(
+                    result["tasks"][0]["trials"][0].pop("error"), "worker timeout"
+                )
+                self.assertEqual(result, expected)
+
+    def test_empty_and_missing_errors_do_not_add_diagnostics(self) -> None:
+        for trial in (
+            {"passed": True},
+            {"passed": True, "error": ""},
+            {"passed": True, "error": None},
+        ):
+            with self.subTest(trial=trial):
+                data = [{"task_id": "T001", "trials": [trial]}]
+                self.assertNotIn(
+                    "Failure Reason", self.summarize.build_table(data, {})[0]
+                )
+                result = self.analyze.build_structured_data(data, {}, "example")
+                self.assertNotIn("error", result["tasks"][0]["trials"][0])
 
     def test_text_reports_preserve_punctuation(self) -> None:
         for module, builder in (

@@ -55,6 +55,28 @@ _JSON_DECODE_OPTIONS = {
 }
 
 
+class _SurrogateError(ValueError):
+    """Decoded JSON contains a string that cannot be saved as UTF-8."""
+
+
+def _validate_unicode(document):
+    # JSON escapes can decode to lone surrogates even in an ASCII file.
+    # Walk iteratively so valid deep arrays do not consume Python frames.
+    pending = [document]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise _SurrogateError("unpaired Unicode surrogate") from None
+
+
 def _backup_privately(src_path, dst_path):
     """Copy ``src_path`` to ``dst_path`` via a private (0600) staging file and atomic replace."""
     dst_dir = os.path.dirname(os.path.abspath(dst_path)) or "."
@@ -126,7 +148,8 @@ def merge(json_str, config_path):
         new = json.loads(
             json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
         )
-    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError) as e:
+        _validate_unicode(new)
+    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError, _SurrogateError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -182,7 +205,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f, **_JSON_DECODE_OPTIONS)
-        except (_DuplicateKeyError, _NonFiniteNumberError) as e:
+            _validate_unicode(existing)
+        except (_DuplicateKeyError, _NonFiniteNumberError, _SurrogateError) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -306,11 +330,13 @@ def check(config_path):
     try:
         with open(config_path, "r", encoding="utf-8-sig") as f:
             data = json.load(f, **_JSON_DECODE_OPTIONS)
+        _validate_unicode(data)
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
         _DuplicateKeyError,
         _NonFiniteNumberError,
+        _SurrogateError,
     ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)

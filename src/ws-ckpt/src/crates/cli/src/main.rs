@@ -183,8 +183,8 @@ enum Commands {
         #[arg(long, requires = "json", conflicts_with_all = ["snapshot", "legacy_id", "message", "metadata"])]
         guarded: bool,
 
-        /// Return a single versioned JSON result for a guarded operation
-        #[arg(long, requires = "guarded")]
+        /// Return a single versioned JSON result
+        #[arg(long)]
         json: bool,
 
         /// Read the live generation for an exact registered path without creating a snapshot
@@ -382,12 +382,21 @@ enum PluginRuntime {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let parse_start = std::time::Instant::now();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && checkpoint::ordinary_json_requested() {
+            let mut output = checkpoint::preflight_failure(&error.to_string());
+            output["elapsed_secs"] = serde_json::json!(parse_start.elapsed().as_secs_f64());
+            println!("{output}");
+            process::exit(error.exit_code());
+        }
+        error.exit()
+    });
     let is_daemon = matches!(cli.command, Commands::Daemon { .. });
-    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { guarded: true, .. });
+    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { json: true, .. });
     let rollback_json = matches!(cli.command, Commands::Rollback { json: true, .. });
-    let start = std::time::Instant::now();
 
+    let start = std::time::Instant::now();
     match run(cli).await {
         Ok(()) => {
             if !is_daemon {
@@ -524,9 +533,9 @@ async fn run(cli: Cli) -> Result<()> {
             message,
             metadata,
             guarded,
+            json,
             check,
             result,
-            ..
         } => {
             if guarded {
                 emit_json(checkpoint::run_json(&workspace, check, result).await);
@@ -540,13 +549,15 @@ async fn run(cli: Cli) -> Result<()> {
                 (Some(s), _) => Some(s),
                 (None, None) => None,
             };
-            // Validate metadata is valid JSON if provided
-            if let Some(ref s) = metadata {
-                serde_json::from_str::<serde_json::Value>(s)
-                    .context("invalid JSON in --metadata")?;
+            let workspace = checkpoint::prepare(&workspace, metadata.as_deref());
+            if json {
+                emit_json(
+                    checkpoint::ordinary_json(workspace, explicit_id, message, metadata).await,
+                );
+                return Ok(());
             }
             let (request, response) = execute_checkpoint_request(
-                resolve_workspace_arg(&workspace)?,
+                workspace?,
                 explicit_id,
                 message,
                 metadata,
@@ -813,18 +824,18 @@ fn auto_id_fallback_suffix(now: chrono::DateTime<chrono::Utc>) -> u64 {
 ///
 /// Explicit snapshot IDs are sent once without retry so duplicate caller IDs
 /// keep failing with `ErrorCode::SnapshotAlreadyExists`.
-async fn execute_checkpoint_request<G, S, Fut>(
+async fn execute_checkpoint_request<G, S, Fut, E>(
     workspace: String,
     explicit_id: Option<String>,
     message: Option<String>,
     metadata: Option<String>,
     mut generate_id: G,
     mut send: S,
-) -> Result<(Request, Response)>
+) -> Result<(Request, Response), E>
 where
     G: FnMut() -> String,
     S: FnMut(Request) -> Fut,
-    Fut: Future<Output = Result<Response>>,
+    Fut: Future<Output = Result<Response, E>>,
 {
     if let Some(id) = explicit_id {
         let request = Request::Checkpoint {
@@ -3950,7 +3961,7 @@ mod tests {
                 sent.push(id.clone());
                 async move {
                     if attempt < 3 {
-                        Ok(Response::Error {
+                        anyhow::Ok(Response::Error {
                             code: ErrorCode::SnapshotAlreadyExists,
                             message: format!("snapshot id '{id}' already exists in workspace"),
                         })
@@ -3990,7 +4001,7 @@ mod tests {
             |_| {
                 attempts += 1;
                 async move {
-                    Ok(Response::Error {
+                    anyhow::Ok(Response::Error {
                         code: ErrorCode::SnapshotAlreadyExists,
                         message: "already exists".to_string(),
                     })
@@ -4027,7 +4038,7 @@ mod tests {
             |_| {
                 attempts += 1;
                 async move {
-                    Ok(Response::Error {
+                    anyhow::Ok(Response::Error {
                         code: ErrorCode::SnapshotAlreadyExists,
                         message: "snapshot id 'user-snap' already exists in workspace".to_string(),
                     })
@@ -4081,7 +4092,7 @@ mod tests {
                 |_| {
                     attempts += 1;
                     let reply = reply.clone();
-                    async move { Ok(reply) }
+                    async move { anyhow::Ok(reply) }
                 },
             )
             .await

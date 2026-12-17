@@ -28,7 +28,9 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -37,8 +39,12 @@ from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
                        load_task_yaml, log, make_trace_dir,
                        require_valid_config)
 from .agent import last_agent_error, run_agent, run_agent_with_user_agent
-from .batch_resume import (load_resume_state, validate_resume_args,
-                           write_batch_checkpoint)
+from .batch_resume import (
+    atomic_write_json,
+    load_resume_state,
+    validate_resume_args,
+    write_batch_checkpoint,
+)
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
                     reap_orphan_agent_processes, restart_gateway,
@@ -48,8 +54,23 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import find_missing_fixtures, run_preflight_checks
 from .sandbox import (attach_local_grader_files, collect_env_snapshot,
-                      convert_and_grade_sandbox, save_env_snapshot)
+                      convert_and_grade_sandbox, save_env_snapshot,
+                      trial_error_message)
 from .session_trace_converter import fetch_audit_data
+
+
+@dataclass
+class _GradeTimer:
+    """One worker updates this trial's wall time before its future completes."""
+
+    wall_time_s: float
+    submitted: float
+
+    def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return convert_and_grade_sandbox(*args, **kwargs)
+        finally:
+            self.wall_time_s += time.monotonic() - self.submitted
 
 
 def _collect_task_inputs(
@@ -343,7 +364,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     wall_start = time.time()
     results_lock = __import__("threading").Lock()
 
-    def _save_checkpoint():
+    def _save_checkpoint(*, final_results=None):
         with results_lock:
             snapshot = list(batch_results)
         return write_batch_checkpoint(
@@ -355,6 +376,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             n_chunks=n_chunks,
             web_real_warned_tasks=_web_real_warned_tasks,
             pass_at_k_fn=pass_at_k,
+            final_results=final_results,
         )
 
     # Grade pool is sized independently of exec pool: each grader subprocess
@@ -418,7 +440,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         nonlocal finished_count
         done_futs = [f for f in grade_futures if f.done()]
         for fut in done_futs:
-            task_id, trial, t_submit, sid = grade_futures.pop(fut)
+            task_id, trial, timer, sid = grade_futures.pop(fut)
             try:
                 result = fut.result()
             except Exception as exc:
@@ -426,10 +448,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                     "task_score": 0.0, "passed": False,
                     "completion": 0.0, "robustness": 0.0,
                     "communication": 0.0, "safety": 0.0,
-                    "error": str(exc),
+                    "error": trial_error_message(exc),
                 }
-            wall_t = time.time() - t_submit
-            result["wall_time_s"] = round(wall_t, 2)
+            result["wall_time_s"] = round(timer.wall_time_s, 2)
             with results_lock:
                 finished_count += 1
                 fc = finished_count
@@ -609,7 +630,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             log(f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}")
             return {
                 "task_id": task_id, "trial": trial,
-                "error": str(e),
+                "error": trial_error_message(e),
                 "wall_time_s": round(time.time() - task_wall_start, 2),
             }
 
@@ -721,7 +742,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                     submitted_task_id, list(range(1, trials + 1))
                 )
                 trial_results = [
-                    {"task_id": submitted_task_id, "trial": t, "error": str(exc)}
+                    {"task_id": submitted_task_id, "trial": t, "error": trial_error_message(exc)}
                     for t in failed_trials
                 ]
 
@@ -750,21 +771,21 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 # Submit convert+grade
                 session_file = exec_result["session_file"]
                 sid = exec_result.get("session_id", "")
-                t_submit = time.time() - exec_result.get("wall_time_s", 0)
 
                 # Determine port offset for correct audit-data fetching
                 _slot = task_slots.get(task_yaml, {})
                 _port_offset = _slot.get("port_offset", 0)
 
+                timer = _GradeTimer(exec_wt, time.monotonic())
                 gfut = grade_pool.submit(
-                    convert_and_grade_sandbox, task_id, session_file,
+                    timer.run, task_id, session_file,
                     task_yaml, trace_dir, judge_config,
                     exec_result.get("env_snapshot_path"), sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
                 )
                 log(f"  >> grading {task_id} trial {trial}")
-                grade_futures[gfut] = (task_id, trial, t_submit, sid)
+                grade_futures[gfut] = (task_id, trial, timer, sid)
 
                 _collect_completed()
 
@@ -829,13 +850,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     grade_pool.shutdown(wait=True)
 
-    # Persist final checkpoint covering all retained + newly executed trials
-    try:
-        _save_checkpoint()
-    except Exception as e:
-        log(f"[WARN] Failed to save final batch checkpoint: {e}")
-
-    # ── Aggregate results per task ───────────────────────────────────────
+    # Aggregate results per task.
     task_results = {}
     for entry in batch_results:
         tid = entry["task_id"]
@@ -879,7 +894,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         tr["avg_score"] = round(avg_score, 4)
         tr["pass_at_1"] = pass_at_k(n, c, 1)
         tr["pass_hat_k"] = (c / n) ** n if n > 0 else 0.0
-        tr["avg_passed"] = avg_score >= 0.75
+        tr["avg_passed"] = tr["avg_score"] >= 0.75
         tr["error"] = errors[0].get("error", "all trials errored") if (errors and not valid) else None
         tr["n"] = n
         tr["c"] = c
@@ -892,6 +907,49 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         if task_results
         else None
     )
+
+    # Publish the final scores and session map through the checkpoint writer.
+    # Reopening those files in place can truncate valid results on failure.
+    final_results = [
+        {
+            "task_id": tr["task_id"],
+            "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
+            "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
+            "trials": tr["trials"],
+            "error": tr["error"],
+            "avg_score": tr["avg_score"],
+            "pass_at_1": tr["pass_at_1"],
+            "pass_hat_k": tr["pass_hat_k"],
+            "avg_passed": tr["avg_passed"],
+            "task_note": (
+                ["SERP_DEV_KEY not set — web_search returns empty results"]
+                if tr["task_id"] in _web_real_warned_tasks
+                else []
+            ),
+        }
+        for tr in task_results.values()
+    ]
+    summary_file = os.path.join(trace_dir, "batch_summary.json")
+    try:
+        _save_checkpoint(final_results=final_results)
+        atomic_write_json(
+            summary_file,
+            {
+                "tasks": len(task_results),
+                "trials_per_task": trials,
+                "chunk_size": chunk_size,
+                "n_chunks": n_chunks,
+                f"pass_hat_{trials}": n_pass_hat_1,
+                f"pass_at_{trials}": tasks_with_pass,
+                "mean_pass_at_1": mean_pass_at_1,
+                "errored": n_errored,
+                "avg_score": round(avg_score_final, 4),
+                "total_wall_time_s": round(total_wall_time, 2),
+            },
+        )
+    except Exception:
+        detach_log_file()
+        raise
 
     # ── Print summary ────────────────────────────────────────────────────
     log("=" * 60)
@@ -912,7 +970,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     for tid in sorted(task_results.keys()):
         tr = task_results[tid]
         avg = tr["avg_score"]
-        status = "PASS" if avg >= 0.75 else "FAIL"
+        status = "PASS" if tr["avg_passed"] else "FAIL"
         has_error = any(t.get("error") for t in tr["trials"])
         if has_error and not any(not t.get("error") for t in tr["trials"]):
             status = "ERROR"
@@ -938,76 +996,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     log("\u2500" * 60)
     log(f"Trace dir: {trace_dir}")
 
-    # ── Write batch_results.json ─────────────────────────────────────────
-    results_file = os.path.join(trace_dir, "batch_results.json")
-    with open(results_file, "w") as f:
-        json.dump([
-            {
-                "task_id": tr["task_id"],
-                "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
-                "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
-                "trials": tr["trials"],
-                "error": tr["error"],
-                "avg_score": tr["avg_score"],
-                "pass_at_1": tr["pass_at_1"],
-                "pass_hat_k": tr["pass_hat_k"],
-                "avg_passed": tr["avg_passed"],
-                "task_note": (
-                    ["SERP_DEV_KEY not set — web_search returns empty results"]
-                    if tr["task_id"] in _web_real_warned_tasks else []
-                ),
-            }
-            for tr in task_results.values()
-        ], f, indent=2, ensure_ascii=False)
-
-    # ── Write batch_summary.json ─────────────────────────────────────────
-    summary_file = os.path.join(trace_dir, "batch_summary.json")
-    with open(summary_file, "w") as f:
-        json.dump(
-            {
-                "tasks": len(task_results),
-                "trials_per_task": trials,
-                "chunk_size": chunk_size,
-                "n_chunks": n_chunks,
-                f"pass_hat_{trials}": n_pass_hat_1,
-                f"pass_at_{trials}": tasks_with_pass,
-                "mean_pass_at_1": mean_pass_at_1,
-                "errored": n_errored,
-                "avg_score": round(avg_score_final, 4),
-                "total_wall_time_s": round(total_wall_time, 2),
-            },
-            f,
-            indent=2,
-        )
-
-    log(f"Results: {results_file}")
-
-    # ── Write session_map.json (trace ↔ openclaw session mapping) ───────────
-    session_map_entries = []
-    for entry in batch_results:
-        tid = entry["task_id"]
-        t = entry["trial"]
-        trace_path = t.get("trace_file")
-        archive_path = t.get("session_archive_file")
-        if not trace_path and not archive_path:
-            continue
-        session_map_entries.append({
-            "task_id": tid,
-            "trial": t.get("trial"),
-            "session_id": t.get("session_id", ""),
-            "trace_file": (os.path.relpath(trace_path, trace_dir)
-                           if trace_path else ""),
-            "session_file": (os.path.relpath(archive_path, trace_dir)
-                             if archive_path else ""),
-            "original_session_path": t.get("session_origin_file") or "",
-        })
-    session_map_file = os.path.join(trace_dir, "session_map.json")
-    with open(session_map_file, "w") as f:
-        json.dump({
-            "trace_dir": trace_dir,
-            "sessions_dir": "sessions",
-            "entries": session_map_entries,
-        }, f, indent=2, ensure_ascii=False)
-    log(f"Session map: {session_map_file}")
-
+    log(f"Results: {os.path.join(trace_dir, 'batch_results.json')}")
+    log(f"Session map: {os.path.join(trace_dir, 'session_map.json')}")
     detach_log_file()

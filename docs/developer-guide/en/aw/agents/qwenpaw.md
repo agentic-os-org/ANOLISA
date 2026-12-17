@@ -59,6 +59,11 @@ QWENPAW_WORKING_DIR=/absolute/qwenpaw-home target/debug/aw run \
   credential extensions supply one
   [private execution lease](../../../../../src/aw/docs/design/en/adapters/private-execution.md)
   per reply with an idempotent redactor. Native permissions run before AW Hooks.
+- **Native tool refusal**. A Coordinator `before` callback can raise
+  `PermissionError` without an OS error number to refuse one tool call.
+  QwenPaw skips the tool. AW sends a fixed error through the configured
+  `tool.after` checks. The Agent can continue the reply. A permission error
+  with an OS error number or an exception in `after` remains a Hook failure.
 - **Result replacement and withholding**: Under `on_error: report`, a verified
   replacement Provider failure returns a fixed error without original output
   while the Agent continues. Structured Provider and boolean Hook

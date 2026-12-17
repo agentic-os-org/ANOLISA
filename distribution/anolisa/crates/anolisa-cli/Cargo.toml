@@ -1,5 +1,6 @@
 [package]
 name = "anolisa-cli"
+default-run = "anolisa"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +10,13 @@ publish.workspace = true
 [[bin]]
 name = "anolisa"
 path = "src/main.rs"
+
+# Resident telemetry uploader. It links only the telemetry core: the systemd
+# unit runs it for the container's whole lifetime, so the CLI surface it never
+# executes must not be part of its resident code pages.
+[[bin]]
+name = "anolisa-telemetry"
+path = "src/bin/anolisa_telemetry.rs"
 
 [dependencies]
 anolisa-core.workspace = true

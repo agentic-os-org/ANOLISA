@@ -47,8 +47,8 @@ def bind(
         value,
         case,
         {
-            "shell_scan": {"provider": "security", "version": "0.3.0"},
-            "tool_output_compression": {"provider": "tokenless", "version": "0.3.0"},
+            "shell_scan": {"provider": "security", "version": "0.3.1"},
+            "tool_output_compression": {"provider": "tokenless", "version": "0.3.1"},
         },
     )
 

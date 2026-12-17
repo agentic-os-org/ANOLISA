@@ -1,4 +1,4 @@
-//! Guarded checkpoint JSON boundary. Never refresh a caller's generation on write.
+//! Checkpoint JSON output. Never refresh a caller's generation on write.
 
 use std::io::{self, IsTerminal, Read};
 
@@ -6,11 +6,103 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2, Request, Response,
+    ErrorCode, GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2, Request, Response,
     WorkspaceGenerationTokenV2, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
-use super::{effective_uid, send_request, IpcFailure};
+use super::{
+    configured_peer_uid, effective_uid, execute_checkpoint_request, generate_auto_id,
+    resolve_workspace_arg, send_request, IpcFailure,
+};
+
+const SCHEMA: &str = "ws-ckpt.checkpoint.v1";
+
+// A clap rejection has no parsed command. Only inspect standalone flags
+// before the option terminator and leave guarded diagnostics unchanged.
+pub(super) fn ordinary_json_requested() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    if !args.next().is_some_and(|arg| arg == "checkpoint") {
+        return false;
+    }
+    let mut json = false;
+    for arg in args.take_while(|arg| arg != "--") {
+        if arg == "--guarded" {
+            return false;
+        }
+        json |= arg == "--json";
+    }
+    json
+}
+
+pub(super) fn prepare(workspace: &str, metadata: Option<&str>) -> Result<String> {
+    if let Some(s) = metadata {
+        serde_json::from_str::<Value>(s).context("invalid JSON in --metadata")?;
+    }
+    resolve_workspace_arg(workspace)
+}
+
+fn failure(unknown: bool, code: &str, message: &str) -> Value {
+    json!({
+        "schema": SCHEMA,
+        "status": if unknown { "unknown" } else { "known_no_effect" },
+        "created": if unknown { None } else { Some(false) },
+        "code": code, "message": message,
+    })
+}
+
+pub(super) fn preflight_failure(message: &str) -> Value {
+    failure(false, "PreflightFailed", message)
+}
+
+pub(super) async fn ordinary_json(
+    workspace: Result<String>,
+    explicit_id: Option<String>,
+    message: Option<String>,
+    metadata: Option<String>,
+) -> Value {
+    let (workspace, uid) = match workspace.and_then(|w| Ok((w, configured_peer_uid()?))) {
+        Ok(inputs) => inputs,
+        Err(error) => return preflight_failure(&format!("{error:#}")),
+    };
+    let reply = execute_checkpoint_request(
+        workspace,
+        explicit_id,
+        message,
+        metadata,
+        generate_auto_id,
+        |request| async move { send_request(&request, uid).await },
+    )
+    .await;
+    match reply {
+        Ok((Request::Checkpoint { id, .. }, Response::CheckpointOk { snapshot_id }))
+            if id == snapshot_id =>
+        {
+            json!({"schema":SCHEMA, "status":"succeeded", "created":true, "snapshot_id":snapshot_id})
+        }
+        Ok((_, Response::CheckpointSkipped { reason })) => {
+            json!({"schema":SCHEMA, "status":"skipped", "created":false, "reason":reason})
+        }
+        Ok((_, Response::Error { code, message })) => {
+            // These rejections precede snapshot creation. Auto-init may already
+            // have run, and other errors can follow a backend write.
+            let rejected = matches!(
+                code,
+                ErrorCode::SnapshotAlreadyExists
+                    | ErrorCode::WorkspaceNotFound
+                    | ErrorCode::InvalidPath
+                    | ErrorCode::WriteLockConflict
+                    | ErrorCode::DiskSpaceInsufficient
+            );
+            failure(!rejected, &format!("{code:?}"), &message)
+        }
+        Err(error) => failure(
+            matches!(error, IpcFailure::PossiblyApplied(_)),
+            "IpcError",
+            &format!("{:#}", error.into_error()),
+        ),
+        _ => failure(true, "UnexpectedResponse", "unexpected checkpoint response"),
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,7 +168,7 @@ impl Operation {
 pub(super) fn succeeded(output: &Value) -> bool {
     matches!(
         output["status"].as_str(),
-        Some("compatible" | "succeeded" | "result")
+        Some("compatible" | "succeeded" | "skipped" | "result")
     )
 }
 
@@ -87,7 +179,7 @@ pub(super) async fn run_json(workspace: &str, check: bool, result: bool) -> Valu
             json!({"status": if check || result {"error"} else {"known_no_effect"},
                "code":"PreflightFailed", "message":format!("{error:#}")})
         });
-    output["schema"] = json!("ws-ckpt.checkpoint.v1");
+    output["schema"] = json!(SCHEMA);
     output
 }
 
@@ -168,10 +260,35 @@ mod tests {
     use clap::Parser;
 
     #[test]
+    fn ordinary_json_accepts_checkpoint_arguments() {
+        for flags in [
+            &["--json"][..],
+            &["--json", "-s", "one", "-m", "msg", "--metadata", "{}"],
+            &["--id", "one", "--json"],
+        ] {
+            let cli = crate::Cli::try_parse_from(
+                ["ws-ckpt", "checkpoint", "-w", "ws-123456"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                crate::Commands::Checkpoint {
+                    json: true,
+                    guarded: false,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn guarded_requires_json_and_cannot_mix_with_ordinary_flags() {
         for flags in [
             &["--guarded"][..],
-            &["--json"],
+            &["--json", "--check"],
+            &["--json", "--result"],
             &["--result"],
             &["--check"],
             &["--guarded", "--json", "--check", "--result"],
