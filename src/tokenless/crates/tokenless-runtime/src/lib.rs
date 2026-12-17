@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
+pub use tokenless_compressors::numbers_are_exact;
 use tokenless_compressors::{
     JsonCompressionConfig, compact_json_losslessly, has_repeated_json_members, parse_toon_input,
 };
@@ -611,6 +612,9 @@ impl TokenlessRuntime {
 
 /// Compress a Function Calling schema or top-level `tools` request using an optional stash store.
 ///
+/// Inputs whose numbers cannot survive parsing exactly pass through unchanged,
+/// without writing descriptions to the stash or predicting compression savings.
+///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] for oversized or invalid JSON input, or if the
@@ -622,6 +626,11 @@ pub fn compress_schema_with_store(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let value: serde_json::Value = serde_json::from_str(input)?;
+    // Schema recovery stores descriptions, not numeric constraints. Decline
+    // before any stash writes when parsing would change a constraint's value.
+    if !numbers_are_exact(input) {
+        return Ok(compression_passthrough(input, estimate_tokens(input)));
+    }
     let attached_store = if compression_enabled {
         stash_store
     } else {
@@ -737,13 +746,13 @@ pub fn compress_toon(
     if input.chars().count() < min_toon_chars {
         // The minimum-length gate skips encoding but still validates JSON.
         serde_json::from_str::<serde_json::Value>(input)?;
-        return Ok(toon_passthrough(input, before_tokens));
+        return Ok(compression_passthrough(input, before_tokens));
     }
     let Some(value) = parse_toon_input(input)? else {
         return Ok(if has_repeated_json_members(input) {
             compact_json_fallback(input, before_tokens, compression_enabled)
         } else {
-            toon_passthrough(input, before_tokens)
+            compression_passthrough(input, before_tokens)
         });
     };
     let compressed_output = toon_format::encode_default(&value)
@@ -759,7 +768,7 @@ pub fn compress_toon(
         && !toon_format::decode_default::<serde_json::Value>(&compressed_output)
             .is_ok_and(|decoded| decoded == value)
     {
-        return Ok(toon_passthrough(input, before_tokens));
+        return Ok(compression_passthrough(input, before_tokens));
     }
     let after_tokens = estimate_tokens(&compressed_output);
     let disposition = if compressed_output.is_empty() || after_tokens >= before_tokens {
@@ -787,12 +796,8 @@ pub fn compress_toon(
     })
 }
 
-/// Original-text result for a TOON attempt the policy declined to encode.
-///
-/// Both the minimum-length gate and the fidelity gate report
-/// [`Disposition::Passthrough`]; callers that need to tell them apart
-/// compare the payload length against the same `min_toon_chars`.
-fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {
+/// Original-text result for a compression attempt the policy declined.
+fn compression_passthrough(input: &str, before_tokens: usize) -> CompressResult {
     CompressResult {
         output: input.to_string(),
         compressed_output: input.to_string(),
@@ -814,10 +819,10 @@ fn compact_json_fallback(
     compression_enabled: bool,
 ) -> CompressResult {
     let Some(compact) = compact_json_losslessly(input) else {
-        return toon_passthrough(input, before_tokens);
+        return compression_passthrough(input, before_tokens);
     };
     if compact == input {
-        return toon_passthrough(input, before_tokens);
+        return compression_passthrough(input, before_tokens);
     }
     let after_tokens = estimate_tokens(&compact);
     let disposition = if after_tokens >= before_tokens {

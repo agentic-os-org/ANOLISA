@@ -818,6 +818,86 @@ fn schema_no_savings_rolls_back_stash() {
     assert_eq!(store.len(), 0);
 }
 
+fn schema_with_numeric_minimum(literal: &str) -> String {
+    let description = "Preserve the exact measurement and its validation bounds. ".repeat(20);
+    format!(
+        " {{\"function\":{{\"name\":\"measure\",\"description\":\"{description}\",\"parameters\":{{\"type\":\"object\",\"properties\":{{\"amount\":{{\"type\":\"number\",\"minimum\":{literal}}}}}}}}}}}\n"
+    )
+}
+
+#[test]
+fn schema_inexact_numbers_pass_through_without_stash_or_stats() {
+    for literal in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        for compression_enabled in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = TokenlessRuntime::new(RuntimeConfig {
+                data_dir: Some(directory.path().to_path_buf()),
+                stats_enabled: true,
+                compression_enabled,
+                ..RuntimeConfig::default()
+            })
+            .unwrap();
+            let store = SqliteStore::new(directory.path().join("stash.db")).unwrap();
+            let existing = store.stash("earlier schema description").unwrap();
+            let input = schema_with_numeric_minimum(literal);
+            let attribution = Attribution {
+                session_id: Some("numeric-schema".to_string()),
+                ..Attribution::new("numeric-schema")
+            };
+            let result = runtime.compress_schema(&input, &attribution).unwrap();
+
+            assert_eq!(result.disposition, Disposition::Passthrough, "{literal}");
+            assert_eq!(result.output, input, "{literal}");
+            assert_eq!(result.compressed_output, input, "{literal}");
+            assert_eq!(result.before_tokens, result.after_tokens);
+            assert_eq!(store.len(), 1);
+            assert_eq!(
+                store.retrieve(&existing.key).unwrap().as_deref(),
+                Some("earlier schema description")
+            );
+            let recorder = StatsRecorder::new(directory.path().join("stats.db")).unwrap();
+            assert!(
+                recorder
+                    .records_by_session("numeric-schema", None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn schema_exact_numeric_bounds_still_compress_and_retrieve() {
+    for literal in ["-9223372036854775808", "18446744073709551615", "1.2500"] {
+        let input = schema_with_numeric_minimum(literal);
+        let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+        let result = compress_schema_with_store(&input, true, Some(&store)).unwrap();
+        assert_eq!(result.disposition, Disposition::Applied, "{literal}");
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(
+            output["function"]["parameters"],
+            original["function"]["parameters"]
+        );
+        let hash = extract_hash(&result.output).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().unwrap(),
+            original["function"]["description"].as_str().unwrap()
+        );
+    }
+}
+
+#[test]
+fn schema_numeric_preflight_does_not_accept_invalid_json() {
+    let input = r#"{"minimum":1e-400,}"#;
+    let store = Arc::new(InMemoryStore::new()) as Arc<dyn StashStore>;
+    assert!(matches!(
+        compress_schema_with_store(input, true, Some(&store)),
+        Err(RuntimeError::InvalidJson(_))
+    ));
+    assert_eq!(store.len(), 0);
+}
+
 /// State directory whose `stash.db` exists but is not a SQLite database.
 ///
 /// A non-empty file with an invalid header satisfies the shared path
