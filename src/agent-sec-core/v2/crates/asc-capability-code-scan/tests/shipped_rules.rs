@@ -694,6 +694,85 @@ fn adversarial_option_cluster_stays_bounded_for_the_changed_rule() {
     assert!(result.elapsed_ms < max_ms, "{} ms", result.elapsed_ms);
 }
 
+/// Git disables TLS verification only when `GIT_SSL_NO_VERIFY` reaches its
+/// process environment with any value, including empty or a leading `=`; a
+/// shell-local assignment that does not reach Git does not affect TLS.
+/// Read-only comparisons stay clear, so the rule matches assignment syntax
+/// without constraining the assigned value.
+const GIT_SSL_BYPASS_CASES: &[(&str, bool)] = &[
+    ("GIT_SSL_NO_VERIFY=true git clone repo", true),
+    ("GIT_SSL_NO_VERIFY=1 git push", true),
+    ("export GIT_SSL_NO_VERIFY=true", true),
+    ("export GIT_SSL_NO_VERIFY=1", true),
+    ("GIT_SSL_NO_VERIFY= git clone repo", true),
+    ("GIT_SSL_NO_VERIFY=false git clone repo", true),
+    ("GIT_SSL_NO_VERIFY=0 git clone repo", true),
+    ("GIT_SSL_NO_VERIFY=yes git clone repo", true),
+    ("GIT_SSL_NO_VERIFY==1 git clone repo", true),
+    ("GIT_SSL_NO_VERIFY== git clone repo", true),
+    ("git -c http.sslVerify=false clone repo", true),
+    ("git clone https://github.com/repo", false),
+    ("GIT_SSL_NO_VERIFY_EXTRA=true git clone repo", false),
+    ("[[ $GIT_SSL_NO_VERIFY == 1 ]]", false),
+    ("[[ GIT_SSL_NO_VERIFY == 1 ]]", false),
+    ("[ \"$GIT_SSL_NO_VERIFY\" = \"1\" ]", false),
+    ("[[ $GIT_SSL_NO_VERIFY == 1 ]] && git clone repo", false),
+    ("echo $GIT_SSL_NO_VERIFY=1", false),
+];
+
+#[test]
+fn git_ssl_bypass_matches_any_env_value() {
+    let rule = load_rules(Language::Bash)
+        .expect("rule set loads")
+        .into_iter()
+        .find(|rule| rule.rule_id == "shell-git-ssl-bypass")
+        .expect("shell-git-ssl-bypass is shipped");
+    let regex = Regex::new(&rule.regex).expect("pattern compiles");
+    for (case, expected) in GIT_SSL_BYPASS_CASES {
+        let matched = regex
+            .is_match(case)
+            .expect("match does not exhaust backtracking");
+        assert_eq!(matched, *expected, "shell-git-ssl-bypass on: {case}");
+    }
+    for code in [
+        "GIT_SSL_NO_VERIFY= git clone https://example.invalid/repo",
+        "GIT_SSL_NO_VERIFY=false git clone https://example.invalid/repo",
+        "GIT_SSL_NO_VERIFY=0 git clone https://example.invalid/repo",
+        "GIT_SSL_NO_VERIFY=yes git clone https://example.invalid/repo",
+        "GIT_SSL_NO_VERIFY==1 git clone https://example.invalid/repo",
+        "GIT_SSL_NO_VERIFY== git clone https://example.invalid/repo",
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code}: {}", result.summary);
+        assert_eq!(result.verdict, Verdict::Warn, "{code}: verdict");
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell-git-ssl-bypass"),
+            "{code}: missing shell-git-ssl-bypass"
+        );
+    }
+    for code in [
+        "[[ $GIT_SSL_NO_VERIFY == 1 ]]",
+        "[[ GIT_SSL_NO_VERIFY == 1 ]]",
+        "[ \"$GIT_SSL_NO_VERIFY\" = \"1\" ]",
+        "[[ $GIT_SSL_NO_VERIFY == 1 ]] && git clone https://example.invalid/repo",
+        "echo $GIT_SSL_NO_VERIFY=1",
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code}: {}", result.summary);
+        assert_eq!(result.verdict, Verdict::Pass, "{code}: verdict");
+        assert!(
+            !result
+                .findings
+                .iter()
+                .any(|finding| finding.rule_id == "shell-git-ssl-bypass"),
+            "{code}: unexpected shell-git-ssl-bypass"
+        );
+    }
+}
+
 /// End-to-end `scan()` coverage against shipped rules for POSIX Bash
 /// lexical obfuscations.
 #[test]
