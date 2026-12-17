@@ -1728,6 +1728,34 @@ def test_aliases_do_not_inflate_paired_sample_count():
     assert cells[0][columns.index("差值95%估计范围")].startswith("样本不足")
 
 
+def test_paired_totals_skip_per_side_summaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [
+        Row(
+            "l2",
+            side,
+            mode,
+            str(i),
+            "code",
+            before,
+            after,
+            input_hash=digest(str(i)),
+            output_hash=digest(str(after)),
+            latency_ms=[i + 1],
+        )
+        for i, (before, left, right) in enumerate([(100, 10, 50), (300, 210, 180)])
+        for side, mode, after in [("tokenless", "default", left), ("headroom", "router", right)]
+    ]
+    # An unpaired input must not contribute to either weighted rate.
+    rows.append(Row("l2", "tokenless", "default", "extra", "code", 700, 0, digest("extra")))
+
+    def unexpected_summary(_rows: list[Row]) -> None:
+        pytest.fail("The paired table only needs the distribution of differences")
+
+    monkeypatch.setattr("reportgen.render.summary", unexpected_summary)
+    line = next(line for line in comparisons(rows) if line.startswith("| L2 |"))
+    assert line.split(" | ")[3:8] == ["2", "45.0%", "42.5%", "15.000", "[-10.0, 40.0]"]
+
+
 @pytest.mark.parametrize(
     "basis, explanation",
     [
