@@ -94,6 +94,39 @@ def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
     )
 
 
+def _validate_recorded_outcome(task_id: str, trial: Mapping[str, Any], source: str) -> None:
+    """Reject a recorded trial whose outcome fields carry the wrong type.
+
+    Only the trial number was validated before, so a malformed ``passed`` such
+    as the string ``"false"`` slipped through as a truthy value and was counted
+    as a pass, inflating pass@k on resume; a ``null`` ``task_score`` instead
+    broke average-score aggregation only after other tasks had already run.
+    Validate both here, at the same boundary as the trial number, so a corrupt
+    resume fails before any task is re-executed or scored.
+    """
+    if "passed" in trial:
+        passed = trial["passed"]
+        if not isinstance(passed, bool):
+            raise ValueError(
+                f"{source}: expected boolean 'passed' for task {task_id!r}, "
+                f"got {passed!r}"
+            )
+    if "task_score" in trial:
+        score = trial["task_score"]
+        valid = not isinstance(score, bool) and isinstance(score, (int, float))
+        if valid:
+            try:
+                valid = math.isfinite(score)
+            except OverflowError:
+                # An integer beyond float range is not a usable score.
+                valid = False
+        if not valid:
+            raise ValueError(
+                f"{source}: expected finite numeric 'task_score' for task {task_id!r}, "
+                f"got {score!r}"
+            )
+
+
 def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> dict[str, Any]:
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError(f"{source}: expected non-empty string task_id")
@@ -105,6 +138,7 @@ def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> 
             f"{source}: invalid trial number {trial_num!r} for task {task_id!r} "
             f"(expected integer in 1..{max_trials})"
         )
+    _validate_recorded_outcome(task_id, trial, source)
     return {
         "task_id": task_id,
         "trial": copy.deepcopy(trial),
