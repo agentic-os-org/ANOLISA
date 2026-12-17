@@ -1,7 +1,6 @@
 """Share explicit user language preferences between the CLI and desktop view."""
 
 import json
-import os
 from functools import cache
 from pathlib import Path
 
@@ -10,7 +9,9 @@ LANGUAGES = (DEFAULT_LANGUAGE, "zh-CN")
 
 
 def preference_path() -> Path:
-    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    from setup import xdg_directory
+
+    config = xdg_directory("XDG_CONFIG_HOME", Path.home() / ".config")
     return config / "anolisa-omarchy/ui.json"
 
 
