@@ -197,6 +197,9 @@ _JWT_RE = re.compile(
 _API_KEY_RE = re.compile(
     r"\b(?:sk|pk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_=-]{16,}\b"
 )
+_URL_USERINFO_RE = re.compile(
+    r"\bhttps?://[^\s/:@]+:(?P<password>[^\s/@]+)@", re.IGNORECASE
+)
 _BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE)
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]+?-----END \1-----"
@@ -370,6 +373,7 @@ class RegexPiiDetector:
         self._detect_bearer_tokens(text, candidates)
         self._detect_secret_fields(text, candidates)
         self._detect_api_keys(text, candidates)
+        self._detect_url_userinfo(text, candidates)
         self._detect_aliyun_access_key_ids(text, candidates)
         self._detect_jwts(text, candidates)
         self._detect_credit_cards(text, candidates)
@@ -490,6 +494,20 @@ class RegexPiiDetector:
                     text, *match.span(), _BASE_CONFIDENCE["api_key"]
                 ),
                 metadata={"pattern": "token_prefix"},
+            )
+
+    def _detect_url_userinfo(self, text: str, candidates: list[PiiCandidate]) -> None:
+        for match in _URL_USERINFO_RE.finditer(text):
+            span = match.span("password")
+            self._add_candidate(
+                candidates,
+                pii_type="api_key",
+                value=match.group("password"),
+                span=span,
+                # Explicit userinfo is a strong credential signal even when the
+                # hostname contains example/test markers used by documentation.
+                confidence=_BASE_CONFIDENCE["api_key"],
+                metadata={"pattern": "url_userinfo"},
             )
 
     def _detect_aliyun_access_key_ids(
