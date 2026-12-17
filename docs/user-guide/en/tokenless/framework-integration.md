@@ -325,11 +325,13 @@ repeated compression.
 The plugin runs on DSH's `tools/post-execute` waterfall and sends replaceable
 root results containing one text block — as well as replaceable non-`isError`, non-signaled,
 non-timed-out structured command failures — to `tokenless compress`, forwarding `exit_code`. A
-successful foreground shell result whose structured `result.value` holds non-empty, untruncated
-`stdout` beside non-empty `stderr` sends only the stdout stream when the rendered text starts with
-the host's frame for those streams; the replacement re-attaches the stderr section and whatever the
-host rendered after it, such as `[exit code: N]`, and is applied only when the whole text shrinks.
-Every other result sends the rendered text. Core owns
+successful foreground shell result whose structured `result.value` holds `stdout` beside non-empty
+`stderr` sends only the longer stream when the rendered text starts with the host's frame for those
+streams — stdout on equal lengths, so stderr alone when stdout is empty. The replacement keeps the
+other stream and whatever the host rendered after it, such as `[exit code: N]`, and is applied only
+when the whole text shrinks. A truncated stream is never sent: a truncated stdout, or a truncated
+stderr that is the longer stream, keeps the rendered text. Every other result sends the rendered
+text. Core owns
 content detection, JSON, Build Log, and diagnostic error compression, TOON selection, size gates,
 tool-origin thresholds, and final acceptance (`additional_context` attribution is retired). Unsupported content domains and
 file-content results pass through. When bare `tokenless` resolves on DSH's shell `PATH` to the same

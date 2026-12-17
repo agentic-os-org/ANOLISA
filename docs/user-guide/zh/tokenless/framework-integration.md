@@ -274,7 +274,7 @@ PreTool RTK 改写（`tools/pre-execute`）默认关闭（`rtkEnabled: false`）
 
 Plugin 在 DSH 的 `tools/post-execute` Waterfall 上运行，把包含一个文本块、可替换的
 根调用结果——以及非 `isError`、无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 一起发送给 `tokenless compress`。
-成功的前台 Shell 结果若在结构化 `result.value` 中同时带有非空且未截断的 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架开头，则只提交 `stdout` 流；替换值重新接回 `stderr` 段及其后的宿主内容（如 `[exit code: N]`），并且只在整体变短时采用。其余结果仍提交渲染文本。
+成功的前台 Shell 结果若在结构化 `result.value` 中带有 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架开头，则只提交较长的一段流：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值保留另一段流及其后的宿主内容（如 `[exit code: N]`），并且只在整体变短时采用。被截断的流不提交：`stdout` 被截断，或较长的 `stderr` 被截断时，仍提交渲染文本。其余结果仍提交渲染文本。
 内容检测、JSON / Build Log / 诊断错误日志压缩、
 TOON 选择、大小门禁、基于工具来源的阈值和最终接受均由 Core 负责（环境错误归因已下线）。不受支持的内容域与文件内容结果会
 透传。当裸

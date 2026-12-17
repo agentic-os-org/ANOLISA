@@ -231,12 +231,28 @@ function renderShellStreams(stdout, stderr) {
   return body
 }
 
-/** Return foreground shell streams when the rendered text carries their framing.
+/** Put a shortened stderr back between its section marker and the host tail.
  *
- * Only a non-empty, non-truncated stdout beside a non-empty stderr is split, and
- * only when the host text starts with the frame rebuilt from the streams. The
- * truncation notice of a truncated stdout sits inside that text, so it is never
- * split. Anything else the host rendered, such as another framing or a
+ * The host starts the status markers behind the stream on a new line, adding
+ * one only when the stderr text did not end with it. Keep exactly that break.
+ */
+function renderDominantStderr(head, stderr, hostTail) {
+  const tail = hostTail.startsWith('\n') ? hostTail.slice(1) : hostTail
+  const body = head + stderr
+  if (tail.length === 0 || body.endsWith('\n')) return body + tail
+  return `${body}\n${tail}`
+}
+
+/** Return the dominant stream of a foreground shell result and its host framing.
+ *
+ * A result beside a non-empty stderr is split only when the host text starts
+ * with the frame rebuilt from both streams. The longer stream, stdout on a tie,
+ * is the one offered to Core; the other stays verbatim in its own section. The
+ * host places a truncation notice behind the text of a truncated stream, so
+ * that stream is never offered: a truncated stdout keeps the rendered path, and
+ * so does a truncated stderr when stderr is the longer stream. When stdout is
+ * offered, a truncated stderr and its notice ride in the host tail. Anything
+ * else the host rendered, such as another framing or a
  * placeholder, keeps the rendered-text path so no host output is dropped.
  */
 function structuredShellStreams(value, rendered) {
@@ -249,9 +265,20 @@ function structuredShellStreams(value, rendered) {
     || typeof stdout.text !== 'string' || stdout.truncated === true) return undefined
   if (!stderr || typeof stderr !== 'object' || Array.isArray(stderr)
     || typeof stderr.text !== 'string' || stderr.text.length === 0) return undefined
-  if (stdout.text.length === 0) return undefined
-  if (!rendered.startsWith(renderShellStreams(stdout.text, stderr.text))) return undefined
-  return { stdout: stdout.text, stderr: stderr.text }
+  const stderrLeads = stderr.text.length > stdout.text.length
+  if (stderrLeads && stderr.truncated === true) return undefined
+  const frame = renderShellStreams(stdout.text, stderr.text)
+  if (!rendered.startsWith(frame)) return undefined
+  return {
+    stderrLeads,
+    // The stream offered to Core.
+    primary: stderrLeads ? stderr.text : stdout.text,
+    stderr: stderr.text,
+    // Host text ahead of a dominant stderr: stdout, the separating newline
+    // and the section marker.
+    head: stderrLeads ? frame.slice(0, frame.length - stderr.text.length) : '',
+    hostTail: rendered.slice(frame.length),
+  }
 }
 
 /** Extract the failure payload while leaving diagnostic classification to Core. */
@@ -547,7 +574,7 @@ export function apply(ctx, config = {}) {
         && rendered !== undefined
         ? structuredShellStreams(effectiveValue, rendered)
         : undefined
-      const content = streams ? streams.stdout : rendered
+      const content = streams ? streams.primary : rendered
       if (content === undefined) return decision
       const retrieveResult = isTokenlessRetrieveCommand(exec.name, exec.arguments)
       const request = postToolRequest(
@@ -569,12 +596,12 @@ export function apply(ctx, config = {}) {
         return decision
       }
       if (streams) {
-        // Keep whatever the host rendered after the streams, such as its
-        // trailing exit-code line, and only shrink relative to that text.
-        const hostTail = rendered.slice(
-          renderShellStreams(streams.stdout, streams.stderr).length,
-        )
-        const updated = renderShellStreams(response.output, streams.stderr) + hostTail
+        // Keep the other stream and whatever the host rendered around the
+        // frame, such as its trailing exit-code line, and only shrink relative
+        // to the rendered text.
+        const updated = (streams.stderrLeads
+          ? renderDominantStderr(streams.head, response.output, streams.hostTail)
+          : renderShellStreams(response.output, streams.stderr) + streams.hostTail)
         if (updated.length >= rendered.length) return decision
         return {
           ...decision,
