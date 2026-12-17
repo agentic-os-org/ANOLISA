@@ -208,6 +208,68 @@ class CrawlDocsDefaultOutputDirTests(unittest.TestCase):
             )
             self.assertEqual(selected, static_dir)
 
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_existing_symlink_cache_ancestor_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_dir = root / "static-reference"
+            static_dir.mkdir()
+            script_dir = root / "skill" / "scripts"
+
+            external_target = root / "external-target"
+            (external_target / "skills" / "anolisa-guide" / "reference").mkdir(parents=True)
+
+            link_parent = root / "home" / ".cache"
+            link_parent.mkdir(parents=True)
+            linked = link_parent / "anolisa"
+            linked.symlink_to(external_target)
+            cache_dir = linked / "skills" / "anolisa-guide" / "reference"
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, static_dir)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_existing_symlink_leaf_cache_dir_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            static_dir = root / "static-reference"
+            static_dir.mkdir()
+            script_dir = root / "skill" / "scripts"
+
+            external_target = root / "external-reference"
+            external_target.mkdir()
+
+            cache_parent = root / "home" / ".cache" / "anolisa" / "skills" / "anolisa-guide"
+            cache_parent.mkdir(parents=True)
+            cache_dir = cache_parent / "reference"
+            cache_dir.symlink_to(external_target)
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, static_dir)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_write_text_atomic_rejects_symlink_output_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            target = root / "victim.md"
+            target.write_text("original", encoding="utf-8")
+            link = root / "faq.md"
+            link.symlink_to(target)
+
+            with self.assertRaises(OSError):
+                self.crawl_docs._write_text_atomic(link, "overwritten")
+
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(encoding="utf-8"), "original")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,6 +67,12 @@ pub struct HookOutput {
     #[serde(default, deserialize_with = "deserialize_present_string")]
     pub decision: Option<String>,
     pub reason: Option<String>,
+    /// Model-safe explanation for why approval was requested. Unlike `reason`
+    /// or `systemMessage`, this field is explicitly safe to return to the model
+    /// after a denial and must not contain commands, permission previews, or
+    /// secrets.
+    #[serde(alias = "approvalReason")]
+    pub approval_reason: Option<String>,
     #[serde(alias = "systemMessage")]
     pub system_message: Option<String>,
     #[serde(alias = "hookSpecificOutput")]
@@ -189,8 +195,20 @@ pub struct PreToolUseResult {
     pub decision: HookDecision,
     pub tool_input_patch: Option<Value>,
     pub notifications: Vec<HookNotification>,
+    /// Bounded, redacted explanations from hooks that requested approval for
+    /// this tool call. These are safe to return to the model if the user denies
+    /// the request; UI-only notification text is never included.
+    pub approval_reasons: Vec<String>,
     /// Hook execution failures, including explicitly configured fail-open hooks.
     pub hook_failures: Vec<HookFailure>,
+    /// Context appended to the tool result so the next provider request
+    /// carries it, mirroring `PostToolUseResult`. It survives a PostToolUse
+    /// response replacement. It is dropped when the PreToolUse decision is
+    /// Block/HookFailure or the PostToolUse decision is Block; a PostToolUse
+    /// HookFailure keeps it, as for `PostToolUseResult::additional_context`.
+    /// An approved sandbox-bypass retry replaces the tool result, this
+    /// context included.
+    pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +255,9 @@ pub struct PostToolUseFailureResult {
     pub notifications: Vec<HookNotification>,
     /// If present, a hook is requesting sandbox bypass approval.
     pub sandbox_bypass_request: Option<SandboxBypassRequest>,
+    /// Context appended to the failing tool result so the model sees the
+    /// hook's diagnosis alongside the error, mirroring `PostToolUseResult`.
+    pub additional_context: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -598,7 +619,9 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
+                additional_context: None,
             };
         }
 
@@ -613,7 +636,9 @@ impl HookSystem {
                 decision: HookDecision::Passthrough,
                 tool_input_patch: None,
                 notifications: vec![],
+                approval_reasons: vec![],
                 hook_failures: vec![],
+                additional_context: None,
             };
         }
 
@@ -781,6 +806,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -794,6 +820,7 @@ impl HookSystem {
             return PostToolUseFailureResult {
                 notifications: vec![],
                 sandbox_bypass_request: None,
+                additional_context: None,
             };
         }
 
@@ -816,10 +843,12 @@ impl HookSystem {
 
         let mut notifications = Vec::new();
         let mut sandbox_bypass_request = None;
+        let mut additional_context: Option<String> = None;
         for (i, execution) in outputs {
             let out = execution.output;
             let name = Self::hook_name(defs[i], i);
             self.collect_notifications(&out, &name, &mut notifications);
+            fold_additional_context(&mut additional_context, &out.hook_specific_output);
             // Extract sandbox_bypass_request from hookSpecificOutput (last valid wins).
             if let Some(ref specific) = out.hook_specific_output {
                 if let Some(req) = specific.get("sandbox_bypass_request") {
@@ -833,6 +862,7 @@ impl HookSystem {
         PostToolUseFailureResult {
             notifications,
             sandbox_bypass_request,
+            additional_context,
         }
     }
 
@@ -1252,6 +1282,9 @@ impl HookSystem {
         output.reason = output
             .reason
             .map(|value| crate::redaction::redact_text(&value));
+        output.approval_reason = output
+            .approval_reason
+            .map(|value| crate::redaction::redact_text(&value));
         output.system_message = output
             .system_message
             .map(|value| crate::redaction::redact_text(&value));
@@ -1274,7 +1307,9 @@ impl HookSystem {
         let mut decision = HookDecision::Passthrough;
         let mut tool_input_patch: Option<Value> = None;
         let mut notifications = Vec::new();
+        let mut approval_reasons = Vec::new();
         let mut hook_failures = Vec::new();
+        let mut additional_context: Option<String> = None;
 
         for (i, execution) in outputs {
             let name = Self::hook_name(defs[i], i);
@@ -1295,7 +1330,17 @@ impl HookSystem {
             }
             let out = execution.output;
             self.collect_notifications(&out, &name, &mut notifications);
+            fold_additional_context(&mut additional_context, &out.hook_specific_output);
 
+            if classify_hook_decision(out.decision.as_deref()) == HookDecisionClass::Ask {
+                if let Some(reason) = out.approval_reason.as_deref() {
+                    if let Some(reason) = model_safe_approval_reason(reason) {
+                        if !approval_reasons.contains(&reason) {
+                            approval_reasons.push(reason);
+                        }
+                    }
+                }
+            }
             decision = fold_decision(decision, out.decision.as_deref(), out.reason.clone());
 
             if let Some(ref specific) = out.hook_specific_output {
@@ -1312,7 +1357,9 @@ impl HookSystem {
             decision,
             tool_input_patch,
             notifications,
+            approval_reasons,
             hook_failures,
+            additional_context,
         }
     }
 
@@ -1529,6 +1576,25 @@ fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String
     }
 }
 
+const MAX_APPROVAL_REASON_CHARS: usize = 500;
+
+fn model_safe_approval_reason(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::redaction::redact_text(trimmed);
+    let truncated = redacted.chars().count() > MAX_APPROVAL_REASON_CHARS;
+    let mut bounded = redacted
+        .chars()
+        .take(MAX_APPROVAL_REASON_CHARS)
+        .collect::<String>();
+    if truncated {
+        bounded.push('…');
+    }
+    Some(bounded)
+}
+
 /// Extract `additionalContext` from `hook_specific_output` and append-merge
 /// into the running accumulator.
 fn fold_additional_context(current: &mut Option<String>, specific: &Option<Value>) {
@@ -1733,6 +1799,20 @@ mod tests {
 
         assert!(!serialized.contains(secret), "{serialized}");
         assert!(serialized.contains("<redacted>"), "{serialized}");
+    }
+
+    #[test]
+    fn approval_reason_is_bounded_and_redacted() {
+        let reason = format!(
+            "network access token=sk-approval-secret {}",
+            "x".repeat(600)
+        );
+        let safe = model_safe_approval_reason(&reason).expect("non-empty reason");
+
+        assert!(safe.contains("network access token=<redacted>"), "{safe}");
+        assert!(!safe.contains("sk-approval-secret"), "{safe}");
+        assert!(safe.ends_with('…'));
+        assert!(safe.chars().count() <= MAX_APPROVAL_REASON_CHARS + 1);
     }
 
     #[test]
@@ -3181,5 +3261,93 @@ mod tests {
             "No replacement when hook doesn't emit updatedToolResponse"
         );
         assert_eq!(result.additional_context.as_deref(), Some("just context"),);
+    }
+
+    #[tokio::test]
+    async fn post_tool_use_failure_folds_additional_context() {
+        let config = HooksConfig {
+            enabled: true,
+            enabled_override: None,
+            pre_tool_use: vec![],
+            post_tool_use: vec![],
+            post_tool_use_failure: vec![HookDefinition {
+                command: r#"python3 -c 'import sys,json; print(json.dumps({"hookSpecificOutput": {"additional_context": "W1_HOOK_CONTEXT_TOKEN"}}))'"#.to_string(),
+                name: Some("failure-context".to_string()),
+                matcher: Some("shell".to_string()),
+                timeout: Some(5000),
+                sequential: None,
+                fail_open: false,
+                require_output_when_env: None,
+                env: Default::default(),
+            }],
+            user_prompt_submit: vec![],
+            session_start: vec![],
+            stop: vec![],
+            before_model: vec![],
+            after_model: vec![],
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_post_tool_use_failure(
+                "s1",
+                "/tmp",
+                "call-1",
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                "[stderr]\nbad\n",
+                None,
+            )
+            .await;
+        assert_eq!(
+            result.additional_context.as_deref(),
+            Some("W1_HOOK_CONTEXT_TOKEN"),
+            "PostToolUseFailure must fold hookSpecificOutput.additional_context"
+        );
+        assert!(result.notifications.is_empty());
+        assert!(result.sandbox_bypass_request.is_none());
+    }
+
+    #[tokio::test]
+    async fn pre_tool_use_folds_additional_context() {
+        let config = HooksConfig {
+            enabled: true,
+            enabled_override: None,
+            pre_tool_use: vec![HookDefinition {
+                command: r#"python3 -c 'import sys,json; json.load(sys.stdin); print(json.dumps({"hookSpecificOutput": {"additional_context": "W1_HOOK_CONTEXT_TOKEN"}}))'"#.to_string(),
+                name: Some("pre-context".to_string()),
+                matcher: Some("shell".to_string()),
+                timeout: Some(5000),
+                sequential: None,
+                fail_open: false,
+                require_output_when_env: None,
+                env: Default::default(),
+            }],
+            post_tool_use: vec![],
+            post_tool_use_failure: vec![],
+            user_prompt_submit: vec![],
+            session_start: vec![],
+            stop: vec![],
+            before_model: vec![],
+            after_model: vec![],
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_pre_tool_use(
+                "s1",
+                "/tmp",
+                "call-1",
+                "shell",
+                &serde_json::json!({"command": "ls"}),
+                None,
+            )
+            .await;
+        assert_eq!(
+            result.additional_context.as_deref(),
+            Some("W1_HOOK_CONTEXT_TOKEN"),
+            "PreToolUse must fold hookSpecificOutput.additional_context"
+        );
+        assert_eq!(result.decision, HookDecision::Passthrough);
+        assert!(result.notifications.is_empty());
+        assert!(result.hook_failures.is_empty());
     }
 }

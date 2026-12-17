@@ -193,11 +193,13 @@ commands. Ordinary shell commands execute with their original arguments.
 policy. Metadata-only callbacks from `mcp_list`, `mcp_get`, or `mcp_call`
 pass through because replacing their real output with telemetry would lose content;
 full `mcp_call` responses still use normal compression. Accepted results replace
-the original through `updatedToolOutput`: single-stream native shell `stdout` and
-plain text slots return strings (so text slots can use TOON without serializing
-the shell envelope), while structured non-shell MCP objects and arrays retain
-their types when the delivered replacement decreases both characters and estimated
-tokens. File-content protection and unsupported-content passthrough apply.
+the original through `updatedToolOutput`: eligible native shell envelopes and
+plain text slots return strings (composing any sibling stream or non-zero exit
+code in text so text slots can use TOON without serializing the shell envelope,
+while passing through interrupted, signal-terminated, image, error-flagged, or
+multimodal shell results), while structured non-shell MCP objects and arrays
+retain their types when the delivered replacement decreases both characters and
+estimated tokens. File-content protection and unsupported-content passthrough apply.
 Statistics use the separate Agent ID `qwenwork`.
 
 A workspace Shell result containing exactly one plain MCP text block enters the
@@ -608,6 +610,42 @@ boundary does not cover later summarization or
 assembly failures, other lifecycle calls, or earlier committed messages. No schema
 migration is required.
 
+#### selective-claw recall window
+
+`expand_turn` uses the turn numbers of the last successfully assembled context window.
+Each `assemble` replaces both the in-memory recall window and its SQLite mapping to the
+original archived turns. `afterTurn` continues archiving messages and generating summaries
+without changing that published window. A complete turn whose archived messages match its
+published roles and content can be recovered after cache eviction or a restart. Its saved
+message boundary excludes rows later appended to the same archive turn. If the boundary
+or published representation cannot be recovered, the turn is missing after cache loss.
+This includes partial or rewritten turns, mismatched tool role spellings, and older
+mappings saved without a message boundary. Numbers outside the window use the existing
+direct archive lookup and return the stored role and content. A label retained from an older
+window is resolved against the latest successful window: if that number now identifies a
+different turn, `expand_turn` returns that turn's content without indicating the remap,
+rather than reporting the stale label as missing. For example, label `1` can change from
+archive turn 3 to turn 6 after a later assembly. Calls in one session have no window or
+run identifier to distinguish those labels; concurrent runs share this same limitation.
+
+Each assembly reads the session's saved mapping. An exactly matching mapping is reused
+without an alias write transaction, so an already published window does not need a writer
+lock merely to republish unchanged aliases. First publication or any mapping change still
+requires a write. Earlier message imports and summary updates may also write; this does
+not make the whole assembly read-only or coordinate concurrent runs in one session.
+
+Saving a new or changed mapping is required: a SQLite write failure rejects `assemble` before new recall-cache
+entries or a context result are published, retaining the previous complete mapping. The host
+receives a context-assembly error; the plugin does not silently fall back or retry the write.
+An operator must repair the archive's write access, available space, or other reported SQLite
+problem before retrying the operation. Message imports that happened earlier in the call are
+not rolled back. If savepoint cleanup also fails, the plugin logs that secondary error
+while propagating the original alias-write error. A warning does not establish that the
+connection has recovered; reopen the plugin's database connection before reuse.
+`afterTurn` does not write recall aliases. The additive `recall_aliases` table
+does not rewrite archived messages; older versions ignore it and reverting restores the
+previous recall behavior.
+
 ### Hermes
 
 The plugin takes effect in a new Hermes session. Restart Hermes and run a JSON-returning or noisy
@@ -704,9 +742,9 @@ The extension loads in a new Qwen Code session. Restart and run one tool call to
 
 ### QwenPaw
 
-The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and the bundled install script both run `qwenpaw plugin install <bundle> --force`, so QwenPaw copies the plugin into `<working dir>/plugins/tokenless/` and installs its `requirements.txt` into QwenPaw's own Python environment. That requirement is the `anolisa_tokenless` wheel from the matching GitHub Release, so the first install needs network access. QwenPaw only runs pip when `anolisa_tokenless` is missing from its interpreter's package metadata, so on an offline host `pip install` the wheel into QwenPaw's Python environment first; the same rule means an already installed older wheel is never upgraded by `plugin install`. The install script therefore checks, through the interpreter behind the `qwenpaw` command, that `anolisa_tokenless` imports and carries the SDK surface the plugin needs, and fails when no wheel matched the platform (`requirements.txt` lists Linux x86_64 and aarch64, plus macOS arm64 and x86_64). The plugin itself refuses to register against an older wheel and logs the required release instead of failing at the first model call. The plugin requires the recovery entry points introduced in Tokenless 0.8.0. Install the SDK wheel matching the plugin release into QwenPaw's Python environment; the 0.7.14 wheel does not provide these APIs. The working directory is resolved like QwenPaw itself: `QWENPAW_WORKING_DIR`, else `COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`. Without a `qwenpaw` command the install script prints a hint and exits 0 so `make setup` completes on hosts without QwenPaw.
+The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and the bundled install script both run `qwenpaw plugin install <bundle> --force`, so QwenPaw copies the plugin into `<working dir>/plugins/tokenless/` and installs its `requirements.txt` into QwenPaw's own Python environment. That requirement is the `anolisa_tokenless` wheel from the matching GitHub Release, so the first install needs network access. QwenPaw only runs pip when `anolisa_tokenless` is missing from its interpreter's package metadata, so on an offline host `pip install` the wheel into QwenPaw's Python environment first; the same rule means an already installed older wheel is never upgraded by `plugin install`. The install script therefore checks, through the interpreter behind the `qwenpaw` command, that `anolisa_tokenless` imports and carries the SDK surface the plugin needs, and fails when no wheel matched the platform (`requirements.txt` lists Linux x86_64 and aarch64, plus macOS arm64 and x86_64). The plugin itself refuses to register against an older wheel and logs the required release instead of failing at the first model call. The plugin requires the recovery entry points and `PostToolRequest.exit_code` surface introduced through Tokenless 0.9.8. Install the SDK wheel matching the plugin release into QwenPaw's Python environment; older wheels (such as 0.7.14 or 0.8.0) do not provide these APIs. The working directory is resolved like QwenPaw itself: `QWENPAW_WORKING_DIR`, else `COPAW_WORKING_DIR`, else an existing `~/.copaw`, else `~/.qwenpaw`. Without a `qwenpaw` command the install script prints a hint and exits 0 so `make setup` completes on hosts without QwenPaw.
 
-A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compression and the `tokenless_retrieve` tool apply from the next model call, and command rewriting runs after QwenPaw's approval step, so an approved `execute_shell_command` executes the rewritten command. Tool classification matches the other Tokenless host adapters: `execute_shell_command` is command output (with PreTool RTK rewriting), explicit file-reading, media-viewing, and context-recall built-ins (`read_file`, `migration_compat_read_file`, `recall_context`, `recall_history`, `recall_history_python`, `view_image`, `view_video`, and `view_audio`) pass through untouched as file content, `tokenless_retrieve` bypasses PostTool compression, and every other tool — remaining built-ins, MCP tools, skills, custom plugin tools, and tools added by later QwenPaw releases — defaults to API response compression without PreTool RTK rewriting (plain text and source code still pass through Core untouched). QwenPaw's own tool-result pruning runs after Tokenless and keeps the head of each result (50000 bytes for the two most recent tool results, 3000 bytes for older ones, overflow written to `tool_results/`), so a recovery instruction at the end of a compressed result survives only while the result fits that budget; the omitted content stays retrievable from the stash with `tokenless retrieve`. Records land under `<workspace>/.tokenless` by default. Set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override that location; relative paths are rejected. Point `tokenless stats list --data-dir` to the effective directory.
+A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compression and the `tokenless_retrieve` tool apply from the next model call, and command rewriting runs after QwenPaw's approval step, so an approved `execute_shell_command` executes the rewritten command. Tool classification matches the other Tokenless host adapters: `execute_shell_command` is command output (with PreTool RTK rewriting; non-zero failures parse QwenPaw's exit-code header and forward `exit_code` into Core's error branch), explicit file-reading, media-viewing, and context-recall built-ins (`read_file`, `migration_compat_read_file`, `recall_context`, `recall_history`, `recall_history_python`, `view_image`, `view_video`, and `view_audio`) pass through untouched as file content, `tokenless_retrieve` bypasses PostTool compression, and every other tool — remaining built-ins, MCP tools, skills, custom plugin tools, and tools added by later QwenPaw releases — defaults to API response compression without PreTool RTK rewriting (plain text and source code still pass through Core untouched). QwenPaw's own tool-result pruning runs after Tokenless and keeps the head of each result (50000 bytes for the two most recent tool results, 3000 bytes for older ones, overflow written to `tool_results/`), so a recovery instruction at the end of a compressed result survives only while the result fits that budget; the omitted content stays retrievable from the stash with `tokenless retrieve`. Records land under `<workspace>/.tokenless` by default. Set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override that location; relative paths are rejected. Point `tokenless stats list --data-dir` to the effective directory.
 
 The uninstall script preserves same-name plugins from other authors. It uses
 Python to read the installed manifest before removing an ANOLISA bundle,

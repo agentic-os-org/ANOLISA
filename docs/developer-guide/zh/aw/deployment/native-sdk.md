@@ -490,6 +490,10 @@ asyncio.run(main())
   （支持 `required` 与 `native_fallback`）。每次请求开启一个独立会话（TypeScript 用
   `source.withSession(...)`／`source.session(...)`，Python 用 `async with source.session(...)`），
   持有单一 `Admission` 与不可变 `Task`。缩小会话事件列表无法跳过已准入路由（报 `source_route_coverage_incomplete`）。
+- **审批事件**。在 `LanguageSource.create` 中设置 `onApprovalRequested`（TypeScript）或
+  `on_approval_requested`（Python）后，省略 `events` 或按任意顺序传入默认集合
+  （`input.submit`、`tool.before`、`tool.after`），SDK 会自动加入 `permission.request`。
+  使用其他事件集合时，如需处理原生审批提示，请显式加入 `permission.request`。
 - **压缩观察**：在 Source 事件列表中加入 `compact.before`，配置 `observe` 步骤与 `on_error: report`。
   选定压缩内容后、首次折叠或生成摘要前调用 `await session.compactBefore("automatic")`（TypeScript）或
   `await session.compact_before("automatic")`（Python），按需使用 `manual` 或 `unknown`。
@@ -503,9 +507,26 @@ asyncio.run(main())
   与 `instrument`，Python 提供 `wrap_input`、`wrap_tool` 与 `instrument`。被阻断的 `input.submit` 和
   `tool.before` 在原生执行前抛出 `SourceDenied`。包装器在准入前深拷贝普通 JSON 参数，供提取与原生执行
   （含流首次读取）共用。类实例等自定义参数须提供 `snapshotArg`（TypeScript）或 `snapshot_arg`（Python）
-  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）；缺少回调或返回原对象报
-  `source_input_snapshot_required`。可在 `toolMethods`／`tool_methods` 中逐方法设置（Python 也支持在
+  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）。
+  TypeScript 的 `Uint8Array` 和 Python 的 `bytes` 等二进制参数也需要快照
+  （Python 示例为 `lambda v: memoryview(v).tobytes()`）。
+  使用 `extractInput` 或 `extract_input` 生成无损 JSON 投影。
+  缺少快照回调或返回原对象会触发 `source_input_snapshot_required`。
+  仅当参数是 Python 内置 `bytes` 类型的空对象时，快照回调可以返回原对象。
+  可在 `toolMethods`／`tool_methods` 中逐方法设置快照回调（Python 也支持在
   `instrument` 上设置默认值）。自定义提取器须读取参数副本并覆盖所有策略检查字段，SDK 会在派发前复核投影。
+- **工具执行上下文**。要在嵌套操作中识别当前工具，Python 调用 `aw_sdk.sources` 的
+  `current_execution_context()`，Node.js 调用 `@anolisa/aw-sdk/sources` 的
+  `currentExecutionContext()`。只读的 `ExecutionContext` 在 Python 中包含
+  `task_id`、`session_id`、`call_id` 和 `tool_name`，在 Node.js 中包含
+  `taskId`、`sessionId`、`callId` 和 `toolName`。任务 ID 标识已准入的子 Scope。
+  这些字段仅用于关联操作。SDK 在被包装的原生工具调用及其管理的每次流操作期间设置上下文。
+  对于 `ProfileSource` 工具，上下文沿用 Hook 选定的会话 ID 和调用 ID。
+  如果映射的 ID 在准入期间发生变化，SDK 会在原生执行前拒绝已变更的调用。
+  嵌套的同步操作可按会话 ID 选择宿主已有的[线程归属绑定](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
+  宿主须保留该绑定已确认的 Task 和会话 epoch。
+  嵌套调用结束时恢复调用方的上下文。被拒绝的调用不会发布身份。原生回退期间、调用范围外，
+  或异步工作在所属操作结束后恢复执行时，读取函数返回 `None`（Python）或 `undefined`（Node.js）。
 - **流与结果收集**：在 TypeScript 中，如需 SDK 管理流清理或收集工具结果，使用 `wrapInputStream`、
   `wrapToolStream` 或 `{ stream: true }`。自动识别模式下异步生成器返回迭代器、工厂返回 Promise，
   `await wrapped(...args)` 可统一接收。准入 `tool.after` 时，SDK 最多收集 `maxStreamItems`／
@@ -529,7 +550,9 @@ asyncio.run(main())
 
 - **开启选项**：在 `LanguageSource.create(...)` 中传入 `replaceInput: true`、`replaceResult: true`、
   `withholdResult: true`（Python 为 `replace_input=True`、`replace_result=True`、`withhold_result=True`）。
-  路由确认会拒绝未声明对应效果或故障动作的策略步骤。
+  路由确认会拒绝未声明对应效果或故障动作的策略步骤。审批步骤要求对应事件声明 `ask`，
+  `on_error: block` 要求对应事件声明 `block`。SDK 仅接受 `report`、`block` 和
+  `withhold_result` 三种 `on_error` 值。路由省略 `on_error` 时，SDK 按 `report` 处理。
 - **`replace_input`**：`tool.before` 返回获准修改后的参数时，`wrapTool`／`wrap_tool` 安全重建普通 JSON
   object/dict（或调用 `applyInput`／`apply_input`）并在执行前复核投影；不支持的形态以
   `source_input_replace_unsupported` 失败关闭。
@@ -594,17 +617,45 @@ SDK 在本地计算 SHA-256，AW 仅收到
 [模型元数据](../providers/protocol.md#模型发送与上下文压缩)。通用函数 Profile 无法凭请求对象确认发送边界，
 内置 Agent 入口另行验收。
 
+## 在 Linux 上直接写入线程身份
+
+可信宿主提供派发时的身份，且读取端支持以下布局时，可使用 SDK 的可选写入器。
+部署前先确认双方使用同一布局。[注册表载体](../providers/sec-core.md)沿用独立的 16 字节记录。
+
+1. 为每个进程实例创建清零的可写 `BPF_F_MMAPABLE` 数组。使用 1,024 条记录、
+   32 位键和 1,024 字节的值。只委托该数组的文件描述符。测试可用相同总大小、
+   权限为 0600 的私有文件。
+2. Python 从 `aw_sdk.session_writer` 导入 `SessionWriter`，调用
+   `writer = SessionWriter(fd)`。Node.js 先[编译原生扩展](../providers/sec-core.md)，
+   从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSessionWriter`，在工作线程调用
+   `const writer = createSessionWriter(fd)`。创建完成后可以关闭原描述符。
+3. 每个写入器配一个宿主回调。每次写入非空身份前，回调须根据当前授权核验 SDK 实例、原始会话和派发代次。
+   不匹配时拒绝调用并保持原表项。写入器只存储传入的身份。
+   在执行线程上按顺序写入 SDK 实例 ID、会话 ID 和原始派发代次。
+   Python 传入三元组，JavaScript 传入含 `instanceId`、`sessionId` 和 `sessionEpoch` 的对象。
+   确认写入返回真值后再执行工具。在 `finally` 中恢复上层身份，最外层用 `None` 或 `null` 清除。
+   恢复失败时停用工作线程。全部调用结束后执行 `writer.close()`。
+
+读取端按已核验的进程实例选择数组。索引为 `local_tid % 1024`。
+每条记录含两个本机字节序的 64 位整数，随后是按上述顺序排列、尾部补零的 UTF-8 字段，
+分别占 256、512、240 字节。字段内含 NUL 或超长时写入失败。记录已占用时，其他写入器会被拒绝。
+
+按 acquire 语义读取偏移 8 的序号。复制偏移 0 的线程标识和偏移 16 开始的三个字段。
+确保复制在第二次读取序号前完成。要求两次序号相等且为偶数，线程标识等于
+`(local_tgid << 32) | local_tid`，三个字段均非空。使用写入端 PID 命名空间的进程和线程编号。
+允许访问前，读取端还需按生效策略核验身份和代次。表项仅表示执行身份，宿主提供策略和读取端。
+
 ## 安装与连接
 
 1. 在应用目录安装核心候选 tarball，并按需安装所用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.1.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
 ```
 
 2. 在应用用户持有的私有目录配置绝对状态目录与 socket 路径，并以同一用户独立启动 Service：
@@ -656,6 +707,39 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
   调用 `await task.closeEvent(hook, originalPayload)`（即使调用方 signal 已取消，仍使用独立有界请求执行清理）。
   成功关闭后 Task 保持可用，且阻止迟到步骤重开该事件。
 
+## 在工具执行线程上标记派发身份
+
+运行时提供同步线程写入函数并负责确认策略就绪时，使用 `SessionCarrier`。每个写入函数复用一个实例。
+首次访问私有数据前，确认策略已生效且 SDK Task 已获确认。使用可信派发携带的会话 ID 和代次。
+任务恢复时沿用原代次。写入函数须核对 SDK 实例并拒绝过期代次。
+
+示例中的文件读取函数由应用提供，在调用线程上同步执行。`publish` 接收只读身份。
+Python 字段为 `instance_id`、`session_id`、`session_epoch`，Node.js 字段为
+`instanceId`、`sessionId`、`sessionEpoch`。将身份写入当前线程。收到 `None` 或 `null` 时清除标记。
+仅在写入成功后返回 `true`（Python 使用 `True`）。拒绝写入时保留原状态。
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+在运行时管理的线程上调用同步工具。若任务由其他线程执行，在实际工作线程内调用载体。
+工具返回或抛出异常时，SDK 恢复上一层标记。恢复失败时立即停用该 Worker，防止其他任务复用该线程。
+异步调度、生成器和 Node.js 的 `fs.promises` 需在此边界之外处理。
+若工具返回异步可迭代对象，SDK 会在读取前抛出 `tid_carrier_unsupported_tool` 错误。
+
+此路径无需 Slot 注册表或策略 RPC。应用提供写入函数，并单独验证防护效果。
+使用现有 Linux 数组 ABI 时，参见 [TidCarrier](../providers/sec-core.md)。
+
 ## 协作式 attach 与 detach
 
 应用调用 `instance.listen()` 即可发布 SDK 监听，可在 AW 启动前运行。后台控制只能在 `start()` 与
@@ -688,6 +772,7 @@ aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 | --- | --- |
 | 执行 `disconnect` 时存在活动任务 | 返回 `sdk_control_busy`。等待活动任务结束后再重试 `aw disconnect`。 |
 | CLI 超时（`--timeout-ms`，默认 5000，范围 100–30000）或中断 | 确认结果未知。先用 `aw instance list`（或 `aw service status`）检查状态再继续操作；过期请求不会被迟到 Ready 激活。 |
+| Service 确认当前注册已终止 | 已启用挂接的 SDK 监听器会重新注册并为新任务确认 Ready。原任务保持失败或回退状态。 |
 | Service 重启 | 发现 ID 会变化。重新运行 `aw instance list` 后再选择实例。 |
 | 同一 PID 内存在两个 SDK 实例 | 各实例拥有独立 `application_id`，改用 `--sdk-instance` 代替 `--sdk-pid`。 |
 | 实例已被显式断开 | 即使 Service 恢复也保持未接入，直到再次 `aw connect`。原生应用与 Service 继续运行。 |

@@ -144,9 +144,9 @@ swe-runner
 
 | 别名 | HuggingFace 数据集 |
 |---|---|
-| `lite` | `princeton-nlp/SWE-bench_Lite` |
-| `verified` | `princeton-nlp/SWE-bench_Verified` |
-| `full` | `princeton-nlp/SWE-bench` |
+| `lite` | `SWE-bench/SWE-bench_Lite` |
+| `verified` | `SWE-bench/SWE-bench_Verified` |
+| `full` | `SWE-bench/SWE-bench` |
 | `multilingual` | `SWE-bench/SWE-bench_Multilingual` |
 
 也可以传入自定义 HuggingFace dataset path：
@@ -211,6 +211,9 @@ result 文件的实例。需要重新运行时使用：
 ```bash
 swe-runner run --agent cosh --subset lite --redo
 ```
+
+重新运行未能生成 prediction 时，会从 `run/preds.json` 中移除该实例之前的
+条目，使评估反映最新保存的运行结果。其他实例的 prediction 会保留。
 
 ### Docker registry
 
@@ -391,6 +394,10 @@ OpenClaw profile、session 和 sandbox agent。
 `evaluate` 封装 SWE-bench 官方 evaluation 流程。它读取 `preds.json` 中
 非空的 `model_patch`，并只评估这些实例。
 
+重新评测时，工具会用本次规范化预测的 SHA-256 校验已有快照。如果快照内容已变化，
+`evaluate` 会在评分前停止，保留原快照和上次发布的 `predictions.normalized.json`。
+可以用 `--output` 指向新目录继续评测，再核查旧快照。
+
 默认评估：
 
 ```bash
@@ -408,8 +415,11 @@ swe-runner evaluate \
 ```
 
 `evaluate` 的 `--subset` 接受 `lite`、`verified`、`full`、`multilingual`
-四个内置别名，也接受自定义数据集名称或路径。`evaluate` 会跳过空白或为
-`null` 的 `model_patch`。
+四个内置别名，也接受 Hugging Face 数据集 ID 或本地数据集路径。使用 Hub
+数据集时，给 `run` 和 `evaluate` 传入相同的 `--subset` 值，例如
+`--subset your-org/your-swe-dataset`。
+
+`evaluate` 会跳过空白或为 `null` 的 `model_patch`。
 如果没有可评估的补丁，命令会在调用 SWE-bench 前报告输入错误。
 
 如果要本地构建 evaluation 镜像，使用：
@@ -423,7 +433,7 @@ swe-runner evaluate --namespace none
 | 参数 | 默认值 | 说明 |
 |---|---:|---|
 | `--predictions, -p` | `./output/run/preds.json` | 预测文件 |
-| `--subset, -s` | `lite` | 评估数据集：`lite` / `verified` / `full` / `multilingual` |
+| `--subset, -s` | `lite` | 内置别名、自定义数据集 ID 或数据集路径 |
 | `--split` | `test` | 数据集 split |
 | `--output, -o` | `./output` | 输出根目录，评估结果写入其 `evaluate/` 子目录 |
 | `--workers, -w` | `4` | SWE-bench evaluation 并发数 |
@@ -444,6 +454,9 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
 分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
 并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。
+
+工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
+tokenizer 标记按普通文本计数。
 
 分析已有 trace：
 
@@ -475,7 +488,7 @@ swe-runner analyze-traces \
 |---|---:|---|
 | `--trace-root` | `<output>/analyze-traces/traces` | trace JSON 根目录 |
 | `--output, -o` | `./output` | 输出根目录 |
-| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)` |
+| `--trim-ratio` | `0.1` | 截尾平均比例，范围 `[0, 0.5)`。正常运行和预演都会在写入日志或采集 trace 前拒绝无效值。 |
 | `--openclaw-profiles-dir` | 根据 `--run-metadata` 推导 | OpenClaw local profiles 目录 |
 | `--start` | 无 | 补录窗口开始时间，ISO-8601 或 epoch |
 | `--end` | `now` | 补录窗口结束时间 |

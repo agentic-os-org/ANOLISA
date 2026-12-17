@@ -30,17 +30,25 @@ pub(super) fn succeeded(output: &Value) -> bool {
     )
 }
 
+/// `workspace` is the result of resolving the selector. A selector the CLI
+/// cannot resolve fails here, before any request is sent, as a preflight
+/// failure of the requested mode instead of escaping as plain text.
 pub(super) async fn run_json(
-    workspace: String,
+    workspace: Result<String>,
     snapshot: Option<String>,
     num_ancestors: Option<u32>,
     guarded: bool,
     mode: Mode,
 ) -> Value {
-    let result = if guarded {
-        guarded_json(workspace, snapshot, mode).await
-    } else {
-        ordinary_json(workspace, snapshot, num_ancestors, mode).await
+    let result = match workspace {
+        Ok(workspace) => {
+            if guarded {
+                guarded_json(workspace, snapshot, mode).await
+            } else {
+                ordinary_json(workspace, snapshot, num_ancestors, mode).await
+            }
+        }
+        Err(error) => Err(error),
     };
     let mut output = result.unwrap_or_else(|error| {
         let status = if matches!(mode, Mode::Execute) {
@@ -103,6 +111,7 @@ async fn ordinary_json(
                     Mode::Execute,
                     ErrorCode::WorkspaceNotFound
                     | ErrorCode::SnapshotNotFound
+                    | ErrorCode::InvalidPath
                     | ErrorCode::CwdOccupied
                     | ErrorCode::CwdScanFailed
                     | ErrorCode::DiskSpaceInsufficient,
@@ -248,6 +257,22 @@ async fn guarded_json(path: String, snapshot: Option<String>, mode: Mode) -> Res
                 {
                     json!({"status": "succeeded", "evidence": evidence})
                 }
+                Ok(Response::GuardedRollbackV2Uncertain { evidence })
+                    if confirmation.matches(&evidence, uid)
+                        && evidence.registered_path == path
+                        && evidence.target_snapshot_id == snapshot
+                        && matches!(
+                            evidence.outcome,
+                            GuardedRollbackOutcomeV2::Started
+                                | GuardedRollbackOutcomeV2::Unknown { .. }
+                        ) =>
+                {
+                    let message = match &evidence.outcome {
+                        GuardedRollbackOutcomeV2::Unknown { reason } => reason,
+                        _ => "daemon could not confirm the rollback outcome",
+                    };
+                    failure("unknown", "UncertainOutcome", message)
+                }
                 response => guarded_reply(response, mode),
             }
         }
@@ -282,13 +307,6 @@ fn guarded_reply(response: std::result::Result<Response, IpcFailure>, mode: Mode
                 "error"
             };
             failure(status, &format!("{code:?}"), &message)
-        }
-        Ok(Response::GuardedRollbackV2Uncertain { evidence }) if matches!(mode, Mode::Execute) => {
-            let message = match &evidence.outcome {
-                GuardedRollbackOutcomeV2::Unknown { reason } => reason,
-                _ => "daemon could not confirm the rollback outcome",
-            };
-            failure("unknown", "UncertainOutcome", message)
         }
         Ok(Response::Error { code, message }) => {
             let status = if matches!(mode, Mode::Execute) {

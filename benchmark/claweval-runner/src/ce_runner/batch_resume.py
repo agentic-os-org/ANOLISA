@@ -1,0 +1,374 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Incremental batch checkpointing and resume/retry-failed support for ce-runner."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import os
+import tempfile
+import time
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Any
+
+CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_FILENAME = "batch_checkpoint.json"
+
+
+def _default_pass_at_k(n: int, c: int, k: int) -> float:
+    """Unbiased pass@k estimator matching batch_runner.pass_at_k."""
+    if n - c < k:
+        return 1.0
+    return 1.0 - math.comb(n - c, k) / math.comb(n, k)
+
+
+def atomic_write_json(path: str | Path, payload: Any, *, mode: int = 0o600) -> None:
+    """Atomically write UTF-8 JSON to *path* via a sibling temp file + os.replace."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            json.dump(payload, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, str(target))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | None:
+    """Validate --resume-from and --retry-failed CLI arguments before batch setup."""
+    if retry_failed and not (isinstance(resume_from, str) and resume_from.strip()):
+        raise ValueError("--retry-failed requires --resume-from DIR")
+    if resume_from is None:
+        return None
+    if not isinstance(resume_from, str) or not resume_from.strip():
+        raise ValueError("--resume-from must be a non-empty directory path")
+    candidate = Path(resume_from.strip())
+    if not candidate.exists():
+        raise ValueError(f"Resume directory not found: {resume_from}")
+    if not candidate.is_dir():
+        raise ValueError(f"Resume path is not a directory: {resume_from}")
+    return str(candidate.resolve())
+
+
+def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 1 <= value <= max_trials
+    )
+
+
+def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> dict[str, Any]:
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{source}: expected non-empty string task_id")
+    if not isinstance(trial, dict):
+        raise ValueError(f"{source}: expected trial mapping for task {task_id!r}")
+    trial_num = trial.get("trial")
+    if not _is_valid_trial_number(trial_num, max_trials):
+        raise ValueError(
+            f"{source}: invalid trial number {trial_num!r} for task {task_id!r} "
+            f"(expected integer in 1..{max_trials})"
+        )
+    return {
+        "task_id": task_id,
+        "trial": copy.deepcopy(trial),
+    }
+
+
+def _read_json_file(path: Path) -> Any:
+    try:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            return json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to read {path}: {exc}") from exc
+
+
+def load_resume_state(
+    resume_dir: str | Path,
+    selected_task_ids: list[str],
+    trials: int,
+    *,
+    retry_failed: bool = False,
+) -> tuple[list[dict[str, Any]], dict[str, list[int]]]:
+    """Load completed trials from *resume_dir* and compute remaining trials per task.
+
+    Prefers ``batch_checkpoint.json`` and falls back to legacy ``batch_results.json``.
+    Raises ``ValueError`` if the directory has no state files, has corrupt JSON,
+    has a mismatched ``--trials`` count, or contains recorded tasks omitted by
+    *selected_task_ids* (preventing accidental truncation of a broader campaign).
+    """
+    if not isinstance(trials, int) or isinstance(trials, bool) or trials < 1:
+        raise ValueError(f"Invalid --trials value: {trials!r} (expected integer >= 1)")
+
+    root = Path(resume_dir)
+    checkpoint_path = root / CHECKPOINT_FILENAME
+    results_path = root / "batch_results.json"
+
+    recorded_task_ids: set[str] = set()
+    raw_entries: list[dict[str, Any]] = []
+    if checkpoint_path.is_file():
+        data = _read_json_file(checkpoint_path)
+        if not isinstance(data, dict):
+            raise ValueError(f"{checkpoint_path}: expected JSON object")
+        version = data.get("schema_version")
+        if version != CHECKPOINT_SCHEMA_VERSION:
+            raise ValueError(
+                f"{checkpoint_path}: unsupported schema_version {version!r} "
+                f"(expected {CHECKPOINT_SCHEMA_VERSION})"
+            )
+        saved_trials = data.get("trials_per_task")
+        if (
+            not isinstance(saved_trials, int)
+            or isinstance(saved_trials, bool)
+            or saved_trials != trials
+        ):
+            raise ValueError(
+                f"Resume trial count mismatch: {checkpoint_path} recorded "
+                f"trials_per_task={saved_trials!r}, requested --trials={trials}"
+            )
+        # An interrupted chunk may have no entries yet for some selected tasks.
+        # Older checkpoints without this field still have their trial records.
+        saved_tasks = data.get("selected_tasks", [])
+        if not isinstance(saved_tasks, list) or any(
+            not isinstance(tid, str) or not tid.strip() for tid in saved_tasks
+        ):
+            raise ValueError(
+                f"{checkpoint_path}: expected 'selected_tasks' to list non-empty task IDs"
+            )
+        recorded_task_ids.update(saved_tasks)
+
+        entries_raw = data.get("entries")
+        if not isinstance(entries_raw, list):
+            raise ValueError(f"{checkpoint_path}: expected 'entries' list")
+        for item in entries_raw:
+            if not isinstance(item, dict):
+                raise ValueError(f"{checkpoint_path}: expected entry mapping in 'entries'")
+            raw_entries.append(
+                _normalize_entry(
+                    item.get("task_id"),
+                    item.get("trial"),
+                    trials,
+                    str(checkpoint_path),
+                )
+            )
+    elif results_path.is_file():
+        summary_path = root / "batch_summary.json"
+        if summary_path.is_file():
+            summary_data = _read_json_file(summary_path)
+            if isinstance(summary_data, dict) and "trials_per_task" in summary_data:
+                saved_trials = summary_data["trials_per_task"]
+                if (
+                    not isinstance(saved_trials, int)
+                    or isinstance(saved_trials, bool)
+                    or saved_trials != trials
+                ):
+                    raise ValueError(
+                        f"Resume trial count mismatch: {summary_path} recorded "
+                        f"trials_per_task={saved_trials!r}, requested --trials={trials}"
+                    )
+        data = _read_json_file(results_path)
+        if not isinstance(data, list):
+            raise ValueError(f"{results_path}: expected JSON array of task results")
+        for task_item in data:
+            if not isinstance(task_item, dict):
+                raise ValueError(f"{results_path}: expected task result mapping")
+            tid = task_item.get("task_id")
+            trial_list = task_item.get("trials")
+            if not isinstance(trial_list, list):
+                raise ValueError(f"{results_path}: expected 'trials' list for task {tid!r}")
+            for trial_obj in trial_list:
+                raw_entries.append(
+                    _normalize_entry(tid, trial_obj, trials, str(results_path))
+                )
+    else:
+        raise ValueError(
+            f"No {CHECKPOINT_FILENAME} or batch_results.json found in {resume_dir}"
+        )
+
+    recorded_task_ids.update(entry["task_id"] for entry in raw_entries)
+    extra_task_ids = sorted(recorded_task_ids.difference(selected_task_ids))
+    if extra_task_ids:
+        raise ValueError(
+            "Resume task selection omits previously recorded task(s): "
+            f"{', '.join(extra_task_ids)}. Use the original task selection "
+            "or start a new trace directory."
+        )
+
+    # Deduplicate by (task_id, trial_num), letting the latest entry win.
+    latest_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for entry in raw_entries:
+        key = (entry["task_id"], entry["trial"]["trial"])
+        latest_by_key[key] = entry
+
+    retained_entries: list[dict[str, Any]] = []
+    retained_keys: set[tuple[str, int]] = set()
+    for key, entry in latest_by_key.items():
+        if retry_failed and entry["trial"].get("error"):
+            continue
+        retained_entries.append(entry)
+        retained_keys.add(key)
+
+    pending_trials_by_task: dict[str, list[int]] = {}
+    for tid in selected_task_ids:
+        pending_trials_by_task[tid] = [
+            trial_num
+            for trial_num in range(1, trials + 1)
+            if (tid, trial_num) not in retained_keys
+        ]
+
+    return retained_entries, pending_trials_by_task
+
+
+def _build_incremental_results(
+    entries: list[dict[str, Any]],
+    *,
+    task_meta: Mapping[str, Mapping[str, Any]],
+    web_real_warned_tasks: Iterable[str],
+    pass_at_k_fn: Callable[[int, int, int], float],
+) -> list[dict[str, Any]]:
+    warned = set(web_real_warned_tasks)
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        grouped.setdefault(entry["task_id"], []).append(copy.deepcopy(entry["trial"]))
+
+    results_payload: list[dict[str, Any]] = []
+    for tid, trials_list in grouped.items():
+        trials_list.sort(key=lambda t: t.get("trial", 0))
+        n = len(trials_list)
+        c = sum(1 for t in trials_list if t.get("passed"))
+        errors = [t for t in trials_list if t.get("error")]
+        valid = [t for t in trials_list if not t.get("error")]
+        avg_score = sum(t.get("task_score", 0.0) for t in valid) / len(valid) if valid else 0.0
+        results_payload.append({
+            "task_id": tid,
+            "task_name": task_meta.get(tid, {}).get("task_name", ""),
+            "difficulty": task_meta.get(tid, {}).get("difficulty", ""),
+            "trials": trials_list,
+            "error": (
+                errors[0].get("error", "all trials errored")
+                if (errors and not valid)
+                else None
+            ),
+            "avg_score": round(avg_score, 4),
+            "pass_at_1": pass_at_k_fn(n, c, 1) if n > 0 else 0.0,
+            "pass_hat_k": (c / n) ** n if n > 0 else 0.0,
+            "avg_passed": avg_score >= 0.75,
+            "task_note": (
+                ["SERP_DEV_KEY not set — web_search returns empty results"]
+                if tid in warned
+                else []
+            ),
+        })
+
+    return results_payload
+
+
+def _build_session_map(entries: list[dict[str, Any]], trace_dir: str) -> dict[str, Any]:
+    session_entries: list[dict[str, Any]] = []
+    for entry in entries:
+        tid = entry["task_id"]
+        t = entry["trial"]
+        trace_path = t.get("trace_file")
+        archive_path = t.get("session_archive_file")
+        if not trace_path and not archive_path:
+            continue
+        session_entries.append({
+            "task_id": tid,
+            "trial": t.get("trial"),
+            "session_id": t.get("session_id", ""),
+            "trace_file": (
+                os.path.relpath(trace_path, trace_dir) if trace_path else ""
+            ),
+            "session_file": (
+                os.path.relpath(archive_path, trace_dir) if archive_path else ""
+            ),
+            "original_session_path": t.get("session_origin_file") or "",
+        })
+
+    return {
+        "trace_dir": trace_dir,
+        "sessions_dir": "sessions",
+        "entries": session_entries,
+    }
+
+
+def write_batch_checkpoint(
+    trace_dir: str | Path,
+    batch_results: list[dict[str, Any]],
+    *,
+    task_meta: Mapping[str, Mapping[str, Any]],
+    trials_per_task: int,
+    chunk_size: int,
+    n_chunks: int,
+    web_real_warned_tasks: Iterable[str] = (),
+    pass_at_k_fn: Callable[[int, int, int], float] | None = None,
+    final_results: list[dict[str, Any]] | None = None,
+) -> str:
+    """Publish each file atomically, using final scores when already computed."""
+    trace_dir_str = str(trace_dir)
+    snapshot = [
+        {"task_id": item["task_id"], "trial": copy.deepcopy(item["trial"])}
+        for item in list(batch_results)
+    ]
+    estimator = pass_at_k_fn or _default_pass_at_k
+
+    checkpoint_payload = {
+        "schema_version": CHECKPOINT_SCHEMA_VERSION,
+        "updated_at": round(time.time(), 3),
+        "trials_per_task": trials_per_task,
+        "chunk_size": chunk_size,
+        "n_chunks": n_chunks,
+        "selected_tasks": list(task_meta.keys()),
+        "completed_runs": len(snapshot),
+        "entries": snapshot,
+    }
+    checkpoint_path = Path(trace_dir_str) / CHECKPOINT_FILENAME
+    atomic_write_json(checkpoint_path, checkpoint_payload)
+
+    if final_results is None:
+        final_results = _build_incremental_results(
+            snapshot,
+            task_meta=task_meta,
+            web_real_warned_tasks=web_real_warned_tasks,
+            pass_at_k_fn=estimator,
+        )
+    atomic_write_json(Path(trace_dir_str) / "batch_results.json", final_results)
+    session_map = _build_session_map(snapshot, trace_dir_str)
+    atomic_write_json(Path(trace_dir_str) / "session_map.json", session_map)
+    return str(checkpoint_path)

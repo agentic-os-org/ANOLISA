@@ -1332,6 +1332,11 @@ fn ai_section_header(line: &str) -> Option<bool> {
     Some(document.contains_key("ai"))
 }
 
+#[cfg(test)]
+fn is_ai_section_header(line: &str) -> bool {
+    ai_section_header(line).unwrap_or(false)
+}
+
 fn persist_config_to_dir(config: &CoreConfig, dir: &std::path::Path) -> Result<(), String> {
     persist_config_inner(config, dir, false)
 }
@@ -1386,7 +1391,7 @@ fn persist_config_inner(
     preserved.push('\n');
 
     for (name, provider) in &config.user_ai.providers {
-        preserved.push_str(&format!("[ai.providers.{}]\n", name));
+        preserved.push_str(&format!("[ai.providers.{}]\n", render_toml_key(name)));
         if let Some(ref t) = provider.provider_type {
             preserved.push_str(&format!("type = \"{}\"\n", escape_toml_value(t)));
         }
@@ -1615,6 +1620,101 @@ fn escape_toml_value(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ai_header_recognition_uses_toml_key_boundaries() {
+        for header in [
+            "[ai]",
+            " [ ai . providers . example ] # comment",
+            "[\"ai\".providers.\"name]with.dot\"]",
+            "['ai'.providers.'name]]with.dot']",
+            "[[ ai . examples ]]",
+        ] {
+            assert!(is_ai_section_header(header), "{header}");
+        }
+        for header in [
+            "[aider]",
+            "[ai_drivers]",
+            "[\"ai.providers\"]",
+            "['ai.providers'.example]",
+            "value = '[ai]'",
+            "# [ai]",
+            "[ai] trailing",
+            "[ai",
+        ] {
+            assert!(!is_ai_section_header(header), "{header}");
+        }
+    }
+
+    #[test]
+    fn persist_replaces_quoted_and_spaced_ai_headers() {
+        for original in [
+            "[\"ai\"]\nactive_provider = 'old'\n[\"ai\" . providers . 'old]provider']\napi_key = 'old-key'\n",
+            "[ ai ]\nactive_provider = 'old'\n[[ ai . examples ]]\nname = 'old'\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let unrelated = "[\"ai.providers\"]\nkeep = 'literal dotted key'\n[agent]\nmax_turns = 9\n";
+            std::fs::write(&path, format!("{original}{unrelated}")).unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some("new".to_string());
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: toml::Table = toml::from_str(&content).unwrap();
+                assert_eq!(parsed["ai"]["active_provider"].as_str(), Some("new"));
+                assert!(parsed["ai"].get("providers").is_none());
+                assert!(parsed["ai"].get("examples").is_none());
+                assert_eq!(
+                    parsed["ai.providers"]["keep"].as_str(),
+                    Some("literal dotted key")
+                );
+                assert_eq!(parsed["agent"]["max_turns"].as_integer(), Some(9));
+            }
+        }
+    }
+
+    #[test]
+    fn persist_round_trips_quoted_provider_names() {
+        for name in [
+            "example.com",
+            "my provider",
+            "name]with]]brackets",
+            "quote\"and\\slash",
+            "line\n[agent]\nmax_turns = 0",
+            "提供商",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "[agent]\nmax_turns = 9\n").unwrap();
+            let mut config = CoreConfig::default();
+            config.user_ai.active_provider = Some(name.to_string());
+            config.user_ai.providers.insert(
+                name.to_string(),
+                ProviderConfig {
+                    api_key: Some("fixture-key".to_string()),
+                    ..Default::default()
+                },
+            );
+
+            for _ in 0..3 {
+                persist_config_to_dir(&config, dir.path()).unwrap();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let parsed: CoreConfig = toml::from_str(&content).unwrap();
+                assert_eq!(parsed.ai.active_provider.as_deref(), Some(name));
+                assert_eq!(parsed.ai.providers.len(), 1, "{name:?}");
+                assert_eq!(
+                    parsed.ai.providers[name].api_key.as_deref(),
+                    Some("fixture-key"),
+                    "{name:?}"
+                );
+                assert_eq!(parsed.agent.max_turns, 9);
+                config = CoreConfig::load_from_paths(None, Some(&path), None, false);
+            }
+        }
+    }
 
     #[test]
     fn default_config() {

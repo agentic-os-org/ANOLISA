@@ -9,6 +9,7 @@ from hermes.checkpoint_manager import (
     CheckpointResult,
     CommandOutput,
     map_error_to_message,
+    resolve_workspace_path,
 )
 from hermes.config import HermesPluginConfig
 
@@ -220,6 +221,14 @@ class TestCheckpointManager:
         assert "--metadata" in args
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_checkpoint_keeps_bullets_in_one_message_argument(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
+        message = "- first item\n- second item"
+        self._make("/ws").create_checkpoint("s1", message, {"turn": 1})
+        args = mock_run.call_args[0][0]
+        assert args[-3:] == [f"--message={message}", "--metadata", '{"turn": 1}']
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_failure(self, mock_run):
         mock_run.return_value = MagicMock(returncode=1, stdout="", stderr="snapshot already exists")
         mgr = self._make("/ws")
@@ -263,3 +272,13 @@ class TestCheckpointManager:
         mgr.create_checkpoint(snapshot_id="s1", message="agent turn")
         args = mock_run.call_args[0][0]
         assert args[args.index("--message") + 1] == "agent turn"
+
+
+class TestResolveWorkspacePathControlChars:
+    @pytest.mark.parametrize(
+        "bad_ws",
+        ["/ws\n* * * * * cmd", "/ws\rdir", "/ws\tdir", "ws\nid", "/ws\x7fdel"],
+    )
+    def test_rejects_control_characters(self, bad_ws):
+        with pytest.raises(ValueError, match="control"):
+            resolve_workspace_path(bad_ws)

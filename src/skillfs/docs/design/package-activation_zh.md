@@ -8,6 +8,9 @@
 
 ## 每个 Skill 使用一个身份
 
+插件索引与两个挂载视图已共用同一目录身份。S1 服务通过 `with_packages` 查询索引。
+插件挂载的 CLI 仍禁用控制套接字。包外状态与刷新需要下文的 sec-core 集成。
+
 以插件根目录 `/srv/reports` 和 Skill `summarize` 为例，`/plugins/reports/skills/summarize` 和 `/skills/summarize` 共用 `canonicalSkillDir = /srv/reports/skills/summarize`。解析实际路径前，保留经过词法规范化的插件根目录绝对路径。以其下的 `skills` 目录作为 `canonicalRoot`，以 `summarize` 作为 `skillId`。[Notify v2](notify-v2.md) 保持不变。不同插件根目录中的同名 Skill 各有独立记录。
 
 挂载时，按规范路径为已接受的 Skill 建立索引。扩展 [S1](control-socket-resolver.md) 时，先精确查询插件索引，再应用原有单根目录规则。使用[插件加载器](../../crates/skillfs-core/src/plugin/containment.rs)解析指向包内的目录链接。把索引项绑定到已验证的实际目录及其设备号和 inode。向 sec-core 返回实际路径和目录身份，供扫描使用。每次访问都应用实际目标所属 Skill 的策略。遇到归属不明、目录身份变化或查询受管包内的未知路径时返回错误。仅对受管根目录以外的路径返回 `managed=false`。

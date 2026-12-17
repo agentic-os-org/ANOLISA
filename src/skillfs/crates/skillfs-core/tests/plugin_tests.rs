@@ -607,3 +607,158 @@ fn diagnoses_non_utf8_names_only_for_directories_with_skill_documents() {
         DiagnosticSeverity::SkipSkill
     );
 }
+
+#[test]
+fn package_identity_keeps_logical_roots_and_checks_live_directories() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let mut store = PackageStore::new();
+    for id in ["first", "second"] {
+        let root = base.join(id);
+        let alias = base.join(format!("{id}-alias"));
+        fs::create_dir(&root).unwrap();
+        manifest(&root, id);
+        write_skill(&root, "demo", "---\nname: demo\ndescription: Demo\n---\n");
+        fs::rename(root.join("skills/demo"), root.join("payload")).unwrap();
+        symlink("../payload", root.join("skills/demo")).unwrap();
+        symlink(&root, &alias).unwrap();
+        store.register_with_root(load(&root), None, &alias).unwrap();
+
+        let canonical = alias.join("skills/demo");
+        let skill = store.resolve_skill(&canonical).unwrap().unwrap();
+        let meta = fs::metadata(root.join("payload")).unwrap();
+        assert_eq!(skill.canonical_dir, canonical);
+        assert_eq!(skill.directory, root.join("payload"));
+        assert_eq!((skill.device, skill.inode), (meta.dev(), meta.ino()));
+        for path in ["skills/demo/file", "payload/file"] {
+            let owner = store.skill_owner(id, Path::new(path)).unwrap().unwrap();
+            assert_eq!(owner.canonical_dir, canonical);
+        }
+        for unknown in [
+            alias.join("skills/unknown"),
+            canonical.join("child"),
+            root.join("skills/demo"),
+        ] {
+            assert_eq!(
+                store.resolve_skill(&unknown).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
+    assert!(
+        store
+            .resolve_skill(&base.join("elsewhere"))
+            .unwrap()
+            .is_none()
+    );
+    let first = base.join("first");
+    fs::rename(first.join("payload"), first.join("old")).unwrap();
+    fs::create_dir(first.join("payload")).unwrap();
+    assert!(
+        store
+            .resolve_skill(&base.join("first-alias/skills/demo"))
+            .is_err()
+    );
+    assert!(
+        store
+            .skill_owner("first", Path::new("payload/file"))
+            .is_err()
+    );
+    assert!(
+        store
+            .resolve_skill(&base.join("second-alias/skills/demo"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn overlapping_skill_directories_have_no_unique_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    manifest(&root, "reports");
+    write_skill(
+        &root,
+        "inner",
+        "---\nname: inner\ndescription: Inner\n---\n",
+    );
+    write_skill(
+        &root,
+        "outer",
+        "---\nname: outer\ndescription: Outer\n---\n",
+    );
+    fs::rename(root.join("skills/inner"), root.join("skills/outer/data")).unwrap();
+    symlink("outer/data", root.join("skills/inner")).unwrap();
+    let mut store = PackageStore::new();
+    store.register(load(&root), None).unwrap();
+    assert!(store.resolve_skill(&root.join("skills/inner")).is_err());
+    assert!(
+        store
+            .skill_owner("reports", Path::new("skills/outer/data/file"))
+            .is_err()
+    );
+    assert!(
+        store
+            .resolve_skill(&root.join("skills/outer"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn document_reads_check_the_current_owner_after_link_changes() {
+    use skillfs_core::plugin::PackageNode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    write_skill(root, "first", "---\nname: first\ndescription: First\n---\n");
+    write_skill(
+        root,
+        "second",
+        "---\nname: second\ndescription: Second\n---\n",
+    );
+    let package = load(root);
+    let path = Path::new("skills/first/SKILL.md");
+    let PackageNode::Skill(doc) = package.lookup_node(path).unwrap() else {
+        panic!("expected a Skill document");
+    };
+    fs::remove_file(root.join(path)).unwrap();
+    symlink("../second/SKILL.md", root.join(path)).unwrap();
+    assert!(doc.read().is_ok());
+    fs::rename(root.join("skills/second"), root.join("old")).unwrap();
+    write_skill(root, "second", "replacement");
+    assert_eq!(doc.read().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn delayed_open_rejects_a_replaced_directory_for_both_file_kinds() {
+    use skillfs_core::plugin::PackageNode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    manifest(root, "reports");
+    write_skill(root, "demo", "---\nname: demo\ndescription: Demo\n---\n");
+    let file = Path::new("skills/demo/notes");
+    fs::write(root.join(file), "first").unwrap();
+    let package = load(root);
+    let PackageNode::Resource(resource) = package.lookup_node(file).unwrap() else {
+        panic!("expected a resource");
+    };
+    let PackageNode::Skill(doc) = package
+        .lookup_node(Path::new("skills/demo/SKILL.md"))
+        .unwrap()
+    else {
+        panic!("expected a Skill document");
+    };
+    fs::rename(root.join("skills/demo"), root.join("old")).unwrap();
+    write_skill(root, "demo", "replacement");
+    fs::write(root.join(file), "replacement").unwrap();
+    assert_eq!(
+        resource.open().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(doc.read().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}

@@ -43,25 +43,26 @@ Usage:
 import argparse
 import json
 import os
-import glob
 import sys
 from pathlib import Path
 
 try:
     import yaml
-    from report_evidence import index_report_tasks, load_grading_result, load_task_info
+    from report_evidence import (
+        grading_error,
+        index_report_tasks,
+        load_grading_result,
+        load_task_info,
+    )
 except ImportError:
     print("Error: pyyaml is required. Install with: pip install pyyaml", file=sys.stderr)
     sys.exit(1)
 
-try:
-    from openai import OpenAI
-except ImportError:
-    print("Error: openai is required. Install with: pip install openai", file=sys.stderr)
-    sys.exit(1)
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
+
+sys.path.insert(0, str(SCRIPT_DIR))
+from report_configuration import resolve_report_configuration  # noqa: E402
 
 FAILURE_CATEGORIES = [
     "search_unavailable",    # Web search returns empty; web_fetch returns 404/403/DNS
@@ -76,69 +77,27 @@ FAILURE_CATEGORIES = [
 ]
 
 
-def load_config(config_path: str | None, args) -> dict:
-    """Load settings from config YAML, with CLI overrides.
-
-    Returns dict with: trace_dir, tasks_dir, output_dir, judge_api_key, judge_base_url, judge_model_id
-    """
-    defaults = {
-        "trace_dir": None,
-        "tasks_dir": None,
-        "output_dir": None,
-        "judge_api_key": "",
-        "judge_base_url": "",
-        "judge_model_id": "",
-    }
-
-    if config_path:
-        cfg_file = Path(config_path)
-        with open(cfg_file) as f:
-            cfg = yaml.safe_load(f) or {}
-
-        judge = cfg.get("judge", {})
-        model = cfg.get("model", {})
-        dflts = cfg.get("defaults", {})
-
-        # Config dir is under claw-eval/, so paths are relative to its parent
-        claw_eval_dir = cfg_file.parent
-
-        defaults["judge_api_key"] = judge.get("api_key", "")
-        defaults["judge_base_url"] = judge.get("base_url", "")
-        defaults["judge_model_id"] = judge.get("model_id", "")
-
-        trace_dir_name = dflts.get("trace_dir", "traces")
-        tasks_dir_name = dflts.get("tasks_dir", "tasks")
-        defaults["trace_dir"] = str(claw_eval_dir / trace_dir_name)
-        defaults["tasks_dir"] = str(claw_eval_dir / tasks_dir_name)
-        # Default output: reports/ sibling to trace_dir
-        defaults["output_dir"] = str(claw_eval_dir / "reports")
-
-    # CLI overrides take precedence
-    if args.trace_dir:
-        defaults["trace_dir"] = args.trace_dir
-    if args.tasks_dir:
-        defaults["tasks_dir"] = args.tasks_dir
-    if args.output_dir:
-        defaults["output_dir"] = args.output_dir
-    if args.judge_model:
-        defaults["judge_model_id"] = args.judge_model
-    if args.judge_base_url:
-        defaults["judge_base_url"] = args.judge_base_url
-    if args.judge_api_key:
-        defaults["judge_api_key"] = args.judge_api_key
-
-    # Final fallback for trace_dir if nothing set
-    if defaults["trace_dir"] is None:
-        defaults["trace_dir"] = str(REPO_DIR / "claw-eval" / "traces")
-    if defaults["tasks_dir"] is None:
-        defaults["tasks_dir"] = str(REPO_DIR / "claw-eval" / "tasks")
-    if defaults["output_dir"] is None:
-        defaults["output_dir"] = str(REPO_DIR / "claw-eval" / "reports")
-
-    return defaults
+def load_config(config_path: str | None, args: argparse.Namespace) -> dict:
+    """Resolve report settings using the shared configuration precedence."""
+    return resolve_report_configuration(
+        config_path,
+        repository_dir=REPO_DIR,
+        trace_dir=args.trace_dir,
+        tasks_dir=args.tasks_dir,
+        judge_model=args.judge_model,
+        judge_base_url=args.judge_base_url,
+        judge_api_key=args.judge_api_key,
+        output_dir=args.output_dir,
+        include_output_dir=True,
+    )
 
 
 def get_llm_client(api_key: str, base_url: str):
+    try:
+        from openai import OpenAI
+    except ImportError:
+        print("Error: openai is required. Install with: pip install openai", file=sys.stderr)
+        sys.exit(1)
     return OpenAI(
         api_key=api_key,
         base_url=base_url,
@@ -150,7 +109,7 @@ def resolve_task_id(trace_filename: str) -> str:
 
     E.g. 'C01zh_mortgage_prepay_49bda690.jsonl' -> 'C01zh_mortgage_prepay'
     """
-    base = trace_filename.replace(".jsonl", "")
+    base = trace_filename.removesuffix(".jsonl")
     parts = base.rsplit("_", 1)
     return parts[0] if len(parts) == 2 else base
 
@@ -316,11 +275,14 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         task_info_by_id = index_report_tasks(settings["tasks_dir"], {task_id})
     task_info = load_task_info(task_id, settings["tasks_dir"], selected=task_info_by_id)
     grading, trace_end = load_grading_result(trace_path)
+    error = grading_error(grading, task_id)
 
+    if error:
+        grading = None
     scores = grading.get("scores", {}) if grading else {}
     passed = grading.get("passed", False) if grading else False
     task_score = grading.get("task_score", 0) if grading else 0
-    trial_id = trace_filename.replace(".jsonl", "").rsplit("_", 1)[-1]
+    trial_id = trace_filename.removesuffix(".jsonl").rsplit("_", 1)[-1]
 
     report = {
         "trace_file": trace_filename,
@@ -332,9 +294,9 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
         "scores": scores,
     }
 
-    if not grading:
+    if error:
         report["status"] = "error"
-        report["failure_reason"] = [{"message": "No grading_result found in trace"}]
+        report["failure_reason"] = [{"message": error}]
         return trace_filename, report
 
     if not passed:
@@ -347,12 +309,12 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
             report["total_turns"] = trace_end.get("total_turns")
             report["wall_time_s"] = trace_end.get("wall_time_s")
 
-        # LLM classification
-        classification = llm_classify_failure(
-            task_info, grading, trace_end,
-            settings["judge_api_key"], settings["judge_base_url"], settings["judge_model_id"],
-        )
-        report["failure_classification"] = classification
+        if settings.get("classify_failures", True):
+            classification = llm_classify_failure(
+                task_info, grading, trace_end,
+                settings["judge_api_key"], settings["judge_base_url"], settings["judge_model_id"],
+            )
+            report["failure_classification"] = classification
 
     return trace_filename, report
 
@@ -378,6 +340,8 @@ def main():
                         help="Override judge API base URL")
     parser.add_argument("--judge-api-key", default=None,
                         help="Override judge API key")
+    parser.add_argument("--no-llm", action="store_true",
+                        help="Generate local reports without LLM classification or judge credentials")
     args = parser.parse_args()
 
     settings = load_config(args.config, args)
@@ -385,17 +349,22 @@ def main():
     trace_dir = settings["trace_dir"]
     output_dir = settings["output_dir"]
 
-    trace_files = sorted(glob.glob(os.path.join(trace_dir, "*.jsonl")))
+    # Match only filenames and keep skipping hidden traces as glob.glob did.
+    trace_files = sorted(
+        str(path) for path in Path(trace_dir).glob("*.jsonl") if not path.name.startswith(".")
+    )
     try:
         trace_files = select_task_traces(trace_files, args.task_id)
     except ValueError as error:
         parser.error(str(error))
 
+    settings["classify_failures"] = not args.no_llm
+
     # Validate judge config
-    if not settings["judge_api_key"]:
+    if settings["classify_failures"] and not settings["judge_api_key"]:
         print("Error: judge api_key is not configured. Set it via --config YAML or --judge-api-key.", file=sys.stderr)
         sys.exit(1)
-    if not settings["judge_model_id"]:
+    if settings["classify_failures"] and not settings["judge_model_id"]:
         print("Error: judge model_id is not configured. Set it via --config YAML or --judge-model.", file=sys.stderr)
         sys.exit(1)
 
@@ -417,28 +386,32 @@ def main():
             succ_count += 1
         elif report["status"] == "fail":
             fail_count += 1
-            fc = report.get("failure_classification", {})
-            # The exception path also carries key_reason_zh, so a failure sentinel
-            # must not be counted as a valid classification.
-            if str(fc.get("key_reason_zh", "")).startswith("LLM error:"):
-                llm_err += 1
-            elif fc.get("category", "other") != "other" or "key_reason_zh" in fc:
-                llm_ok += 1
-            else:
-                llm_err += 1
+            if settings["classify_failures"]:
+                fc = report.get("failure_classification", {})
+                # The exception path also carries key_reason_zh, so a failure sentinel
+                # must not be counted as a valid classification.
+                if str(fc.get("key_reason_zh", "")).startswith("LLM error:"):
+                    llm_err += 1
+                elif fc.get("category", "other") != "other" or "key_reason_zh" in fc:
+                    llm_ok += 1
+                else:
+                    llm_err += 1
         else:
             error_count += 1
 
-        out_name = trace_filename.replace(".jsonl", ".json")
+        out_name = Path(trace_filename).with_suffix(".json").name
         out_path = os.path.join(output_dir, out_name)
-        with open(out_path, "w") as f:
+        with open(out_path, "w", encoding="utf-8") as f:
             json.dump(report, f, indent=2, ensure_ascii=False)
 
         if i % 20 == 0:
             print(f"  Processed {i}/{len(trace_files)} (succ={succ_count}, fail={fail_count}, err={error_count})")
 
     print(f"\nDone: {succ_count} succ, {fail_count} fail, {error_count} error")
-    print(f"LLM classification: {llm_ok} ok, {llm_err} errors")
+    if settings["classify_failures"]:
+        print(f"LLM classification: {llm_ok} ok, {llm_err} errors")
+    else:
+        print("LLM classification: disabled (--no-llm)")
     print(f"Reports written to: {output_dir}")
 
 

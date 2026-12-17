@@ -297,13 +297,15 @@ failed item 导致 `success=false, exit_code=1`，但 `error_type` 为空，因�
 | --- | --- | --- |
 | `code` | string | `""`；空/纯空白产生 error verdict |
 | `language` | string | `bash`；恰好 `bash/python` |
-| `mode` | string | `regex`；`llm`（大小写/首尾空白不敏感，`strip().lower()`）使用模型；其它未知值保留 regex compatibility path |
+| `mode` | string | `regex`；V1 中 `llm`（大小写/首尾空白不敏感，`strip().lower()`）使用模型；其它未知值保留 regex compatibility path |
 
-未知字段当前忽略。新增实现应保留非 `llm` mode 的 regex 兼容行为，若未来收紧值域必须
-版本化并修改 CLI validation。
+未知字段当前忽略。V1 保留非 `llm` mode 的 regex 兼容行为；V2 已收紧 `mode` 值域：
+CLI 只接受 `regex`/`llm`，其它值在本地以退出码 1 返回
+`Error: Invalid mode '<value>'. Choose from: regex, llm`，daemon 对直接请求以
+`ErrInvalidMode` 投影 `invalid_argument`。
 
-当前 `mode` 归一（`strip().lower()`）为 `[CURRENT]` V1 可观察行为；V2 Rust 执行器仍精确匹配
-`llm`，另行跟踪，不在本次变更范围。
+当前 `mode` 归一（`strip().lower()`）为 `[CURRENT]` V1 可观察行为；V2 Rust 执行器只精确
+匹配 `regex`/`llm`，大小写或首尾空白变体按非法 mode 拒绝。归一化差异仍另行跟踪。
 
 ### 7.2 Data schema
 
@@ -744,11 +746,14 @@ root 注入依赖；agent-sec-cli 只处理终端交互和 RPC DTO，不读取�
 V2 使用 fancy-regex，回溯上限 1,000,000、循环预算 200 ms；不承诺 20 ms 中断单次匹配。
 100 条自定义发现之后首次省略命中会停止后续匹配。自定义规则直接采用 fancy-regex 原生语义；
 与 Python 不同本身不构成错误，invalid_regex 仅用于实际解析/编译/引擎限制或加载求值失败。
-检测语义版本 `scanner_version=2.1.2` 纳入规则标识，成功/失败报告及审计均保留；
+检测语义版本 `scanner_version=2.2.2` 纳入规则标识，成功/失败报告及审计均保留；
 内置 engine 为 regex_v2，自定义为 fancy_regex。2.0.0 修复空 claims JWT 的候选漏报，
 接受结构正确的大整数/深层 JSON；身份证统一 decimal 校验并支持全角 X，银行卡排除全零。
 2.0.1 与保留的 Python 检测器同步要求完整卡号表达式、支持网络的前缀/长度组合及 Luhn；
-非常规分组及不合法表达式内部的局部匹配被拒绝。格式范围和边界见
+非常规分组及不合法表达式内部的局部匹配被拒绝。2.2.1 在完整表达式校验失败时仅按空白
+切分并独立校验片段（校验前去掉片段末尾空格、连字符），只掩码能够独立通过校验的片段，
+连字符连接及其他不合法局部匹配仍被拒绝。Rust V2 从 2.2.2 起还能在相邻数字字段中
+识别最多五组的空格分组卡号，保留通过同样校验的最长完整卡号。格式范围和边界见
 [PII 用户指南](../../../../docs/user-guide/zh/agent-sec-core/pii-checker.md#支持的银行卡格式)。
 其他检测类型、置信度和脱敏格式保留，变化由共享卡号语料及独立质量用例定义。
 

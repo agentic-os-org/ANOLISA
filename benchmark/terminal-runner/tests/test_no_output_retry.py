@@ -18,9 +18,7 @@ No model service or Docker is involved.
 """
 
 import asyncio
-import importlib.util
 import json
-import logging
 import os
 import sys
 import types
@@ -28,42 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-
-@pytest.fixture
-def runner(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
-    class BaseAgent:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.model_name = None
-            self.logger = logging.getLogger("fixture-agent")
-
-    names = (
-        "harbor",
-        "harbor.agents",
-        "harbor.agents.base",
-        "harbor.environments",
-        "harbor.environments.base",
-        "harbor.models",
-        "harbor.models.agent",
-        "harbor.models.agent.context",
-    )
-    for name in names:
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    sys.modules["harbor.agents.base"].BaseAgent = BaseAgent
-    sys.modules["harbor.environments.base"].BaseEnvironment = object
-    sys.modules["harbor.models.agent.context"].AgentContext = object
-    path = Path(__file__).parents[1] / "external_agent" / "openclaw_external_agent.py"
-    spec = importlib.util.spec_from_file_location("fixture_openclaw", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("OPENCLAW_NO_OUTPUT_TIMEOUT", "1")
-    monkeypatch.setenv("OPENCLAW_TIMEOUT", "6")
-    monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "3")
-    monkeypatch.setenv("OPENCLAW_AGENT_ID", "main")
-    monkeypatch.setenv("OPENCLAW_MAX_STDOUT_BYTES", "102400")
-    return module
 
 
 @pytest.mark.parametrize("stderr", ["", "booting"])
@@ -103,7 +65,10 @@ def _run_loop(
 
     def run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
         if not commands and session_files:
-            sessions = Path.home() / ".openclaw-fixture" / "agents" / "main" / "sessions"
+            profile = cmd[cmd.index("--profile") + 1]
+            sessions = (
+                Path.home() / f".openclaw-{profile}" / "agents" / "main" / "sessions"
+            )
             sessions.mkdir(parents=True)
             for mtime, (name, tokens) in enumerate(session_files.items(), start=1):
                 path = sessions / name
@@ -163,7 +128,36 @@ def test_initial_success_preserves_the_session(runner: Any) -> None:
     )
     assert result["returncode"] == 0
     assert len(commands) == 2
+    assert result["openclaw_profile_dir"] == str(Path.home() / ".openclaw-fixture")
     assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+
+
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_occupied_profile_survives_a_new_trial(
+    runner: Any, tmp_path: Path, kind: str
+) -> None:
+    occupied = tmp_path / ".openclaw-fixture"
+    if kind == "directory":
+        occupied.mkdir()
+    original = occupied / "openclaw.json" if kind == "directory" else occupied
+    original.write_bytes(b'{"keep":true}\n')
+
+    failure = (-9, "", "no stdout for 1s (likely API hang)")
+    result, commands = _run_loop(
+        runner,
+        [failure, _reply("```bash\nprintf done\n```"), _reply("TASK_COMPLETE")],
+        session_files={"fixture-session.jsonl": 6},
+    )
+
+    assert original.read_bytes() == b'{"keep":true}\n'
+    assert result["returncode"] == 0
+    assert len(commands) == 3
+    profile = Path(result["openclaw_profile_dir"])
+    assert profile != occupied and profile.parent == tmp_path
+    assert (profile / "openclaw.json").is_file()
+    for cmd in commands:
+        assert profile.name == ".openclaw-" + cmd[cmd.index("--profile") + 1]
+    assert result["session_tokens"]["total_tokens"] == 6
 
 
 def test_repeated_hangs_stop_after_exactly_one_retry(runner: Any) -> None:
@@ -215,6 +209,27 @@ def test_completed_trial_attributes_tokens_to_its_session(
         assert result["session_tokens"]["total_tokens"] == expected_tokens
 
 
+@pytest.mark.parametrize("session_id", ["fixture-session", None])
+def test_session_tokens_stay_in_the_literal_trial_directory(
+    runner: Any, tmp_path: Path, session_id: str | None
+) -> None:
+    # A glob over run[1] would read the same filename from run1 instead.
+    for home, tokens in (("run1", 91), ("run[1]", 6)):
+        sessions = tmp_path / home / "profile" / "agents" / "main" / "sessions"
+        sessions.mkdir(parents=True)
+        usage = {"input": tokens - 1, "output": 1, "totalTokens": tokens}
+        event = {"type": "message", "message": {"usage": usage}}
+        (sessions / "fixture-session.jsonl").write_text(
+            json.dumps(event) + "\n", encoding="utf-8"
+        )
+
+    profile = tmp_path / "run[1]" / "profile"
+    agent = runner.OpenClawExternalAgent()
+    report = agent._collect_session_tokens(str(profile), "main", session_id)
+    assert report is not None
+    assert report["total_tokens"] == 6
+
+
 def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
     _, response, _ = _reply("trial failed")
     result, commands = _run_loop(
@@ -255,3 +270,44 @@ def test_invalid_payloads_keep_valid_metadata(runner: Any) -> None:
     runner.OpenClawExternalAgent()._populate_context(context, result)
     assert context.metadata["openclaw"]["session_id"] == "abc"
     assert context.metadata["final_message"] == "TASK_COMPLETE"
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["stderr_warning", "stdout_warning_stderr_reply", "same_stream_warning"],
+)
+def test_json_warning_does_not_hide_agent_reply(runner: Any, mode: str) -> None:
+    warning = '{"level":"warn","message":"using cached settings"}'
+    _, stdout_reply, _ = _reply("```bash\nprintf done\n```")
+    if mode == "stderr_warning":
+        first = (0, stdout_reply, warning)
+    elif mode == "stdout_warning_stderr_reply":
+        first = (0, warning, stdout_reply)
+    else:
+        first = (0, f"{warning}\n{stdout_reply}", "")
+
+    result, commands = _run_loop(
+        runner,
+        [first, _reply("TASK_COMPLETE")],
+    )
+
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == 1
+    assert len(commands) == 2
+    assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+
+
+def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> None:
+    failure = (-9, "", "no stdout for 1s (likely API hang)")
+    warning = '{"level":"warn","message":"using cached settings"}'
+    _, stdout_reply, _ = _reply("```bash\nprintf done\n```")
+
+    result, commands = _run_loop(
+        runner,
+        [failure, (0, stdout_reply, warning), _reply("TASK_COMPLETE")],
+    )
+
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == 1
+    assert len(commands) == 3
+    assert commands[2][commands[2].index("--session-id") + 1] == "fixture-session"

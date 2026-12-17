@@ -223,6 +223,7 @@ Profile 内设置 `origin: custom`，并用 `code_sha256` 固定每个目标函�
 
 ## 自定义规则与服务部署
 
+- 如果 `aw config validate` 报告 [daemon 路径错误](../../../developer-guide/zh/aw/configuration.md#配置字段)，请修正提示中的路径或将该字段设为 `auto`。
 - 自定义规则可读取工具事件并返回 JSON 布尔值，见 [Hook 教程](../../../developer-guide/zh/aw/providers/hooks.md)。
 - 常驻应用部署见[策略更新](../../../developer-guide/zh/aw/deployment/policy-updates.md)、[外部进程接入](../../../developer-guide/zh/aw/deployment/process-attach.md)与[退出和并发设置](../../../developer-guide/zh/aw/deployment/lifecycle.md)。
 

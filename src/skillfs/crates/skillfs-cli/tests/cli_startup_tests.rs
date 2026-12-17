@@ -80,6 +80,31 @@ fn empty_source() -> tempfile::TempDir {
 }
 
 #[test]
+fn positional_mount_rejects_a_source_hidden_by_the_mountpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("outer");
+    let source = mount.join("inner");
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&source, dir.path().join("alias")).unwrap();
+    let runtime = dir.path().join("runtime");
+    for (path, mode) in [("outer/inner", "--foreground"), ("alias", "--managed")] {
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["mount", path, "outer", mode])
+            // Keep a regression from mounting over the fixture.
+            .args(["--audit-log", "outer/inner/audit.jsonl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("must not overlap"), "{stderr}");
+        assert!(!runtime.exists());
+        assert!(!is_mounted(&mount));
+    }
+}
+
+#[test]
 fn relative_skill_discover_root_fails_before_mount() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");
@@ -240,6 +265,32 @@ fn security_without_decision_command_fails_startup() {
             || combined.contains("--security requires"),
         "expected startup error message, got: {combined}"
     );
+}
+
+#[test]
+fn decision_command_requires_security_after_config_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("security.toml");
+    std::fs::write(&config, "[decision]\ncommand = \"/bin/true\"\n").unwrap();
+    for args in [
+        ["--decision-command", "/bin/true"],
+        ["--config", config.to_str().unwrap()],
+    ] {
+        // A missing source bounds the test if option validation regresses.
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args(["mount", "missing", "mount"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("--decision-command requires --security"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("refresh controller enabled"), "{stderr}");
+    }
 }
 
 #[test]

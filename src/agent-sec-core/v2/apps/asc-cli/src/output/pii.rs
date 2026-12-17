@@ -93,6 +93,35 @@ fn render_text(result: &PiiOutput, output: &mut impl Write) -> io::Result<()> {
             "Details: representative findings; additional details omitted"
         )?;
     }
+    if result.summary.get("truncated").and_then(Value::as_bool) == Some(true) {
+        writeln!(output, "Truncated: true")?;
+    }
+    if let Some(status) = result
+        .summary
+        .get("coverage")
+        .and_then(|coverage| coverage.get("status"))
+        .and_then(Value::as_str)
+        && status != "complete"
+    {
+        let reasons = result
+            .summary
+            .get("coverage")
+            .and_then(|coverage| coverage.get("reasons"))
+            .and_then(Value::as_array)
+            .map(|reasons| {
+                reasons
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if reasons.is_empty() {
+            writeln!(output, "Coverage: {status}")?;
+        } else {
+            writeln!(output, "Coverage: {status} ({reasons})")?;
+        }
+    }
     if let Some(source) = result.summary.get("source").and_then(Value::as_str) {
         writeln!(output, "Source: {source}")?;
     }
@@ -144,6 +173,8 @@ mod tests {
             let text = String::from_utf8(text).unwrap();
             assert!(text.contains("a***@company.cn"));
             assert!(!text.contains("alice@company.cn"));
+            assert!(!text.contains("Truncated:"));
+            assert!(!text.contains("Coverage:"));
             let mut json_output = Vec::new();
             render_pii_scan(
                 &response,
@@ -157,5 +188,44 @@ mod tests {
                 verdict
             );
         }
+    }
+
+    fn render_text_summary(summary: &Value) -> String {
+        let response = DaemonResponse::success(
+            RequestId::new("pii").unwrap(),
+            json!({
+                "ok": true, "verdict": "warn", "summary": summary,
+                "findings": [], "elapsed_ms": 0,
+            }),
+        );
+        let mut text = Vec::new();
+        render_pii_scan(&response, PiiOutputFormat::Text, &mut text, &mut Vec::new()).unwrap();
+        String::from_utf8(text).unwrap()
+    }
+
+    #[test]
+    fn text_output_surfaces_truncation_and_partial_coverage() {
+        let text = render_text_summary(&json!({
+            "total": 0, "source": "manual", "truncated": true,
+            "coverage": {"status": "partial", "reasons": ["input_truncated"]},
+        }));
+        assert!(text.contains("Truncated: true"));
+        assert!(text.contains("Coverage: partial (input_truncated)"));
+    }
+
+    #[test]
+    fn text_output_marks_non_complete_coverage_without_reasons() {
+        let text = render_text_summary(&json!({
+            "total": 0, "source": "manual",
+            "coverage": {"status": "unavailable", "reasons": []},
+        }));
+        assert!(!text.contains("Truncated:"));
+        assert!(text.contains("Coverage: unavailable\n"));
+        let complete = render_text_summary(&json!({
+            "total": 0, "source": "manual", "truncated": false,
+            "coverage": {"status": "complete", "reasons": []},
+        }));
+        assert!(!complete.contains("Coverage:"));
+        assert!(!complete.contains("Truncated:"));
     }
 }

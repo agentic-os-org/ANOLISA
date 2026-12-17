@@ -172,8 +172,8 @@ macOS 工作区 Shell 契约。Linux VM 执行仍不受支持，Hook 在非 macO
 适配器仅对独立的 `tokenless retrieve <hash>` 命令使用 `PreToolUse`。普通 Shell 命令按原始参数执行。
 `PostToolUse` 将符合条件的完整 Bash 及非 Bash 结果交给公共策略。`mcp_list`、`mcp_get`、`mcp_call`
 仅包含遥测信息的回调保持透传，避免用遥测替换真实内容；完整的 `mcp_call` 响应仍可正常压缩。
-被接受的结果通过 `updatedToolOutput` 替换原文：单流原生 Shell 的 `stdout` 与纯文本槽返回字符串
-（文本槽可使用 TOON，不把 Shell 包装序列化进输出），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
+被接受的结果通过 `updatedToolOutput` 替换原文：符合条件的原生 Shell 信封与纯文本槽返回字符串
+（在文本中保留同级输出流与非零退出码，文本槽可使用 TOON 且不把 Shell 包装序列化进输出；被中断、信号终止、图片、报错标记或多模态 Shell 结果保持透传），非 Shell 的结构化 MCP 对象和数组在最终交付文本同时减少字符数与估算 Token 数时保留类型。
 文件内容受保护，不支持的内容原样返回。统计使用独立 Agent ID `qwenwork`。
 
 工作区 Shell 的结果恰好包含一个普通 MCP 文本块时，内容进入文本槽，支持 JSON 转 TOON。
@@ -536,6 +536,33 @@ SQLite 是否已经结束事务；若无法完成清理，须先重新打开 Plu
 该批次边界不覆盖后续摘要生成或上下文装配失败、其他生命周期调用，以及此前已提交的消息。
 无需迁移数据库结构。
 
+#### selective-claw 召回窗口
+
+`expand_turn` 使用最近一次成功组装的上下文窗口中的轮次编号。每次 `assemble` 同时替换
+内存召回窗口及其指向原始归档轮次的 SQLite 映射。`afterTurn` 继续归档消息和生成摘要，
+但不改变已经发布的窗口。归档消息的角色和内容与发布时一致的完整轮次，可以在缓存淘汰
+或重启后恢复。保存的消息边界排除后来追加到同一个归档轮次的消息。边界或发布时显示的
+内容无法恢复时，缓存丢失后会返回缺失。这包括局部轮次、改写轮次、工具角色写法不同的
+轮次，以及没有保存消息边界的旧映射。窗口之外的编号仍按原有归档编号查找，返回存储的
+角色和内容。
+从旧窗口保留的标签会按最新成功窗口解析：如果该编号已对应另一轮，`expand_turn` 会
+返回新对应轮次的内容，不提示映射已变化，也不会因标签过期而报告缺失。例如，后续
+组装可使标签 `1` 从归档第 3 轮改为第 6 轮。同一会话的调用没有窗口或运行标识来区分
+这些标签，并发运行也受此限制。
+
+每次组装会读取会话已保存的映射。完全相同的映射会直接复用，不开启召回映射写事务，
+因此已发布窗口不会仅为重复发布相同别名而请求写锁。首次发布或映射有变化时仍须写入。
+此前的消息导入和摘要更新也可能写入；这不表示整个组装过程只读，也不协调同一会话的并发运行。
+
+保存新的或有变化的映射是必要步骤：SQLite 写入失败会使 `assemble` 报错，在发布新的召回缓存或上下文
+结果之前停止，并保留上一份完整映射。宿主会收到上下文组装错误；插件不会静默回退或
+自动重试写入。操作人员须先修复归档的写入权限、可用空间或其他已报告的 SQLite 问题，
+再重试该操作。本次调用此前已经导入的消息不会回滚。若保存点清理也失败，插件会记录
+该二次错误，同时继续抛出原始映射写入错误。告警不表示连接已恢复；再次使用前应重新打开
+插件的数据库连接。`afterTurn` 不写入召回映射。
+新增的 `recall_aliases` 表不会改写归档消息，旧版本会忽略该表；回退版本会恢复原来的
+召回行为。
+
 ### Hermes
 
 Plugin 在 Hermes 新会话中生效。重启 Hermes 后可执行返回 JSON 或长文本命令的工具任务验证结果
@@ -629,14 +656,14 @@ Extension 在新的 Qwen Code 会话中加载。重启后执行一次工具调�
 wheel 不会被 `plugin install` 升级。因此安装脚本会通过 `qwenpaw` 命令背后的解释器确认 `anolisa_tokenless`
 可导入且具备插件需要的 SDK 接口，没有 wheel 匹配当前平台（`requirements.txt` 列出 Linux x86_64、Linux aarch64
 以及 macOS arm64 和 x86_64）时安装失败。插件本身也会拒绝在旧版 wheel 上注册并在日志中给出所需的 release，而不是在第一次模型
-调用时报错。插件需要 Tokenless 0.8.0 引入的恢复入口。请在 QwenPaw 的 Python 环境中安装与插件 Release 匹配的
-SDK Wheel；0.7.14 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
+调用时报错。插件需要 Tokenless 0.9.8 提供的恢复入口及 `PostToolRequest.exit_code` 字段。请在 QwenPaw 的 Python 环境中安装与插件 Release 匹配的
+SDK Wheel；0.7.14 或 0.8.0 等旧版 Wheel 不提供这些 API。工作目录与 QwenPaw 本身的解析一致：`QWENPAW_WORKING_DIR`，否则 `COPAW_WORKING_DIR`，否则已存在的
 `~/.copaw`，否则 `~/.qwenpaw`。没有 `qwenpaw` 命令时安装脚本打印提示并以 0 退出，`make setup` 在未安装 QwenPaw
 的主机上可以完整跑完。
 
 正在运行的 QwenPaw 会热加载插件；否则启动 QwenPaw 即可。Schema 压缩和 `tokenless_retrieve` 工具从下一次
 模型调用开始生效；命令重写发生在 QwenPaw 的审批步骤之后，因此已批准的 `execute_shell_command` 会执行改写后的
-命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
+命令。工具分类与其他 Tokenless 宿主适配器一致：`execute_shell_command` 为命令输出（启用 PreTool RTK 改写；非零退出失败时会解析 QwenPaw 失败头并将 `exit_code` 透传进入 Core 的错误分支），显式的文件读取、媒体查看与上下文回溯内置工具（`read_file`、`migration_compat_read_file`、`recall_context`、`recall_history`、`recall_history_python`、`view_image`、`view_video`、`view_audio`）作为文件内容原样透传，`tokenless_retrieve` 跳过 PostTool 压缩，其余所有工具（其他内置工具、MCP 工具、Skill、自定义插件工具以及后续 QwenPaw 版本新增的工具）默认按 API 响应压缩且不启用 PreTool RTK 改写（纯文本与源码在 Core 中仍原样透传）。QwenPaw 自己的工具结果裁剪在 Tokenless 之后运行，且保留结果头部（最近两条工具结果 50000 字节，更早的 3000
 字节，溢出部分写入 `tool_results/`），因此压缩结果末尾的恢复指令只在结果未超出该预算时可见；被省略的内容仍可用
 `tokenless retrieve` 从 Stash 取回。统计记录默认按 QwenPaw 工作区写入 `<workspace>/.tokenless`。可在 QwenPaw 环境中设置绝对路径 `TOKENLESS_DATA_DIR` 覆盖此位置；相对路径会被拒绝。运行 `tokenless stats list --data-dir` 时指向实际使用的目录。
 

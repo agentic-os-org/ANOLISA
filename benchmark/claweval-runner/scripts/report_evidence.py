@@ -40,7 +40,7 @@ def index_report_tasks(tasks_dir: str, task_ids: set[str]) -> dict:
         try:
             with path.open(encoding="utf-8") as stream:
                 data = yaml.safe_load(stream)
-        except yaml.YAMLError:
+        except (yaml.YAMLError, UnicodeDecodeError):
             if path.parent.name in task_ids:
                 raise
             continue
@@ -82,3 +82,14 @@ def load_grading_result(
             if event.get("type") == "trace_end":
                 trace_end = event
     return grading, trace_end
+
+
+def grading_error(grading: dict | None, task_id: str) -> str | None:
+    """Older grades omit task_id, but a declared ID must match the trace."""
+    if not grading:
+        return "No grading_result found in trace"
+    if grading.get("task_id", task_id) != task_id:
+        return (
+            f"grading_result task_id {grading['task_id']!r} does not match {task_id!r}"
+        )
+    return None

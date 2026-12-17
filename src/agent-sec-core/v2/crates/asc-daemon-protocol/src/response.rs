@@ -217,6 +217,8 @@ pub mod error_code {
     pub const CONFLICT: &str = "conflict";
     /// A bounded server resource is exhausted.
     pub const RESOURCE_EXHAUSTED: &str = "resource_exhausted";
+    /// A terminal authorization receipt could not be confirmed by storage.
+    pub const RECEIPT_STORAGE_FAILED: &str = "receipt_storage_failed";
     /// Service-owned deadline expired.
     pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
     /// Service is temporarily unavailable.

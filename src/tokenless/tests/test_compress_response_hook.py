@@ -16,8 +16,10 @@ Uses subprocess to invoke the hook with a mock tokenless binary,
 avoiding Python version issues with the hook_utils module.
 """
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -501,6 +503,39 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                     hook_utils.resolve_binary("tokenless", legacy_tokenless), user_tokenless
                 )
             hook_utils._resolved_cache.clear()
+
+
+class TestSkillFrontmatter(unittest.TestCase):
+    def test_optional_utf8_bom(self) -> None:
+        detect = TestBinaryFallbackPaths._hook_utils().is_skill_file
+        for bom in ("", "\ufeff"):
+            for field in ("name", "description"):
+                with self.subTest(bom=bom, field=field):
+                    self.assertTrue(detect(f"{bom}---\r\n{field}: demo\r\n---\r\nBody"))
+            with self.subTest(bom=bom, case="plain text"):
+                self.assertFalse(detect(f"{bom}plain text\nname: demo"))
+            with self.subTest(bom=bom, case="unrelated metadata"):
+                self.assertFalse(detect(f"{bom}---\ntitle: demo\n---"))
+        self.assertFalse(detect("\ufeff\ufeff---\nname: demo\n---\nBody"))
+
+    def test_codex_passes_through_skill_with_bom(self) -> None:
+        adapters = os.path.join(os.path.dirname(__file__), "..", "adapters", "tokenless")
+        hooks = os.path.join(adapters, "common", "hooks")
+        with mock.patch.object(sys, "path", [adapters, hooks, *sys.path]):
+            import hook_dispatch
+
+            adapter = hook_dispatch.load_adapter("codex")
+
+        skill = "\ufeff---\nname: demo\n---\nBody"
+        for response in (skill, {"llmContent": skill}):
+            with self.subTest(response=response):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout), self.assertRaises(
+                    SystemExit
+                ) as skipped:
+                    adapter.response({"tool_name": "Read", "tool_response": response})
+                self.assertEqual(skipped.exception.code, 0)
+                self.assertEqual(json.loads(stdout.getvalue()), {})
 
 
 @unittest.skipIf(_needs_py39, "hook_utils requires Python 3.9+")
@@ -1804,10 +1839,11 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
         self.assertEqual(updated, {**envelope, "stdout": stdout[:40]})
         self.assertEqual(_spawn_log_lines(self.mock_bin), ["compress"])
 
-    def test_qwenwork_rewrapped_envelope_preserves_metadata(self):
+    def test_qwenwork_shell_envelope_allows_metadata_and_blocks_signal(self):
         log = "npm verbose progress line\n" * 150
-        # Non-empty stderr now compresses faithfully with explicit [stderr] preservation,
-        # while envelopes carrying unmodeled metadata fields stay non-replaceable.
+        # Non-empty stderr compresses faithfully with explicit [stderr] preservation,
+        # and extra host metadata/telemetry keys (including qwencode's signal: null)
+        # do not disable replacement.
         with_stderr = _run_hook(
             {
                 "tool_name": "Bash",
@@ -1830,21 +1866,49 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             self.assertNotIn("cwd", captured_req)
             self.assertNotIn("original_command", captured_req)
 
-        extra_meta = {**self._bash_envelope(log, "warning"), "metadata": {"keep": True}}
-        result = _run_hook(
+        qwencode_meta = {
+            **self._bash_envelope(log, "warning"),
+            "kind": "completed",
+            "signal": None,
+            "telemetryExecutionId": "exec-12995",
+            "noOutputExpected": False,
+            "metadata": {"keep": True},
+        }
+        with_meta = _run_hook(
             {
                 "tool_name": "Bash",
-                "tool_response": extra_meta,
+                "tool_response": qwencode_meta,
                 "session_id": "s",
-                "tool_use_id": "t",
+                "tool_use_id": "t-meta",
             },
             agent_id="qwenwork",
             mock_tokenless_path=self.mock_bin,
             isolated_home=self.isolated_home,
         )
-        self.assertEqual(result, {})
+        self.assertEqual(
+            with_meta["hookSpecificOutput"]["updatedToolOutput"],
+            f"{log[:40]}\n[stderr]\nwarning",
+        )
         with open(os.path.join(self.tmpdir, "request.json")) as captured:
-            self.assertFalse(json.load(captured)["capabilities"]["replace_output"])
+            self.assertTrue(json.load(captured)["capabilities"]["replace_output"])
+
+        for bad_signal in ("SIGTERM", 9, "", 0):
+            with self.subTest(signal=bad_signal):
+                signaled = {**self._bash_envelope(log, ""), "signal": bad_signal}
+                result = _run_hook(
+                    {
+                        "tool_name": "Bash",
+                        "tool_response": signaled,
+                        "session_id": "s",
+                        "tool_use_id": "t-signal",
+                    },
+                    agent_id="qwenwork",
+                    mock_tokenless_path=self.mock_bin,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertEqual(result, {})
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    self.assertFalse(json.load(captured)["capabilities"]["replace_output"])
 
         clean = _run_hook(
             {
@@ -1967,6 +2031,21 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                     {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": 1},
                     "[exit code: 1]",
                 ),
+                (
+                    {
+                        "kind": "completed",
+                        "stdout": long_out,
+                        "stderr": "",
+                        "exitCode": 0,
+                        "signal": None,
+                        "interrupted": None,
+                        "isImage": None,
+                        "isError": None,
+                        "telemetryExecutionId": "exec-1",
+                        "noOutputExpected": False,
+                    },
+                    "changed",
+                ),
             ):
                 with self.subTest(faithful_envelope=envelope):
                     result = _run_hook(
@@ -1982,9 +2061,25 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
             for bad_envelope in (
                 {"kind": "completed", "stdout": long_out, "stderr": "", "exitCode": False},
                 {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": True},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "interrupted": 0},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": "SIGTERM"},
+                {"kind": "completed", "stdout": long_out, "stderr": "", "signal": 9},
+                {"kind": "aborted", "stdout": long_out, "stderr": "", "exitCode": 0},
+                {"kind": "timeout", "stdout": long_out, "stderr": "", "exitCode": 0},
                 {"stdout": long_out, "stderr": "", "isImage": True},
+                {"stdout": long_out, "stderr": "", "isImage": 0},
+                {"stdout": long_out, "stderr": "", "error": "execution failed"},
+                {"stdout": long_out, "stderr": "", "isError": True},
+                {"stdout": long_out, "stderr": "", "isError": "false"},
                 {"stdout": None, "stderr": "", "exitCode": 0},
-                {"stdout": long_out, "stderr": "", "exitCode": 0, "extra": "metadata"},
+                {
+                    "stdout": long_out,
+                    "stderr": "",
+                    "exitCode": 0,
+                    "content": [
+                        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+                    ],
+                },
                 {"content": [{"type": "text", "text": long_out}]},
             ):
                 with self.subTest(envelope=list(bad_envelope.keys())):

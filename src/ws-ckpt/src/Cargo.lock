@@ -1391,11 +1391,12 @@ dependencies = [
 
 [[package]]
 name = "ws-ckpt-cli"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "serde",
  "serde_json",
  "tokio",
  "toml",
@@ -1405,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "ws-ckpt-common"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1421,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "ws-ckpt-daemon"
-version = "0.7.6"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "async-trait",

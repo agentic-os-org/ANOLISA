@@ -378,12 +378,16 @@ procfs 和容纳完整新内容的空闲空间。暂存在 `.anolisa/` 下的临
 | `mem_export` | — | `category`、`source` | 导出记忆仓为 AMA JSON 字符串（不写文件） |
 | `mem_import` | `json_data` | `strategy`（skip-existing/overwrite，默认 skip-existing）、`dry_run`（默认 false） | 从 AMA JSON 字符串导入记忆 |
 | `memory_task_save` | `title` | `status`、`progress`、`next_steps`、`blockers`、`files_modified`、`decisions`、`context`、`id` | 保存/更新任务，返回 task id（传 `id` 更新已有任务） |
-| `memory_task_list` | — | `status`（in-progress/blocked/done/cancelled） | 任务摘要 JSON 数组 |
+| `memory_task_list` | — | `status`（in-progress/blocked/done/cancelled） | 任务摘要 JSON 数组，按实际更新时间从新到旧排列，缺失或无效的时间排在最后 |
 | `memory_task_resume` | `id` | — | 恢复任务上下文（格式化为新会话续作用） |
 | `memory_task_close` | `id` | `reason` | 关闭任务（标记 done） |
 | `memory_summary` | — | `recent_limit`（默认 10） | 记忆仓统计概览 JSON |
 | `memory_session_context` | — | `limit` | 会话启动上下文注入 |
 | `mem_dream` | — | — | 用户画像合成 JSON |
+
+在外部编辑器中修改 `tasks/<id>.md` 时，请让文件头两端的 `---` 各占一行。
+任务工具和 `mem_export` 都能识别使用 LF 或 CRLF 换行的任务文件头，
+文件开头可以带 UTF-8 BOM。读取任务时，正文保留原有换行符。
 
 使用 `memory_consent` 的 `{"action":"deny","scope":"capture"}`（或 scope `all`）
 可停止 OpenClaw 自动记录。钩子调用 `memory_capture`，每次都读取持久化授权设置，
@@ -441,6 +445,8 @@ allow/deny 修复。所有在运行时读取授权的校验（采集与整合一
 记忆仓根目录缺失时，导出返回错误，不会返回空归档。扫描和读取失败会包含相关的仓内相对路径，并尽力记录审计；记忆仓不可用时，审计记录也可能无法持久化。
 
 如果无法遍历目录，或无法将 Markdown 文件读取为 UTF-8 文本，`mem_export` 会返回包含相关路径的错误，不会将不完整的 AMA 归档作为成功结果返回。请检查文件权限或编码后重试。按类别或来源筛选时仍需读取元数据，因此读取失败也可能阻止筛选导出。元数据目录和非 Markdown 文件仍不参与导出。
+
+`category` 筛选条件匹配文件头中的 `category` 字段或 `facts/<category>/...` 下的类别目录。例如，存放在 `notes/lesson/` 下的笔记只有在文件头中标明 `category: lesson` 才会匹配 `lesson`。
 
 Rust API 调用者使用 `ExportFilter.include_tasks = false` 时，会在遍历或读取前排除 `tasks/` 子树，因此不可读的任务目录或文件不会阻止所请求的导出。MCP `mem_export` 工具包含任务，并继续报告这些任务的读取或遍历错误。
 
@@ -554,7 +560,7 @@ BM25 + 稠密向量混合检索，通过 RRF（Reciprocal Rank Fusion, k=60）�
 
 | Provider | 配置方式 | 说明 |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | 调用 OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | 本地 Ollama 实例 |
 
 `memory_search` 支持 `mode` 参数：`bm25`（默认）/ `vector`（余弦相似度）/ `hybrid`（RRF 融合）。未配置 embedding 时 `vector`/`hybrid` 自动降级为 BM25，不报错。

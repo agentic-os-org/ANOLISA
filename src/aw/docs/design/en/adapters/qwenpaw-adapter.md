@@ -125,7 +125,14 @@ because the input is too large, AW stops dispatch before execution. Transport fa
 failure action, including withholding; local stream selection does not waive it.
 Supported text replacements retain the response envelope, state and structured fields.
 
-In managed execution, native application Hook, ownership and cleanup exceptions fence the Agent.
+The Coordinator awaits the native `before` callback before dispatch. A
+`PermissionError` without an OS error number signals a refusal. The tracked
+task returns a private marker so the later join completes normally. The
+adapter raises a fixed refusal to the Coordinator outside the task. This
+keeps exception details out of native logs and sends the error through the
+same result checks as other dispatch refusals.
+
+In managed execution, other native Hook, ownership and cleanup exceptions fence the Agent.
 This deliberately strengthens QwenPaw's log-and-continue behavior: an uncertain
 credential finalizer or original Hook cannot become a successful result through
 an exception-swallowing boundary. Other native Hooks retain their order and normal

@@ -14,10 +14,12 @@
 
 import json
 import multiprocessing
+import os
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from swebench.harness.utils import get_predictions_from_file
 from typer.testing import CliRunner
 
@@ -44,9 +46,8 @@ def evaluate(root: Path, label: str, run_id: str, before_read: Callable[[], None
             before_read()
         rows = get_predictions_from_file(predictions_path, dataset_name, split)
         assert instance_ids == ["example-1"]
-        (root / f"{label}-read.json").write_text(
-            json.dumps({"path": predictions_path, "rows": rows}), encoding="utf-8"
-        )
+        observed = json.dumps({"path": predictions_path, "rows": rows})
+        (root / f"{label}-read.json").write_text(observed, encoding="utf-8")
 
     with patch("swebench.run_evaluation", read_at_harness_boundary):
         result = CliRunner().invoke(
@@ -85,3 +86,54 @@ def test_rerunning_one_evaluation_id_retains_each_normalized_input(tmp_path: Pat
         observed = json.loads((tmp_path / f"{label}-read.json").read_text(encoding="utf-8"))
         assert observed["rows"] == [prediction(label)]
         assert json.loads(Path(observed["path"]).read_text(encoding="utf-8")) == {"example-1": prediction(label)}
+
+
+@pytest.mark.parametrize("damage", ["different-patch", "truncated", "directory"])
+def test_evaluate_rejects_a_damaged_snapshot_before_publishing(tmp_path: Path, damage: str) -> None:
+    evaluate(tmp_path, "first", "initial")
+    seen = json.loads((tmp_path / "first-read.json").read_text(encoding="utf-8"))
+    snapshot = Path(seen["path"])
+    original = snapshot.read_bytes()
+    if damage == "directory":
+        snapshot.unlink()
+        snapshot.mkdir()
+    else:
+        damaged = original.replace(b"+first", b"+other") if damage == "different-patch" else original[:10]
+        assert damaged != original
+        snapshot.write_bytes(damaged)
+
+    # A rejected rerun must leave the last successful publication intact.
+    evaluate(tmp_path, "second", "another-run")
+    latest = tmp_path / "reports/evaluate/predictions.normalized.json"
+    previous = latest.read_bytes()
+    source = tmp_path / "first.json"
+    requested = source.read_bytes()
+    with patch("swebench.run_evaluation") as backend:
+        result = CliRunner().invoke(
+            app, ["evaluate", "-p", str(source), "-o", str(tmp_path / "reports"), "--run-id", "rerun"]
+        )
+    backend.assert_not_called()
+    assert result.exit_code == 1
+    assert "prediction snapshot" in " ".join(result.output.split())
+    assert "--output" in result.output.replace("\n", "")
+    assert "Traceback" not in result.output
+    assert source.read_bytes() == requested
+    assert latest.read_bytes() == previous
+    if damage == "directory":
+        assert snapshot.is_dir()
+    else:
+        assert snapshot.read_bytes() == damaged
+
+
+def test_identical_rerun_reuses_the_snapshot_and_refreshes_latest(tmp_path: Path) -> None:
+    evaluate(tmp_path, "first", "initial")
+    seen = json.loads((tmp_path / "first-read.json").read_text(encoding="utf-8"))
+    snapshot = Path(seen["path"])
+    os.utime(snapshot, (1000000000, 1000000000))
+    before = snapshot.stat()
+    evaluate(tmp_path, "second", "another-run")
+    evaluate(tmp_path, "first", "rerun")
+    rerun = json.loads((tmp_path / "first-read.json").read_text(encoding="utf-8"))
+    assert rerun == seen
+    assert snapshot.stat().st_mtime_ns == before.st_mtime_ns
+    assert (tmp_path / "reports/evaluate/predictions.normalized.json").read_bytes() == snapshot.read_bytes()

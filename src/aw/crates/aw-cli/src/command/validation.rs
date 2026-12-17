@@ -44,10 +44,13 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
     if candidate_value["apiVersion"] == "aw/v1alpha2"
         && options.binding.is_none()
         && options.against.is_none()
-        && !crate::configuration::default_binding(candidate_path).exists()
+        && crate::configuration::default_binding(candidate_path)
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
         let policy = aw_config::ShortPolicy::parse(&candidate_bytes).map_err(configuration)?;
         return Ok(Outcome::ConfigurationChecked {
+            schema_only: true,
             policy_update_scope: false,
             candidate_config_revision: None,
             config_revision: policy.source_sha256(),
@@ -86,6 +89,7 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
         None
     };
     Ok(Outcome::ConfigurationChecked {
+        schema_only: false,
         policy_update_scope: options.against.is_some(),
         candidate_config_revision: options.against.as_ref().map(|_| revision.clone()),
         config_revision: revision,

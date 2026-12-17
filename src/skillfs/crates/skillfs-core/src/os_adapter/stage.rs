@@ -47,8 +47,8 @@ impl OsAdapterStage {
     ///
     /// Returns [`OsAdapterError`] when the file is missing/unreadable, the YAML
     /// is malformed, a rule has an invalid `direction`/`auto_apply`/`match`
-    /// value or empty pattern, the resolved target has duplicate/ambiguous
-    /// source patterns, or `target_os = auto` cannot map `/etc/os-release` to a
+    /// value or empty pattern, either target has duplicate or ambiguous
+    /// active mappings, or `target_os = auto` cannot map `/etc/os-release` to a
     /// supported target.
     pub fn load(rules_path: &Path, selector: TargetSelector) -> Result<Self, OsAdapterError> {
         let bytes = std::fs::read(rules_path).map_err(|source| OsAdapterError::ReadRules {

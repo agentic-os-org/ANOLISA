@@ -285,10 +285,10 @@ impl SkillFs {
         };
 
         if let Some(key) = self.package_path(&path) {
-            if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-                return reply.error(libc::EROFS);
-            }
             let text = match self.package_node(key) {
+                Ok(_) if flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY => {
+                    return reply.error(libc::EROFS);
+                }
                 Ok(PackageNode::Resource(resource)) => {
                     return match resource.open() {
                         Ok(file) => {

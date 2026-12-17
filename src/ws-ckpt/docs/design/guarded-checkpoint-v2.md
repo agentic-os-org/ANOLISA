@@ -39,10 +39,9 @@ every ordinary content write inside that subvolume.
 
 The registered path is replaceable by the workspace owner, so it is only the
 daemon's saved user-facing representation. V2 performs a point-in-time symlink
-mapping check before identity resolution and creation. Empty-workspace checks
-and snapshot creation always use the internal `data_root/ws_id`, never the
-replaceable registered path. The generation check and backend creation operate
-on that internal live subvolume while holding the same daemon locks.
+mapping check before identity resolution and creation. The daemon holds the
+same locks while checking the generation and creating the snapshot. Both
+operations use the internal live subvolume at `data_root/ws_id`.
 
 ## Guarded creation and evidence
 
@@ -50,8 +49,14 @@ Before the backend runs, guarded creation validates syntax, registration,
 generation, ID conflicts, peer credentials, quiescence, and metadata. After a
 successful snapshot, the daemon clones the snapshot metadata and evidence into
 the next `SnapshotIndex`, strictly persists file contents, rename, and parent
-directory, and only then publishes the state in memory. An empty workspace's
-`Skipped` evidence follows the same save-before-publish order.
+directory, and only then publishes the state in memory.
+
+Guarded creation takes a snapshot even when the workspace is empty. A managed
+task can then roll back to the empty directory after writing its first files.
+Ordinary `checkpoint` skips an empty workspace. Older daemons may also return
+`Skipped` for a guarded request. Callers that require a recovery point must
+check for `Created` in `evidence.outcome`. A `Skipped` receipt records that
+the operation created no snapshot.
 
 Evidence records the `caller_uid` obtained from the listener's `SO_PEERCRED`.
 This is receipt attribution, not a daemon UID allowlist; the socket retains its
@@ -66,7 +71,7 @@ A governed client with an incomplete write or response must reconcile through
 
 ## Retention and durability
 
-Each workspace retains at most 256 guarded evidence records. At capacity, the
+Each workspace retains up to 1000 guarded checkpoint receipts. At capacity, the
 daemon may evict `Skipped` records or `Created` records whose index metadata is
 explicitly `missing`. A later query for an evicted record returns Unknown and
 its ID may be reused. A successful cleanup or deletion removes evidence only
@@ -74,14 +79,14 @@ after the backend confirms deletion of the corresponding snapshot. Records
 temporarily detached from the index but not confirmed deleted by the backend
 cannot be evicted.
 
-If all 256 records describe `Created` snapshots that may still exist, a new
+If all 1000 records describe `Created` snapshots that may still exist, a new
 request is rejected with `EvidenceCapacityReached` before the backend runs.
 This bound prevents the world-writable socket from growing the root-owned index
 without limit; visible snapshots remain governed by the existing cleanup and
 pin policies.
 
-Guarded rollback receipts are kept separately under the same 256-record
-bound. A receipt lets a retried operation ID return its recorded outcome.
+Each workspace has a separate limit of 256 guarded rollback receipts.
+A receipt lets a retried operation ID return its recorded outcome.
 When a new guarded rollback is admitted at capacity, after its generation
 check passes, the daemon evicts `Succeeded` receipts whose
 `resulting_generation` is no longer the live workspace generation, smallest
@@ -103,12 +108,16 @@ rollback, so it can never roll back twice; this rejection does not reveal the
 original outcome either. Eviction deletes the receipt from the index, and
 running an older daemon does not restore it.
 
-`GuardedCheckpointV2Rejected` means the backend did not run and therefore the
-checkpoint had no side effect. An error after backend execution begins uses the
-legacy `Response::Error`; the caller must treat it as uncertain and query
-evidence. Created is conclusive only when exact evidence exists and the Created
-snapshot metadata exists with `missing == false`. Every other result is
-Unknown.
+`GuardedCheckpointV2Rejected` means the backend did not run and the checkpoint
+had no side effect. If the daemon returns the legacy `Response::Error` after
+the backend starts, the caller must query the original operation's receipt
+before drawing any conclusion about the outcome.
+
+- A matching `Skipped` receipt confirms that the operation created no snapshot.
+- A matching `Created` receipt confirms creation only if the corresponding
+  snapshot metadata exists and `missing == false`.
+- If the query cannot confirm either outcome, treat the result as `Unknown`.
+  This includes a response with `evidence: null`.
 
 C0 has no prepared journal or permanent receipt ledger, so a process crash
 between backend success and evidence persistence may leave a permanent Unknown.
@@ -180,6 +189,26 @@ private and is also logged by the daemon.
 `InsufficientSpace` is appended at bincode discriminant 12 for checkpoint
 rejections and 17 for rollback rejections in both ws-ckpt and cosh. Older cosh
 clients cannot decode it and fail closed with a non-recoverable protocol error.
+
+## Guarded checkpoint CLI JSON contract
+
+`checkpoint --guarded --json` emits `schema` = `ws-ckpt.checkpoint.v1`.
+With `--check -w <registered_path>`, a successful response includes
+`status` = `compatible`, `registered_path`, `ws_id` and `generation`.
+For each new submission, check the generation before validating the saved
+registration against the current registration link.
+
+For creation and `--result`, pass `-w <ws_id>` and the same operation on stdin
+(up to 4096 bytes). The JSON object contains the returned `ws_id` and
+`generation`, a unique `checkpoint_id`, and a caller-defined `operation_digest`.
+Both generation and digest are arrays of 32 bytes. Optional fields are a
+`message` string and a `metadata` JSON value. Bind the digest to the operation
+including its content and preserve it for lookup.
+
+Creation returns `succeeded` with matching `evidence`. A rejection before any
+effect returns `known_no_effect`. For `unknown` or a lost reply use `--result`,
+which returns `result` with the matching evidence or `null` if unconfirmed.
+A failed check or lookup returns `error`. Failures exit nonzero.
 
 ## Guarded rollback CLI JSON contract
 

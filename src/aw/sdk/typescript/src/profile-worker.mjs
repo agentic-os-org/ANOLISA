@@ -1,9 +1,11 @@
 /** The synchronous JS surface blocks the application thread while AW RPC runs here. */
 import { once } from "node:events";
+import { admittedTaskId } from "./execution-context.mjs";
 import { MessageChannel, parentPort, workerData } from "node:worker_threads";
 import {
   openProfileConnection,
   packProfileError,
+  profileStatus,
   unpackProfileError,
 } from "./profile-connection.mjs";
 
@@ -31,12 +33,12 @@ async function checkInstalled() {
 const opening = openProfileConnection(options, startup.signal, checkInstalled);
 opening.catch(() => {});
 const requests = new Map();
-const status = (session) => session && {
-  sessionId: session.sessionId,
-  routes: session.task?.routes,
-  fallback: session.fallback,
-};
 parentPort.on("message", async ({ operation, args, port, wait }) => {
+  let active;
+  function respond(reply) {
+    if (active && !admittedTaskId(active.task)) reply.fallback = active.fallback;
+    port.postMessage(reply);
+  }
   const cancel = new AbortController();
   port.on("message", () => cancel.abort());
   try {
@@ -50,24 +52,24 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
     } else {
       const { session, acquire } = await opening;
       if (operation === "prepare") {
-        value = status(session);
+        value = profileStatus(session);
       } else if (operation === "acquire") {
         const active = await acquire(cancel.signal);
         requests.set(args[0], active);
-        value = status(active);
+        value = profileStatus(active);
       } else if (operation === "release") {
         const active = requests.get(args[0]);
         requests.delete(args[0]);
         await active?.close();
       } else {
-        const active = session ?? requests.get(args.shift());
+        active = session ?? requests.get(args.shift());
         const options = { ...args.at(-1), signal: cancel.signal };
         value = await active[operation](...args.slice(0, -1), options);
       }
     }
-    port.postMessage({ value });
+    respond({ value });
   } catch (error) {
-    port.postMessage({ error: packProfileError(error) });
+    respond({ error: packProfileError(error) });
   } finally {
     if (wait) notify();
     port.close();

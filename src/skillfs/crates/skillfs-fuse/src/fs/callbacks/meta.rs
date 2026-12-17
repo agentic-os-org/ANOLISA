@@ -27,7 +27,7 @@ impl SkillFs {
         };
         debug!(parent, ?name, "lookup");
         if (self.package_only && path_str == "/.skillfs-inbox")
-            || self.projected_inbox_path(&path_str)
+            || self.projected_inbox_name(&path_str).is_some()
         {
             return reply.error(libc::ENOENT);
         }
@@ -173,8 +173,11 @@ impl SkillFs {
                 skill_name,
                 relative_path,
             } => {
-                // A package-only mount has no legacy backing for virtual discovery.
-                if self.package_only {
+                // Hermes exposes only the generated SKILL.md under virtual discovery.
+                if self.package_only
+                    || (self.skill_layout == crate::SkillLayout::Hermes
+                        && is_skill_discover_path(&skill_name))
+                {
                     return reply.error(libc::ENOENT);
                 }
                 // S3: lifecycle namespaces are hidden — every descendant

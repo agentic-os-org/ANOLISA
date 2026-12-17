@@ -150,6 +150,55 @@ class ConfigEnvTestCase(unittest.TestCase):
         env = installer.openclaw_env(args)
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
 
+    def test_relative_config_survives_a_different_gateway_directory(self):
+        launch = self.tmpdir / "install dir"
+        launch.mkdir()
+        service = self.tmpdir / "home"
+        service.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(launch)
+        args = make_args("--config", "settings.json")
+        installer.apply_config(
+            {"gateway": {"port": 19200}}, installer.resolved_config_path(args)
+        )
+        env = installer.openclaw_env(args)
+
+        os.chdir(service)
+        Path("settings.json").write_text('{"gateway":{"port":18200}}', encoding="utf-8")
+        selected = Path(env[CONFIG_ENV_VAR])
+        gateway = json.loads(selected.read_text(encoding="utf-8"))["gateway"]
+        self.assertEqual(gateway["port"], 19200)
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink traversal")
+    def test_relative_config_follows_symlink_before_parent_traversal(self):
+        child = self.tmpdir / "real" / "child"
+        child.mkdir(parents=True)
+        (self.tmpdir / "alias").symlink_to(child, target_is_directory=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.tmpdir)
+
+        args = make_args("--config", "alias/../settings.json")
+        selected = installer.resolved_config_path(args)
+        selected.write_text("{}", encoding="utf-8")
+        Path("settings.json").write_text("{}", encoding="utf-8")
+        # OpenClaw normalizes the override before opening it.
+        normalized = Path(os.path.abspath(installer.openclaw_env(args)[CONFIG_ENV_VAR]))
+        self.assertTrue(normalized.samefile(selected))
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink traversal")
+    def test_config_preserves_a_directory_link_after_parent_traversal(self):
+        launch = self.tmpdir / "launch"
+        launch.mkdir()
+        (self.tmpdir / "real").mkdir()
+        (self.tmpdir / "alias").symlink_to("real", target_is_directory=True)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(launch)
+        args = make_args("--config", "../alias/settings.json")
+        self.assertEqual(
+            installer.openclaw_env(args)[CONFIG_ENV_VAR],
+            str(Path.cwd().parent / "alias" / "settings.json"),
+        )
+
     def test_env_expands_a_home_relative_config_path(self):
         home = self.tmpdir / "home"
         home.mkdir()
@@ -360,6 +409,38 @@ class ConfigEnvTestCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         env = recorder.env_of("openclaw", "agent", "--message")
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
+
+    def test_agent_check_uses_the_installed_port(self):
+        args = make_args("--config", str(self.selected), "--gateway-port", "19137")
+        recorder = ChildCallRecorder()
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            installer, "run_command", recorder
+        ):
+            installer.run_gateway_write_smoke(args, timeout=5)
+        env = recorder.env_of("openclaw", "agent", "--message")
+        self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), "19137")
+
+    def test_local_checks_ignore_inherited_endpoints_without_changing_the_parent(self):
+        args = make_args("--config", str(self.selected), gateway_ready_timeout=0)
+        stale = {
+            "OPENCLAW_GATEWAY_PORT": "19138",
+            "OPENCLAW_GATEWAY_URL": "ws://127.0.0.1:19139",
+        }
+        recorder = ChildCallRecorder()
+        with patch.dict(os.environ, stale), patch.object(
+            installer, "run_command", recorder
+        ), patch.object(installer, "print_gateway_logs", lambda *_: None):
+            installer.wait_gateway_ready(args)
+            installer.run_gateway_write_smoke(args, timeout=5)
+            for key, value in stale.items():
+                self.assertEqual(os.environ[key], value)
+
+        for command in ("gateway status --deep", "agent --message"):
+            with self.subTest(command=command):
+                env = recorder.env_of(command)
+                self.assertIsNone(env.get("OPENCLAW_GATEWAY_URL"))
+                self.assertEqual(env.get("OPENCLAW_GATEWAY_PORT"), str(args.gateway_port))
+                self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
 
     def test_deep_gateway_status_receives_the_selected_config(self):
         args = make_args("--config", str(self.selected), gateway_ready_timeout=0)

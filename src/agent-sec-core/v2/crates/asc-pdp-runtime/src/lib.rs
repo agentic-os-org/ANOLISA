@@ -13,6 +13,7 @@ use asc_daemon_protocol::authorization::{Decision, OsAuthorizationRequest};
 use asc_policy_cedar::selection::{Selection, ValidatedStatement};
 use asc_policy_types::Validate;
 use asc_policy_types::cedar::AuthorizationPolicySet;
+use asc_policy_types::denial::Denial;
 use cedar_policy::Schema;
 
 use crate::cedar::CompiledPolicySet;
@@ -79,6 +80,19 @@ impl PdpRuntime {
         request: &OsAuthorizationRequest,
         now: u64,
     ) -> Result<Decision, PdpError> {
+        self.evaluate_detailed(request, now)
+            .map(|(decision, _)| decision)
+    }
+
+    /// Keeps denial provenance alongside the wire decision for the daemon's receipt.
+    ///
+    /// # Errors
+    /// Rejects malformed requests and invalid decision deadlines.
+    pub fn evaluate_detailed(
+        &self,
+        request: &OsAuthorizationRequest,
+        now: u64,
+    ) -> Result<(Decision, Option<Denial>), PdpError> {
         request.validate()?;
         self.evaluate_request(request, now)
     }
@@ -119,7 +133,7 @@ pub enum PdpError {
     /// Cedar request construction or evaluation failed closed.
     #[error("Cedar evaluation failed: {0}")]
     Evaluation(String),
-    /// A required grant was absent or explicitly forbidden.
-    #[error("authorization denied: {0}")]
-    Denied(String),
+    /// A classified refusal and its display-safe explanation.
+    #[error("authorization denied: {1}")]
+    Denied(Denial, String),
 }

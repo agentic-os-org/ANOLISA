@@ -1,6 +1,7 @@
 """Pinned real dsh headless CLI, Providers and Tokenless with deterministic model/scanner/RTK."""
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -50,7 +51,10 @@ SECRET = "sk-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOP"
 
 
 def rows(path: Path) -> list:
-    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    if not path.exists():
+        return []
+    with path.open("rb") as stream:
+        return [json.loads(line) for line in stream]
 
 
 def provider_audit(state: Path) -> Iterator[dict]:
@@ -139,6 +143,19 @@ def call(argv: list[str], cwd: Path, env: dict, *, cancel: bool = False) -> tupl
     return child.returncode, stdout, stderr
 
 
+@functools.cache
+def scanner_binary() -> bytes:
+    """Compile once per suite. A masked result can require over 70 CLI calls."""
+    with tempfile.TemporaryDirectory(prefix="awdsh-scanner-") as directory:
+        binary = Path(directory) / "scanner"
+        subprocess.run(
+            ["cc", "-Wall", "-Werror", f"-DSECRET={json.dumps(SECRET)}",
+             str(Path(__file__).with_name("scanner.c")), "-o", str(binary)],
+            check=True, timeout=30,
+        )
+        return binary.read_bytes()
+
+
 def configuration(state: Path, args: argparse.Namespace, case: str, model: Path) -> dict:
     python = sys.executable
     bin_dir = state / "bin"
@@ -149,42 +166,7 @@ def configuration(state: Path, args: argparse.Namespace, case: str, model: Path)
     )
     rtk.chmod(0o700)
     scanner = state / "scanner"
-    scanner.write_text(
-        f"""#!{python}
-import json,sys,pathlib,os
-mode=os.environ['AW_DSH_TEST_CASE']
-if 'scan-prompt' in sys.argv:
- text=sys.stdin.read()
- with (pathlib.Path(__file__).parent/'prompt-scanned.jsonl').open('a') as output:
-  output.write(json.dumps(text)+'\\n')
- if mode=='submit-error': sys.exit(7)
- denied=mode=='submit-deny'
- print(json.dumps({{'schema_version':'1.0','ok':not denied,
-  'verdict':'deny' if denied else 'pass','input_truncated':False,
-  'input_bytes_scanned':len(text.strip().encode()),'degraded':False,
-  'layers_failed':[],'layer_results':[{{'layer':'rule_engine'}}]}}))
- sys.exit(0)
-if 'scan-pii' in sys.argv:
- with (pathlib.Path(__file__).parent/'scanner-node-options.jsonl').open('a') as output:
-  output.write(json.dumps(os.environ.get('NODE_OPTIONS'))+'\\n')
- text=sys.stdin.read()
- source=sys.argv[sys.argv.index('--source')+1]
- with (pathlib.Path(__file__).parent/'pii-scanned.jsonl').open('a') as output:
-  output.write(json.dumps({{'source':source,'text':text}})+'\\n')
- if mode in ('pii-backend-error','final-pii-error') and source=='tool_output': sys.exit(7)
- risk={SECRET!r} in text
- report={{'ok':True,'verdict':'deny' if risk else 'pass',
-  'summary':{{'source':source,'truncated':False,'bytes_scanned':len(text.encode()),'ruleset_id':'fixture'}}}}
- if '--redact-output' in sys.argv and risk: report['redacted_text']=text.replace({SECRET!r},'[MASKED]')
- print(json.dumps(report))
- sys.exit(0)
-command=sys.argv[sys.argv.index('--code')+1]
-with (pathlib.Path(__file__).parent/'scanned.jsonl').open('a') as output: output.write(json.dumps(command)+'\\n')
-if mode in ('security-error','shell_required_failure'): sys.exit(7)
-denied=command=='forbidden' or mode in ('native-override','shell_denied') or (mode=='shell_changed_after_check' and 'late.marker' in command) or (mode=='retry-denied' and 'TOKENLESS_AGENT_ID=' in command)
-print(json.dumps({{'ok':True,'verdict':'deny' if denied else 'pass'}}))
-"""
-    )
+    scanner.write_bytes(scanner_binary())
     scanner.chmod(0o700)
     wrapper = state / "tokenless-cli"
     wrapper.write_text(

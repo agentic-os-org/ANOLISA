@@ -5,6 +5,7 @@
 //! refactor contract, the trait impl is kept as one block and delegates
 //! to inherent methods on `SkillFs`.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -72,6 +73,9 @@ pub struct SkillFs {
     max_skill_size: u64,
     /// View configuration loaded from skillfs-views.toml (if present).
     views_config: Option<ViewsConfig>,
+    /// Hermes enumerates physical directories. Only explicit secondary
+    /// assignments can hide a Skill, including Skills added after mount.
+    hermes_secondary_only: HashSet<String>,
     /// Optional reader-visible root for paths emitted by `skill-discover`.
     /// `None` keeps the physical source-path output used by local mounts.
     skill_discover_root: Option<PathBuf>,
@@ -276,6 +280,7 @@ impl SkillFs {
             transform_cache: transform_cache::TransformCache::default(),
             max_skill_size: skillfs_core::DEFAULT_MAX_SKILL_SIZE as u64,
             views_config,
+            hermes_secondary_only: HashSet::new(),
             skill_discover_root: None,
             source_dirfd,
             in_place,
@@ -542,6 +547,14 @@ impl SkillFs {
 
     pub fn with_skill_layout(mut self, layout: SkillLayout) -> Self {
         self.skill_layout = layout;
+        if let (SkillLayout::Hermes, Some(views)) = (layout, &self.views_config) {
+            self.hermes_secondary_only = views.all_assigned_skills();
+            if let Some(default) = views.default_view() {
+                for name in &default.skills {
+                    self.hermes_secondary_only.remove(name);
+                }
+            }
+        }
         self
     }
 
@@ -916,8 +929,8 @@ impl Filesystem for SkillFs {
         _lock_owner: Option<u64>,
         reply: fuser::ReplyWrite,
     ) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EROFS);
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
         }
         self.write_impl(
             req,
@@ -1031,8 +1044,8 @@ impl Filesystem for SkillFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EROFS);
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
         }
         self.setattr_impl(
             req, ino, mode, uid, gid, size, atime, mtime, _ctime, _fh, _crtime, _chgtime,
@@ -1075,8 +1088,8 @@ impl Filesystem for SkillFs {
         ) {
             return reply.error(err);
         }
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EROFS);
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
         }
         self.link_impl(req, ino, newparent, newname, reply)
     }
@@ -1129,15 +1142,15 @@ impl Filesystem for SkillFs {
         size: u32,
         reply: ReplyXattr,
     ) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EOPNOTSUPP);
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
         }
         self.getxattr_impl(req, ino, name, size, reply)
     }
 
     fn listxattr(&mut self, req: &Request, ino: u64, size: u32, reply: ReplyXattr) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EOPNOTSUPP);
+        if let Some(err) = self.package_errno(ino, None, libc::EOPNOTSUPP) {
+            return reply.error(err);
         }
         self.listxattr_impl(req, ino, size, reply)
     }
@@ -1152,15 +1165,15 @@ impl Filesystem for SkillFs {
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EROFS);
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
         }
         self.setxattr_impl(req, ino, name, value, flags, _position, reply)
     }
 
     fn removexattr(&mut self, req: &Request, ino: u64, name: &std::ffi::OsStr, reply: ReplyEmpty) {
-        if self.package_readonly(ino, None) {
-            return reply.error(libc::EROFS);
+        if let Some(err) = self.package_errno(ino, None, libc::EROFS) {
+            return reply.error(err);
         }
         self.removexattr_impl(req, ino, name, reply)
     }

@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from reportgen import ReportError, Row
-from reportgen.__main__ import generate, parser
+from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
 from reportgen.privacy import check_output
@@ -119,6 +119,122 @@ def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     assert destination.read_bytes() == original and companion.read_bytes() == original
 
 
+def test_l3_reports_keep_capability_overlays_out_of_native_savings(tmp_path):
+    scenarios, lifecycle = [], []
+    for name, overlay, rate in [
+        ("structured_100", False, 0.1),
+        ("buildlog_runtime", True, 0.9),
+    ]:
+        scenarios.append(
+            {
+                "suite": "scenario",
+                "scenario": name,
+                "content_type": "logs",
+                "headroom_native": not overlay,
+                "capability_overlay": overlay,
+                "tokens_before": 100,
+                "tokenless_rate": rate,
+                "headroom_router_rate": 0.4,
+                "tokenless_entry_points": ["post_tool_use"],
+            }
+        )
+        for side, mode in [("tokenless", "default"), ("headroom", "router")]:
+            lifecycle.append(
+                {
+                    "suite": "scenario",
+                    "scenario": name,
+                    "side": side,
+                    "mode_id": mode,
+                    "input": {"messages": [{"role": "user", "content": name}]},
+                    "output": {"messages": [{"role": "user", "content": name + side}]},
+                }
+            )
+    source = save(
+        tmp_path / "report.json",
+        {"summary": {"tokenless_mode": "default"}, "scenarios": scenarios},
+    )
+    save(tmp_path / "lifecycle.json", {"tokenless_mode": "default", "rows": lifecycle})
+    dest = tmp_path / "published"
+    generate(parser().parse_args(["--l3", str(source), "--out", str(dest)]))
+
+    for name in ["tokenless-report_zh.md", "comparison-report_zh.md"]:
+        lines = (dest / name).read_text(encoding="utf-8").splitlines()
+        findings = [
+            line for line in lines if line.startswith("- Tokenless／") and "总Token节省" in line
+        ]
+        assert len(findings) == 2
+        assert any("原生场景" in line and "总Token节省 10.0%" in line for line in findings)
+        assert any("能力补充场景" in line and "总Token节省 90.0%" in line for line in findings)
+        if name == "comparison-report_zh.md":
+            headroom = [
+                line for line in lines
+                if line.startswith("- Headroom／含内容分类分派流程／") and "总Token节省" in line
+            ]
+            assert len(headroom) == 2
+            for origin in ("原生场景", "能力补充场景"):
+                assert any(
+                    origin in line and "1 个结果行" in line and "总Token节省 40.0%" in line
+                    for line in headroom
+                )
+            pairs = [line for line in lines if line.startswith("| L3 |")]
+            assert len(pairs) == 2
+            assert any(
+                "原生场景" in line and "| 1 | 10.0% | 40.0% | -30.000 |" in line for line in pairs
+            )
+            assert any(
+                "能力补充场景" in line and "| 1 | 90.0% | 40.0% | 50.000 |" in line for line in pairs
+            )
+
+
+def test_l3_historical_origin_flags_keep_unknown_rows_separate(tmp_path):
+    source = data(tmp_path)["l3"]
+    scenario = json.loads(source.read_text())["scenarios"][0]
+    save(
+        source,
+        {
+            "scenarios": [
+                {**scenario, "scenario": "historical-native", "headroom_native": True},
+                {**scenario, "scenario": "historical-extra", "headroom_native": False},
+                {**scenario, "scenario": "overlay", "capability_overlay": True},
+                {**scenario, "scenario": "native", "capability_overlay": False},
+                {**scenario, "scenario": "origin-unknown"},
+            ]
+        },
+    )
+    rows = [row for row in l3(source) if row.side == "tokenless"]
+    assert [row.dataset for row in rows] == [
+        "l3-native", "l3-capability-overlay", "l3-capability-overlay", "l3-native", ""
+    ]
+    assert all(row.rate == 0.5 for row in rows)
+    documents = generate(parser().parse_args(["--l3", str(source), "--out", str(tmp_path / "out")]))
+    for document in documents.values():
+        findings = [line for line in document.splitlines() if line.startswith("- Tokenless／")]
+        assert len(findings) == 3
+        assert any("数据集：场景来源未记录" in line and "1 个结果行" in line for line in findings)
+
+
+@pytest.mark.parametrize(
+    ("flags", "error"),
+    [
+        ({"capability_overlay": False, "headroom_native": False}, "场景来源标记不一致"),
+        ({"capability_overlay": True, "headroom_native": True}, "场景来源标记不一致"),
+        ({"capability_overlay": "true"}, "capability_overlay"),
+        ({"capability_overlay": 1, "headroom_native": True}, "capability_overlay"),
+        ({"headroom_native": 0, "capability_overlay": True}, "headroom_native"),
+        ({"headroom_native": None}, "headroom_native"),
+    ],
+)
+def test_l3_rejects_invalid_origin_before_publishing(tmp_path, flags, error):
+    source = data(tmp_path)["l3"]
+    scenario = json.loads(source.read_text())["scenarios"][0]
+    save(source, {"scenarios": [scenario, {**scenario, "scenario": "invalid", **flags}]})
+    dest = tmp_path / "published"
+    args = parser().parse_args(["--l3", str(source), "--out", str(dest)])
+    with pytest.raises(ReportError, match=f"L3 行 1 .*{error}"):
+        generate(args)
+    assert not dest.exists()
+
+
 def test_l3_model_score_requires_matching_source_document(tmp_path):
     row = Row(
         "l3",
@@ -171,6 +287,17 @@ def test_l3_model_score_requires_matching_source_document(tmp_path):
         attach([row], [("l3", tmp_path)])
 
 
+def test_l3_conflicting_scenarios_in_one_document_are_refused(tmp_path):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text())
+    scenario = doc["scenarios"][0]
+    scenario["tokenless_retention"] = [1, 2]
+    doc["scenarios"].append(dict(scenario, tokenless_retention=[1, 1]))
+    save(path, doc)
+    with pytest.raises(ReportError, match="L3 .*1/2 .*1/1"):
+        combine(l3(path))
+
+
 def test_l3_different_source_runs_are_never_merged(tmp_path):
     first = data(tmp_path)["l3"]
     doc = json.loads(first.read_text())
@@ -219,7 +346,8 @@ def test_l4_cumulative_metadata_keeps_identity_limits_visible(tmp_path):
     assert "多次运行" in text and "派生" in text and "运行标识未记录" in text
 
 
-def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
+@pytest.mark.parametrize("inline", ["absent", "null", "matching"])
+def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path, inline):
     path = data(tmp_path)["l2"]
     doc = json.loads(path.read_text())
     raw = doc["rows"][0]["row"]
@@ -230,13 +358,61 @@ def test_l2_schema2_text_store_is_bound_to_its_hashes(tmp_path):
         key = digest(text)
         doc["text_store"][key] = text
         raw[field + "_ref"] = key
+        if inline != "absent":
+            raw[field] = text if inline == "matching" else None
     save(path, doc)
     row = l2(path)[0]
     assert row.input_hash == digest("original")
+    assert row.output_hash == digest("short")
     doc["text_store"][raw["input_ref"]] = "wrong bytes"
     save(path, doc)
     with pytest.raises(ReportError, match="指纹"):
         l2(path)
+
+
+def test_l2_matching_empty_inline_text_is_valid(tmp_path):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    raw = doc["rows"][0]["row"]
+    raw.update(output="", output_ref=digest(""), tokens_after=0)
+    doc.update(schema_version=2, text_store={digest(""): ""})
+    save(path, doc)
+    assert l2(path)[0].output_hash == digest("")
+
+
+@pytest.mark.parametrize("field", ["input", "output"])
+@pytest.mark.parametrize(
+    "inline", ["private-inline-text", "", 0, False, ["private-list"], {"text": "private-object"}]
+)
+def test_l2_rejects_conflicting_inline_and_referenced_text(tmp_path, capsys, field, inline):
+    path = data(tmp_path)["l2"]
+    doc = json.loads(path.read_text())
+    doc["rows"].append(json.loads(json.dumps(doc["rows"][0])))
+    raw = doc["rows"][1]["row"]
+    raw["sample_id"] = "private-bad-row"
+    stored = "private-stored-text"
+    reference = digest(stored)
+    doc.update(schema_version=2, text_store={reference: stored})
+    raw[field + "_ref"] = reference
+    raw["payload_hash" if field == "input" else "output_hash"] = reference
+    raw[field] = inline
+    save(path, doc)
+
+    output = tmp_path / "reports"
+    assert main(["--l2", str(path), "--out", str(output)]) == 2
+    error = capsys.readouterr().err
+    assert "L2 行 1" in error and field in error and "不一致" in error
+    for value in (
+        stored,
+        "private-inline-text",
+        "private-list",
+        "private-object",
+        "private-bad-row",
+        reference,
+        str(path),
+    ):
+        assert value not in error
+    assert not output.exists()
 
 
 def test_group_labels_expose_dataset_and_tokenizer_without_raw_names(tmp_path):
@@ -313,6 +489,76 @@ def test_duplicate_l3_lifecycle_identity_is_refused(tmp_path):
     save(path.with_name("lifecycle.json"), {"rows": [row, row], "tokenless_mode": "recovery"})
     with pytest.raises(ReportError, match="重复"):
         l3(path)
+
+
+@pytest.mark.parametrize("layer, loader", [("l1", l1), ("l2", l2)])
+@pytest.mark.parametrize(
+    "scores",
+    [
+        ((1, 1), (0, 1)),
+        ((0, 1), (1, 1)),
+        ((1, 2), (1, 1)),
+        (None, (1, 1), (0, 1)),
+        ((1, 1), (1, 1)),
+        (None, (1, 1)),
+        ((1, 1), None),
+        (None, None),
+    ],
+)
+def test_duplicate_retention(tmp_path, layer, loader, scores, capsys):
+    from reportgen.__main__ import main
+
+    paths = []
+    for index, score in enumerate(scores):
+        row = {
+            "input": "private-payload",
+            "output": "short",
+            "tokens_before": 12,
+            "tokens_after": 6,
+            "latency_s": 0.01,
+        }
+        if layer == "l1":
+            row["case"] = {
+                "id": "s",
+                "domain": "json",
+                "mode": "default",
+                "input": row.pop("input"),
+            }
+            if score is not None:
+                row["facts"] = score
+            entry = row
+        else:
+            row["sample_id"] = "s"
+            if score is not None:
+                row.update(retention_passed=score[0], retention_total=score[1])
+            entry = {"side": "tokenless", "mode": "default", "category": "json", "row": row}
+        paths.append(save(tmp_path / f"round-{index}.json", {"rows": [entry]}))
+
+    out = tmp_path / "reports"
+    args = [arg for path in paths for arg in (f"--{layer}", str(path))] + ["--out", str(out)]
+    known = [score for score in scores if score is not None]
+    if len(set(known)) > 1:
+        counts = " 与 ".join(f"{passed}/{total}" for passed, total in known)
+        with pytest.raises(
+            ReportError, match=f"{layer.upper()} 同一测量的重要信息检查计数不一致：{counts}"
+        ):
+            generate(parser().parse_args(args))
+        assert not out.exists()
+        out.mkdir()
+        targets = [out / name for name in ("tokenless-report_zh.md", "comparison-report_zh.md")]
+        for target in targets:
+            target.write_bytes(b"previous")
+        assert main(args) == 2
+        assert "private-payload" not in capsys.readouterr().err
+        assert all(target.read_bytes() == b"previous" for target in targets)
+    else:
+        (merged,) = combine(loader(paths[0]) + loader(paths[1]))
+        assert merged.latency_ms == [10, 10]
+        assert merged.facts == ((1, 1) if (1, 1) in scores else None)
+        documents = generate(parser().parse_args(args))
+        assert len(documents) == 2
+        for text in documents.values():
+            assert ("| 1/1 |" in text) == ((1, 1) in scores)
 
 
 def test_l2_same_payload_with_distinct_commands_does_not_combine_latencies(tmp_path):

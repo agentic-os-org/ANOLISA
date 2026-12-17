@@ -36,11 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +59,12 @@ except ImportError:
     sys.exit(1)
 
 
+if __package__:
+    from .mcp_mock_services import _shift_url
+else:  # Also support running session_trace_converter.py directly.
+    from mcp_mock_services import _shift_url
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -68,7 +76,81 @@ def normalize_timestamp(ts: str) -> str:
     return ts
 
 
-import re
+def _session_timestamp(event: dict) -> str:
+    ts = event.get("timestamp")
+    if not ts and isinstance(event.get("message"), dict):
+        ts = event["message"].get("timestamp")
+    return ts if isinstance(ts, str) else ""
+
+
+_ISO_TIME_AND_TZ_RE = re.compile(
+    r"^\d{4}(?:-\d{2}-\d{2}|\d{4}|-?W\d{2}-?\d)[^\d]([^Zz+-]+)"
+)
+_ZERO_FRACTION = Decimal(0)
+_MIN_UTC = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _event_time(ts: str) -> tuple[datetime, Decimal] | None:
+    """Return a full-precision UTC ordering key for an ISO timestamp.
+
+    Offset-free timestamps are interpreted as UTC, independent of the host.
+    Retains arbitrary fractional-second digits beyond datetime's microsecond
+    truncation so sub-microsecond instants never collapse into ties.
+    """
+    if not ts:
+        return None
+    normalized = normalize_timestamp(ts)
+    try:
+        instant = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+    frac = _ZERO_FRACTION
+    match = _ISO_TIME_AND_TZ_RE.match(normalized)
+    if match is not None:
+        time_part = match.group(1)
+        sep_idx = time_part.find(".")
+        if sep_idx == -1:
+            sep_idx = time_part.find(",")
+        if sep_idx != -1:
+            frac = Decimal("0." + time_part[sep_idx + 1 :])
+    elif instant.microsecond:
+        frac = Decimal(instant.microsecond) / Decimal(1_000_000)
+
+    try:
+        if instant.tzinfo is not None:
+            offset = instant.utcoffset() or timedelta(0)
+            whole_offset = timedelta(days=offset.days, seconds=offset.seconds)
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc) - whole_offset
+            if offset.microseconds:
+                frac -= Decimal(offset.microseconds) / Decimal(1_000_000)
+                if frac < 0:
+                    utc_whole -= timedelta(seconds=1)
+                    frac += Decimal(1)
+        else:
+            utc_whole = instant.replace(microsecond=0, tzinfo=timezone.utc)
+    except OverflowError:
+        return None
+    return utc_whole, frac
+
+
+def _event_sort_key(event: dict) -> tuple[int, datetime, Decimal]:
+    """Order timed events by full-precision UTC instant, untimed events last."""
+    instant = _event_time(event["timestamp"])
+    if instant is None:
+        return (1, _MIN_UTC, _ZERO_FRACTION)
+    return (0, instant[0], instant[1])
+
+
+def _elapsed_seconds(
+    start: tuple[datetime, Decimal],
+    end: tuple[datetime, Decimal],
+) -> float:
+    """Return elapsed seconds between two full-precision UTC keys."""
+    whole_delta = end[0] - start[0]
+    whole_seconds = whole_delta.days * 86400 + whole_delta.seconds
+    return float(Decimal(whole_seconds) + end[1] - start[1])
+
 
 _TIMESTAMP_PREFIX_RE = re.compile(
     r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2} GMT[+-]\d+\]\s*"
@@ -97,13 +179,7 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     if not isinstance(reset_ep, str) or not reset_ep:
         return ""
     audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
-    if port_offset:
-        audit_url = re.sub(
-            r"localhost:(\d+)",
-            lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-            audit_url,
-        )
-    return audit_url
+    return _shift_url(audit_url, port_offset)
 
 
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
@@ -241,6 +317,20 @@ def _parse_mcporter_call(command: str, task_tools: set[str]) -> tuple[str, dict[
     return tool_name, input_params
 
 
+def _usage_count(usage: dict, field: str) -> int:
+    """Keep the audit's integral counts usable by the integer-only grading reader."""
+    value = usage.get(field, 0)
+    if isinstance(value, str) or (isinstance(value, float) and value.is_integer()):
+        try:
+            value = int(value)
+        except ValueError:
+            pass
+    # A JSON boolean is an int subclass but never a token measurement.
+    if type(value) is not int or value < 0:
+        raise ValueError(f"Expected a non-negative integer for assistant usage.{field}")
+    return value
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
@@ -278,13 +368,19 @@ def convert_session_to_trace(
                     message["content"] = [{"type": "text", "text": text}] if text else []
                 session_events.append(event)
 
-    # 1. trace_start — use first session event's timestamp as the real start time
+    # 1. Use the same time bounds for trace_start and elapsed time.
     first_ts = now_iso()
+    first = latest = None
     for event in session_events:
-        ts = event.get("timestamp", "") or event.get("message", {}).get("timestamp", "")
-        if ts:
+        ts = _session_timestamp(event)
+        instant = _event_time(ts)
+        if instant is None:
+            continue
+        if first is None or instant < first:
+            first = instant
             first_ts = normalize_timestamp(ts)
-            break
+        if latest is None or instant > latest:
+            latest = instant
 
     # 2. Convert messages — collect into body_events, sort by timestamp later
     # Track tool calls for tool_dispatch events
@@ -319,12 +415,11 @@ def convert_session_to_trace(
 
         result_body = tc_info.get("result", "")
         is_error = tc_info.get("is_error", False)
-        # mcporter prints failures as "Error: ..." lines (including its
-        # "Error: unknown tool ..." form), so that marker alone identifies an
-        # error. Matching the bare word "unknown" instead would flip a
-        # successful call whose body merely contains it (for example
-        # "from": "unknown@example.com") to HTTP 500.
-        if "Error:" in result_body:
+        # mcporter emits diagnostics on their own lines. JSON result fields
+        # can contain the same text without indicating a failed call.
+        # splitlines() also splits Unicode separators inside valid JSON strings.
+        lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if any(line.lstrip().startswith("Error:") for line in lines):
             is_error = True
 
         return {
@@ -387,7 +482,7 @@ def convert_session_to_trace(
         msg = event.get("message", {})
         role = msg.get("role")
         content = msg.get("content", [])
-        timestamp = normalize_timestamp(event.get("timestamp", now_iso()))
+        timestamp = normalize_timestamp(_session_timestamp(event) or now_iso())
 
         if role == "user":
             # Convert user message
@@ -422,8 +517,10 @@ def convert_session_to_trace(
         elif role == "assistant":
             stop_reason = msg.get("stopReason", "")
             usage = msg.get("usage", {})
-            input_tok = usage.get("input", 0)
-            output_tok = usage.get("output", 0)
+            if not isinstance(usage, dict):
+                raise ValueError("Expected assistant usage to be an object")
+            input_tok = _usage_count(usage, "input")
+            output_tok = _usage_count(usage, "output")
             total_input_tokens += input_tok
             total_output_tokens += output_tok
 
@@ -432,7 +529,6 @@ def convert_session_to_trace(
             wall_end = time.time()
 
             ce_content = []
-            has_tool_call = False
 
             for block in content:
                 btype = block.get("type", "")
@@ -442,7 +538,6 @@ def convert_session_to_trace(
 
                 elif btype == "toolCall":
                     # Convert to claw-eval tool_use block
-                    has_tool_call = True
                     tool_name = block.get("name", "")
                     tool_id = block.get("id", str(uuid.uuid4()))
                     tool_input = parse_openclaw_arguments(block.get("arguments", {}))
@@ -484,8 +579,8 @@ def convert_session_to_trace(
                 "timestamp": timestamp,
             })
 
-            if has_tool_call:
-                total_turns += 1
+            # ClawEval counts each assistant response as one model turn.
+            total_turns += 1
 
         elif role == "toolResult":
             # Convert tool result to tool_result block in a user message
@@ -540,7 +635,8 @@ def convert_session_to_trace(
         _append_tool_dispatch(tool_call_id, tc_info)
 
     # Sort body events by timestamp (stable sort preserves original order for ties)
-    body_events.sort(key=lambda e: e["timestamp"])
+    # Keep unparseable events in source order after the timed events.
+    body_events.sort(key=_event_sort_key)
 
     # 3. Build output: trace_start + sorted body + tail (audit + trace_end)
     output_events: list[dict] = [
@@ -596,23 +692,8 @@ def convert_session_to_trace(
 
     # 5. trace_end — compute wall_time from session timestamps when available
     _session_wall = 0.0
-    if session_events:
-        _first_ts = None
-        _last_ts = None
-        for _ev in session_events:
-            _ts = _ev.get("timestamp", "")
-            if _ts:
-                try:
-                    _dt_val = datetime.fromisoformat(normalize_timestamp(_ts))
-                    _epoch = _dt_val.timestamp()
-                except (ValueError, OSError):
-                    continue
-                if _first_ts is None or _epoch < _first_ts:
-                    _first_ts = _epoch
-                if _last_ts is None or _epoch > _last_ts:
-                    _last_ts = _epoch
-        if _first_ts and _last_ts:
-            _session_wall = _last_ts - _first_ts
+    if first is not None and latest is not None:
+        _session_wall = _elapsed_seconds(first, latest)
     wall_time = _session_wall if _session_wall > 0 else (
         (wall_end - wall_start) if wall_start and wall_end else 0.0
     )

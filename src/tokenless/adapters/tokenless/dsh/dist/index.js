@@ -433,6 +433,12 @@ export function apply(ctx, config = {}) {
       || typeof exec.arguments?.command !== 'string') return decision
     const command = exec.arguments.command
     if (suggestedCommands.get(exec.agent)?.has(command)) return decision
+    const capabilities = { replace_arguments: false, block_and_suggest: true }
+    if (!compressionEnabled) {
+      capabilities.post_tool_replacement = 'none'
+    } else if (!tokenlessRetrieveCommandAvailable(config)) {
+      capabilities.post_tool_replacement = 'lossless_only'
+    }
     const response = await runOperation({
       protocol_version: 2,
       operation: 'pre_tool',
@@ -445,7 +451,7 @@ export function apply(ctx, config = {}) {
         tool_name: exec.name.toLowerCase() === 'pwsh' ? 'PowerShell' : exec.name,
         arguments: exec.arguments,
         command_field: 'command',
-        capabilities: { replace_arguments: false, block_and_suggest: true },
+        capabilities,
       },
     }, exec, config)
     const rewritten = response?.arguments?.command

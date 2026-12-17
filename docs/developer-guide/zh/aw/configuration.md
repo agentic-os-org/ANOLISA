@@ -12,7 +12,8 @@
 | **`aw/v1alpha2` 短策略** | `aw.yaml` + 同目录 `aw.deployment.json` | 声明标准能力意图（`enforce` / `best_effort`）与自定义 `hooks`，无需手写路径 | `aw.yaml`：[configuration-v1alpha2.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha2.schema.json) · `aw.deployment.json`：[deployment-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json) |
 | **`aw/v1alpha1` 完整配置** | 单文件 `aw.yaml`（`kind: AWConfiguration`） | 精细定制 `spec.daemon`、`spec.agents`、`spec.providers` 与 `spec.events` | [configuration-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json) |
 
-`aw config validate` 离线检查 Schema、引用与能力组合，无需安装框架。
+对完整配置和有部署绑定的短策略，`aw config validate` 离线检查 Schema、交叉引用和能力组合，无需安装框架。
+如果短策略缺少默认绑定文件，且未指定 `--binding` 和 `--against`，AW 仅校验短策略的 Schema。启动前请指定 `--binding FILE`，要求 AW 展开策略。指定的文件缺失或绑定文件的符号链接失效时，校验失败。
 `aw run` 校验实际入口与原生注册合同；插件和 SDK bridge 还要求就绪回执（Qoder CLI 使用原生命令 Hook，无启动回执）。
 
 ## 短能力策略（显式启用）
@@ -62,7 +63,7 @@ hooks:
 短策略编译要点：
 
 - **工具映射**：内置 Adapter 提供默认 Shell 映射与获准结果槽。AgentScope 接入时绑定一次 Toolkit Shell 工具；Codex 显式选择 `/command` 或 `/cmd`（不将命令数组或 `apply_patch` 静默归为 Shell）；通用 `sdk` 绑定回调上报的精确工具名（如 `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`）。使用压缩的 `LanguageSource` 须开启 `replace_result=True` / `replaceResult: true`；`ProfileSource` 须在 `tool.after` 切点声明该效果。
-- **大参数省略**：当全部 `tool.after` 消费者均声明 `optional_tool_input: true` 且无前置/权限步骤时，Hermes、Pi、DeepSeek Harness 和 Qoder SDK 将超过 `256 KiB` 的参数投影替换为 `{"aw_input_omitted":true}`，原生工具仍收到完整参数。
+- **大参数省略**适用于全部 `tool.after` 消费者均声明 `optional_tool_input: true`，且策略没有 `tool.before` 或 `permission.request` 步骤的情况。AW 保留精确参数快照（`raw_input_json`）用于校验。其他参数编码为 JSON 后超过 `256 KiB` 时，AW 将发给 Provider 的 `event.tool.input` 替换为 `{"aw_input_omitted":true}`。Hermes、Pi、DeepSeek Harness 和 Qoder SDK 还会在向 AW 发送回调前缩减参数投影。原生工具仍收到完整参数。
 - **能力绑定与执行顺序**：`shell_scan` 绑定 `tool.before` -> `scan_code`；`tool_output_mask` 绑定 `tool.after` -> `scan_tool_output`；`tool_output_compression` 仅接受 `best_effort` 并绑定 `tool.after` -> `post_tool`。含强制步骤的事件自动标为必需；仅含可选步骤的策略使用原生回退。唯一结果替换步骤始终最后执行（冲突声明报错），其余步骤依次为 Provider 强制步骤 -> 自定义强制步骤 -> 可选步骤。
 - **步骤 ID 与修订号**：默认步骤 ID 为 `<provider>.<capability>.<binding>`（歧义、超长或分组展开时使用摘要），可用 `aw config show --agent TARGET` 查询。存在绑定时，`aw config validate` 同时校验展开结果并报告 `policy_source_sha256`、`policy_mapping_sha256`、`provider_versions` 与 `config_revision`。
 
@@ -74,7 +75,7 @@ hooks:
 | --- | --- |
 | `metadata.name`（在 `spec` 外） | 1–128 位 ASCII 字母、数字、`.`、`_`、`-` |
 | `daemon.startup` | `on_demand`（按需启动/复用）或 `external`（要求服务已存在）；校验均不启动服务 |
-| `daemon.endpoint`、`daemon.state_dir` | 非空；`auto` 选用配置专属私有目录，显式路径须为绝对路径并指向同一 `aw.sock` |
+| `daemon.endpoint`、`daemon.state_dir` | 每个字段可设为 `auto` 或不含 `..` 路径段的绝对路径。端点必须是 `<state_dir>/aw.sock`，长度须小于 108 字节。AW 可根据任一显式路径推导另一路径。两项均为 `auto` 时，启动器为配置选择专属私有目录。 |
 | `execution.guarantee` | 仅支持 `native_hook` |
 | `execution.explicit_hooks` | 短策略编译器设为 `true`，仅订阅已配置 Hook（省略时保留 Adapter 默认观察） |
 | `execution.default_event_budget_ms` | 必填正整数共享事件预算（不按步骤重置） |

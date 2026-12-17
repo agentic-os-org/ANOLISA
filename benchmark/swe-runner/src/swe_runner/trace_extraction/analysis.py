@@ -88,9 +88,15 @@ def _iter_trace_files(trace_root: str | Path) -> Iterator[tuple[str, Path]]:
 
 
 def _iter_selected_trace_files(trace_files: list[Path]) -> Iterator[tuple[str, Path]]:
-    """Yield explicitly selected trace files."""
+    """Count a selected path once per instance, even across overlapping selections."""
+    seen: set[tuple[str, Path]] = set()
     for trace_file in sorted(trace_files):
-        yield trace_file.parent.name, trace_file
+        instance_id = trace_file.absolute().parent.name
+        key = (instance_id, trace_file.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        yield instance_id, trace_file
 
 
 def _json_counter_value(value: Any) -> str:
@@ -119,6 +125,12 @@ def _counter_from_row(row: dict[str, str | int], key: str) -> Counter[str]:
         return Counter()
 
 
+def validate_trim_ratio(trim_ratio: float) -> None:
+    """Check the tail fraction for both CLI requests and direct analysis calls."""
+    if not 0 <= trim_ratio < 0.5:
+        raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+
+
 def analyze_trace_files(
     trace_root: str | Path,
     trim_ratio: float = 0.1,
@@ -126,8 +138,7 @@ def analyze_trace_files(
     include_metrics: bool = False,
 ) -> tuple[list[dict[str, str | int]], list[dict[str, str | int]]]:
     """Analyze trace JSON files and return per-trace and per-instance rows."""
-    if not 0 <= trim_ratio < 0.5:
-        raise ExtractionError(f"trim_ratio must be in [0, 0.5), got {trim_ratio}")
+    validate_trim_ratio(trim_ratio)
 
     per_trace_rows: list[dict[str, str | int]] = []
     grouped_rows: dict[str, list[dict[str, str | int]]] = {}

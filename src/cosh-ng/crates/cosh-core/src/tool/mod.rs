@@ -352,6 +352,7 @@ impl ToolRegistry {
         if selection == "default" {
             return Ok(());
         }
+        let selection = if selection == "empty" { "" } else { selection };
 
         let selected: std::collections::HashSet<_> = selection
             .split(',')
@@ -579,6 +580,18 @@ mod tests {
         registry
             .retain_selected_tools("")
             .expect("empty selection is valid");
+
+        assert!(registry.names().is_empty());
+        assert!(registry.declarations().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_tool_selection_removes_builtin_and_pseudo_tools() {
+        let mut registry = ToolRegistry::with_defaults_for_test();
+
+        registry
+            .retain_selected_tools("empty")
+            .expect("empty keyword is valid");
 
         assert!(registry.names().is_empty());
         assert!(registry.declarations().is_empty());

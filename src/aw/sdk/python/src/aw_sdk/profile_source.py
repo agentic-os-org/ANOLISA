@@ -589,8 +589,7 @@ class ProfileSource:
         self,
         request: _Request,
         seam: Seam,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
+        fields: CallFields,
     ) -> Iterator[Invocation | None]:
         call = None
         with self._lock:
@@ -601,7 +600,7 @@ class ProfileSource:
                     call = Invocation(
                         current.session,
                         seam.target,
-                        CallFields(seam.signature, seam.receiver, args, kwargs),
+                        fields,
                         self._session_id_context,
                     )
                 request.calls += 1

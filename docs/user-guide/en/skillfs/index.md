@@ -125,7 +125,9 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount uses different source and mountpoint directories:
+Use separate directories for the source and the mountpoint.
+SkillFS rejects a source below the mountpoint because the mount would
+hide the source. This check also applies to symbolic links.
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground
@@ -314,8 +316,18 @@ Top-level dot entries and extension directories are hidden. The mount
 keeps the original bytes of a valid `mcp.json`, including any skipped
 server entries. Review diagnostics before enabling a server in your client.
 SkillFS starts no servers. Restart the mount to refresh discovery and JSON.
-Reopening an indexed Skill reads its current source. Open handles keep the
-transformed text they received at open.
+Reopen a file to read edits within the same Skill directory. Open handles
+keep the transformed text they received at open. If you replace a Skill
+directory or change its link target, SkillFS hides that Skill in both the
+package and its flat projection. Remount to load the new directory.
+Offline `skillfs explain --config` releases Skill directory handles as it
+scans the package. The mount keeps one handle per accepted Skill. If startup reports
+`Too many open files`, raise the open file limit or mount fewer packages.
+
+A Skill directory link must resolve inside the package. SkillFS skips a
+link to the `skills` directory itself or any of its ancestors, including
+the package root. Other Skills remain available. Remove the skipped name
+from `project` or correct the link before mounting.
 
 Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
 name and must be a unique path segment. Package roots must be separate
@@ -619,17 +631,6 @@ on `PATH`. Use only packages and servers you trust. Selecting a server runs
 its code with your account and inherited environment, independently of Skill
 activation. Review its `mcp.json` entry and dependencies first.
 
-For example, given a package at `/mnt/agent/plugins/reports` with a `docs`
-stdio server, check its name and start the foreground mount.
-
-```bash
-skillfs tools --help
-skillfs validate --package /mnt/agent/plugins/reports
-mkdir -p "$HOME/mcp/reports/docs"
-skillfs tools /mnt/agent/plugins/reports docs "$HOME/mcp/reports/docs" \
-  --data-dir "$HOME/.local/share/reports"
-```
-
 Use an existing empty mountpoint for each server and a persistent data
 directory per installed package. Keep both outside the package and separate
 from each other. SkillFS creates the data directory if needed, sets
@@ -637,16 +638,70 @@ from each other. SkillFS creates the data directory if needed, sets
 `PLUGIN_ROOT` and the default working directory. A failed server leaves
 other tool mounts running.
 
-In another terminal, inspect the available tools. If the server provides
-`lookup` with a `query` field, run it and unmount when finished.
+#### Find a local plugin with Agentlas-OS
+
+Use the [Agentlas-OS](https://github.com/agentlas-ai/Agentlas-OS/tree/914bc10a24909cef8ccf5097e4860855c218dddd)
+package to read a Skill and search for installed plugins. This example
+uses a [SkillFS development build](https://github.com/agentic-os-org/ANOLISA/tree/ef1983d49fa28f1fb185efd5ed8c7283819383b7/src/skillfs).
+You need Python 3.9 or later, curl, tar, sha256sum and two Bash terminals.
+Both mounts must permit execution.
+
+In the first terminal, download the archive (about 145 MiB). Check its
+SHA-256 digest before you extract it.
 
 ```bash
-cd "$HOME/mcp/reports/docs/tools"
-ls
-./lookup --help
-printf '%s\n' '{"query":"quarterly report"}' | ./lookup
-cd "$HOME"
-fusermount3 -u -- "$HOME/mcp/reports/docs"
+work=$(mktemp -d "$HOME/agentlas.XXXXXXXX") && cd "$work"
+rev=914bc10a24909cef8ccf5097e4860855c218dddd
+digest=3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547
+mkdir source view mcp
+curl -fsSL "https://codeload.github.com/agentlas-ai/Agentlas-OS/tar.gz/$rev" -o plugin.tar.gz &&
+  printf '%s  plugin.tar.gz\n' "$digest" | sha256sum -c - &&
+  tar -xzf plugin.tar.gz --strip-components=1 -C source
+skillfs validate --package source
+```
+
+Check that the report lists `agentlas` and `hephaestus-network`. Mount
+the package with the `agentlas` Skill in the flat view.
+
+```bash
+cat > mount.toml <<TOML
+mountpoint = "$PWD/view"
+[[packages]]
+root = "$PWD/source"
+project = ["agentlas"]
+TOML
+skillfs mount --config mount.toml --managed
+head view/skills/agentlas/SKILL.md
+cat view/plugins/hephaestus/mcp.json
+```
+
+The Skill starts with `name: agentlas` in its header. Check that
+`hephaestus-network` runs `./bin/hephaestus mcp serve`. Start the
+server in the foreground. Keep this terminal open.
+
+```bash
+printf 'cd %q\n' "$PWD"
+skillfs tools "$PWD/view/plugins/hephaestus" hephaestus-network "$PWD/mcp" \
+  --data-dir "$PWD/data"
+```
+
+In the second terminal, run the `cd` command that the first terminal
+printed. When `mcp/tools` appears, list the tools and search for
+`hephaestus` locally.
+
+```bash
+ls mcp/tools
+mcp/tools/agentlas_resolve_plugins --help
+printf '%s\n' '{"need":"hephaestus","use_hub":false}' | mcp/tools/agentlas_resolve_plugins
+```
+
+With only this plugin installed, the JSON result shows `local.count` of
+`1` and `hub.status` of `skipped`. Unmount the tools before you stop
+the package mount.
+
+```bash
+fusermount3 -u -- "$PWD/mcp"
+skillfs stop "$PWD/view"
 ```
 
 Help reads the tool description without calling it. The tool writes the
@@ -669,9 +724,17 @@ skillfs classify /path/to/skills --dry-run
 to a secondary view.
 
 To choose which skills to keep in the default view, use the `skillfs-mount`
-skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. It counts
-references such as `skills/triage/SKILL.md`, not ordinary project files such
-as `docs/soft-skills/communication/README.md`.
+skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. The script
+in this source tree counts both shell references such as
+`cat skills/triage/SKILL.md` and native `read` requests for
+`skills/<name>/SKILL.md`. It uses `path`, or `file_path` if `path` is absent.
+Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
+estimate usage from requests, even if a read later fails. The script shipped
+with v0.6.1 only checks shell commands.
+
+For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
+decreasing call count, then by ascending name before applying `--top N`
+(default: 50). The optional `--all-tools` list uses the same rule separately.
 
 ## Views and Discovery
 
@@ -697,6 +760,16 @@ skill names and source paths. When security activation is enabled,
 `skill-discover/SKILL.md` lists skills with a readable activation and takes
 each description from the approved version. Secondary-view `source_path`
 values point to the readable SkillFS view by default.
+
+In the Hermes layout, use the Skill directory name in each view. For
+`apple/notes/SKILL.md`, use `notes`. The category stays visible when
+a secondary view hides the Skill from directory listings. The virtual
+`skill-discover` keeps the category in the path under `--skill-discover-root`.
+Hermes reserves the top-level name `skill-discover` for the generated
+`SKILL.md`. If a physical category has this name, its contents are hidden
+from discovery and direct reads through the mount. Rename the category
+in the source and remount to expose its Skills.
+The reserved `.skill-meta` directory stays hidden.
 
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
@@ -773,6 +846,8 @@ including neighboring shell commands, inline code in lists or prose, and command
 followed by parenthetical notes. Each inline code span is inspected separately.
 Interpreter-specific `python -m pip` calls remain unchanged. Unfinished arguments,
 line continuations, and command substitutions also keep the original pip invocation.
+For example, SkillFS preserves both `echo $(pip install requests)` and
+`pip install $(cat reqs)`.
 
 Pip is also preserved when `PIP_USER` is present in the mount-startup environment
 snapshot or referenced before the invocation on the same line, including
@@ -966,7 +1041,9 @@ overlay, hot reload, per-rule identifier, or export command.
   matches the input, otherwise matching protection still preserves the span.
 - A many-to-one forward mapping must resolve reverse ambiguity explicitly: mark
   one pair `bidirectional` (canonical reverse) and the alternates
-  `ubuntu_to_alinux_only`. Colliding `bidirectional` reverses are rejected.
+  `ubuntu_to_alinux_only`. SkillFS checks active mappings in
+  both directions at startup, regardless of `target_os`. Each source can
+  have at most one active mapping per direction.
 
 When enabled, a missing/unreadable external `rules_path`, a blank `rules_path`,
 malformed YAML, a missing or invalid `direction`/`auto_apply` value, an invalid
@@ -1073,6 +1150,12 @@ priority:
 1. CLI `--control-socket <PATH>`
 2. `[control_socket].path` in the config file
 3. the default per-user endpoint `/run/user/<uid>/skillfs/control.sock`
+
+Use a dedicated directory for the control socket. Before binding, SkillFS
+creates missing directories with mode `0700`. If the parent already exists,
+SkillFS checks its owner and sets its mode to `0700`. This change persists
+after unmount. Startup fails if another user owns the parent or SkillFS
+cannot secure it. The socket has mode `0600`.
 
 An executable peer with no explicit path uses the default endpoint; HMAC mode
 requires an explicit path. An explicit path with no peer mode is a
@@ -1197,6 +1280,9 @@ integrations.
 
 `--security --decision-command <COMMAND>` is the legacy compatibility path.
 SkillFS invokes the external command for scan and resolve decisions.
+Pass `--security` when you use `--decision-command` or set `command` in
+the `[decision]` section of the security configuration. Otherwise, the
+mount fails at startup.
 
 Decision-command mode is mutually exclusive with activation file mode,
 `--notify-socket`, `--activation-events-log`, `--ledger-backing-root`, and
@@ -1296,7 +1382,7 @@ shares the same file for compatibility.
 | `--trusted-peer-gid <GID>` | Additionally constrain the control socket peer's GID (from `SO_PEERCRED`) |
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
-| `--decision-command <CMD>` | Use legacy external decision mode |
+| `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
 | `--pid-file <PATH>` | Write a process pid file |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |

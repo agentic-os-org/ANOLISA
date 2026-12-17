@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, cast
 
 from swe_runner.agents.lifecycle import PreparedAgentRun
-from swe_runner.agents.registry import iter_input_manifest_collectors
+from swe_runner.agents.registry import _dedupe, iter_input_manifest_collectors
 
 
 @dataclass(frozen=True)
@@ -49,18 +51,42 @@ def register_input_manifest_collector(collector: InputManifestCollector) -> None
 
 def collect_input_manifest(prepared: PreparedAgentRun, metadata: Mapping[str, object]) -> CollectedInputManifest:
     """Collect agent-specific input manifest files and sections."""
-    collected_items = [
-        cast(InputManifestCollector, collector)(prepared, metadata)
-        for collector in iter_input_manifest_collectors()
-    ]
-    collected_items.extend(collector(prepared, metadata) for collector in _LEGACY_REGISTERED_COLLECTORS)
+    collectors = _dedupe(
+        (
+            *(cast(InputManifestCollector, collector) for collector in iter_input_manifest_collectors()),
+            *_LEGACY_REGISTERED_COLLECTORS,
+        )
+    )
+    collected_items: list[CollectedInputManifest] = []
+    for collector in collectors:
+        readonly_metadata: Mapping[str, object] = MappingProxyType(copy.deepcopy(dict(metadata)))
+        result = collector(prepared, readonly_metadata)
+        if not isinstance(result, CollectedInputManifest):
+            raise TypeError(
+                f"Input manifest collector {collector!r} must return CollectedInputManifest, "
+                f"got {type(result).__name__}"
+            )
+        collected_items.append(result)
     return _merge_collected_input_manifests(collected_items)
+
+
+def _deep_merge_mapping(target: dict[str, Any], incoming: Mapping[str, Any]) -> None:
+    for key, value in incoming.items():
+        existing = target.get(key)
+        if isinstance(existing, dict) and isinstance(value, Mapping):
+            _deep_merge_mapping(existing, value)
+        else:
+            target[key] = copy.deepcopy(value)
 
 
 def _merge_collected_input_manifests(items: list[CollectedInputManifest]) -> CollectedInputManifest:
     files: dict[str, Any] = {}
     sections: dict[str, Any] = {}
     for item in items:
-        files.update(item.files)
-        sections.update(item.sections)
+        if not isinstance(item, CollectedInputManifest):
+            raise TypeError(
+                f"Expected CollectedInputManifest item, got {type(item).__name__}"
+            )
+        _deep_merge_mapping(files, item.files)
+        _deep_merge_mapping(sections, item.sections)
     return CollectedInputManifest(files=files, sections=sections)

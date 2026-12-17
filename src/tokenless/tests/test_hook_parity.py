@@ -450,17 +450,30 @@ class PathListHooks(unittest.TestCase):
         self.assertEqual(self.restore(output["stdout"]), source["stdout"])
         self.assertEqual({**output, "stdout": source["stdout"]}, source)
 
-        self.assertEqual(self.run_response(source, agent="qwenwork"), {})
-        clean_shell = {
+        qwenwork_with_meta = self.replacement(self.run_response(source, agent="qwenwork"))
+        self.assertIsInstance(qwenwork_with_meta, str)
+        qwenwork_stdout, qwenwork_stderr = qwenwork_with_meta.split("\n[stderr]\n", 1)
+        self.assertEqual(self.restore(qwenwork_stdout), source["stdout"])
+        self.assertEqual(qwenwork_stderr, source["stderr"])
+
+        qwencode_shell = {
+            "kind": "completed",
             "stdout": self.paths(),
             "stderr": "",
-            "exit_code": 0,
+            "exitCode": 0,
+            "signal": None,
             "interrupted": False,
-            "duration_ms": 123,
+            "telemetryExecutionId": "exec-1",
+            "noOutputExpected": False,
         }
-        qwenwork_output = self.replacement(self.run_response(clean_shell, agent="qwenwork"))
+        qwenwork_output = self.replacement(self.run_response(qwencode_shell, agent="qwenwork"))
         self.assertIsInstance(qwenwork_output, str)
-        self.assertEqual(self.restore(qwenwork_output), clean_shell["stdout"])
+        self.assertEqual(self.restore(qwenwork_output), qwencode_shell["stdout"])
+
+        self.assertEqual(
+            self.run_response({**qwencode_shell, "signal": "SIGTERM"}, agent="qwenwork"),
+            {},
+        )
 
     def test_files_disabled_domain_and_mixed_results_are_not_replaced(self):
         source = self.paths()

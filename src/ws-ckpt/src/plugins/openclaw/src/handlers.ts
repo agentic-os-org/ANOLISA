@@ -14,7 +14,7 @@ import {
 } from "./state.js";
 import { parseWorkspaceCleanupJson } from "./config.js";
 import { persistConfig } from "./persist.js";
-import { CrontabManager, parseSchedulesUpdate } from "./cron.js";
+import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -219,7 +219,13 @@ export async function handleListCheckpoints(): Promise<{
     return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager!.listCheckpoints();
+    const manager = pluginState.manager!;
+    const store = manager.getStore();
+    const deletions = store.deletionCount;
+    const checkpoints = await manager.listCheckpoints();
+    if (deletions !== store.deletionCount) {
+      return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
+    }
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
@@ -236,9 +242,16 @@ export async function handleListCheckpoints(): Promise<{
         ? `summary (omitted: ${(cp.omittedFields ?? []).join(", ") || "details"})`
         : "full",
     ]);
-    const widths = header.map((h, i) =>
-      Math.max(h.length, ...rows.map((r) => r[i].length)),
-    );
+    // The CLI aggregates pages. Spreading every row into Math.max can
+    // exceed the runtime's argument limit. Bound only alignment padding:
+    // padEnd preserves longer values without expanding every other row.
+    const maxAlignmentWidth = 96;
+    const widths = header.map((h) => h.length);
+    for (const row of rows) {
+      for (let i = 0; i < row.length; i++) {
+        widths[i] = Math.max(widths[i], Math.min(row[i].length, maxAlignmentWidth));
+      }
+    }
     const fmt = (cols: string[]) =>
       cols.map((c, i) => c.padEnd(widths[i])).join("  ");
     const lines: string[] = [
@@ -246,8 +259,8 @@ export async function handleListCheckpoints(): Promise<{
       "",
       fmt(header),
       widths.map((w) => "-".repeat(w)).join("  "),
-      ...rows.map(fmt),
     ];
+    for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -472,8 +485,10 @@ export async function handleConfig(
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
+      const duration = String(value).trim();
+
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (duration === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -482,13 +497,20 @@ export async function handleConfig(
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
 
-      // --- set path ---
+      // The CLI interprets a unitless integer as a snapshot count.
+      if (/^\+?[0-9]+$/.test(duration)) {
+        return {
+          text: "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), e.g. 7d. Use maxSnapshotsNum for a snapshot count.",
+          isError: true,
+        };
+      }
+
       const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
+      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: duration });
       if (result.exitCode !== 0) {
         return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
       }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${value} (auto-cleanup enabled, keep ${value})`, isError: false };
+      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${duration} (auto-cleanup enabled, keep ${duration})`, isError: false };
     }
 
     if (key === "autoCheckpoint") {
@@ -611,9 +633,15 @@ export async function handleConfig(
       if (persistErr) {
         warnings += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
       }
-      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules))) {
-        warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-          "Config saved but cron snapshots will not run until next session start or manual retry.";
+      const diagnostics: CronSyncDiagnostics = {};
+      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
+        if (diagnostics.lockError) {
+          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
+            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
+        } else {
+          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
+            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        }
       }
       return {
         text: `cronSchedules updated: ${parsed.schedules.length > 0 ? JSON.stringify(parsed.schedules) : "(disabled)"}` + warnings,

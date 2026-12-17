@@ -675,18 +675,6 @@ impl LegacyHttpConnection {
 
     async fn next_event(&mut self) -> Result<(Option<String>, String), String> {
         loop {
-            let chunk = self
-                .sse_stream
-                .next()
-                .await
-                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
-            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
-                return Err(format!(
-                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
-                ));
-            }
-            self.line.extend_from_slice(&chunk);
-
             while let Some(newline) = self.line.iter().position(|byte| *byte == b'\n') {
                 let mut line: Vec<u8> = self.line.drain(..=newline).collect();
                 line.pop();
@@ -716,6 +704,19 @@ impl LegacyHttpConnection {
                     self.event_data.push(data.to_string());
                 }
             }
+
+            // A single chunk can contain more than one complete event.
+            let chunk = self
+                .sse_stream
+                .next()
+                .await
+                .ok_or_else(|| "legacy MCP SSE stream closed".to_string())??;
+            if self.line.len() + chunk.len() > MAX_MCP_MESSAGE_BYTES {
+                return Err(format!(
+                    "legacy MCP SSE response exceeds maximum size of {MAX_MCP_MESSAGE_BYTES} bytes"
+                ));
+            }
+            self.line.extend_from_slice(&chunk);
         }
     }
 
@@ -1343,6 +1344,23 @@ mod tests {
                 "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n",
             )
             .await;
+
+            let (method, _, message) = read_request(&mut post_reader).await;
+            let request = message.unwrap();
+            assert_eq!(method, "POST");
+            assert_eq!(request["method"], "tools/call");
+            assert_eq!(request["params"]["name"], "echo");
+            write_response(&mut post_writer, "202 Accepted", None, None, "").await;
+            let reply = format!(
+                "event: message\ndata: {}\n\n",
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": { "content": [{ "type": "text", "text": "receipt-042" }] },
+                })
+            );
+            write_sse_chunk(&mut sse_writer, &format!(": heartbeat\n\n{reply}")).await;
+            sse_writer.write_all(b"0\r\n\r\n").await.unwrap();
         });
 
         let config = McpServerConfig {
@@ -1357,10 +1375,12 @@ mod tests {
             allowed_tools: None,
         };
         let workspace = std::path::PathBuf::from("/tmp/test-workspace");
-        let (_, tools) = McpClient::connect("test", &config, &workspace)
+        let (client, tools) = McpClient::connect("test", &config, &workspace)
             .await
             .unwrap();
         assert_eq!(tools.len(), 1);
+        let result = client.call_tool("echo", json!({})).await.unwrap();
+        assert_eq!(result["content"][0]["text"], "receipt-042");
         server.await.unwrap();
     }
 }

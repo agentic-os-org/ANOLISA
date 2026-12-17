@@ -997,6 +997,31 @@ fn command_with_a_secret_program_also_claims_the_program_field() {
 }
 
 #[test]
+fn append_secret_assignment_stays_out_of_the_audit_record() {
+    let root = private_root();
+    let mut recorder = recording_recorder(&root);
+    let secret = "append-secret-command-value";
+    let started = ShellEvent::command_started(
+        "session-1",
+        "cmd-1",
+        format!("MY_SECRET_KEY+={secret} /usr/bin/true"),
+        "/tmp/work",
+        1,
+    );
+    recorder.observe_shell_events(&[started]);
+    drop(recorder);
+    let content = walk_segment_text(&root);
+
+    assert!(!content.contains(secret), "{content}");
+    assert_eq!(
+        redaction_claim(&root, "shell.command.started"),
+        dropped_claim(&["command", "cwd", "program"]),
+        "an append assignment must redact the program field like a plain one"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn approval_events_claim_only_the_hashed_preview() {
     let root = private_root();
     let mut recorder = recording_recorder(&root);

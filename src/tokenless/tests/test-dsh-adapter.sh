@@ -245,6 +245,16 @@ const isolatedPath = join(tmp, 'isolated-path')
 mkdirSync(isolatedPath)
 symlinkSync(process.execPath, join(isolatedPath, 'node'))
 process.env.PATH = isolatedPath
+for (const [responseCompressionEnabled, replacement] of [
+  [false, 'none'], [true, 'lossless_only'],
+]) {
+  const preTool = register({
+    tokenlessBin: binary, rtkEnabled: true, responseCompressionEnabled,
+  }).preTool
+  clearRequests()
+  await preTool(shellExec, async () => allow)
+  assert.equal(requests()[0].request.input.capabilities.post_tool_replacement, replacement)
+}
 clearRequests()
 await listener(exec, success('ordinary output'), async () => ({ kind: 'accept' }))
 assert.equal(

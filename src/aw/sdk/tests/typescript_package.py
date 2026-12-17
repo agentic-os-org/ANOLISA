@@ -63,7 +63,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         names = [member.name for member in archive.getmembers() if member.isfile()]
     expected = {"package/" + path for path in """
         README.md package.json examples/application.mjs examples/custom-profile.mjs examples/language-source.mjs
-        examples/session-tool/prepare.mjs
+        examples/file-worker.mjs examples/session-tool/prepare.mjs
         dist/LICENSE dist/native/shared/scope.mjs dist/native/shared/transport.mjs dist/native/shared/tool-hooks.mjs
         dist/vendor/es-module-lexer/LICENSE dist/vendor/es-module-lexer/lexer.mjs
     """.split()}
@@ -72,7 +72,7 @@ def assert_core_tarball_boundary(artifact: Path) -> None:
         expected.update(f"package/dist/{stem}.{ext}" for ext in ("mjs", "d.ts"))
     expected.update("package/dist/" + filename for filename in """
         admission.mjs approval.mjs client.mjs codex-worker-approval.mjs codex-worker-lifecycle.py codex-worker-rpc.mjs
-        control.mjs deployment.mjs index.d.ts profile-call.mjs profile-callable.mjs
+        control.mjs deployment.mjs execution-context.mjs index.d.ts profile-call.mjs profile-callable.mjs
         profile-connection.mjs profile-eval.mjs profile-loader.mjs profile-patch.mjs
         profile-set.mjs profile-worker.mjs source-helpers.mjs source-mutation.mjs
         source-profile.mjs transport.mjs tid-carrier.c tid_session_abi.h

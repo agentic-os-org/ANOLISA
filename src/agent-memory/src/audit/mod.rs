@@ -194,15 +194,24 @@ impl AuditLogger {
     }
 
     pub fn log(&self, entry: AuditEntry) -> Result<()> {
-        let line = serde_json::to_string(&entry)? + "\n";
-        {
-            let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            f.write_all(line.as_bytes())?;
-            f.sync_all()?;
-        }
+        self.log_with_fanout(&entry, journald::fanout)
+    }
+
+    fn log_with_fanout(&self, entry: &AuditEntry, fanout: impl FnOnce(&AuditEntry)) -> Result<()> {
+        // Release the file lock before contacting journald. Even when the
+        // append fails, try the second sink and return the original error.
+        let disk_result = self.append(entry);
         if self.journald_enabled {
-            journald::fanout(&entry);
+            fanout(entry);
         }
+        disk_result
+    }
+
+    fn append(&self, entry: &AuditEntry) -> Result<()> {
+        let line = serde_json::to_string(entry)? + "\n";
+        let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        f.write_all(line.as_bytes())?;
+        f.sync_all()?;
         Ok(())
     }
 
@@ -215,6 +224,36 @@ impl AuditLogger {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn disk_failures_preserve_the_error_and_still_fan_out_when_enabled() {
+        // /dev/full fails write_all. /dev/null accepts the write but fails sync_all.
+        for (device, errno) in [
+            ("/dev/full", nix::libc::ENOSPC),
+            ("/dev/null", nix::libc::EINVAL),
+        ] {
+            for enabled in [true, false] {
+                let logger = AuditLogger {
+                    path: device.into(),
+                    file: Mutex::new(OpenOptions::new().write(true).open(device).unwrap()),
+                    journald_enabled: enabled,
+                };
+                let entry = AuditEntry::new("mem_read").path("a.md").bytes(7);
+                let mut sent = false;
+                let result = logger.log_with_fanout(&entry, |event| {
+                    assert!(logger.file.try_lock().is_ok());
+                    assert_eq!(event.path, entry.path);
+                    assert_eq!(event.bytes, entry.bytes);
+                    sent = true;
+                });
+                assert!(matches!(
+                    result,
+                    Err(crate::error::MemoryError::Io(e)) if e.raw_os_error() == Some(errno)
+                ));
+                assert_eq!(sent, enabled, "{device}");
+            }
+        }
+    }
 
     #[test]
     fn appends_jsonl_lines() {

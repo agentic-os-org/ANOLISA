@@ -171,7 +171,9 @@ def _read_turns(connection: sqlite3.Connection, store_path: Path) -> tuple[str, 
         except (TypeError, ValueError):
             continue
         message = event.get("message") if isinstance(event, dict) else None
-        usage = message.get("usage") if isinstance(message, dict) else None
+        if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+            continue
+        usage = message.get("usage")
         if not isinstance(usage, dict):
             continue
         if not turns:
@@ -264,9 +266,8 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
     The profile directory name is the instance id, as written by the runner.
 
     Raises:
-        SqliteUsageError: ``profiles_root`` does not exist, or a profile that
-            exists holds no agent store. Both cases would otherwise produce an
-            empty report that reads like a run where no tokens were spent.
+        SqliteUsageError: The root is missing or contains no profiles, or a
+            profile does not contain exactly one agent store.
     """
     if not profiles_root.is_dir():
         raise SqliteUsageError(f"profiles root not found: {profiles_root}")
@@ -281,6 +282,8 @@ def read_profiles_usage(profiles_root: Path) -> dict[str, SessionUsage]:
                 f"profile {profile_dir} holds {len(stores)} agent stores; per-instance attribution needs exactly one"
             )
         usages[profile_dir.name] = read_store_usage(stores[0])
+    if not usages:
+        raise SqliteUsageError(f"no profiles under profiles root: {profiles_root}")
     return usages
 
 

@@ -288,9 +288,7 @@ def thin(rows: list[dict], maximum: int, min_chars: int) -> list[dict]:
     for row in rows:
         if row["original"] == row["compressed"] or len(row["original"]) < min_chars:
             continue
-        key = hashlib.sha256(
-            (row["original"] + "\0" + row["compressed"]).encode()
-        ).hexdigest()
+        key = (row["original"], row["compressed"])
         if key not in seen:
             seen.add(key)
             unique.append(row)

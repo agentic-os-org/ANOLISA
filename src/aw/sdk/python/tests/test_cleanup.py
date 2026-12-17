@@ -22,6 +22,99 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         await self.instance.connect()
         self.task = await self.instance.task()
 
+    async def test_listener_recovers_released_registration_in_same_service(self) -> None:
+        instance = self.instance
+        instance.reconnect_ms = 100
+        instance.listen(automatic=True)
+        await self.fixture.until(lambda: instance.application_id)
+        for _ in range(2):
+            previous = instance.connection
+            # Release the root at the Service only, leaving the listener's handle stale.
+            await instance._release_registration(previous.copy())
+            await self.fixture.until(
+                lambda: instance.state == "ready" and instance.connection is not previous
+            )
+            self.assertEqual(instance.connection["identity"], previous["identity"])
+            self.assertNotEqual(instance.connection["handle"], previous["handle"])
+            async with await instance.task() as task:
+                self.assertTrue(task._active_scope())
+        self.assertFalse(self.task._active_scope())
+        await self.task.close()
+        status = await rpc(self.fixture.endpoint, None, {"method": "status"}, 500)
+        self.assertEqual(status["result"]["bindings"], 1)
+
+    async def test_late_poll_timeout_preserves_replacement_task(self) -> None:
+        instance = self.instance
+        instance.reconnect_ms = 100
+        instance.listen(automatic=True)
+        await self.fixture.until(lambda: instance.application_id)
+        call = instance.controller.call
+        task = next_poll = None
+
+        async def late_timeout(command):
+            nonlocal task, next_poll
+            reply = await call(command)
+            if command["action"] == "poll":
+                if task is not None:
+                    next_poll = command
+                elif command["handle"] is None:
+                    # The application reconnects before the old poll reports its timeout.
+                    await instance.connect()
+                    task = await instance.task()
+                    raise AwError("ETIMEDOUT", unavailable=True, request_sent=True)
+            return reply
+
+        with patch.object(instance.controller, "call", late_timeout):
+            await instance._release_registration(instance.connection.copy())
+            await self.fixture.until(lambda: next_poll is not None)
+        self.assertEqual(next_poll["handle"], task.connection["handle"])
+        self.assertIs(instance.connection, task.connection)
+        self.assertTrue(task._active_scope())
+        await task.call({"method": "status"})
+        await task.close()
+
+    async def test_listener_confirms_terminal_state_for_the_current_handle(self) -> None:
+        instance = self.instance
+        connection = instance.connection
+        with patch.object(Controller, "loop", return_value=None):
+            instance.listen(automatic=True)
+        controller = instance.controller
+        await controller.cycle()
+        for snapshot in (
+            {"state": "closing", "handle": connection["handle"]},
+            {"state": "released", "handle": {"wrong": "registration"}},
+        ):
+            with (
+                patch.object(controller, "call", side_effect=AwError("sdk_control_not_ready")),
+                patch.object(instance, "_registration", return_value=snapshot),
+                self.assertRaisesRegex(AwError, "^sdk_control_not_ready$"),
+            ):
+                await controller.poll()
+            self.assertIs(instance.connection, connection)
+            self.assertTrue(self.task._active_scope())
+
+    async def test_pending_detach_precedes_recovery_of_released_registration(self) -> None:
+        await self.task.close()
+        instance = self.instance
+        # Drive each poll explicitly so the detach arrives between two polls.
+        with patch.object(Controller, "loop", return_value=None):
+            instance.listen(automatic=True)
+        controller = instance.controller
+        await controller.cycle()
+        await instance._release_registration(instance.connection.copy())
+        await controller.call({
+            "action": "request",
+            "application_id": instance.application_id,
+            "request_id": "detach",
+            "intent": "detach",
+            "timeout_ms": 3000,
+        })
+        await controller.cycle()
+        await controller.cycle()
+        self.assertFalse(controller.enabled)
+        self.assertEqual(instance.state, "detached")
+        self.assertIsNone(instance.connection)
+
     async def test_failed_event_drain_fences_only_its_task(self) -> None:
         sibling = await self.instance.task()
         original = ValueError("native failure")

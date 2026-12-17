@@ -111,9 +111,15 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         let mut value = config();
         value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!(endpoint);
-        assert!(
-            matches!(resolve(&bytes(&value), None), Err(crate::Error::Rejected(actual)) if actual == code)
-        );
+        let error =
+            aw_config::service_paths::resolve(Path::new(state), Path::new(endpoint)).unwrap_err();
+        assert_eq!(error.to_string(), code);
+        assert!(matches!(
+            resolve(&bytes(&value), None),
+            Err(crate::Error::Configuration(
+                aw_config::Error::Invariant { .. }
+            ))
+        ));
     }
     let mut value = config();
     value["spec"]["daemon"]["state_dir"] = json!("/run/aw");
@@ -123,15 +129,21 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         Path::new("/run/aw/aw.sock")
     );
     for (length, accepted) in [(98, true), (99, false)] {
-        value["spec"]["daemon"]["state_dir"] = json!(format!("/{}", "x".repeat(length)));
+        let state = format!("/{}", "x".repeat(length));
+        value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!("auto");
         let result = resolve(&bytes(&value), None);
         if accepted {
             assert_eq!(result.unwrap().socket.as_os_str().len(), 107);
         } else {
-            assert!(
-                matches!(result, Err(crate::Error::Rejected(code)) if code == "service_socket_path_too_long")
-            );
+            let error = aw_config::service_paths::resolve(Path::new(&state), Path::new("auto"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "service_socket_path_too_long");
+            assert!(matches!(
+                result,
+                Err(crate::Error::Configuration(aw_config::Error::Invariant { path, .. }))
+                    if path == "/spec/daemon/state_dir"
+            ));
         }
     }
 }
@@ -168,6 +180,91 @@ fn snapshots_keep_original_bytes_and_reject_existing_content_changes() {
     fs::write(&snapshot, b"different").unwrap();
     fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o400)).unwrap();
     assert!(files::snapshot(&paths, &document).is_err());
+}
+
+fn snapshot_config(state: &Path) -> (ServicePaths, Vec<u8>) {
+    let mut value = config();
+    value["spec"]["daemon"]["state_dir"] = json!(state);
+    let document = bytes(&value);
+    (resolve(&document, None).unwrap(), document)
+}
+
+#[test]
+fn failed_snapshot_write_leaves_directory_clean_for_retry() {
+    const CHILD_STATE: &str = "AW_TEST_FAILED_SNAPSHOT_WRITE_STATE";
+    if let Some(state) = std::env::var_os(CHILD_STATE) {
+        let (paths, document) = snapshot_config(Path::new(&state));
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: the limit pointers are valid. Signal and limit changes are
+        // confined to this child so parallel tests and the retry are unaffected.
+        unsafe {
+            libc::alarm(30);
+            assert_ne!(libc::signal(libc::SIGXFSZ, libc::SIG_IGN), libc::SIG_ERR);
+            assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit), 0);
+            limit.rlim_cur = 16;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let error = files::snapshot(&paths, &document).unwrap_err();
+        assert!(
+            matches!(&error, crate::Error::Io(e) if e.kind() == io::ErrorKind::FileTooLarge),
+            "{error}"
+        );
+        let path = paths
+            .state_dir
+            .join(format!("config-{}.yaml", paths.config_revision));
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(fs::read_dir(&paths.state_dir).unwrap().count(), 0);
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env(CHILD_STATE, &fixture.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed with status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let (paths, document) = snapshot_config(&fixture.0);
+    let path = files::snapshot(&paths, &document).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), document);
+    assert_eq!(fs::metadata(path).unwrap().mode() & 0o7777, 0o400);
+}
+
+#[test]
+fn concurrent_snapshots_publish_one_complete_file() {
+    let fixture = Fixture::new();
+    let (paths, document) = snapshot_config(&fixture.0);
+    let expected = paths
+        .state_dir
+        .join(format!("config-{}.yaml", paths.config_revision));
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let path = files::snapshot(&paths, &document).unwrap();
+                    assert_eq!(path, expected);
+                    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o7777, 0o400);
+                    assert_eq!(fs::read(path).unwrap(), document);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    });
+    assert_eq!(fs::read_dir(&paths.state_dir).unwrap().count(), 1);
 }
 
 #[test]

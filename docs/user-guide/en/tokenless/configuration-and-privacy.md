@@ -226,6 +226,21 @@ quadratically with nesting depth, so such pages are not parsed at all.
 It only adopts output when both characters decrease and the heuristic token estimate
 saves at least 16 tokens, including the notice and recovery instruction.
 
+Inline code whose text starts or ends with a backtick gets one padding space at each
+end inside its delimiters; CommonMark removes those spaces when rendering. Adjacent
+code spans are separated by an empty HTML comment (`<!-- -->`) to prevent their
+delimiters from merging without adding a visible space. Raw-text consumers see the
+padding and comment markup; renderers with raw HTML disabled display the comment
+literally, although the code spans remain separate. Consumers can ignore this
+generated separator as markup. Literal backslashes immediately before a generated
+opening code-span delimiter are doubled, including when the run starts outside a link
+and continues inside its fallback text. CommonMark then preserves both the
+backslashes and the code span. These rules also apply to HTML rendered as
+Markdown inside JSON string values. Literal backticks in ordinary text remain
+unescaped and can disrupt Markdown parsing next to a code span. If they form
+an unintended code span, its contents can include the literal separator even
+when raw HTML is enabled.
+
 The emitted operation is `html_extraction` and recoverability is `retrievable`, not
 `lossless`: markup and the removed elements are not in the visible output. Follow the
 emitted shell or tool instruction to retrieve the received original while it is in
@@ -472,6 +487,11 @@ host agent to enable it; unset the variable or set it to `0` to disable it. `1`,
 general compression switch and is not a `config.json` field. With it enabled,
 `TOKENLESS_COMPRESSION_ENABLED=0` measures candidates but returns the original.
 
+Mixed compression skips recognized diffs, build logs and search results even when
+their own route is disabled or does not handle the input source. For example, with
+`TOKENLESS_DIFF_COMPRESSION_ENABLED=0`, it leaves JSON arrays in patch context
+lines intact so the patch can still be applied.
+
 Python `TokenlessConfig` reads this environment variable by default; an explicit
 `mixed_content_enabled` argument takes precedence. Rust and direct native binding
 callers set `RuntimeConfig.mixed_content_enabled` to `true` or pass the native
@@ -603,7 +623,7 @@ TTL means that `retrieve` no longer returns an entry after one hour. Expired row
 
 ### SLS excludes original text
 
-Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
+Tokenless SLS JSONL includes the component, operation, session/tool-use identifiers, the host trace identity when one was propagated, the compression mode (`active` or `dry-run`), and character/token metrics. It does not include `before_text` or `after_text`. Identifiers can still be organizational runtime metadata and should follow the platform's log policy.
 
 ## Guidance for sensitive workloads
 

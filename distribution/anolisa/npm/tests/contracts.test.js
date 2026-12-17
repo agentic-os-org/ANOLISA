@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  copyFileSync,
+  chmodSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,18 +19,25 @@ import { tmpdir, platform, arch } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COMPONENT_CONTRACTS, copyIntegrationContracts } from '../scripts/contracts.js';
+import { packagePlatform } from '../scripts/package-npm.js';
+import { targetForSelector } from '../scripts/platforms.js';
 
 const npmRoot = fileURLToPath(new URL('..', import.meta.url));
 const root = mkdtempSync(join(tmpdir(), 'anolisa-npm-contracts-'));
 try {
-  const payload = join(root, 'payload');
-  mkdirSync(join(payload, 'bin'), { recursive: true });
-  writeFileSync(join(payload, 'bin', 'anolisa'), '#!/bin/sh\nexit 0\n');
-  copyFileSync(
-    join(npmRoot, 'platforms', `${platform()}-${arch()}`, 'package.json'),
-    join(payload, 'package.json'),
+  const binaries = join(root, 'binaries');
+  mkdirSync(binaries);
+  for (const name of ['anolisa', 'anolisa-telemetry']) {
+    writeFileSync(join(binaries, name), '#!/bin/sh\nexit 0\n');
+    chmodSync(join(binaries, name), 0o755);
+  }
+  process.env.npm_config_cache = join(root, 'cache');
+  process.env.npm_config_offline = 'true';
+  const payload = packagePlatform(
+    targetForSelector(`${platform()}-${arch()}`),
+    join(binaries, 'anolisa'),
+    join(root, 'dist'),
   );
-  copyIntegrationContracts(dirname(npmRoot), payload);
   const packed = spawnSync('npm', ['pack', '--json', '--dry-run', '--ignore-scripts'], {
     cwd: payload,
     encoding: 'utf8',
@@ -43,9 +50,14 @@ try {
   });
   assert.ifError(packed.error);
   assert.equal(packed.status, 0, packed.stderr);
-  const files = JSON.parse(packed.stdout)[0].files.map((file) => file.path).sort();
+  const inventory = JSON.parse(packed.stdout)[0].files;
+  for (const name of ['anolisa', 'anolisa-telemetry']) {
+    assert.equal(inventory.find((file) => file.path === `bin/${name}`).mode & 0o777, 0o755);
+  }
+  const files = inventory.map((file) => file.path).sort();
   assert.deepEqual(files, [
     'bin/anolisa',
+    'bin/anolisa-telemetry',
     'package.json',
     ...COMPONENT_CONTRACTS.map(
       (component) => `share/anolisa/components/${component}/component.toml`,

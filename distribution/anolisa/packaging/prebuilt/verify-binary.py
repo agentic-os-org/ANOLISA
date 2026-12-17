@@ -36,20 +36,33 @@ def main() -> int:
     if set(metadata) != {"version", "target_os", "target_arch", "binaries"}:
         raise SystemExit(f"ERROR: unexpected fields in {args.metadata}")
     binaries = metadata.get("binaries")
-    if not isinstance(binaries, dict) or set(binaries) != {"anolisa"}:
-        raise SystemExit(f"ERROR: {args.metadata} must identify only the anolisa binary")
+    if not isinstance(binaries, dict):
+        raise SystemExit(f"ERROR: {args.metadata} must contain a [binaries] table")
+    # The CLI is mandatory. The telemetry worker is optional: a CLI-only
+    # artifact matches the installer's CLI fallback, so a metadata table
+    # without it stays valid — but a declared worker is verified like the CLI,
+    # and unknown names are rejected so a typo cannot drop a binary silently.
+    unknown = sorted(set(binaries) - {"anolisa", "anolisa-telemetry"})
+    if unknown:
+        raise SystemExit(
+            f"ERROR: {args.metadata} declares unknown binaries: {', '.join(unknown)}"
+        )
+    if "anolisa" not in binaries:
+        raise SystemExit(f"ERROR: {args.metadata} must identify the anolisa CLI binary")
     if (
         metadata.get("version") != args.version
         or metadata.get("target_os") != args.os
         or metadata.get("target_arch") != args.arch
     ):
         raise SystemExit(f"ERROR: {args.metadata} target identity does not match the package")
-    try:
-        digest = sha256_file(args.binary)
-    except OSError as error:
-        raise SystemExit(f"ERROR: cannot read {args.binary}: {error}") from error
-    if binaries.get("anolisa") != digest:
-        raise SystemExit(f"ERROR: {args.binary} checksum does not match {args.metadata}")
+    for name in binaries:
+        binary = args.binary.with_name(name)
+        try:
+            digest = sha256_file(binary)
+        except OSError as error:
+            raise SystemExit(f"ERROR: cannot read {binary}: {error}") from error
+        if binaries.get(name) != digest:
+            raise SystemExit(f"ERROR: {binary} checksum does not match {args.metadata}")
     return 0
 
 

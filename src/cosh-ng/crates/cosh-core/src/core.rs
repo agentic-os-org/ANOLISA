@@ -1569,22 +1569,94 @@ impl CoshCore {
                             attempt,
                             "rejected malformed tool arguments"
                         );
-                        let result = self.reject_tool_arguments(
-                            tool_scope,
+                        let hook_input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                            .unwrap_or_else(|_| serde_json::Value::String(tc.arguments.clone()));
+                        let error_message = invalid_arguments_message(
                             &tc.name,
-                            &tc.id,
-                            &tool_data,
-                            invalid_arguments_message(
-                                &tc.name,
-                                &parse_error,
-                                attempt,
-                                MAX_INVALID_ARGUMENT_ATTEMPTS,
-                            ),
+                            &parse_error,
+                            attempt,
+                            MAX_INVALID_ARGUMENT_ATTEMPTS,
                         );
+                        let post_hook = self
+                            .hook_system
+                            .fire_post_tool_use(
+                                &self.session_id,
+                                &cwd_str,
+                                &tc.id,
+                                &tc.name,
+                                &hook_input,
+                                &error_message,
+                                None,
+                            )
+                            .await;
+                        self.emit_hook_notifications(
+                            writer,
+                            &post_hook.notifications,
+                            Some(&tc.id),
+                        );
+                        self.audit.record_hook_decision(
+                            tool_scope,
+                            "post_tool_use",
+                            hook_outcome(&post_hook.decision),
+                            hook_decision_name(&post_hook.decision),
+                        );
+                        let error_message = if let HookDecision::Block(reason) = &post_hook.decision
+                        {
+                            format!("Post-tool hook denied: {reason}")
+                        } else if post_hook.updated_tool_response.is_some()
+                            || post_hook.additional_context.is_some()
+                        {
+                            let base = post_hook
+                                .updated_tool_response
+                                .as_deref()
+                                .unwrap_or(&error_message);
+                            if let Some(ref extra) = post_hook.additional_context {
+                                format!("{base}\n[Hook context] {extra}")
+                            } else {
+                                base.to_string()
+                            }
+                        } else {
+                            error_message
+                        };
+                        let result = ToolResult::error(error_message);
                         // Closes the pending tool in the UI before the run ends, so
                         // the last thing on screen is the failure, not a tool that
                         // looks like it is still generating arguments.
                         self.emit_provider_native_tool_result(writer, &tc.id, &result);
+                        let failure_hook = self
+                            .hook_system
+                            .fire_post_tool_use_failure(
+                                &self.session_id,
+                                &cwd_str,
+                                &tc.id,
+                                &tc.name,
+                                &hook_input,
+                                &result.output,
+                                None,
+                            )
+                            .await;
+                        self.emit_hook_notifications(
+                            writer,
+                            &failure_hook.notifications,
+                            Some(&tc.id),
+                        );
+                        self.audit.record_hook_decision(
+                            tool_scope,
+                            "post_tool_use_failure",
+                            AuditOutcomeStatus::Success,
+                            if failure_hook.sandbox_bypass_request.is_some() {
+                                "sandbox_bypass_requested"
+                            } else {
+                                "observed"
+                            },
+                        );
+                        let _ = self.reject_tool_arguments(
+                            tool_scope,
+                            &tc.name,
+                            &tc.id,
+                            &tool_data,
+                            result.output,
+                        );
                         if attempt >= MAX_INVALID_ARGUMENT_ATTEMPTS {
                             // Held, not returned: the assistant message already
                             // declared every call in this batch, and the loop must
@@ -1687,6 +1759,8 @@ impl CoshCore {
                     hook_status,
                     hook_decision,
                 );
+                let approval_reasons = hook_result.approval_reasons.clone();
+                let pre_hook_context = hook_result.additional_context.as_deref();
 
                 let (outcome, params) = match hook_result.decision {
                     HookDecision::Block(reason) | HookDecision::HookFailure(reason) => {
@@ -1993,10 +2067,17 @@ impl CoshCore {
                                 }
                                 ApprovalResult::Denied(reason) => {
                                     self.metrics.approval_deny += 1;
-                                    ToolResult::error(format!(
+                                    let mut message = format!(
                                         "Tool call denied: {}",
                                         reason.unwrap_or_else(|| "no reason given".to_string())
-                                    ))
+                                    );
+                                    if !approval_reasons.is_empty() {
+                                        message.push_str(
+                                            " The tool did not run. Approval was required: ",
+                                        );
+                                        message.push_str(&approval_reasons.join("; "));
+                                    }
+                                    ToolResult::error(message)
                                 }
                                 ApprovalResult::Interrupted => {
                                     self.metrics.approval_deny += 1;
@@ -2065,21 +2146,26 @@ impl CoshCore {
                 );
 
                 // Precedence: block/deny > updated response > original,
-                // then append additional context.
+                // then append the PreToolUse context and the PostToolUse
+                // context in firing order. A deny drops both, matching the
+                // `PreToolUseResult::additional_context` contract.
                 let mut result = if let HookDecision::Block(reason) = &post_hook.decision {
                     ToolResult::error(format!("Post-tool hook denied: {reason}"))
                 } else if post_hook.updated_tool_response.is_some()
                     || post_hook.additional_context.is_some()
+                    || pre_hook_context.is_some()
                 {
-                    let base = post_hook
+                    let mut output = post_hook
                         .updated_tool_response
                         .as_deref()
-                        .unwrap_or(&result.output);
-                    let output = if let Some(ref extra) = post_hook.additional_context {
-                        format!("{base}\n[Hook context] {extra}")
-                    } else {
-                        base.to_string()
-                    };
+                        .unwrap_or(&result.output)
+                        .to_string();
+                    for extra in pre_hook_context
+                        .into_iter()
+                        .chain(post_hook.additional_context.as_deref())
+                    {
+                        output = format!("{output}\n[Hook context] {extra}");
+                    }
                     ToolResult {
                         output,
                         // Preserve the original is_error flag on normal replacement.
@@ -2111,6 +2197,13 @@ impl CoshCore {
                         )
                         .await;
                     self.emit_hook_notifications(writer, &failure_hook.notifications, Some(&tc.id));
+                    // Mirror the PostToolUse context contract: the failure
+                    // hook's additional_context is appended to the failing
+                    // tool result so the next provider request carries it. A
+                    // later sandbox-bypass retry replaces this result entirely.
+                    if let Some(ref extra) = failure_hook.additional_context {
+                        result.output = format!("{}\n[Hook context] {extra}", result.output);
+                    }
                     let bypass_requested = failure_hook.sandbox_bypass_request.is_some();
                     self.audit.record_hook_decision(
                         tool_scope,

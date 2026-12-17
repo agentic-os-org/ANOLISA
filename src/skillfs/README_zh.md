@@ -438,6 +438,11 @@ scripts/          build.sh、test.sh 与可选 POSIX harness
   - 验证 skill 目录中物理文件的 passthrough read。
   - 验证通过 `SIGTERM` 干净卸载。
 - [用 Hermes 验证挂载的插件（可选）](docs/testing/plugin-consumers_zh.md)
+- [公开插件兼容性测试](docs/testing/plugin-corpus_zh.md)。
+  [工作流](https://github.com/agentic-os-org/ANOLISA/actions/workflows/skillfs-plugin-compatibility.yaml)
+  每周在 `main` 上运行。手动检查时，选择 `main` 分支并点击 **Run workflow**。
+  从运行页面下载 `skillfs-plugin-compatibility`，查看每个包的测试结果。
+  兼容性检查失败时也会保留日志。
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - 可选 external POSIX harness；普通 `cargo test` 不依赖它。
 

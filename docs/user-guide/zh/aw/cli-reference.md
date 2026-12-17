@@ -8,7 +8,7 @@
 ## 语法与帮助
 
 - 大写占位符（`FILE`、`DIR`、`TARGET`）须替换为实际值；`ABS_FILE`、`ABS_DIR`、`ABS_PATH` 要求绝对路径。
-- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。除可重复的 `--template-var` 和位置参数外，每个选项只提供一次。
+- 选项必须写在对应子命令之后，AW 不提供全局 `--config` 或 `--json`。`--template-var`、`aw plan` 的 `--source` 和位置参数可重复使用。其他选项只提供一次。
 - 公开命令均支持 `-h` / `--help`，根命令支持 `-V` / `--version`；帮助或版本标志只能出现一次且放在末尾，不会加载配置或启动服务。
 - `--agent TARGET` 选择 `spec.agents` 下的目标名（如 `qoder`），不会安装该 Agent。AW 不展开 YAML 内的 Shell 变量；向命令传参时请由 Shell 先展开。
 
@@ -138,11 +138,11 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | `--openclaw ABS_FILE` | 未提供 `--qoder` 时必填 | 可读的 OpenClaw 入口脚本（需 `--node`） |
 | `--provider none\|command` | 默认 `none` | 空策略或布尔命令规则；与 `--template` 互斥 |
 | `--template ABS_FILE` | 可选 | 显式 Provider/发行模板 |
-| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录 `aw.deployment.json`（命令规则保持 `v1alpha1`） |
+| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录的 `<config-stem>.deployment.json` 文件。AW 使用部署绑定验证短策略时，将命令规则展开为 `aw/v1alpha1`。 |
 | `--template-var NAME=VALUE` | 配合 `--template` 可重复 | 字面模板替换（`NAME` 为 1–128 位 ASCII 大写字母/数字/`_`，`PREFIX` 与 `STATE` 为保留变量） |
 | `--check ABS_PROGRAM` | `--provider command` 必填 | 布尔规则可执行文件 |
 | `--effect block\|observe` | `--provider command` 必填 | `--check` 返回 `true` 时的动作 |
-| `--reason-code CODE` | `--provider command` 必填 | 1–128 位 ASCII 字母/数字/`_`/`.`/`-` |
+| `--reason-code CODE` | `--provider command` 必填 | 使用 1–128 个 ASCII 字母、数字、`_`、`.` 或 `-`，顺序不限。例如，两种格式都接受 `--reason-code=-x`。 |
 | `-- CHECK_ARGS...` | `--provider command` 可选 | 传给 `--check` 的字面参数 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
@@ -158,7 +158,13 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 
 每个目标在全部已启用事件中最多选择 **64 个已启用步骤**（已禁用的事件/步骤及被工具选择器排除的步骤不计入）。
-通过时输出 `configuration valid`（带 `--against` 时输出 `policy update scope valid; runtime activation is not checked`）并退出 `0`；失败退出 `1`（`--json` 报 `invalid_configuration`）。脚本应解析 `--json`，见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
+校验通过时，命令退出码为 `0`。根据输出确认校验范围。
+
+- `configuration valid` 表示完整的离线校验通过。
+- `schema-only check passed` 表示短策略缺少默认部署绑定，仅通过 Schema 校验。AW 跳过了交叉引用和能力检查。启动前请指定 `--binding FILE`，要求 AW 加载绑定文件。
+- `policy update scope valid; runtime activation is not checked` 表示 `--against` 策略更新范围校验通过。
+
+校验失败时，命令退出码为 `1`。配置有误时，`--json` 报告 `invalid_configuration`。脚本用法见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
 
 ### `aw config descriptor`
 
@@ -185,6 +191,22 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 不加筛选时输出完整 JSON 配置（短策略输出展开后的 `aw/v1alpha1`）。输出含 Provider 私有值，分享前请先检查。
 所有加载短策略的运行与查询命令（`run`、`plan`、`connect`、`instance setup`、`instance prepare`、`update`、`service`、`inspect`、`config descriptor`）均支持 `--binding FILE`（默认同目录 `.deployment.json`）。
+
+### `aw plan`
+
+在启动 Agent 前检查 Hook 静态覆盖情况。每个候选来源用一个 `--source FILE`
+传入 `SourceCapability` JSON 文件。使用短策略时，可以通过 `--binding FILE`
+指定部署绑定。
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+默认生成计划后退出码为 0。加上 `--require-complete` 后，若
+`hook_plan.coverage.gaps` 非空，或任一已覆盖的 Hook 存在跳过的可选步骤
+`unavailable_optional_steps`，AW 仍输出原有 JSON，退出码为 1。
+两种模式下，缺少必需 Hook 均报错。规划过程不会启动 Agent 或 Provider，
+`source_readiness` 保持为 `unknown`。
 
 ### 配置编辑命令
 
@@ -214,7 +236,10 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 
 ### `aw service status` 与 `aw service stop`
 
-在 `--config FILE` 与 `--socket ABS_PATH` 中二选一。两者均不启动服务且返回 JSON。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
+用 `--config FILE` 定位服务。使用短策略时，可加上 `--binding FILE` 指定部署绑定。仅指定 `--binding` 时，AW 读取当前目录的 `aw.yaml`。如果使用完整配置，或绑定指定的服务与已记录的连接不一致，AW 会拒绝该绑定。
+直接使用 socket 时，单独指定 `--socket ABS_PATH`，不同时传入 `--config` 或 `--binding`。
+
+两条命令均返回 JSON，且不会启动服务。调用 `aw service stop` 前先退出共享服务的所有 Agent。见[日常运维](operations.md)。
 
 ### `aw update`
 

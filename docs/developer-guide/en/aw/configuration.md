@@ -12,7 +12,8 @@ For starter recipes, begin with the [user guide](../../../user-guide/en/aw/index
 | **`aw/v1alpha2` short policy** | `aw.yaml` + sibling `aw.deployment.json` | Standard capability intent (`enforce` / `best_effort`) and custom `hooks` without repeating paths | `aw.yaml`: [configuration-v1alpha2.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha2.schema.json) · `aw.deployment.json`: [deployment-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/deployment-v1alpha1.schema.json) |
 | **`aw/v1alpha1` full configuration** | Single `aw.yaml` (`kind: AWConfiguration`) | Full control over `spec.daemon`, `spec.agents`, `spec.providers`, and `spec.events` | [configuration-v1alpha1.schema.json](https://github.com/agentic-os-org/ANOLISA/blob/main/src/aw/crates/aw-config/schemas/configuration-v1alpha1.schema.json) |
 
-`aw config validate` checks schema, cross-references, and capability combinations offline without installed frameworks.
+For a full configuration or a short policy with a deployment binding, `aw config validate` checks the schema, cross-references, and capability combinations offline. You can run these checks without installed frameworks.
+If the default binding is absent and you omit both `--binding` and `--against`, AW checks only the short policy schema. Before launch, specify `--binding FILE` to require expansion. Validation fails if the specified file is missing or the binding is a broken symbolic link.
 `aw run` checks installed entrypoints and registration contracts; plugin and SDK bridges also verify readiness receipts (Qoder CLI uses native command Hooks without a startup receipt).
 
 ## Short capability policy (opt-in)
@@ -62,7 +63,7 @@ By default, AW loads the sibling `<policy-stem>.deployment.json` (override with 
 Key short-policy compilation rules:
 
 - **Tool mappings**: Built-in Adapters supply default Shell mappings and authorized result slots. AgentScope binds its Toolkit Shell tool once; Codex selects `/command` or `/cmd` explicitly (command arrays and `apply_patch` are never auto-classified as Shell); generic `sdk` binds exact callback tool names (e.g. `{native_name: run_shell, provider_name: run_shell, input_pointer: /command}`). `LanguageSource` using compression must enable `replace_result=True` / `replaceResult: true`; `ProfileSource` must declare that effect on its `tool.after` seam.
-- **Large input omission**: When every `tool.after` consumer declares `optional_tool_input: true` and no before/permission steps exist, Hermes, Pi, DeepSeek Harness, and Qoder SDK replace argument projections over `256 KiB` with `{"aw_input_omitted":true}` while keeping native tool arguments unchanged.
+- **Large input omission** applies when every `tool.after` consumer declares `optional_tool_input: true` and the policy has no `tool.before` or `permission.request` steps. AW preserves exact argument snapshots (`raw_input_json`) for validation. For other inputs, if the encoded JSON exceeds `256 KiB`, AW sends `{"aw_input_omitted":true}` in `event.tool.input` to the Provider. Hermes, Pi, DeepSeek Harness, and Qoder SDK also reduce the projection before they send the callback to AW. The native tool receives the original arguments.
 - **Capability bindings and ordering**: `shell_scan` binds `tool.before` -> `scan_code`; `tool_output_mask` binds `tool.after` -> `scan_tool_output`; `tool_output_compression` accepts only `best_effort` on `tool.after` -> `post_tool`. Enforced steps mark their event required; optional-only policies select native fallback. Single result replacement always runs last (conflicting claims fail validation); other steps order as enforced Provider -> enforced custom -> optional.
 - **Step IDs & revisions**: Step IDs default to `<provider>.<capability>.<binding>` (or a digest when ambiguous/long/split); inspect with `aw config show --agent TARGET`. When a binding is present, `aw config validate` validates expansion and reports `policy_source_sha256`, `policy_mapping_sha256`, `provider_versions`, and `config_revision`.
 
@@ -74,7 +75,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | --- | --- |
 | `metadata.name` (outside `spec`) | 1–128 ASCII letters, digits, `.`, `_`, `-` |
 | `daemon.startup` | `on_demand` (start or reuse) or `external` (must already run); validation starts neither |
-| `daemon.endpoint`, `daemon.state_dir` | Nonempty; `auto` picks a private config-scoped location, or both must be absolute paths agreeing on `aw.sock` |
+| `daemon.endpoint`, `daemon.state_dir` | Set each field to `auto` or an absolute path without `..` components. The endpoint must be `<state_dir>/aw.sock` and use fewer than 108 bytes. AW derives either path from the other. If both fields are `auto`, the launcher selects a private directory for the configuration. |
 | `execution.guarantee` | `native_hook` only |
 | `execution.explicit_hooks` | Set to `true` by the short-policy compiler to subscribe only to configured Hooks (omit to keep Adapter default observers) |
 | `execution.default_event_budget_ms` | Required positive shared event budget (not reset per step) |

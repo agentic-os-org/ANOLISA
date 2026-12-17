@@ -115,11 +115,25 @@ else
 fi
 echo ""
 
+# Keep the probe's exit status; piping through head would mask failures.
+version_line() {
+    local output
+    output=$(LC_ALL=C "$1" --version) || return 1
+    printf '%s\n' "${output%%$'\n'*}"
+}
+
 # Step 5: Compiler
 echo -e "${BLUE}Step 5: Compiler${NC}"
 if command -v gcc &>/dev/null; then
-    GCC_VERSION=$(gcc --version | head -1)
-    check_pass "GCC: $GCC_VERSION"
+    # Ignore distribution versions in e.g. gcc (Ubuntu 9.5.0-1~22.04) 9.5.0.
+    gcc_banner='^([^[:space:]]+-)?gcc(-[0-9.]+)?[[:space:]]+(\([^)]*\)[[:space:]]+)?([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    if ! GCC_VERSION=$(version_line gcc); then
+        check_fail "gcc --version failed"
+    elif [[ $GCC_VERSION =~ $gcc_banner ]] && [ "${BASH_REMATCH[4]}" -ge 10 ]; then
+        check_pass "GCC: $GCC_VERSION"
+    else
+        check_fail "GCC >= 10.0 required: $GCC_VERSION"
+    fi
     
     # Check GCC plugin support (optional)
     if [ -d "$(gcc -print-file-name=plugin)" ]; then
@@ -141,29 +155,44 @@ echo ""
 # Step 6: Build Tools
 echo -e "${BLUE}Step 6: Build Tools${NC}"
 if command -v make &>/dev/null; then
-    MAKE_VERSION=$(make --version | head -1)
-    check_pass "Make: $MAKE_VERSION"
+    make_banner='^(GNU )?Make[[:space:]]+([0-9]+)(\.[0-9]+)*([[:space:]]|$)'
+    if ! MAKE_VERSION=$(version_line make); then
+        check_fail "make --version failed"
+    elif [[ $MAKE_VERSION =~ $make_banner ]] && [ "${BASH_REMATCH[2]}" -ge 4 ]; then
+        check_pass "Make: $MAKE_VERSION"
+    else
+        check_fail "Make >= 4.0 required: $MAKE_VERSION"
+    fi
 else
     check_fail "Make not found"
 fi
 
 if command -v kmod &>/dev/null; then
-    KMOD_VERSION=$(kmod --version 2>&1 | head -1)
-    check_pass "Kmod: $KMOD_VERSION"
+    if KMOD_VERSION=$(LC_ALL=C kmod --version 2>&1) && [[ -n $KMOD_VERSION ]]; then
+        check_pass "Kmod: ${KMOD_VERSION%%$'\n'*}"
+    else
+        check_fail "kmod --version failed"
+    fi
 else
     check_fail "Kmod not found"
 fi
 
 if command -v git &>/dev/null; then
-    GIT_VERSION=$(git --version)
-    check_pass "$GIT_VERSION"
+    if GIT_VERSION=$(version_line git) && [[ -n $GIT_VERSION ]]; then
+        check_pass "$GIT_VERSION"
+    else
+        check_warn "git --version failed (optional)"
+    fi
 else
     check_warn "Git not found (optional)"
 fi
 
 if command -v ccache &>/dev/null; then
-    CCACHE_VERSION=$(ccache --version | head -1)
-    check_pass "$CCACHE_VERSION"
+    if CCACHE_VERSION=$(version_line ccache) && [[ -n $CCACHE_VERSION ]]; then
+        check_pass "$CCACHE_VERSION"
+    else
+        check_warn "ccache --version failed (optional)"
+    fi
 else
     check_warn "Ccache not found (optional, for faster builds)"
 fi

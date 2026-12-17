@@ -3,6 +3,7 @@
 mod frontmatter;
 
 use std::ffi::OsStr;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -19,10 +20,18 @@ pub struct PackageSkill {
     pub name: String,
     /// Logical package-relative document path.
     pub path: String,
+    /// Absolute logical directory under the configured package root.
+    pub canonical_dir: PathBuf,
+    /// Device of the directory accepted during discovery.
+    pub device: u64,
+    /// Inode of the directory accepted during discovery.
+    pub inode: u64,
     /// Resolved physical skill directory.
     pub directory: PathBuf,
     /// Resolved physical skill document.
     pub document: PathBuf,
+    // Only mounted Skills retain a directory handle.
+    pub(super) pin: Option<std::fs::File>,
     entry: SkillEntry,
 }
 
@@ -115,6 +124,17 @@ fn discover_one(
         Err(OpenError::Absent | OpenError::WrongKind) => return None,
     };
 
+    // A Skill that owns its container would also own every sibling.
+    if container.path.starts_with(&directory.path) {
+        emit(
+            diagnostics,
+            &format!("skills/{}", name.to_string_lossy()),
+            None,
+            "§7.1",
+            "skill directory resolves to the skills container or an ancestor",
+        );
+        return None;
+    }
     let path = logical_path();
     let Some(name) = name.to_str() else {
         emit(
@@ -135,9 +155,10 @@ fn discover_one(
         })
         .and_then(|(bytes, meta)| {
             let text = String::from_utf8(bytes).map_err(|_| unreadable)?;
-            Ok((text, meta))
+            let identity = directory.file.metadata().map_err(|_| unreadable)?;
+            Ok((text, meta, identity))
         });
-    let (text, meta) = match read {
+    let (text, meta, identity) = match read {
         Ok(read) => read,
         Err(message) => {
             emit(diagnostics, &path, None, "§7.1", message);
@@ -178,8 +199,12 @@ fn discover_one(
     Some(PackageSkill {
         name: name.to_owned(),
         path,
+        canonical_dir: root.path().join("skills").join(name),
+        device: identity.dev(),
+        inode: identity.ino(),
         directory: directory.path.clone(),
         document: document.path.clone(),
+        pin: None,
         entry,
     })
 }

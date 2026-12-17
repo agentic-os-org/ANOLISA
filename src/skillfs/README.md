@@ -488,6 +488,11 @@ scripts/          build.sh, test.sh, and optional POSIX harness
   - Verifies passthrough reads for physical files inside a skill directory.
   - Verifies clean unmount through `SIGTERM`.
 - [Optional Hermes test for a mounted plugin](docs/testing/plugin-consumers.md)
+- [Public plugin compatibility tests](docs/testing/plugin-corpus.md).
+  The [workflow](https://github.com/agentic-os-org/ANOLISA/actions/workflows/skillfs-plugin-compatibility.yaml)
+  runs weekly on `main`. To start a manual check, select **Run workflow** on
+  `main`. Download `skillfs-plugin-compatibility` from the run to see results
+  for each package. A failed check also saves the log.
 - [scripts/posix/run_pjdfstest.sh](scripts/posix/run_pjdfstest.sh)
   - Optional external POSIX harness; normal `cargo test` does not depend on it.
 

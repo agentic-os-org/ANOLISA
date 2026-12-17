@@ -74,6 +74,9 @@ class RunSession:
         ended_at_ns = time.time_ns()
 
         report = RunReport.from_results(results, started_at_ns=started_at_ns, ended_at_ns=ended_at_ns)
+        if not results:
+            # A fully resumed batch made no attempts and must not extend the run window.
+            return report
 
         metadata_path = RunOutputStore(output_dir).write_run_metadata(
             RunMetadataSnapshot(

@@ -2,6 +2,8 @@
 //! Execution permits remain held after connection timeouts until execution ends.
 
 mod drift;
+mod observations;
+mod trajectory;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -53,6 +55,8 @@ pub struct IntentService {
     model: String,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     executing: Mutex<BTreeSet<u32>>,
+    observer: Mutex<Option<observations::Observer>>,
+    trajectory: Arc<Mutex<trajectory::Journal>>,
 }
 
 impl IntentService {
@@ -67,6 +71,8 @@ impl IntentService {
             model,
             clock: Arc::new(clock),
             executing: Mutex::new(BTreeSet::new()),
+            observer: Mutex::new(None),
+            trajectory: Arc::default(),
         }
     }
 
@@ -214,6 +220,20 @@ impl IntentService {
             asc_intent::propose_command(self.provider.as_ref(), &self.model, input, deadline);
         check()?;
         result.map_err(|error| proposal_error(&error))
+    }
+
+    /// Independent review uses the same provider and worker limits as proposals.
+    pub(crate) fn review(
+        &self,
+        uid: u32,
+        system: &str,
+        input: &str,
+        deadline: Instant,
+    ) -> Option<String> {
+        let _permit = self.acquire(uid).ok()?;
+        self.provider
+            .complete(&self.model, system, input, deadline)
+            .ok()
     }
 
     fn acquire(&self, uid: u32) -> Result<ExecutionPermit<'_>, IntentServiceError> {

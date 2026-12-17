@@ -65,6 +65,10 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+如果 Service 以 `event_size_limit` 或 `native_input_limit` 拒绝 SDK 回调，
+Python SDK 会抛出 `AwError`，其 `code` 为 `input_limit`。
+如果拒绝发生在 `tool.before`，插桩的工具不会执行。请缩小输入后再试。
+
 如需通过 `anolisa-aw-sdk-claude`（`ResidentClaude.from_config`、`--profile claude-resident-hooks`
 与 `aw connect --sdk-pid`）接入常驻 Claude Worker，见 [Claude SDK 指南](../agents/claude-sdk.md)。
 
@@ -73,16 +77,35 @@ asyncio.run(main())
 1. 在应用环境安装核心 wheel，并按需安装所用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.1-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.1-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-any.whl
 ```
 
 顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不含二进制、策略引擎或框架私有适配源码。
 直接集成时，构造 `Instance` 传入绝对 `endpoint`、`target`、原生 `capabilities`、显式 `availability`
 和 `install(routes)` 回调（可选：`cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`），
 确保 `cwd` 与原生 Agent 工作目录一致。
+
+### 在专用 Python 线程执行文件操作
+
+将 [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py) 复制到应用。
+配置 [TidCarrier](../providers/sec-core.md#自定义-sdk-工具的线程归属) 并确认会话策略已生效。
+使用已确认的 SDK `task`、派发时的 `session_id` 和 `epoch`，以及已获授权的 `Path` 对象 `path`。
+连续调用可复用同一个工作线程。
+
+```python
+from tool_worker import tool_worker
+
+with tool_worker(carrier.run_tool) as run:
+    text = await run(task, session_id, epoch, path.read_text, encoding="utf-8")
+```
+
+工作线程复制调用方上下文，在实际打开和读取文件的线程上设置标记。
+传入有时限的同步操作，并在操作内执行私有路径检查。调用返回或抛出异常后再释放 Task 和锁。
+取消时移除排队任务，等待已开始的操作结束。载体失败时，工作线程停用并取消排队任务。
+启动新工作线程前先检查载体和策略。
 
 ### QwenPaw 插件配置步骤
 
@@ -141,7 +164,8 @@ aw connect --config /absolute/aw.yaml --sdk-pid APPLICATION_PID
 
 ### 发布原生工具线程归属
 
-先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，并让受信任的 Linux 应用运行在宿主 PID 命名空间。
+先启用 [sec-core 会话注册表](../providers/sec-core.md#绑定-linux-工具会话)，如果消费者使用宿主机 ID，请让受信任的 Linux 应用运行在宿主机 PID 命名空间。
+使用启动器传入的映射时，请遵循[描述符归属与本地 PID 要求](../providers/sec-core.md#自定义-sdk-工具的线程归属)。
 
 > [!IMPORTANT]
 > - `AW_TID_CARRIER_MAP` 须指向已清零、可写的 `BPF_F_MMAPABLE` 数组（1024 项，4 字节键，16 字节值）；

@@ -29,10 +29,42 @@ class StoreBoundaryGateTests(GateFixture):
             self.assertIn("providers/tokenless", text)
             self.assertIn("providers/ask", text)
 
+    def test_ws_ckpt_selection_uses_the_complete_pr_diff(self) -> None:
+        base, head = "a" * 40, "b" * 40
+        event = {"pull_request": {"base": {"sha": base}, "head": {"sha": head}}}
+        unrelated = ["src/aw/crates/aw-service/tests/internal.rs", "providers/ask/src/main.rs"]
+        for path in unrelated:
+            with self.subTest(path=path), patch.object(gate, "git", return_value=path):
+                plan = gate.scope("pull_request", event, head)
+                self.assertTrue(plan.selected)
+                self.assertFalse(plan.ws_ckpt)
+        for path in (
+            "providers/ws-ckpt/src/main.rs", "src/aw/crates/aw-provider/src/lib.rs",
+            "src/aw/crates/aw-provider/schemas/request.json", "src/aw/Cargo.toml",
+            "distribution/Makefile", "distribution/packaging/aw/templates/ws-ckpt.json",
+            "src/ws-ckpt/src/skills/ws-ckpt/SKILL.md", "src/aw/scripts/check_inventory.py",
+            "providers/ws-ckpt/Cargo.lock\0" + unrelated[0],
+        ):
+            with self.subTest(path=path), patch.object(gate, "git", return_value=path):
+                plan = gate.scope("pull_request", event, head)
+                self.assertTrue(plan.selected)
+                self.assertTrue(plan.ws_ckpt)
+
     def test_all_workspaces_have_full_checks_and_compiled_inventory(self) -> None:
+        self.assert_provider_checks(daily=False, event="pull_request", flag="false")
+
+    def test_only_an_explicit_pr_skip_omits_ws_ckpt_compilation(self) -> None:
+        for event, flag in (("pull_request", "false"), ("pull_request", "true"),
+                            ("pull_request", ""), ("merge_group", "false")):
+            with self.subTest(event=event, flag=flag):
+                self.assert_provider_checks(daily=True, event=event, flag=flag)
+
+    def assert_provider_checks(self, daily: bool, event: str, flag: str) -> None:
         repo = self.root
         aw = repo / "src/aw"
-        providers = [repo / "providers" / name for name in ("agent-sec-core", "tokenless", "ask")]
+        providers = [
+            repo / "providers" / name for name in ("agent-sec-core", "tokenless", "ask", "ws-ckpt")
+        ]
         calls = []
 
         def run(command: list[str], cwd: Path, **kwargs: object) -> str:
@@ -43,7 +75,8 @@ class StoreBoundaryGateTests(GateFixture):
                 )
             return ""
 
-        with patch.dict(gate.os.environ), patch.object(gate, "REPO", repo), patch.object(
+        env = {"GITHUB_EVENT_NAME": event, "AW_CHECK_WS_CKPT": flag}
+        with patch.dict(gate.os.environ, env), patch.object(gate, "REPO", repo), patch.object(
             gate, "AW", aw
         ), patch.object(gate, "candidate", return_value="a" * 40), patch.object(
             gate, "selftest"
@@ -51,16 +84,23 @@ class StoreBoundaryGateTests(GateFixture):
             gate, "run", side_effect=run
         ), patch.object(
             gate, "structure"
-        ), patch.object(
+        ) as layout, patch.object(
             gate, "package_permissions"
         ), patch.object(
             gate, "check_inventory"
         ) as inventory, patch(
             "check_native.load"
         ):
-            gate.check()
-        for root in [aw, *providers]:
-            for command in ("fmt", "clippy", "test", "doc"):
+            gate.check(daily=daily)
+        layout_rows = layout.call_args.args[0]["provider_workspaces"]
+        self.assertEqual([Path(row["workspace_root"]) for row in layout_rows], providers)
+        selected = providers
+        if daily and event == "pull_request" and flag == "false":
+            selected = providers[:-1]
+            self.assertEqual([args[:2] for args, cwd in calls if cwd == providers[-1]],
+                             [["cargo", "metadata"]])
+        for root in [aw, *selected]:
+            for command in (["fmt", "clippy", "test"] if daily else ["fmt", "clippy", "test", "doc"]):
                 self.assertTrue(
                     any(args[:2] == ["cargo", command] and cwd == root for args, cwd in calls),
                     f"missing {command} for {root}",
@@ -68,7 +108,7 @@ class StoreBoundaryGateTests(GateFixture):
         self.assertIn((["make", "check-switch"], repo / "providers/ask"), calls)
         metadata = inventory.call_args.args[0]
         self.assertNotIn("shared_workspaces", metadata)
-        self.assertEqual([Path(row["workspace_root"]) for row in metadata["provider_workspaces"]], providers)
+        self.assertEqual([Path(row["workspace_root"]) for row in metadata["provider_workspaces"]], selected)
         cargo_roots = {cwd for args, cwd in calls if args[0] == "cargo"}
         self.assertEqual(cargo_roots, {aw, *providers})
 

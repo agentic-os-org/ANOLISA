@@ -16,7 +16,25 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from swe_runner.common.artifact_metadata import ArtifactMetadata
+
+
+def resolve_optional_path(raw_path: str | None) -> Path | None:
+    """Resolve a non-blank metadata path string without mapping empty strings to CWD."""
+    normalized = raw_path.strip() if raw_path is not None else ""
+    if not normalized or "\x00" in normalized:
+        return None
+    return Path(normalized)
+
+
+def _clean_segment(value: str | None) -> str | None:
+    """Return a non-blank single path component free of separators or traversal."""
+    normalized = value.strip() if value is not None else ""
+    if not normalized or normalized in {".", ".."} or any(ch in normalized for ch in ("/", "\\", "\x00")):
+        return None
+    return normalized
 
 
 class OpenClawArtifacts(ArtifactMetadata):
@@ -46,3 +64,39 @@ class OpenClawArtifacts(ArtifactMetadata):
     openclaw_headroom_proxy_traffic_observed: str | None = None
     openclaw_headroom_proxy_compression_observed: str | None = None
     openclaw_headroom_evidence_error: str | None = None
+
+    @property
+    def profile_dir_path(self) -> Path | None:
+        return resolve_optional_path(self.openclaw_profile_dir)
+
+    @property
+    def config_file_path(self) -> Path | None:
+        return resolve_optional_path(self.openclaw_config_path)
+
+    @property
+    def workspace_root_path(self) -> Path | None:
+        return resolve_optional_path(self.openclaw_workspace_root)
+
+    def plugin_extension_dir(self, plugin_id: str) -> Path | None:
+        profile_dir, clean_plugin = self.profile_dir_path, _clean_segment(plugin_id)
+        return profile_dir / "extensions" / clean_plugin if profile_dir and clean_plugin else None
+
+    def _agent_dir(self, agent_id: str | None) -> Path | None:
+        profile_dir, clean_agent = self.profile_dir_path, _clean_segment(agent_id)
+        return profile_dir / "agents" / clean_agent if profile_dir and clean_agent else None
+
+    def session_file(self, agent_id: str | None, session_id: str | None) -> Path | None:
+        agent_root, clean_session = self._agent_dir(agent_id), _clean_segment(session_id)
+        return agent_root / "sessions" / f"{clean_session}.jsonl" if agent_root and clean_session else None
+
+    def trajectory_file(self, agent_id: str | None, session_id: str | None) -> Path | None:
+        agent_root, clean_session = self._agent_dir(agent_id), _clean_segment(session_id)
+        return agent_root / "sessions" / f"{clean_session}.trajectory.jsonl" if agent_root and clean_session else None
+
+    def agent_sqlite_store(self, agent_id: str | None) -> Path | None:
+        agent_root = self._agent_dir(agent_id)
+        return agent_root / "agent" / "openclaw-agent.sqlite" if agent_root else None
+
+    def workspace_path(self, *parts: str) -> Path | None:
+        workspace_root = self.workspace_root_path
+        return workspace_root.joinpath(*parts) if workspace_root else None

@@ -251,9 +251,10 @@ fn charge_scan(entries: &mut usize, deadline: Instant) -> io::Result<()> {
     Ok(())
 }
 
-fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
-    match fs::read(path) {
-        Ok(stat) => parse_group_state(&stat, group),
+// A process can be reaped between listing, opening and reading its procfs entries.
+fn pid_entry<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(entry) => Ok(Some(entry)),
         Err(error)
             if error.kind() == io::ErrorKind::NotFound
                 || error.raw_os_error() == Some(libc::ESRCH) =>
@@ -262,6 +263,13 @@ fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
         }
         Err(error) => Err(error),
     }
+}
+
+fn group_state(path: &Path, group: u32) -> io::Result<Option<u8>> {
+    let Some(stat) = pid_entry(fs::read(path))? else {
+        return Ok(None);
+    };
+    parse_group_state(&stat, group)
 }
 
 fn parse_group_state(stat: &[u8], group: u32) -> io::Result<Option<u8>> {
@@ -288,9 +296,18 @@ fn parse_group_state(stat: &[u8], group: u32) -> io::Result<Option<u8>> {
 }
 
 fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
+    scan_group(fs::read_dir("/proc")?, group, deadline)
+}
+
+fn scan_group(
+    processes: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+    group: u32,
+    deadline: Instant,
+) -> io::Result<bool> {
     let mut scanned = 0;
-    for entry in fs::read_dir("/proc")? {
+    for entry in processes {
         charge_scan(&mut scanned, deadline)?;
+        // A failed root read can end the scan before we see any group members.
         let entry = entry?;
         if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
             continue;
@@ -301,15 +318,15 @@ fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
             Some(_) => return Ok(false),
         }
         // A zombie thread-group leader can still have running sibling threads.
-        let tasks = match fs::read_dir(entry.path().join("task")) {
-            Ok(tasks) => tasks,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+        let Some(tasks) = pid_entry(fs::read_dir(entry.path().join("task")))? else {
+            continue;
         };
         for task in tasks {
-            charge_scan(&mut scanned, deadline)?;
+            let Some(task) = scan_task(task, &mut scanned, deadline)? else {
+                continue;
+            };
             if !matches!(
-                group_state(&task?.path().join("stat"), group)?,
+                group_state(&task.path().join("stat"), group)?,
                 None | Some(b'Z' | b'X')
             ) {
                 return Ok(false);
@@ -319,9 +336,60 @@ fn group_stopped(group: u32, deadline: Instant) -> io::Result<bool> {
     Ok(true)
 }
 
+fn scan_task(
+    task: io::Result<fs::DirEntry>,
+    scanned: &mut usize,
+    deadline: Instant,
+) -> io::Result<Option<fs::DirEntry>> {
+    charge_scan(scanned, deadline)?;
+    pid_entry(task)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_group_state;
+    use super::*;
+
+    #[test]
+    fn proc_root_read_errors_prevent_cleanup_verification() {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        for errno in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
+            let entries = [Err(io::Error::from_raw_os_error(errno))];
+            let error = scan_group(entries, 123, deadline).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno));
+        }
+    }
+
+    #[test]
+    fn task_directory_open_and_iteration_skip_reaped_tasks() -> io::Result<()> {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        let mut scanned = MAX_SCAN_ENTRIES - 2;
+        for errno in [libc::ENOENT, libc::ESRCH] {
+            let error = || io::Error::from_raw_os_error(errno);
+            assert!(pid_entry::<fs::ReadDir>(Err(error()))?.is_none());
+            assert!(scan_task(Err(error()), &mut scanned, deadline)?.is_none());
+        }
+        let task = Err(io::Error::from_raw_os_error(libc::ESRCH));
+        let error = scan_task(task, &mut scanned, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        Ok(())
+    }
+
+    #[test]
+    fn task_directory_open_and_iteration_propagate_access_denial() {
+        let deadline = Instant::now() + crate::CHILD_CLEANUP_GRACE;
+        let mut scanned = 0;
+        let denied = || io::Error::from_raw_os_error(libc::EACCES);
+        assert_eq!(
+            pid_entry::<fs::ReadDir>(Err(denied())).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            scan_task(Err(denied()), &mut scanned, deadline)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn proc_stat_accepts_retiring_tasks_and_non_utf8_names() {

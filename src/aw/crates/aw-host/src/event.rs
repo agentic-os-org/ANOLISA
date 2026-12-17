@@ -570,7 +570,7 @@ impl<'a> Event<'a> {
                             StepExecution::Provider { operation, .. } => operation.as_str(),
                             _ => "invoke",
                         };
-                        let mut event = value.clone();
+                        let mut event = self.host.provider_event(value)?;
                         if self.gate.event() == "compact.before"
                             && !aw_config::requirements::includes_compaction_context(
                                 self.host.configuration().as_value(),

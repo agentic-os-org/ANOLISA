@@ -258,13 +258,17 @@ fn session_end_rejects_reopening_before_the_event_loop_retires() {
     thread::scope(|threads| {
         let first = threads.spawn(invoke);
         wait_for(|| calls.exists());
-        let (event_id, sender) = {
+        let (event_id, sender, cancelled) = {
             let events = f.runtime.events.lock().unwrap();
             let (event_id, entry) = events.first_key_value().unwrap();
-            (event_id.clone(), entry.sender.clone())
+            (
+                event_id.clone(),
+                entry.sender.clone(),
+                Arc::clone(&entry.cancelled),
+            )
         };
         // Hold the dispatch loop on an overlapping duplicate's reply while
-        // the original Provider finishes and the SDK receives its result.
+        // the original Provider finishes and the lease closes.
         let (reply, blocked) = std::sync::mpsc::sync_channel(0);
         sender
             .try_send(crate::runtime::Job::Invoke {
@@ -274,15 +278,17 @@ fn session_end_rejects_reopening_before_the_event_loop_retires() {
             })
             .unwrap();
         fs::write(directory.path().join("finish"), "").unwrap();
-        assert_eq!(first.join().unwrap().unwrap()["code"], 0);
+        wait_for(|| cancelled.load(Ordering::Acquire));
+        assert!(!first.is_finished());
         code(invoke(), "native_event_closed");
         assert!(
             f.runtime.events.lock().unwrap().contains_key(&event_id),
             "event retired before the duplicate was rejected"
         );
         drop(blocked);
+        assert_eq!(first.join().unwrap().unwrap()["code"], 0);
     });
-    wait_for(|| f.runtime.events.lock().unwrap().is_empty());
+    assert!(f.runtime.events.lock().unwrap().is_empty());
     code(invoke(), "native_event_closed");
     assert_eq!(fs::read_to_string(calls).unwrap(), "end\n");
     f.call(RegistrationCommand::Release { handle: h }).unwrap();

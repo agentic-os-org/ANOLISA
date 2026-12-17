@@ -22,8 +22,9 @@ import {
 } from "./source-mutation.mjs";
 import { AwError } from "./transport.mjs";
 
-import { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+import { SOURCE_PROTOCOL, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+export { currentExecutionContext } from "./execution-context.mjs";
 export { DEFAULT_MAX_STREAM_BYTES, SourceResultWithheld };
 
 export const DEFAULT_MAX_STREAM_ITEMS = 1024;
@@ -566,7 +567,7 @@ export class LanguageSource {
     availability = "required",
     onApprovalRequested,
     reloadable = false,
-    events = onApprovalRequested ? [...DEFAULT_SOURCE_EVENTS, "permission.request"] : DEFAULT_SOURCE_EVENTS,
+    events,
     replaceInput = false,
     replaceResult = false,
     withholdResult = false,
@@ -582,6 +583,12 @@ export class LanguageSource {
       replaceResult,
       withholdResult,
     });
+    // Instance infers approval events when a presenter has no declared ask.
+    if (
+      typeof onApprovalRequested === "function" &&
+      !Object.values(capabilities.events).some((effects) => effects.includes("ask"))
+    )
+      onApprovalRequested = undefined;
     const instance = new Instance({
       reloadable,
       onApprovalRequested,

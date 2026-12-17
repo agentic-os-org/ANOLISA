@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import json
+import os
+import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -135,6 +137,24 @@ def test_load_normalized_predictions_diagnoses_malformed_list_entries(tmp_path: 
     preds_file.write_text(json.dumps([_PRED_I1, None, 42, {"model_patch": "diff"}, {"instance_id": ["bad"]}]))
     result = _load_normalized_predictions(preds_file)
     assert result == {"i1": _PRED_I1}
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+def test_invalid_prediction_fields_do_not_break_valid_rows(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / ("preds" + suffix)
+    rows = [
+        _PRED_I1,
+        *[dict(_PRED_I2, instance_id=value) for value in (["i2"], {"id": "i2"}, 2, "", "   ")],
+        dict(_PRED_I2, instance_id="i3", model_patch="  \n"),
+    ]
+    path.write_text(json.dumps(rows) if suffix == ".json" else "\n".join(map(json.dumps, rows)))
+    assert _load_normalized_predictions(path) == {"i1": _PRED_I1}
+
+
+def test_invalid_keyed_predictions_are_skipped(tmp_path: Path) -> None:
+    path = tmp_path / "preds.json"
+    path.write_text(json.dumps({"i1": _PRED_I1, "": _PRED_I2, " ": _PRED_I2}))
+    assert _load_normalized_predictions(path) == {"i1": _PRED_I1}
 
 
 def test_load_normalized_predictions_rejects_wrong_top_level_type(tmp_path: Path) -> None:
@@ -504,3 +524,57 @@ def test_run_evaluation_accepts_local_build_namespace(tmp_path: Path, mocker: Mo
 
     call_kwargs = mock_swebench.call_args[1]
     assert call_kwargs["namespace"] is None
+
+
+def test_load_normalized_predictions_accepts_a_utf8_bom(tmp_path: Path) -> None:
+    preds_file = tmp_path / "preds.json"
+    preds_file.write_text(json.dumps({"i1": _PRED_I1}), encoding="utf-8-sig")
+
+    assert _load_normalized_predictions(preds_file) == {"i1": _PRED_I1}
+
+
+def test_load_normalized_predictions_reads_utf8_under_a_c_locale(
+    tmp_path: Path,
+) -> None:
+    patch = (
+        "diff --git a/x.py b/x.py\n"
+        "--- a/x.py\n"
+        "+++ b/x.py\n"
+        "@@ -1 +1 @@\n"
+        "-print('caf\u00e9')\n"
+        "+print('caf\u00e9 ok')\n"
+    )
+    preds_file = tmp_path / "preds.json"
+    preds_file.write_text(
+        json.dumps(
+            {"i1": {**_PRED_I1, "model_patch": patch}}, ensure_ascii=False
+        ),
+        encoding="utf-8",
+    )
+    src = Path(__file__).resolve().parents[3] / "src"
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from swe_runner.evaluation import _load_normalized_predictions\n"
+        "data = _load_normalized_predictions(Path(sys.argv[1]))\n"
+        "patch = data['i1']['model_patch']\n"
+        "sys.exit(0 if 'caf\\u00e9 ok' in patch else 3)\n"
+    )
+    env = {
+        **os.environ,
+        "LC_ALL": "C",
+        "LANG": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+        "PYTHONPATH": str(src),
+    }
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(preds_file)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr

@@ -56,8 +56,11 @@ pub const GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2: u16 = 2;
 /// Maximum UTF-8 byte length accepted for a guarded checkpoint identifier.
 pub const GUARDED_CHECKPOINT_ID_MAX_BYTES_V2: usize = 128;
 
-/// Maximum guarded-operation evidence records retained for one workspace.
-pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 256;
+/// Maximum guarded checkpoint receipts retained per workspace.
+pub const GUARDED_CHECKPOINT_EVIDENCE_LIMIT_V2: usize = 1000;
+
+/// Maximum guarded rollback receipts retained per workspace, independent of checkpoints.
+pub const GUARDED_ROLLBACK_EVIDENCE_LIMIT_V2: usize = 256;
 
 /// Snapshot advisory threshold; strict-greater filter shared by daemon and CLI.
 pub const ADVISORY_SNAPSHOT_LIMIT: u32 = 1000;
@@ -243,6 +246,18 @@ pub enum Request {
     /// positionally, so inserting a field would break older clients and
     /// the cosh-ng mirror of the status layout.
     WatcherHealth,
+    /// Read a page in descending (created_at, workspace ID, snapshot ID) order.
+    /// Keep this variant appended so existing bincode request layouts stay valid.
+    ListPageReverse {
+        /// Restrict the page to recovered orphan snapshots.
+        orphans_only: bool,
+        /// Workspace path or ID; absent means all registered workspaces.
+        workspace: Option<String>,
+        /// Maximum entries to return; must be greater than zero.
+        limit: u32,
+        /// Opaque continuation token returned by the previous reverse page.
+        cursor: Option<String>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -1039,8 +1054,16 @@ impl SnapshotIndex {
 pub enum AncestorError {
     InvalidAncestors,
     NoHead,
-    BrokenChain { depth: usize },
-    NotFound { at_id: String },
+    BrokenChain {
+        depth: usize,
+    },
+    NotFound {
+        at_id: String,
+    },
+    /// Traversal encountered a repeated snapshot ID forming a parent cycle.
+    CycleDetected {
+        at_id: String,
+    },
 }
 
 impl std::fmt::Display for AncestorError {
@@ -1060,29 +1083,47 @@ impl std::fmt::Display for AncestorError {
             Self::NotFound { at_id } => {
                 write!(f, "parent snapshot '{at_id}' not found in index")
             }
+            Self::CycleDetected { at_id } => {
+                write!(f, "lineage cycle detected at snapshot '{at_id}'")
+            }
         }
     }
 }
 
 impl SnapshotIndex {
-    /// Traverse the ancestor chain: n=1 returns head itself, n=2 returns head's parent, etc.
+    /// Traverse the ancestor chain: `n=1` returns `head` itself without walking
+    /// `parent_id`, `n=2` returns `head`'s parent, etc.
+    ///
+    /// # Errors
+    /// Returns [`AncestorError::CycleDetected`] immediately if `n > 1` encounters
+    /// a repeated snapshot ID before reaching depth `n`, alongside `NoHead`,
+    /// `NotFound`, `BrokenChain`, and `InvalidAncestors`.
     pub fn ancestor(&self, n: usize) -> Result<(&String, &SnapshotMeta), AncestorError> {
         if n < 1 {
             return Err(AncestorError::InvalidAncestors);
         }
         let head_id = self.head.as_ref().ok_or(AncestorError::NoHead)?;
         let mut current_id = head_id;
-        for depth in 1..n {
-            let meta = self
-                .snapshots
-                .get(current_id)
-                .ok_or_else(|| AncestorError::NotFound {
-                    at_id: current_id.clone(),
-                })?;
-            current_id = meta
-                .parent_id
-                .as_ref()
-                .ok_or(AncestorError::BrokenChain { depth })?;
+        if n > 1 {
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(current_id.as_str());
+            for depth in 1..n {
+                let meta =
+                    self.snapshots
+                        .get(current_id)
+                        .ok_or_else(|| AncestorError::NotFound {
+                            at_id: current_id.clone(),
+                        })?;
+                current_id = meta
+                    .parent_id
+                    .as_ref()
+                    .ok_or(AncestorError::BrokenChain { depth })?;
+                if !visited.insert(current_id.as_str()) {
+                    return Err(AncestorError::CycleDetected {
+                        at_id: current_id.clone(),
+                    });
+                }
+            }
         }
         let meta = self
             .snapshots
@@ -1468,17 +1509,17 @@ pub struct FileConfig {
     pub backend: BackendConfig,
 }
 
-/// Load config from a TOML file. Returns `FileConfig::default()` when the file
-/// does not exist.
+/// Load and validate config from a TOML file (`backend.type`, mount pins, and
+/// numeric ranges). Returns `FileConfig::default()` when the file does not exist.
 pub fn load_config_file(path: &Path) -> Result<FileConfig, WsCkptError> {
     let fc = load_config_file_unvalidated(path)?;
     validate_file_config(&fc, path)?;
     Ok(fc)
 }
 
-/// Parses the config without range validation so an update can overwrite an
-/// out-of-range value; [`save_config_file`] validates before writing. TOML
-/// syntax and field-type errors are still returned.
+/// Parses the config without value or `backend.type` validation so an update
+/// can overwrite an out-of-range field or unknown backend; [`save_config_file`]
+/// validates before writing. TOML syntax and field-type errors are still returned.
 pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptError> {
     match std::fs::read_to_string(path) {
         Ok(content) => toml::from_str(&content)
@@ -1488,10 +1529,21 @@ pub fn load_config_file_unvalidated(path: &Path) -> Result<FileConfig, WsCkptErr
     }
 }
 
-/// Validate absolute mount pins and numeric ranges so downstream consumers
-/// (e.g. bootstrap's `f64 -> u64` cast on `avail * img_max_percent / 100.0`)
-/// never see NaN/Infinity/out-of-range values.
+/// Validate backend selection, absolute mount pins, and numeric ranges so
+/// downstream consumers (e.g. `parse_backend_type` or bootstrap's `f64 -> u64`
+/// cast on `avail * img_max_percent / 100.0`) never see unknown backend types
+/// or NaN/Infinity/out-of-range values.
 fn validate_file_config(fc: &FileConfig, path: &Path) -> Result<(), WsCkptError> {
+    match fc.backend.r#type.as_str() {
+        "auto" | "btrfs-base" | "btrfs-loop" => {}
+        other => {
+            return Err(WsCkptError::Config(format!(
+                "backend.type in {}: expected one of \"auto\", \"btrfs-base\", \"btrfs-loop\" (got {:?})",
+                path.display(),
+                other
+            )));
+        }
+    }
     if let Some(mount) = fc
         .backend
         .btrfs_base
@@ -2683,6 +2735,169 @@ mod tests {
         assert_eq!(err, AncestorError::BrokenChain { depth: 2 });
     }
 
+    #[test]
+    fn ancestor_self_loop_returns_cycle_detected() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-a"), vec![LIVE_CHILD]));
+        idx.head = Some("snap-a".into());
+
+        let (id, _) = idx.ancestor(1).unwrap();
+        assert_eq!(id, "snap-a");
+
+        let err = idx.ancestor(2).unwrap_err();
+        assert_eq!(
+            err,
+            AncestorError::CycleDetected {
+                at_id: "snap-a".to_string(),
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "lineage cycle detected at snapshot 'snap-a'"
+        );
+
+        // Large n must abort immediately at the cycle instead of spinning.
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-a".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_two_node_cycle_returns_cycle_detected() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-b"), vec!["snap-b"]));
+        idx.snapshots.insert(
+            "snap-b".into(),
+            meta(Some("snap-a"), vec!["snap-a", LIVE_CHILD]),
+        );
+        idx.head = Some("snap-b".into());
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-b");
+        assert_eq!(idx.ancestor(2).unwrap().0, "snap-a");
+        assert_eq!(
+            idx.ancestor(3).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_stem_into_cycle_returns_cycle_detected() {
+        // snap-c -> snap-b -> snap-a -> snap-b
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        idx.snapshots
+            .insert("snap-a".into(), meta(Some("snap-b"), vec!["snap-b"]));
+        idx.snapshots
+            .insert("snap-b".into(), meta(Some("snap-a"), vec!["snap-c"]));
+        idx.snapshots
+            .insert("snap-c".into(), meta(Some("snap-b"), vec![LIVE_CHILD]));
+        idx.head = Some("snap-c".into());
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-c");
+        assert_eq!(idx.ancestor(2).unwrap().0, "snap-b");
+        assert_eq!(idx.ancestor(3).unwrap().0, "snap-a");
+        assert_eq!(
+            idx.ancestor(4).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+        assert_eq!(
+            idx.ancestor(usize::MAX).unwrap_err(),
+            AncestorError::CycleDetected {
+                at_id: "snap-b".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn ancestor_deep_valid_chain_succeeds() {
+        let mut idx = SnapshotIndex::new(PathBuf::from("/ws"));
+        let depth = 200;
+        for i in 0..depth {
+            let id = format!("snap-{i}");
+            let parent = if i == 0 {
+                None
+            } else {
+                Some(format!("snap-{}", i - 1))
+            };
+            let children = if i + 1 == depth {
+                vec![LIVE_CHILD.to_string()]
+            } else {
+                vec![format!("snap-{}", i + 1)]
+            };
+            idx.snapshots.insert(
+                id,
+                SnapshotMeta {
+                    message: None,
+                    metadata: None,
+                    pinned: false,
+                    created_at: chrono::Utc::now(),
+                    missing: false,
+                    parent_id: parent,
+                    child_ids: children,
+                },
+            );
+        }
+        idx.head = Some(format!("snap-{}", depth - 1));
+
+        assert_eq!(idx.ancestor(1).unwrap().0, "snap-199");
+        assert_eq!(idx.ancestor(depth).unwrap().0, "snap-0");
+        assert_eq!(
+            idx.ancestor(depth + 1).unwrap_err(),
+            AncestorError::BrokenChain { depth }
+        );
+    }
+
+    #[test]
+    fn ancestor_not_found_preserved() {
+        let mut missing_head = SnapshotIndex::new(PathBuf::from("/ws"));
+        missing_head.head = Some("missing-head".into());
+        assert_eq!(
+            missing_head.ancestor(1).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-head".to_string(),
+            }
+        );
+        assert_eq!(
+            missing_head.ancestor(2).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-head".to_string(),
+            }
+        );
+
+        let mut missing_parent = SnapshotIndex::new(PathBuf::from("/ws"));
+        missing_parent.snapshots.insert(
+            "child".into(),
+            meta(Some("missing-parent"), vec![LIVE_CHILD]),
+        );
+        missing_parent.head = Some("child".into());
+        assert_eq!(
+            missing_parent.ancestor(2).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-parent".to_string(),
+            }
+        );
+        assert_eq!(
+            missing_parent.ancestor(3).unwrap_err(),
+            AncestorError::NotFound {
+                at_id: "missing-parent".to_string(),
+            }
+        );
+    }
+
     // ── DaemonConfig::default() tests ──
 
     #[test]
@@ -2765,6 +2980,18 @@ mod tests {
             orphans_only: false,
             workspace: Some(ws), limit: 10, cursor: Some(cursor),
         } if ws == "/ws" && cursor == "opaque"));
+        let reverse = Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some("/ws".into()),
+            limit: 20,
+            cursor: Some("reverse".into()),
+        };
+        assert!(
+            matches!(round_trip_request(&reverse), Request::ListPageReverse {
+            orphans_only: false,
+            workspace: Some(ws), limit: 20, cursor: Some(cursor),
+        } if ws == "/ws" && cursor == "reverse")
+        );
 
         // A bincode string has an eight-byte length prefix.
         let mut payload = "x".repeat(MAX_FRAME_SIZE as usize - 8);

@@ -21,6 +21,7 @@ import inspect
 import json
 import logging
 import os
+import stat
 import tarfile
 import tempfile
 from collections.abc import Iterator
@@ -76,10 +77,10 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     if preds_path.suffix == ".jsonl":
         # swebench's parser accepts .jsonl records the same way; one
         # JSON object per line.
-        with preds_path.open(encoding="utf-8") as f:
+        with preds_path.open(encoding="utf-8-sig") as f:
             data = [json.loads(line) for line in f if line.strip()]
     else:
-        with preds_path.open(encoding="utf-8") as f:
+        with preds_path.open(encoding="utf-8-sig") as f:
             data = json.load(f)
 
     if not data:
@@ -92,7 +93,7 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
                 logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
                 continue
             iid = pred.get("instance_id")
-            if not isinstance(iid, str) or not iid:
+            if not isinstance(iid, str) or not iid.strip():
                 logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
                 continue
             keyed[iid] = pred
@@ -105,6 +106,9 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
 
     normalized: dict[str, dict] = {}
     for iid, pred in data.items():
+        if not iid.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+            continue
         # Keep the existing skip behavior for malformed or empty records.
         if not isinstance(pred, dict):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
@@ -122,17 +126,35 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     return normalized
 
 
+def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
+    """Keep a conflicting snapshot for inspection instead of grading or replacing it."""
+    message = f"Cannot verify prediction snapshot {snapshot}. Use a fresh --output directory."
+    try:
+        if not stat.S_ISREG(snapshot.lstat().st_mode):
+            raise PredictionInputError(message)
+        # An edited snapshot can still contain a valid patch for the same ID.
+        with snapshot.open("rb") as saved:
+            if hashlib.file_digest(saved, "sha256").hexdigest() != digest:
+                raise PredictionInputError(message)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PredictionInputError(f"{message} {exc}") from exc
+    return True
+
+
 def _save_normalized_predictions(output_dir: Path, predictions: dict[str, dict]) -> Path:
     """Keep the harness input stable while other runs publish their predictions."""
     payload = json.dumps(predictions, indent=2).encode("utf-8")
     snapshots = output_dir / "prediction-inputs"
     snapshots.mkdir(parents=True, exist_ok=True)
-    snapshot = snapshots / f"{hashlib.sha256(payload).hexdigest()}.json"
+    digest = hashlib.sha256(payload).hexdigest()
+    snapshot = snapshots / f"{digest}.json"
     # Stage on the same filesystem. Readers of either name must only see a
     # complete JSON document. The public latest copy can be edited independently.
     with tempfile.TemporaryDirectory(dir=snapshots) as staging:
         pending = Path(staging) / "predictions.json"
-        if not snapshot.exists():
+        if not _verified_snapshot_exists(snapshot, digest):
             pending.write_bytes(payload)
             pending.replace(snapshot)
         pending.write_bytes(payload)

@@ -302,6 +302,32 @@ class TestOnSessionEnd:
 
 
 @pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
+def test_workspace_change_during_lookup_only_affects_next_hook(hook):
+    manager = CheckpointManager(
+        HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
+    )
+    commands = []
+
+    def run(args):
+        commands.append((args[0], args[args.index("--workspace") + 1]))
+        if args[0] == "status":
+            # A concurrent config update completes during the daemon lookup.
+            manager.set_workspace("/next")
+            return CommandOutput(0, '{"workspaces":[{"path":"/original"}]}', "")
+        return CommandOutput(0, "", "")
+
+    with (
+        patch("hermes.checkpoint_manager._manager", manager),
+        patch.object(manager, "_run", side_effect=run),
+        patch("hermes.cwd_inside_workspace", return_value=(False, "/other")),
+    ):
+        hook(session_id="first")
+        h._on_session_end(session_id="next")
+
+    assert [ws for cmd, ws in commands if cmd == "checkpoint"] == ["ws-default", "/next"]
+
+
+@pytest.mark.parametrize("hook", [h._on_session_start, h._on_session_end])
 def test_workspace_lookup_failure_recovers_on_next_operation(hook, capsys):
     manager = CheckpointManager(
         HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
@@ -533,6 +559,93 @@ class TestOnSessionStart:
 
         h._on_session_start()
         mgr.create_checkpoint.assert_called_once()
+
+    def test_cron_lock_timeout_prints_lockdir_and_recovery(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import os
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        os.mkdir(lock_dir, 0o700)
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+        monkeypatch.setattr(cron_mod, "_LOCK_MAX_WAIT_S", 0.05)
+        monkeypatch.setattr(cron_mod, "_LOCK_POLL_INTERVAL_S", 0.01)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            h._on_session_start()
+            mock_read.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert lock_dir in out
+        assert "Timed out acquiring cron lock directory" in out
+        assert "Confirm no live holder process is running" in out
+        assert f"`rmdir {lock_dir}`" in out
+        assert "after 3 attempts" not in out
+        assert os.path.isdir(lock_dir)
+
+    def test_cron_lock_os_error_prints_detail_and_recovery(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import errno
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch(
+                "hermes.cron.os.mkdir",
+                side_effect=PermissionError(errno.EACCES, "Permission denied"),
+            ),
+            patch("hermes.cron._read_crontab") as mock_read,
+        ):
+            h._on_session_start()
+            mock_read.assert_not_called()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed due to cron lock failure:" in out
+        assert lock_dir in out
+        assert "EACCES" in out
+        assert f"`rmdir {lock_dir}`" in out
+        assert "after 3 attempts" not in out
+
+    def test_cron_command_failure_prints_generic_retry_message_without_lock_guidance(
+        self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
+    ):
+        import hermes.cron as cron_mod
+
+        lock_dir = str(tmp_path / "ws-ckpt-cron-init.lockdir")
+        monkeypatch.setattr(cron_mod, "_LOCK_PATH", lock_dir)
+
+        cfg = HermesPluginConfig(
+            workspace="/ws", auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with (
+            patch("hermes.get_manager", return_value=mgr),
+            patch("hermes.cron.shutil.which", return_value="/usr/bin/ws-ckpt"),
+            patch("hermes.cron._read_crontab", return_value=None),
+        ):
+            h._on_session_start()
+
+        out = capsys.readouterr().out
+        assert "[ws-ckpt] Cron sync failed after 3 attempts" in out
+        assert lock_dir not in out
+        assert "rmdir" not in out
 
 
 # ---------------------------------------------------------------------------

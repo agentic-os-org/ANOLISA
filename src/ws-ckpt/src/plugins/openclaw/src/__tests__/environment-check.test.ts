@@ -33,6 +33,18 @@ describe("EnvironmentChecker", () => {
       expect(r.cliAvailable).toBe(true);
       expect(r.daemonRunning).toBe(true);
       expect(r.errors).toHaveLength(0);
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        1,
+        "ws-ckpt",
+        ["--version"],
+        { timeout: 5000, encoding: "utf-8" },
+      );
+      expect(promisifiedMock).toHaveBeenNthCalledWith(
+        2,
+        "ws-ckpt",
+        ["status"],
+        { timeout: 10000, encoding: "utf-8" },
+      );
     });
 
     it("returns failed when CLI not found", async () => {
@@ -47,7 +59,7 @@ describe("EnvironmentChecker", () => {
 
     it("returns failed when CLI available but daemon not running", async () => {
       promisifiedMock
-        .mockResolvedValueOnce({ stdout: "/usr/bin/ws-ckpt", stderr: "" }) // which
+        .mockResolvedValueOnce({ stdout: "ws-ckpt 0.7.6\n", stderr: "" }) // --version
         .mockRejectedValueOnce(new Error("connection refused")); // status
       const checker = new EnvironmentChecker();
       const r = await checker.check();
@@ -63,8 +75,13 @@ describe("EnvironmentChecker", () => {
       const checker = new EnvironmentChecker();
       const r = await checker.check();
       expect(r.daemonRunning).toBe(false);
-      // Only one call (the which check), no daemon check
+      // Only one call (the --version check), no daemon check
       expect(promisifiedMock).toHaveBeenCalledTimes(1);
+      expect(promisifiedMock).toHaveBeenCalledWith(
+        "ws-ckpt",
+        ["--version"],
+        { timeout: 5000, encoding: "utf-8" },
+      );
     });
   });
 

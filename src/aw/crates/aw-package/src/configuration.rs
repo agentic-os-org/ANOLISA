@@ -253,11 +253,16 @@ pub(crate) fn configure_using(
         (*openclaw, libc::R_OK, "readable"),
     ] {
         let Some(path) = path else { continue };
-        entrypoint(path, access, permission)?;
+        entrypoint(path, access, "Agent entrypoint", permission)?;
     }
     if let Policy::Command { argv, .. } = policy {
         if let Some(program) = argv.first() {
-            entrypoint(Path::new(program), libc::X_OK, "executable")?;
+            entrypoint(
+                Path::new(program),
+                libc::X_OK,
+                "Check program",
+                "executable",
+            )?;
         }
     }
     let value = templates::document(settings, Some(&selection.packages))?;
@@ -320,11 +325,11 @@ pub fn document(settings: &Settings<'_>) -> Result<Value> {
     templates::document(settings, None)
 }
 
-fn entrypoint(path: &Path, access: i32, permission: &str) -> Result<()> {
+fn entrypoint(path: &Path, access: i32, label: &str, permission: &str) -> Result<()> {
     require(
         path.is_absolute() && path.is_file(),
         format!(
-            "Agent entrypoint must be an existing absolute file: {}",
+            "{label} must be an existing absolute file: {}",
             path.display()
         ),
     )?;
@@ -334,7 +339,7 @@ fn entrypoint(path: &Path, access: i32, permission: &str) -> Result<()> {
     require(
         unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), access, libc::AT_EACCESS) } == 0,
         format!(
-            "Agent entrypoint must be {permission} by the current user: {}",
+            "{label} must be {permission} by the current user: {}",
             path.display()
         ),
     )?;

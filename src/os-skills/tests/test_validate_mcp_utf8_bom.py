@@ -79,6 +79,30 @@ class TestValidateMcpUtf8Bom(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn("ERROR: Invalid JSON", result.stderr)
 
+    def test_merge_accepts_input_json_with_utf8_bom(self) -> None:
+        incoming = "\ufeff" + json.dumps({"mcpServers": {"added": {"command": "uvx"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "mcp.json"
+            config.write_text(
+                json.dumps({"mcpServers": {"existing": {"command": "npx"}}}),
+                encoding="utf-8",
+            )
+
+            result = _run(incoming, "--merge", str(config))
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            merged = json.loads(config.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(merged["mcpServers"]), ["added", "existing"])
+
+    def test_merge_still_rejects_invalid_input_json_after_utf8_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "mcp.json"
+
+            result = _run("\ufeff{broken", "--merge", str(config))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("ERROR: Invalid JSON", result.stderr)
+            self.assertFalse(config.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

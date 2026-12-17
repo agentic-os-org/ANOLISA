@@ -46,12 +46,14 @@ V2 keeps the existing top-level result fields and adds evidence metadata under `
 | `coverage.reasons` | Safe codes for truncation, invalid rules, matching limits, or scan failure |
 | `input_sha256` | SHA-256 of text received by the detector; never a claim about omitted input |
 | `scanned_input_sha256`, `scanned_bytes` | Digest and byte length of the prefix actually scanned |
-| `scanner_version` | Detection semantics version. V2 currently reports `2.2.0`. |
+| `scanner_version` | Detection semantics version. V2 currently reports `2.2.2`. |
 | `ruleset_id` | Identity of the scanner version and immutable built-in/custom rule configuration |
 
 `bytes_scanned` retains the V1 prefix counter and can include an incomplete UTF-8 tail excluded
 from `scanned_bytes`. A `partial` result may still be `pass`: verdict only aggregates observed
-findings. Check coverage before treating evidence as complete.
+findings. Check coverage before treating evidence as complete. `--format text` prints
+`Truncated: true` when input was shortened and `Coverage: <status> (<reasons>)` when coverage is
+not complete, so the human-readable output is distinguishable from a complete scan.
 
 
 V2 bounds retained finding details while matching and builds redacted text incrementally.
@@ -84,7 +86,7 @@ transport failure while the worker still finalizes its safe scan error and relea
 ## Detection semantics version
 
 `summary.scanner_version` identifies detection behavior independently of the AgentSecCore package
-version and RPC schema. V2 reports `2.2.0` in successful and failed scan reports and audit results;
+version and RPC schema. V2 reports `2.2.2` in successful and failed scan reports and audit results;
 built-in findings use engine `regex_v2`, custom findings use `fancy_regex`. `ruleset_id` includes
 this version plus the built-in patterns and custom configuration, so rule-engine changes remain
 traceable even when the YAML bytes are unchanged. A CI commit SHA identifies the tested build;
@@ -123,6 +125,14 @@ findings with a fully masked value. Alibaba attribution requires an approved var
 An unlabeled value with an `LTAI` prefix no longer produces an Alibaba AccessKey ID finding.
 This change applies to V2; the retained Python V1 detector is unchanged.
 
+Version 2.2.1 applies the approved card-recognition contract adjustment to both V1
+and V2. Complete expressions are validated first as before. When the complete
+expression fails validation, the detector validates each whitespace-delimited
+fragment independently after trimming trailing spaces/hyphens and emits a finding
+only for fragments that pass the supported format, network prefix/length and Luhn
+checks. Hyphen-connected and other malformed fragments remain rejected, and spans,
+confidence and redaction format are unchanged.
+
 The retained V1 corpus checks unchanged behavior; separate positive, negative and resource-limit
 cases define V2 changes. These checks cover the supported formats, not a guarantee of zero errors
 on arbitrary data. Short/unlabeled secrets, formats outside the 11 types, and contextual ambiguity
@@ -131,7 +141,8 @@ still need application-specific rules and representative examples.
 ### Supported card-number formats
 
 Version 2.0.1 and the retained Python detector require a complete numeric format,
-a supported network prefix paired with its allowed length, then Luhn. Prefixes and
+a supported network prefix paired with its allowed length, then Luhn; version 2.2.1
+adds independent validation of whitespace-delimited fragments. Prefixes and
 lengths follow [these pinned card-type definitions](https://github.com/braintree/credit-card-type/blob/c50db7708ce3945a1cf00aca4220ee2356d2a580/src/lib/card-types.ts):
 
 | Network | Supported digit counts |
@@ -151,12 +162,28 @@ Repeated/mixed separators and unconventional splitting are rejected. Existing Un
 decimal normalization and character spans are retained. Every network requires Luhn;
 all-zero values fail the network-prefix check.
 
-The detector validates the entire run of digits, spaces and hyphens. It never retries
-inside an invalid run: `1-4111111111111111` is rejected, while
+The detector first validates the entire run of digits, spaces and hyphens. If that
+fails, it validates each whitespace-delimited fragment in the same run independently
+and masks only fragments that pass the same structure and checksum rules. This keeps
+valid card numbers detectable beside phone numbers or other numeric identifiers:
+`4111111111111111 13812345678` masks the card and phone, and
+`4111-1111-1111-1111 13812345678` masks the card. It never retries inside a fragment:
+`1-4111111111111111`, `4111111111111111-13812345678` and other hyphen-connected or
+malformed fragments remain rejected as card findings, while
 `card-4111111111111111` and `/cards/4111111111111111/` remain detectable. Trailing
-spaces/hyphens without a following digit stay outside the finding. Commas and newlines
-separate expressions; two card numbers joined only by spaces form one rejected run.
-The same rule removes version/timestamp path false positives without exempting paths.
+spaces/hyphens without a following digit stay outside the finding, including per
+fragment: `4111111111111111- 13812345678` masks the card and keeps the hyphen, and
+`4111111111111111  4000000000000002-` masks both cards; standalone
+`4111111111111111-` becomes `[REDACTED_CARD:1111]-`. Commas and newlines
+separate expressions; two card numbers joined only by spaces validate as independent
+fragments and are both masked. Version and timestamp paths receive the same checks.
+
+Rust V2 scanner 2.2.2 also checks space-grouped cards next to other numeric fields.
+At each field boundary it keeps the longest valid card spanning up to five groups.
+For example, `4111 1111 1111 1111 13800138000` becomes
+`[REDACTED_CARD:1111] 138****8000`. A neighboring order number stays intact unless
+it independently matches a detector. The retained Python V1 scanner still requires
+a space-grouped card to fill the entire numeric expression.
 
 This is a deliberately bounded format/network set, not an issued-card lookup. Formats
 outside it can be missed, and unrelated numeric identifiers can still satisfy every
@@ -269,7 +296,22 @@ an unsupported `ask` or `block` boundary may fall back
 to `warn`; post-execution hooks never claim to undo an external side effect. The environment
 policy overrides Hermes/OpenClaw capability configuration. `debug` maps to `observe`, and `deny`
 maps to `block`. Qwen Code additionally accepts the legacy `PII_CHECKER_ENABLED` switch when
-`PII_CHECKER_HOOK_ENABLED` is absent.
+`PII_CHECKER_HOOK_ENABLED` is absent. Qwen Code PII hooks apply two separate limits.
+The complete HookInput JSON envelope is read through a 4 MiB (4,194,304-byte) intake budget
+before JSON parsing or text extraction; input over that budget emits a content-free
+`[pii-checker]` stderr diagnostic and the hook fails open without calling the scanner.
+Input decoding and the scanner pipe use UTF-8 explicitly; encoding or decoding failures also
+fail open with a content-free diagnostic that does not log input or scanner output and does not
+claim any bytes were scanned. The
+extracted scan text is separately limited to the first 1 MiB through `scan-pii --max-bytes`; a
+successful partial scan reports truncation on stderr, in warning messages, and in block reasons.
+When the scanner returns a valid `summary.scanned_bytes`, those notices report that exact UTF-8
+prefix actually passed to the detector; otherwise they report truncation without a byte count.
+The legacy `bytes_scanned` counter and the configured limit are not used as scanned-byte claims.
+Truncation alone never blocks: only scanner findings and the hook policy do. If an oversized
+input scan does not produce a validated result, including scanner failure, timeout, invalid
+JSON, or an `error` verdict, the hook preserves fail-open behavior and emits a distinct
+content-free diagnostic that the scan was incomplete without claiming any bytes were scanned.
 
 `PII_CHECKER_HOOK_ENABLED` and `PII_CHECKER_MODE` are read by all six hosts. Two further
 variables are only read by some of them:

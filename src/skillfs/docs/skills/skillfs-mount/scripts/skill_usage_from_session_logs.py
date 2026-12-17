@@ -220,6 +220,32 @@ def extract_skill_from_command_direct(command: str,
     return _first_skill_dir_name(_DIRECT_SKILL, command, skill_paths)
 
 
+def _skill_from_tool_call(item: dict, skill_paths: dict | None) -> str | None:
+    args = item.get("arguments")
+    if not isinstance(args, dict):
+        return None
+
+    if item.get("name") == "read":
+        # A native read names one literal file, not a shell command. Only
+        # the entry file is evidence of loading a skill from this path.
+        path = args.get("path", args.get("file_path"))
+        if not isinstance(path, str) or "\0" in path:
+            return None
+        parts = path.rsplit("/", 3)
+        if len(parts) < 3 or parts[-3] != "skills" or parts[-1] != "SKILL.md":
+            return None
+        name = parts[-2]
+        if not name or name in _NAVIGATION or any(c in name for c in _GLOB_CHARS):
+            return None
+        return name
+
+    command = args.get("command")
+    if not isinstance(command, str):
+        return None
+    skill = find_skill_in_command(command, skill_paths)
+    return skill or extract_skill_from_command_direct(command, skill_paths)
+
+
 def parse_timestamp(ts) -> str:
     if isinstance(ts, bool):
         return "unknown"
@@ -235,12 +261,14 @@ def parse_timestamp(ts) -> str:
     return "unknown"
 
 
-def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
+def analyze_session_file(
+    session_file: Path, configured_workspace: str | None = None
+) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file)
+    workspace = get_workspace_from_session(session_file) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -260,7 +288,9 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                     continue
                 try:
                     data = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (ValueError, RecursionError):
+                    # ValueError covers invalid UTF-8, JSON syntax and oversized
+                    # integers. Excessive nesting can raise RecursionError.
                     continue
 
                 # A non-object line (array/scalar) has no event fields; skip it
@@ -283,24 +313,7 @@ def analyze_session_file(session_file: Path) -> tuple[str, dict, dict]:
                         if not isinstance(item, dict):
                             continue
                         if item.get("type") == "toolCall":
-                            args = item.get("arguments", {})
-                            if not isinstance(args, dict):
-                                continue
-                            command = args.get("command", "")
-
-                            # Only strings can be matched against skill paths;
-                            # a list/number/object command must not reach
-                            # re.search, which would abort the whole file and
-                            # drop every later valid skill call.
-                            if not isinstance(command, str):
-                                continue
-
-                            skill_name = find_skill_in_command(command, skill_paths)
-                            if not skill_name:
-                                skill_name = extract_skill_from_command_direct(
-                                    command, skill_paths
-                                )
-
+                            skill_name = _skill_from_tool_call(item, skill_paths)
                             if skill_name:
                                 by_skill[skill_name] += 1
                                 by_date[session_date][skill_name] += 1
@@ -316,11 +329,12 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
 
+    configured = load_config_workspaces(config_file)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
         "by_session": [],
-        "workspaces": load_config_workspaces(config_file),
+        "workspaces": configured.copy(),
     }
 
     if not agents_dir.exists():
@@ -341,7 +355,9 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
-            workspace, by_skill, by_date = analyze_session_file(session_file)
+            workspace, by_skill, by_date = analyze_session_file(
+                session_file, configured.get(agent_id)
+            )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
                 results["workspaces"][agent_id] = workspace

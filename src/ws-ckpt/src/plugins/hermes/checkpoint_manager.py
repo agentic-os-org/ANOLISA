@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -41,6 +42,13 @@ class CheckpointResult:
     snapshot: str = ""
     skipped: bool = False
     reason: Optional[str] = None
+
+
+def checkpoint_message_args(message: str) -> List[str]:
+    """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
+    if message.startswith("-"):
+        return [f"--message={message}"]
+    return ["--message", message]
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -200,15 +208,21 @@ class CheckpointManager:
         snapshot_id: str,
         message: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        workspace: Optional[str] = None,
     ) -> CheckpointResult:
         """Create a checkpoint (snapshot) of the workspace.
+
+        Hooks pass the selector they checked because another session can
+        change the configured default while a daemon call is in progress.
 
         Equivalent to:
             ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
+        target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", self._config.workspace,
+            "--workspace", target,
             "--snapshot", snapshot_id,
         ]
 
@@ -218,7 +232,7 @@ class CheckpointManager:
             # exceeds the limit and leave room for the marker.
             if len(message) > MSG_TRUNCATE_LEN:
                 message = message[:MSG_TRUNCATE_LEN - 3] + "..."
-            args.extend(["--message", message])
+            args.extend(checkpoint_message_args(message))
 
         if metadata:
             args.extend(["--metadata", json.dumps(metadata)])
@@ -252,6 +266,10 @@ class CheckpointManager:
 # Singleton & workspace helpers (shared by __init__ and tools)
 # ---------------------------------------------------------------------------
 
+# Serialize config read/modify/save and cron sync within this process.
+# Take this before the per-user crontab lock. Config updates may themselves
+# call get_manager() before the singleton has been initialized.
+plugin_config_lock = threading.RLock()
 _manager: Optional[CheckpointManager] = None
 
 
@@ -259,9 +277,11 @@ def get_manager() -> CheckpointManager:
     """Return (or create) the singleton CheckpointManager."""
     global _manager
     if _manager is None:
-        config = load_config()
-        _manager = CheckpointManager(config)
-        print("[ws-ckpt] Plugin initialized", flush=True)
+        with plugin_config_lock:
+            if _manager is None:
+                config = load_config()
+                _manager = CheckpointManager(config)
+                print("[ws-ckpt] Plugin initialized", flush=True)
     return _manager
 
 
@@ -271,9 +291,9 @@ def resolve_workspace_path(workspace: str) -> str:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
         )
-    if "\x00" in workspace:
+    if "\x00" in workspace or any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace):
         raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace

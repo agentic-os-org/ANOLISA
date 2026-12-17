@@ -622,6 +622,11 @@ asyncio.run(main())
   `source.session(...)` in TypeScript; `async with source.session(...)` in
   Python), owning one `Admission` and immutable `Task`. Narrowing session events
   cannot skip admitted Task routes (`source_route_coverage_incomplete`).
+- **Approval events**. When you supply `onApprovalRequested` (TypeScript) or
+  `on_approval_requested` (Python), `LanguageSource.create` adds
+  `permission.request` if you omit `events` or pass the default set
+  (`input.submit`, `tool.before`, `tool.after`) in any order. For other event
+  sets, include `permission.request` explicitly to handle native prompts.
 - **Compaction observation**: Include `compact.before` in the Source events and
   configure an `observe` step with `on_error: report`. After selecting content
   and before the first fold or summary, call
@@ -645,13 +650,34 @@ asyncio.run(main())
   those copies to both extractors and native execution (including the first
   stream read). For class instances or custom arguments, provide `snapshotArg`
   (TypeScript) or `snapshot_arg` (Python) returning an independent copy of all
-  mutable inputs (for example, `snapshotArg: req => new RequestData(req.text)`);
-  omitting it or returning the original object raises
-  `source_input_snapshot_required`. Configure it per method in
+  mutable inputs (for example, `snapshotArg: req => new RequestData(req.text)`).
+  Binary inputs such as TypeScript `Uint8Array` and Python `bytes` also require
+  a snapshot (e.g. `lambda v: memoryview(v).tobytes()` in Python). Use
+  `extractInput` or `extract_input` for a lossless JSON projection.
+  Omitting the snapshot callback or returning the original object raises
+  `source_input_snapshot_required`. Only empty built-in Python `bytes` may
+  reuse the original object. Configure the snapshot callback per method in
   `toolMethods`/`tool_methods` (Python also accepts a default `snapshot_arg` on
   `instrument`). Custom extractors must read the copied arguments and include
   every field required by policy; the SDK rechecks that projection before
   dispatch.
+- **Tool execution context**. To identify the tool at a nested operation, call
+  `current_execution_context()` from `aw_sdk.sources` (Python) or
+  `currentExecutionContext()` from `@anolisa/aw-sdk/sources` (Node.js).
+  The read-only `ExecutionContext` contains `task_id`, `session_id`, `call_id`
+  and `tool_name` in Python and `taskId`, `sessionId`, `callId` and `toolName`
+  in Node.js. The task ID identifies the admitted child Scope. Use these
+  fields for correlation only. The SDK sets the context during a wrapped
+  native call and each SDK-managed stream operation. For `ProfileSource`
+  tools, the context uses the session and call IDs selected for the Hook.
+  If a mapped ID changes during admission, the SDK rejects the changed
+  call before native execution. A nested synchronous operation can use
+  the session ID to select a [carrier binding](../providers/sec-core.md#attribute-custom-sdk-tools)
+  that the host already owns. Keep the acknowledged Task and session epoch
+  for that binding in the host. Nested calls restore
+  the caller's context. Denied calls publish no identity. During native
+  fallback, outside a call, or in work that resumes after its operation
+  ends, the getter returns `None` (Python) or `undefined` (Node.js).
 - **Streams and result collection**: In TypeScript, use `wrapInputStream`,
   `wrapToolStream`, or `{ stream: true }` for generators or factories that need
   SDK-managed cleanup or result collection. With implicit detection, async
@@ -690,7 +716,10 @@ Opt in per `LanguageSource` so existing observe/block callers stay unchanged:
   and/or `withholdResult: true` (TypeScript) or `replace_input=True`,
   `replace_result=True`, `withhold_result=True` (Python) to
   `LanguageSource.create(...)`. Route confirmation rejects any policy step that
-  requires an undeclared effect or failure action.
+  requires an undeclared effect or failure action. Each event must declare
+  `ask` for an approval step and `block` for `on_error: block`. The SDK
+  accepts only `report`, `block` and `withhold_result` for `on_error`.
+  If the route omits `on_error`, the SDK assumes `report`.
 - **`replace_input`**: When `tool.before` returns approved revised arguments,
   `wrapTool` / `wrap_tool` rebuilds plain JSON object/dict arguments (or calls
   `applyInput` / `apply_input` for custom shapes) and re-verifies the projection
@@ -785,18 +814,57 @@ The SDK hashes the body locally with SHA-256 and sends only
 AW. Generic function profiles cannot infer this send boundary from a request
 object; built-in Agent adapters require separate verification.
 
+## Publish a direct thread identity on Linux
+
+Use this optional SDK writer when a trusted host supplies the original dispatch
+identity and the reader supports the layout below. Agree on this layout before
+deployment. The existing [registry-backed carrier](../providers/sec-core.md)
+uses a separate 16-byte record.
+
+1. Give each process instance a fresh, zeroed, writable `BPF_F_MMAPABLE`
+   array with 1,024 entries, a 32-bit key and a 1,024-byte value. Delegate only
+   that descriptor. For tests, use a private 0600 file of the same total size.
+2. In Python, import `SessionWriter` from `aw_sdk.session_writer` and call
+   `writer = SessionWriter(fd)`. In Node.js, [build the native addon](../providers/sec-core.md),
+   import `createSessionWriter` from `@anolisa/aw-sdk/tid-carrier` and call
+   `const writer = createSessionWriter(fd)` in the worker. You can close the
+   original descriptor after construction.
+3. Use one host callback per writer. Before each nonempty write, check the
+   SDK instance and the original session and epoch against the current
+   authorization. On mismatch, reject the call and leave the table intact.
+   The writer only stores the supplied identity. On the executing thread, publish
+   the SDK instance ID, session ID and original epoch as a Python tuple or a
+   JavaScript object with `instanceId`, `sessionId` and `sessionEpoch`.
+   Require `true` before tool entry. Restore the previous identity in a
+   `finally` block. Clear the outermost call with `None` or `null`.
+   Retire the worker on a failed restore. After all calls finish, call
+   `writer.close()`.
+
+The reader selects the table by verified process instance. At index
+`local_tid % 1024`, read two native-endian 64-bit words followed by three
+zero-padded UTF-8 fields in the order above. The fields occupy 256, 512 and
+240 bytes. The writer rejects embedded NULs and oversized fields. A busy
+entry rejects a competing writer.
+
+Read the sequence at offset 8 with acquire ordering. Copy the owner at offset
+0 and the fields at offset 16. Order these reads before the second sequence
+read. Require equal even sequences, owner `(local_tgid << 32) | local_tid`,
+and three nonempty fields. Use IDs in the writer's PID namespace. Check
+the identity and epoch against active policy before allowing access. A table
+entry reports execution identity only. The host supplies the policy and reader.
+
 ## Install and connect
 
 1. Install the core candidate tarball and only the optional framework adapter
    tarball your application uses:
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.1.tgz
 # Optional framework adapters (install only when needed):
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
 ```
 
 2. Configure an absolute private state directory and socket path owned by the
@@ -869,6 +937,47 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
   aborted). Closing an interrupted event keeps the Task usable and prevents late
   steps from reopening that event.
 
+## Mark a tool thread with the dispatch identity
+
+Use `SessionCarrier` when your runtime supplies a synchronous thread writer and
+manages policy readiness. Use one carrier per writer. Before the first private
+access, confirm that the policy is active and the SDK Task is acknowledged.
+Pass the session ID and epoch from the trusted dispatch. Keep the original
+epoch when work resumes. The writer must check the SDK instance and reject
+stale generations.
+
+The examples use application functions that read a file on the calling thread.
+`publish` receives an immutable identity with `instance_id`, `session_id` and
+`session_epoch` in Python or `instanceId`, `sessionId` and `sessionEpoch` in Node.js.
+Write the identity on the current thread. Clear it on `None` or `null`. Return
+`true` (Python `True`) only after the write succeeds. A rejected write must leave
+the previous state intact.
+
+```python
+from aw_sdk.session_carrier import SessionCarrier
+
+carrier = SessionCarrier(publish)
+result = carrier.run_tool_sync(task, session_id, epoch, read_file)
+```
+
+```js
+import { SessionCarrier } from "@anolisa/aw-sdk/tid-carrier";
+
+const carrier = new SessionCarrier(publish);
+const result = carrier.runToolSync(task, sessionId, epoch, readFileSync);
+```
+
+Call the carrier inside the synchronous operation on a runtime-owned thread.
+For work on another thread, call the carrier in that worker. The SDK restores
+the previous marker on return or error. If restoration fails, retire the worker
+before any other job can use the thread. Keep async scheduling, generators and
+Node.js `fs.promises` outside this boundary. If the tool returns an async
+iterable, the SDK raises `tid_carrier_unsupported_tool` without reading it.
+
+This path requires no slot registry or policy RPC. The application supplies the
+writer and verifies enforcement separately. For the existing Linux array ABI,
+use [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools).
+
 ## Cooperative attach and detach
 
 An application can publish its installed SDK listener with `instance.listen()`
@@ -902,6 +1011,7 @@ aw disconnect --socket "$AW_MANAGEMENT_SOCKET" --sdk-instance "$AW_SDK_INSTANCE"
 | --- | --- |
 | Active tasks exist during `disconnect` | Returns `sdk_control_busy`. Let tasks finish, then retry `aw disconnect`. |
 | CLI times out (`--timeout-ms`, default 5000, range 100–30000) or is interrupted | Confirmation state is unknown. Run `aw instance list` (or `aw service status`) before issuing another command; expired requests cannot be activated by a late Ready. |
+| The Service confirms that the current registration ended | An enabled SDK listener registers again and confirms Ready for new tasks. Existing tasks keep their failure or fallback state. |
 | Service restarts | Discovery IDs change. Run `aw instance list` again before selecting an instance. |
 | Two SDK instances share one PID | Each instance has a distinct `application_id`; use `--sdk-instance` instead of `--sdk-pid`. |
 | Instance was explicitly detached | Stays detached across Service recovery until another `aw connect`. Native application and Service keep running. |

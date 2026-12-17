@@ -65,12 +65,39 @@ def _trace_version(path: Path) -> tuple[int, int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
+    """Normalize judge config, accepting ``model_id`` or ``model``."""
+    if not isinstance(judge_config, dict):
+        return {}
+    raw_model = judge_config.get("model_id")
+    model_id = str(raw_model).strip() if raw_model is not None else ""
+    if not model_id:
+        raw_fallback = judge_config.get("model")
+        model_id = str(raw_fallback).strip() if raw_fallback is not None else ""
+    raw_base_url = judge_config.get("base_url")
+    base_url = str(raw_base_url).strip() if raw_base_url is not None else ""
+    raw_key = judge_config.get("api_key")
+    api_key = str(raw_key).strip() if raw_key is not None else ""
+    if not (model_id or base_url or api_key):
+        return {}
+    return {
+        "model_id": model_id,
+        "base_url": base_url,
+        "api_key": api_key,
+    }
+
+
 def _publish_graded_trace(
     trace_path: Path, events: list[dict[str, Any]], version: tuple[int, int, int, int, int]
 ) -> None:
     """Publish complete JSONL while keeping the previous trace on write failure."""
     target = trace_path.resolve()
-    original_mode = stat.S_IMODE(target.stat().st_mode)
+    try:
+        original_mode = stat.S_IMODE(target.stat().st_mode)
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "trace changed during grading; retry with the latest evidence"
+        ) from exc
     temporary: Path | None = None
     try:
         with NamedTemporaryFile(
@@ -86,7 +113,13 @@ def _publish_graded_trace(
                 output.write(json.dumps(event, ensure_ascii=False) + "\n")
         temporary.chmod(original_mode)
         # Check as late as possible, including changes during serialization.
-        if _trace_version(trace_path) != version:
+        try:
+            current_version = _trace_version(trace_path)
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                "trace changed during grading; retry with the latest evidence"
+            ) from exc
+        if current_version != version:
             raise RuntimeError("trace changed during grading; retry with the latest evidence")
         os.replace(temporary, target)
     finally:
@@ -120,6 +153,22 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
             f"task definition for {task.task_id!r}"
         )
 
+    # Snapshot raw trace events upfront so concurrent edits/deletes during
+    # grading do not corrupt or fail post-grade publication reads.
+    try:
+        with open(trace_path, encoding="utf-8") as _f:
+            _existing = [json.loads(line) for line in _f if line.strip()]
+        changed = _trace_version(trace_path) != version
+    except (OSError, json.JSONDecodeError):
+        try:
+            changed = _trace_version(trace_path) != version
+        except FileNotFoundError:
+            changed = True
+        if not changed:
+            raise
+    if changed:
+        raise RuntimeError("trace changed during grading; retry with the latest evidence")
+
     # Load grader
     print(f"[grader] Loading grader for task: {task.task_id}", file=sys.stderr)
     grader = get_grader(task.task_id, tasks_dir=str(tasks_dir), task_dir=str(task_yaml_path.parent))
@@ -127,14 +176,18 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
 
     # Configure LLM judge
     judge = None
-    if judge_config:
+    normalized_judge = _normalize_judge_config(judge_config)
+    if normalized_judge:
         try:
             judge = LLMJudge(
-                model_id=judge_config.get("model_id", ""),
-                api_key=judge_config.get("api_key"),
-                base_url=judge_config.get("base_url", ""),
+                model_id=normalized_judge["model_id"],
+                api_key=normalized_judge["api_key"],
+                base_url=normalized_judge["base_url"],
             )
-            print(f"[grader]   judge: {judge_config.get('model_id', '?')} @ {judge_config.get('base_url', '?')}", file=sys.stderr)
+            print(
+                f"[grader]   judge: {normalized_judge['model_id'] or '?'} @ {normalized_judge['base_url'] or '?'}",
+                file=sys.stderr,
+            )
         except Exception as e:
             print(f"[grader] WARN: Failed to init judge: {e}", file=sys.stderr)
 
@@ -195,14 +248,19 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         "efficiency_tokens": scores.efficiency_tokens,
         "efficiency_wall_time_s": scores.efficiency_wall_time_s,
     }
-    with open(trace_path, encoding="utf-8") as _f:
-        _existing = [json.loads(line) for line in _f if line.strip()]
-    # Drop any prior grading_result (idempotent re-grading)
-    _existing = [e for e in _existing if e.get("type") != "grading_result"]
+    # Drop any prior grading_result (idempotent re-grading) and non-dict lines
+    _existing = [
+        e for e in _existing
+        if isinstance(e, dict) and e.get("type") != "grading_result"
+    ]
     for ev in _existing:
         if ev.get("type") == "trace_end":
             # Preserve the existing score merge policy during atomic publication.
-            merged_scores = dict(ev.get("scores") or {})
+            merged_scores = (
+                dict(raw_scores)
+                if isinstance(raw_scores := ev.get("scores"), dict)
+                else {}
+            )
             merged_scores.update(real_scores)
             ev["scores"] = merged_scores
             ev["task_score"] = task_score
@@ -234,17 +292,15 @@ def main():
     parser.add_argument("--env-snapshot", default=None, help="Path to env_snapshot JSON file")
     args = parser.parse_args()
 
-    judge_config = {
+    judge_config = _normalize_judge_config({
         "model_id": args.judge_model or os.environ.get("JUDGE_MODEL_ID", ""),
         "base_url": args.judge_base_url or os.environ.get("JUDGE_BASE_URL", ""),
         "api_key": args.judge_api_key or os.environ.get("JUDGE_API_KEY", ""),
-    }
-    # Remove None values
-    judge_config = {k: v for k, v in judge_config.items() if v is not None}
+    })
 
     env_snapshot = None
     if args.env_snapshot:
-        with open(args.env_snapshot) as f:
+        with open(args.env_snapshot, encoding="utf-8-sig") as f:
             env_snapshot = json.load(f)
 
     result = grade_trace(args.trace, args.task_yaml, judge_config, env_snapshot_data=env_snapshot)

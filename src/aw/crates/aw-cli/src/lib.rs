@@ -133,7 +133,7 @@ fn runtime(command: &str, args: &cli::Arguments) -> cli::Result<cli::Exit> {
                 }
             };
             let expires = Instant::now() + Duration::from_millis(budget);
-            let client = cli::connect_service(args, expires)?;
+            let client = cli::connect_endpoint(args, expires, flags.contains_key("--binding"))?;
             let result = client.call(operation, expires)?;
             if command == "stop" {
                 if let Some(config) = args.flags.get("--config") {

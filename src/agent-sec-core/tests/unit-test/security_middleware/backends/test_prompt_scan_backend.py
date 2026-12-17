@@ -1,5 +1,6 @@
 """Unit tests for security_middleware.backends.prompt_scan (Rust native)."""
 
+import hashlib
 import json
 import unittest
 from unittest.mock import MagicMock, patch
@@ -10,6 +11,41 @@ from agent_sec_cli.security_middleware.backends.prompt_scan import (
     error_payload,
 )
 from agent_sec_cli.security_middleware.context import RequestContext
+from agent_sec_cli.security_middleware.result import ActionResult
+
+
+def test_prompt_events_omit_input_and_scanner_excerpts() -> None:
+    backend = PromptScanBackend()
+    text = "private prompt"
+    kwargs = {
+        "text": text,
+        "history": ["private history"],
+        "assistant_response": "private answer",
+        "source": "user_input",
+        "mode": "multi_turn",
+    }
+    result = ActionResult(
+        success=True,
+        data={
+            "verdict": "deny",
+            "summary": text,
+            "findings": [{"rule_id": "ML-1", "evidence": text, "message": text}],
+            "layers_failed": [{"reason": text}],
+        },
+    )
+    event = backend.build_event_details(result, kwargs)
+    assert event["request"]["text_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert event["request"]["source"] == "user_input"
+    assert event["result"]["findings"] == [{"rule_id": "ML-1"}]
+    assert event["result"]["verdict"] == "deny"
+    assert result.data["findings"][0]["evidence"] == text
+    failure = ActionResult(success=False, error=text, error_type="ScannerError")
+    for details in (
+        event,
+        backend.build_event_details(failure, kwargs),
+        backend.build_error_details(ValueError(text), kwargs),
+    ):
+        assert "private" not in json.dumps(details)
 
 
 class TestPromptScanBackendInit(unittest.TestCase):

@@ -29,7 +29,6 @@ impl SkillFs {
     ) -> Option<(u64, FileType, String)> {
         if entry.file_type().is_ok_and(|kind| kind.is_symlink())
             || self.hermes_root_entry_is_hidden(&name, &entry.path())
-            || self.is_staging_skill_root(&name)
         {
             return None;
         }
@@ -45,11 +44,40 @@ impl SkillFs {
         Some((entry_ino, kind, name))
     }
 
+    fn hermes_root_entries(&self, ino: u64) -> std::io::Result<Vec<(u64, FileType, String)>> {
+        let mut entries = vec![
+            (ino, FileType::Directory, ".".to_owned()),
+            (FUSE_ROOT_ID, FileType::Directory, "..".to_owned()),
+        ];
+        entries.extend(
+            std::fs::read_dir(self.source_base())?
+                .flatten()
+                .filter_map(named_entry)
+                .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
+        );
+        let discover = self
+            .inodes
+            .readdir_ino(&self.skill_inode_path("skill-discover"));
+        entries.push((discover, FileType::Directory, "skill-discover".to_owned()));
+        entries[2..].sort_unstable_by(|a, b| a.2.cmp(&b.2));
+        if self.in_place {
+            let inbox = self
+                .inodes
+                .lookup_by_path("/.skillfs-inbox")
+                .unwrap_or_else(|| {
+                    self.inodes
+                        .allocate("/.skillfs-inbox", FileType::Directory, ino)
+                });
+            entries.push((inbox, FileType::Directory, INBOX_DIR_NAME.to_owned()));
+        }
+        Ok(entries)
+    }
+
     /// Names actually enumerated under the flat /skills directory. A secondary
     /// skill can still be addressed directly even when absent from this list.
     pub(in crate::fs) fn listed_skill_names(&self, sorted: bool) -> Vec<String> {
         let mut names = self.primary_skill_names();
-        names.retain(|n| !is_reserved_lifecycle_name(n));
+        names.retain(|n| !is_reserved_lifecycle_name(n) && self.projection_visible(n));
         if self.staging_matcher.is_some() {
             let store = self.store.read();
             names.retain(|n| !self.store_entry_is_staging_private(&store, n));
@@ -104,33 +132,10 @@ impl SkillFs {
         let entries: Vec<(u64, FileType, String)> = match path_type {
             PathType::Root => self.root_entries(),
             PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
-                let skills_dir_ino = self.skills_dir_ino();
-                let mut entries: Vec<(u64, FileType, String)> = vec![
-                    (ino, FileType::Directory, ".".to_string()),
-                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
-                ];
-                if let Ok(dir_iter) = std::fs::read_dir(self.source_base()) {
-                    entries.extend(
-                        dir_iter
-                            .flatten()
-                            .filter_map(named_entry)
-                            .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
-                    );
+                match self.hermes_root_entries(ino) {
+                    Ok(entries) => entries,
+                    Err(e) => return reply.error(errno(&e)),
                 }
-                if self.in_place {
-                    let inbox_ino = self
-                        .inodes
-                        .lookup_by_path("/.skillfs-inbox")
-                        .unwrap_or_else(|| {
-                            self.inodes.allocate(
-                                "/.skillfs-inbox",
-                                FileType::Directory,
-                                skills_dir_ino,
-                            )
-                        });
-                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
-                }
-                entries
             }
             PathType::SkillsDir => {
                 let skill_names = self.listed_skill_names(false);
@@ -580,16 +585,7 @@ impl SkillFs {
                         // files/dirs under the category are passthrough and
                         // are always listed with their true file type.
                         if is_dir {
-                            // A dot-prefixed directory is a managed/reserved
-                            // location (the resolver refuses those components)
-                            // and the store loader skips it, so a nested
-                            // `.foo/SKILL.md` is never a managed Skill: keep
-                            // it out of the listing, like the Hermes root
-                            // filter does. Plain dot content (files and
-                            // non-skill dirs) stays listed.
-                            if name.starts_with('.')
-                                && skillfs_core::store::has_regular_skill_md(&entry.path())
-                            {
+                            if self.hermes_leaf_hidden_from_view(&name, &entry.path()) {
                                 continue;
                             }
                             // H3: staging roots inside category are hidden.
@@ -784,39 +780,11 @@ impl SkillFs {
         let (entries, dir_file) = match path_type {
             PathType::Root => (self.root_entries(), None),
             PathType::SkillsDir if self.skill_layout == crate::path::SkillLayout::Hermes => {
-                let skills_dir_ino = self.skills_dir_ino();
-                let mut entries = vec![
-                    (ino, FileType::Directory, ".".to_string()),
-                    (FUSE_ROOT_ID, FileType::Directory, "..".to_string()),
-                ];
-                let dir_file = match std::fs::read_dir(self.source_base()) {
-                    Ok(dir_iter) => {
-                        let mut phys_entries: Vec<_> = dir_iter.flatten().collect();
-                        phys_entries.sort_by_key(|e| e.file_name());
-                        entries.extend(
-                            phys_entries
-                                .into_iter()
-                                .filter_map(named_entry)
-                                .filter_map(|(entry, name)| self.hermes_root_entry(entry, name)),
-                        );
-                        std::fs::File::open(self.source_base()).ok()
-                    }
+                let entries = match self.hermes_root_entries(ino) {
+                    Ok(entries) => entries,
                     Err(e) => return reply.error(errno(&e)),
                 };
-                if self.in_place {
-                    let inbox_ino = self
-                        .inodes
-                        .lookup_by_path("/.skillfs-inbox")
-                        .unwrap_or_else(|| {
-                            self.inodes.allocate(
-                                "/.skillfs-inbox",
-                                FileType::Directory,
-                                skills_dir_ino,
-                            )
-                        });
-                    entries.push((inbox_ino, FileType::Directory, INBOX_DIR_NAME.to_string()));
-                }
-                (entries, dir_file)
+                (entries, std::fs::File::open(self.source_base()).ok())
             }
             PathType::SkillsDir => {
                 let skill_names = self.listed_skill_names(true);
@@ -1285,16 +1253,7 @@ impl SkillFs {
                             {
                                 continue;
                             }
-                            // A dot-prefixed directory with SKILL.md is never
-                            // a managed Skill (the store loader skips hidden
-                            // directories and the resolver refuses dot
-                            // components), so the category listing hides it
-                            // exactly as the Hermes root filter does. Plain
-                            // dot content stays listed.
-                            if entry.path().is_dir()
-                                && name.starts_with('.')
-                                && skillfs_core::store::has_regular_skill_md(&entry.path())
-                            {
+                            if self.hermes_leaf_hidden_from_view(&name, &entry.path()) {
                                 continue;
                             }
                             // H3: staging roots inside category hidden from listing.

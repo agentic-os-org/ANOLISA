@@ -1,0 +1,266 @@
+# ws-ckpt CLI Reference
+
+[中文版](../../zh/ws-ckpt/cli-reference.md)
+
+For the first checkpoint, start with the [quick start](index.md). This page covers
+command syntax, independent examples, pagination, and machine-readable output.
+For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
+
+## CLI Commands
+
+| Command | Description |
+|---------|-------------|
+| `ws-ckpt init -w <workspace>` | Initialize a workspace for checkpointing |
+| `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
+| `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | Check a registration, create a snapshot for that generation, or query its receipt. |
+| `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | Restore a workspace to a checkpoint, optionally using JSON output |
+| `ws-ckpt rollback -w <workspace> -n <num-ancestors> [--json]` | Rollback N ancestors |
+| `ws-ckpt list [-w <workspace>] [--orphans] [--reverse] [--format table\|json] [--limit N] [--cursor TOKEN]` | List checkpoints; auto-page by default |
+| `ws-ckpt diff -w <workspace> -f <from> [-t <to>] [--format text\|json]` | Show file changes; omit `-t` to compare with the current workspace |
+| `ws-ckpt delete [-w <workspace>] -s <complete-id> [--force]` | Delete a specific checkpoint |
+| `ws-ckpt status [-w <workspace>] [--format table\|json]` | Show current workspace status |
+| `ws-ckpt cleanup -w <workspace> [--keep 20]` | Remove old checkpoints |
+| `ws-ckpt config [-g \| -w <workspace>] [--enable-auto-cleanup] [--auto-cleanup-keep <N\|Nd>]` | View/edit configuration |
+| `ws-ckpt plugin install --runtime openclaw\|hermes` | Install runtime plugin |
+| `ws-ckpt plugin uninstall --runtime openclaw\|hermes` | Uninstall runtime plugin |
+| `ws-ckpt recover (-w <workspace> \| --all) [--force]` | Restore a plain directory or an interrupted initialization backup |
+| `ws-ckpt unregister -w <workspace> [--force]` | Remove a registration only when its live subvolume is missing; restore no data |
+| `ws-ckpt reload` | Reload daemon configuration |
+| `ws-ckpt daemon [--mount-path ...] [--socket ...] [--log-level ...]` | Start the daemon process |
+
+An ordinary checkpoint skips an empty workspace and exits 0. Use
+[`checkpoint --json`](#checkpoint-json-output) to check whether it created a snapshot.
+
+From the workspace root, `ws-ckpt diff -w . -f snap-001` compares the snapshot
+with the current files. From an immediate child directory, use `-w ..` for the
+same workspace. Both selectors use the CLI process's physical working directory.
+For a guarded check, pass the exact registered path, including any final workspace
+symlink, to `ws-ckpt rollback --guarded --json --check -w <registered_path>`.
+
+New checkpoint IDs must not contain control characters (such as newline or tab).
+Existing snapshots with those IDs remain available for deletion, rollback and diff.
+`list` table output escapes control characters and backslashes in snapshot IDs,
+workspace paths and messages; JSON retains the original field values using JSON
+escaping. The `status` table and command receipts also escape control characters
+and backslashes in displayed workspace paths and IDs.
+
+For scope, retention settings, and reload behavior, see
+[CLI-Based Configuration](configuration.md#cli-based-configuration). Plugin setup
+is covered in [Agent integration](framework-integration.md#plugin-installation).
+
+### Examples
+
+The commands below are independent, single-command examples, not a complete script
+intended to be executed in order. Snapshot IDs such as `snap-001` and `snap-002`
+are illustrative; replace them with actual snapshot IDs when using these commands.
+
+```bash
+# Initialize a workspace
+ws-ckpt init -w /home/user/projects/my-project
+
+# Create a checkpoint
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-001 -m "before refactor"
+
+# Create a checkpoint with an automatic ID and JSON output
+ws-ckpt checkpoint -w /home/user/projects/my-project --json
+
+# Specify the ID, message and metadata and get JSON output
+ws-ckpt checkpoint -w /home/user/projects/my-project -s snap-002 -m "before edit" --metadata '{"source":"cli"}' --json
+
+# List checkpoints
+ws-ckpt list -w /home/user/projects/my-project
+
+# Diff between two snapshots
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001 -t snap-002
+
+# Rollback to a specific checkpoint
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001
+
+# Preview rollback without applying
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview
+
+# Preview rollback with JSON output
+ws-ckpt rollback -w /home/user/projects/my-project -s snap-001 --preview --json
+
+# Cleanup old checkpoints, keep last 20
+ws-ckpt cleanup -w /home/user/projects/my-project --keep 20
+
+# Enable auto-cleanup for workspace
+ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cleanup-keep 7d
+```
+
+If the daemon returns an unexpected reply, the text rollback preview exits
+nonzero and reports the error on stderr.
+
+### Checkpoint JSON output
+
+`ws-ckpt checkpoint --json` writes one JSON object to stdout. Without
+`--guarded`, it reads no operation from stdin. When the CLI creates a
+snapshot, it returns the actual snapshot ID.
+
+```json
+{
+  "created": true,
+  "elapsed_secs": 0.214,
+  "schema": "ws-ckpt.checkpoint.v1",
+  "snapshot_id": "snap-002",
+  "status": "succeeded"
+}
+```
+
+An empty workspace also gives exit code 0. Check `created` before using
+the snapshot. A skipped checkpoint returns a reason and omits `snapshot_id`.
+
+```json
+{
+  "created": false,
+  "elapsed_secs": 0.203,
+  "reason": "Empty workspace, no snapshot created.",
+  "schema": "ws-ckpt.checkpoint.v1",
+  "status": "skipped"
+}
+```
+
+| `status` | `created` | Exit | Meaning |
+|---|---|---|---|
+| `succeeded` | `true` | 0 | `snapshot_id` is the actual ID, including after automatic ID retries. |
+| `skipped` | `false` | 0 | No snapshot was created. See `reason`. |
+| `known_no_effect` | `false` | 1 or 2 | No new snapshot was created. Argument parsing errors exit 2. Invalid metadata, duplicate explicit IDs and connection failures exit 1. |
+| `unknown` | `null` | 1 | Creation could not be confirmed, for example after a lost reply. Check `list` before retrying. |
+
+Failures include `code` and `message`. The result describes snapshot creation only.
+The daemon may have initialized the workspace. Only guarded mode supports
+`--check` and `--result`.
+
+### Guarded checkpoints
+
+For automated checkpoints, run `ws-ckpt checkpoint --guarded --json --check -w <registered_path>`
+using the exact registered path. Supply the returned workspace ID to `-w` for creation
+and for `--result`. Both read the [same JSON operation](../../../../src/ws-ckpt/docs/design/guarded-checkpoint-v2.md#guarded-checkpoint-cli-json-contract)
+from stdin. A changed generation rejects the request. After a lost reply, query
+the receipt with `--result` before taking further action.
+
+With `--guarded`, a task can take a snapshot of an empty workspace and later
+roll back to that state. Check `evidence.outcome.Created.snapshot_id` for the
+snapshot ID. An older daemon may return `Skipped` in `evidence.outcome` even
+when `status` is `succeeded`. In that case, it created no snapshot.
+
+A workspace can retain 1000 guarded checkpoint receipts. If all slots are occupied
+by live snapshots, creation stops with `EvidenceCapacityReached`. Review snapshots
+before deleting any. For example, `ws-ckpt cleanup -w <workspace> --keep 100`
+deletes older eligible snapshots across the workspace, including manual ones.
+Scheduled cleanup is off by default. Its default interval is 24 hours, so a busy
+workspace can fill up between runs.
+
+### Listing large snapshot histories
+
+`list` uses byte-bounded cursor pages internally. With neither `--limit` nor
+`--cursor`, the CLI follows every cursor and preserves the original output
+contract: JSON is one array and table output is one complete listing. If a later
+page fails, JSON emits no partial array and exits non-zero.
+
+Use `--limit` or `--cursor` to request exactly one page:
+
+```bash
+ws-ckpt list -w /home/user/projects/my-project --limit 1000 --format json
+ws-ckpt list -w /home/user/projects/my-project --limit 1000 --cursor '<next_cursor>' --format json
+ws-ckpt list -w /home/user/projects/my-project --reverse --limit 20 --format json
+ws-ckpt status -w /home/user/projects/my-project --format json
+```
+
+`--orphans` uses the same pagination and restricts results to recovered orphan
+snapshots. Keep this filter unchanged when continuing a cursor.
+
+Explicit-page JSON is an object with `snapshots` and `next_cursor`. Pages sort
+oldest first by `(created_at, workspace_id, snapshot_id)` by default. Use `--reverse`
+for newest-first output and repeat it when continuing a reverse cursor.
+This option requires an updated CLI and daemon. The opaque cursor keeps the
+workspace scope, sort direction, and the last key observed in that direction
+when the first page was built. Inserts beyond that bound stay out of the
+traversal. Inserts within the remaining range and deletions can still affect later
+pages. For a mutation-free,
+point-in-time listing, pause checkpoint and cleanup operations during the scan.
+
+The daemon seeks past the cursor in an in-memory ordered index for each queried
+workspace instead of rescanning every snapshot on each page. The order is rebuilt
+at startup and maintained as snapshots change; it uses additional memory
+proportional to the number of snapshots. Orphan-only queries may still inspect
+non-orphan keys within the remaining range. Listing does not read snapshot file
+contents, and no fixed latency is guaranteed. Pages target about 1 MiB and never
+exceed the 16 MiB IPC frame limit.
+If one entry's optional `message` or `metadata` would exceed that limit, the
+entry is returned as `detail: "summary"` with `omitted_fields`. Its retained
+`created_at`, `pinned`, and `missing` fields stay under `meta`, as in full entries;
+omitted fields are absent, not null. It remains addressable by snapshot ID. Use `status` for counts and health probes rather
+than enumerating snapshots. `cleanup --keep N` can reduce an existing history,
+but deletes old unpinned snapshots. Pagination requires an updated daemon;
+legacy unpaged requests remain compatible.
+
+### Rollback JSON output
+
+`ws-ckpt rollback --json` writes one JSON object to stdout. It still executes
+the rollback unless you pass `--preview`. A successful rollback reports the
+workspace ID and the full ID of the restored snapshot.
+
+```json
+{
+  "elapsed_secs": 0.012,
+  "schema": "ws-ckpt.rollback.v1",
+  "snapshot_id": "snap-001",
+  "status": "succeeded",
+  "workspace": "ws-abc123"
+}
+```
+
+With `--preview`, the result has `status: "preview"`, `snapshot_id`, and
+file-level `changes`. A failed execution exits nonzero. The JSON distinguishes
+`known_no_effect` from `unknown` and includes a `code` and `message`.
+
+Use `rollback --guarded --json` when an integration needs to confirm the exact
+snapshot and the preview before executing. With `--check -w <registered_path>`,
+the CLI checks daemon compatibility for that workspace and reports
+`status: "compatible"` on success. A guarded `--preview` takes a registered
+workspace path and full snapshot ID and also returns `ws_id`,
+`registered_path`, `generation`, and `diff_digest`. Guarded execution reads
+`ws_id`, `generation`, `diff_digest`, `operation_id`, and `operation_digest`
+from a JSON object on stdin. Query the durable result with
+`--result -w <ws_id>` and the same stdin JSON. The result has
+`status: "result"` and an `evidence` field, which may be `null`.
+A `null` evidence does not prove that the rollback never ran. Each
+workspace keeps at most 256 rollback receipts; when a new guarded rollback
+needs room, the daemon drops a successful receipt whose resulting
+generation is no longer live, so an old, superseded rollback can later read
+as `null`. Replaying that original request is rejected with
+`GenerationMismatch`, which does not reveal its outcome either. Started and
+Unknown receipts are never dropped; when only they and the receipt for the
+live generation remain, a new guarded rollback is rejected with
+`EvidenceCapacityReached`. See "Retention and durability" in
+`src/ws-ckpt/docs/design/guarded-checkpoint-v2.md`.
+
+### diff Output Markers
+
+Text remains the default. Use JSON when consuming file changes programmatically:
+
+```bash
+ws-ckpt diff -w /home/user/projects/my-project -f snap-001 --format json
+```
+
+Successful JSON output is one object containing `changes` and `elapsed_secs`.
+Each change retains the existing `path`, `change_type` (`Added`, `Modified`,
+`Deleted`, or `Renamed`) and `detail` (string or `null`). An empty diff returns
+`"changes": []`. Paths and rename details are JSON-escaped without altering their
+values. This is a file change list, not a line-by-line content diff. The
+comparison runs from `-f` to `-t`, or from `-f` to the current workspace when
+`-t` is omitted. Failures exit non-zero with diagnostics on stderr and no
+successful JSON on stdout; check the exit status before reading `changes`.
+
+| Marker | Meaning | Color |
+|--------|---------|-------|
+| `+` | File/directory added | Green |
+| `-` | File/directory deleted | Red |
+| `M` | Content modified | Yellow |
+| `R` | Renamed | Cyan |
+
+> diff ships a smart resolver that maps btrfs low-level transient inode references (such as `o261-118-0`) to real file paths and dedupes multiple operations on the same file. Rollback previews (`rollback --preview`) use the same marker semantics.
+
+[Back to the quick start](index.md)

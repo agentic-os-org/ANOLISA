@@ -17,15 +17,27 @@
 from __future__ import annotations
 
 import os
-import resource
 import signal
 import sys
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
 
 
 def main() -> None:
     """Apply the existing limit and replace this process with the service."""
+    command = sys.argv[1:]
+    if not command:
+        sys.exit(2)
+
     limit = 512 * 1024 * 1024
-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    if resource is not None and hasattr(resource, "RLIMIT_AS"):
+        _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        rlim_inf = getattr(resource, "RLIM_INFINITY", -1)
+        target = min(limit, hard) if (hard != rlim_inf and 0 <= hard < limit) else limit
+        resource.setrlimit(resource.RLIMIT_AS, (target, target))
 
     # Match subprocess.Popen's default signal restoration. Python resets
     # these signals while starting this small launcher.
@@ -34,7 +46,6 @@ def main() -> None:
         if signum is not None:
             signal.signal(signum, signal.SIG_DFL)
 
-    command = sys.argv[1:]
     os.execvp(command[0], command)
 
 

@@ -8,7 +8,7 @@ For a guided first run, start with [Quickstart](index.md); for installation step
 ## Syntax and help
 
 - Placeholders in ALL CAPS (`FILE`, `DIR`, `TARGET`) must be replaced with real values. `ABS_FILE`, `ABS_DIR`, and `ABS_PATH` require absolute paths.
-- Put options after their subcommand; AW has no global `--config` or `--json` flags. Supply each option once (except repeatable `--template-var` and positional args).
+- Put options after their subcommand. AW has no global `--config` or `--json` flags. You can repeat `--template-var`, `--source` in `aw plan`, and positional arguments. Supply each other option only once.
 - `-h` / `--help` works on public commands; `-V` / `--version` prints the AW CLI version at the root. Pass help or version flags once as the final argument. Help, `commands`, and `completion` never load configuration or start services.
 - `--agent TARGET` selects a key under `spec.agents` (such as `qoder`); it never installs the Agent. Expand shell variables in your shell before passing arguments—AW does not expand variables inside YAML files.
 
@@ -138,11 +138,11 @@ All `aw config` commands run offline without starting Providers, Agents, or serv
 | `--openclaw ABS_FILE` | Required unless `--qoder` | Readable OpenClaw entry script (requires `--node`) |
 | `--provider none\|command` | `none` | Empty policy or boolean command rule; conflicts with `--template` |
 | `--template ABS_FILE` | Optional | Explicit Provider/distribution template |
-| `--short` | Off | Write `aw/v1alpha2` short policy + sibling `aw.deployment.json` (command rules remain `v1alpha1`) |
+| `--short` | Off | Write an `aw/v1alpha2` policy and a sibling `<config-stem>.deployment.json` file. AW expands command rules to `aw/v1alpha1` during validation with the binding. |
 | `--template-var NAME=VALUE` | Repeatable with `--template` | Literal substitution (`NAME`: 1–128 ASCII uppercase/digits/`_`; `PREFIX` and `STATE` are reserved) |
 | `--check ABS_PROGRAM` | Required for `--provider command` | Boolean rule executable |
 | `--effect block\|observe` | Required for `--provider command` | Action when `--check` returns `true` |
-| `--reason-code CODE` | Required for `--provider command` | 1–128 chars of ASCII letters, digits, `_`, `.`, `-` |
+| `--reason-code CODE` | Required for `--provider command` | Use 1–128 ASCII letters, digits, `_`, `.`, or `-` in any order. For example, both formats accept `--reason-code=-x`. |
 | `-- CHECK_ARGS...` | Optional for `--provider command` | Literal args passed to `--check` |
 | Shared output options | Optional | See [Output options](#output-options) |
 
@@ -158,7 +158,13 @@ Generator targets Qoder and OpenClaw; configure other Agents using [Agent guides
 | Shared output options | Optional | See [Output options](#output-options) |
 
 Each target may select at most **64 enabled steps** across all enabled events (disabled events/steps and steps excluded by tool selectors do not count).
-Success prints `configuration valid` (or `policy update scope valid; runtime activation is not checked` with `--against`) and exits `0`. Failure exits `1` (`invalid_configuration` in `--json`). Automation should parse `--json`; see [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
+A successful check exits `0`. The summary shows which checks passed.
+
+- `configuration valid` indicates full offline validation.
+- `schema-only check passed` means the short policy has no default deployment binding. AW skipped cross-references and capability checks. Before launch, specify `--binding FILE` to require the binding.
+- `policy update scope valid; runtime activation is not checked` indicates that the comparison with `--against` passed.
+
+A failed check exits `1`. For configuration errors, `--json` reports `invalid_configuration`. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
 
 ### `aw config descriptor`
 
@@ -185,6 +191,22 @@ The command validates config, wiring support, and offline socket resolution (`aw
 
 With no selector, `aw config show` prints the complete configuration as JSON (expanded `aw/v1alpha1` for short policies). Review output before sharing because it includes private Provider values.
 All runtime/inspection commands (`run`, `plan`, `connect`, `instance setup`, `instance prepare`, `update`, `service`, `inspect`, `config descriptor`) accept `--binding FILE` for short policies (defaulting to sibling `.deployment.json`).
+
+### `aw plan`
+
+Check static Hook coverage before launching an agent. Pass one `--source FILE`
+per candidate `SourceCapability` JSON document. Use `--binding FILE` to select
+a deployment for a short policy.
+
+```bash
+aw plan --config ./aw.yaml --agent qoder --source ./native-source.json --require-complete > plan.json
+```
+
+By default, a resolved plan exits with status 0. With `--require-complete`, AW
+writes the same JSON and exits with status 1 if `hook_plan.coverage.gaps`
+has entries or any satisfied Hook lists `unavailable_optional_steps`.
+Missing required Hooks remain errors in both modes. Planning starts no agent
+or Provider and leaves `source_readiness` set to `unknown`.
 
 ### Configuration edit commands
 
@@ -214,7 +236,10 @@ Requires `--config FILE --state-dir ABS_DIR`. Runs the local AW service in the f
 
 ### `aw service status` and `aw service stop`
 
-Pass exactly one of `--config FILE` or `--socket ABS_PATH`. Neither command starts a service; both return JSON. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
+Use `--config FILE` to locate the service. For a short policy, add `--binding FILE` to select a deployment binding. With `--binding` alone, AW reads `aw.yaml` in the current directory. AW rejects a binding with a full configuration or when the selected service differs from the recorded connection.
+To use a socket directly, pass `--socket ABS_PATH` without `--config` or `--binding`.
+
+Both commands return JSON without starting a service. Exit all sharing Agents before calling `aw service stop`. See [Routine operations](operations.md).
 
 ### `aw update`
 

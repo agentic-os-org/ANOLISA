@@ -692,6 +692,10 @@ fn kernel_launcher_rejects_missing_symlink_and_shared_inode_grants() {
     let policy = fixture.root.join("alias.cedar");
     fs::write(&policy, statement("permit", READ, "when", &file(&link))).unwrap();
     verify_rejection(&mut launch(&policy), "cannot pin Landlock path");
+    verify_rejection(
+        launch(&policy).arg("--best-effort"),
+        "cannot pin Landlock path",
+    );
     symlink(&target, &link).unwrap();
     verify_rejection(&mut launch(&policy), "cannot pin Landlock path");
     fs::remove_file(&link).unwrap();
@@ -700,6 +704,41 @@ fn kernel_launcher_rejects_missing_symlink_and_shared_inode_grants() {
         launch(&policy).arg("--best-effort"),
         "multiply linked file grant",
     );
+}
+
+#[test]
+fn default_policy_launches_system_programs_but_denies_temporary_copies() {
+    if std::env::var_os("ASC_TASK_LANDLOCK_INTEGRATION").is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let policy = tmp.path().join("default.cedar");
+    let default = Command::new(CLI)
+        .args(["policy", "default"])
+        .output()
+        .unwrap();
+    assert!(default.status.success());
+    fs::write(&policy, default.stdout).unwrap();
+
+    let program = Path::new("/usr/bin/true");
+    let run = |path: &Path| {
+        launch(&policy)
+            .args(["--best-effort", "--"])
+            .arg(path)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap()
+    };
+    let allowed = run(program);
+    assert!(allowed.status.success(), "{allowed:?}");
+
+    // The same executable in a readable, writable directory must stay blocked.
+    let copy = tmp.path().join("true");
+    fs::copy(program, &copy).unwrap();
+    assert!(Command::new(&copy).status().unwrap().success());
+    let denied = run(&copy);
+    assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
 }
 
 #[test]

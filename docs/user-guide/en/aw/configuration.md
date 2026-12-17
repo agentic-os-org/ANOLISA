@@ -221,6 +221,7 @@ One target accepts up to 16 builtin and custom profiles combined (all sharing on
 
 ## Custom rules and service deployment
 
+- If `aw config validate` reports a [daemon path error](../../../developer-guide/en/aw/configuration.md#document-fields), correct the indicated path or set it to `auto`.
 - Custom rules can read tool events and return a JSON boolean; see the [Hook tutorial](../../../developer-guide/en/aw/providers/hooks.md).
 - For resident services, see [Policy updates](../../../developer-guide/en/aw/deployment/policy-updates.md), [External process attachment](../../../developer-guide/en/aw/deployment/process-attach.md), and [Shutdown and concurrency](../../../developer-guide/en/aw/deployment/lifecycle.md).
 

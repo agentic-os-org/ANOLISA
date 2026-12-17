@@ -23,7 +23,7 @@ use super::EXTENSION_CONFIG_FILENAME;
 
 const OPERATION_SCHEMA_VERSION: u32 = 1;
 const INSTALLATION_SCHEMA_VERSION: u32 = 1;
-const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const STORE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const OPERATION_TTL_MINUTES: i64 = 30;
 const CONSENT_POLICY_VERSION: u32 = 1;
 
@@ -359,6 +359,32 @@ mod tests {
         );
     }
 
+    fn prepared_git_update(root: &Path, name: &str) -> (ExtensionInstaller, ExtensionPreflight) {
+        let repository = git_fixture(root, name, "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            root.join("extensions"),
+            root.join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/update.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        git_fixture(root, name, "1.1.0", false);
+        let update = installer.preflight_update(name).unwrap();
+        (installer, update)
+    }
+
+    fn assert_commit_journal_discarded(installer: &ExtensionInstaller, operation_id: &str) {
+        assert!(!installer
+            .store
+            .pending_commit_journal(operation_id)
+            .exists());
+        assert_eq!(installer.recover().unwrap().rolled_back_pending_commits, 0);
+    }
+
     #[test]
     fn path_copy_requires_matching_consent_fingerprint() {
         let temporary = tempfile::tempdir().unwrap();
@@ -435,6 +461,7 @@ mod tests {
             ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
         let preflight = installer.preflight_path_copy(&source).unwrap();
 
+        let other = installer.preflight_path_copy(&source).unwrap();
         let pending = installer
             .commit_pending(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
@@ -448,13 +475,46 @@ mod tests {
         installer.rollback_pending(pending).unwrap();
 
         assert!(!installer.store.installation("example.rollback").exists());
-        assert!(installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.operation(&preflight.operation_id).exists());
         assert!(!state::load(Some(&state_dir))
             .unwrap()
             .state
             .source_selections
             .contains_key("example.rollback"));
         assert!(!installer.store.receipt(&preflight.operation_id).exists());
+
+        let recovery = installer.recover().unwrap();
+        assert_eq!(recovery.rolled_back_pending_commits, 0);
+        assert_eq!(recovery.removed_orphan_staging, 0);
+        installer
+            .commit(&other.operation_id, &other.capability_fingerprint)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_rollback_keeps_recovery_artifacts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.conflict");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        let id = &preflight.operation_id;
+        let pending = installer
+            .commit_pending(id, &preflight.capability_fingerprint)
+            .unwrap();
+        // A concurrent staging directory prevents the rollback rename.
+        fs::create_dir(installer.store.staging(id)).unwrap();
+
+        let error = installer.rollback_pending(pending).unwrap_err();
+
+        assert_eq!(error.code(), "extension_pending_rollback_conflict");
+        assert!(installer.store.operation(id).is_file());
+        assert!(installer.store.pending_commit_journal(id).is_file());
+        assert!(installer.store.staging(id).is_dir());
+        assert!(installer.store.installation("example.conflict").is_dir());
     }
 
     #[test]
@@ -521,7 +581,13 @@ mod tests {
         installer
             .commit(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
-        state::set_enabled("example.keep", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.keep",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
         let before = state::load(Some(&state_dir)).unwrap().state;
 
         let pending = installer.uninstall_pending("example.keep").unwrap();
@@ -565,7 +631,13 @@ mod tests {
         let installer =
             ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
         let pending = installer.begin_state_mutation().unwrap();
-        state::set_enabled("example.state", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.state",
+            false,
+            Some(&state_dir),
+            pending.store_lock(),
+        )
+        .unwrap();
         assert!(state::load(Some(&state_dir))
             .unwrap()
             .state
@@ -677,7 +749,13 @@ mod tests {
         let installed_at = read_installation_metadata(&installer.store.installation("example.git"))
             .unwrap()
             .installed_at;
-        state::set_enabled("example.git", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.git",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
 
         let unchanged = installer.preflight_update("example.git").unwrap();
         assert!(!unchanged.changed);
@@ -789,6 +867,62 @@ mod tests {
     }
 
     #[test]
+    fn no_op_update_resumes_interrupted_switch_without_losing_installation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.noop", "1.0.0", false);
+        let state_dir = temporary.path().join("states");
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            state_dir.clone(),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/noop.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let unchanged = installer.preflight_update("example.noop").unwrap();
+        assert!(!unchanged.changed);
+        // Crash window: the atomic switch moved the only installation copy to
+        // the rollback slot before the no-op commit was finalized.
+        fs::rename(
+            installer.store.installation("example.noop"),
+            installer.store.rollback(&unchanged.operation_id),
+        )
+        .unwrap();
+
+        let result = installer
+            .commit(&unchanged.operation_id, &unchanged.capability_fingerprint)
+            .unwrap();
+
+        assert!(!result.changed);
+        assert_eq!(result.action, "update");
+        let metadata =
+            read_installation_metadata(&installer.store.installation("example.noop")).unwrap();
+        assert_eq!(metadata.version, "1.0.0");
+        assert!(!installer.store.rollback(&unchanged.operation_id).exists());
+        assert!(!installer.store.staging(&unchanged.operation_id).exists());
+        assert!(!installer
+            .store
+            .pending_commit_journal(&unchanged.operation_id)
+            .exists());
+        assert_eq!(installer.result(&unchanged.operation_id).unwrap(), result);
+        // The restored installation must keep the state reference consistent:
+        // the selection still resolves to a present managed installation.
+        assert!(state::load(Some(&state_dir))
+            .unwrap()
+            .state
+            .source_selections
+            .contains_key("example.noop"));
+        assert!(installer
+            .store
+            .installation("example.noop")
+            .join(PAYLOAD_DIR)
+            .is_dir());
+    }
+
+    #[test]
     fn recovery_restores_interrupted_update_before_publication() {
         let temporary = tempfile::tempdir().unwrap();
         let repository = git_fixture(temporary.path(), "example.recover", "1.0.0", false);
@@ -867,11 +1001,261 @@ mod tests {
         installer
             .commit(&preflight.operation_id, &preflight.capability_fingerprint)
             .unwrap();
-        state::set_enabled("example.ops", false, Some(&state_dir)).unwrap();
+        state::set_enabled(
+            "example.ops",
+            false,
+            Some(&state_dir),
+            &installer.store.lock(STORE_LOCK_TIMEOUT).unwrap(),
+        )
+        .unwrap();
         installer.uninstall("example.ops").unwrap();
         let loaded = state::load(Some(&state_dir)).unwrap();
         assert!(loaded.state.disabled.contains("example.ops"));
         assert!(!loaded.state.source_selections.contains_key("example.ops"));
+    }
+
+    #[test]
+    fn failed_commit_discards_journal_before_later_operations() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.failed");
+        let later_source = temporary.path().join("source-later");
+        fs::create_dir_all(&later_source).unwrap();
+        fs::write(
+            later_source.join(EXTENSION_CONFIG_FILENAME),
+            r#"{"schemaVersion":1,"name":"example.later","version":"1.0.0","compatibility":{"cosh":">=0.12.0"}}"#,
+        )
+        .unwrap();
+        let state_dir = temporary.path().join("states");
+        let installer =
+            ExtensionInstaller::new(temporary.path().join("extensions"), state_dir.clone());
+        let failed = installer.preflight_path_copy(&source).unwrap();
+        let later = installer.preflight_path_copy(&later_source).unwrap();
+
+        // Deterministic state persistence failure: the atomic-save temporary
+        // path is occupied by a directory, so the state file stays untouched.
+        let state_temp = state_dir.join(format!(".{}.tmp", crate::state::EXTENSIONS_STATE));
+        fs::create_dir_all(&state_temp).unwrap();
+        let error = installer
+            .commit(&failed.operation_id, &failed.capability_fingerprint)
+            .unwrap_err();
+        assert_eq!(error.code(), "extension_commit_rolled_back");
+        assert!(!installer.store.installation("example.failed").exists());
+        assert!(!installer
+            .store
+            .pending_commit_journal(&failed.operation_id)
+            .exists());
+
+        // A separate prepared operation commits while the failed one is
+        // abandoned; recovery must not replay the failed operation's journal.
+        fs::remove_dir(&state_temp).unwrap();
+        installer
+            .commit(&later.operation_id, &later.capability_fingerprint)
+            .unwrap();
+
+        let recovery = installer.recover().unwrap();
+        assert_eq!(recovery.rolled_back_pending_commits, 0);
+        assert!(installer.store.installation("example.later").exists());
+        assert!(state::load(Some(&state_dir))
+            .unwrap()
+            .state
+            .source_selections
+            .contains_key("example.later"));
+    }
+
+    #[test]
+    fn update_without_current_or_rollback_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.missing");
+        fs::remove_dir_all(installer.store.installation("example.missing")).unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_recovery_conflict");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[test]
+    fn update_precondition_failure_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.precondition");
+        fs::write(
+            installer
+                .store
+                .installation("example.precondition")
+                .join(PAYLOAD_DIR)
+                .join(EXTENSION_CONFIG_FILENAME),
+            r#"{"schemaVersion":1,"name":"example.precondition","version":"2.0.0","compatibility":{"cosh":">=0.12.0"}}"#,
+        )
+        .unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_precondition_changed");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn update_switch_failure_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.switch");
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(ROLLBACK_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(ROLLBACK_DIR))
+            .unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_switch_failed");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[test]
+    fn no_op_update_restore_failure_keeps_rollback_copy() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.restore", "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/restore.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let unchanged = installer.preflight_update("example.restore").unwrap();
+        assert!(!unchanged.changed);
+        let destination = installer.store.installation("example.restore");
+        let rollback = installer.store.rollback(&unchanged.operation_id);
+        fs::rename(&destination, &rollback).unwrap();
+        // Replace the managed directory with a regular file so the restore
+        // rename fails with ENOTDIR on every platform, for root too.
+        let managed = destination.parent().unwrap();
+        fs::remove_dir(managed).unwrap();
+        fs::write(managed, "not a directory").unwrap();
+
+        let error = installer
+            .commit(&unchanged.operation_id, &unchanged.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_restore_failed");
+        assert!(rollback.join(PAYLOAD_DIR).is_dir());
+        assert!(installer.store.staging(&unchanged.operation_id).is_dir());
+        assert!(installer.store.operation(&unchanged.operation_id).exists());
+        assert!(!destination.exists());
+        assert!(!installer
+            .store
+            .pending_commit_journal(&unchanged.operation_id)
+            .exists());
+    }
+
+    #[test]
+    fn ambiguous_update_switch_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let (installer, update) = prepared_git_update(temporary.path(), "example.ambiguous");
+        fs::write(installer.store.rollback(&update.operation_id), "ambiguous").unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_recovery_conflict");
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rolled_back_update_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.rolled-back", "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/rolled-back.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(STAGING_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(STAGING_DIR))
+            .unwrap();
+        git_fixture(temporary.path(), "example.rolled-back", "1.1.0", false);
+        let update = installer.preflight_update("example.rolled-back").unwrap();
+
+        let error = installer
+            .commit(&update.operation_id, &update.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_rolled_back");
+        assert!(installer.store.installation("example.rolled-back").exists());
+        assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_install_publish_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.publish");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        installer.store.ensure_internal_dirs().unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(STAGING_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(STAGING_DIR))
+            .unwrap();
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+
+        let error = installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_commit_failed");
+        assert_commit_journal_discarded(&installer, &preflight.operation_id);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_uninstall_staging_discards_journal() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.uninstall");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+        let external = tempfile::tempdir_in("/dev/shm").unwrap();
+        fs::remove_dir(installer.store.root.join(ROLLBACK_DIR)).unwrap();
+        std::os::unix::fs::symlink(external.path(), installer.store.root.join(ROLLBACK_DIR))
+            .unwrap();
+
+        let error = installer.uninstall("example.uninstall").unwrap_err();
+
+        assert_eq!(error.code(), "extension_uninstall_failed");
+        assert!(fs::read_dir(external.path()).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".uninstall.json")
+        }));
+        assert_eq!(installer.recover().unwrap().restored_uninstalls, 0);
     }
 
     #[cfg(unix)]
@@ -969,5 +1353,66 @@ mod tests {
             "literal MCP env must not appear in credential risk summary: {:?}",
             preflight.risk_summary.credential
         );
+    }
+
+    #[test]
+    fn cancel_removes_prepared_operation_staging_and_record() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        assert!(installer.store.staging(&preflight.operation_id).exists());
+        assert!(installer.store.operation(&preflight.operation_id).exists());
+
+        installer.cancel(&preflight.operation_id).unwrap();
+
+        assert!(!installer.store.staging(&preflight.operation_id).exists());
+        assert!(!installer.store.operation(&preflight.operation_id).exists());
+        assert!(!installer.store.receipt(&preflight.operation_id).exists());
+        assert!(!installer.store.installation("example.ops").exists());
+    }
+
+    #[test]
+    fn cancel_rejects_committed_operation_without_touching_receipt() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = source_package(temporary.path(), "example.ops");
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let preflight = installer.preflight_path_copy(&source).unwrap();
+        installer
+            .commit(&preflight.operation_id, &preflight.capability_fingerprint)
+            .unwrap();
+
+        let error = installer.cancel(&preflight.operation_id).unwrap_err();
+
+        assert_eq!(error.code(), "extension_operation_already_committed");
+        assert!(installer.store.receipt(&preflight.operation_id).exists());
+        assert!(installer
+            .store
+            .installation("example.ops")
+            .join(PAYLOAD_DIR)
+            .is_dir());
+        let error = installer.cancel(&preflight.operation_id).unwrap_err();
+        assert_eq!(error.code(), "extension_operation_already_committed");
+    }
+
+    #[test]
+    fn cancel_rejects_operation_that_never_existed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let installer = ExtensionInstaller::new(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+        );
+        let unknown = "deadbeef-0000-4000-8000-000000000000";
+
+        let error = installer.cancel(unknown).unwrap_err();
+
+        assert_eq!(error.code(), "extension_operation_not_found");
+        assert!(!installer.store.receipt(unknown).exists());
     }
 }

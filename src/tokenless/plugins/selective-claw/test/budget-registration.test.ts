@@ -93,32 +93,46 @@ describe("registered context engine budget", () => {
     ).toEqual(["archived question", "archived answer"]);
   });
 
-  it.each([false, true])(
-    "rejects an oversized protected tail (compressed=%s) and permits a larger retry",
-    async (compressed) => {
+  it.each(["recent-only", "live-history", "stored-history"])(
+    "rejects an oversized protected tail before summarizing %s",
+    async (source) => {
       const { engine, complete } = register();
-      const prefix = compressed
-        ? [
-            { role: "user", content: "old" },
-            { role: "assistant", content: "answer" },
-          ]
-        : [];
-      const recent = { role: "user", content: "recent ".repeat(400) };
-      const messages = [...prefix, recent];
+      const history: AgentMessage[] =
+        source === "recent-only"
+          ? []
+          : Array.from({ length: 50 }, (_, i) => [
+              { role: "user", content: "old question " + i },
+              { role: "assistant", content: "old answer " + i },
+            ]).flat();
+      const recent = { role: "user", content: "x".repeat(4000) };
+      const messages = [...history, recent];
+      let input = messages;
+      if (source === "stored-history") {
+        for (const message of messages)
+          await engine.ingest({ sessionId: "budget", message });
+        input = [];
+      }
       vi.spyOn(console, "warn").mockImplementation(() => {});
       await expect(
-        engine.assemble({ sessionId: "budget", messages, tokenBudget: 100 }),
-      ).rejects.toThrow(RangeError);
+        engine.assemble({ sessionId: "budget", messages: input, tokenBudget: 100 }),
+      ).rejects.toMatchObject({
+        name: "TokenBudgetExceededError",
+        tokenBudget: 100,
+        requiredTokens: estimateTokens(JSON.stringify(recent)),
+        freshTailTurnCount: 1,
+        freshTailMessageCount: 1,
+      });
       expect(engine.getStore().getMessageCount("budget")).toBe(messages.length);
-      const calls = complete.mock.calls.length;
+      expect(complete).not.toHaveBeenCalled();
       const retried = await engine.assemble({
         sessionId: "budget",
-        messages,
-        tokenBudget: 2000,
+        messages: input,
+        tokenBudget: 100_000,
       });
-      expect(retried.estimatedTokens).toBeLessThanOrEqual(2000);
-      expect(retried.messages.at(-1)).toBe(recent);
-      expect(complete.mock.calls.length).toBe(calls);
+      expect(retried.estimatedTokens).toBeLessThanOrEqual(100_000);
+      expect(retried.messages.at(-1)).toEqual(recent);
+      expect(complete).toHaveBeenCalledTimes(history.length / 2);
+      expect(engine.getStore().getMessageCount("budget")).toBe(messages.length);
     },
   );
 

@@ -37,6 +37,19 @@ type RawMessageRow = {
   created_at: string;
 };
 
+export type RecallAlias = {
+  archiveTurn: number;
+  endSeq: number;
+  messageCount: number;
+};
+
+type RawRecallAliasRow = {
+  live_turn_seq: number;
+  archive_turn_seq: number | null;
+  archive_end_seq: number | null;
+  archive_count: number | null;
+};
+
 type RawCountRow = {
   count: number;
 };
@@ -166,6 +179,70 @@ export class MessageStore {
     `).all(sessionId, ...turnSeqs) as RawMessageRow[];
 
     return rows.map(toMessageRecord);
+  }
+
+  /** Replace one window atomically; null means its live turn has no complete archive anchor. */
+  replaceRecallAliases(sessionId: string, aliases: ReadonlyMap<number, RecallAlias | null>): void {
+    // Include old keys absent from the incoming window before taking a writer lock.
+    const current = this.prepare(
+      `SELECT live_turn_seq, archive_turn_seq, archive_end_seq, archive_count
+       FROM recall_aliases WHERE session_id = ?`,
+    ).all(sessionId) as RawRecallAliasRow[];
+    if (
+      current.length === aliases.size &&
+      current.every((row) => {
+        const alias = aliases.get(row.live_turn_seq);
+        return alias !== undefined &&
+          (alias?.archiveTurn ?? null) === row.archive_turn_seq &&
+          (alias?.endSeq ?? null) === row.archive_end_seq &&
+          (alias?.messageCount ?? null) === row.archive_count;
+      })
+    ) {
+      return;
+    }
+    this.db.exec("SAVEPOINT recall_aliases");
+    try {
+      this.prepare("DELETE FROM recall_aliases WHERE session_id = ?").run(sessionId);
+      const insert = this.prepare(`
+        INSERT INTO recall_aliases (
+          session_id, live_turn_seq, archive_turn_seq, archive_end_seq, archive_count
+        ) VALUES (?, ?, ?, ?, ?)
+      `);
+      for (const [liveTurn, alias] of aliases) {
+        insert.run(
+          sessionId, liveTurn, alias?.archiveTurn ?? null, alias?.endSeq ?? null,
+          alias?.messageCount ?? null,
+        );
+      }
+      this.db.exec("RELEASE recall_aliases");
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK TO recall_aliases");
+        this.db.exec("RELEASE recall_aliases");
+      } catch (cleanupError) {
+        // SQLite may have already rolled back the savepoint; preserve the write error.
+        console.warn(
+          "[selective-claw] recall alias update failed; savepoint cleanup also failed",
+          cleanupError,
+        );
+      }
+      throw error;
+    }
+  }
+
+  getRecallAliases(sessionId: string, turnSeqs: number[]): Map<number, RecallAlias | null> {
+    if (turnSeqs.length === 0) return new Map();
+    const placeholders = turnSeqs.map(() => "?").join(",");
+    const rows = this.db.prepare(`
+      SELECT live_turn_seq, archive_turn_seq, archive_end_seq, archive_count FROM recall_aliases
+      WHERE session_id = ? AND live_turn_seq IN (${placeholders})
+    `).all(sessionId, ...turnSeqs) as RawRecallAliasRow[];
+    return new Map(rows.map((row) => {
+      const { archive_turn_seq: archiveTurn, archive_end_seq: endSeq, archive_count: messageCount } = row;
+      const alias = archiveTurn === null || endSeq === null || messageCount === null
+        ? null : { archiveTurn, endSeq, messageCount };
+      return [row.live_turn_seq, alias];
+    }));
   }
 
   setTurnSummary(sessionId: string, turnSeq: number, summary: string): void {

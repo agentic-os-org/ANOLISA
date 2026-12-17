@@ -4,6 +4,7 @@
 import hashlib
 import json
 import runpy
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -211,3 +212,38 @@ def test_metadata_only_shard_reports_invalid_predictions(
     assert result.returncode == 1
     assert result.stderr.strip() == f"invalid predictions document: {predictions}"
     assert not output.exists()
+
+
+@pytest.mark.parametrize("suffix", [".old", ".backup"])
+def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) -> None:
+    evals, runs = "evals [a]", "runs [a]"
+    seed_run_tree(tmp_path / evals, tmp_path / runs, "target")
+    repeat = tmp_path / runs / "host1/out/repeat-1"
+    write_json(repeat / "arm-a/selection.json", {"instance_ids": ["target-solved"]})
+    (repeat / "arm-b/selection.json").unlink()
+    current = tmp_path / evals / "host1/eval/repeat-1-arm-a"
+    backup = current.with_name(current.name + suffix)
+    shutil.copytree(current, backup)
+    marker = current / ".eval-complete"
+    marker.write_text("pending\n", encoding="utf-8")
+
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert cell["selected"] == 1
+    assert cell["solve_rate_pct"] is None
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text("utf-8"))
+    assert report["prediction_verification"] == "incomplete"
+
+    assert len(report["cells"]) == 1
+    assert report["cells"][0]["evaluation_status"] == "unscored"
+
+    shutil.rmtree(current)
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert cell["solve_rate_pct"] is None
+    report = json.loads((tmp_path / "reports/solve_rate.json").read_text("utf-8"))
+    assert report["prediction_verification"] == "incomplete"
+    assert len(report["cells"]) == 1
+    assert report["cells"][0]["evaluation_status"] == "unscored"
+
+    shutil.copytree(backup, current)
+    cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
+    assert (cell["selected"], cell["resolved"], cell["solve_rate_pct"]) == (1, 1, 100)

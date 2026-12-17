@@ -14,6 +14,7 @@ asc-policy-types = { workspace = true }
 cedar-policy = { workspace = true }
 miette = { workspace = true }
 thiserror = { workspace = true }
+unicode-width = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

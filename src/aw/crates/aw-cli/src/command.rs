@@ -169,13 +169,17 @@ struct Run {
 }
 
 #[derive(Args, Debug, PartialEq)]
-#[group(id = "endpoint", required = true, multiple = false)]
 struct Endpoint {
-    /// Original launch configuration used to locate the service
-    #[arg(long, value_name = "FILE")]
+    /// Original launch configuration (defaults to aw.yaml with --binding)
+    #[arg(
+        long,
+        value_name = "FILE",
+        required_unless_present_any = ["socket", "binding"],
+        default_value_if("binding", clap::builder::ArgPredicate::IsPresent, "aw.yaml")
+    )]
     config: Option<String>,
     /// Explicit local service socket
-    #[arg(long, value_name = "ABS_PATH")]
+    #[arg(long, value_name = "ABS_PATH", conflicts_with_all = ["config", "binding"])]
     socket: Option<String>,
     /// Generated target and Provider binding for an aw/v1alpha2 policy
     #[arg(long, value_name = "FILE")]

@@ -15,6 +15,7 @@ pub use authorization::{
 };
 
 mod action;
+pub mod guardian;
 pub mod intent;
 mod observability;
 pub use observability::ObservabilityRecordParams;

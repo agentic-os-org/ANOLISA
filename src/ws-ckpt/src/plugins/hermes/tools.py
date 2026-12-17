@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from typing import Any, Dict, Optional, Tuple
@@ -22,9 +23,11 @@ from typing import Any, Dict, Optional, Tuple
 from .config import load_config
 from .checkpoint_manager import (
     DEFAULT_TIMEOUT_S,
+    checkpoint_message_args,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
+    plugin_config_lock,
     workspace_registration_path,
     resolve_workspace_path,
     map_error_to_message,
@@ -464,8 +467,8 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
 
     view  → print plugin config + transparently dump
         `ws-ckpt config -w <workspace>` stdout (3-column effective/local/global view).
-    update autoCheckpoint / workspace  → mutate the in-process manager
-        config; persistence requires editing ~/.hermes/config.yaml.
+    update autoCheckpoint / workspace / cronSchedules → save plugin
+        settings in ~/.hermes/config.yaml and activate them in this process.
     update maxSnapshotsNum / maxSnapshotsDuration → shell out to
         `ws-ckpt config -w <workspace> --enable-auto-cleanup --auto-cleanup-keep <v>`.
 
@@ -488,7 +491,7 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             "Current ws-ckpt plugin configuration:",
             f"  autoCheckpoint: {cfg.auto_checkpoint}",
             f"  autoCheckpointRuntime: {runtime_auto_checkpoint}{runtime_note}",
-            f"  workspace:      {cfg.workspace}",
+            f"  workspace:      {ws or cfg.workspace}",
         ]
         if cfg.cron_schedules:
             lines.append("  cronSchedules:")
@@ -561,7 +564,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
                 return _err("maxSnapshotsNum must be a positive integer")
             keep = str(num)
         else:
-            keep = value  # daemon parses duration strings like "7d", "24h"
+            # The CLI interprets a unitless integer as a snapshot count.
+            if re.fullmatch(r"\+?[0-9]+", value):
+                return _err(
+                    "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), "
+                    "e.g. 7d. Use maxSnapshotsNum for a snapshot count."
+                )
+            keep = value
 
         success, output = _run_ws_ckpt_cmd(
             ["ws-ckpt", "config", "-w", ws, "--enable-auto-cleanup",
@@ -574,9 +583,13 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             f"(auto-cleanup enabled, keep {keep})"
         )
 
-    # Plugin-level keys: persist to ~/.hermes/config.yaml AND sync the
-    # singleton manager's config in-place so the change takes effect this
-    # session without re-reading yaml on every hook fire.
+    # All plugin keys share one YAML mapping. Serialize from the first
+    # read through activation, including any migration of installed jobs.
+    with plugin_config_lock:
+        return _update_plugin_config(key, value)
+
+
+def _update_plugin_config(key: str, value: Any) -> str:
     if key == "autoCheckpoint":
         if value is None:
             return _err('autoCheckpoint requires a value: "true" or "false"')
@@ -660,11 +673,19 @@ def handle_ws_ckpt_config(args: Dict[str, Any], **_kwargs) -> str:
             return _err(f"Failed to persist config: {err}")
         mgr.config.cron_schedules = new_schedules
         cron_note = ""
+        CrontabManager.clear_last_lock_error()
         if not CrontabManager.sync_with_retry(ws, new_schedules):
-            cron_note = (
-                "\n\nWARNING: Failed to sync crontab after 3 attempts. "
-                "Config saved but cron snapshots will not run until next session start or manual retry."
-            )
+            lock_err = CrontabManager.last_lock_error()
+            if lock_err is not None:
+                cron_note = (
+                    f"\n\nWARNING: Failed to sync crontab due to cron lock failure: {lock_err.message} "
+                    "Config saved, but cron snapshots will not run until the lock issue is resolved."
+                )
+            else:
+                cron_note = (
+                    "\n\nWARNING: Failed to sync crontab after 3 attempts. "
+                    "Config saved but cron snapshots will not run until next session start or manual retry."
+                )
         return _ok(
             f"cronSchedules updated: {new_schedules or '(disabled)'}"
             + cron_note
@@ -738,8 +759,8 @@ def handle_ws_ckpt_checkpoint(args: Dict[str, Any], **_kwargs) -> str:
 
     message = (args.get("message") or "").strip() or "manual checkpoint"
 
-    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id,
-           "-m", message]
+    cmd = ["ws-ckpt", "checkpoint", "-w", workspace, "-s", snapshot_id]
+    cmd.extend(checkpoint_message_args(message))
     success, output = _run_ws_ckpt_cmd(cmd)
     return _ok(output) if success else _err(output)
 

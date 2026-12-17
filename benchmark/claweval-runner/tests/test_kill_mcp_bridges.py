@@ -26,12 +26,14 @@ Covers ce_runner.infra.kill_mcp_bridges:
 
 from __future__ import annotations
 
-import os
+import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -40,6 +42,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 def _ps_output(lines: list[str]) -> MagicMock:
     """Build a fake subprocess.run result with a ps-style header + rows."""
     result = MagicMock()
+    result.returncode = 0
     result.stdout = "  PID  PPID  PGID COMMAND\n" + "\n".join(lines) + "\n"
     return result
 
@@ -56,7 +59,7 @@ class TestKillMcpBridges:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             n = kill_mcp_bridges()
 
@@ -73,7 +76,7 @@ class TestKillMcpBridges:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             n = kill_mcp_bridges("/abs/x.yaml")
 
@@ -91,7 +94,7 @@ class TestKillMcpBridges:
         ]
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.getpid", return_value=99999):
             n = kill_mcp_bridges()
 
@@ -104,14 +107,13 @@ class TestKillMcpBridges:
 
         with patch("ce_runner.infra.subprocess.run",
                    side_effect=OSError("ps not found")), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg:
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg:
             n = kill_mcp_bridges()
 
         mock_killpg.assert_not_called()
         assert n == 0
 
     def test_same_pgid_signals_pid_instead_of_caller_group(self):
-        import signal
         from ce_runner.infra import kill_mcp_bridges
 
         lines = [
@@ -121,8 +123,8 @@ class TestKillMcpBridges:
         with patch("ce_runner.infra.subprocess.run",
                    return_value=_ps_output(lines)), \
              patch("ce_runner.infra.os.getpid", return_value=99999), \
-             patch("ce_runner.infra.os.getpgrp", return_value=88888), \
-             patch("ce_runner.infra.os.killpg") as mock_killpg, \
+             patch("ce_runner.infra.os.getpgrp", return_value=88888, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
              patch("ce_runner.infra.os.kill") as mock_kill:
             n = kill_mcp_bridges()
 
@@ -133,6 +135,76 @@ class TestKillMcpBridges:
         ]
         assert n == 2
 
+    def test_shared_gateway_pgid_spares_gateway_and_sibling_tasks(self):
+        """A bridge inheriting gateway's PGID must never trigger killpg(gateway_pgid)."""
+        from ce_runner.infra import kill_mcp_bridges
+
+        lines = [
+            "300 1 300 openclaw gateway",
+            "501 300 300 python -m ce_runner.mcp_mock_services --task-yaml /abs/task_a.yaml",
+            "505 501 300 python helper_worker.py",
+            "502 300 300 python -m ce_runner.mcp_mock_services --task-yaml /abs/task_b.yaml",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            n = kill_mcp_bridges("/abs/task_a.yaml")
+
+        mock_killpg.assert_not_called()
+        killed_pids = [c.args[0] for c in mock_kill.call_args_list]
+        assert set(killed_pids) == {501, 505}
+        assert all(c.args[1] == signal.SIGTERM for c in mock_kill.call_args_list)
+        assert n == 2
+
+    def test_isolated_pgid_with_descendant_uses_single_killpg(self):
+        """When a bridge and its descendant are the sole members of a PGID, killpg once."""
+        from ce_runner.infra import kill_mcp_bridges
+
+        lines = [
+            "300 1 300 openclaw gateway",
+            "501 300 501 python -m ce_runner.mcp_mock_services --task-yaml /abs/task_a.yaml",
+            "505 501 501 python helper_worker.py",
+            "502 300 502 python -m ce_runner.mcp_mock_services --task-yaml /abs/task_b.yaml",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg, \
+             patch("ce_runner.infra.os.kill") as mock_kill:
+            n = kill_mcp_bridges("/abs/task_a.yaml")
+
+        mock_killpg.assert_called_once_with(501, signal.SIGTERM)
+        mock_kill.assert_not_called()
+        assert n == 2
+
+    def test_task_yaml_exact_token_avoids_prefix_collision(self):
+        """--task-yaml /abs/x.yaml must not match /abs/x.yaml.bak or --other /abs/x.yaml."""
+        from ce_runner.infra import kill_mcp_bridges
+
+        lines = [
+            "100 1 100 python -m ce_runner.mcp_mock_services --task-yaml /abs/x.yaml",
+            "101 1 101 python -m ce_runner.mcp_mock_services --task-yaml /abs/x.yaml.bak",
+            "102 1 102 python -m ce_runner.mcp_mock_services --task-yaml=/abs/x.yaml",
+            "103 1 103 python -m ce_runner.mcp_mock_services --task-yaml /abs/x.yaml/extra",
+            "104 1 104 python -m ce_runner.mcp_sandbox_tools --other /abs/x.yaml --task-yaml /abs/y.yaml",
+            "105 1 105 python -m ce_runner.mcp_mock_services --task-yaml /abs/dir/../x.yaml",
+        ]
+        with patch("ce_runner.infra.subprocess.run",
+                   return_value=_ps_output(lines)), \
+             patch("ce_runner.infra.os.getpid", return_value=99999), \
+             patch("ce_runner.infra.os.getpgrp", return_value=77777, create=True), \
+             patch("ce_runner.infra.os.killpg", create=True) as mock_killpg:
+            n = kill_mcp_bridges("/abs/x.yaml")
+
+        killed = {c.args[0] for c in mock_killpg.call_args_list}
+        assert killed == {100, 102, 105}
+        assert n == 3
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX ps/process groups required")
     def test_real_process_reaped(self):
         """Smoke test: spawn a sleeper carrying the bridge marker in its argv
         and confirm kill_mcp_bridges('/tmp/fake.yaml') terminates it.

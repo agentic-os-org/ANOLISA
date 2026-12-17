@@ -26,6 +26,37 @@ fn configure(root: &Path, sources: &[PathBuf], packages: &str) -> PathBuf {
 }
 
 #[test]
+fn offline_projection_does_not_hold_a_descriptor_per_skill() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = configure(root, &[], &package(root, "big", &["demo"]));
+    for i in 0..120 {
+        let name = format!("s{i:03}");
+        skill(
+            &root.join("big/skills"),
+            &name,
+            &format!("---\nname: {name}\ndescription: Example\n---\n"),
+        );
+    }
+    // Limit only this child process so parallel tests keep their own limits.
+    let output = Command::new("sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["-c", r#"ulimit -n 64 && exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_skillfs"))
+        .args(["explain", "--config"])
+        .arg(path)
+        .args(["--skill", "demo", "--format", "json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{result}");
+    assert_eq!(named(&result, "demo")["selected"]["package_id"], "big");
+}
+
+#[test]
 fn projections_require_an_unclaimed_valid_skill_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -98,6 +129,78 @@ fn secondary_projection_keeps_its_origin_and_mounted_discovery_path() {
     assert!(discover.contains("From reports"));
     assert!(discover.contains(mount.join("skills/demo/SKILL.md").to_str().unwrap()));
     assert!(!discover.contains(root.join("reports/skills").to_str().unwrap()));
+}
+
+#[test]
+fn replacing_a_skill_directory_hides_both_views_until_remount() {
+    use std::io::Read;
+
+    if !live_fuse_available() {
+        return;
+    }
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("physical")).unwrap();
+    symlink(root.join("physical"), root.join("first")).unwrap();
+    let first = package(root, "first", &["demo"]);
+    let source = root.join("first/skills");
+    let other = source.join("other/SKILL.md");
+    fs::rename(&other, source.join("demo/shared.md")).unwrap();
+    symlink("../demo/shared.md", &other).unwrap();
+    let config = configure(root, &[], &(first + &package(root, "second", &[])));
+    let mount = root.join("new-mount");
+    let _stop = StopMount(root, &mount);
+    start_mount(root, &config);
+
+    let flat = mount.join("skills");
+    let pkg = mount.join("plugins/first/skills");
+    let discover = flat.join("skill-discover/SKILL.md");
+    let mut opened = fs::File::open(flat.join("demo/SKILL.md")).unwrap();
+    assert!(
+        fs::read_to_string(&discover)
+            .unwrap()
+            .contains("From first")
+    );
+    // The other Skill no longer depends on the original document target.
+    fs::remove_file(&other).unwrap();
+    fs::write(&other, "Updated companion").unwrap();
+    // Delete the original so the filesystem could reuse its inode.
+    fs::remove_dir_all(source.join("demo")).unwrap();
+    skill(
+        &source,
+        "demo",
+        "---\nname: demo\ndescription: Replacement\n---\nNew\n",
+    );
+
+    for dir in [&pkg, &flat] {
+        assert_eq!(
+            fs::read(dir.join("demo/SKILL.md")).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(
+            !fs::read_dir(dir)
+                .unwrap()
+                .any(|e| e.unwrap().file_name() == "demo")
+        );
+    }
+    assert!(
+        !fs::read_to_string(&discover)
+            .unwrap()
+            .contains("From first")
+    );
+    let mut original = String::new();
+    opened.read_to_string(&mut original).unwrap();
+    assert!(original.contains("first body"));
+    assert!(
+        fs::read_to_string(mount.join("plugins/second/skills/demo/SKILL.md"))
+            .unwrap()
+            .contains("second body")
+    );
+    assert!(
+        fs::read_to_string(pkg.join("other/SKILL.md"))
+            .unwrap()
+            .contains("Updated companion")
+    );
 }
 
 #[test]

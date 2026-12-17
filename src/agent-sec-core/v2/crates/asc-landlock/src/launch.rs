@@ -6,7 +6,7 @@ mod probe;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -28,8 +28,8 @@ use rustix::fs::{self, FileType, Mode, OFlags, ResolveFlags};
 
 use crate::report::access_names;
 use crate::{
-    Decision, DiagnosticKind, FailureStage, Installation, KernelLimitation, LandlockError,
-    Mode as ProjectionMode, Operation, ProjectedRule, Report, invalid, projection,
+    Decision, Diagnostic, DiagnosticKind, FailureStage, Installation, KernelLimitation,
+    LandlockError, Mode as ProjectionMode, Operation, ProjectedRule, Report, invalid, projection,
 };
 pub use descriptors::open_status_pipe;
 pub use probe::{ProbeReport, probe};
@@ -65,7 +65,8 @@ pub fn exec(
 ///
 /// Ordinary read grants can survive a conflicting descendant deny. Write and
 /// approval-related conflicts still narrow the corresponding grants. Use this
-/// only when the caller accepts incomplete file policy enforcement.
+/// only when the caller accepts incomplete file policy enforcement. Grants
+/// through symbolic links and unsupported character device grants are skipped.
 ///
 /// # Errors
 /// Rejects invalid input, a policy without applicable file rules, invalid
@@ -88,7 +89,7 @@ pub fn exec_best_effort(
 
 /// Standalone Landlock invocation prepared in a short-lived launcher process.
 pub struct Launch<'a> {
-    /// Cedar policy text or source envelope.
+    /// File path, inline Cedar policy text or inline source envelope.
     pub policy_path: &'a Path,
     /// Executable path or name to resolve on PATH.
     pub program: &'a OsStr,
@@ -222,7 +223,7 @@ impl Launch<'_> {
         .map_err(|error| (FailureStage::AbiProbe, error))?;
 
         verify_descriptors(report.operation).map_err(|error| (FailureStage::Descriptors, error))?;
-        install_rules(handled, plan.access, &mut report.projected).inspect_err(|error| {
+        install_rules(handled, plan.access, &plan.grant_ids, report).inspect_err(|error| {
             if error.0 == FailureStage::Installation {
                 report.installation = Installation::Failed;
             }
@@ -351,18 +352,36 @@ fn verify_descriptors(operation: Operation) -> Result<(), LandlockError> {
 fn install_rules(
     handled: BitFlags<AccessFs>,
     access: BTreeMap<crate::policy::Scope, BitFlags<AccessFs>>,
-    projected: &mut [ProjectedRule],
+    grant_ids: &BTreeMap<crate::policy::Scope, BTreeSet<String>>,
+    report: &mut Report,
 ) -> Result<(), SetupError> {
     let mut rules = create_ruleset(handled).map_err(|error| (FailureStage::Installation, error))?;
     for (scope, access) in access {
-        let (descriptor, kind) =
-            open_grant(&scope.path).map_err(|error| (FailureStage::Policy, error))?;
+        let grant =
+            open_grant(&scope.path, report.mode).map_err(|error| (FailureStage::Policy, error))?;
+        let (descriptor, kind) = match grant {
+            Grant::Pinned(descriptor, kind) => (descriptor, kind),
+            Grant::Skipped(reason) => {
+                report
+                    .projected
+                    .retain(|rule| rule.path != scope.path || rule.recursive != scope.tree);
+                for label in grant_ids.get(&scope).into_iter().flatten() {
+                    report.diagnostics.push(Diagnostic::new(
+                        DiagnosticKind::SkippedGrant,
+                        label,
+                        format!("skipped grant at {}: {reason}", scope.path),
+                    ));
+                }
+                continue;
+            }
+        };
         let access = match (scope.tree, kind) {
             (true, FileType::Directory) | (false, FileType::RegularFile) => access,
             (false, FileType::CharacterDevice) if scope.path == "/dev/null" => {
                 let access =
                     access & (AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::IoctlDev);
-                if let Some(rule) = projected
+                if let Some(rule) = report
+                    .projected
                     .iter_mut()
                     .find(|rule| rule.path == scope.path && !rule.recursive)
                 {
@@ -398,7 +417,33 @@ fn apply_ruleset(rules: RulesetCreated) -> Result<(), LandlockError> {
     Ok(())
 }
 
+// Decide before opening anything: a file in the working directory named
+// after an inline statement must never override the caller's policy.
+fn inline_policy(input: &str) -> bool {
+    let mut start = input.trim_start();
+    while let Some(comment) = start.strip_prefix("//") {
+        let Some((_, rest)) = comment.split_once('\n') else {
+            return false;
+        };
+        start = rest.trim_start();
+    }
+    start.starts_with('{')
+        || (start.starts_with('@') && start.contains('('))
+        || ["permit", "forbid"].iter().any(|keyword| {
+            start.strip_prefix(keyword).is_some_and(|tail| {
+                let tail = tail.trim_start();
+                tail.starts_with('(') || tail.starts_with("//")
+            })
+        })
+}
+
 fn read_policy(path: &Path) -> Result<String, LandlockError> {
+    if let Some(input) = path.to_str().filter(|text| inline_policy(text)) {
+        if input.len() as u64 > MAX_POLICY_BYTES {
+            return Err(invalid("the inline policy exceeds 4 MiB"));
+        }
+        return Ok(input.to_owned());
+    }
     let mut text = String::new();
     let size = File::open(path)?
         .take(MAX_POLICY_BYTES + 1)
@@ -422,26 +467,41 @@ fn cedar_source(text: String) -> Result<CedarPolicySource, LandlockError> {
     })
 }
 
-fn open_grant(path: &str) -> Result<(OwnedFd, FileType), LandlockError> {
-    let descriptor = fs::openat2(
+enum Grant {
+    Pinned(OwnedFd, FileType),
+    Skipped(&'static str),
+}
+
+fn open_grant(path: &str, mode: ProjectionMode) -> Result<Grant, LandlockError> {
+    let descriptor = match fs::openat2(
         fs::CWD,
         path,
         OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(|error| invalid(format!("cannot pin Landlock path {path}: {error}")))?;
+    ) {
+        Ok(descriptor) => descriptor,
+        // Never retry with a weaker resolver. Withholding this allowance
+        // leaves the handled rights under the ruleset's default denial.
+        Err(rustix::io::Errno::LOOP) if mode == ProjectionMode::BestEffort => {
+            return Ok(Grant::Skipped("path contains a symbolic link"));
+        }
+        Err(error) => return Err(invalid(format!("cannot pin Landlock path {path}: {error}"))),
+    };
     let stat = fs::fstat(&descriptor)?;
     let kind = FileType::from_raw_mode(stat.st_mode);
     match kind {
         FileType::Directory | FileType::RegularFile => {}
         FileType::CharacterDevice if path == "/dev/null" => {}
+        FileType::CharacterDevice if mode == ProjectionMode::BestEffort && stat.st_nlink == 1 => {
+            return Ok(Grant::Skipped("unsupported character device"));
+        }
         _ => return Err(invalid(format!("unexpected object type: {path}"))),
     }
     if kind != FileType::Directory && stat.st_nlink != 1 {
         return Err(invalid(format!("multiply linked file grant: {path}")));
     }
-    Ok((descriptor, kind))
+    Ok(Grant::Pinned(descriptor, kind))
 }
 
 fn validate_stdio(fd: impl AsFd, terminal: bool) -> Result<(), LandlockError> {

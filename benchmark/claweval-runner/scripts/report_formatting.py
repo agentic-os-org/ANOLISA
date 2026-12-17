@@ -100,7 +100,11 @@ def build_table(
     # Sort tasks alphabetically by task_id
     sorted_data = sorted(data, key=lambda t: t["task_id"])
 
-    has_reports = bool(reports) or any(task.get("error") and not task.get("trials") for task in data)
+    show_failure_reason = bool(reports) or any(
+        (task.get("error") and not task.get("trials"))
+        or any(trial.get("error") for trial in task.get("trials", []))
+        for task in data
+    )
 
     # Column headers
     trial_cols = [
@@ -124,7 +128,7 @@ def build_table(
         + trial_cols
         + ["Avg Score", "Pass@1", "PassHatK", "Overall"]
     )
-    if has_reports:
+    if show_failure_reason:
         header.append("Failure Reason")
 
     rows = [header]
@@ -153,7 +157,6 @@ def build_table(
             trial_hash = extract_trial_hash(trace_field)
             # Look up report by basename (e.g. M001_clock_xxxx.jsonl)
             report = reports.get(trace_basename) if reports else None
-            failure_info = extract_failure_info(report) if has_reports else ""
 
             row = [
                 task_id if i == 1 else "",  # only show task_id on first sub-row
@@ -178,8 +181,13 @@ def build_table(
                 fmt(pass_hat_k) if i == 1 else "",
                 fmt(avg_passed) if i == 1 else "",
             ]
-            if has_reports:
-                row.append(failure_info)
+            if show_failure_reason:
+                execution_error = trial.get("error")
+                row.append(
+                    str(execution_error)
+                    if execution_error
+                    else extract_failure_info(report)
+                )
             rows.append(row)
 
     return rows

@@ -158,14 +158,16 @@ cargo metadata \
 )
 
 BIN_DIR="$COMPONENT_ROOT/target/$RUST_TARGET/release"
-[ -x "$BIN_DIR/anolisa" ] || die "Cross build did not produce $BIN_DIR/anolisa"
-if [ "$TARGET_OS" = macos ]; then
-    python3 "$COMMON_DIR/verify-macho.py" \
-        --arch "$TARGET_ARCH" --min 11.0 "$BIN_DIR/anolisa"
-else
-    python3 "$COMMON_DIR/verify-glibc.py" \
-        --arch "$TARGET_ARCH" --max 2.17 "$BIN_DIR/anolisa"
-fi
+for binary in anolisa anolisa-telemetry; do
+    [ -x "$BIN_DIR/$binary" ] || die "Cross build did not produce $BIN_DIR/$binary"
+    if [ "$TARGET_OS" = macos ]; then
+        python3 "$COMMON_DIR/verify-macho.py" \
+            --arch "$TARGET_ARCH" --min 11.0 "$BIN_DIR/$binary"
+    else
+        python3 "$COMMON_DIR/verify-glibc.py" \
+            --arch "$TARGET_ARCH" --max 2.17 "$BIN_DIR/$binary"
+    fi
+done
 
 METADATA="$BIN_DIR/anolisa-build.toml"
 cat > "$METADATA" <<EOF
@@ -175,6 +177,7 @@ target_arch = "$TARGET_ARCH"
 
 [binaries]
 anolisa = "$(sha256sum "$BIN_DIR/anolisa" | awk '{print $1}')"
+anolisa-telemetry = "$(sha256sum "$BIN_DIR/anolisa-telemetry" | awk '{print $1}')"
 EOF
 
 ANOLISA_SOURCE_DIR="$COMPONENT_ROOT" \

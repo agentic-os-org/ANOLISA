@@ -141,6 +141,25 @@ fn pw_orphan_url_and_bad_indent_reject_whole_snapshot() {
 }
 
 #[test]
+fn url_cannot_reach_back_into_a_closed_subtree() {
+    let tree = concat!(
+        "- navigation [ref=e1]:\n",
+        "  - list [ref=e2]:\n",
+        "    - link \"Archived release\" [ref=e3]\n",
+        "  - link \"Current release\" [ref=e4] [cursor=pointer]:\n",
+        "    - /url: https://example.com/current\n",
+        "  - link \"Release notes\" [ref=e5] [cursor=pointer]:\n",
+        "    - /url: https://example.com/notes",
+    );
+    // One extra indent would attach e4's URL to e3 if the search skipped e4.
+    let orphan = tree.replacen("    - /url:", "      - /url:", 1);
+    for wrap in [pw_input, |body: &str| format!("### Result\n{body}")] {
+        assert!(BrowserSnapshotCompressor.compress(&wrap(tree)).is_some());
+        assert!(BrowserSnapshotCompressor.compress(&wrap(&orphan)).is_none());
+    }
+}
+
+#[test]
 fn pw_trailer_after_fence_is_preserved() {
     let input = format!(
         "{PW_WRAP}```yaml\n- link \"Home\" [ref=e2]\n```\n### Events\n- New console entries: file.log#L1-L2"

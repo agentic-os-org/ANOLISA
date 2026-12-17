@@ -311,7 +311,9 @@ class Instance:
         if self.connection is connection:
             if self._presenter and self._presenter is not asyncio.current_task():
                 self._presenter.cancel()
-            self.state, self.retired, self.connection = "unavailable", connection, None
+            self.state = "unavailable"
+            self.retired = None if connection.get("released") else connection
+            self.connection = None
         for task in self.tasks:
             if task.connection is connection:
                 task.connection_error = error
@@ -426,6 +428,11 @@ class Task:
                 self.instance.lost(self.connection, error)
                 if self.fallback and error.unavailable:
                     return None
+            elif operation.get("method") == "sdk_callback" and error.code in (
+                "event_size_limit",
+                "native_input_limit",
+            ):
+                raise AwError("input_limit") from error
             raise
 
     async def open(self, *, install: Callable | None = None) -> None:
@@ -487,16 +494,16 @@ class Task:
     async def invoke_native(self, hook: dict, payload: dict, *, verify_native: Callable | None = None) -> tuple[int, bytes, bytes]:
         try:
             return await self._invoke_step(hook, payload, verify_native)
-        except BaseException:
-            await self.abort_event(hook, payload)
+        except BaseException as error:
+            await self.abort_event(hook, payload, error)
             raise
 
-    async def abort_event(self, hook: dict, payload: dict) -> None:
-        await drain(self._abort_event(hook, payload))
+    async def abort_event(self, hook: dict, payload: dict, cause: BaseException | None = None) -> None:
+        await drain(self._abort_event(hook, payload, cause))
 
-    async def _abort_event(self, hook: dict, payload: dict) -> None:
+    async def _abort_event(self, hook: dict, payload: dict, cause: BaseException | None) -> None:
         try:
-            await self.close_event(hook, payload)
+            await self.close_event(hook, payload, cause)
         except (Exception, asyncio.CancelledError) as failure:
             # Normalization rejects invalid input before the Service opens an event.
             if isinstance(failure, AwError) and failure.code == "sdk_input_invalid":
@@ -505,9 +512,9 @@ class Task:
                 self.connection_error = AwError("event_cleanup_failed")
             logging.getLogger(__name__).warning("AW event cleanup failed error=%s", type(failure).__name__)
 
-    async def close_event(self, hook: dict, payload: dict) -> None:
+    async def close_event(self, hook: dict, payload: dict, _cause: BaseException | None = None) -> None:
         """Drain an interrupted event using its original Scope and correlation."""
-        await close_task_event(self, hook, payload, rpc)
+        await close_task_event(self, hook, payload, rpc, _cause)
 
     async def _invoke_step_raw(
         self, hook: dict, payload: dict, check_snapshot: Callable | None = None
@@ -558,8 +565,8 @@ class Task:
                 hook, payload, check_snapshot
             )
             return code, directive
-        except BaseException:
-            await self.abort_event(hook, payload)
+        except BaseException as error:
+            await self.abort_event(hook, payload, error)
             raise
 
     async def emit(self, event: str, payload: dict, *, verify_native: Callable | None = None, string_binding: bool = False) -> dict[str, Any]:

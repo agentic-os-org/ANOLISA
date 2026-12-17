@@ -146,6 +146,31 @@ def test_invalid_yaml_propagates_parse_error(reporter, tmp_path):
         reporter.load_task_info("task", str(tmp_path))
 
 
+def test_task_index_skips_undecodable_unselected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "renamed"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_text(
+        "task_id: keep\ntask_name: Valid\n", encoding="utf-8"
+    )
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    (other_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    indexed = reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+    assert indexed["keep"]["task_id"] == "keep"
+    assert indexed["keep"]["task_name"] == "Valid"
+
+
+def test_task_index_propagates_undecodable_selected_manifest(reporter, tmp_path):
+    selected_dir = tmp_path / "keep"
+    selected_dir.mkdir()
+    (selected_dir / "task.yaml").write_bytes(b"task_name: \xff\n")
+
+    with pytest.raises(UnicodeDecodeError):
+        reporter.index_report_tasks(str(tmp_path), {"keep"})
+
+
 def test_caller_specific_classification_policy_is_retained(reporter):
     grading = {"task_score": 0.1, "judge_calls": []}
     scores = {"accuracy": 0.1, "presentation": 0.2, "efficiency_tokens": 0}
@@ -172,6 +197,82 @@ def test_standalone_help_imports(entry):
     )
     assert result.returncode == 0, result.stderr
     assert "--trace-dir" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("entry", "selected"),
+    [
+        ("analyze.py", None),
+        ("generate_trial_reports.py", None),
+        ("generate_trial_reports.py", "invoice.jsonl"),
+    ],
+)
+def test_report_commands_preserve_jsonl_inside_task_ids(
+    tmp_path: Path, entry: str, selected: str | None
+) -> None:
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    tasks = tmp_path / "tasks"
+    output = tmp_path / "output"
+    reports = output
+    trial_id = "abcd1234"
+    results = {"invoice.json": 1.0, "invoice.jsonl": 0.8}
+    for task_id, score in results.items():
+        task = tasks / task_id
+        task.mkdir(parents=True)
+        (task / "task.yaml").write_text(
+            f"task_id: {task_id}\ntask_name: Import {task_id}\n", encoding="utf-8"
+        )
+        (traces / f"{task_id}_{trial_id}.jsonl").write_text(
+            json.dumps(
+                {
+                    "type": "grading_result",
+                    "task_id": task_id,
+                    "task_score": score,
+                    "passed": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    command = [
+        sys.executable,
+        str(SCRIPTS / entry),
+        "--trace-dir",
+        str(traces),
+        "--tasks-dir",
+        str(tasks),
+        "--output-dir",
+        str(output),
+        "--judge-api-key",
+        "fixture-key",
+        "--judge-model",
+        "fixture-model",
+    ]
+    if entry == "analyze.py":
+        (traces / "batch_results.json").write_text("[]", encoding="utf-8")
+        reports = output / traces.name / "reports"
+    if selected is not None:
+        command.extend(["--task-id", selected])
+
+    run = subprocess.run(
+        command, capture_output=True, text=True, timeout=20, check=False
+    )
+    assert run.returncode == 0, run.stderr
+    expected_ids = {selected} if selected is not None else set(results)
+    assert {path.name for path in reports.glob("*.json")} == {
+        f"{task_id}_{trial_id}.json" for task_id in expected_ids
+    }
+    for task_id in expected_ids:
+        report = json.loads(
+            (reports / f"{task_id}_{trial_id}.json").read_text(encoding="utf-8")
+        )
+        assert report["trace_file"] == f"{task_id}_{trial_id}.jsonl"
+        assert report["task_id"] == task_id
+        assert report["task_name"] == f"Import {task_id}"
+        assert report["trial_id"] == trial_id
+        assert report["task_score"] == results[task_id]
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -233,3 +334,98 @@ def test_generated_report_uses_declared_task_rubric(
     assert report["task_name"] == "Check appointments"
     assert report["task_judge_rubric"] == "Check appointments"
     assert captured == ["Check appointments"]
+
+
+@pytest.mark.parametrize("reporter", ["generate_trial_reports"], indirect=True)
+def test_trial_report_directory_is_literal(
+    reporter, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = tmp_path / "trial[ab]"
+    reports = tmp_path / "reports"
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    for directory, task in [(traces, "expected"), (tmp_path / "triala", "unrelated")]:
+        directory.mkdir()
+        grading = {"type": "grading_result", "task_id": task, "passed": False}
+        (directory / f"{task}_0000.jsonl").write_text(json.dumps(grading))
+
+    (traces / ".hidden_0000.jsonl").write_text("{}")
+    inputs = []
+    judged = []
+    load = reporter.load_grading_result
+
+    def record_input(path: str) -> tuple:
+        inputs.append(Path(path))
+        return load(path)
+
+    def classify(task_info: dict, *args: object) -> dict:
+        judged.append(task_info["task_id"])
+        return {"category": "tool_error"}
+
+    monkeypatch.setattr(reporter, "load_grading_result", record_input)
+    monkeypatch.setattr(reporter, "llm_classify_failure", classify)
+    monkeypatch.setattr(sys, "argv", [
+        "generate_trial_reports.py", "--trace-dir", str(traces),
+        "--tasks-dir", str(tasks), "--output-dir", str(reports),
+        "--judge-model", "fixture", "--judge-api-key", "unused",
+    ])
+    reporter.main()
+
+    assert inputs == [traces / "expected_0000.jsonl"]
+    assert judged == ["expected"]
+    assert list(reports.iterdir()) == [reports / "expected_0000.json"]
+    assert json.loads((reports / "expected_0000.json").read_text())["task_id"] == "expected"
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_conflicting_grade_is_isolated(reporter, tmp_path, monkeypatch, passed):
+    tasks = tmp_path / "tasks"
+    tasks.mkdir()
+    reports = tmp_path / "reports"
+    traces = tmp_path / "traces"
+    traces.mkdir()
+    for name, fields in (
+        ("calendar", {"task_id": "notes", "passed": passed}),
+        ("notes", {"task_id": "notes"}),
+        ("legacy", {}),
+    ):
+        grade = {
+            "type": "grading_result",
+            "passed": True,
+            "task_score": 1,
+            "scores": {"accuracy": 1},
+            **fields,
+        }
+        (traces / f"{name}_ab12.jsonl").write_text(json.dumps(grade))
+
+    def unexpected_call(*args):
+        pytest.fail("A conflicting grade must not reach the classifier")
+
+    monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
+    if hasattr(reporter, "process_one_trace"):
+        settings = {
+            "tasks_dir": str(tasks),
+            "judge_api_key": "unused",
+            "judge_base_url": "",
+            "judge_model_id": "fixture",
+        }
+        results = {
+            path.stem: reporter.process_one_trace(str(path), settings)[1]
+            for path in traces.glob("*.jsonl")
+        }
+    else:
+        args = (str(traces), str(tasks), str(reports), "unused", "", "fixture")
+        reporter.generate_reports(*args)
+        # Simulate an older reader caching a success for the same evidence.
+        cached = reports / "calendar_ab12.json"
+        cached.write_text(
+            json.dumps({**json.loads(cached.read_text()), "status": "succ"})
+        )
+        reporter.generate_reports(*args)
+        results = {p.stem: json.loads(p.read_text()) for p in reports.glob("*.json")}
+
+    assert results["notes_ab12"]["status"] == results["legacy_ab12"]["status"] == "succ"
+    bad = results["calendar_ab12"]
+    assert bad["status"] == "error"
+    assert bad["scores"] == {} and bad["task_score"] == 0
+    assert "task_id" in bad["failure_reason"][0]["message"]

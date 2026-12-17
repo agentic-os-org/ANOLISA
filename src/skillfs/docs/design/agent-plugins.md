@@ -333,7 +333,10 @@ opaque strings for path validation.
 
 Resolve package-supplied paths against the filesystem-resolved package
 root and enforce component-wise containment on the resolved target.
-Contained symlinks are allowed. At the fixed JSON paths, C1 presents the
+Contained symlinks are allowed. A Skill directory that resolves to the
+physical `skills/` directory or one of its ancestors receives `skip-skill`.
+Such a directory would claim the resources of all sibling Skills.
+At the fixed JSON paths, C1 presents the
 validated bytes and their size as regular files, including when a source
 symlink points into a dot-hidden directory inside the package. C2 presents
 the validated `skills/` directory and Skill subdirectories by their logical
@@ -596,10 +599,8 @@ Cover these cases with local fixtures in ordinary PR checks.
 Run the existing SkillFS regression suite and Linux FUSE checks for mount
 changes.
 
-Keep the 22-package corpus pinned by revision, archive digest, and tree
-identity for scheduled or manual replay. It contains 20 public package
-snapshots and two upstream conformance packages, covering 382 valid
-Skills and 14 valid MCP declarations. Retain the paired
-`github/awesome-copilot` source and materialized snapshots to verify
-the published package layout. Local checks use controlled consumers
-and run independently of live community services.
+The [package corpus](../testing/plugin-corpus.md) pins each public snapshot
+by revision, archive digest, and exported tree ID. It includes both source
+and published snapshots of `github/awesome-copilot`. Use the corpus for
+scheduled or manual replay. Ordinary PR checks use local fixtures and
+require no live community services.
