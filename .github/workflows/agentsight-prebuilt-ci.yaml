@@ -34,6 +34,18 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/agentsight/
+            /.github/actions/build-agentsight-prebuilt/
+            /.github/actions/prebuilt-rust-common/
+            /.github/workflows/
+            /distribution/anolisa/manifests/components/agentsight/
+            /docs/user-guide/en/agentsight/
+            /docs/user-guide/zh/agentsight/
+            /src/os-skills/devops/sysom-agentsight/SKILL.md
+            /scripts/rpm-build.sh
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-python@v5
         with:

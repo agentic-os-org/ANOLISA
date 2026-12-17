@@ -221,6 +221,20 @@ class MergeQueueWorkflowTests(unittest.TestCase):
                 selected = {line.split("=")[0] for line in outputs.splitlines() if line.endswith("=true")}
                 self.assertEqual(selected, expected)
 
+    def test_agentsight_checkouts_keep_root_cargo_config(self) -> None:
+        workflow = COMPONENTS_WORKFLOW.with_name("ci-agentsight.yaml").read_text()
+        patterns = re.findall(r"          sparse-checkout: \|\n((?:            .+\n)+)", workflow)
+        self.assertEqual(len(patterns), 2)
+        for path in (".cargo/config", ".cargo/config.toml"):
+            with tempfile.TemporaryDirectory() as temporary:
+                repo = Path(temporary)
+                self.make_merge(repo, path)
+                for block in patterns:
+                    with self.subTest(path=path, patterns=block):
+                        paths = textwrap.dedent(block).splitlines()
+                        git(repo, "sparse-checkout", "set", "--no-cone", *paths)
+                        self.assertTrue((repo / path).is_file())
+
     def test_runner_selects_only_agentsight_changes(self) -> None:
         for changed_path, expected in (
             ("src/agentsight/core.txt", "run_ebpf=true"),
