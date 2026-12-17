@@ -34,10 +34,7 @@ BASE_URL = "https://qoder-ide.oss-accelerate.aliyuncs.com/qodercli"
 
 
 def data_directory() -> Path:
-    return (
-        xdg_directory("XDG_DATA_HOME", Path.home() / ".local/share")
-        / "anolisa-omarchy/qoder"
-    )
+    return xdg_directory("XDG_DATA_HOME", Path.home() / ".local/share") / "anolisa-omarchy/qoder"
 
 
 def release(channel: str) -> dict:
