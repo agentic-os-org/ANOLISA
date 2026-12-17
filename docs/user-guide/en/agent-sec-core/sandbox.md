@@ -297,7 +297,9 @@ The image supplies the trusted base filesystem. Only explicitly allowed host
 files/directories are bind-mounted; the working directory must be covered.
 Deny rules, noexec and runtime-owned paths are rejected rather than approximated.
 Docker accepts OS permission JSON only; raw Cedar and Cedar source envelopes
-require the Linux backend and are rejected before invoking Docker.
+require the Linux backend and are rejected before invoking Docker. Docker-only
+options (`--image`, `--docker-cli`, `--docker-host`, `--memory`, `--cpus`,
+`--pids-limit`) are rejected on the Linux backend.
 
 The target program must be an absolute container path. The backend explicitly
 overrides the image ENTRYPOINT and uses only the requested arguments; an empty
