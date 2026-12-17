@@ -455,6 +455,19 @@ pub(crate) fn skill_ledger_latest_statuses(events: &[&SecurityEvent]) -> Counts 
             .entry(counter_key(result_of(event), "status", "unknown"))
             .or_default() += 1;
     }
+    // V2 audit projections carry no skill path, and a deny or tampered check
+    // exits 1 and is recorded as failed: count its verdict.
+    for event in checks
+        .iter()
+        .filter(|event| !request_of(event).contains_key("skill_dir"))
+    {
+        if let Some(verdict) = result_of(event).get("verdict").and_then(Value::as_str)
+            && !verdict.is_empty()
+            && verdict != "error"
+        {
+            *counts.entry(verdict.to_owned()).or_default() += 1;
+        }
+    }
     counts
 }
 
@@ -864,6 +877,20 @@ mod tests {
         );
         let rendered = skill_ledger(&[&mixed]);
         assert!(rendered.contains("  Checks performed: 1 (succeeded: 1, failed: 0)"));
+    }
+
+    #[test]
+    fn the_latest_statuses_helper_counts_v2_check_verdicts() {
+        let denied = failed(event(
+            "skill_ledger",
+            "2026-01-02T03:00:00+00:00",
+            json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        ));
+        let counts = skill_ledger_latest_statuses(&[&denied]);
+        assert_eq!(counts.get("deny"), Some(&1));
     }
 
     #[test]
