@@ -5,6 +5,13 @@ set -euo pipefail
 AGENT="${ANOLISA_TARGET:-opencode}"
 COMPONENT="${ANOLISA_COMPONENT:-tokenless}"
 ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
+# A relative root is interpreted by the caller, so resolve it before it is used
+# as a symlink target or compared with one. If it cannot be resolved, keep the
+# original value so the later source check reports it.
+if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
+    resolved_adapter_dir="$(CDPATH='' cd -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
+    [ -z "$resolved_adapter_dir" ] || ADAPTER_DIR="$resolved_adapter_dir"
+fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 
 OPENCODE_BIN="${OPENCODE_BIN:-}"
