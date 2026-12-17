@@ -267,6 +267,21 @@ impl ExtensionInstaller {
                     return Err(error);
                 }
                 if !expected.changed {
+                    // An interrupted switch may have left the only installation
+                    // copy in the rollback slot; restore it before reporting
+                    // success so finalization cannot delete the last copy.
+                    if current == rollback.as_path() {
+                        if let Err(error) = fs::rename(&rollback, &destination) {
+                            remove_file_if_exists(&journal_path)?;
+                            return Err(InstallerError::new(
+                                "extension_update_restore_failed",
+                                format!(
+                                    "failed to restore interrupted update for {}: {error}",
+                                    expected.name
+                                ),
+                            ));
+                        }
+                    }
                     let result = mutation_result(operation_id, expected);
                     return Ok(PendingMutation { result, lock });
                 }
