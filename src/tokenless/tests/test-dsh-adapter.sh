@@ -55,6 +55,14 @@ process.env.PATH = `${tmp}:${originalPath}`
 
 const pluginPath = join(root, 'adapters/tokenless/dsh/dist/index.js')
 const plugin = await import(`file://${pluginPath}`)
+// DSH checks every DSH peer before installing or loading a profile bundle.
+const adapters = join(root, 'adapters/tokenless')
+const manifest = JSON.parse(readFileSync(join(adapters, 'manifest.json'), 'utf8'))
+const bundle = JSON.parse(readFileSync(join(adapters, 'dsh/package.json'), 'utf8'))
+const supported = '>=0.1.0-rc.2 <0.2.0 || >=0.3.0-rc.3 <0.4.0-0'
+assert.equal(manifest.targets.dsh.compatibleVersions, supported)
+assert.equal(bundle.peerDependencies['@deepseek-ai/dsh-llm'], supported)
+assert.equal(bundle.peerDependencies['@deepseek-ai/dsh-tools'], supported)
 const cordisPatch = readFileSync(
   join(root, 'adapters/tokenless/dsh/cordis.patch.yml'),
   'utf8',
