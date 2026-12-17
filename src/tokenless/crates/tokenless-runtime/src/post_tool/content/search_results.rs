@@ -50,26 +50,35 @@ fn is_windows_compiler_diagnostic(path: &str, after_line_colon: &str) -> bool {
         .take_while(u8::is_ascii_digit)
         .count();
     let has_column = col_digits >= 1 && after_line_colon.as_bytes().get(col_digits) == Some(&b':');
-    if has_ascii_suffix_ignore_case(path, ".go") && has_column {
-        return true;
-    }
-    let is_c_family = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]
-        .iter()
-        .any(|suffix| has_ascii_suffix_ignore_case(path, suffix));
-    if !is_c_family {
-        return false;
-    }
-    let after_col = if has_column {
+    let after_loc = if has_column {
         &after_line_colon[col_digits + 1..]
     } else {
         after_line_colon
     };
-    let Some(body) = after_col.strip_prefix(' ') else {
+    let Some(body) = after_loc.strip_prefix(' ') else {
         return false;
     };
-    ["warning:", "error:", "fatal error:", "note:"]
+    if body.is_empty() || body.starts_with(char::is_whitespace) {
+        return false;
+    }
+    if has_ascii_suffix_ignore_case(path, ".go") {
+        return has_column;
+    }
+    let is_c_family = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]
         .iter()
-        .any(|prefix| body.starts_with(prefix))
+        .any(|suffix| has_ascii_suffix_ignore_case(path, suffix));
+    is_c_family && is_compiler_severity_prefix(body)
+}
+
+fn is_compiler_severity_prefix(body: &str) -> bool {
+    let Some((label, message)) = body.split_once(": ") else {
+        return false;
+    };
+    !label.is_empty()
+        && !message.trim().is_empty()
+        && label
+            .split(' ')
+            .all(|word| !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_lowercase()))
 }
 
 fn has_ascii_suffix_ignore_case(path: &str, suffix: &str) -> bool {
