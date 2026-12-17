@@ -404,12 +404,15 @@ export class BtrfsManager {
         };
       }
 
-      // Refresh cache after cleanup
+      // The cache may never have seen all snapshots removed by the daemon.
+      const summary = output.stdout
+        .replace(/\x1b\[[0-9;]*m/g, "")
+        .match(/^(?:✓ )?Cleaned up (\d+) snapshot\(s\):$/m);
       await this.refreshSnapshotCache(workspacePath, generation);
 
       return {
         success: true,
-        removedCount: 0, // Exact count would come from CLI output parsing
+        removedCount: summary ? Number(summary[1]) : 0,
         remainingCount: generation === this.workspaceGeneration ? this.store.count : 0,
         message: output.stdout || `Cleanup completed, keeping ${keepCount} snapshots`,
       };
