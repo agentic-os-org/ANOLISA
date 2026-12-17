@@ -58,7 +58,7 @@ pub fn remove(svc: &MemoryService, path: &str, recursive: bool) -> Result<()> {
         // and could destroy targets outside the mount.
         safe_fs::remove_dir_all_safe(svc.mount.root_fd.as_fd(), rel_path, &resolved)?;
     } else {
-        std::fs::remove_file(&resolved)?;
+        safe_fs::remove_file_safe(svc.mount.root_fd.as_fd(), rel_path)?;
     }
 
     svc.audit_log(AuditEntry::new(TOOL).path(rel));
