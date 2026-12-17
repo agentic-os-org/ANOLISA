@@ -178,7 +178,7 @@ def test_grader_crash_is_excluded_from_the_real_batch_average(
     source = RUNNER / "batch_runner.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     run = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_batch"
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run_batch"
     )
 
     def assigns(node: ast.stmt, name: str) -> bool:

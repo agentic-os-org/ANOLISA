@@ -40,12 +40,12 @@ import pytest
 
 
 def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context=None) -> dict[str, Any]:
-    # Execute only the aggregation section of the real run_batch, isolating the
+    # Execute only the aggregation section of the real _run_batch, isolating the
     # setup steps that would start the gateway, Docker and an LLM.
     source = Path(__file__).parents[1] / "src" / "ce_runner" / "batch_runner.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     run = next(
-        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "run_batch"
+        node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run_batch"
     )
 
     def assigns(node: ast.stmt, name: str) -> bool:
