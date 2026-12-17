@@ -95,16 +95,15 @@ def extract_markdown(html, url):
 
     soup = BeautifulSoup(html, 'html.parser')
 
-    # 提取标题
-    title_tag = soup.find('h1')
-    if not title_tag:
-        title_tag = soup.find('title')
-    title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-    # 清理标题中的网页后缀
-    if ' - ' in title:
-        title = title.split(' - ')[0]
-    if 'Alibaba Cloud Linux' in title:
-        title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+    # Only the browser title carries a site suffix. Keep spaces between
+    # inline text nodes without adding spaces inside a single word.
+    heading = soup.find('h1')
+    title = re.sub(r'[ \t\r\n\f]+', ' ', heading.get_text()).strip() if heading else ''
+    if not title:
+        browser_title = soup.find('title')
+        if browser_title:
+            title = browser_title.get_text(strip=True).split(' - ', 1)[0].strip()
+    title = title or "未知标题"
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})

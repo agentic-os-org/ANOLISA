@@ -95,8 +95,11 @@ class _SimpleTag:
         return matches[0] if matches else None
 
     def get_text(self, strip: bool = False) -> str:
-        text = "".join(c if isinstance(c, str) else c.get_text(False) for c in self.children)
-        return text.strip() if strip else text
+        # Match BeautifulSoup: strip individual text nodes before joining.
+        return "".join(
+            (c.strip() if strip else c) if isinstance(c, str) else c.get_text(strip)
+            for c in self.children
+        )
 
     def insert_before(self, text: str) -> None:
         assert self.parent is not None
@@ -254,6 +257,26 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
         ):
             rc = self.crawl_docs.main()
         return rc, stderr.getvalue()
+
+    def test_page_heading_survives_in_markdown_and_summary(self) -> None:
+        url = "https://help.aliyun.com/zh/alinux/faq"
+        for heading, expected in (
+            ("<h1>Release - Linux notes</h1>", "Release - Linux notes"),
+            ("<h1>Use <code>npm</code> now</h1>", "Use npm now"),
+            ("<h1>Open<em>Claw</em></h1>", "OpenClaw"),
+            ("<h1>  </h1>", "FAQ"),
+            ("", "FAQ"),
+        ):
+            with self.subTest(heading=heading), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                page = VALID_DOC_HTML.replace("<h1>FAQ</h1>", heading)
+                self._crawl(folder, [("faq", "/zh/alinux/faq")], {url: self._response(200, page)})
+                markdown = (folder / "faq.md").read_text(encoding="utf-8")
+                summary = json.loads((folder / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(
+                    (markdown.splitlines()[0], summary["results"][0]["title"]),
+                    (f"# {expected}", expected),
+                )
 
     def test_get_page_content_rejects_http_errors(self) -> None:
         for code, body, reason in (
