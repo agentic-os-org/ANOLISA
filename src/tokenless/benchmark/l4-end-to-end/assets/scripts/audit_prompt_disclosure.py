@@ -22,12 +22,17 @@ Both are reported per instance and summarised; neither is collapsed into a singl
 "grade", and no L0-L3 level scheme is used -- that vocabulary collided with the
 repository's L1-L4 benchmark layers and is intentionally gone.
 """
+
+from __future__ import annotations
+
 import argparse
+import codecs
 import json
 import os
 import re
 import statistics as st
 import sys
+from typing import cast
 
 
 def _read(path):
@@ -53,15 +58,39 @@ def added_lines(patch):
     return out
 
 
+def _quoted_header_source(header: str) -> str | None:
+    """Git can C-quote either side of a rename independently."""
+    quoted = r'(?:[^"\\]|\\(?:["\\abfnrtv]|[0-3][0-7]{2}))+'
+    match = re.fullmatch(
+        rf'diff --git (?:"a/(?P<escaped>{quoted})"|a/(?P<plain>[^"]+)) '
+        rf'(?:"b/{quoted}"|b/[^"]+)',
+        header,
+    )
+    if not match:
+        return None
+    if match["plain"] is not None:
+        return match["plain"]
+    try:
+        # Octal escapes represent individual bytes of the UTF-8 path.
+        raw, _ = codecs.escape_decode(match["escaped"].encode("utf-8"))
+        return cast(bytes, raw).decode("utf-8")
+    except UnicodeError:
+        return None
+
+
 def gold_files(patch):
     """Paths the gold patch modifies, from its ``diff --git a/... b/...`` headers."""
     files = set()
     for line in patch.split("\n"):
-        if not line.startswith("diff --git a/"):
+        if not line.startswith("diff --git "):
             continue
-        # Git leaves spaces unquoted. Match the repeated path first because
-        # a filename can itself contain the apparent " b/" separator.
         header = line.rstrip("\r")
+        if '"' in header:
+            source = _quoted_header_source(header)
+            if source is not None:
+                files.add(source)
+            continue
+        # Git leaves spaces unquoted, including the apparent " b/" separator.
         match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
         if not match:
             # Preserve the original source-path convention for renames.
