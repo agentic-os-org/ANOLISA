@@ -448,7 +448,20 @@ def crawl_all_docs(reference_dir):
             continue
         
         # 提取 Markdown
-        data = extract_markdown(html, url)
+        try:
+            data = extract_markdown(html, url)
+        except (ValueError, RecursionError) as exc:
+            # Malformed lists or deeply nested HTML can fail inside the
+            # converter. Keep the old page and report the rest of the batch.
+            reason = f"Cannot convert {filename}.md: {type(exc).__name__}"
+            print(reason, file=sys.stderr)
+            results.append({
+                'filename': filename,
+                'url': url,
+                'status': 'failed',
+                'error': reason,
+            })
+            continue
         if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
             results.append({
                 'filename': filename,
