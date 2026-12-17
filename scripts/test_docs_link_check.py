@@ -1,5 +1,6 @@
 """Exercise Git filename discovery and Markdown URL targets through the CLI."""
 
+import os
 import subprocess
 import sys
 import tempfile
@@ -65,6 +66,52 @@ class DocsLinkCheckTests(unittest.TestCase):
         subprocess.run(["git", "add", "--", str(doc)], cwd=self.root, check=True)
         doc.unlink()
         self.assertEqual(self.check_links().returncode, 0)
+
+    def test_inline_code_and_fenced_blocks_are_ignored(self):
+        doc = self.root / "docs" / "examples.md"
+        doc.write_text(
+            "Use `[label](missing-inline.md)` or `` `[nested](missing-double.md)` `` in docs.\n\n"
+            "~~~markdown\n"
+            "[tilde](missing-tilde.md)\n"
+            "~~~\n\n"
+            "````markdown\n"
+            "```bash\n"
+            "echo ok\n"
+            "```\n"
+            "[nested-fence](missing-nested.md)\n"
+            "````\n",
+            encoding="utf-8",
+        )
+        result = self.check_links()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_broken_link_after_inline_code_is_still_reported(self):
+        doc = self.root / "docs" / "mixed.md"
+        doc.write_text(
+            "Example `[ok](ignored.md)` and real [broken](still-missing.md).\n",
+            encoding="utf-8",
+        )
+        result = self.check_links()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("still-missing.md", result.stdout)
+        self.assertNotIn("ignored.md", result.stdout)
+
+    def test_links_escaping_repository_root_are_rejected(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        external_file = Path(outside.name) / "outside.md"
+        external_file.write_text("# Outside\n", encoding="utf-8")
+        abs_target = external_file.resolve().as_posix()
+        rel_target = Path(
+            os.path.relpath(external_file.resolve(), (self.root / "docs").resolve())
+        ).as_posix()
+        for label, target in [("abs", abs_target), ("rel", rel_target)]:
+            with self.subTest(label=label, target=target):
+                doc = self.root / "docs" / "escape.md"
+                doc.write_text(f"[escape]({target})\n", encoding="utf-8")
+                result = self.check_links()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(target, result.stdout)
 
 
 if __name__ == "__main__":
