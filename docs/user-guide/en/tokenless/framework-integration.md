@@ -108,7 +108,9 @@ MCP results. Cosh-NG unwraps shell JSON carried in `llmContent` and serializes t
 envelope into its required string replacement; shell text that carries host framing is split
 around it at any length, so only the primary stream goes to Core and the framing — status
 lines for an incomplete capture, the `[stderr]` section, exit-status lines, and the host's
-output-truncation notice — is restored verbatim around the replacement. OpenCode keeps its
+output-truncation notice — is restored verbatim around the replacement. The exit status the
+host printed is forwarded as `exit_code`, and the peeled stream is handled as text even when it
+parses as JSON. OpenCode keeps its
 string output contract and forwards integer `metadata.exit` as `exit_code`.
 
 The Common BeforeModel hook likewise has no marker-authorized recovery path. Current schema

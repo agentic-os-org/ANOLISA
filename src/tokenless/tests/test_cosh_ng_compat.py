@@ -16,7 +16,10 @@ the unified-entry architecture (roadmap §5.4):
   ``pick_updated_tool_response`` reads.
 - PostToolUse shell framing: the status lines of an incomplete capture, the
   ``[stderr]`` section, exit-status lines and the host's output-truncation
-  notice stay out of the stream sent to Core and come back verbatim.
+  notice stay out of the stream sent to Core and come back verbatim. The exit
+  status the host printed is forwarded, and the peeled stream is never read
+  as a host envelope, even when the command printed JSON with shell-shaped
+  keys.
 - Unknown/unsupported Cosh-NG versions fail open (compression disabled) so
   hosts that cannot replace the response never receive a duplicate payload.
 - Attribution-only paths emit exactly one JSON document.
@@ -120,19 +123,30 @@ def _create_mock_tokenless(tmpdir: Path, behavior: str = "compress") -> Path:
       - "compress": truncate strings longer than 20 chars to their first 20
         (JSON object content field-by-field, plain text as a whole) and
         respond "applied".
+      - "compress-replaceable": like "compress", but an error that declares
+        ``replace_output`` is compressed like any other content instead of
+        being diagnosed.
       - "no-savings": return the content unchanged with disposition
         "no_savings".
       - "passthrough": echo stdin for any subcommand (existence probe for
         hooks that only check the binary is installed).
+
+    The last request is kept in ``request.json`` beside the mock, for tests
+    that assert on what reached Core.
     """
     mock_script = tmpdir / "tokenless"
 
     prologue = textwrap.dedent("""\
         #!/usr/bin/env python3
-        import json, sys
+        import json, os, sys
         if len(sys.argv) < 2 or sys.argv[1] != "compress":
             sys.exit(2)
         request = json.loads(sys.stdin.read())
+        with open(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "request.json"),
+            "w",
+        ) as handle:
+            json.dump(request, handle)
         operation_input = request.get("input", {})
         if (request.get("protocol_version") != 2
                 or request.get("operation") != "post_tool"
@@ -186,7 +200,17 @@ def _create_mock_tokenless(tmpdir: Path, behavior: str = "compress") -> Path:
         """)
     elif behavior == "no-savings":
         script = prologue + 'respond(content, "no_savings")\n'
-    elif behavior == "compress":
+    elif behavior in ("compress", "compress-replaceable"):
+        if behavior == "compress-replaceable":
+            error_route = 'if operation_input.get("status") == "error":\n'
+            assert prologue.count(error_route) == 1
+            prologue = prologue.replace(
+                error_route,
+                "if (\n"
+                '    operation_input.get("status") == "error"\n'
+                '    and not operation_input["capabilities"]["replace_output"]\n'
+                "):\n",
+            )
         script = prologue + textwrap.dedent("""\
             try:
                 data = json.loads(content)
@@ -393,17 +417,31 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
     text byte for byte.
     """
 
-    def _unwrap(self, text: str, tool_name: str = "shell"):
-        """Return ``(stream sent to Core, recompose)`` for a shell result."""
+    def _unwrap(
+        self, text: str, tool_name: str = "shell", is_error: bool = False
+    ):
+        """Return ``(content, exit_code, replace_output, result)`` for a shell result.
+
+        The first three are the PostTool fields built for Core.
+        """
         os.environ["COSH_NG_VERSION"] = "0.21.0"
-        result = cosh_adapter.response(
-            {"tool_name": tool_name, "tool_response": {"llmContent": text}}
+        payload = {
+            "tool_name": tool_name,
+            "is_error": is_error,
+            "tool_response": {"llmContent": text},
+        }
+        result = cosh_adapter.response(payload)
+        content, exit_code, replace_output = result_utils.post_tool_payload_fields(
+            result, payload
         )
-        content, _, _ = result_utils.post_tool_payload_fields(result)
-        return content, result.recompose
+        return content, exit_code, replace_output, result
 
     def test_shell_framing_round_trips_and_stays_out_of_the_stream(self):
-        """Framing is restored byte for byte and never reaches Core."""
+        """Framing is restored byte for byte and never reaches Core.
+
+        The exit status is the one the host printed, when it printed one, and
+        the peeled stream stays replaceable.
+        """
         out = "o" * 500 + "\n"
         err = "e" * 300
         head = "h" * 500
@@ -415,36 +453,67 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
         stderr_banner = _shell_truncation_banner("shell stderr")
         both_banner = _shell_truncation_banner("shell stdout and stderr")
         cases = (
-            ("stdout and stderr", "shell", framed, out),
-            ("stderr only", "shell", f"[stderr]\n{err}", err),
-            ("budget cut", "shell", f"{head}{cut}", head),
-            ("budget cut inside stderr", "shell", f"{framed}{cut}", out),
-            ("truncated stdout", "shell", f"{stdout_banner}{head}{cut}", head),
+            ("stdout and stderr", "shell", framed, out, None),
+            ("stderr only", "shell", f"[stderr]\n{err}", err, None),
+            ("budget cut", "shell", f"{head}{cut}", head, None),
+            ("budget cut inside stderr", "shell", f"{framed}{cut}", out, None),
+            ("truncated stdout", "shell", f"{stdout_banner}{head}{cut}", head, 137),
             (
                 "truncated stderr",
                 "shell",
                 f"{stderr_banner}{killed}\n[stderr]\n{err}",
                 err,
+                137,
             ),
-            ("drained", "shell", f"{_SHELL_DRAIN_BANNER}{exited}{head}", head),
+            ("drained", "shell", f"{_SHELL_DRAIN_BANNER}{exited}{head}", head, 0),
             (
                 "drained and truncated",
                 "shell",
                 f"{_SHELL_DRAIN_BANNER}{both_banner}{exited}{framed}",
                 out,
+                0,
             ),
             (
                 "run_command",
                 "Bash",
                 f"{_PIPE_BANNER}{framed}\n[exit code: 0]\n",
                 out,
+                0,
             ),
-            ("run_command budget cut", "Bash", f"{_PIPE_BANNER}{head}{cut}", head),
+            (
+                "run_command budget cut",
+                "Bash",
+                f"{_PIPE_BANNER}{head}{cut}",
+                head,
+                None,
+            ),
+            # The pipe limit is the host's constant, not part of the wording.
+            (
+                "run_command with another pipe limit",
+                "Bash",
+                f'{_PIPE_BANNER.replace("32 MiB", "64 MiB")}{framed}\n[exit code: 0]\n',
+                out,
+                0,
+            ),
+            # The host adds its exit-status line behind the notice of a cut
+            # ``run_command`` result whose full output it retained.
+            (
+                "run_command budget cut with exit status",
+                "Bash",
+                f"{_PIPE_BANNER}{head}{cut}\n[exit code: 3]",
+                head,
+                3,
+            ),
         )
-        for label, tool_name, text, stream in cases:
+        for label, tool_name, text, stream, exit_code in cases:
             with self.subTest(shape=label):
-                content, recompose = self._unwrap(text, tool_name)
+                content, parsed_exit, replace_output, result = self._unwrap(
+                    text, tool_name
+                )
+                self.assertTrue(result.text_slot)
                 self.assertEqual(content, stream)
+                self.assertEqual(parsed_exit, exit_code)
+                self.assertTrue(replace_output)
                 for framing in (
                     "[stderr]",
                     "[exit code",
@@ -454,9 +523,9 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
                 ):
                     self.assertNotIn(framing, content)
                 start = text.index(stream)
-                self.assertEqual(recompose(content), text)
+                self.assertEqual(result.recompose(content), text)
                 self.assertEqual(
-                    recompose("<C>"),
+                    result.recompose("<C>"),
                     f"{text[:start]}<C>{text[start + len(stream) :]}",
                 )
 
@@ -470,9 +539,43 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             "[exit code: 0]\n" + "x" * 500,
         ):
             with self.subTest(text=text[-12:]):
-                content, recompose = self._unwrap(text)
+                content, exit_code, _, result = self._unwrap(text)
                 self.assertEqual(content, text)
-                self.assertIsNone(recompose)
+                self.assertIsNone(result.recompose)
+                self.assertFalse(result.text_slot)
+                self.assertIsNone(exit_code)
+
+    def test_json_stream_with_shell_keys_is_not_read_as_a_host_envelope(self):
+        """JSON the command printed is stream content, never a host envelope.
+
+        Peeling the framing makes such a document parseable, which the framed
+        text never was. Its own ``exit_code`` must not be reported as the exit
+        status, and the error path must not swap the document for its
+        ``stderr`` member.
+        """
+        document = json.dumps(
+            {"stdout": "o" * 300, "stderr": "e" * 300, "exit_code": 3}
+        )
+        cut = _ENGINE_NOTICE
+        for label, text, host_exit in (
+            ("run_command", f"{document}\n[exit code: 1]\n", 1),
+            ("stderr section", f"{document}\n[stderr]\ninner stderr\n", None),
+            ("budget cut", f"{document}{cut}", None),
+            ("budget cut with exit status", f"{document}{cut}\n[exit code: 1]", 1),
+        ):
+            for is_error in (False, True):
+                with self.subTest(shape=label, is_error=is_error):
+                    content, exit_code, replace_output, result = self._unwrap(
+                        text, "Bash", is_error
+                    )
+                    self.assertTrue(result.text_slot)
+                    self.assertEqual(content, document)
+                    self.assertEqual(exit_code, host_exit)
+                    # Without a host exit status an error is only diagnosed.
+                    self.assertEqual(
+                        replace_output, not is_error or host_exit is not None
+                    )
+                    self.assertEqual(result.recompose(content), text)
 
 
 class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
@@ -675,6 +778,72 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
             specific.get("updatedToolResponse"),
             f"\n[stderr]\n{stderr[:20]}\n[exit code: 1]\n",
         )
+
+    def test_cosh_ng_framed_json_error_with_exit_status_is_compressed_whole(self):
+        """JSON a failed command printed is neither diagnosed in part nor misreported.
+
+        The document carries shell-shaped keys and its own ``exit_code``. Once
+        the framing is peeled it parses as JSON, so the hook must still send
+        the whole stream with the exit status the host printed, and the
+        replacement must rebuild the document around the shortened stream.
+        """
+        self.mock_tokenless = _create_mock_tokenless(
+            self.home, behavior="compress-replaceable"
+        )
+        document = json.dumps(
+            {"stdout": "o" * 300, "stderr": "e" * 300, "exit_code": 3}
+        )
+        stdin_data = {
+            "tool_name": "Bash",
+            "is_error": True,
+            "tool_response": {
+                "llmContent": f"{document}\n[exit code: 1]\n",
+                "returnDisplay": "Bash failed",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.21.0"},
+        )
+        request = json.loads((self.home / "request.json").read_text())
+        self.assertEqual(request["input"]["content"], document)
+        self.assertEqual(request["input"]["status"], "error")
+        self.assertEqual(request["input"]["exit_code"], 1)
+        self.assertTrue(request["input"]["capabilities"]["replace_output"])
+        shortened = json.dumps(
+            {"stdout": "o" * 20, "stderr": "e" * 20, "exit_code": 3},
+            separators=(",", ":"),
+        )
+        self.assertEqual(
+            out["hookSpecificOutput"]["updatedToolResponse"],
+            f"{shortened}\n[exit code: 1]\n",
+        )
+
+    def test_cosh_ng_framed_json_error_without_exit_status_is_diagnosed_whole(self):
+        """Without a host exit status an error is only diagnosed, from the whole stream.
+
+        The document's own ``stderr`` member is not what Core sees.
+        """
+        document = json.dumps(
+            {"stdout": "o" * 300, "stderr": "e" * 300, "exit_code": 3}
+        )
+        stdin_data = {
+            "tool_name": "shell",
+            "is_error": True,
+            "tool_response": {
+                "llmContent": f"{document}\n[stderr]\ninner stderr\n",
+                "returnDisplay": "shell",
+            },
+        }
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.21.0"},
+        )
+        request = json.loads((self.home / "request.json").read_text())
+        self.assertEqual(request["input"]["content"], document)
+        self.assertNotIn("exit_code", request["input"])
+        self.assertFalse(request["input"]["capabilities"]["replace_output"])
+        self.assertEqual(out, {})
 
     def test_cosh_ng_capture_banner_is_kept_out_of_the_compressed_stream(self):
         """A capture status banner is framing and never reaches Core."""
