@@ -274,7 +274,11 @@ def _build_incremental_results(
         c = sum(1 for t in trials_list if t.get("passed"))
         errors = [t for t in trials_list if t.get("error")]
         valid = [t for t in trials_list if not t.get("error")]
-        avg_score = sum(t.get("task_score", 0.0) for t in valid) / len(valid) if valid else 0.0
+        # Match final reports, which apply the threshold to the published score.
+        avg_score = (
+            round(sum(t.get("task_score", 0.0) for t in valid) / len(valid), 4)
+            if valid else 0.0
+        )
         results_payload.append({
             "task_id": tid,
             "task_name": task_meta.get(tid, {}).get("task_name", ""),
@@ -285,7 +289,7 @@ def _build_incremental_results(
                 if (errors and not valid)
                 else None
             ),
-            "avg_score": round(avg_score, 4),
+            "avg_score": avg_score,
             "pass_at_1": pass_at_k_fn(n, c, 1) if n > 0 else 0.0,
             "pass_hat_k": (c / n) ** n if n > 0 else 0.0,
             "avg_passed": avg_score >= 0.75,
