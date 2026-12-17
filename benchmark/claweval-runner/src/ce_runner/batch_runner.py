@@ -54,9 +54,14 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        reset_services_with_offset,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import find_missing_fixtures, run_preflight_checks
-from .sandbox import (attach_local_grader_files, collect_env_snapshot,
-                      convert_and_grade_sandbox, save_env_snapshot,
-                      trial_error_message)
+from .sandbox import (
+    attach_local_grader_files,
+    collect_env_snapshot,
+    convert_and_grade_sandbox,
+    inject_sandbox_files,
+    save_env_snapshot,
+    trial_error_message,
+)
 from .session_trace_converter import fetch_audit_data
 
 
@@ -645,7 +650,7 @@ def _run_batch(
                 # Inject task files into fresh container (no-op when empty).
                 runner = slot["sandbox_runner"]
                 task_def = slot["task_def"]
-                n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
+                inject_sandbox_files(runner, handle, task_def, task_dir)
 
                 # Run agent
                 dialogue = DialogueProgress() if ua_enabled else None
@@ -668,8 +673,7 @@ def _run_batch(
                     }
 
                 # Inject grader files AFTER agent loop but BEFORE snapshot
-                n_grader = runner.inject_grader_files(handle, task_def,
-                                                      task_dir=task_dir)
+                inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
                 # Collect env_snapshot from sandbox container + host local grader files
                 task_data = load_task_yaml(task_yaml)
