@@ -215,10 +215,14 @@ runtime_probe_succeeds() {
 }
 
 runtime_package_present() {
-    local rpm_package="$1" deb_package="$2"
+    local rpm_package="$1" deb_package="$2" status
     case "$PKG_BASE" in
         rpm) [[ -n "$rpm_package" ]] && rpm -q "$rpm_package" &>/dev/null ;;
-        deb) [[ -n "$deb_package" ]] && dpkg -s "$deb_package" &>/dev/null ;;
+        deb)
+            [[ -n "$deb_package" ]] || return 1
+            status="$(dpkg-query -W -f='${Status}' "$deb_package" 2>/dev/null || true)"
+            [[ "$status" == 'install ok installed' || "$status" == 'hold ok installed' ]]
+            ;;
         *)   return 1 ;;
     esac
 }

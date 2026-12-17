@@ -488,6 +488,37 @@ test_user_retry_roundtrip_preserves_installation_scope() {
     assert_retry_roundtrip "$retry"
 }
 
+test_deb_runtime_package_requires_installed_status() {
+    reset_preflight_stubs
+    PKG_BASE="deb"
+    local fake_bin="$TEST_TMP/deb-bin"
+    mkdir -p "$fake_bin"
+    cat > "$fake_bin/dpkg-query" <<'EOF'
+#!/usr/bin/env bash
+case "${@: -1}" in
+    installed-pkg) printf 'install ok installed' ;;
+    held-pkg) printf 'hold ok installed' ;;
+    removed-config-pkg) printf 'deinstall ok config-files' ;;
+    half-installed-pkg) printf 'install reinstreq half-installed' ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$fake_bin/dpkg-query"
+    PATH="$fake_bin:$PATH"
+
+    runtime_package_present '' installed-pkg || fail 'installed deb package was rejected'
+    runtime_package_present '' held-pkg || fail 'held installed deb package was rejected'
+    if runtime_package_present '' removed-config-pkg; then
+        fail 'removed deb package with residual config files was accepted'
+    fi
+    if runtime_package_present '' half-installed-pkg; then
+        fail 'half-installed deb package was accepted'
+    fi
+    if runtime_package_present '' missing-pkg; then
+        fail 'missing deb package was accepted'
+    fi
+}
+
 run_test() {
     local test="$1"
     ( "$test" )
