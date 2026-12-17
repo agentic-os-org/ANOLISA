@@ -7,6 +7,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -97,6 +98,26 @@ def test_component_case_operation_labels(tmp_path, marker, label):
         assert label in document
         assert marker not in document
         assert "private measurement details" not in document
+
+
+@pytest.mark.parametrize(
+    ("loader", "document"),
+    [
+        (l1, {"canonical": {"response": {}, "schema": {}}}),
+        (l2, {"categories": [{"category": "json", "tokenless": {}, "headroom": {}}]}),
+    ],
+)
+def test_aggregate_fingerprint_is_computed_once_per_document(tmp_path, loader, document):
+    for run in ("第一轮", "第二轮"):
+        source = dict(document, run=run)
+        path = save(tmp_path / "report.json", source)
+        serialized = json.dumps(source, sort_keys=True)
+        with patch("reportgen.loaders.digest", wraps=digest) as fingerprint:
+            rows = loader(path)
+
+        fingerprint.assert_called_once_with(serialized)
+        assert len(rows) == 2
+        assert {row.dataset for row in rows} == {"source-document-" + digest(serialized)}
 
 
 @pytest.mark.parametrize("field", ["input", "output"])
