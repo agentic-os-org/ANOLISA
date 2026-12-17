@@ -197,6 +197,11 @@ def main():
                 f.truncate(0)
             f.write(output)
         print(f"Written to {args.output}")
+    elif args.format == "csv":
+        # csv.writer already terminated every record, including the last.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(newline="")
+        sys.stdout.write(output)
     else:
         print(output)
 

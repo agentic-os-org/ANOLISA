@@ -123,6 +123,14 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.assertEqual(rows[1][score_column], "1")
         self.assertEqual(rows[2][score_column], "0.50")
 
+    def test_csv_pipe_matches_file_without_empty_records(self) -> None:
+        args = ("--input", str(self.input_file), "--format", "csv")
+        pipe = self.run_cli("summarize_results.py", *args)
+        output = self.root / "summary.csv"
+        self.run_cli("summarize_results.py", *args, "--output", str(output))
+        self.assert_csv_records(output)
+        self.assertEqual(pipe.stdout, output.read_bytes())
+
     def run_cached_analyze(self) -> subprocess.CompletedProcess[bytes]:
         report_dir = self.run_output / "reports"
         report_dir.mkdir(parents=True)
