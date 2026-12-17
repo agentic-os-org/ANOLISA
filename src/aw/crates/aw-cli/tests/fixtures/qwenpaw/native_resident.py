@@ -29,6 +29,52 @@ class NativeResidentTests(NativeFixture):
         self.assertEqual(len(output), 1)
         self.assertTrue(mw.scope.closed)
 
+    async def test_native_before_permission_error_is_a_tool_error_and_continues(self):
+        entered = []
+        async def tool(tool_call):
+            entered.append(tool_call.id)
+            yield response("allowed result")
+        coordinator = ToolCoordinator()
+        before_calls = 0
+        async def before(arguments, context):
+            nonlocal before_calls
+            before_calls += 1
+            if before_calls == 1:
+                raise PermissionError("synthetic denial")
+        coordinator.hooks.register("tool", before=before)
+        mw, agent, coordinator = self.setup_agent(tool, coordinator=coordinator)
+        try:
+            items = await self.request(mw, agent, [self.call("denied", 1), self.call("allowed", 2)])
+            denied = [item for item in items if item.id == "denied"]
+            self.assertEqual(entered, ["allowed"])
+            self.assertEqual(denied[-1].state.value, "error")
+            self.assertEqual(
+                denied[-1].content[0].text,
+                "Tool denied by native permission policy. The tool was not executed.",
+            )
+            self.assertNotIn("synthetic denial", denied[-1].content[0].text)
+            self.assertEqual(items[-1].content[0].text, "allowed result")
+            self.assertFalse(mw.failed)
+            self.assertTrue(mw.scope.closed)
+        finally:
+            await coordinator.shutdown()
+
+    async def test_native_after_permission_error_remains_a_resident_failure(self):
+        async def tool(tool_call):
+            yield response()
+        coordinator = ToolCoordinator()
+        async def after(response, context):
+            raise PermissionError("synthetic after denial")
+        coordinator.hooks.register("tool", after=after)
+        mw, agent, coordinator = self.setup_agent(tool, coordinator=coordinator)
+        try:
+            with self.assertRaises(ResidentFailure):
+                await self.request(mw, agent, [self.call()])
+            self.assertTrue(mw.failed)
+            self.assertTrue(mw.scope.closed)
+        finally:
+            await coordinator.shutdown()
+
     async def test_native_finalizer_precedes_delivery_and_scope_release(self):
         order = []
         async def tool(tool_call):

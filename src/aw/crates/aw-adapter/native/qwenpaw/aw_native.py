@@ -43,6 +43,15 @@ def track_hook(callback, call, *, after=False):
                     return await callback(response, *tail, **kwargs)
                 return await callback(*args, **kwargs)
             except BaseException as error:
+                # QwenPaw treats PermissionError from a native before Hook as a
+                # per-tool denial. Preserve that signal so the Coordinator skips
+                # the tool and emits its fixed, detail-free error response.
+                if isinstance(error, PermissionError) and not after:
+                    call.native_denials.add(asyncio.current_task())
+                    call.rejection = call.rejection or (
+                        "Tool denied by native permission policy. The tool was not executed."
+                    )
+                    raise
                 call.failure = True
                 call.owner.failed = True
                 logging.getLogger(__name__).error(
@@ -414,7 +423,16 @@ def bind_coordinator(coordinator):
             # Native shields after_call and may swallow cancellation. Join its
             # real task before adopting a response or declaring the stream done.
             if call.hooks:
-                await settle(asyncio.gather(*call.hooks), stage="hook_join")
+                hooks = list(call.hooks)
+                results = await settle(
+                    asyncio.gather(*hooks, return_exceptions=True), stage="hook_join"
+                )
+                for hook, result in zip(hooks, results):
+                    if not isinstance(result, BaseException):
+                        continue
+                    if hook in call.native_denials and isinstance(result, PermissionError):
+                        continue
+                    raise result
             call.check()
             # Native middleware can consume a denial or replace its result. Only
             # publish the fixed error through the configured output policy.

@@ -130,6 +130,7 @@ class Invocation:
     arguments: str
     identity: str = field(default_factory=lambda: str(uuid4()))
     hooks: set[asyncio.Task] = field(default_factory=set)
+    native_denials: set[asyncio.Task] = field(default_factory=set)
     buffer_output: bool = False
     native_done: bool = False
     skip_registration: bool = False
