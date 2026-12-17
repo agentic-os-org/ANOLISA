@@ -166,9 +166,7 @@ class TestServerNameValidation(unittest.TestCase):
         spec.loader.exec_module(mod)
         err = io.StringIO()
         with redirect_stderr(err):
-            ok = mod._check_servers(
-                {123: {"command": "echo"}}, warn_unsupported=True, check_args=True
-            )
+            ok = mod._check_servers({123: {"command": "echo"}}, warn_unsupported=True)
         self.assertFalse(ok)
         self.assertIn("ERROR", err.getvalue())
 

@@ -59,6 +59,34 @@ class TransportValidationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_invalid_stdio_args_reject_batch_without_echoing_values(self) -> None:
+        servers = {
+            "extra": {"command": "local"},
+            "demo": {"command": "node", "args": ["private.js", "--port", 8080]},
+        }
+        check = self.run_check(servers)
+        self.assertEqual(check.returncode, 1)
+        self.assertEqual(check.stdout, "")
+        self.assertEqual(
+            check.stderr.strip(), "ERROR: [demo] args must be an array of strings"
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"mcpServers":{"demo":{"command":"node","args":["ok.js"]}}}\n'
+            path.write_bytes(original)
+            backup = path.with_name("settings.json.bak")
+            backup.write_bytes(b"previous")
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, check.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(backup.read_bytes(), b"previous")
+            self.assertEqual(set(path.parent.iterdir()), {path, backup})
+
     def test_nul_in_stdio_command_or_argument_prevents_the_whole_merge(self) -> None:
         for field, config in (
             ("command", {"command": "node\x00extra"}),

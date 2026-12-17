@@ -299,7 +299,7 @@ def merge(json_str, config_path):
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
     # Reject the entire update before touching the settings or their backup.
-    ok = _check_servers(servers, warn_unsupported=False, check_args=True)
+    ok = _check_servers(servers, warn_unsupported=False)
     if "mcp" in new and not _check_mcp_settings(new["mcp"]):
         ok = False
     if not ok:
@@ -570,7 +570,7 @@ def check(config_path):
             print(f"No mcpServers in {config_path}")
         sys.exit(0 if ok else 1)
 
-    if not _check_servers(servers, warn_unsupported=True, check_args=True):
+    if not _check_servers(servers, warn_unsupported=True):
         ok = False
     if ok:
         print(f"OK: {len(servers)} server(s) in {config_path}")
@@ -876,7 +876,7 @@ def _check_mcp_settings(mcp) -> bool:
     return ok
 
 
-def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
+def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if (
@@ -969,7 +969,7 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
             if isinstance(headers, dict) and not _check_header_syntax(name, headers):
                 ok = False
 
-        if check_args and has == ["command"] and "args" in cfg:
+        if has == ["command"] and "args" in cfg:
             args = cfg["args"]
             if not isinstance(args, list) or not all(
                 isinstance(arg, str) for arg in args
