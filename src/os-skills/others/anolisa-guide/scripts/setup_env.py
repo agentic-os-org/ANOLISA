@@ -109,6 +109,77 @@ def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
         return True, exc
 
 
+def _configure_stdio_utf8() -> None:
+    """Ensure stdout/stderr can emit UTF-8 diagnostics under ASCII locales."""
+    for stream in (sys.stdout, sys.stderr):
+        encoding = getattr(stream, "encoding", None)
+        if not encoding:
+            continue
+        if encoding.lower().replace("-", "") == "utf8":
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="backslashreplace")
+            except (AttributeError, OSError, ValueError):
+                pass
+
+
+def _remove_venv_entry(path: Path) -> None:
+    """Remove a venv file, symlink, or real directory without following symlinks."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def _stage_existing_venv_backup(venv_dir: Path) -> Path | None:
+    """Move an existing real venv directory aside before a forced rebuild."""
+    if venv_dir.is_symlink() or venv_dir.is_file():
+        venv_dir.unlink()
+        return None
+    if not venv_dir.exists():
+        return None
+    backup_dir = venv_dir.parent / f".{venv_dir.name}.backup.{os.getpid()}"
+    if backup_dir.is_symlink():
+        raise OSError(f"refusing to use symlinked backup path: {backup_dir}")
+    if backup_dir.exists():
+        _remove_venv_entry(backup_dir)
+    os.replace(venv_dir, backup_dir)
+    return backup_dir
+
+
+def _restore_or_cleanup_failed_venv(
+    venv_dir: Path,
+    backup_dir: Path | None,
+    *,
+    clean_partial: bool,
+) -> None:
+    """Remove partial rebuild output and restore any backed-up venv directory."""
+    if clean_partial:
+        try:
+            if venv_dir.is_symlink() or venv_dir.exists():
+                _remove_venv_entry(venv_dir)
+        except OSError:
+            return
+    if backup_dir is not None:
+        try:
+            if not backup_dir.is_symlink() and backup_dir.exists():
+                os.replace(backup_dir, venv_dir)
+        except OSError:
+            pass
+
+
+def _cleanup_venv_backup(backup_dir: Path | None) -> None:
+    """Delete the temporary backup directory after a forced rebuild succeeds."""
+    if backup_dir is not None:
+        try:
+            if not backup_dir.is_symlink() and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        except OSError:
+            pass
+
+
 def _has_safe_venv_dirs() -> bool:
     """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
     try:
@@ -183,7 +254,7 @@ def check_venv() -> bool:
 
     venv_python = get_venv_python()
     try:
-        if not venv_python.exists():
+        if not venv_python.exists() or not venv_python.is_file():
             return False
     except OSError:
         return False
@@ -252,7 +323,7 @@ def install_dependencies() -> bool:
 
     venv_python = get_venv_python()
     try:
-        if not venv_python.exists():
+        if not venv_python.exists() or not venv_python.is_file():
             return False
     except OSError:
         return False
@@ -295,13 +366,14 @@ def _ensure_safe_parent_dir(parent_dir: Path) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
-    
+
+    _configure_stdio_utf8()
+
     parser = argparse.ArgumentParser(description="创建虚拟环境")
     parser.add_argument("--check", action="store_true", help="仅检查状态")
     parser.add_argument("--force", action="store_true", help="强制重建")
-    
     args = parser.parse_args(argv)
-    
+
     # 仅检查
     if args.check:
         if check_venv():
@@ -310,7 +382,6 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         else:
             print("NOT_READY")
             sys.exit(1)
-    
     if not args.force and check_venv():
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
@@ -331,39 +402,60 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
 
 def _run_locked_setup(args):
+    backup_dir: Path | None = None
+    had_preexisting_entry = False
+
     # 强制重建
     if args.force:
         _ensure_safe_parent_dir(VENV_DIR.parent)
+        if _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR):
+            _report_error(f"缓存路径不安全: {CACHE_DIR}")
+            sys.exit(1)
         try:
             if VENV_DIR.is_symlink() or VENV_DIR.exists():
-                if VENV_DIR.is_symlink() or VENV_DIR.is_file():
-                    VENV_DIR.unlink()
-                else:
-                    shutil.rmtree(VENV_DIR)
+                backup_dir = _stage_existing_venv_backup(VENV_DIR)
         except OSError as e:
             _report_error(f"无法清理旧虚拟环境: {e}")
             sys.exit(1)
-    
+    else:
+        try:
+            had_preexisting_entry = VENV_DIR.is_symlink() or VENV_DIR.exists()
+        except OSError:
+            had_preexisting_entry = True
+
+    clean_partial = args.force or not had_preexisting_entry
     # 检查是否已就绪
     if check_venv():
+        _cleanup_venv_backup(backup_dir)
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
-    
+
     # 创建虚拟环境
     print(f"[创建] {VENV_DIR}")
     if not create_venv():
+        _restore_or_cleanup_failed_venv(
+            VENV_DIR, backup_dir, clean_partial=clean_partial
+        )
         _report_error("创建虚拟环境失败")
         sys.exit(1)
-    
+
     # 安装依赖
     print(f"[安装] {', '.join(DEPENDENCIES)}")
     if not install_dependencies():
+        _restore_or_cleanup_failed_venv(
+            VENV_DIR, backup_dir, clean_partial=clean_partial
+        )
         _report_error("安装依赖失败")
         sys.exit(1)
 
     if not check_venv():
+        _restore_or_cleanup_failed_venv(
+            VENV_DIR, backup_dir, clean_partial=clean_partial
+        )
         _report_error("安装后无法导入虚拟环境依赖")
         sys.exit(1)
+
+    _cleanup_venv_backup(backup_dir)
 
     # 输出 Python 路径供后续使用
     print(f"[完成] {get_venv_python()}")
