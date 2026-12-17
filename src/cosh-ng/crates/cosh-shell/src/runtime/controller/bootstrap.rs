@@ -93,7 +93,33 @@ pub(crate) fn run_raw(
     let work_dir = match raw_session_work_dir() {
         Ok(path) => path,
         Err(err) => {
-            eprintln!("failed to create raw session directory: {err}");
+            // The relay normally turns a pre-spawn runtime error into a login
+            // fail-open. Preserve that contract when the unique session
+            // directory itself cannot be created (for example an unwritable
+            // TMPDIR), instead of returning before the fallback is considered.
+            let all_tty = {
+                use std::io::IsTerminal;
+                std::io::stdin().is_terminal()
+                    && std::io::stdout().is_terminal()
+                    && std::io::stderr().is_terminal()
+            };
+            let isolated = launch_options.isolated
+                || std::env::var("COSH_SHELL_ISOLATED").as_deref() == Ok("1");
+            let mut config = ShellHostConfig::new("raw-session-unavailable", PathBuf::new());
+            if let Some(path) = &trusted_bash {
+                config.bash_path = path.clone();
+            }
+            config.login_shell = launch_options.login;
+            let effects = config.login_effect_guard();
+            let fail_open =
+                FreshLoginFailOpen::new(launch_options.login, all_tty, isolated, effects)
+                    .with_bash_path(&config.bash_path);
+            let err = crate::evidence::redact_sensitive_text(&err.to_string()).0;
+            let diagnostic = format!("cosh: runtime unavailable ({err}); falling back to bash");
+            if let Some(status) = fail_open.try_exec(FailOpenFailure::RelayError, &diagnostic) {
+                return status;
+            }
+            eprintln!("raw shell failed: {err}");
             return 1;
         }
     };
