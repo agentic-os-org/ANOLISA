@@ -188,6 +188,39 @@ def test_trial_rows_keep_order_and_summary_cells(
     )
 
 
+@pytest.mark.parametrize(
+    ("numbers", "labels"),
+    [
+        ((2, 3), ("#2", "#3")),  # Trial 1 is pending a retry.
+        ((3, 1), ("#3", "#1")),
+        ((0, 1), ("#1", "#2")),
+        ((True, 3), ("#1", "#2")),
+        ((2, 2), ("#1", "#2")),
+        ((None, 3), ("#1", "#2")),
+    ],
+)
+def test_trial_labels_preserve_scores_and_first_row_summary(
+    entrypoint: ModuleType, numbers: tuple[int | None, int], labels: tuple[str, str]
+) -> None:
+    task = {
+        "task_id": "T002",
+        "avg_score": 0.60,
+        "trials": [
+            {"trial": numbers[0], "task_score": 0.92},
+            {"trial": numbers[1], "task_score": 0.28},
+        ],
+    }
+    builder = getattr(entrypoint, "build_summary_table", None) or entrypoint.build_table
+    header, *rows = builder([task])
+    columns = [
+        header.index(name) for name in ("Task ID", "Trial", "Task Score", "Avg Score")
+    ]
+    assert [[row[i] for i in columns] for row in rows] == [
+        ["T002", labels[0], "0.92", "0.60"],
+        ["", labels[1], "0.28", ""],
+    ]
+
+
 def test_table_rendering_matches_existing_bytes(entrypoint: ModuleType) -> None:
     rows = [["task", "score"], ["T001", "0.25"], ["T002", "N/A"]]
     expected = (
