@@ -388,6 +388,15 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 )
                 ok = False
 
+        for map_field in ("env", "headers"):
+            if map_field in cfg and not isinstance(cfg[map_field], dict):
+                print(
+                    f"ERROR: [{name}] {map_field} must be a JSON object "
+                    f"(got {type(cfg[map_field]).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+
         if check_args and has == ["command"] and "args" in cfg:
             args = cfg["args"]
             if not isinstance(args, list) or not all(
