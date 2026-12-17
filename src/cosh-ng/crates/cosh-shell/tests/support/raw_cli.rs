@@ -1175,26 +1175,50 @@ fn join_reader(reader: JoinHandle<Vec<u8>>, label: &str) -> Vec<u8> {
 }
 
 fn terminate_raw_cli_processes(pid: u32, signal: i32) {
+    // The managed shell can outlive the relay in its own session. Capture the
+    // descendant tree before signalling the parent group, then terminate every
+    // descendant without relying on the session directory's old PID suffix.
+    let descendants = descendant_pids(pid);
+    for child in &descendants {
+        terminate_pid(*child, signal);
+        terminate_pid(-*child, signal);
+    }
+    terminate_pid(pid as i32, signal);
     terminate_process_group(pid, signal);
-    terminate_raw_session_processes(pid, signal);
 }
 
-fn terminate_raw_session_processes(pid: u32, signal: i32) {
-    let marker = format!("cosh-shell-raw-session-{pid}/cosh-marker");
-    let Ok(output) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
-        return;
+fn descendant_pids(root: u32) -> Vec<i32> {
+    let Ok(output) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() else {
+        return Vec::new();
     };
     let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines().filter(|line| line.contains(&marker)) {
-        let Some(raw_pid) = line.split_whitespace().next() else {
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(parent)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let Ok(child_pid) = raw_pid.parse::<i32>() else {
+        let (Ok(pid), Ok(parent)) = (pid.parse::<i32>(), parent.parse::<i32>()) else {
             continue;
         };
-        terminate_pid(child_pid, signal);
-        terminate_pid(-child_pid, signal);
+        children.entry(parent).or_default().push(pid);
     }
+
+    let mut pending = vec![root as i32];
+    let mut seen = std::collections::HashSet::new();
+    let mut descendants = Vec::new();
+    while let Some(parent) = pending.pop() {
+        let Some(children) = children.get(&parent) else {
+            continue;
+        };
+        for child in children {
+            if seen.insert(*child) {
+                descendants.push(*child);
+                pending.push(*child);
+            }
+        }
+    }
+    descendants
 }
 
 fn terminate_process_group(pid: u32, signal: i32) {
@@ -1435,4 +1459,79 @@ pub(crate) fn assert_marker_input_readiness_paths_are_exclusive() {
     let survivor = probes.pop().unwrap();
     drop(probes);
     assert_eq!(fs::read_to_string(&survivor.request_path).unwrap(), "4");
+}
+
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+    use wait_timeout::ChildExt;
+
+    fn wait_for_pid_file(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(value) = fs::read_to_string(path) {
+                if let Ok(pid) = value.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn pid_is_alive(pid: i32) -> bool {
+        let result = unsafe { libc::kill(pid, 0) };
+        result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+
+    fn stop_child(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn timeout_cleanup_terminates_only_the_intended_descendant_session() {
+        let root = tempfile::Builder::new()
+            .prefix("cosh-raw-timeout-cleanup-")
+            .tempdir()
+            .unwrap();
+        let pid_file = root.path().join("child.pid");
+        let mut parent = Command::new("sh")
+            .args(["-c", "setsid sleep 30 & echo $! > \"$1\"; wait", "sh"])
+            .arg(&pid_file)
+            .spawn()
+            .unwrap();
+        let child_pid = wait_for_pid_file(&pid_file);
+        assert!(
+            descendant_pids(parent.id()).contains(&child_pid),
+            "cleanup did not discover the detached session descendant"
+        );
+        let mut control = Command::new("sleep").arg("30").spawn().unwrap();
+
+        terminate_raw_cli_processes(parent.id(), libc::SIGTERM);
+        terminate_raw_cli_processes(parent.id(), libc::SIGKILL);
+        assert!(
+            parent
+                .wait_timeout(Duration::from_secs(5))
+                .unwrap()
+                .is_some(),
+            "parent process survived timeout cleanup"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_is_alive(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !pid_is_alive(child_pid),
+            "descendant session {child_pid} survived"
+        );
+        assert!(
+            control.try_wait().unwrap().is_none(),
+            "unrelated control process was terminated"
+        );
+        stop_child(&mut control);
+    }
 }

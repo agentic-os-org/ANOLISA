@@ -90,6 +90,24 @@ pub(crate) fn run_raw(
         shell_kind
     };
     let adapter = build_adapter(kind);
+
+    // Missing/unsupported shell selections are user-facing usage errors, not a
+    // fresh-login lockout; report them before directory allocation or any
+    // fail-open consideration so an explicit bad `--shell` is never masked by a
+    // bash fallback.
+    match &shell_kind {
+        RawShellKind::MissingShellValue => {
+            eprintln!("missing value for --shell; supported shells: bash, zsh");
+            return 2;
+        }
+        RawShellKind::Unsupported(shell) => {
+            let shell = crate::evidence::redact_sensitive_text(shell).0;
+            eprintln!("unsupported raw shell: {shell}; supported shells: bash, zsh");
+            return 2;
+        }
+        RawShellKind::Bash | RawShellKind::Zsh => {}
+    }
+
     let work_dir = match raw_session_work_dir() {
         Ok(path) => path,
         Err(err) => {
@@ -162,22 +180,6 @@ pub(crate) fn run_raw(
             && std::io::stderr().is_terminal()
     };
     config.initial_output_newline = compact_startup && all_tty;
-
-    // Missing/unsupported shell selections are user-facing usage errors, not a
-    // fresh-login lockout; report them before any fail-open consideration so an
-    // explicit bad `--shell` is never masked by a bash fallback.
-    match &shell_kind {
-        RawShellKind::MissingShellValue => {
-            eprintln!("missing value for --shell; supported shells: bash, zsh");
-            return 2;
-        }
-        RawShellKind::Unsupported(shell) => {
-            let shell = crate::evidence::redact_sensitive_text(shell).0;
-            eprintln!("unsupported raw shell: {shell}; supported shells: bash, zsh");
-            return 2;
-        }
-        RawShellKind::Bash | RawShellKind::Zsh => {}
-    }
 
     let effects = config.login_effect_guard();
     let fail_open = FreshLoginFailOpen::new(login, all_tty, isolated, effects.clone())
