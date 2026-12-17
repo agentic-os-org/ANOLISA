@@ -450,12 +450,12 @@ export async function handleConfig(
     // neither is set, and reports the chosen ws via `usedWorkspace`.
 
     if (key === "maxSnapshotsNum") {
-      if (value === undefined) {
+      if (value === undefined || value.trim() === "") {
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (value.trim() === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -481,7 +481,7 @@ export async function handleConfig(
     }
 
     if (key === "maxSnapshotsDuration") {
-      if (value === undefined) {
+      if (value === undefined || String(value).trim() === "") {
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
