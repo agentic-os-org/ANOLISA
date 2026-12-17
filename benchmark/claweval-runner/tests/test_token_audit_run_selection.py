@@ -87,6 +87,54 @@ def test_unselected_empty_root_still_reports_zero(tmp_path: Path) -> None:
     assert "total_pairs: 0" in result.stdout
 
 
+@pytest.mark.parametrize("name", ["trial.jsonl", "sessions/trial.session.jsonl"])
+def test_csv_preserves_selected_inputs(tmp_path: Path, name: str) -> None:
+    write_pair(tmp_path, "daily")
+    source = tmp_path / "daily" / name
+    original = source.read_bytes()
+    result = invoke(tmp_path, "--run", "daily", "--csv", str(source))
+    assert source.read_bytes() == original
+    assert result.returncode != 0
+    assert "--csv" in result.stderr and source.name in result.stderr
+    assert "CSV written" not in result.stdout
+
+
+@pytest.mark.parametrize("link_type", ["hard", "symbolic"])
+def test_csv_preserves_linked_input_from_earlier_run(
+    tmp_path: Path, link_type: str
+) -> None:
+    write_pair(tmp_path, "first")
+    write_pair(tmp_path, "second")
+    source = tmp_path / "first/sessions/trial.session.jsonl"
+    (tmp_path / "first/trial.jsonl").unlink()
+    original = source.read_bytes()
+    output = tmp_path / "audit.csv"
+    try:
+        if link_type == "hard":
+            output.hardlink_to(source)
+        else:
+            output.symlink_to(source)
+    except OSError as error:
+        pytest.skip(f"link fixture unavailable: {error}")
+    result = invoke(tmp_path, "--csv", str(output))
+    assert source.read_bytes() == output.read_bytes() == original
+    assert result.returncode != 0
+    assert "--csv" in result.stderr and source.name in result.stderr
+
+
+def test_csv_replaces_unrelated_existing_output(tmp_path: Path) -> None:
+    write_pair(tmp_path, "daily")
+    output = tmp_path / "audit.csv"
+    output.write_bytes(b"old report" * 100)
+    result = invoke(tmp_path, "--csv", str(output))
+    assert result.returncode == 0, result.stderr
+    lines = output.read_bytes().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith(b"run,trial,status,")
+    assert lines[1].startswith(b"daily,trial,ok,")
+    assert b"old report" not in lines[1]
+
+
 def test_missing_trace_remains_a_discrepancy(tmp_path: Path) -> None:
     write_pair(tmp_path, "run")
     (tmp_path / "run/trial.jsonl").unlink()

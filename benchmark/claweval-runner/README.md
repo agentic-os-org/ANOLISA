@@ -396,6 +396,10 @@ in the summary and CSV. Integer strings and explicit zeros are accepted.
 Omitted session totals and cache counters default to zero; a trace-end record
 and its aggregate counters remain optional.
 
+For `scripts/compare_session_trace_tokens.py --csv`, choose a separate output
+file. If the destination is a selected session or trace, even through a hard
+link or symlink, the command exits with an error and preserves the input.
+
 Fixed-port per-trial sandboxes attempt stop and force removal when startup
 readiness fails or is interrupted, before any handle reaches the caller.
 Shutdown also attempts removal after a failed stop. Cleanup warnings expose
