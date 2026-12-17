@@ -93,9 +93,11 @@ static SECRET_REGEXES: std::sync::LazyLock<Vec<(Regex, &str)>> = std::sync::Lazy
         .collect()
 });
 
-/// Precompiled regex for `<private>` tags (handles unclosed tags too).
+/// Precompiled regex for `<private>` tags (case-insensitive; unclosed tags
+/// intentionally redact fail-closed through end-of-text, matching the original
+/// lowercase `<private>` behaviour).
 static PRIVATE_TAG_REGEX: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?s)<private>(?:(.*?)</private>|.*$)").expect("private tag regex should be valid")
+    Regex::new(r"(?is)<private>(?:(.*?)</private>|.*$)").expect("private tag regex should be valid")
 });
 
 /// Precompiled regex set for fast `contains_secrets` checks.
@@ -128,25 +130,27 @@ pub fn redact_secrets(text: &str) -> String {
 
 /// Returns true if the text contains any detected secrets.
 pub fn contains_secrets(text: &str) -> bool {
-    SECRET_SET.is_match(text) || text.contains("<private>")
+    SECRET_SET.is_match(text) || PRIVATE_TAG_REGEX.is_match(text)
 }
 
 /// (label, regex_pattern) pairs ordered from most-specific to broadest.
 static SECRET_PATTERNS: &[(&str, &str)] = &[
-    // Anthropic API key: sk-ant-...
-    ("anthropic-key", r"sk-ant-[a-zA-Z0-9]{20,}"),
-    // OpenAI API key: sk-...
-    ("openai-key", r"sk-[a-zA-Z0-9]{20,}"),
+    // Anthropic API key: sk-ant-... (\b avoids mid-word matches like task-/risk- and
+    // keys glued to a preceding word char like backup_sk-ant-...; supports -/_ in modern keys)
+    ("anthropic-key", r"\bsk-ant-[a-zA-Z0-9_-]{19,}[a-zA-Z0-9]"),
+    // OpenAI API key: sk-... (\b avoids mid-word matches and backup_sk-proj-...; supports -/_)
+    ("openai-key", r"\bsk-[a-zA-Z0-9_-]{19,}[a-zA-Z0-9]"),
     // GitHub personal access token: ghp_...
     ("github-token", r"ghp_[a-zA-Z0-9]{36}"),
     // GitHub fine-grained token: github_pat_...
     ("github-pat", r"github_pat_[a-zA-Z0-9_]{22,}"),
     // AWS access key: AKIA...
     ("aws-key", r"AKIA[0-9A-Z]{16}"),
-    // Private key block
+    // Private key block (PEM or PGP armor block, including indented/quoted/inline shapes,
+    // or truncated PEM header/body lines without swallowing intervening prose)
     (
         "private-key",
-        r"-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----",
+        r"(?m)-----BEGIN (?:(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----(?:[ \t]*(?:\r?\n[ \t>]*(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*|[A-Za-z0-9+/]{4,}={0,2}[ \t]*\r?$|=[A-Za-z0-9+/]{4}[ \t]*\r?$|[ \t]*\r?$))*\r?\n[ \t>]*-----END (?:(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----|(?:[ \t]*(?:\r?\n[ \t>]*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*)*(?:(?:\r?\n[ \t>]*\r?$)?(?:\r?\n[ \t>]*(?:[A-Za-z0-9+/]{8,}={0,2}|=[A-Za-z0-9+/]{4})[ \t]*\r?$)+)?)?)",
     ),
     // Bearer token in headers
     ("bearer-token", r"(?i)bearer\s+[a-zA-Z0-9\-._~+/]+=*"),
@@ -286,11 +290,103 @@ mod tests {
     }
 
     #[test]
+    fn redacts_modern_anthropic_and_openai_keys() {
+        let anthropic = "key=sk-ant-api03-AbCdEf_123456-GhIjKl_789012-MnOpQr";
+        let res_a = redact_secrets(anthropic);
+        assert_eq!(res_a, "key=[REDACTED:anthropic-key]");
+        assert!(contains_secrets(anthropic));
+
+        let openai_proj = "key=sk-proj-AbCdEf_123456-GhIjKl_789012-MnOpQr";
+        let res_o = redact_secrets(openai_proj);
+        assert_eq!(res_o, "key=[REDACTED:openai-key]");
+        assert!(contains_secrets(openai_proj));
+
+        let quoted = "\"sk-svcacct-AbCdEf_123456-GhIjKl_789012-MnOpQr\"";
+        assert_eq!(redact_secrets(quoted), "\"[REDACTED:openai-key]\"");
+    }
+
+    #[test]
+    fn hyphenated_prose_is_not_redacted_as_api_key() {
+        let samples = [
+            "We prefer task-oriented-architecture for new services.",
+            "The desk-based-support-engineer rotated the key yesterday.",
+            "See https://example.com/risk-management-policies-docs for details.",
+        ];
+        for sample in samples {
+            assert_eq!(redact_secrets(sample), sample);
+            assert!(!contains_secrets(sample));
+        }
+    }
+
+    #[test]
     fn redacts_private_key_block() {
-        let text = "-----BEGIN RSA PRIVATE KEY-----\nMIIBogIBA...";
-        let result = redact_secrets(text);
-        assert!(!result.contains("PRIVATE KEY"));
-        assert!(result.contains("[REDACTED:private-key]"));
+        let truncated =
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIBogIBA   \nTODO-fix-this-later\nKeep this note";
+        let result = redact_secrets(truncated);
+        assert_eq!(
+            result,
+            "[REDACTED:private-key]\nTODO-fix-this-later\nKeep this note"
+        );
+
+        let full = "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAA=\n-----END OPENSSH PRIVATE KEY-----\nafter";
+        let full_result = redact_secrets(full);
+        assert_eq!(full_result, "before\n[REDACTED:private-key]\nafter");
+        assert!(contains_secrets(full));
+
+        let encrypted = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFLTBXBgkqhkiG9w0BBQ0w\n-----END ENCRYPTED PRIVATE KEY-----";
+        assert_eq!(redact_secrets(encrypted), "[REDACTED:private-key]");
+
+        let encrypted_truncated = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\nMIIBogIBAAJBALe7\nmore prose here";
+        assert_eq!(
+            redact_secrets(encrypted_truncated),
+            "[REDACTED:private-key]\nmore prose here"
+        );
+
+        let pgp = "before\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYBGP1234567890abcdef\n=abcd\n-----END PGP PRIVATE KEY BLOCK-----\nafter";
+        assert_eq!(redact_secrets(pgp), "before\n[REDACTED:private-key]\nafter");
+        assert!(contains_secrets(pgp));
+    }
+
+    #[test]
+    fn truncated_pem_does_not_swallow_intervening_prose_before_later_end_marker() {
+        let note = "-----BEGIN PRIVATE KEY-----\n## Meeting notes\n- item one\n- item two\nlots of legitimate prose lines that must survive\nReminder: PEM blocks end with -----END PRIVATE KEY-----";
+        let result = redact_secrets(note);
+        assert_eq!(
+            result,
+            "[REDACTED:private-key]\n## Meeting notes\n- item one\n- item two\nlots of legitimate prose lines that must survive\nReminder: PEM blocks end with -----END PRIVATE KEY-----"
+        );
+    }
+
+    #[test]
+    fn redacts_indented_quoted_inline_json_and_log_prefixed_pem_blocks() {
+        let inline = "prefix -----BEGIN RSA PRIVATE KEY-----\nMIIBogIBAAJBALe7\n-----END RSA PRIVATE KEY----- suffix";
+        assert_eq!(
+            redact_secrets(inline),
+            "prefix [REDACTED:private-key] suffix"
+        );
+        assert!(contains_secrets(inline));
+
+        let indented = "    -----BEGIN RSA PRIVATE KEY-----\n    MIIBogIBAAJBALe7\n    -----END RSA PRIVATE KEY-----";
+        assert_eq!(redact_secrets(indented), "    [REDACTED:private-key]");
+        assert!(contains_secrets(indented));
+
+        let quoted = "> -----BEGIN EC PRIVATE KEY-----\n> MHcCAQEEIFooBarBazQux\n> -----END EC PRIVATE KEY-----";
+        assert_eq!(redact_secrets(quoted), "> [REDACTED:private-key]");
+        assert!(contains_secrets(quoted));
+
+        let json = "{\"key\": \"-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG\n-----END PRIVATE KEY-----\"}";
+        assert_eq!(
+            redact_secrets(json),
+            "{\"key\": \"[REDACTED:private-key]\"}"
+        );
+        assert!(contains_secrets(json));
+
+        let log_prefixed = "2026-12-21 ERROR -----BEGIN OPENSSH PRIVATE KEY-----";
+        assert_eq!(
+            redact_secrets(log_prefixed),
+            "2026-12-21 ERROR [REDACTED:private-key]"
+        );
+        assert!(contains_secrets(log_prefixed));
     }
 
     #[test]
@@ -317,6 +413,14 @@ mod tests {
         assert!(result.contains("[PRIVATE CONTENT]"));
         assert!(result.contains("Public info"));
         assert!(result.contains("more public"));
+
+        let upper = "Public <PRIVATE>top secret</PRIVATE> end";
+        let upper_result = redact_secrets(upper);
+        assert_eq!(upper_result, "Public [PRIVATE CONTENT] end");
+        assert!(contains_secrets(upper));
+
+        let unclosed_mixed = "Before <Private>unclosed secret tail";
+        assert_eq!(redact_secrets(unclosed_mixed), "Before [PRIVATE CONTENT]");
     }
 
     #[test]
@@ -325,6 +429,7 @@ mod tests {
             "key: sk-ant-abc123def456ghi789jkl012mno345"
         ));
         assert!(contains_secrets("<private>hidden</private>"));
+        assert!(contains_secrets("<PRIVATE>hidden</PRIVATE>"));
         assert!(!contains_secrets("The user prefers Rust over C++."));
     }
 
