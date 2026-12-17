@@ -615,6 +615,12 @@ agent-sec-cli events --summary
 
 ## 开发
 
+`make build-cli-v2` 使用 Cargo 的 `daemon-release` 配置构建 daemon 及其依赖，
+启用 `opt-level = "z"`、Fat LTO 和单代码生成单元，优先降低常驻内存，可能增加授权延迟。
+CLI 和辅助程序沿用标准 release 配置。安装时使用 `target/v2/bin` 下的产物。
+通用 raw 包保留 glibc 2.28 兼容性。ALinux 4 x86_64 原生 RPM 构建先探测链接器和
+加载器，兼容时启用 RELR。构建环境需要 `readelf` 来校验最终 ELF。
+
 ```bash
 # 构建全部组件（沙箱、V2 Rust CLI/daemon、所有 adapter、skills、组件清单）
 make build-all

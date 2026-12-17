@@ -38,6 +38,8 @@ RPM_INSTALL_COMMON_TARGETS := install-cosh-hook install-codex-plugin install-qod
 # install-cli-v2, mirroring the build/install split used for linux-sandbox.
 V2_BIN_BUILD_DIR ?= $(BUILD_DIR)/v2/bin
 V2_CARGO_TARGET_DIR ?= $(abspath v2/target)
+V2_CARGO_ENV = $(CARGO_BUILD_ENV) ASC_GATEWAY_DATADIR="$(BUILD_GATEWAY_DATADIR)" CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))"
+V2_DAEMON_BIN = $(abspath $(V2_CARGO_TARGET_DIR))/$(if $(RAW_RUST_TARGET),$(RAW_RUST_TARGET)/)daemon-release/agent-sec-daemon
 
 define require_single_cli_wheel
 set -- "$(1)"/$(CLI_WHEEL_PATTERN); \
@@ -65,10 +67,12 @@ build-cli: ## Build agent-sec-cli wheel with maturin (Rust + Python)
 
 .PHONY: build-cli-v2
 build-cli-v2: ## Build V2 Rust CLI and daemon binaries
-	cd v2 && $(CARGO_BUILD_ENV) ASC_GATEWAY_DATADIR="$(BUILD_GATEWAY_DATADIR)" CARGO_TARGET_DIR="$(abspath $(V2_CARGO_TARGET_DIR))" $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace
+	cd v2 && $(V2_CARGO_ENV) $(RAW_RUST_BUILDER) build --release --locked $(CARGO_OFFLINE_FLAGS) --workspace --exclude asc-daemon
+	cd v2 && $(V2_CARGO_ENV) bash ../packaging/build-daemon.sh "$(V2_DAEMON_BIN)" "$(if $(RAW_RUST_TARGET),,$(V2_RPM_TARGET))" \
+		$(RAW_RUST_BUILDER) rustc --profile daemon-release --locked $(CARGO_OFFLINE_FLAGS) -p asc-daemon --bin agent-sec-daemon
 	install -d -m 0755 $(V2_BIN_BUILD_DIR)
 	cp -p "$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-cli" \
-		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon" \
+		"$(V2_DAEMON_BIN)" \
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/agent-sec-daemon-health" \
 		"$(abspath $(V2_CARGO_TARGET_DIR))/$(RAW_RUST_RELEASE_SUBDIR)/asc-sandbox-docker-guard" \
 		$(V2_BIN_BUILD_DIR)/
