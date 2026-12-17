@@ -28,6 +28,12 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/tokenless/
+            /.github/actions/setup-sccache/
+            /.gitignore
+          sparse-checkout-cone-mode: false
 
       # The workspace MSRV, which RTK also requires.
       - uses: dtolnay/rust-toolchain@stable
@@ -132,6 +138,18 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/tokenless/
+            /.github/actions/setup-sccache/
+            /src/os-skills/
+            /docs/user-guide/en/tokenless/
+            /docs/user-guide/zh/tokenless/
+            /distribution/anolisa/manifests/components/
+            /specs/
+            /LICENSE
+            /.gitignore
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -228,6 +246,16 @@ jobs:
       CARGO_PROFILE_PYTHON_RELEASE_CODEGEN_UNITS: '16'
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            /src/tokenless/
+            /.github/actions/setup-sccache/
+            /.github/workflows/
+            /benchmark/swe-runner/
+            /docs/developer-guide/en/sdk/tokenless/
+            /docs/developer-guide/zh/sdk/tokenless/
+            /.gitignore
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
