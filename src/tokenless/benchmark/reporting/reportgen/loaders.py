@@ -70,6 +70,15 @@ def aggregate_row(layer, side, category, values, mode="unknown", tokenizer="unkn
     return row
 
 
+def bind_aggregate_source(rows, doc):
+    """同一份源报告的所有类别和两侧结果共用一个数据集标识。"""
+    if rows:
+        dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
+        for row in rows:
+            row.dataset = dataset
+    return rows
+
+
 def legacy_l1(doc):
     rows = []
     source = doc.get("legacy_estimates") or doc
@@ -81,10 +90,9 @@ def legacy_l1(doc):
         if value is not None and value > 100:
             raise ReportError("L1 源汇总节省率不能大于 100%")
         row.source_aggregate["rate"] = value / 100 if value is not None else None
-        row.dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
         row.notes.append("历史 bytes/4 辅助估算，不作为主计数或账单")
         rows.append(row)
-    return rows
+    return bind_aggregate_source(rows, doc)
 
 
 def legacy_l2(doc):
@@ -107,9 +115,8 @@ def legacy_l2(doc):
                     mode if side == "tokenless" else "router",
                     "o200k_base",
                 )
-                row.dataset = "source-document-" + digest(json.dumps(doc, sort_keys=True))
                 rows.append(row)
-    return rows
+    return bind_aggregate_source(rows, doc)
 
 
 def resolve_text(doc, raw, field):
