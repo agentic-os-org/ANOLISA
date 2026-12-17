@@ -980,7 +980,10 @@ def command_output(cmd):
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return ""
-    return (result.stdout or result.stderr or "").strip()
+    # Version probes can print diagnostics or partial output before failing.
+    if result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
 
 
 def node_major():

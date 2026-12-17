@@ -62,6 +62,32 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         path.chmod(0o755)
         return path
 
+    def test_node_requirement_uses_only_successful_stdout(self) -> None:
+        args = types.SimpleNamespace(
+            no_install_node=True, force_install_openclaw=False,
+            skip_gateway=True, skip_install_openclaw=False, npm_registry=None,
+        )
+        for name in ("npm", "openclaw"):
+            self._write_exe(self.empty_path, name, "#!/bin/sh\necho fixture\n")
+        for probe, accepted in (
+            ("echo 22; exit 1", False),
+            ("echo 22 >&2", False),
+            ("echo 21", False),
+            ("echo warning >&2; echo 22", True),
+        ):
+            self._write_exe(self.empty_path, "node", "#!/bin/sh\n" + probe + "\n")
+            for check in (self.installer.dependency_precheck, self.installer.ensure_node_and_npm):
+                with (
+                    self.subTest(probe=probe, check=check.__name__),
+                    mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    if accepted:
+                        check(args)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "Dependency precheck failed|Node.js v22"):
+                            check(args)
+
     def test_real_fallback_binary_executes_when_omitted_from_path(self) -> None:
         # /bin/sh is always in find_command()'s fallback dirs, even when PATH
         # contains only an empty directory.
