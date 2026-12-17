@@ -1452,6 +1452,20 @@ fi
 
 TARGET="$1"
 
+case "$TARGET" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    copilot-shell|agent-sec-core|agent-sec-core-v1|agent-sec-core-v2|os-skills|agentsight|tokenless|agent-memory|skillfs|ktuner|anolisa|cosh-ng|aw|gvisor-runsc|containerd-shim-runsc-v1|atelet|ateom-gvisor|sandbox-all|sandbox-repo|all)
+        ;;
+    *)
+        err "Unknown package: $TARGET"
+        usage
+        exit 1
+        ;;
+esac
+
 # Pre-flight: check rpmbuild is available
 if ! command -v "$RPMBUILD" &>/dev/null; then
     err "rpmbuild not found. Install with: yum install rpm-build (or brew install rpm on macOS)"
