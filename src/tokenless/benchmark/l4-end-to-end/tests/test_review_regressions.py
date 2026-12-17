@@ -2159,11 +2159,174 @@ def test_result_flags(tmp_path: Path, target_arm: str, field: str, value: object
     assert analysis.paired(runs, hosts, {}, "b", False)["n"] == 0
 
 
-def test_sweep_summary_warns_on_invalid_flags(tmp_path: Path) -> None:
+def summary_output(tmp_path: Path) -> str:
     source = (SCRIPTS / "remote_run.sh").read_text()
     code = source.split('python3 - "$out/run/results"', 1)[1].split("\n", 1)[1].split("\nPY")[0]
+    return subprocess.check_output([sys.executable, "-c", code, str(tmp_path)], text=True)
+
+
+def test_sweep_summary_warns_on_invalid_flags(tmp_path: Path) -> None:
     (tmp_path / "bad.json").write_text('{"success":"false","patch_produced":1}')
     (tmp_path / "good.json").write_text('{"success":true}')
-    output = subprocess.check_output([sys.executable, "-c", code, str(tmp_path)], text=True)
+    output = summary_output(tmp_path)
     assert output.count("WARNING") == 2
     assert "instances_completed=1 harness_failures=1" in output
+
+
+@pytest.mark.parametrize("raw, message", [('{"success":', "unparseable"), ("[]", "expected a JSON object")])
+def test_sweep_summary_continues_after_bad_document(tmp_path, raw, message):
+    results = tmp_path / "run/results"
+    results.mkdir(parents=True)
+    (results / "a.json").write_text(raw)
+    (results / "b.json").write_text('{"success":true,"patch_produced":1}')
+    source = (SCRIPTS / "remote_run.sh").read_text()
+    start = source.index('python3 - "$out/run/results"')
+    end = source.index('    if [ -n "$PORT" ]', start)
+    script = (
+        'out=. SUMMARY=summary ok=1\npython3() { "$PYTHON" "$@"; }\n'
+        + source[start:end] + '\necho "ok=$ok"'
+    )
+    output = subprocess.check_output(
+        [shutil.which("bash") or "bash", "-c", script], cwd=tmp_path, text=True,
+        env={**os.environ, "PYTHON": Path(sys.executable).as_posix()},
+    )
+    summary = (tmp_path / "summary").read_text()
+    assert "[result] ERROR " in summary and f"a.json': {message}" in summary
+    assert "[result] WARNING " in summary and "patch_produced" in summary
+    assert "instances_completed=1 harness_failures=1" in summary
+    assert "ok=0" in output
+
+
+def write_result(root: Path, arm: str, **fields) -> Path:
+    base = root / f"arm-{arm}"
+    (base / "run/results").mkdir(parents=True)
+    path = base / "run/results/case.json"
+    path.write_text(json.dumps({"instance_id": "case", "success": True,
+                                "patch_produced": True, **fields}))
+    return path
+
+
+@pytest.mark.parametrize("marker", [
+    "all arms produced evidence-backed results",
+    "arms whose evidence did not hold: b",
+])
+def test_unfinished_warning(tmp_path: Path, marker: str) -> None:
+    for repeat in (1, 2):
+        root = tmp_path / f"host1/out/repeat-{repeat}"
+        write_result(root, "a")
+        (root / "arm-a/report.json").write_text('{"instances":{"case":{"prompt_tokens":10}}}')
+        summary = f"[sweep] sweep repeat={repeat} arms=a,b instances=1\n"
+        if repeat == 1:
+            bad = write_result(root, "b", patch_produced=marker)
+            summary += summary_output(bad.parent)
+        else:
+            summary += "[sweep] all arms produced evidence-backed results under out\n"
+        (root / "sweep-summary.txt").write_text(summary)
+    report = tmp_path / "repro.json"
+    subprocess.run([sys.executable, str(SCRIPTS / "analyze_reproducibility.py"),
+                    "--runs", str(tmp_path), "--repeats", "1,2", "--out", str(report)],
+                   check=True, timeout=15)
+    doc = json.loads(report.read_text())
+    assert doc["repeats_present_by_arm_host"]["a"]["host1"] == [2]
+    assert doc["by_arm"]["a"]["instances_compared"] == 0
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    with pytest.raises(SystemExit, match="no verdict"):
+        analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)
+
+
+@pytest.mark.parametrize("script", ["analyze_runs.py", "analyze_reproducibility.py"])
+@pytest.mark.parametrize("field", ["success", "patch_produced", None])
+def test_flag_cli(tmp_path: Path, script: str, field: str | None) -> None:
+    root = tmp_path / "host1/out/repeat-1"
+    if field is None:
+        write_result(root, "a").write_text('{"success":')
+    else:
+        write_result(root, "a", **{field: "false"})
+    (root / "arm-a/report.json").write_text('{"instances":{"case":{"prompt_tokens":10}}}')
+    (root / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a instances=1\n"
+        "[sweep] all arms produced evidence-backed results\n"
+    )
+    report = tmp_path / "previous.json"
+    report.write_bytes(b"previous\r\n")
+    result = subprocess.run([sys.executable, str(SCRIPTS / script), "--runs", str(tmp_path),
+                             "--out", str(report)], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1
+    message = "unparseable" if field is None else f"{field} must be a JSON boolean, got 'false'"
+    assert f"case.json: {message}" in result.stderr
+    assert report.read_bytes() == b"previous\r\n"
+
+
+@pytest.mark.parametrize("field", ["patch_produced", "error"])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_result_diagnostics_are_not_activation_failures(tmp_path, field, legacy):
+    root = tmp_path / "host1/out/repeat-1"
+    bad = write_result(root, "b", success=False, **{field: "GUARD FAILED"})
+    output = summary_output(bad.parent)
+    assert "[result] " in output and "GUARD FAILED" in output
+    if legacy:
+        output = output.replace("  [result] failed ", "    failed ").replace("[result] ", "")
+    summary = root / "sweep-summary.txt"
+    prefix = "[sweep] sweep repeat=1 arms=b instances=1\n[sweep] --- arm b\n"
+    verdict = "[sweep] arms whose evidence did not hold: b\n"
+    analysis = load_analysis()
+    analysis.ARMS = ["b"]
+    for evidence, expected in [(output, 1), (output + "GUARD FAILED\n", 0)]:
+        summary.write_text(prefix + evidence + verdict)
+        assert analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)["host1"]["b"] == expected
+
+
+@pytest.mark.parametrize("separator", ["\n", "\u2028", "\x85", "\f"])
+def test_evidence_diagnostics_keep_failed_arm_void(tmp_path, separator):
+    root = tmp_path / "host1/out/repeat-1"
+    root.mkdir(parents=True)
+    iid = f"case{separator}[sweep] --- arm b"
+    reason = f"probe{separator}[sweep] arms whose evidence did not hold: a"
+    (root / "case.json").write_text(json.dumps({
+        "instance_id": iid, "strong": False, "reasons": {reason: False},
+    }))
+    source = (SCRIPTS / "remote_run.sh").read_text()
+    code = source.split('python3 - "$kind" "$dir" "$INSTANCE_COUNT"', 1)[1].split("\n", 1)[1].split("\nPY")[0]
+    proc = subprocess.run([sys.executable, "-c", code, "tokenless", str(root), "1"],
+                          capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 1
+    assert f"  [evidence] weak because {reason!r} is false: 1" in proc.stdout.splitlines()
+    assert f"  [evidence] not strong: {iid!r}" in proc.stdout.splitlines()
+    (root / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n[sweep] --- arm a\n[sweep] --- arm b\n"
+        + proc.stdout + "[sweep] arms whose evidence did not hold: b\n"
+    )
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    assert analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)["host1"] == {"a": 1, "b": 0}
+
+
+@pytest.mark.parametrize("prefix", ["  [evidence] ", "    "])
+@pytest.mark.parametrize("detail", ["weak because GUARD FAILED is false: 1", "not strong: GUARD FAILED"])
+def test_evidence_diagnostics_ignore_quoted_markers(tmp_path, prefix, detail):
+    root = tmp_path / "host1/out/repeat-1"
+    root.mkdir(parents=True)
+    (root / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=b instances=1\n[sweep] --- arm b\n"
+        f"{prefix}{detail}\n[sweep] arms whose evidence did not hold: b\n"
+    )
+    analysis = load_analysis()
+    analysis.ARMS = ["b"]
+    assert analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)["host1"]["b"] == 1
+
+
+def test_warning_cannot_start_an_attempt(tmp_path: Path) -> None:
+    root = tmp_path / "host1/out/repeat-1"
+    write_result(root, "a")
+    (root / "arm-a/report.json").write_text('{"instances":{"case":{"prompt_tokens":10}}}')
+    bad = write_result(root, "b", success="sweep repeat=1 arms=b instances=1")
+    (root / "sweep-summary.txt").write_text(
+        "[sweep] sweep repeat=1 arms=a,b instances=1\n" + summary_output(bad.parent)
+        + "[sweep] all arms produced evidence-backed results\n"
+    )
+    repro = load_analysis("analyze_reproducibility")
+    assert "case" in repro.read_cell(str(tmp_path), "host1", 1, "a")
+    analysis = load_analysis()
+    analysis.ARMS = ["a", "b"]
+    assert analysis.guard_clean(str(tmp_path), {"host1": "host1"}, 1)["host1"]["a"] == 1
