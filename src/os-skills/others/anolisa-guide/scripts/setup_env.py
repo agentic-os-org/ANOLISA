@@ -170,7 +170,11 @@ def main():
     if not install_dependencies():
         print("[失败] 安装依赖失败")
         sys.exit(1)
-    
+
+    if not check_venv():
+        print("[失败] 安装后无法导入虚拟环境依赖")
+        sys.exit(1)
+
     # 输出 Python 路径供后续使用
     print(f"[完成] {get_venv_python()}")
     sys.exit(0)
