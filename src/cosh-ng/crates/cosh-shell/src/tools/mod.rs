@@ -74,10 +74,20 @@ fn lexically_normalize(path: &str) -> String {
     }
 }
 
+/// A target is sensitive when either its literal spelling or its lexically
+/// normalized spelling matches. Checking both keeps literal matches that
+/// normalization would drop (for example `.ssh/..`) while still catching
+/// non-canonical spellings such as `//etc/shadow`.
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
     let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
-    let lower = lexically_normalize(&token.to_ascii_lowercase());
-    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let lower = token.to_ascii_lowercase();
+    let normalized = lexically_normalize(&lower);
+    matches_sensitive_spelling(&lower)
+        || (normalized != lower && matches_sensitive_spelling(&normalized))
+}
+
+fn matches_sensitive_spelling(lower: &str) -> bool {
+    let basename = lower.rsplit('/').next().unwrap_or(lower);
     basename == ".env"
         || basename.starts_with(".env.")
         || basename == "id_rsa"
