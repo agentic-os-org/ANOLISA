@@ -429,6 +429,34 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual((summary["success_count"], summary["failed_count"]), (1, 1))
             self.assertEqual({r["filename"]: r["status"] for r in summary["results"]}, {"good": "success", "bad": "failed"})
 
+    def test_conversion_failure_preserves_cache_and_continues(self) -> None:
+        for failure in (ValueError, RecursionError):
+            with self.subTest(error=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cached = root / "bad.md"
+                cached.write_text(CACHED_VALID_MD, encoding="utf-8")
+                pages = [("bad", "/bad"), ("next", "/next")]
+                replies = {
+                    "https://help.aliyun.com" + path: self._response(200, VALID_DOC_HTML, "OK")
+                    for _, path in pages
+                }
+                with mock.patch.object(
+                    self.crawl_docs,
+                    "_convert_guide",
+                    side_effect=[failure("page contents"), "Next page"],
+                ):
+                    code, error = self._run_main(root, pages, replies)
+                self.assertEqual(code, 1)
+                self.assertIn("bad.md", error)
+                self.assertIn(failure.__name__, error)
+                self.assertNotIn("page contents", error)
+                self.assertEqual(cached.read_text(encoding="utf-8"), CACHED_VALID_MD)
+                self.assertIn("Next page", (root / "next.md").read_text(encoding="utf-8"))
+                report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
+                self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
+                self.assertIn(failure.__name__, report["results"][0]["error"])
+
     def test_page_write_failure_preserves_target_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
