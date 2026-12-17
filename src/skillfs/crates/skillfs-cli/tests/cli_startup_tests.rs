@@ -243,6 +243,32 @@ fn security_without_decision_command_fails_startup() {
 }
 
 #[test]
+fn decision_command_requires_security_after_config_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("security.toml");
+    std::fs::write(&config, "[decision]\ncommand = \"/bin/true\"\n").unwrap();
+    for args in [
+        ["--decision-command", "/bin/true"],
+        ["--config", config.to_str().unwrap()],
+    ] {
+        // A missing source bounds the test if option validation regresses.
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .args(["mount", "missing", "mount"])
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            stderr.contains("--decision-command requires --security"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("refresh controller enabled"), "{stderr}");
+    }
+}
+
+#[test]
 fn empty_decision_command_fails_startup() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");

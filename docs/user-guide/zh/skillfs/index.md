@@ -1103,6 +1103,8 @@ control socket。
 
 `--security --decision-command <COMMAND>` 是旧的兼容路径。SkillFS 调用外部命令执行
 scan 和 resolve 决策。
+使用 `--decision-command` 或在安全配置的 `[decision]` 节中设置 `command` 时，
+必须同时指定 `--security`，否则挂载会在启动时失败。
 
 Decision-command mode 与 activation file mode、`--notify-socket`、
 `--activation-events-log`、`--ledger-backing-root` 和 `--control-socket` 互斥。
@@ -1189,7 +1191,7 @@ mount-session summary 仍共享同一个文件。
 | `--trusted-peer-gid <GID>` | 额外约束 control socket peer 的 GID（取自 `SO_PEERCRED`） |
 | `--trusted-writer-exe <PATH>` | 固定可信 mount-path writer |
 | `--ledger-backing-root <PATH>` | 提供 daemon 可见的 source view |
-| `--decision-command <CMD>` | 使用旧 external decision 模式 |
+| `--decision-command <CMD>` | 使用旧 external decision 模式。必须同时指定 `--security`。 |
 | `--pid-file <PATH>` | 写进程 pid file |
 | `--allow-other` | 允许其他用户访问 FUSE mount |
 | `--read-only` | FUSE 挂载以 `EROFS` 拒绝修改；独立的物理源目录仍可由其所有者写入 |

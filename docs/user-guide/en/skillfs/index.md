@@ -1265,6 +1265,9 @@ integrations.
 
 `--security --decision-command <COMMAND>` is the legacy compatibility path.
 SkillFS invokes the external command for scan and resolve decisions.
+Pass `--security` when you use `--decision-command` or set `command` in
+the `[decision]` section of the security configuration. Otherwise, the
+mount fails at startup.
 
 Decision-command mode is mutually exclusive with activation file mode,
 `--notify-socket`, `--activation-events-log`, `--ledger-backing-root`, and
@@ -1364,7 +1367,7 @@ shares the same file for compatibility.
 | `--trusted-peer-gid <GID>` | Additionally constrain the control socket peer's GID (from `SO_PEERCRED`) |
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
-| `--decision-command <CMD>` | Use legacy external decision mode |
+| `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
 | `--pid-file <PATH>` | Write a process pid file |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |
