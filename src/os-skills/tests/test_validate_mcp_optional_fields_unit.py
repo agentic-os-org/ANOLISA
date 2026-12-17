@@ -164,9 +164,7 @@ class OptionalFieldUnitTests(unittest.TestCase):
         }
         stderr = io.StringIO()
         with redirect_stderr(stderr):
-            ok = self.module._check_servers(
-                servers, warn_unsupported=False, check_args=True
-            )
+            ok = self.module._check_servers(servers, warn_unsupported=False)
         self.assertFalse(ok)
         self.assertIn("ERROR: [bad] timeout must be a finite number", stderr.getvalue())
         self.assertNotIn("[good]", stderr.getvalue())
@@ -177,9 +175,7 @@ class OptionalFieldUnitTests(unittest.TestCase):
                 servers = {"demo": {"command": "node", "cwd": cwd}}
                 stderr = io.StringIO()
                 with redirect_stderr(stderr):
-                    ok = self.module._check_servers(
-                        servers, warn_unsupported=False, check_args=True
-                    )
+                    ok = self.module._check_servers(servers, warn_unsupported=False)
                 self.assertEqual(ok, accepted)
                 if accepted:
                     self.assertEqual(stderr.getvalue(), "")
