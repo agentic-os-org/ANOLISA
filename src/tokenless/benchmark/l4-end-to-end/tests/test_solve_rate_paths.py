@@ -247,3 +247,122 @@ def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) 
     shutil.copytree(backup, current)
     cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
     assert (cell["selected"], cell["resolved"], cell["solve_rate_pct"]) == (1, 1, 100)
+
+
+def test_harness_errors_are_unscored_not_model_failures(tmp_path: Path) -> None:
+    selected = ["resolved", "graded-failure", "empty-patch", "harness-error", "timeout"]
+    for repeat in (1, 2):
+        run = tmp_path / "host1" / "out" / f"repeat-{repeat}" / "arm-a" / "run"
+        predictions = {
+            iid: {"instance_id": iid, "model_patch": "patch"}
+            for iid in selected
+            if iid != "timeout"
+        }
+        write_json(run / "preds.json", predictions)
+        write_json(
+            run.parent / "selection.json",
+            {"instance_ids": selected, "attempt_complete": True},
+        )
+        evaluation = tmp_path / "host1" / "eval" / f"repeat-{repeat}-arm-a"
+        report = {
+            "submitted_instances": 4,
+            "completed_instances": 3 if repeat == 1 else 4,
+            "resolved_ids": ["resolved"],
+            "empty_patch_ids": ["empty-patch"],
+            "error_ids": ["harness-error"] if repeat == 1 else [],
+        }
+        report_path = evaluation / "evaluate" / f"model.repeat-{repeat}.json"
+        write_json(report_path, report)
+        digest = hashlib.sha256((run / "preds.json").read_bytes()).hexdigest()
+        (evaluation / ".eval-complete").write_text(
+            f"{digest} repeat-{repeat}\n", encoding="utf-8"
+        )
+
+    cells = solve_rate_cells(tmp_path, str(tmp_path))
+    affected = cells["repeat1-arma"]
+    assert affected["solve_rate_pct"] is None
+    assert affected["unscored_ids"] == ["harness-error"]
+    assert affected["error_ids"] == ["harness-error"]
+    assert affected["unresolved_ids"] == ["empty-patch", "graded-failure", "timeout"]
+    assert cells["repeat2-arma"]["solve_rate_pct"] == 20.0
+
+    output = tmp_path / "reports" / "solve_rate.json"
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["pooled_by_arm_over_repeats"]["a"]["solve_rate_pct"] is None
+    assert (
+        next(
+            row["failed_cells"]
+            for row in report["instances_failing_most_often"]
+            if row["instance_id"] == "harness-error"
+        )
+        == 1
+    )
+
+    # A later successful grade turns the harness error back into a normal
+    # unresolved instance and restores the affected repeat's rate.
+    regraded = (
+        tmp_path
+        / "host1"
+        / "eval"
+        / "repeat-1-arm-a"
+        / "evaluate"
+        / "model.repeat-1.json"
+    )
+    write_json(
+        regraded,
+        {
+            "submitted_instances": 4,
+            "completed_instances": 4,
+            "resolved_ids": ["resolved"],
+            "empty_patch_ids": ["empty-patch"],
+            "error_ids": [],
+        },
+    )
+    cells = solve_rate_cells(tmp_path, str(tmp_path))
+    assert cells["repeat1-arma"]["solve_rate_pct"] == 20.0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["pooled_by_arm_over_repeats"]["a"]["solve_rate_pct"] == 20.0
+
+
+@pytest.mark.parametrize(
+    ("error_ids", "message"),
+    [
+        (["outsider"], "error IDs are outside the selected task set"),
+        (["target-solved"], "both resolved and errored"),
+    ],
+)
+def test_solve_rate_rejects_invalid_error_ids(
+    tmp_path: Path, error_ids: list[str], message: str
+) -> None:
+    evals = tmp_path / "evals"
+    runs = tmp_path / "runs"
+    seed_run_tree(evals, runs, "target")
+    report_path = evals / "host1/eval/repeat-1-arm-a/evaluate/model.local-run.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["error_ids"] = error_ids
+    write_json(report_path, report)
+    output = tmp_path / "solve.json"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(SOLVE_RATE),
+            "--evals",
+            str(evals),
+            "--runs",
+            str(runs),
+            "--out",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert message in result.stderr
+    assert not output.exists()

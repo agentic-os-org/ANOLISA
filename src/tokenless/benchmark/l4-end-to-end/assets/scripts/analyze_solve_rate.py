@@ -5,8 +5,10 @@
 
 Solve rate is the only end-to-end correctness metric here: an instance is resolved
 only when its FAIL_TO_PASS tests go from failing to passing and its PASS_TO_PASS
-tests stay passing. Everything else in the report -- tokens, requests, wall-clock --
-is economics, and economics without correctness cannot say whether an arm is better.
+tests stay passing. Graded non-resolves are model failures; instances without a
+harness verdict are unscored and suppress the rate. Everything else in the report
+-- tokens, requests, wall-clock -- is economics, and economics without correctness
+cannot say whether an arm is better.
 
 Emits per-arm rates pooled over hosts for each repeat, plus the instances that
 failed. A failure list matters more than the rate on this corpus: the prompts hand
@@ -189,14 +191,23 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
+        errors = set(doc.get("error_ids") or [])
         if selected is not None and not resolved <= selected:
             raise SystemExit(
                 f"evaluation resolved IDs are outside the selected task set: {path}"
             )
+        if selected is not None and not errors <= selected:
+            raise SystemExit(
+                f"evaluation error IDs are outside the selected task set: {path}"
+            )
+        if resolved & errors:
+            raise SystemExit(
+                f"evaluation report marks an instance both resolved and errored: {path}"
+            )
         unresolved = (
-            selected - resolved
+            selected - resolved - errors
             if selected is not None
-            else set(doc.get("unresolved_ids") or [])
+            else (set(doc.get("unresolved_ids") or []) - errors)
         )
         run_key = os.path.abspath(run_dir)
         if run_key in seen_runs:
@@ -208,7 +219,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             {
                 "host": os.path.basename(host_dir),
                 "evaluation_status": "scored",
-                "unscored": [],
+                "unscored": sorted(errors),
                 "selected": len(selected) if selected is not None else None,
                 "prediction_verification": "current"
                 if verified
@@ -220,7 +231,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
                 "empty_patch": sorted(doc.get("empty_patch_ids") or []),
-                "error": sorted(doc.get("error_ids") or []),
+                "error": sorted(errors),
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
@@ -350,16 +361,19 @@ def main():
 
     doc = {
         "metric": "SWE-bench resolved: FAIL_TO_PASS must flip to passing and "
-        "PASS_TO_PASS must stay passing; anything less is unresolved",
+        "PASS_TO_PASS must stay passing; graded non-resolves are unresolved, "
+        "while harness error_ids are unscored and suppress the rate",
         "caveat": "the corpus is guided -- prompts name the file to edit and often "
         "reproduce gold-patch lines -- so this rate characterises the "
         "corpus as much as the agent and is not comparable to published "
         "SWE-bench numbers",
-        "prediction_verification": "legacy_unverified"
-        if any(row["prediction_verification"] == "legacy_unverified" for row in reports)
-        else "incomplete"
-        if any(row["evaluation_status"] == "unscored" for row in reports)
-        else "current",
+        "prediction_verification": (
+            "legacy_unverified"
+            if any(
+                row["prediction_verification"] == "legacy_unverified" for row in reports
+            )
+            else "incomplete" if any(row["unscored"] for row in reports) else "current"
+        ),
         "cells": reports,
         "per_repeat_arm": per_arm,
         "pooled_by_arm_over_repeats": arm_totals,
