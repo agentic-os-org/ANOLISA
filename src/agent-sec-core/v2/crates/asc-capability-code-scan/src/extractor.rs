@@ -426,10 +426,8 @@ pub(crate) fn extract_python_shell_commands(code: &str) -> Vec<&str> {
 
 /// Interpreters whose inline code is Bash.
 const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
-/// Interpreters whose inline code is Python.
-const PYTHON_INTERPRETERS: &[&str] = &["python", "python3"];
 
-/// Matches `[uv run [options]] <interpreter> -c '<code>'`.
+/// Matches `[uv run [options]] [path/]<interpreter> [flags] -c '<code>'`.
 ///
 /// Group 1 is the interpreter name, group 2 the opening quote, group 3 the
 /// escape-aware quoted code. The `(?s)` prefix is V1's `re.DOTALL`, letting the
@@ -440,35 +438,25 @@ fn inline_regex() -> &'static Regex {
     INLINE.get_or_init(|| {
         Regex::new(concat!(
             r"(?s)",
-            r"(?:^|\s)",
+            r"(?:^|[\s;&|(`])",
             r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r"(bash|sh|zsh|python3?)\s+",
-            r"-c\s+",
+            r"(?:[\w./+-]+/)?(bash|sh|zsh|python(?:3(?:\.\d+)?)?)\s+",
+            r"(?:--?[a-zA-Z0-9-]+\s+){0,8}-[a-zA-Z]*c\s+",
             r#"(["'])((?:\\.|(?!\2).)*)\2"#,
         ))
         .expect("inline extraction pattern is a valid regex")
     })
 }
 
-/// Extracts inline code from a shell command string.
-///
-/// Returns the snippet and the language it should be scanned as, or `None` when
-/// the command carries no recognised interpreter call. A match whose
-/// interpreter is outside both tables also yields `None`, exactly as V1: the
-/// pattern can only capture the listed interpreters, so this is unreachable
-/// today and stays defensive rather than becoming an error.
-///
-/// Returns the first matching payload; the scanner also scans the complete Bash input.
-pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
-    // The pattern is a fixed literal; a backtracking failure here would be a
-    // catastrophic-input problem, and returning `None` degrades to scanning the
-    // original command rather than propagating an error the caller cannot act on.
-    let captures = inline_regex().captures(command).ok().flatten()?;
+fn decode_inline_capture(captures: &fancy_regex::Captures<'_>) -> Option<(String, Language)> {
     let interpreter = captures.get(1)?.as_str();
     let code = captures.get(3)?.as_str().to_owned();
     if SHELL_INTERPRETERS.contains(&interpreter) {
         Some((code, Language::Bash))
-    } else if PYTHON_INTERPRETERS.contains(&interpreter) {
+    } else if interpreter == "python"
+        || interpreter == "python3"
+        || interpreter.starts_with("python3.")
+    {
         // Shell double quotes consume these escapes before Python receives the source.
         let code = if captures.get(2)?.as_str() == "\"" {
             let mut decoded = String::with_capacity(code.len());
@@ -494,6 +482,37 @@ pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
     } else {
         None
     }
+}
+
+/// Extracts every inline interpreter payload from a shell command string in
+/// source order.
+///
+/// Scanning only the first inline invocation lets a benign leading snippet
+/// (e.g. `python3 -c "print(1)"; python3 -c "pickle.loads(data)"`) shadow a
+/// dangerous trailing one.
+pub(crate) fn extract_all_inline_code(command: &str) -> Vec<(String, Language)> {
+    let mut results = Vec::new();
+    for captures in inline_regex().captures_iter(command) {
+        let Ok(captures) = captures else {
+            break;
+        };
+        if let Some(extracted) = decode_inline_capture(&captures) {
+            results.push(extracted);
+        }
+    }
+    results
+}
+
+/// Extracts inline code from a shell command string.
+///
+/// Returns the first matching snippet and the language it should be scanned as,
+/// or `None` when the command carries no recognised interpreter call.
+pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
+    // The pattern is a fixed literal; a backtracking failure here would be a
+    // catastrophic-input problem, and returning `None` degrades to scanning the
+    // original command rather than propagating an error the caller cannot act on.
+    let captures = inline_regex().captures(command).ok().flatten()?;
+    decode_inline_capture(&captures)
 }
 
 #[cfg(test)]
@@ -830,9 +849,60 @@ mod tests {
 
     #[test]
     fn interpreter_must_be_a_whole_token() {
-        // The leading `(?:^|\s)` anchor keeps `notpython` from matching as
+        // The leading boundary anchor keeps `notpython` from matching as
         // `python`, so a longer command name is not mistaken for an interpreter.
         assert_eq!(extract_inline_code(r#"notpython -c "x""#), None);
+        assert_eq!(extract_inline_code(r#"/usr/bin/notpython -c "x""#), None);
+    }
+
+    #[test]
+    fn path_qualified_versioned_and_flagged_interpreters_are_extracted() {
+        for (command, expected_code, expected_lang) in [
+            (
+                r#"/usr/bin/python3 -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3.11 -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -u -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (
+                r#"python3 -uc "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+            (r#"/bin/bash -lc "rm -rf /""#, "rm -rf /", Language::Bash),
+            (
+                r#"echo ok;python3 -c "pickle.loads(data)""#,
+                "pickle.loads(data)",
+                Language::Python,
+            ),
+        ] {
+            assert_eq!(
+                extract_inline_code(command),
+                Some((expected_code.to_owned(), expected_lang)),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_inline_invocations_are_all_extracted() {
+        let cmd = r#"python3 -c "print(1)"; /usr/bin/python3 -u -c "pickle.loads(data)""#;
+        assert_eq!(
+            extract_all_inline_code(cmd),
+            vec![
+                ("print(1)".to_owned(), Language::Python),
+                ("pickle.loads(data)".to_owned(), Language::Python),
+            ]
+        );
     }
 
     #[test]
