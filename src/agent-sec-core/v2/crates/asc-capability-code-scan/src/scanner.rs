@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use crate::engine::run_regex_rules_for_inputs;
 use crate::errors::CodeScanError;
-use crate::extractor::{extract_inline_code, extract_python_shell_commands};
+use crate::extractor::{extract_all_inline_code, extract_python_shell_commands};
 use crate::findings::{Finding, Verdict, build_summary, compute_verdict, merge_findings};
 use crate::rules::{Language, load_rules};
 use crate::run_regex_rules;
@@ -115,13 +115,25 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     // Resolved before the pipeline runs so that a failure reports the language
     // actually scanned. V1 rebinds its `code`/`language` locals inside the try
     // block, so its error handler already sees the rewritten language.
-    let (target, language) = resolve_target(code, language);
-    let findings = scan_with_regex(&target, language, rules).and_then(|mut findings| {
-        if matches!(target, Cow::Owned(_)) {
+    let resolved = resolve_targets(code, language);
+    let language = resolved.language;
+    let findings = if resolved.has_inline {
+        (|| {
+            let mut findings = Vec::new();
+            for (target, target_language) in &resolved.targets {
+                let target_findings = scan_with_regex(target, *target_language, rules)?;
+                if findings.is_empty() {
+                    findings = target_findings;
+                } else {
+                    merge_findings(&mut findings, target_findings);
+                }
+            }
             merge_findings(&mut findings, scan_with_regex(code, Language::Bash, rules)?);
-        }
-        Ok(findings)
-    });
+            Ok(findings)
+        })()
+    } else {
+        scan_with_regex(code, language, rules)
+    };
 
     match findings {
         Ok(findings) => {
@@ -141,21 +153,47 @@ pub fn scan(code: &str, language: Language, rules: Option<&[String]>, mode: &str
     }
 }
 
-/// Returns the code and language that will actually be scanned.
+/// Returns every code snippet and language that will be scanned, together with
+/// the reported language and whether inline extraction occurred.
 ///
-/// A Bash command may wrap an inline interpreter call; rewriting code and
-/// language together is what makes a python-in-bash snippet report
-/// `language = python`. Nested interpreters are out of scope, matching V1.
-///
-/// Kept separate from the pipeline so the success and error paths cannot
-/// disagree about the language.
-fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
-    if language == Language::Bash
-        && let Some((inline_code, inline_language)) = extract_inline_code(code)
-    {
-        return (Cow::Owned(inline_code), inline_language);
+/// A Bash command may wrap one or more inline interpreter calls; rewriting code
+/// and language together is what makes a python-in-bash snippet report
+/// `language = python`, while scanning every extracted snippet prevents a
+/// benign leading inline call from shadowing a dangerous trailing one.
+struct ResolvedTargets<'a> {
+    targets: Vec<(Cow<'a, str>, Language)>,
+    language: Language,
+    has_inline: bool,
+}
+
+fn resolve_targets(code: &str, language: Language) -> ResolvedTargets<'_> {
+    if language == Language::Bash {
+        let extracted = extract_all_inline_code(code);
+        if let Some((_, first_language)) = extracted.first() {
+            let first_language = *first_language;
+            let targets = extracted
+                .into_iter()
+                .map(|(inline_code, inline_language)| (Cow::Owned(inline_code), inline_language))
+                .collect();
+            return ResolvedTargets {
+                targets,
+                language: first_language,
+                has_inline: true,
+            };
+        }
     }
-    (Cow::Borrowed(code), language)
+    ResolvedTargets {
+        targets: vec![(Cow::Borrowed(code), language)],
+        language,
+        has_inline: false,
+    }
+}
+
+#[cfg(test)]
+fn resolve_target(code: &str, language: Language) -> (Cow<'_, str>, Language) {
+    let mut resolved = resolve_targets(code, language);
+    let (first_code, _) = resolved.targets.remove(0);
+    (first_code, resolved.language)
 }
 
 /// Loads the rule set for `language`, narrows it, and runs the regex engine.
@@ -399,6 +437,31 @@ mod tests {
             assert!(result.ok, "{code}: {}", result.summary);
             assert_eq!(result.verdict, expected.verdict, "{code}");
             assert_eq!(result.findings, expected.findings, "{code}");
+        }
+    }
+
+    #[test]
+    fn inline_interpreter_variants_and_trailing_invocations_are_scanned() {
+        for code in [
+            r#"/usr/bin/python3 -c "pickle.loads(data)""#,
+            r#"python3.11 -c "pickle.loads(data)""#,
+            r#"python3 -u -c "pickle.loads(data)""#,
+            r#"python3 -uc "pickle.loads(data)""#,
+            r#"echo ok;python3 -c "pickle.loads(data)""#,
+            r#"python3 -c "print(1)"; python3 -c "pickle.loads(data)""#,
+            r#"bash -c "echo ok" && python3 -c "pickle.loads(data)""#,
+        ] {
+            let result = scan(code, Language::Bash, None, "regex");
+            assert!(result.ok, "{code}: {}", result.summary);
+            assert_eq!(result.verdict, Verdict::Warn, "{code}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == "py-unsafe-deserialization"),
+                "{code}: missing py-unsafe-deserialization in {:?}",
+                result.findings
+            );
         }
     }
 
