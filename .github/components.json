@@ -16,6 +16,11 @@
       "path_prefixes": [
         "distribution/anolisa/"
       ],
+      "supporting_paths": [
+        ".github/workflows/ci-anolisa.yaml",
+        ".github/workflows/anolisa-prebuilt-ci.yaml",
+        ".github/actions/build-anolisa-prebuilt/"
+      ],
       "label": "component:anolisa",
       "commit_scope": "anolisa",
       "commit_scope_aliases": [],

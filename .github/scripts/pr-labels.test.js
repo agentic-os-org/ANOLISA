@@ -46,6 +46,22 @@ async function labelsFor(filenames) {
   return applied.sort();
 }
 
+test('dedicated ANOLISA CI paths route to the CLI component and shared CI stays shared', async () => {
+  for (const filename of [
+    '.github/workflows/ci-anolisa.yaml',
+    '.github/workflows/anolisa-prebuilt-ci.yaml',
+    '.github/actions/build-anolisa-prebuilt/action.yaml',
+  ]) {
+    assert.deepEqual(await labelsFor([filename]), ['component:anolisa', 'scope:ci'], filename);
+  }
+  for (const filename of [
+    '.github/actions/prebuilt-rust-common/verify-artifacts.py',
+    '.github/workflows/release-preview.yaml',
+  ]) {
+    assert.deepEqual(await labelsFor([filename]), ['scope:ci'], filename);
+  }
+});
+
 test('the exact OS Skills workflow keeps both component and CI labels', async () => {
   const filename = '.github/workflows/os-skills-prebuilt-ci.yaml';
   assert.deepEqual(await labelsFor([filename]), ['component:skill', 'scope:ci']);
