@@ -342,7 +342,11 @@ install_kernel() {
         fi
         validate_upstream_version "$kernel_ver"
         local src_dir="$WORK_DIR/linux-$kernel_ver"
-        
+
+        if [ ! -d "$src_dir" ]; then
+            error "Upstream kernel source directory not found: $src_dir"
+            return 1
+        fi
         cd "$src_dir"
         
         info "Installing kernel modules..."
@@ -355,6 +359,9 @@ install_kernel() {
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
         
         success "Upstream kernel installed"
+    else
+        error "Unknown install method: $method (expected 'srpm' or 'upstream')"
+        return 1
     fi
     
     info "Reboot to use new kernel: sudo reboot"
