@@ -118,6 +118,50 @@ class TestCheckDocsSymlinkSafety(unittest.TestCase):
         self.assertEqual(rc, 1, out.getvalue())
         crawl_mock.assert_not_called()
 
+    def test_check_venv_rejects_symlink_parent_dir(self) -> None:
+        external_parent = self.root / "external-parent"
+        bin_dir = external_parent / ".venv" / "bin"
+        bin_dir.mkdir(parents=True)
+        py = bin_dir / "python"
+        py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        py.chmod(py.stat().st_mode | stat.S_IXUSR)
+
+        parent_link = self.root / "parent-link"
+        parent_link.symlink_to(external_parent)
+
+        with (
+            mock.patch.object(check_docs, "VENV_DIR", parent_link / ".venv"),
+            mock.patch.object(check_docs.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(check_docs.check_venv())
+            run_mock.assert_not_called()
+
+    def test_main_rejects_symlink_cache_ancestor_and_falls_back_to_static(self) -> None:
+        base_dir = self.root / "anolisa"
+        base_dir.mkdir()
+        external_skills = self.root / "external-skills"
+        _write_fresh_pages(external_skills / "anolisa-guide" / "reference", count=13)
+        (base_dir / "skills").symlink_to(external_skills)
+        cache_dir = base_dir / "skills" / "anolisa-guide" / "reference"
+
+        static_dir = self.root / "static"
+        static_dir.mkdir()
+        (static_dir / "index.md").write_text("# Static\n", encoding="utf-8")
+
+        out = io.StringIO()
+        with (
+            mock.patch.object(check_docs, "USER_CACHE_DIR", base_dir),
+            mock.patch.object(check_docs, "CACHE_DIR", cache_dir),
+            mock.patch.object(check_docs, "STATIC_DIR", static_dir),
+            mock.patch.object(check_docs, "run_crawl") as crawl_mock,
+            redirect_stdout(out),
+        ):
+            rc = check_docs.main()
+
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], str(static_dir))
+        crawl_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

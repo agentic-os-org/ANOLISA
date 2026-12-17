@@ -114,9 +114,31 @@ def get_venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
+def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink."""
+    candidates = [cache_dir, cache_dir.parent]
+    try:
+        rel = cache_dir.relative_to(base_dir)
+        current = base_dir
+        candidates.append(current)
+        for part in rel.parts:
+            current = current / part
+            candidates.append(current)
+    except ValueError:
+        pass
+    return any(path.is_symlink() for path in candidates)
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir() or (VENV_DIR / "bin").is_symlink():
+    if (
+        VENV_DIR.parent.is_symlink()
+        or not VENV_DIR.parent.is_dir()
+        or VENV_DIR.is_symlink()
+        or not VENV_DIR.is_dir()
+        or (VENV_DIR / "bin").is_symlink()
+        or not (VENV_DIR / "bin").is_dir()
+    ):
         return False
     venv_python = get_venv_python()
     if not venv_python.exists():
@@ -233,7 +255,7 @@ def main():
     
     # 2. 检查用户缓存目录
     cache_ready = False
-    if CACHE_DIR.is_symlink():
+    if _has_symlink_cache_path(CACHE_DIR, USER_CACHE_DIR):
         print(f"[警告] 缓存路径不能是符号链接: {CACHE_DIR}")
     elif CACHE_DIR.is_dir():
         fresh, msg = check_freshness(CACHE_DIR)
