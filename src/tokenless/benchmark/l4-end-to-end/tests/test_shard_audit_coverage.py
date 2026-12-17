@@ -125,3 +125,36 @@ def test_gold_files_only_counts_real_patch_headers() -> None:
         "similarity index 100%\nrename from old.py\nrename to new.py\n"
     )
     assert audit.gold_files(patch) == {"docs/example patch.md", "old.py"}
+
+
+@pytest.mark.parametrize("quote_path", ["true", "false"])
+def test_gold_files_decodes_git_quoted_paths(
+    tmp_path: Path, quote_path: str
+) -> None:
+    spec = importlib.util.spec_from_file_location("audit_git_paths", SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+
+    name = "café.py"
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / name).write_bytes(b"return 42\n")
+    subprocess.run(["git", "add", "--", name], cwd=tmp_path, check=True)
+    patch = subprocess.check_output(
+        ["git", "-c", f"core.quotePath={quote_path}", "diff", "--cached"],
+        cwd=tmp_path,
+    ).decode("utf-8")
+
+    assert audit.gold_files(patch) == {name}
+
+
+def test_gold_files_decodes_c_style_escapes() -> None:
+    spec = importlib.util.spec_from_file_location("audit_git_escapes", SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+
+    patch = (
+        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n'
+        'diff --git "a/quote\\\".py" "b/quote\\\".py"\n'
+        'diff --git "a/back\\\\slash.py" "b/back\\\\slash.py"\n'
+    )
+    assert audit.gold_files(patch) == {"café.py", 'quote".py', "back\\slash.py"}
