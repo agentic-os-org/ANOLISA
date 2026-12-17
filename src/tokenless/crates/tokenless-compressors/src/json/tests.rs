@@ -66,6 +66,20 @@ fn repeated_object_members_only_remove_insignificant_whitespace() {
 }
 
 #[test]
+fn repeated_object_members_preserve_a_leading_bom() {
+    let input = "\u{feff}{\n    \"id\": 1,\n    \"id\": 2\n}\n";
+    let expected = "\u{feff}{\"id\":1,\"id\":2}";
+    let compressor = JsonCompressor::default();
+    let compact = compressor.compress(input, &context(None)).unwrap();
+    assert_eq!(compact.output, expected);
+    assert_eq!(compact.operations, [JsonOperation::Cleanup]);
+
+    let already_compact = compressor.compress(expected, &context(None)).unwrap();
+    assert_eq!(already_compact.output, expected);
+    assert!(already_compact.operations.is_empty());
+}
+
+#[test]
 fn invalid_suffix_after_a_repeated_member_is_not_salvaged() {
     for input in [
         r#"{ "id": 1, "id": 2, "tail": tru e }"#,

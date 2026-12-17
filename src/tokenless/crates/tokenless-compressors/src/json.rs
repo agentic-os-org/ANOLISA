@@ -86,8 +86,8 @@ pub struct JsonCompressionContext<'a> {
 /// Stable operations performed inside the JSON domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonOperation {
-    /// JSON was serialized compactly, optionally unwrapping one JSON string
-    /// envelope, without omitting payload values.
+    /// JSON whitespace was compacted or a JSON string envelope was unwrapped
+    /// without omitting payload values.
     Cleanup,
     /// A record collection was reduced using deterministic importance signals.
     RecordReduction,
@@ -393,7 +393,8 @@ fn rejected(
     let mut output = input.to_owned();
     let mut operations = Vec::new();
     if matches!(rejection, exact::ScanRejected::RepeatedMember) {
-        let compact = compact_json_source(source);
+        // Preserve a leading BOM in both the candidate and its savings baseline.
+        let compact = compact_json_source(input);
         if strictly_smaller(&compact, input) {
             output = compact;
             operations.push(JsonOperation::Cleanup);
