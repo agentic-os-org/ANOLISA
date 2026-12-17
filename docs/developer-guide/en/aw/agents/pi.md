@@ -189,6 +189,10 @@ await runPiWorker({
 });
 ```
 
+For [sec-core Bash approvals](../providers/sec-core.md#bash-approval-display),
+`confirmToolCall` must also show `request.reason` and
+`request.toolCall.requestedPermissions` in full before offering `allow_once`.
+
 Native permission callbacks can still veto the original command before
 presentation. Other model transports, duplicate JSON keys (including Unicode
 escapes), missing text, numeric precision loss, tool overrides, cancellation,

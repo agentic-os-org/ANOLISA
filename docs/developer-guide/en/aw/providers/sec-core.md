@@ -29,7 +29,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 | --- | --- | --- |
 | `--transport cli\|daemon` | Optional (default `cli`) | `daemon` talks directly to `--socket` (checking `SO_PEERCRED` UID 0, `DaemonRequest`, `TraceCarrierV1`) without spawning `agent-sec-cli`. Switch back to `cli` to roll back. |
 | `--socket ABSOLUTE_PATH` | Required | Existing V2 daemon Unix socket. |
-| `--cli ABSOLUTE_PATH` | Required for `cli`, `check_skill`, `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill` and `sandbox_bash` from `describe`). |
+| `--cli ABSOLUTE_PATH` | Required for `cli`, `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` | Public `agent-sec-cli` path (omitting `--cli` in daemon mode omits `check_skill`, `sandbox_bash_approval`, and `sandbox_bash` from `describe`). |
 | `--wait-for-backend` | Optional | Waits for absent socket within the invoke budget during parallel startup. |
 
 ## Bind Linux tool sessions
@@ -221,7 +221,8 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 | `prompt` | Optional `{mode: observe\|block, scan_mode: fast}` for `scan_prompt` |
 | `pii` | Optional `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
 | `skill` | Optional boolean (default `false`); enables `check_skill` |
-| `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash` |
+| `bash_sandbox` | Exact Shell selectors matching `match.tools` for `sandbox_bash_approval` and `sandbox_bash` |
+| `bash_sandbox_approval` | Optional boolean (default `false`); when `true`, enables `sandbox_bash_approval` and makes `sandbox_bash` consume its one-time approval. Requires `bash_sandbox`; when omitted or `false`, `sandbox_bash` runs single-step |
 | `tools` | Up to 128 normalized `event.tool.name` entries (optional if `skill`/`prompt`/`pii`/`session`/`bash_sandbox` set) |
 | `tools.<name>.language` | `bash` or `python` |
 | `tools.<name>.input_pointer` | JSON Pointer into `event.tool.input` resolving to a string (`""` = root, `/command`, `/items/0`) |
@@ -230,12 +231,41 @@ For Bash sandboxing coverage by harness, see [Sandbox AW Bash calls](../../../..
 
 | Operation | Event | Result |
 | --- | --- | --- |
-| `sandbox_bash` | `tool.before` | Returns `replace_input` after sandbox auth (returns `block` when out of scope and `block` admitted) |
+| `sandbox_bash_approval` | `tool.before` | Requires `bash_sandbox_approval: true`; `ask` when the PDP requires approval (command, directory and permission summary; returns `block` when out of scope and `block` admitted), otherwise empty effects to continue the chain |
+| `sandbox_bash` | `tool.before` | Single-step by default: evaluates once, pins one decision and returns `replace_input` for `allow`/`modify` while `step_up` fails closed. With `bash_sandbox_approval: true`, consumes the one-time approval from the confirm step and returns `replace_input` (returns `block` when out of scope and `block` admitted) |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`; `warn`/`deny` -> `observe/code_risk` or `block/code_risk` (runs `--mode regex`; never executes code) |
 | `check_skill` | `tool.before`, `input.submit` | `pass` -> `observe/skill_pass`; untrusted states observe or block per `mode` |
 | `observe_tool` | `tool.after` | `observe/tool_observed` (no backend call) |
 
-Missing/non-string mapped inputs fail with `invalid_tool_input` even under `mode: observe` or `unmapped_tool: observe`. CLI stdout caps at `1 MiB`, stderr at `64 KiB`, and invoke budget at `60 s`.
+Missing/non-string mapped inputs fail with `invalid_tool_input` even under `mode: observe` or `unmapped_tool: observe`. For CLI invocations, the usual stdout limit is `1 MiB`. The Provider allows `32 KiB` for `sandbox prepare-shell` and `4 MiB` for PII redaction. The stderr limit is `64 KiB` and the invoke budget is capped at `60 s`.
+
+### Bash approval display
+
+Upgrade the sec-core Provider, CLI and daemon together. Use the two-step profile only when
+the host preserves the session, native call ID and entire tool input between confirm and wrap.
+Use a fresh call ID for every retry, even after expiry. The daemon rejects duplicates while a
+decision is pending. Once it is gone, the input digest alone cannot distinguish identical calls.
+Even a change to the tool timeout prevents resumption and leaves the original decision intact.
+Keep `approval_timeout_ms` below 300000 and discard late replies. When AW stops at the approval
+step, the Provider receives no further call.
+
+For [Pi Bash approvals](../agents/pi.md#single-use-bash-approvals), use `onApprovalRequested`
+to show the session, native call ID, working directory and verbatim
+`request.toolCall.rawInputJson` together with **both** `request.reason` and
+`request.toolCall.requestedPermissions`. The command after policy changes can differ from the
+original input. The reason shows the resolved executable path, the full argument vector
+(including `argv[0]`) and the working directory (`cwd`). It also includes any filesystem entries
+that exceed the list limits of 32 entries or 512 characters per entry. Permission to enter
+a private `cwd` does not grant read access to the host directory. Only separately authorized
+host subpaths are visible there.
+
+Show the full reason (up to 4096 characters) and every permission before offering `allow_once`.
+Cancel if the UI cannot display them or the signal aborts.
+
+Missing policy prose is allowed. An incomplete CLI response, such as a missing reason or network
+mode, produces `incomplete_shell_approval` without an `ask`. Keep `on_error: block` on both steps.
+See the [Bash sandbox guide](../../../../user-guide/en/agent-sec-core/sandbox.md#sandbox-aw-bash-calls)
+for the pending approval limit and expiry behavior.
 
 ## User submission checks
 
