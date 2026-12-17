@@ -43,7 +43,8 @@ class HermesTerminalTests(unittest.TestCase):
                 "log_success() { printf '%s\\n' \"$*\"; }",
                 "log_warn() { printf '%s\\n' \"$*\"; }",
                 f"MARKER={shlex.quote(str(self.marker))}",
-                'python() { printf \'%s\\n\' "$*" >> "$MARKER"; }',
+                "PYTHON_PATH=record_setup",
+                'record_setup() { [ -t 0 ] || return 1; printf \'%s\\n\' "$*" >> "$MARKER"; }',
                 "IS_INTERACTIVE=false",
                 "USE_VENV=false",
                 "RUN_SETUP=true",
@@ -136,7 +137,8 @@ class HermesTerminalTests(unittest.TestCase):
         self.assertIn("NO\ncompleted", result.stdout)
 
     def test_setup_runs_when_controlling_terminal_is_available(self) -> None:
-        result = self.run_terminal("run_setup_wizard")
+        # The piped installer must reopen its controlling terminal for the wizard.
+        result = self.run_terminal("run_setup_wizard < /dev/null")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.marker.read_text(encoding="utf-8"), "-m hermes_cli.main setup\n")
         self.assertIn("Starting setup wizard", result.stdout)
