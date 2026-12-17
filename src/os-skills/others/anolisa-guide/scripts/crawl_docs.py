@@ -375,9 +375,13 @@ def _write_text_atomic(output_path, content):
     """原子写入文本文件，避免中断时破坏已有缓存"""
     output_path = Path(output_path)
     try:
-        mode = stat.S_IMODE(output_path.stat().st_mode)
+        lstat_res = output_path.lstat()
     except OSError:
         mode = 0o644
+    else:
+        if stat.S_ISLNK(lstat_res.st_mode):
+            raise OSError(f"Refusing to write through symlink: {output_path}")
+        mode = stat.S_IMODE(lstat_res.st_mode)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{output_path.name}.",
@@ -508,8 +512,29 @@ def crawl_all_docs(reference_dir):
     
     return summary
 
-def _can_write_or_create_dir(path: Path) -> bool:
+def _has_symlink_component(path: Path, stop_at: Optional[Path] = None) -> bool:
+    """Return True if path or any managed ancestor below stop_at is a symlink."""
+    candidate = path
+    while True:
+        if stop_at is not None and candidate == stop_at:
+            return False
+        try:
+            if candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+        parent = candidate.parent
+        if parent == candidate:
+            return False
+        if stop_at is None and candidate.name == ".cache":
+            return False
+        candidate = parent
+
+
+def _can_write_or_create_dir(path: Path, stop_at: Optional[Path] = None) -> bool:
     """Return True if path is a writable dir or can be created under a writable ancestor."""
+    if (stop_at is not None or ".cache" in path.parts) and _has_symlink_component(path, stop_at=stop_at):
+        return False
     candidate = path
     while True:
         try:
@@ -517,7 +542,7 @@ def _can_write_or_create_dir(path: Path) -> bool:
             exists = candidate.exists()
         except OSError:
             return False
-        if is_link and not exists:
+        if is_link:
             return False
         if exists:
             try:
@@ -536,15 +561,17 @@ def _resolve_default_output_dir(
     script_dir: Optional[Path] = None,
 ) -> Path:
     """Select the default output directory, preferring a writable/creatable user cache."""
+    cache_stop_at: Optional[Path] = None
     if cache_dir is None:
-        cache_dir = Path.home() / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+        cache_stop_at = Path.home()
+        cache_dir = cache_stop_at / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
     if static_dir is None:
         static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
     if script_dir is None:
         script_dir = Path(__file__).parent
 
     # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
-    if _can_write_or_create_dir(cache_dir):
+    if _can_write_or_create_dir(cache_dir, stop_at=cache_stop_at):
         return cache_dir
     if static_dir.is_dir() and os.access(static_dir, os.W_OK):
         # 缓存目录不可写，尝试静态目录（开发环境）
