@@ -235,6 +235,47 @@ validate_upstream_version() {
     fi
 }
 
+# Only publish completed downloads and extractions. A killed job may leave
+# its private staging directory behind, but a retry never reads from it.
+prepare_upstream_source() (
+    local kernel_ver="$1" download_url="$2"
+    local name="linux-$kernel_ver"
+    cd "$WORK_DIR" || exit 1
+    local tarball="$PWD/$name.tar.xz" src_dir="$PWD/$name"
+    local stage
+
+    if [ -s "$tarball" ] && [ -d "$src_dir" ]; then
+        success "Source directory exists: $src_dir"
+        return 0
+    fi
+
+    stage=$(mktemp -d "$PWD/.$name.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$stage"' EXIT
+    cd "$stage" || exit 1
+
+    if [ ! -s "$tarball" ]; then
+        info "Downloading kernel source..."
+        if ! wget -q "$download_url" || [ ! -s "$name.tar.xz" ]; then
+            error "Failed to download kernel $kernel_ver"
+            exit 1
+        fi
+        mv -T -- "$name.tar.xz" "$tarball" || exit 1
+        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
+    else
+        success "Source tarball exists: $tarball"
+    fi
+
+    if [ ! -d "$src_dir" ]; then
+        info "Extracting source..."
+        if ! tar -xf "$tarball" || [ ! -d "$name" ]; then
+            error "Failed to extract kernel archive: $tarball"
+            exit 1
+        fi
+        mv -T -- "$name" "$src_dir" || exit 1
+        success "Extracted to: $src_dir"
+    fi
+)
+
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
@@ -252,7 +293,6 @@ build_upstream() {
     local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
-    local tarball="$WORK_DIR/linux-$kernel_ver.tar.xz"
     
     info "Building kernel: $kernel_ver"
     info "Work directory: $WORK_DIR"
@@ -260,34 +300,7 @@ build_upstream() {
     
     # Create work directory
     mkdir -p "$WORK_DIR"
-    cd "$WORK_DIR"
-    
-    # Download kernel source if not exists
-    if [ ! -s "$tarball" ]; then
-        rm -f "$tarball"
-        info "Downloading kernel source..."
-        wget -q "$download_url" || {
-            rm -f "$tarball"
-            error "Failed to download kernel $kernel_ver"
-            exit 1
-        }
-        success "Downloaded: $tarball ($(ls -lh "$tarball" | awk '{print $5}'))"
-    else
-        success "Source tarball exists: $tarball"
-    fi
-
-    # Extract if not already extracted
-    if [ ! -d "$src_dir" ]; then
-        info "Extracting source..."
-        if ! tar -xf "$tarball"; then
-            rm -rf "$src_dir"
-            error "Failed to extract kernel archive: $tarball"
-            exit 1
-        fi
-        success "Extracted to: $src_dir"
-    else
-        success "Source directory exists: $src_dir"
-    fi
+    prepare_upstream_source "$kernel_ver" "$download_url" || return 1
     
     cd "$src_dir"
     
