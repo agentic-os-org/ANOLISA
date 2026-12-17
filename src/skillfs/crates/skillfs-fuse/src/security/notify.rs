@@ -984,8 +984,16 @@ fn random_permille() -> u64 {
 ///
 /// A skill whose reconcile fails transiently increments `failed` **and**
 /// remains counted in `pending`, because it is still queued for another
-/// attempt. So `attempted != succeeded + failed` only while an attempt is
-/// in flight, and `pending` is not derivable from the counters.
+/// attempt.
+///
+/// [`NotifyController::metrics`] reads `succeeded` and `failed` before
+/// `attempted` across separate atomic loads without a lock. That prevents
+/// torn snapshots where `succeeded + failed > attempted`, but an attempt can
+/// still start and finish between the terminal-counter loads and the
+/// `attempted` load (leaving e.g. `attempted - (succeeded + failed) == 1`
+/// even when nothing is in flight). Do not use a single snapshot's difference
+/// between `attempted` and `succeeded + failed` to judge whether an attempt
+/// is in flight, and do not try to derive `pending` from the counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NotifyMetricsSnapshot {
     /// Delivery attempts made, counting every retry separately.
@@ -1427,7 +1435,10 @@ impl NotifyController {
         // Release only after reload polling, protocol-event emission, and
         // any retry requeue complete, so observing a terminal counter
         // advance guarantees visibility of those side effects and prevents
-        // torn snapshots where `succeeded + failed > attempted`.
+        // torn snapshots where `succeeded + failed > attempted`. Because the
+        // atomics are read separately, an attempt may still start and finish
+        // between loading the terminal counters and loading `attempted`, so a
+        // non-zero gap in a single snapshot does not prove work is in flight.
         let succeeded = self.inner.succeeded.load(Ordering::Acquire);
         let failed = self.inner.failed.load(Ordering::Acquire);
         let attempted = self.inner.attempted.load(Ordering::Acquire);
