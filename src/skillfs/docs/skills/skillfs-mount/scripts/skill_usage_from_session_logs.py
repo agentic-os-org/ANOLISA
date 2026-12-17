@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -432,6 +435,38 @@ def print_report(results: dict, mode: str = "summary"):
     print("=" * 60)
 
 
+def _write_report(path: str, report: dict) -> None:
+    """Publish a regular report only after the complete JSON has been written."""
+    try:
+        current = os.stat(path)
+    except FileNotFoundError:
+        current = None
+
+    # Replacing a stream or one name of a hard-linked file breaks its identity.
+    if current and (not stat.S_ISREG(current.st_mode) or current.st_nlink > 1):
+        with open(path, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, ensure_ascii=False)
+        return
+
+    if os.path.islink(path):
+        path = os.path.realpath(path)
+    if current:
+        # A writable parent alone should not let us replace a read-only file.
+        os.close(os.open(path, os.O_WRONLY))
+
+    # A private directory on the same filesystem lets a new report use the
+    # caller's umask and removes the staged file on write or rename failure.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or ".") as directory:
+        staged = Path(directory) / "report.json"
+        with staged.open("x", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if current:
+            staged.chmod(current.st_mode & 0o777)
+        os.replace(staged, path)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Count skill invocations across openclaw-format session logs."
@@ -461,8 +496,7 @@ def main():
             "by_date": {k: dict(v) for k, v in results["by_date"].items()},
             "by_session": results["by_session"],
         }
-        with open(args.output, "w", encoding="utf-8") as f:
-            json.dump(output, f, indent=2, ensure_ascii=False)
+        _write_report(args.output, output)
         print(f"Report saved to: {args.output}")
 
     print_report(results, args.mode)

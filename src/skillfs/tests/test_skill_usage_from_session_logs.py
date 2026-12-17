@@ -78,6 +78,55 @@ class SessionLogsTestCase(unittest.TestCase):
         )
 
 
+class TestSessionReportOutput(SessionLogsTestCase):
+    def test_failed_write_does_not_publish_a_partial_report(self):
+        import runpy
+
+        self.write_log([tool_call("cat skills/editor/SKILL.md")])
+        output = self.logs_dir / "report.json"
+        args = [str(SCRIPT), "--logs-dir", str(self.logs_dir), "--output", str(output)]
+
+        def fail_after_prefix(obj, stream, **kwargs):
+            stream.write('{"workspaces": ')
+            stream.flush()
+            raise OSError("simulated write failure")
+
+        for previous in (None, b'{"previous": true}'):
+            with self.subTest(previous=previous):
+                if previous is not None:
+                    output.write_bytes(previous)
+                before = set(self.logs_dir.iterdir())
+                with mock.patch.object(sys, "argv", args), mock.patch.object(
+                    json, "dump", side_effect=fail_after_prefix
+                ), mock.patch("builtins.print"), self.assertRaisesRegex(OSError, "simulated"):
+                    runpy.run_path(str(SCRIPT), run_name="__main__")
+                self.assertEqual(set(self.logs_dir.iterdir()), before)
+                if previous is not None:
+                    self.assertEqual(output.read_bytes(), previous)
+
+    def test_directory_suffix_does_not_overwrite_a_regular_report(self):
+        output = self.logs_dir / "report.json"
+        output.write_bytes(b"{}")
+        result = self.run_cli("--output", str(output) + os.sep)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output.read_bytes(), b"{}")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions and links")
+    def test_refresh_through_symlink_keeps_link_and_target_mode(self):
+        self.write_log([tool_call("cat skills/editor/SKILL.md")])
+        target = self.logs_dir / "report.json"
+        target.write_bytes(b"{}")
+        target.chmod(0o640)
+        alias = self.logs_dir / "latest.json"
+        alias.symlink_to(target.name)
+        result = self.run_cli("--output", str(alias))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(alias.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+        report = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(report["by_agent"], {"agent-1": {"editor": 1}})
+
+
 class TestNativeSkillReads(SessionLogsTestCase):
     @staticmethod
     def event(*calls):
