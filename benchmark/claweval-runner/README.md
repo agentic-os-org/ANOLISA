@@ -159,6 +159,11 @@ the same `--timeout` values and use the same default.
 
 ## Output
 
+If conversion fails or you interrupt it after a single `ce-runner run` task
+finishes, the runner prints the path to the original session JSONL. Copy it
+before running the task again. You can inspect the answer or retry conversion
+without repeating the agent run. No grade is produced for a failed conversion.
+
 Batch inputs must select each task YAML only once and declare unique, nonempty string
 `task_id` values. Duplicate selections (including directory aliases), conflicting IDs,
 and unreadable or invalid task YAMLs produce an error before gateway or worker setup.
