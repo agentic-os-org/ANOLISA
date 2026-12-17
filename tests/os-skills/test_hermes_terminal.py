@@ -31,7 +31,14 @@ class HermesTerminalTests(unittest.TestCase):
     def driver(self, operation: str, extra: str = "") -> str:
         source = SCRIPT.read_text(encoding="utf-8")
         functions = []
-        for name in ("can_use_tty", "prompt_yes_no", "run_setup_wizard", "maybe_start_gateway"):
+        for name in (
+            "can_use_tty",
+            "prompt_yes_no",
+            "run_setup_wizard",
+            "_read_env_value",
+            "_is_env_enabled",
+            "maybe_start_gateway",
+        ):
             function = re.search(r"^" + name + r"\(\) \{.*?^\}", source, re.M | re.S)
             if function is not None:
                 functions.append(function.group(0))
