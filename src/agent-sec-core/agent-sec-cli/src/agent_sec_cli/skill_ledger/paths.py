@@ -18,15 +18,18 @@ from pathlib import Path
 _APP_NAME = Path("agent-sec") / "skill-ledger"
 
 
+def _xdg_base(variable: str, fallback: Path) -> Path:
+    """Return an XDG base directory, ignoring empty, relative or dot-segment values."""
+    value = os.environ.get(variable)
+    return Path(value) if valid_anolisa_data_home(value) else fallback
+
+
 def get_data_dir() -> Path:
     """Return the skill-ledger data directory (XDG_DATA_HOME).
 
     Default: ``~/.local/share/agent-sec/skill-ledger/``
     """
-    base = os.environ.get("XDG_DATA_HOME", "")
-    if not base:
-        base = str(Path.home() / ".local" / "share")
-    return Path(base) / _APP_NAME
+    return _xdg_base("XDG_DATA_HOME", Path.home() / ".local" / "share") / _APP_NAME
 
 
 def get_config_dir() -> Path:
@@ -34,10 +37,7 @@ def get_config_dir() -> Path:
 
     Default: ``~/.config/agent-sec/skill-ledger/``
     """
-    base = os.environ.get("XDG_CONFIG_HOME", "")
-    if not base:
-        base = str(Path.home() / ".config")
-    return Path(base) / _APP_NAME
+    return _xdg_base("XDG_CONFIG_HOME", Path.home() / ".config") / _APP_NAME
 
 
 def valid_anolisa_data_home(value: str | None) -> bool:
