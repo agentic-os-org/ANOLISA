@@ -31,7 +31,6 @@ Usage:
 import argparse
 import json
 import os
-import stat
 import sys
 import time
 from pathlib import Path
@@ -123,36 +122,6 @@ def _parse_assistant_response(session_file: str) -> str:
     return last_text
 
 
-def _session_file_snapshot(
-    directory: Path,
-) -> dict[Path, tuple[int, int, int, int, int] | None] | None:
-    try:
-        paths = list(directory.iterdir())
-    except FileNotFoundError:
-        return {}
-    except OSError as error:
-        log(f"  [ERROR] Cannot inspect sessions in {directory}: {error}")
-        return None
-    snapshot = {}
-    for path in paths:
-        if not path.name.endswith(".jsonl") or path.name.endswith(".trajectory.jsonl"):
-            continue
-        try:
-            info = path.stat()
-        except OSError:
-            snapshot[path] = None
-            continue
-        if stat.S_ISREG(info.st_mode):
-            snapshot[path] = (
-                info.st_dev,
-                info.st_ino,
-                info.st_size,
-                info.st_mtime_ns,
-                info.st_ctime_ns,
-            )
-    return snapshot
-
-
 def _resolve_sessions_dir(
     agent_id: str,
     config_path: str | Path | None,
@@ -175,9 +144,11 @@ def _send_prompt(
     """Send a prompt via HTTP API and return the session file path."""
     import httpx
 
+    from ce_runner.session_files import SessionSnapshot
+
     resolved_config = resolve_openclaw_config_path(config_path)
     sessions_directory = _resolve_sessions_dir(agent_id, config_path, resolved_config)
-    before = _session_file_snapshot(sessions_directory)
+    before = SessionSnapshot(sessions_directory)
 
     with open(resolved_config, encoding="utf-8") as f:
         oc_config = json.load(f)
@@ -213,16 +184,9 @@ def _send_prompt(
         log(f"  [ERROR] HTTP API call timed out after {api_timeout}s")
         return ""
 
-    after = _session_file_snapshot(sessions_directory)
-    if before is not None and after is not None:
-        fresh = [
-            (state[3], str(path), path) for path, state in after.items()
-            if state is not None and (
-                path not in before or (before[path] is not None and before[path] != state)
-            )
-        ]
-        if fresh:
-            return str(max(fresh)[2])
+    session = before.latest()
+    if session:
+        return session
     log(f"  [ERROR] No fresh session file observed for agent {agent_id}")
     return ""
 

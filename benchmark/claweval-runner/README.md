@@ -131,6 +131,11 @@ For an image prompt, the runner checks the gateway stream before accepting
 the session. A top-level error event fails the trial even under HTTP 200.
 A stream that ends before `[DONE]` also fails. The grader skips both cases.
 
+On the first turn, the runner looks for a transcript created or updated during
+the request. If neither the CLI nor the image gateway writes one, the trial
+reports `session_file_missing` and skips grading. An unchanged transcript from
+an earlier trial cannot supply the answer.
+
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
 ID. If the continuation transcript is missing, the runner reports that failure.
