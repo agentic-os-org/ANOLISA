@@ -88,7 +88,9 @@ def test_run_agent_loop_survives_invalid_env_integers(
     seen_cmds: list[list[str]] = []
     replies = [_reply("```bash\necho ok\n```"), _reply("TASK_COMPLETE")]
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         seen_cmds.append(list(cmd))
         return replies.pop(0)
 
@@ -114,7 +116,9 @@ def test_api_hang_with_zero_returncode_triggers_single_retry_and_recovers(
     ]
     calls = 0
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
         return replies.pop(0)
@@ -139,7 +143,9 @@ def test_repeated_zero_exit_api_hang_fails_with_nonzero_returncode(
     replies = [hang, hang]
     calls = 0
 
-    def fake_run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def fake_run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         nonlocal calls
         calls += 1
         return replies.pop(0)
@@ -240,7 +246,7 @@ def test_host_config_null_fields_bom_and_private_permissions(
     agent._profile_name = "cfg-null"
     agent._harbor_container_id = "cid-1"
     replies = [_reply("```bash\necho hi\n```"), _reply("TASK_COMPLETE")]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="hi", stderr="")
     )
@@ -276,7 +282,7 @@ def test_malformed_host_openclaw_json_falls_back_cleanly(
     agent._profile_name = "cfg-corrupt"
     agent._harbor_container_id = "cid-1"
     replies = [_reply("```bash\necho ok\n```"), _reply("TASK_COMPLETE")]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )
@@ -389,7 +395,7 @@ def test_negated_task_complete_reprompts_instead_of_exiting_early(
         _reply("```bash\necho step2\n```"),
         _reply("TASK_COMPLETE"),
     ]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )
