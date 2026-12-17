@@ -123,6 +123,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 
 - Checks Node.js/npm and installs them with `dnf`/`yum` when needed.
 - Runs dependency precheck before installing or writing config. Configuration-only runs skip local command and installation privilege checks.
+- The `scripts/install-openclaw.sh` compatibility wrapper clears `CDPATH` only while resolving its own script directory, so relative invocations do not fail or jump into a decoy `scripts/` directory while preserving the caller's `CDPATH` for child commands.
 - Runs a model endpoint pre-flight check before writing config or starting Gateway. It uses the official Alibaba Cloud OpenClaw `anthropic-messages` shape and validates the resolved API key, Base URL, and model ID. Pass `--skip-preflight` only when the endpoint is temporarily unreachable and the user accepts deferring validation to Gateway startup.
 - With `--dry-run`, still resolves config and runs the model pre-flight check, but skips local install/config/gateway changes. Combine with `--skip-preflight` only for an offline local-flow preview.
 - With `--precheck-only`, checks only local dependencies and prints the API key source; it does not require or validate an API key.

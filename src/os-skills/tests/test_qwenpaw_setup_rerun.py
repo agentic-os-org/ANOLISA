@@ -3,6 +3,7 @@
 """QwenPaw setup reuses the executable in its documented local bin directory."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -64,9 +65,10 @@ class QwenPawSetupRerunTests(unittest.TestCase):
             '[ "$1" != --version ] || echo qwenpaw-fixture',
         )
 
-    def run_setup(self):
+    def run_setup(self, script=SETUP_SCRIPT, cwd=None):
         result = subprocess.run(
-            ["/bin/bash", str(SETUP_SCRIPT), "sk-fixture", "fixture-id", "fixture-value"],
+            ["/bin/bash", str(script), "sk-fixture", "fixture-id", "fixture-value"],
+            cwd=cwd,
             env=self.env,
             capture_output=True,
             text=True,
@@ -81,6 +83,88 @@ class QwenPawSetupRerunTests(unittest.TestCase):
                 return events
             time.sleep(0.01)
         self.fail(f"fixture did not complete: {events}")
+
+    def test_relative_setup_ignores_cdpath(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        self.env["CDPATH"] = "."
+        root = SETUP_SCRIPT.parents[1]
+        events = self.run_setup(SETUP_SCRIPT.relative_to(root), cwd=root)
+        self.assertNotIn("package-install", events)
+
+    def test_relative_setup_ignores_decoy_cdpath_and_preserves_caller_env(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        write_stub(
+            self.stubs / "qwenpaw",
+            'echo "cdpath:${CDPATH:-}" >> "$EVENT_LOG"\n'
+            'echo "local:$1" >> "$EVENT_LOG"\n'
+            '[ "$1" != --version ] || echo qwenpaw-fixture',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            decoy_root = root / "decoy root"
+            decoy_scripts = decoy_root / "scripts"
+            decoy_scripts.mkdir(parents=True)
+            (decoy_scripts / "setup.sh").write_text("#!/bin/bash\nexit 99\n", encoding="utf-8")
+
+            skill_root = root / "qwenpaw skill"
+            real_scripts = skill_root / "scripts"
+            real_scripts.mkdir(parents=True)
+            shutil.copy2(SETUP_SCRIPT, real_scripts / "setup.sh")
+            shutil.copytree(SETUP_SCRIPT.parents[1] / "reference", skill_root / "reference")
+
+            for cdpath in (
+                f"{decoy_root}{os.pathsep}.",
+                f"{root / 'missing'}{os.pathsep}{decoy_root}{os.pathsep}",
+                f"{os.pathsep}{decoy_root}{os.sep}",
+            ):
+                with self.subTest(cdpath=cdpath):
+                    self.log.write_text("", encoding="utf-8")
+                    self.env["CDPATH"] = cdpath
+                    events = self.run_setup("scripts/setup.sh", cwd=skill_root)
+                    self.assertNotIn("package-install", events)
+                    self.assertIn(f"cdpath:{cdpath}", events)
+                    self.assertIn("local:app", events)
+
+    def test_relative_setup_from_sibling_dir_with_cdpath_and_spaces(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            decoy_root = root / "decoy"
+            (decoy_root / "scripts").mkdir(parents=True)
+            skill_root = root / "qwenpaw copy"
+            real_scripts = skill_root / "scripts"
+            real_scripts.mkdir(parents=True)
+            shutil.copy2(SETUP_SCRIPT, real_scripts / "setup.sh")
+            shutil.copytree(SETUP_SCRIPT.parents[1] / "reference", skill_root / "reference")
+            sibling = root / "caller dir"
+            sibling.mkdir()
+
+            self.env["CDPATH"] = f"{decoy_root}{os.pathsep}{skill_root}"
+            events = self.run_setup("../qwenpaw copy/scripts/setup.sh", cwd=sibling)
+            self.assertNotIn("package-install", events)
+            self.assertIn("local:app", events)
+
+    def test_relative_setup_prefers_real_template_over_decoy_cdpath(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            decoy_root = root / "decoy-template-root"
+            (decoy_root / "scripts").mkdir(parents=True)
+            (decoy_root / "reference").mkdir(parents=True)
+            (decoy_root / "reference/config.json.example").write_text(
+                '{"decoy": true}\n', encoding="utf-8"
+            )
+            skill_root = root / "real-qwenpaw"
+            (skill_root / "scripts").mkdir(parents=True)
+            shutil.copy2(SETUP_SCRIPT, skill_root / "scripts/setup.sh")
+            shutil.copytree(SETUP_SCRIPT.parents[1] / "reference", skill_root / "reference")
+
+            self.env["CDPATH"] = str(decoy_root)
+            events = self.run_setup("scripts/setup.sh", cwd=skill_root)
+            self.assertNotIn("package-install", events)
+            self.assertIn("local:app", events)
+            cfg = (self.home / ".qwenpaw/config.json").read_text(encoding="utf-8")
+            self.assertNotIn("decoy", cfg)
 
     def test_non_login_rerun_reuses_installed_qwenpaw(self):
         self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
