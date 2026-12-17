@@ -30,6 +30,15 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.97.1'
     steps:
       - uses: actions/checkout@v4
+        with: &checkout
+          sparse-checkout: |
+            /src/cosh-ng/
+            /.github/actions/setup-sccache/
+            /scripts/
+            /specs/cosh-ng-code-organization/large-file-inventory.md
+            /specs/shell-test-organization/source-heavy-test-inventory.md
+            /.gitignore
+          sparse-checkout-cone-mode: false
 
       - uses: dtolnay/rust-toolchain@1.97.1
 
@@ -124,6 +133,7 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.97.1'
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
 
       - uses: actions/setup-python@v5
         with:
@@ -180,6 +190,7 @@ jobs:
       RUSTUP_TOOLCHAIN: '1.88.0'
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
 
       - uses: dtolnay/rust-toolchain@1.88.0
 

@@ -35,6 +35,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/cosh-ng
+            .github/actions/build-cosh-ng-prebuilt
+            .github/actions/prebuilt-rust-common
 
       - uses: actions/setup-python@v5
         with:
