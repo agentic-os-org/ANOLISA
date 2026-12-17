@@ -96,7 +96,7 @@ import tempfile
 import time
 import uuid
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
@@ -114,10 +114,130 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
-_FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_TRIPLE_BACKTICK_RE = re.compile(r"(?<!`)(`{3,})(?!`).*?(?<!`)\1(?!`)")
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
+_SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
     r"(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_-]+)'|\"([A-Za-z0-9_-]+)\"|\\?([A-Za-z_][A-Za-z0-9_-]*))"
 )
+
+
+class _MarkdownSegment(NamedTuple):
+    """One prose or fenced-code segment extracted from an agent reply."""
+
+    is_fenced: bool
+    closed: bool
+    language: str
+    content: str
+
+
+def _split_markdown_segments(text: str) -> list[_MarkdownSegment]:
+    """Split *text* into top-level prose and fenced code block segments.
+
+    Follows CommonMark fenced-block rules (matching fence character, closing
+    fence length >= opening length, no backticks in a backtick fence's info
+    string, and unclosed fences extending to EOF) while also accepting a
+    closing fence placed directly at the end of a code line (e.g.
+    ``ls /app``` ``) so single-line compact replies stay compatible.
+    """
+    if not text:
+        return []
+
+    segments: list[_MarkdownSegment] = []
+    prose_lines: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    fence_lang = ""
+    fence_lines: list[str] = []
+
+    for line in re.split(r"\r?\n", text):
+        if not in_fence:
+            match = _FENCE_OPEN_RE.match(line)
+            if match:
+                marker, raw_info = match.group(1), match.group(2)
+                if marker[0] == "`" and "`" in raw_info:
+                    prose_lines.append(line)
+                    continue
+                if prose_lines:
+                    segments.append(
+                        _MarkdownSegment(
+                            is_fenced=False,
+                            closed=True,
+                            language="",
+                            content="\n".join(prose_lines),
+                        )
+                    )
+                    prose_lines = []
+                info_tokens = raw_info.strip().split()
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+                fence_lang = info_tokens[0].lower() if info_tokens else ""
+                fence_lines = []
+                continue
+            prose_lines.append(line)
+            continue
+
+        stripped = line.strip(" \t")
+        if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+            segments.append(
+                _MarkdownSegment(
+                    is_fenced=True,
+                    closed=True,
+                    language=fence_lang,
+                    content="\n".join(fence_lines),
+                )
+            )
+            in_fence = False
+            fence_lines = []
+            continue
+
+        if fence_char == "`" and not fence_lines:
+            rstripped = line.rstrip(" \t")
+            body_part = rstripped.rstrip(fence_char)
+            trailing_len = len(rstripped) - len(body_part)
+            trailing_backslashes = len(body_part) - len(body_part.rstrip("\\"))
+            if (
+                trailing_len >= fence_len
+                and body_part.strip()
+                and trailing_backslashes % 2 == 0
+            ):
+                fence_lines.append(body_part)
+                segments.append(
+                    _MarkdownSegment(
+                        is_fenced=True,
+                        closed=True,
+                        language=fence_lang,
+                        content="\n".join(fence_lines),
+                    )
+                )
+                in_fence = False
+                fence_lines = []
+                continue
+
+        fence_lines.append(line)
+
+    if in_fence:
+        segments.append(
+            _MarkdownSegment(
+                is_fenced=True,
+                closed=False,
+                language=fence_lang,
+                content="\n".join(fence_lines),
+            )
+        )
+    elif prose_lines:
+        segments.append(
+            _MarkdownSegment(
+                is_fenced=False,
+                closed=True,
+                language="",
+                content="\n".join(prose_lines),
+            )
+        )
+
+    return segments
 
 
 def _parse_env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -221,13 +341,16 @@ def _has_affirmative_task_complete(text: str) -> bool:
     """Return True only when *text* contains an affirmative, non-code TASK_COMPLETE signal."""
     if not text:
         return False
-    prose = _FENCED_BLOCK_RE.sub("", text)
-    for line in prose.splitlines():
-        if not _TASK_COMPLETE_TOKEN_RE.search(line):
+    for segment in _split_markdown_segments(text):
+        if segment.is_fenced:
             continue
-        if _NEGATED_TASK_COMPLETE_RE.search(line):
-            continue
-        return True
+        for raw_line in segment.content.splitlines():
+            line = _INLINE_TRIPLE_BACKTICK_RE.sub("", raw_line)
+            if not _TASK_COMPLETE_TOKEN_RE.search(line):
+                continue
+            if _NEGATED_TASK_COMPLETE_RE.search(line):
+                continue
+            return True
     return False
 
 
@@ -1644,12 +1767,17 @@ class OpenClawExternalAgent(BaseAgent):
 
     @staticmethod
     def _extract_commands_from_text(text: str) -> list[str]:
-        blocks = re.findall(
-            r"(?im)^[ \t]*```(?:bash|sh|shell)[ \t]*\r?\n(.*?)(?:\r?\n)?[ \t]*```",
-            text,
-            re.DOTALL,
-        )
-        return [b.strip() for b in blocks if b.strip()]
+        commands: list[str] = []
+        for segment in _split_markdown_segments(text):
+            if (
+                segment.is_fenced
+                and segment.closed
+                and segment.language in _SHELL_FENCE_LANGS
+            ):
+                body = segment.content.strip()
+                if body:
+                    commands.append(body)
+        return commands
 
     @staticmethod
     def _is_agent_reply(data: dict[str, Any]) -> bool:
