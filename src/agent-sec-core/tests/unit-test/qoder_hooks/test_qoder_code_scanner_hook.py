@@ -348,3 +348,55 @@ def test_invalid_mode_writes_diagnostic_and_is_equivalent_to_unset(mock_cli) -> 
     assert "banana" in proc.stderr
     assert "rm -rf /secret/path" not in proc.stderr
     assert capture.exists()
+
+
+@pytest.mark.parametrize("mode", ["ask", "block", "deny"])
+@pytest.mark.parametrize(
+    "findings",
+    [
+        ["bad"],
+        [None, 42, "not-a-dict"],
+    ],
+)
+def test_non_dict_malformed_findings_fail_open(
+    mock_cli, mode: str, findings: list[object]
+) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps({"verdict": "deny", "findings": findings}),
+        extra={"CODE_SCANNER_MODE": mode},
+    )
+
+    proc = _run_hook(_pre_tool_input("rm -rf /secret/path"), env)
+
+    assert proc.returncode == 0
+    assert proc.stdout == ""
+    assert proc.stderr == ""
+
+
+def test_mixed_malformed_and_valid_findings_ignore_non_dicts(mock_cli) -> None:
+    env, _capture = mock_cli(
+        output=json.dumps(
+            {
+                "verdict": "warn",
+                "findings": [
+                    "bad",
+                    None,
+                    {
+                        "rule_id": "shell-recursive-delete",
+                        "severity": "warn",
+                        "desc_zh": "递归删除文件",
+                    },
+                ],
+            }
+        ),
+        extra={"CODE_SCANNER_MODE": "block"},
+    )
+
+    proc = _run_hook(_pre_tool_input("rm -rf /secret/path"), env)
+
+    output = _stdout_json(proc)
+    hook_output = output["hookSpecificOutput"]
+    assert hook_output["permissionDecision"] == "deny"
+    reason = hook_output["permissionDecisionReason"]
+    assert "Detected 1 risk finding(s)" in reason
+    assert "shell-recursive-delete" in reason
