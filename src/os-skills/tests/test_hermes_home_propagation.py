@@ -74,7 +74,12 @@ class HermesHomePropagationTests(unittest.TestCase):
 
     def test_maybe_start_gateway_exports_hermes_home_to_cli_subcommands(self) -> None:
         script = self._extract_functions(
-            "is_termux", "get_command_link_dir", "get_hermes_command_path", "maybe_start_gateway"
+            "is_termux",
+            "get_command_link_dir",
+            "get_hermes_command_path",
+            "_read_env_value",
+            "_is_env_enabled",
+            "maybe_start_gateway",
         ) + (
             'log_info() { :; }; log_success() { :; }; log_warn() { :; }\n'
             'can_use_tty() { return 0; }; prompt_yes_no() { return 0; }\n'
