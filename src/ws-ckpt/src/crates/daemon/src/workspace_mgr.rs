@@ -180,6 +180,12 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
             "workspace path is empty",
         ));
     }
+    if !std::path::Path::new(workspace).is_absolute() {
+        return Ok(error_resp(
+            ErrorCode::InvalidPath,
+            "init requires an absolute workspace path",
+        ));
+    }
     let workspace = strip_trailing_slashes(workspace);
     // Lock before resolving aliases or observing the rename-to-symlink gap.
     // Init is globally serialized; use stable path identities if
@@ -1071,6 +1077,35 @@ mod tests {
             Response::Error { code, .. } => assert_eq!(code, ErrorCode::InvalidPath),
             _ => panic!("expected InvalidPath error"),
         }
+    }
+
+    #[tokio::test]
+    async fn init_rejects_relative_path_before_bootstrap() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let state_dir = tmpdir.path().join("state");
+        let state = Arc::new(DaemonState::new(
+            test_config(),
+            test_backend(),
+            state_dir.clone(),
+        ));
+
+        for relative in ["ws-123abc", "../sibling", "./sibling"] {
+            let resp = init(&state, relative).await.unwrap();
+            match resp {
+                Response::Error { code, message } => {
+                    assert_eq!(code, ErrorCode::InvalidPath, "input {relative:?}");
+                    assert!(
+                        message.contains("absolute"),
+                        "input {relative:?}: {message}"
+                    );
+                }
+                other => panic!("expected InvalidPath error for {relative:?}, got {other:?}"),
+            }
+        }
+        assert!(
+            !state_dir.exists(),
+            "relative init must not bootstrap daemon state"
+        );
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .checkpoint_manager import (
+    CommandOutput,
     cwd_inside_workspace,
     cwd_inside_workspace_reason,
     get_manager,
@@ -54,6 +55,12 @@ def _warn_checkpoint_skipped(reason: str) -> None:
         "Run ws-ckpt-config view to check the configuration.",
         flush=True,
     )
+
+
+def _init_already_registered(output: CommandOutput) -> bool:
+    """Return True only for the CLI's confirmed AlreadyInitialized response."""
+    combined = f"{output.stdout}\n{output.stderr}"
+    return output.exit_code != 0 and "Error [AlreadyInitialized]:" in combined
 
 
 def _resolve_workspace_or_skip(
@@ -127,10 +134,11 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
     if _refuse_if_cwd_inside_workspace(resolved_workspace):
         return
 
-    # Idempotent: ws-ckpt init is a no-op if the workspace is already registered,
-    # so eager-init here avoids the implicit init-on-first-checkpoint cost.
+    # Eager-init avoids the implicit init-on-first-checkpoint cost. A confirmed
+    # live registration is already sufficient for this and later sessions; other
+    # failures still stop the hook before a baseline can be created.
     init_output = manager.init_workspace(workspace=resolved_workspace)
-    if init_output.exit_code != 0:
+    if init_output.exit_code != 0 and not _init_already_registered(init_output):
         print(
             f"[ws-ckpt] init failed ✗ {init_output.stderr.strip() or init_output.stdout.strip()}",
             flush=True,

@@ -560,6 +560,34 @@ class TestOnSessionStart:
         h._on_session_start()
         mgr.create_checkpoint.assert_called_once()
 
+    @patch("hermes.checkpoint_manager.os.getcwd", return_value="/other")
+    @patch("hermes.get_manager")
+    def test_second_session_keeps_baseline_after_already_initialized(
+        self, mock_get_mgr, _
+    ):
+        cfg = HermesPluginConfig(workspace="/ws", auto_checkpoint=True)
+        mgr = MagicMock(spec=CheckpointManager)
+        type(mgr).config = PropertyMock(return_value=cfg)
+        mgr.init_workspace.side_effect = [
+            CommandOutput(exit_code=0, stdout="ok", stderr=""),
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr="Error [AlreadyInitialized]: workspace is already registered: /ws",
+            ),
+        ]
+        mgr.create_checkpoint.return_value = CheckpointResult(
+            success=True, message="ok", snapshot="s1"
+        )
+        mock_get_mgr.return_value = mgr
+        import hermes as h
+
+        h._on_session_start()
+        h._on_session_start()
+
+        assert mgr.init_workspace.call_count == 2
+        assert mgr.create_checkpoint.call_count == 2
+
     def test_cron_lock_timeout_prints_lockdir_and_recovery(
         self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
     ):

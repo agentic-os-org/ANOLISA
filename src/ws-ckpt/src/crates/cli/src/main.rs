@@ -524,8 +524,8 @@ async fn run(cli: Cli) -> Result<()> {
             // workspace symlink is the daemon's re-init recovery path. Only
             // NotFound is conclusive — the daemon is privileged and may reach
             // paths this process cannot stat, so any other error goes to it.
-            // A workspace ID and an interrupted initialization are not plain
-            // missing paths: the daemon owns both decisions.
+            // An interrupted initialization is not a plain missing path: the
+            // daemon owns the backup-only recovery decision.
             if let Err(e) = std::fs::symlink_metadata(&workspace) {
                 if e.kind() == std::io::ErrorKind::NotFound
                     && !daemon_resolves_missing_init_target(&workspace)
@@ -1127,7 +1127,14 @@ fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) ->
 
 /// Resolve an init target as a filesystem path, including bare `ws-*` names.
 fn resolve_init_workspace_arg(workspace: &str) -> Result<String> {
-    resolve_path_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+    resolve_init_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+fn resolve_init_workspace_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+) -> Result<String> {
+    resolve_path_arg_from(cwd, workspace)
 }
 
 fn resolve_path_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
@@ -3385,6 +3392,44 @@ mod tests {
         assert_eq!(
             resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
             "ws-abc123"
+        );
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_treats_bare_ws_name_as_path() {
+        let cwd = std::path::PathBuf::from("/tmp/client");
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "ws-bare").unwrap(),
+            "/tmp/client/ws-bare"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(Some(&cwd), "/abs/path").unwrap(),
+            "/abs/path"
+        );
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_unrepresentable_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
+        let error = resolve_init_workspace_arg_from(Some(&cwd), "ws-bare").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
+    }
+
+    #[test]
+    fn resolve_init_workspace_arg_rejects_relative_selector_without_cwd() {
+        let error = resolve_init_workspace_arg_from(None, "ws-bare").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resolve_init_workspace_arg_from(None, "/abs/path").unwrap(),
+            "/abs/path"
         );
     }
 
