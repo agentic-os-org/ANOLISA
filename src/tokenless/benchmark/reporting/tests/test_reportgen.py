@@ -1676,6 +1676,27 @@ def test_l3_pure_stage_does_not_borrow_router_scores_or_timing(tmp_path):
     assert "不借用内容分派流程成绩" in report([pure], comparison=True)
 
 
+@pytest.mark.parametrize("pure_ms", [0, 2.5])
+def test_l3_keeps_worker_timings_separate(tmp_path, pure_ms):
+    path = data(tmp_path)["l3"]
+    doc = json.loads(path.read_text())
+    doc["scenarios"][0].update(
+        headroom_pure_rate=0.4,
+        headroom_pure_ms=pure_ms,
+        headroom_router_rate=0.5,
+        headroom_ms=7,
+        headroom_retention=[2, 3],
+    )
+    save(path, doc)
+    rows = {row.mode: row for row in l3(path) if row.side == "headroom"}
+    pure, router = rows["pure_stage"], rows["router"]
+    assert pure.latency_ms == [pure_ms] and pure.facts is None
+    assert router.latency_ms == [7] and router.facts == (2, 3)
+    rendered = report([pure, router], comparison=True)
+    assert "基础会话流程单独计时" in rendered
+    assert "共享参考流程时延" not in rendered
+
+
 def alias_rows(side="headroom", mode="router"):
     return [
         Row(

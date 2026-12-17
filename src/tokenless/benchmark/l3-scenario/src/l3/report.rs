@@ -62,6 +62,9 @@ pub struct ScenarioRow {
 
     /// The reference rate under its own benchmark's pipeline assembly.
     pub headroom_pure_rate: Option<f64>,
+    /// Worker time for the pure-stage assembly that the pipeline targets specify.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headroom_pure_ms: Option<f64>,
     /// The reference rate with ContentRouter, its recommended entry point.
     pub headroom_router_rate: Option<f64>,
     /// CCR markers the router output carries, each exported with its original.
@@ -240,16 +243,17 @@ impl Report {
                 }
             }
 
-            // The reference publishes latency targets for the pipeline scenarios;
-            // exceeding one is its own signal, on its own basis.
-            if let (Some(target), Some(actual)) = (row.headroom_target_ms, row.headroom_ms)
+            // The published pipeline timings exclude the extra ContentRouter stage.
+            if let (Some(target), Some(actual)) = (row.headroom_target_ms, row.headroom_pure_ms)
                 && actual > target
             {
                 gate.push(GateSignal {
                     subject: row.scenario.clone(),
                     side: Some("the reference".to_string()),
                     kind: "latency_target".to_string(),
-                    detail: format!("{actual:.1} ms against its own {target:.0} ms target"),
+                    detail: format!(
+                        "pure_stage took {actual:.1} ms against a {target:.0} ms target"
+                    ),
                 });
             }
 
@@ -350,6 +354,7 @@ mod tests {
             tokenless_ms: 0.0,
             tokenless_lifecycle: LifecycleSummary::default(),
             headroom_pure_rate: None,
+            headroom_pure_ms: None,
             headroom_router_rate: None,
             headroom_ccr_entries: None,
             headroom_retention: None,
@@ -433,7 +438,7 @@ mod tests {
     #[test]
     fn missing_headroom_target_is_not_a_latency_signal() {
         let mut base = row(Some(0.5), Some((5, 5)));
-        base.headroom_ms = Some(900.0);
+        base.headroom_pure_ms = Some(900.0);
         base.headroom_target_ms = None;
         let mut r = report(vec![base], vec![]);
         r.compute_gate();
@@ -441,13 +446,30 @@ mod tests {
     }
 
     #[test]
-    fn exceeding_a_published_target_is_flagged() {
+    fn latency_target_only_checks_the_pure_stage_assembly() {
         let mut base = row(Some(0.5), Some((5, 5)));
-        base.headroom_ms = Some(120.0);
         base.headroom_target_ms = Some(30.0);
+        base.headroom_ms = Some(120.0);
+        for time in [None, Some(10.0), Some(30.0)] {
+            base.headroom_pure_ms = time;
+            let mut r = report(vec![base.clone()], vec![]);
+            r.compute_gate();
+            assert!(r.gate.is_empty(), "pure_stage time {time:?}");
+        }
+    }
+
+    #[test]
+    fn slow_pure_stage_is_flagged_even_with_a_fast_router() {
+        let mut base = row(Some(0.5), Some((5, 5)));
+        base.headroom_target_ms = Some(30.0);
+        base.headroom_pure_ms = Some(42.0);
+        base.headroom_ms = Some(10.0);
         let mut r = report(vec![base], vec![]);
         r.compute_gate();
-        assert!(r.gate.iter().any(|g| g.kind == "latency_target"));
+        assert_eq!(r.gate.len(), 1);
+        assert_eq!(r.gate[0].kind, "latency_target");
+        assert!(r.gate[0].detail.contains("pure_stage"));
+        assert!(r.gate[0].detail.contains("42.0 ms"));
     }
 
     #[test]
