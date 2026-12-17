@@ -578,17 +578,30 @@ install_system_packages() {
 
     log_info "Checking ripgrep (fast file search)..."
     if command -v rg &> /dev/null; then
-        log_success "$(rg --version | head -1) found"
-        HAS_RIPGREP=true
+        local rg_out rg_ver
+        if rg_out="$(rg --version 2>/dev/null)" && [ -n "$rg_out" ]; then
+            rg_ver="$(printf '%s\n' "$rg_out" | head -1)"
+            log_success "$rg_ver found"
+            HAS_RIPGREP=true
+        else
+            log_warn "ripgrep found on PATH but 'rg --version' failed"
+            need_ripgrep=true
+        fi
     else
         need_ripgrep=true
     fi
 
     log_info "Checking ffmpeg (TTS voice messages)..."
     if command -v ffmpeg &> /dev/null; then
-        local ffmpeg_ver=$(ffmpeg -version 2>/dev/null | head -1 | awk '{print $3}')
-        log_success "ffmpeg $ffmpeg_ver found"
-        HAS_FFMPEG=true
+        local ffmpeg_out ffmpeg_ver
+        if ffmpeg_out="$(ffmpeg -version 2>/dev/null)" && [ -n "$ffmpeg_out" ]; then
+            ffmpeg_ver="$(printf '%s\n' "$ffmpeg_out" | head -1 | awk '{print $3}')"
+            log_success "ffmpeg ${ffmpeg_ver:-unknown} found"
+            HAS_FFMPEG=true
+        else
+            log_warn "ffmpeg found on PATH but 'ffmpeg -version' failed"
+            need_ffmpeg=true
+        fi
     else
         need_ffmpeg=true
     fi
