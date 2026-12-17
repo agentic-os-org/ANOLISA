@@ -1004,6 +1004,11 @@ check_venv_deps_satisfied() {
     return 0
 }
 
+can_rebuild_venv() {
+    # A failed dependency check alone does not identify a virtual environment.
+    [ -d venv ] && [ ! -L venv ] && [ -f venv/pyvenv.cfg ] && [ ! -L venv/pyvenv.cfg ]
+}
+
 # ============================================================================
 # Installation
 # ============================================================================
@@ -1045,7 +1050,9 @@ clone_repo() {
                 if [ "$DISTRO" = "termux" ]; then
                     inputs+=(constraints-termux.txt)
                 fi
-                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}"; then
+                # A retry marker must not be the first write into an unrelated directory.
+                if ! git diff --quiet "$previous_head" HEAD -- "${inputs[@]}" &&
+                    { can_rebuild_venv || check_venv_deps_satisfied; }; then
                     mkdir -p venv/.hermes-deps-pending
                 fi
             fi
@@ -1141,35 +1148,29 @@ setup_venv() {
         return 0
     fi
 
+    if [ -d venv ] && check_venv_deps_satisfied; then
+        log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
+        VENV_DEPS_OK=true
+        return 0
+    fi
+
+    if [ -e venv ] || [ -L venv ]; then
+        if ! can_rebuild_venv; then
+            log_error "Refusing to replace $INSTALL_DIR/venv. Move it aside or choose another --dir."
+            return 1
+        fi
+        log_info "Virtual environment exists but dependencies need updating, recreating..."
+        rm -rf venv
+    fi
+
     if [ "$DISTRO" = "termux" ]; then
         log_info "Creating virtual environment with Termux Python..."
-
-        if [ -d "venv" ]; then
-            if check_venv_deps_satisfied; then
-                log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
-                VENV_DEPS_OK=true
-                return 0
-            fi
-            log_info "Virtual environment exists but dependencies need updating, recreating..."
-            rm -rf venv
-        fi
-
         "$PYTHON_PATH" -m venv venv
         log_success "Virtual environment ready ($(./venv/bin/python --version 2>/dev/null))"
         return 0
     fi
 
     log_info "Creating virtual environment with Python $PYTHON_VERSION..."
-
-    if [ -d "venv" ]; then
-        if check_venv_deps_satisfied; then
-            log_success "Virtual environment already exists and dependencies are satisfied, skipping recreation"
-            VENV_DEPS_OK=true
-            return 0
-        fi
-        log_info "Virtual environment exists but dependencies need updating, recreating..."
-        rm -rf venv
-    fi
 
     # Use uv venv for faster creation (no pip bootstrap overhead)
     # --seed installs pip/setuptools/wheel so the pip fallback path works if uv pip fails
