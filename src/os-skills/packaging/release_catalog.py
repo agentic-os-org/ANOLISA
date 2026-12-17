@@ -60,10 +60,59 @@ def read_catalog(source: Path) -> List[Path]:
     return result
 
 
+def _table_starts(text: str) -> List[int]:
+    """Return offsets of top-level TOML table headers outside strings/comments."""
+    starts = []
+    multiline = None
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        if multiline is None and TABLE.match(line):
+            starts.append(offset)
+        single = None
+        index = 0
+        while index < len(line):
+            if multiline is not None:
+                if multiline == '"""' and line[index] == "\\":
+                    index += 2
+                    continue
+                if line.startswith(multiline, index):
+                    quote_char = multiline[0]
+                    index += 3
+                    extra = 0
+                    while extra < 2 and index < len(line) and line[index] == quote_char:
+                        index += 1
+                        extra += 1
+                    multiline = None
+                else:
+                    index += 1
+            elif single is not None:
+                if single == '"' and line[index] == "\\":
+                    index += 2
+                    continue
+                if line[index] == single:
+                    single = None
+                index += 1
+            elif line.startswith('"""', index):
+                multiline = '"""'
+                index += 3
+            elif line.startswith("'''", index):
+                multiline = "'''"
+                index += 3
+            elif line[index] in ('"', "'"):
+                single = line[index]
+                index += 1
+            elif line[index] == "#":
+                break
+            else:
+                index += 1
+        offset += len(line)
+    return starts
+
+
 def release_manifest(text: str, released: List[Path]) -> str:
     """Filter the manifest's two adapter arrays while preserving unrelated TOML."""
     names = {path.name for path in released}
-    starts = [match.start() for match in TABLE.finditer(text)]
+    starts = _table_starts(text)
     output = [text[: starts[0]]] if starts else [text]
     if SKILLS_KEY.search(output[0]):
         raise ValueError("unsupported top-level OS Skills adapter declaration")
