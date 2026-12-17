@@ -468,7 +468,7 @@ impl RawCliChildGuard {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        terminate_raw_cli_processes(child.id(), libc::SIGKILL);
+        RawCliProcesses::capture(child.id()).terminate(libc::SIGKILL);
         let _ = child.wait();
     }
 }
@@ -1087,20 +1087,24 @@ fn wait_for_raw_cli_output_with_readers(
     (stdout_reader, stderr_reader): RawCliOutputReaders,
 ) -> RawCliOutput {
     let pid = child.id();
+    let mut processes = RawCliProcesses::capture(pid);
     let status = match child.wait_timeout(RAW_CLI_TIMEOUT).expect("wait raw cli") {
         Some(status) => status,
         None => {
-            terminate_raw_cli_processes(pid, libc::SIGTERM);
+            // The relay is still alive here, so refresh the descendant snapshot
+            // before TERM and keep it for the complete escalation sequence.
+            processes = RawCliProcesses::capture(pid);
+            processes.terminate(libc::SIGTERM);
             thread::sleep(Duration::from_millis(100));
             if child
                 .try_wait()
                 .expect("poll raw cli after SIGTERM")
                 .is_none()
             {
-                terminate_raw_cli_processes(pid, libc::SIGKILL);
+                processes.terminate(libc::SIGKILL);
             }
             let status = child.wait().expect("wait killed raw cli");
-            terminate_raw_cli_processes(pid, libc::SIGKILL);
+            processes.terminate(libc::SIGKILL);
             let stdout = join_reader(stdout_reader, "stdout");
             let stderr = join_reader(stderr_reader, "stderr");
             panic!(
@@ -1113,9 +1117,9 @@ fn wait_for_raw_cli_output_with_readers(
         }
     };
 
-    terminate_raw_cli_processes(pid, libc::SIGTERM);
+    processes.terminate(libc::SIGTERM);
     thread::sleep(Duration::from_millis(50));
-    terminate_raw_cli_processes(pid, libc::SIGKILL);
+    processes.terminate(libc::SIGKILL);
     RawCliOutput {
         status,
         stdout: join_reader(stdout_reader, "stdout"),
@@ -1174,17 +1178,30 @@ fn join_reader(reader: JoinHandle<Vec<u8>>, label: &str) -> Vec<u8> {
         .unwrap_or_else(|_| panic!("join raw cli {label} reader"))
 }
 
-fn terminate_raw_cli_processes(pid: u32, signal: i32) {
-    // The managed shell can outlive the relay in its own session. Capture the
-    // descendant tree before signalling the parent group, then terminate every
-    // descendant without relying on the session directory's old PID suffix.
-    let descendants = descendant_pids(pid);
-    for child in &descendants {
-        terminate_pid(*child, signal);
-        terminate_pid(-*child, signal);
+struct RawCliProcesses {
+    pid: u32,
+    descendants: Vec<i32>,
+}
+
+impl RawCliProcesses {
+    fn capture(pid: u32) -> Self {
+        // The managed shell can outlive the relay in its own session. Capture
+        // the descendant tree before signalling the parent group, then retain
+        // it for the complete TERM/KILL escalation.
+        Self {
+            pid,
+            descendants: descendant_pids(pid),
+        }
     }
-    terminate_pid(pid as i32, signal);
-    terminate_process_group(pid, signal);
+
+    fn terminate(&self, signal: i32) {
+        for child in &self.descendants {
+            terminate_pid(*child, signal);
+            terminate_pid(-*child, signal);
+        }
+        terminate_pid(self.pid as i32, signal);
+        terminate_process_group(self.pid, signal);
+    }
 }
 
 fn descendant_pids(root: u32) -> Vec<i32> {
@@ -1482,6 +1499,15 @@ mod tests {
     }
 
     fn pid_is_alive(pid: i32) -> bool {
+        if let Ok(output) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+        {
+            let state = String::from_utf8_lossy(&output.stdout);
+            if state.trim().starts_with('Z') {
+                return false;
+            }
+        }
         let result = unsafe { libc::kill(pid, 0) };
         result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
     }
@@ -1498,9 +1524,16 @@ mod tests {
             .tempdir()
             .unwrap();
         let pid_file = root.path().join("child.pid");
+        let child_script = root.path().join("child.sh");
+        fs::write(
+            &child_script,
+            "trap '' TERM\necho $$ > \"$1\"\nexec sleep 30\n",
+        )
+        .unwrap();
         let mut parent = Command::new("sh")
-            .args(["-c", "setsid sleep 30 & echo $! > \"$1\"; wait", "sh"])
+            .args(["-c", "setsid sh \"$2\" \"$1\" & wait", "sh"])
             .arg(&pid_file)
+            .arg(&child_script)
             .spawn()
             .unwrap();
         let child_pid = wait_for_pid_file(&pid_file);
@@ -1509,17 +1542,24 @@ mod tests {
             "cleanup did not discover the detached session descendant"
         );
         let mut control = Command::new("sleep").arg("30").spawn().unwrap();
+        let processes = RawCliProcesses::capture(parent.id());
 
-        terminate_raw_cli_processes(parent.id(), libc::SIGTERM);
-        terminate_raw_cli_processes(parent.id(), libc::SIGKILL);
+        processes.terminate(libc::SIGTERM);
         assert!(
             parent
                 .wait_timeout(Duration::from_secs(5))
                 .unwrap()
                 .is_some(),
-            "parent process survived timeout cleanup"
+            "parent process survived SIGTERM"
+        );
+        assert!(
+            pid_is_alive(child_pid),
+            "detached descendant did not ignore SIGTERM as configured"
         );
 
+        // The parent is already reaped, so a fresh PPID snapshot cannot find
+        // the reparented child. The retained descendant set must still kill it.
+        processes.terminate(libc::SIGKILL);
         let deadline = Instant::now() + Duration::from_secs(5);
         while pid_is_alive(child_pid) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
