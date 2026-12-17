@@ -522,6 +522,11 @@ For a valid overwrite, an existing regular Markdown file that will be cleared
 may become a directory, such as `notes/old.md` for `notes/old.md/new.md`.
 The preview accounts for this conversion; symlink ancestors remain invalid.
 
+Before a whole-store clear, `overwrite` checks that `total_memories` matches
+the length of the `memories` array. This count excludes tasks. A mismatch
+stops both the preview and the import before any backup or write. Export the
+source again and check the preview before retrying.
+
 Before clearing a valid archive's destination, `overwrite` saves an AMA backup
 under `<mount>/.anolisa/import-backup-<ULID>.json`, readable only by its owner.
 Export, write or sync failure aborts before clearing or importing. The result
