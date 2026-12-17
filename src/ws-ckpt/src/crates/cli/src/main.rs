@@ -1122,7 +1122,7 @@ fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) ->
     if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
         return Ok(workspace.to_string());
     }
-    resolve_path_arg_from(cwd, workspace)
+    resolve_path_arg_from(cwd, workspace, true)
 }
 
 /// Resolve an init target as a filesystem path, including bare `ws-*` names.
@@ -1134,10 +1134,14 @@ fn resolve_init_workspace_arg_from(
     cwd: Option<&std::path::Path>,
     workspace: &str,
 ) -> Result<String> {
-    resolve_path_arg_from(cwd, workspace)
+    resolve_path_arg_from(cwd, workspace, false)
 }
 
-fn resolve_path_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
+fn resolve_path_arg_from(
+    cwd: Option<&std::path::Path>,
+    workspace: &str,
+    allow_workspace_id: bool,
+) -> Result<String> {
     let path = std::path::Path::new(workspace);
     // Convert to absolute path WITHOUT following symlinks
     if path.is_absolute() {
@@ -1154,8 +1158,13 @@ fn resolve_path_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Resu
         .into_os_string()
         .into_string()
         .map_err(|_| {
+            let guidance = if allow_workspace_id {
+                "pass an absolute path or a workspace ID"
+            } else {
+                "pass an absolute path"
+            };
             anyhow::anyhow!(
-                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; pass an absolute path or a workspace ID"
+                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; {guidance}"
             )
         })
 }
@@ -3360,6 +3369,12 @@ mod tests {
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
         let error = resolve_workspace_arg_from(Some(&cwd), "relws").unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("pass an absolute path or a workspace ID"),
+            "{error:#}"
+        );
         assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
         let dotted = resolve_workspace_arg_from(Some(&cwd), "./relws")
             .unwrap_err()
@@ -3415,6 +3430,11 @@ mod tests {
         let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
         let error = resolve_init_workspace_arg_from(Some(&cwd), "ws-bare").unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(
+            error.to_string().contains("pass an absolute path"),
+            "{error:#}"
+        );
+        assert!(!error.to_string().contains("workspace ID"), "{error:#}");
         assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
     }
 
