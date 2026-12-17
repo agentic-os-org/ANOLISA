@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -158,6 +159,34 @@ def test_unplanned_matrix_run_stays_in_inventory_only(
         "runs/earlier/run-result.json" in (tmp_path / "run-inventory.csv").read_text()
     )
     assert csv_path.read_text() == expected
+
+
+@pytest.mark.parametrize("frozen_window", [2, 5])
+def test_matrix_report_checks_frozen_campaign(
+    tmp_path: Path, frozen_window: int
+) -> None:
+    write_matrix_artifacts(tmp_path, "valid")
+    config_path = tmp_path / "campaign.json"
+    config = json.loads(config_path.read_text())
+    config_path.write_text(json.dumps(config, indent=2))
+    config["recovery"]["recovery_window_seconds"] = frozen_window
+    frozen_path = tmp_path / "frozen.json"
+    frozen_path.write_text(json.dumps(config, indent=2))
+    digest = hashlib.sha256(frozen_path.read_bytes()).hexdigest()
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"frozen": {"campaign_sha256": digest}}))
+
+    run_matrix_report(tmp_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    if frozen_window == 2:
+        assert final["verdict"] == "PASS"
+        assert final["optimization_claim_allowed"] is True
+    else:
+        assert final["verdict"] == "INCONCLUSIVE"
+        assert final["optimization_claim_allowed"] is False
+        issue = "campaign SHA-256 does not match the frozen manifest"
+        assert issue in final["issues"]
+        assert issue in (tmp_path / "final-report.md").read_text()
 
 
 @pytest.mark.parametrize("last", [500, 800])
