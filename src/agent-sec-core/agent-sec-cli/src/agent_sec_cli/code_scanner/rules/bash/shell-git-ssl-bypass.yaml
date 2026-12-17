@@ -6,6 +6,6 @@ desc_en: >-
 desc_zh: >-
   Git 命令禁用 SSL 证书验证，使仓库操作面临中间人攻击风险。
 regex: |-
-  \bGIT_SSL_NO_VERIFY\s*=\s*(true|1)\b
+  (?<![$\w])GIT_SSL_NO_VERIFY=
   |\bgit\b[^;|&\n]*-c[^;|&\n]*http\.sslVerify\s*=\s*false
 severity: warn

@@ -436,6 +436,12 @@ SHELL_GIT_SSL_BYPASS_CASES = [
     ("GIT_SSL_NO_VERIFY=1 git push", "bash", "shell-git-ssl-bypass", 1),
     ("export GIT_SSL_NO_VERIFY=true", "bash", "shell-git-ssl-bypass", 1),
     ("export GIT_SSL_NO_VERIFY=1", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY= git clone repo", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY=false git clone repo", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY=0 git clone repo", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY=yes git clone repo", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY==1 git clone repo", "bash", "shell-git-ssl-bypass", 1),
+    ("GIT_SSL_NO_VERIFY== git clone repo", "bash", "shell-git-ssl-bypass", 1),
     (
         "git -c http.sslVerify=false clone repo",
         "bash",
@@ -444,12 +450,10 @@ SHELL_GIT_SSL_BYPASS_CASES = [
     ),
     # === True Negatives ===
     ("git clone https://github.com/repo", "bash", "shell-git-ssl-bypass", 0),
-    (
-        "GIT_SSL_NO_VERIFY=false git clone repo",
-        "bash",
-        "shell-git-ssl-bypass",
-        0,
-    ),
+    ("[[ $GIT_SSL_NO_VERIFY == 1 ]]", "bash", "shell-git-ssl-bypass", 0),
+    ("[[ GIT_SSL_NO_VERIFY == 1 ]]", "bash", "shell-git-ssl-bypass", 0),
+    ('[ "$GIT_SSL_NO_VERIFY" = "1" ]', "bash", "shell-git-ssl-bypass", 0),
+    ("echo $GIT_SSL_NO_VERIFY=1", "bash", "shell-git-ssl-bypass", 0),
 ]
 
 SHELL_GIT_HTTP_CLONE_CASES = [
