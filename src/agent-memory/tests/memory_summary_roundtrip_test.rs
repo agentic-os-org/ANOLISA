@@ -388,4 +388,57 @@ fn memory_sessions_select_recent_sessions_by_time_after_ama_import() {
     );
     assert_eq!(all[1]["description"], "Notes for tie-a.");
     assert_eq!(all[2]["description"], "Notes for tie-z.");
+
+    assert_eq!(
+        memory_sessions(&destination, 0).unwrap(),
+        "(no historical sessions found)"
+    );
+    for limit in (1..=all.len() + 1).chain([usize::MAX]) {
+        let prefix: Vec<serde_json::Value> =
+            serde_json::from_str(&memory_sessions(&destination, limit).unwrap()).unwrap();
+        assert_eq!(prefix, all[..limit.min(all.len())], "limit {limit}");
+    }
+}
+
+#[test]
+fn memory_sessions_preserve_filename_fallback_and_last_header_values() {
+    use agent_memory::tools::session_history::memory_sessions;
+
+    let (_dir, svc) = service();
+    let summaries = svc.mount.root.join("facts/summary");
+    std::fs::create_dir_all(&summaries).unwrap();
+    std::fs::write(
+        summaries.join("fallback.md"),
+        "---\nother: value\n---\nsession_id: body only",
+    )
+    .unwrap();
+    std::fs::write(
+        summaries.join("named.md"),
+        "---\nsession_id: old\ncreated_at: old\nsession_id: \"last\"\ncreated_at: \"2026-12-11\"\n---\n  note  ",
+    )
+    .unwrap();
+
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&memory_sessions(&svc, 2).unwrap()).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["session_id"], "last");
+    assert_eq!(all[0]["created_at"], "2026-12-11");
+    assert_eq!(all[0]["description"], "note");
+    assert_eq!(all[1]["session_id"], "fallback");
+    assert_eq!(all[1]["created_at"], "");
+}
+
+#[test]
+fn zero_session_limit_still_reports_an_invalid_summary_directory() {
+    use agent_memory::tools::session_history::memory_sessions;
+
+    let (_dir, svc) = service();
+    let summaries = svc.mount.root.join("facts/summary");
+    std::fs::create_dir_all(summaries.parent().unwrap()).unwrap();
+    if summaries.is_dir() {
+        std::fs::remove_dir(&summaries).unwrap();
+    }
+    std::fs::write(&summaries, "not a directory").unwrap();
+    assert!(memory_sessions(&svc, 0).is_err());
+    assert!(memory_sessions(&svc, 1).is_err());
 }
