@@ -1709,18 +1709,26 @@ class TestShellEnvelopeUnwrap(unittest.TestCase):
                 self.assertTrue(request["capabilities"]["replace_with_text"])
 
         # A separate stderr keeps the dominant-field route: the slot is taken
-        # unconditionally only when the host merged both streams.
-        envelope = self._bash_envelope("x" * 50, "warning: unused variable")
-        result = _run_hook(
-            {"tool_name": "Bash", "tool_response": envelope},
-            agent_id="claude-code",
-            mock_tokenless_path=binary,
-            isolated_home=self.isolated_home,
-        )
-        self.assertEqual(result, {})
-        with open(os.path.join(self.tmpdir, "request.json")) as captured:
-            request = json.load(captured)
-        self.assertEqual(json.loads(request["content"]), envelope)
+        # unconditionally only for a non-empty stdout beside an empty stderr.
+        for stdout, stderr in (
+            ("x" * 50, "warning: unused variable"),
+            # An empty stdout is no stream to select. A Bash envelope without
+            # output keeps the envelope route it had before the slot existed.
+            ("", ""),
+        ):
+            with self.subTest(stderr=stderr, stdout_len=len(stdout)):
+                envelope = self._bash_envelope(stdout, stderr)
+                result = _run_hook(
+                    {"tool_name": "Bash", "tool_response": envelope},
+                    agent_id="claude-code",
+                    mock_tokenless_path=binary,
+                    isolated_home=self.isolated_home,
+                )
+                self.assertEqual(result, {})
+                with open(os.path.join(self.tmpdir, "request.json")) as captured:
+                    request = json.load(captured)
+                self.assertEqual(json.loads(request["content"]), envelope)
+                self.assertFalse(request["capabilities"]["replace_with_text"])
 
     def test_qoder_uses_stdout_text_slot_even_below_compression_threshold(self) -> None:
         binary = _create_mock_tokenless(self.tmpdir, "no-savings")

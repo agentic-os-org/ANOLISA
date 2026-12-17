@@ -188,10 +188,13 @@ def response(data: dict) -> ToolResult:
             tool == "Bash"
             and isinstance(envelope, dict)
             and isinstance(envelope.get("stdout"), str)
+            and envelope["stdout"]
             and envelope.get("stderr") == ""
         ):
-            # Claude Code merges stderr into stdout when exit status is 0, so
-            # the structured Bash envelope has one model-visible stream.
+            # A Bash envelope with an empty `stderr` has `stdout` as its only
+            # stream, for a failed command as for a successful one, so that
+            # slot is selected at any length. An empty `stdout` holds nothing
+            # to select and keeps the envelope route.
             field = ("stdout", envelope["stdout"])
         elif (
             tool == "Bash"
