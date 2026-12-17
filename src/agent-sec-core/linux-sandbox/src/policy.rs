@@ -208,17 +208,8 @@ impl FileSystemSandboxPolicy {
             .filter_map(|e| self.resolve_path(&e.path, cwd))
             .collect();
 
-        // For CWD entries, add cwd
-        for entry in &self.entries {
-            if entry.access.can_write()
-                && let FileSystemPath::Special {
-                    value: FileSystemSpecialPath::CurrentWorkingDirectory,
-                } = &entry.path
-                && let Ok(cwd_path) = AbsolutePathBuf::from_absolute_path(cwd)
-            {
-                roots.push(cwd_path);
-            }
-        }
+        let mut seen = HashSet::new();
+        roots.retain(|root| seen.insert(root.to_path_buf()));
 
         roots
             .into_iter()
@@ -376,7 +367,7 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
     };
 
     let trimmed = contents.trim();
-    let (_, gitdir_raw) = match trimmed.split_once(':') {
+    let (key, gitdir_raw) = match trimmed.split_once(':') {
         Some(parts) => parts,
         None => {
             error!(
@@ -386,6 +377,13 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
             return None;
         }
     };
+    if key.trim() != "gitdir" {
+        error!(
+            "Expected {path} to start with 'gitdir:' prefix",
+            path = dot_git.as_path().display()
+        );
+        return None;
+    }
 
     let gitdir_raw = gitdir_raw.trim();
     if gitdir_raw.is_empty() {
@@ -427,4 +425,54 @@ fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf
     }
 
     Some(gitdir_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn get_writable_roots_deduplicates_cwd_entries() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let cwd = temp_dir.path();
+        let policy = FileSystemSandboxPolicy::restricted(vec![
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Special {
+                    value: FileSystemSpecialPath::CurrentWorkingDirectory,
+                },
+                access: FileSystemAccessMode::Write,
+            },
+            FileSystemSandboxEntry {
+                path: FileSystemPath::Path {
+                    path: AbsolutePathBuf::from_absolute_path(cwd).expect("abs cwd"),
+                },
+                access: FileSystemAccessMode::Write,
+            },
+        ]);
+
+        let roots = policy.get_writable_roots_with_cwd(cwd);
+        assert_eq!(roots.len(), 1, "expected deduplicated CWD writable root");
+        assert_eq!(roots[0].root.as_path(), cwd);
+    }
+
+    #[test]
+    fn resolve_gitdir_requires_gitdir_prefix() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let target = temp_dir.path().join("real-gitdir");
+        std::fs::create_dir(&target).expect("create gitdir");
+        let dot_git = temp_dir.path().join(".git");
+        let dot_git_abs = AbsolutePathBuf::from_absolute_path(&dot_git).expect("abs .git");
+
+        std::fs::write(&dot_git, format!("other: {}\n", target.display())).expect("write");
+        assert_eq!(resolve_gitdir_from_file(&dot_git_abs), None);
+
+        std::fs::write(&dot_git, format!("gitdir: {}\n", target.display())).expect("write");
+        assert_eq!(
+            resolve_gitdir_from_file(&dot_git_abs)
+                .as_ref()
+                .map(AbsolutePathBuf::as_path),
+            Some(target.as_path())
+        );
+    }
 }
