@@ -198,6 +198,27 @@ class TestCheckpointManager:
         assert result.snapshot == "abc123"
 
     @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_skip_warning_in_created_id_is_not_a_skip(self, mock_run):
+        snapshot_id = "notes Empty workspace, no snapshot created. copy"
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout=f"\x1b[32m✓ Checkpoint created: {snapshot_id}\x1b[0m\n",
+            stderr="",
+        )
+        result = self._make("/ws").create_checkpoint(snapshot_id=snapshot_id)
+        assert result.success and not result.skipped
+        assert result.snapshot == snapshot_id
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
+    def test_plain_skip_line_on_stdout(self, mock_run):
+        mock_run.return_value = MagicMock(
+            returncode=0,
+            stdout="Empty workspace, no snapshot created.\r\nCompleted in 0.001s\n",
+            stderr="",
+        )
+        assert self._make("/ws").create_checkpoint(snapshot_id="empty").skipped
+
+    @patch("hermes.checkpoint_manager.subprocess.run")
     def test_create_checkpoint_skipped_from_stderr(self, mock_run):
         mock_run.return_value = MagicMock(
             returncode=0,

@@ -220,6 +220,21 @@ describe("BtrfsManager with mocked executor", () => {
     expect(r.success).toBe(false);
   });
 
+  it("caches a created snapshot even when its ID is the skip warning", async () => {
+    const mgr = new BtrfsManager(cfg);
+    const exec = (mgr as any).executor;
+    exec.init = vi.fn().mockResolvedValue(ok());
+    exec.list = vi.fn().mockResolvedValue(ok("[]"));
+    await mgr.initialize("/ws");
+
+    const id = "Empty workspace, no snapshot created.";
+    exec.checkpoint = vi.fn().mockResolvedValue(ok('\u001b[32m✓ Checkpoint created: ' + id + '\u001b[0m\n'));
+    const result = await mgr.createCheckpoint({ id });
+    expect(result.snapshot).toBe(id);
+    expect(result.skipped).not.toBe(true);
+    expect(mgr.getStore().getAll().map(item => item.snapshot)).toEqual([id]);
+  });
+
   it("createCheckpoint detects skipped (empty workspace)", async () => {
     const mgr = new BtrfsManager(cfg);
     const exec = (mgr as any).executor;

@@ -5,7 +5,7 @@
  * They access shared state via the pluginState singleton.
  */
 
-import { CommandExecutor, extractTiming } from "./commands.js";
+import { CommandExecutor, checkpointSkipReason, extractTiming } from "./commands.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
 import {
@@ -74,10 +74,9 @@ export async function handleCheckpoint(
       if (output.exitCode !== 0) {
         return { text: mapErrorToLLMMessage(output.stderr, { id }), isError: true };
       }
+      const reason = checkpointSkipReason(output);
+      if (reason) return { text: reason, isError: false };
       const timing = extractTiming(output.stdout);
-      if (`${output.stdout}\n${output.stderr}`.includes("Empty workspace, no snapshot created.")) {
-        return { text: 'Empty workspace, no snapshot created.', isError: false };
-      }
       return { text: `Checkpoint created: ${id}${timing}`, isError: false };
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);

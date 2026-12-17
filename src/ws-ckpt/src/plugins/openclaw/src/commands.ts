@@ -375,6 +375,18 @@ export function isWorkspacePathSelector(workspace: string): boolean {
   return workspace === "." || workspace === ".." || /[/\\]/.test(workspace);
 }
 
+/** A created snapshot ID may itself contain the entire skip warning. */
+export function checkpointSkipReason(output: CommandOutput): string | undefined {
+  const reason = "Empty workspace, no snapshot created.";
+  for (const stream of [output.stderr, output.stdout]) {
+    for (const line of stream.split("\n")) {
+      const text = line.replace(/\x1b\[[0-9;]*m/g, "").trim();
+      if (text === reason || text === "⚠ " + reason) return reason;
+    }
+  }
+  return undefined;
+}
+
 export function extractTiming(stdout: string): string {
   const match = stdout.match(/^(Completed in .+|Failed after .+)$/m);
   return match ? ` (${match[1]})` : "";

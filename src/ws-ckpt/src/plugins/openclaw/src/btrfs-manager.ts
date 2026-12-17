@@ -6,7 +6,7 @@
  * {@link CommandExecutor} and maintaining a local {@link SnapshotStore} cache.
  */
 
-import { CommandExecutor, extractTiming, isWorkspacePathSelector } from "./commands.js";
+import { CommandExecutor, checkpointSkipReason, extractTiming, isWorkspacePathSelector } from "./commands.js";
 import { SnapshotStore } from "./snapshot-store.js";
 import type {
   CheckpointResult,
@@ -167,9 +167,9 @@ export class BtrfsManager {
         };
       }
 
-      // The CLI reports CheckpointSkipped on stderr while keeping exit code 0.
-      if (`${output.stdout}\n${output.stderr}`.includes("Empty workspace, no snapshot created.")) {
-        return { success: true, skipped: true, reason: 'Empty workspace, no snapshot created.', message: 'Empty workspace, no snapshot created.' };
+      const reason = checkpointSkipReason(output);
+      if (reason) {
+        return { success: true, skipped: true, reason, message: reason };
       }
 
       // Use the ID sent to the CLI directly — stdout may contain

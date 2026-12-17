@@ -433,6 +433,20 @@ describe("handlers — explicit workspace", () => {
     expect(r.text).toContain("boom");
   });
 
+  it("preserves the skip warning inside a created ID in an explicit workspace", async () => {
+    const id = "notes Empty workspace, no snapshot created. copy";
+    promisifiedMock.mockResolvedValue({ stdout: "✓ Checkpoint created: " + id, stderr: "" });
+    const result = await handleCheckpoint(JSON.stringify({ id, workspace: "/explicit" }));
+    expect(result).toEqual({ text: "Checkpoint created: " + id, isError: false });
+  });
+
+  it("recognizes a plain skip line before timing on stdout", async () => {
+    const reason = "Empty workspace, no snapshot created.";
+    promisifiedMock.mockResolvedValue({ stdout: reason + "\r\nCompleted in 0.001s\n", stderr: "" });
+    const result = await handleCheckpoint(JSON.stringify({ id: "empty", workspace: "/explicit" }));
+    expect(result).toEqual({ text: reason, isError: false });
+  });
+
   it("checkpoint explicit workspace skipped (empty)", async () => {
     promisifiedMock.mockResolvedValue({
       stdout: "",

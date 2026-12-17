@@ -244,14 +244,18 @@ class CheckpointManager:
                 message=map_error_to_message(output.stderr, {"id": snapshot_id}),
             )
 
-        # CheckpointSkipped is a successful CLI response reported on stderr.
-        combined_output = f"{output.stdout}\n{output.stderr}"
-        if "Empty workspace, no snapshot created." in combined_output:
+        # The CLI also echoes the snapshot ID, which may contain the warning.
+        reason = "Empty workspace, no snapshot created."
+        if any(
+            re.sub(r"\x1b\[[0-9;]*m", "", line).strip() in (reason, f"⚠ {reason}")
+            for stream in (output.stderr, output.stdout)
+            for line in stream.split("\n")
+        ):
             return CheckpointResult(
                 success=True,
                 skipped=True,
-                reason="Empty workspace, no snapshot created.",
-                message="Empty workspace, no snapshot created.",
+                reason=reason,
+                message=reason,
             )
 
         return CheckpointResult(
