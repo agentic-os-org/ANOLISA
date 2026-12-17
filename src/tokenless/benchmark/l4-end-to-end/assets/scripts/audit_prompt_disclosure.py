@@ -107,6 +107,15 @@ def summarise(subset, label):
     }
 
 
+def _mentions_path(text, path):
+    """Match a repository path or basename on path-token boundaries."""
+    if not path:
+        return False
+    return re.search(
+        r"(?<![\w.-])" + re.escape(path) + r"(?![\w./\\-])", text
+    ) is not None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     # Default to the deployed workspace layout. The shard list is installed by
@@ -148,9 +157,12 @@ def main():
         # systematically overstates disclosure. gold_files_named is therefore the
         # strict full-path count; looser basename-only hits are reported beside
         # it rather than inflating it.
-        named_by_path = sum(1 for f in files if f in norm)
+        named_by_path = sum(1 for f in files if _mentions_path(norm, f))
         named_by_basename = sum(
-            1 for f in files if f not in norm and os.path.basename(f) in norm
+            1
+            for f in files
+            if not _mentions_path(norm, f)
+            and _mentions_path(norm, os.path.basename(f))
         )
         rows.append({
             "instance_id": iid,
@@ -184,7 +196,7 @@ def main():
         # counted either a full path or a basename hit. Common basenames produce
         # false positives, so the strict headline uses full paths only and keeps
         # basename-only hits in a separate per-instance field.
-        "named_definition": "full gold path only; basename-only hits reported separately",
+        "named_definition": "bounded full gold path only; basename-only hits reported separately",
     }
     payload = json.dumps({"summary": summary, "instances": rows}, ensure_ascii=False)
     if args.out == "-":
