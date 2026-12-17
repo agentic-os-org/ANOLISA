@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile discovery must not publish an incomplete mixed-format export."""
+"""Profile discovery must visit each selected directory exactly once."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -54,6 +55,33 @@ def _sqlite_profile(root: Path, name: str) -> Path:
     # Discovery tests identify the unsupported store without opening its schema.
     store.touch()
     return profile
+
+
+@pytest.mark.parametrize("explicit_profiles", [False, True])
+def test_profile_aliases_do_not_repeat_traces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_profiles: bool
+) -> None:
+    root = tmp_path / "profiles"
+    first = _jsonl_profile(root, "case-a")
+    # A distinct profile with the same session ID and filename still counts.
+    second = shutil.copytree(first, root / "second")
+    directories = None
+    if explicit_profiles:
+        monkeypatch.chdir(tmp_path)
+        directories = [first, first.relative_to(tmp_path), second]
+    else:
+        try:
+            (root / "current").symlink_to(first, target_is_directory=True)
+        except OSError as error:
+            pytest.skip(f"directory symlinks unavailable: {error}")
+
+    traces = iter_openclaw_jsonl_traces(profiles_root=root, profile_dirs=directories, start_ns=0, end_ns=2)
+
+    session = Path("agents/case-a/sessions/session.jsonl")
+    assert sorted(Path(trace["session_file"]).resolve() for trace in traces) == [
+        (first / session).resolve(),
+        (second / session).resolve(),
+    ]
 
 
 @pytest.mark.parametrize("sqlite_first", [False, True])

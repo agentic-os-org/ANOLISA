@@ -473,6 +473,10 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
+If multiple paths point to the same OpenClaw profile directory, collection
+reads it once per invocation. Distinct profile directories still count
+separately even when they contain matching session IDs.
+
 Concurrent recorders publish each completed session under a distinct `traceN.json` name.
 Analysis can run during recording and reads only numbered traces whose contents have
 been written and closed. On filesystems without hard links, run the same version of
