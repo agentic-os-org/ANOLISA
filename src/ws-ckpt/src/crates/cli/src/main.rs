@@ -37,7 +37,7 @@ const WATCHER_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const DEFAULT_LIST_PAGE_LIMIT: u32 = 1000;
 /// Maximum attempts for a CLI auto-generated checkpoint ID when the daemon
 /// reports `ErrorCode::SnapshotAlreadyExists`.
-const AUTO_ID_MAX_ATTEMPTS: usize = 16;
+const AUTO_ID_MAX_ATTEMPTS: usize = 3;
 
 // JSON output buffer: handlers stage their payload here so main() can wrap
 // it with `elapsed_secs` and emit a single JSON object on stdout.
