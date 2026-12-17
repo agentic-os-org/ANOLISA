@@ -23,6 +23,36 @@ shift
 # values containing *, ? or [] against the current directory.
 MODULE_PARAMS=("$@")
 
+_escape_ere() {
+    local s="$1" out="" i c
+    for ((i = 0; i < ${#s}; i++)); do
+        c="${s:i:1}"
+        case "$c" in
+            '.'|'['|']'|'\'|'*'|'^'|'$'|'('|')'|'+'|'?'|'{'|'}'|'|') out+="\\$c" ;;
+            *) out+="$c" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+print_recent_dmesg() {
+    local tail_lines="$1"
+    local mod_re kmod_re token_re matches
+    mod_re="$(_escape_ere "$MODULE_NAME")"
+    kmod_re="$(_escape_ere "$KERNEL_MODULE_NAME")"
+    if [ "$kmod_re" != "$mod_re" ]; then
+        token_re="(${mod_re}|${kmod_re})"
+    else
+        token_re="$mod_re"
+    fi
+    matches="$(dmesg | grep -i -E "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" || true)"
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches" | tail -n "$tail_lines"
+    else
+        echo "No logs found"
+    fi
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 
@@ -131,7 +161,7 @@ echo ""
 
 # View kernel logs
 echo -e "${BLUE}Step 6: Kernel Logs (dmesg)${NC}"
-dmesg | tail -10 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 10
 echo ""
 
 # Test duration
@@ -158,7 +188,7 @@ echo ""
 
 # Final kernel logs
 echo -e "${BLUE}Step 10: Final Kernel Logs${NC}"
-dmesg | tail -5 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 5
 echo ""
 
 # Summary
