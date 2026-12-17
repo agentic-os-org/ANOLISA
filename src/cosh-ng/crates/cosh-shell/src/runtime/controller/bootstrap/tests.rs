@@ -33,6 +33,18 @@ fn temp_session_dir_guard_removes_session_directory_on_drop() {
 }
 
 #[test]
+fn raw_session_work_dirs_are_unique() {
+    let first = raw_session_work_dir().expect("first raw session dir");
+    let _first_cleanup = TempSessionDir::new(first.clone());
+    let second = raw_session_work_dir().expect("second raw session dir");
+    let _second_cleanup = TempSessionDir::new(second.clone());
+
+    assert!(first.is_dir());
+    assert!(second.is_dir());
+    assert_ne!(first, second);
+}
+
+#[test]
 fn resume_forces_enhanced_marker_path_for_r2() {
     // #R2 A11: a resume under a Native default must be upgraded to Enhanced,
     // and Enhanced must carry markers (the R2 branch is gated on marker_path
