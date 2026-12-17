@@ -64,6 +64,14 @@ rust-version = "1.89"
 repository = "https://github.com/alibaba/anolisa"
 publish = false
 
+# Keep the daemon and its dependencies in a separate output directory so
+# packaging can still use the regular release profile for short-lived tools.
+[profile.daemon-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+
 [workspace.dependencies]
 asc-policy-repository-sqlite = { path = "crates/asc-policy-repository-sqlite" }
 asc-policy-runtime = { path = "crates/asc-policy-runtime" }

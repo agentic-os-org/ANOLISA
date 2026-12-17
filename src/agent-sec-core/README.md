@@ -665,6 +665,14 @@ source for environment variables and host-specific mode semantics:
 
 ## Development
 
+`make build-cli-v2` uses the `daemon-release` Cargo profile for the daemon
+and its dependencies (`opt-level = "z"`, Fat LTO and one codegen unit).
+This prioritizes a smaller resident footprint and can increase authorization
+latency. The CLI and helpers keep the standard release profile.
+Install from `target/v2/bin`. The portable raw archive keeps its glibc 2.28
+baseline. Native ALinux 4 x86_64 RPM builds probe the linker and loader
+before enabling RELR. The build needs `readelf` to check the resulting ELF.
+
 ```bash
 # Build everything (sandbox, V2 Rust CLI/daemon, all adapters, skills, component manifest)
 make build-all
