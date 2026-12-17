@@ -437,10 +437,12 @@ TOON；独立脚本 `response-diagnostics` 也已随 `[tokenless:env]` 环境诊
 DSH 默认关闭 `tools/pre-execute` RTK 重试建议（设置 `rtkEnabled: true` 可按需开启）。
 PostTool 阶段，DSH 把可替换的单文本结果——以及非 `isError`、无 `signal`、非 `timedOut` 的
 可替换结构化命令失败结果——连同 `exit_code` 和 `replace_output: true`
-交给 PostTool Core（环境错误归因已下线）。成功的前台 Shell 结果若在结构化 `result.value` 中同时带有
-非空且未截断的 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架（stdout，随后是 `[stderr]` 段）
-开头，则只把 `stdout` 流交给 Core；替换值由压缩后的 `stdout`、原 `stderr` 段和渲染文本其后的宿主内容
-（如 `[exit code: N]`）重新拼成，并且只在整体变短时采用，其余结果仍提交渲染文本。普通成功结果与可替换
+交给 PostTool Core（环境错误归因已下线）。成功的前台 Shell 结果若在结构化 `result.value` 中带有
+`stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架（stdout，随后是 `[stderr]` 段）
+开头，则只把较长的一段流交给 Core：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值由压缩后的这段流、
+另一段流和渲染文本其后的宿主内容（如 `[exit code: N]`）重新拼成，并且只在整体变短时采用。被截断的流
+不交给 Core：`stdout` 被截断时整个结果提交渲染文本，较长的 `stderr` 被截断时同样如此；`stderr` 较短且被
+截断时，`stdout` 照常交给 Core，`stderr` 连同它的截断提示原样保留。其余结果仍提交渲染文本。普通成功结果与可替换
 结构化失败均声明恢复可用；Marker 中的
 `tokenless retrieve` 由已有 Shell Tool 执行后，Adapter 从实际的
 `exec.arguments.command` 识别成功的单条恢复命令，并把输出标记为 Retrieve Result，确保
