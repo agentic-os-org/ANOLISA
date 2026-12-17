@@ -620,10 +620,9 @@ fn double_quoted_scalar_end(raw: &str, start: usize) -> Option<usize> {
     }
     while let Some((index, ch)) = chars.next() {
         if ch == '\\' {
-            if let Some((_, escaped)) = chars.next() {
-                if escaped == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
-                    chars.next();
-                }
+            let escaped = chars.next().map(|(_, escaped)| escaped);
+            if escaped == Some('\r') && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                chars.next();
             }
             continue;
         }
@@ -656,7 +655,6 @@ fn block_scalar_span(raw: &str, start: usize, line_start: usize) -> Option<(usiz
                 }
                 cursor += 1;
             }
-            b' ' | b'\t' => break,
             _ => break,
         }
     }
