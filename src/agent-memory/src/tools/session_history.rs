@@ -4,10 +4,14 @@
 //! - `memory_sessions`: list historical session summaries from facts/summary/
 //! - `memory_timeline`: show tool call log from a specific session
 
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
@@ -45,16 +49,74 @@ pub struct TimelineEntry {
     pub error: Option<String>,
 }
 
+// Display order puts the worst retained session at the top of the max-heap.
+struct RankedSession {
+    time: Option<DateTime<Utc>>,
+    path: PathBuf,
+    summary: SessionSummary,
+}
+
+impl RankedSession {
+    fn compare_key(
+        &self,
+        time: &Option<DateTime<Utc>>,
+        created_at: &str,
+        session_id: &str,
+        path: &Path,
+    ) -> Ordering {
+        compare_created_at_descending(
+            (
+                &self.time,
+                &self.summary.created_at,
+                &self.summary.session_id,
+            ),
+            (time, created_at, session_id),
+        )
+        .then_with(|| self.path.as_path().cmp(path))
+    }
+}
+
+impl Ord for RankedSession {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare_key(
+            &other.time,
+            &other.summary.created_at,
+            &other.summary.session_id,
+            &other.path,
+        )
+    }
+}
+
+impl PartialOrd for RankedSession {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedSession {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedSession {}
+
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
+    const EMPTY: &str = "(no historical sessions found)";
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions = Vec::new();
-
     if !summary_dir.exists() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
 
-    for entry in std::fs::read_dir(&summary_dir)? {
+    // Opening the directory can still fail, even when no summaries are requested.
+    let entries = std::fs::read_dir(&summary_dir)?;
+    if limit == 0 {
+        return Ok(EMPTY.to_string());
+    }
+
+    let mut sessions = BinaryHeap::<RankedSession>::new();
+    for entry in entries {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
@@ -68,54 +130,46 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
             Err(_) => continue,
         };
 
-        let fm = parse_frontmatter_flat(&content);
+        let (session_id, created_at) = session_fields(&content);
+        let session_id = session_id
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy());
+        let time = parse_created_at(created_at);
+
+        // Keep at most limit summaries. Skip body parsing for entries outside the cutoff.
+        if sessions.len() == limit {
+            if sessions.peek().is_some_and(|last| {
+                last.compare_key(&time, created_at, &session_id, &path)
+                    .is_le()
+            }) {
+                continue;
+            }
+            sessions.pop();
+        }
+
         let body = extract_body(&content);
-
-        let session_id = fm.get("session_id").cloned().unwrap_or_else(|| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
-        });
-        let created_at = fm.get("created_at").cloned().unwrap_or_default();
-
-        // Parse tool_calls count from content
-        let tool_calls = parse_count_from_body(&body);
-        let tools_used = parse_list_from_body(&body, "tools:");
-        let files_modified = parse_list_from_body(&body, "files:");
-
-        sessions.push((
-            parse_created_at(&created_at),
-            path,
-            SessionSummary {
-                session_id,
-                created_at,
-                tool_calls,
-                tools_used,
-                files_modified,
+        sessions.push(RankedSession {
+            time,
+            summary: SessionSummary {
+                session_id: session_id.into_owned(),
+                created_at: created_at.to_owned(),
+                tool_calls: parse_count_from_body(body),
+                tools_used: parse_list_from_body(body, "tools:"),
+                files_modified: parse_list_from_body(body, "files:"),
                 description: body.chars().take(200).collect(),
             },
-        ));
+            path,
+        });
     }
-
-    sessions.sort_by(
-        |(left_time, left_path, left), (right_time, right_path, right)| {
-            compare_created_at_descending(
-                (left_time, &left.created_at, &left.session_id),
-                (right_time, &right.created_at, &right.session_id),
-            )
-            .then_with(|| left_path.cmp(right_path))
-        },
-    );
-    let sessions: Vec<_> = sessions
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, summary)| summary)
-        .collect();
 
     if sessions.is_empty() {
-        return Ok("(no historical sessions found)".to_string());
+        return Ok(EMPTY.to_string());
     }
+    let sessions: Vec<_> = sessions
+        .into_sorted_vec()
+        .into_iter()
+        .map(|item| item.summary)
+        .collect();
 
     svc.audit_log(
         AuditEntry::new("memory_sessions")
@@ -206,31 +260,37 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
 
 // ── Helpers ─────────────────────────────────────────────────────
 
-fn parse_frontmatter_flat(content: &str) -> std::collections::HashMap<String, String> {
-    let mut fm = std::collections::HashMap::new();
-    if let Some(rest) = content.strip_prefix("---\n") {
-        if let Some(end) = rest.find("\n---") {
-            for line in rest[..end].lines() {
-                if let Some((key, value)) = line.split_once(": ") {
-                    let key = key.trim();
-                    let value = value.trim().trim_matches('"');
-                    if !key.starts_with(' ') && !key.starts_with('-') {
-                        fm.insert(key.to_string(), value.to_string());
-                    }
-                }
-            }
+// Keep the flat reader's fence and last-value rules, but borrow only the ranking keys.
+fn session_fields(content: &str) -> (Option<&str>, &str) {
+    let Some((header, _)) = content
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---"))
+    else {
+        return (None, "");
+    };
+    let mut session_id = None;
+    let mut created_at = "";
+    for line in header.lines() {
+        let Some((key, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key.trim() {
+            "session_id" => session_id = Some(value),
+            "created_at" => created_at = value,
+            _ => {}
         }
     }
-    fm
+    (session_id, created_at)
 }
 
-fn extract_body(content: &str) -> String {
+fn extract_body(content: &str) -> &str {
     // Same fence rule as the canonical key reader, so a file that ends at its
     // closing fence yields an empty body instead of the raw fence block
     // (GH-3580).
     match super::frontmatter::split(content) {
-        Some((_, body)) => body.trim().to_string(),
-        None => content.trim().to_string(),
+        Some((_, body)) => body.trim(),
+        None => content.trim(),
     }
 }
 
@@ -925,8 +985,9 @@ mod tests {
     #[test]
     fn parse_frontmatter_basic() {
         let content = "---\nsession_id: ses_abc\ncreated_at: 2026-06-11T10:00:00Z\n---\nBody";
-        let fm = parse_frontmatter_flat(content);
-        assert_eq!(fm.get("session_id").unwrap(), "ses_abc");
+        let (session_id, created_at) = session_fields(content);
+        assert_eq!(session_id, Some("ses_abc"));
+        assert_eq!(created_at, "2026-06-11T10:00:00Z");
     }
 
     #[test]
@@ -1455,6 +1516,6 @@ mod tests {
             .expect("rule_session_summary always emits one summary fact");
 
         let md = summary.to_markdown(); // exactly what writer.rs puts on disk
-        assert_eq!(parse_count_from_body(&extract_body(&md)), entries.len());
+        assert_eq!(parse_count_from_body(extract_body(&md)), entries.len());
     }
 }
