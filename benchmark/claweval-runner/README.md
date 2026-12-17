@@ -713,6 +713,9 @@ even if it retains successful trials. In `report.json`, `overall_passed` is
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.
+On POSIX systems where Python uses an ASCII filesystem encoding, the script
+uses UTF-8 filename bytes for a configured `trace_dir` and displays UTF-8
+output filenames in the write confirmation.
 
 | Issue | Fix |
 |---|---|
