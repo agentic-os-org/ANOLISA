@@ -475,14 +475,14 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             ),
             (
                 "run_command",
-                "Bash",
+                "run_command",
                 f"{_PIPE_BANNER}{framed}\n[exit code: 0]\n",
                 out,
                 0,
             ),
             (
                 "run_command budget cut",
-                "Bash",
+                "run_command",
                 f"{_PIPE_BANNER}{head}{cut}",
                 head,
                 None,
@@ -490,7 +490,7 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             # The pipe limit is the host's constant, not part of the wording.
             (
                 "run_command with another pipe limit",
-                "Bash",
+                "run_command",
                 f'{_PIPE_BANNER.replace("32 MiB", "64 MiB")}{framed}\n[exit code: 0]\n',
                 out,
                 0,
@@ -499,8 +499,35 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             # ``run_command`` result whose full output it retained.
             (
                 "run_command budget cut with exit status",
-                "Bash",
+                "run_command",
                 f"{_PIPE_BANNER}{head}{cut}\n[exit code: 3]",
+                head,
+                3,
+            ),
+            (
+                "run_command retained tail",
+                "run_command",
+                f"{_PIPE_BANNER}{head}{cut}\n[exit code: 3]\n"
+                "[Retained output result_id: r-1. Use read_tool_result "
+                "with tail=true for the end.]",
+                head,
+                3,
+            ),
+            (
+                "run_command retained redacted tail",
+                "run_command",
+                f"{_PIPE_BANNER}{head}{cut}\n[exit code: 3]\n"
+                "[Retained output result_id: r-1. Use read_tool_result "
+                "with tail=true for the end.]\n"
+                "[Retained output contains redacted text]",
+                head,
+                3,
+            ),
+            (
+                "run_command not-retained tail",
+                "run_command",
+                f"{_PIPE_BANNER}{head}{cut}\n[exit code: 3]\n"
+                "[Command output not retained: command output was not captured completely]",
                 head,
                 3,
             ),
@@ -511,6 +538,7 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
                     text, tool_name
                 )
                 self.assertTrue(result.text_slot)
+                self.assertEqual(result.origin, "command_output")
                 self.assertEqual(content, stream)
                 self.assertEqual(parsed_exit, exit_code)
                 self.assertTrue(replace_output)
@@ -545,6 +573,17 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
                 self.assertFalse(result.text_slot)
                 self.assertIsNone(exit_code)
 
+    def test_shell_command_exit_line_is_not_host_framing(self):
+        """The shell tool does not append a trailing host exit-status line."""
+        text = "build finished\n[exit code: 7]\n"
+
+        content, exit_code, _, result = self._unwrap(text, "shell")
+
+        self.assertEqual(content, text)
+        self.assertIsNone(exit_code)
+        self.assertIsNone(result.recompose)
+        self.assertFalse(result.text_slot)
+
     def test_json_stream_with_shell_keys_is_not_read_as_a_host_envelope(self):
         """JSON the command printed is stream content, never a host envelope.
 
@@ -566,7 +605,7 @@ class TestCoshNGShellFraming(CoshNGEnvTestCase):
             for is_error in (False, True):
                 with self.subTest(shape=label, is_error=is_error):
                     content, exit_code, replace_output, result = self._unwrap(
-                        text, "Bash", is_error
+                        text, "run_command", is_error
                     )
                     self.assertTrue(result.text_slot)
                     self.assertEqual(content, document)
@@ -721,7 +760,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         stderr = "warning: skipped 2 entries"
         framed = f"{stdout}\n[stderr]\n{stderr}\n[exit code: 0]\n"
         stdin_data = {
-            "tool_name": "Bash",
+            "tool_name": "run_command",
             "tool_response": {
                 "llmContent": framed,
                 "returnDisplay": "Bash completed",
@@ -742,7 +781,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         stdout = "y" * 500
         framed = f"{stdout}\n[exit code: 0]\n"
         stdin_data = {
-            "tool_name": "Bash",
+            "tool_name": "run_command",
             "tool_response": {
                 "llmContent": framed,
                 "returnDisplay": "Bash completed",
@@ -763,7 +802,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         stderr = "warning: " + "z" * 500
         framed = f"\n[stderr]\n{stderr}\n[exit code: 1]\n"
         stdin_data = {
-            "tool_name": "Bash",
+            "tool_name": "run_command",
             "tool_response": {
                 "llmContent": framed,
                 "returnDisplay": "Bash failed",
@@ -794,7 +833,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
             {"stdout": "o" * 300, "stderr": "e" * 300, "exit_code": 3}
         )
         stdin_data = {
-            "tool_name": "Bash",
+            "tool_name": "run_command",
             "is_error": True,
             "tool_response": {
                 "llmContent": f"{document}\n[exit code: 1]\n",
@@ -861,7 +900,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
             for label, framed, stream in shapes:
                 with self.subTest(banner=banner.split(";")[0], shape=label):
                     stdin_data = {
-                        "tool_name": "Bash",
+                        "tool_name": "run_command",
                         "tool_response": {
                             "llmContent": f"{banner}{framed}",
                             "returnDisplay": "Bash completed",
@@ -890,7 +929,7 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
         head = "y" * 500
         framed = f"{head}\n[stderr]\nfirst\n[stderr]\nsecond\n[exit code: 0]\n"
         stdin_data = {
-            "tool_name": "Bash",
+            "tool_name": "run_command",
             "tool_response": {
                 "llmContent": framed,
                 "returnDisplay": "Bash completed",

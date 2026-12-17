@@ -89,7 +89,12 @@ def pre_tool_input(data: dict) -> tuple[str, dict | None]:
 # ``OutputTruncator::truncate`` appends in
 # ``src/cosh-ng/crates/cosh-core/src/truncator.rs`` when a tool result exceeds
 # the host's context budget.
-_TRAILING_EXIT_CODE_RE = re.compile(r"\n\[exit code: (-?\d+)\]\n?$")
+_TRAILING_EXIT_CODE_RE = re.compile(
+    r"\n\[exit code: (-?\d+)\](?:\n"
+    r"\[Retained output result_id: [^\n]*\](?:\n"
+    r"\[Retained output contains redacted text\])?"
+    r"|\n\[Command output not retained: [^\n]*\])?\n?$"
+)
 _ENGINE_TRUNCATION_RE = re.compile(
     r"\n\n\[output truncated: \d+ bytes / \d+ lines → \d+ bytes\]$"
 )
@@ -137,6 +142,7 @@ def _peel_status_header(text: str) -> tuple[str, str, int | None]:
 
 def _unwrap_cosh_shell_text(
     text: str,
+    tool_name: str,
 ) -> tuple[str, Callable[[str], str], int | None] | None:
     """Unwrap Cosh-NG shell framing around the primary stream.
 
@@ -148,7 +154,9 @@ def _unwrap_cosh_shell_text(
       ``format_shell_output`` (``shell``) prepend for an incomplete capture;
     - the ``[stderr]`` section, which opens at the last ``\\n[stderr]\\n``
       marker and may start a stderr-only ``shell`` body as ``[stderr]\\n``;
-    - the ``\\n[exit code: N]\\n`` that ends ``run_command`` output;
+    - the ``\\n[exit code: N]\\n`` that ends ``run_command`` output,
+      including the retained or not-retained line the host appends after an
+      engine-truncated result;
     - the ``[output truncated: ...]`` notice the host appends when a result
       exceeds its context budget, with the exit-status line it adds behind
       that notice when the cut result is retained.
@@ -172,7 +180,9 @@ def _unwrap_cosh_shell_text(
     header, body, exit_code = _peel_status_header(body)
     prefix += header
     suffix = ""
-    exit_match = _TRAILING_EXIT_CODE_RE.search(body)
+    exit_match = (
+        _TRAILING_EXIT_CODE_RE.search(body) if tool_name == "run_command" else None
+    )
     if exit_match is not None:
         suffix = body[exit_match.start() :]
         body = body[: exit_match.start()]
@@ -255,7 +265,7 @@ def response(data: dict) -> ToolResult:
     recompose = None
     exit_code = None
     if tool in SHELL_TOOLS and isinstance(value, str):
-        framed = _unwrap_cosh_shell_text(value)
+        framed = _unwrap_cosh_shell_text(value, tool)
         if framed is not None:
             value, recompose, exit_code = framed
     envelope = value
