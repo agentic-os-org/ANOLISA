@@ -47,7 +47,7 @@ REPEAT = 1
 
 def glob_under(directory: str, pattern: str) -> list[str]:
     """Match a pattern below a literal directory path."""
-    return glob.glob(os.path.join(glob.escape(directory), pattern))
+    return sorted(glob.glob(os.path.join(glob.escape(directory), pattern)))
 
 
 def hosts(runs: str) -> dict[str, str]:
@@ -105,6 +105,9 @@ def load_arm(runs, hosts_map, host, arm):
     res = {}
     for f in glob_under(d, "run/results/*.json"):
         o = json.load(open(f))
+        for field in ("success", "patch_produced"):
+            if field in o and not isinstance(o[field], bool):
+                raise SystemExit(f"{f}: {field} must be a JSON boolean, got {o[field]!r}")
         res[o["instance_id"]] = o
     return rep, res
 
@@ -161,32 +164,34 @@ def guard_clean(runs, hosts_map, repeat):
     A flagged arm is voided when its final attempt failed activation or report
     generation (see :data:`ACTIVATION_FAILURE_MARKERS`).
     """
-    start_re = re.compile(r"sweep repeat=\d+ arms=([^ ]+)")
-    bad_re = re.compile(r"arms whose evidence did not hold:([^\n]*)")
+    start_re = re.compile(r"(?:\[sweep\] )?sweep repeat=\d+ arms=(\S+)")
+    bad_re = re.compile(r"(?:\[sweep\] )?arms whose evidence did not hold:([^\n]*)")
     out = {}
     for host, hdir in hosts_map.items():
         path = f"{runs}/{hdir}/out/repeat-{repeat}/sweep-summary.txt"
         if not os.path.exists(path):
             raise SystemExit(f"{host}: sweep-summary.txt missing; cannot derive guards")
         text = open(path, errors="ignore").read()
+        # Warning payloads can quote activation markers as well as verdicts.
+        text = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("WARNING "))
         activation_failed = arm_activation_failed(text)
         verdict = {a: None for a in ARMS}
         current = set(ARMS)
         for line in text.splitlines():
-            start = start_re.search(line)
+            start = start_re.match(line)
             if start:
                 current = set(start.group(1).split(","))
                 # 新 attempt 未完成时，旧 verdict 不再有效；未重跑的其他臂仍保留。
                 for arm in current:
                     verdict[arm] = None
                 continue
-            bad = bad_re.search(line)
+            bad = bad_re.match(line)
             if bad:
                 flagged = set(bad.group(1).split())
                 for arm in current:
                     voided = arm in flagged and activation_failed.get(arm, True)
                     verdict[arm] = 0 if voided else 1
-            elif "all arms produced evidence-backed results" in line:
+            elif re.match(r"(?:\[sweep\] )?all arms produced evidence-backed results\b", line):
                 for arm in current:
                     verdict[arm] = 1
         missing = [arm for arm, value in verdict.items() if value is None]
@@ -199,7 +204,7 @@ def guard_clean(runs, hosts_map, repeat):
 def ok_instance(o):
     """An instance is comparable only if it succeeded and actually emitted a patch."""
     rc = str(o.get("openclaw_returncode"))
-    return bool(o.get("success")) and o.get("patch_produced") and rc in ("0", "None")
+    return bool(o.get("success")) and bool(o.get("patch_produced")) and rc in ("0", "None")
 
 
 def boot_ci(vals, reps=BOOTSTRAP_REPS):
