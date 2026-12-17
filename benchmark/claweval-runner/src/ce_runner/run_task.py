@@ -276,28 +276,38 @@ def run_single(args):
         atexit.unregister(_emergency_cleanup)
         sys.exit(1)
 
-    log(f"\n[Phase 2+3] Converting and grading...")
-    result = convert_and_grade_sandbox(
-        task_id, exec_result["session_file"], task_yaml, trace_dir, judge_config,
-        env_snapshot_path=exec_result.get("env_snapshot_path"),
-        session_id=exec_result.get("session_id", ""),
-        audit_data_path=exec_result.get("audit_data_path") or None,
-    )
-    cleanup_config(
-        config_path=openclaw_config_path,
-        skip_dirs=skip_cleanup_dirs,
-        preserve_session_file=(
-            result["session_origin_file"] if result.get("session_archive_file") == "" else None
-        ),
-    )
-    _cleanup_done["done"] = True
-    atexit.unregister(_emergency_cleanup)
+    session_file = exec_result["session_file"]
+    archive_path = None
+    try:
+        log("\n[Phase 2+3] Converting and grading...")
+        result = convert_and_grade_sandbox(
+            task_id,
+            session_file,
+            task_yaml,
+            trace_dir,
+            judge_config,
+            env_snapshot_path=exec_result.get("env_snapshot_path"),
+            session_id=exec_result.get("session_id", ""),
+            audit_data_path=exec_result.get("audit_data_path") or None,
+        )
+        archive_path = result.get("session_archive_file")
+    finally:
+        # Conversion can fail or be interrupted before archiving starts.
+        # The exit hook would otherwise remove the only raw transcript.
+        cleanup_config(
+            config_path=openclaw_config_path,
+            skip_dirs=skip_cleanup_dirs,
+            preserve_session_file=None if archive_path else session_file,
+        )
+        _cleanup_done["done"] = True
+        atexit.unregister(_emergency_cleanup)
+        if not archive_path and os.path.isfile(session_file):
+            log(f" Original session: {session_file}")
 
     result["wall_time_s"] = round(time.time() - wall_start, 2)
 
     # ── Write session_map.json (trace ↔ openclaw session mapping) ───────────
     trace_path = result.get("trace_file")
-    archive_path = result.get("session_archive_file")
     if trace_path or archive_path:
         session_map_file = os.path.join(trace_dir, "session_map.json")
         _atomic_write_json(
