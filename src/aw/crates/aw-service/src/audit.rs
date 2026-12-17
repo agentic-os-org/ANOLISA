@@ -1,5 +1,6 @@
 //! Bounded metadata chains using the existing durable journal storage contract.
 
+pub(crate) mod query;
 pub(crate) mod shadow;
 pub(crate) mod source;
 mod stop;
@@ -22,8 +23,6 @@ use std::{
 };
 
 use crate::{rejected, Result};
-
-const MAX_AUDIT_QUERY_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Audit {
     journal: Mutex<FileJournal>,
@@ -229,45 +228,6 @@ impl Audit {
         if let Ok(mut journal) = self.journal.lock() {
             journal.release(key);
         }
-    }
-
-    pub(crate) fn read(&self, key: &str) -> Result<Value> {
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(rejected("invalid_audit_key"));
-        }
-        // A well-formed key without a journal is an unknown handle, not a
-        // service failure; every other stat error keeps propagating as one.
-        let metadata = match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(rejected("unknown_audit_key"));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_AUDIT_QUERY_BYTES {
-            return Err(rejected("audit_query_limit"));
-        }
-        let records = self
-            .journal
-            .lock()
-            .map_err(|_| rejected("audit_unavailable"))?
-            .read(key)
-            .map_err(|_| rejected("audit_invalid"))?;
-        let terminal = records
-            .last()
-            .is_some_and(|record| record["record"]["phase"] == "closed");
-        let mut result = json!({"records": records, "terminal": terminal});
-        if let Some(records) = self
-            .shadow
-            .read(key, MAX_AUDIT_QUERY_BYTES - metadata.len())
-        {
-            result["shadow_records"] = json!(records);
-        }
-        Ok(result)
     }
 }
 
