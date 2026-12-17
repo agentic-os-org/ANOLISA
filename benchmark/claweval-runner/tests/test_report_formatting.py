@@ -287,6 +287,29 @@ def test_offline_report_cli_uses_shared_formats(
     assert "abc123" in csv_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("bad_kind", ["invalid_utf8", "directory"])
+def test_load_reports_isolates_unreadable_json(
+    entrypoint: ModuleType,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_kind: str,
+) -> None:
+    bad = tmp_path / "broken.json"
+    if bad_kind == "directory":
+        bad.mkdir()
+    else:
+        bad.write_bytes(b'{"trace_file":"cut-\xe2\x82')
+    valid = {"trace_file": "good.jsonl", "reason": "超时"}
+    (tmp_path / "good.json").write_text(
+        json.dumps(valid, ensure_ascii=False), encoding="utf-8"
+    )
+
+    assert entrypoint.load_reports(str(tmp_path)) == {"good.jsonl": valid}
+    warning = capsys.readouterr().err
+    assert "broken.json" in warning
+    assert "good.json" not in warning
+
+
 def test_load_reports_skips_non_object_json(
     entrypoint: ModuleType, tmp_path: Path
 ) -> None:
