@@ -437,18 +437,32 @@ fn contains_standalone_word(haystack: &str, word: &str) -> bool {
         .any(|token| token == word)
 }
 
+// Only delimit outer objects here. Leave JSON validation to serde_json and
+// never treat a nested object in the model's explanation as another verdict.
 fn json_candidates(text: &str) -> Vec<&str> {
     let mut candidates = Vec::new();
-    if text.starts_with('{') && text.ends_with('}') {
-        candidates.push(text);
-    }
-    let mut start = None;
-    for (index, character) in text.char_indices() {
-        match (start, character) {
-            (None, '{') => start = Some(index),
-            (Some(begin), '}') => {
-                candidates.push(&text[begin..=index]);
-                start = None;
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (index, byte) in text.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' if depth > 0 => in_string = !in_string,
+            _ if in_string => {}
+            b'{' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    candidates.push(&text[start..=index]);
+                }
             }
             _ => {}
         }
@@ -521,6 +535,39 @@ mod tests {
         assert_eq!(result.verdict, Verdict::Pass);
         assert_eq!(result.summary, "No issues found in bash code (LLM mode)");
         assert!(result.findings.is_empty());
+    }
+
+    #[test]
+    fn wrapped_verdict_uses_the_outer_object() {
+        let nested = r#"{"verdict":"DENY","reason":{"x":"PASS"}}"#;
+        for reply in [
+            format!("Result: {nested}"),
+            format!("```json\n{nested}\n```"),
+        ] {
+            assert_eq!(extract_verdict(&reply), Ok(true), "{reply}");
+        }
+        let reply = r#"说明: {"details":[{"verdict":"DENY"}],"verdict":"PASS"}"#;
+        assert_eq!(extract_verdict(reply), Ok(false));
+    }
+
+    #[test]
+    fn wrapped_verdict_handles_escaped_quotes_and_braces_in_strings() {
+        let reply = r#"Result: {"reason":"quoted \"}\" and { PASS","verdict":"DENY"}"#;
+        assert_eq!(extract_verdict(reply), Ok(true));
+    }
+
+    #[test]
+    fn wrapped_verdict_skips_unrelated_objects_and_preserves_invalid_verdict_errors() {
+        let reply = r#"{"info":{"text":"PASS"}} then {"verdict":"DENY"}"#;
+        assert_eq!(extract_verdict(reply), Ok(true));
+        let invalid = r#"Result: {"verdict":"unknown","details":{"note":"PASS"}}"#;
+        assert!(extract_verdict(invalid).is_err());
+    }
+
+    #[test]
+    fn wrapped_verdict_preserves_plain_text_fallback_for_incomplete_json() {
+        assert_eq!(extract_verdict(r#"Result: {"verdict":"DENY""#), Ok(true));
+        assert!(extract_verdict(r#"Result: {"verdict":"DENY","reason":"PASS""#).is_err());
     }
 
     #[test]
