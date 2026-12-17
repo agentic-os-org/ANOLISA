@@ -50,7 +50,8 @@
       "run_in_terminal",
       "get_terminal_output",
       "execute_command",
-      "process"
+      "process",
+      "run_command"
     ],
     "thresholds": {
       "truncate_strings_at": 65536,

@@ -61,6 +61,7 @@ const COMMAND_TOOLS = new Set([
   'get_terminal_output',
   'execute_command',
   'process',
+  'run_command',
 ])
 
 const INTERRUPTED_CODES = new Set(['ABORTED', 'ABORTED_BEFORE_DISPATCH'])
