@@ -300,9 +300,20 @@ disable the CLI-managed adapter first, then use the standalone installer.
 
 ### DeepSeek Harness native processing
 
-The DSH bundle requires Node.js 22 or later and a compatible DSH profile. Pass
-all desired profile names in the same enable command, then start DSH with one
-of those names:
+The source bundle supports DSH 0.1 from `0.1.0-rc.2` and DSH 0.3 from
+`0.3.0-rc.3`. Versions in the range `>=0.2.0 <0.3.0-rc.3` are unsupported.
+DSH includes prereleases in its checks, so `0.2.0-rc.1`
+still matches the older range. For a packaged bundle, check the DSH
+peer dependencies in `adapters/dsh/package.json`.
+
+Use a Node.js version that satisfies both the plugin (22 or later) and
+the `engines.node` field of `@deepseek-ai/dsh` for your
+[DSH release](https://github.com/deepseek-ai/deepseek-harness/releases).
+The tested DSH 0.3 builds require Node.js 24.x from 24.22.3 or Node.js
+26.13.1 and later.
+
+Pass all desired profile names in one enable command, then start DSH with
+one of those names.
 
 ```bash
 anolisa adapter enable tokenless dsh \

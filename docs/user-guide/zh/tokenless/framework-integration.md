@@ -254,8 +254,17 @@ Adapter，再使用独立安装器。
 
 ### DeepSeek Harness 原生处理路径
 
-DSH Bundle 要求 Node.js 22 或更高版本，并需要兼容的 DSH profile。应在同一条
-enable 命令中列出全部目标 profile，随后使用其中一个名称启动 DSH。
+源码中的插件支持 DSH 0.1 系列（从 `0.1.0-rc.2` 起）和 0.3 系列
+（从 `0.3.0-rc.3` 起）。从 `0.2.0` 起到 `0.3.0-rc.3` 之前的版本不在支持范围内。
+DSH 在检查时会计入预发布版本，因此 `0.2.0-rc.1` 仍能匹配较早的版本范围。
+使用预构建包时，请检查 `adapters/dsh/package.json` 中的 DSH 对等依赖版本范围。
+
+Node.js 版本需要同时满足插件要求（22 或更高版本）和所用
+[DSH 发行版](https://github.com/deepseek-ai/deepseek-harness/releases)
+中 `@deepseek-ai/dsh` 的 `engines.node` 要求。已验证的 DSH 0.3 版本要求
+Node.js 24.x（从 24.22.3 起）或 26.13.1 及以上版本。
+
+应在同一条 enable 命令中列出全部目标 profile，随后使用其中一个名称启动 DSH。
 
 ```bash
 anolisa adapter enable tokenless dsh \
