@@ -209,6 +209,71 @@ fn detects_search_results() {
 }
 
 #[test]
+fn detects_windows_drive_path_search_results() {
+    let windows_grep = concat!(
+        r"C:\work\src\main.rs:12:match value {",
+        "\n",
+        r"D:/repo/lib.rs:7:pub fn run() {}",
+        "\n",
+        r"C:\work\tests\case.rs:101:assert!(ok);",
+    );
+    assert_eq!(detect(windows_grep), ContentType::SearchResults);
+}
+
+#[test]
+fn rejects_invalid_windows_drive_search_results() {
+    let below_threshold = concat!(
+        r"C:\work\src\main.rs:12:match value {",
+        "\n",
+        r"D:/repo/lib.rs:7:pub fn run() {}",
+        "\n",
+        r"C:\work\tests\case.rs:101:assert!(ok);",
+        "\n",
+        r"C:\work\src\other.rs:no line here",
+    );
+    assert_ne!(detect(below_threshold), ContentType::SearchResults);
+
+    let missing_trailing_colon = concat!(
+        r"C:\work\src\main.rs:12",
+        "\n",
+        r"D:/repo/lib.rs:7",
+        "\n",
+        r"C:\work\tests\case.rs:101",
+    );
+    assert_ne!(detect(missing_trailing_colon), ContentType::SearchResults);
+
+    let non_drive_prefixes = concat!(
+        "::/x:1:y\n",
+        "ab://host/p:1:x\n",
+        r"\d+:1:2",
+        "\n",
+        r"1:\work\a.rs:1:x",
+    );
+    assert_ne!(detect(non_drive_prefixes), ContentType::SearchResults);
+
+    let plain_windows_paths = concat!(
+        r"C:\work\src\a.rs",
+        "\n",
+        r"C:\work\src\b.rs",
+        "\n",
+        r"C:\work\src\c.rs",
+    );
+    assert_eq!(detect(plain_windows_paths), ContentType::PlainText);
+}
+
+#[test]
+fn windows_compiler_diagnostics_stay_build_log() {
+    let compiler_log = concat!(
+        r"C:\proj\src\a.c:12:5: warning: unused variable 'x' [-Wunused-variable]",
+        "\n",
+        r"C:\proj\src\b.c:30:9: warning: comparison of distinct pointer types",
+        "\n",
+        r"C:\proj\src\c.c:45:1: error: expected ';' before '}' token",
+    );
+    assert_eq!(detect(compiler_log), ContentType::BuildLog);
+}
+
+#[test]
 fn detects_build_log() {
     let cargo = "   \u{1b}[1m\u{1b}[32mCompiling\u{1b}[0m serde v1.0.229\n\
                  warning: unused variable: `seam`\n\

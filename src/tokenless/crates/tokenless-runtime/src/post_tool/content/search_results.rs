@@ -2,6 +2,9 @@ use super::non_empty_lines;
 
 /// `path:line[:col]:text` listings: at least 3 non-empty lines, and at least
 /// 80% of the inspected ones carry a path-like prefix and a line number.
+/// A leading `C:\` or `C:/` drive prefix is skipped before locating `:line:`,
+/// and compiler diagnostic lines (`path:line[:col]: warning:/error:/...`) are
+/// excluded so `build_log` retains ownership.
 pub(super) fn is_search_results(scan: &str) -> bool {
     let mut total = 0usize;
     let mut hits = 0usize;
@@ -15,57 +18,44 @@ pub(super) fn is_search_results(scan: &str) -> bool {
 }
 
 fn line_is_search_hit(line: &str) -> bool {
+    let bytes = line.as_bytes();
     // Windows drive prefixes contain a colon before the path/line separator.
     // Skip that colon only when it has the conventional `C:\` or `C:/` form.
-    let separator_start = if line.as_bytes().get(1) == Some(&b':')
-        && line
-            .as_bytes()
-            .get(2)
-            .is_some_and(|byte| matches!(byte, b'\\' | b'/'))
-    {
-        2
-    } else {
-        0
-    };
-    let Some(relative_colon) = line[separator_start..].find(':') else {
+    let has_drive_prefix = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let colon_search_start = if has_drive_prefix { 2 } else { 0 };
+    let Some(relative_colon) = line[colon_search_start..].find(':') else {
         return false;
     };
-    let colon = separator_start + relative_colon;
+    let colon = colon_search_start + relative_colon;
     let path = &line[..colon];
     // Require a path-looking prefix so `12:30:00` timestamps do not match.
-    if path.is_empty() || !(path.contains(['/', '\\']) || path.contains('.')) {
+    if path.is_empty() || (!has_drive_prefix && !(path.contains('/') || path.contains('.'))) {
         return false;
     }
     let rest = &line[colon + 1..];
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    digits >= 1 && rest.as_bytes().get(digits) == Some(&b':')
+    if !(digits >= 1 && rest.as_bytes().get(digits) == Some(&b':')) {
+        return false;
+    }
+    !is_compiler_diagnostic_body(&rest[digits + 1..])
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_search_results;
-
-    #[test]
-    fn recognizes_search_results_with_windows_drive_paths() {
-        let output = concat!(
-            r"C:\work\src\main.rs:12:match value {",
-            "\n",
-            r"D:/repo/lib.rs:7:pub fn run() {}",
-            "\n",
-            r"C:\work\tests\case.rs:101:assert!(ok);",
-        );
-        assert!(is_search_results(output));
-    }
-
-    #[test]
-    fn still_rejects_drive_paths_without_line_numbers() {
-        let output = concat!(
-            r"C:\work\src\main.rs:match value {",
-            "\n",
-            r"D:/repo/lib.rs:no line here",
-            "\n",
-            r"C:\work\tests\case.rs:assert!(ok);",
-        );
-        assert!(!is_search_results(output));
-    }
+fn is_compiler_diagnostic_body(after_line_colon: &str) -> bool {
+    let col_digits = after_line_colon
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let after_col = if col_digits >= 1 && after_line_colon.as_bytes().get(col_digits) == Some(&b':')
+    {
+        &after_line_colon[col_digits + 1..]
+    } else {
+        after_line_colon
+    };
+    let trimmed = after_col.trim_start_matches(' ');
+    ["warning:", "error:", "fatal error:", "note:"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
