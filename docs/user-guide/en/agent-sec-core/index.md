@@ -538,6 +538,16 @@ agent-sec-cli observability report --session-id <id> --format json
 
 ### Security Events
 
+To reduce the SQLite page cache budget for the security event writer, set
+`AGENT_SEC_AUDIT_CACHE_KIB=512` in the V2 **daemon's** service environment.
+Restart the daemon and verify event recording and query latency under load.
+Smaller caches can increase disk I/O. The total process memory can exceed this
+budget. Readers, policy storage and observability retain their own settings.
+
+Valid values are integers from 1 to 65535 KiB. An invalid value produces a
+diagnostic and leaves the SQLite default in effect. Remove the variable and
+restart to restore the SQLite default.
+
 Query the security event store. In the V2 CLI the query goes through the system
 daemon, which scopes every read to the kernel-authenticated caller: each user
 sees only its own events, while root sees events from all UIDs. Both use the

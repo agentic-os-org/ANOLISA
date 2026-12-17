@@ -4,6 +4,8 @@ mod skill_sec;
 
 use runtime_path::RuntimeLease;
 
+use std::ffi::OsStr;
+use std::num::NonZeroU16;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -655,6 +657,17 @@ fn stop_background_jobs(
     discovery_ok && policies_ok
 }
 
+fn audit_cache_kib(value: Option<&OsStr>) -> Result<Option<NonZeroU16>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .map(Some)
+        .ok_or("invalid AGENT_SEC_AUDIT_CACHE_KIB (expected 1..65535), using SQLite default")
+}
+
 fn event_finalizer(
     telemetry: &asc_observability::TelemetryRuntime,
 ) -> Result<(Finalizer, sinks::DurableSinks, QueryHandler), asc_event_sink::SinkError> {
@@ -677,9 +690,15 @@ fn event_finalizer(
             "agent-sec-daemon: observability query storage unavailable; initialization failed",
         );
     }
-    let sinks = Arc::new(ConfiguredSecurityEventSinks::new(
+    let cache_kib = audit_cache_kib(std::env::var_os("AGENT_SEC_AUDIT_CACHE_KIB").as_deref())
+        .unwrap_or_else(|warning| {
+            telemetry.report(warning);
+            None
+        });
+    let sinks = Arc::new(ConfiguredSecurityEventSinks::with_cache_kib(
         jsonl_path,
         sqlite_path.clone(),
+        cache_kib,
     ));
     sinks.warm_sqlite()?;
     if let Err(error) = sinks.prepare_query_indexes() {
@@ -782,6 +801,24 @@ fn watch_policy_health(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audit_cache_accepts_only_positive_bounded_kib() {
+        use super::{NonZeroU16, OsStr, audit_cache_kib};
+        use std::os::unix::ffi::OsStrExt;
+
+        assert_eq!(audit_cache_kib(None), Ok(None));
+        for kib in [1, 512, 2000, u16::MAX] {
+            assert_eq!(
+                audit_cache_kib(Some(OsStr::new(&kib.to_string()))),
+                Ok(NonZeroU16::new(kib))
+            );
+        }
+        for invalid in ["", "0", "-512", "abc", "65536"] {
+            assert!(audit_cache_kib(Some(OsStr::new(invalid))).is_err());
+        }
+        assert!(audit_cache_kib(Some(OsStr::from_bytes(&[0xff]))).is_err());
+    }
+
     #[test]
     fn file_scope_restart_retires_pending_apply_before_workers_start() {
         use asc_pap::PapRepository;

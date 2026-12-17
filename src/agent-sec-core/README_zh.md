@@ -587,6 +587,8 @@ agent-sec-cli observability schema
 ## Security Events
 
 安全事件会同时写入 JSONL 与 SQLite 存储。
+V2 daemon 的安全事件写连接沿用 SQLite 默认页缓存预算，管理员可通过
+[`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/zh/agent-sec-core/index.md#security-events安全事件) 调整。
 
 如果追加中断后 JSONL 文件末尾缺少换行，写入器会保留原有字节，并用换行将下一条记录隔开。它不会修复损坏记录，也不会更改独立的 SQLite 存储。
 
