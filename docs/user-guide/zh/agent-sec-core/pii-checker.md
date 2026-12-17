@@ -242,11 +242,18 @@ pre-stream output gate，不会修改或阻断模型输出。其它宿主或 hoo
 可 fallback 为 `warn`；后置 hook 不会声称撤销已经发生的
 外部副作用。环境变量 policy 优先于 Hermes/OpenClaw capability 配置。`debug` 映射为
 `observe`，`deny` 映射为 `block`。仅 Qwen Code 在未设置 `PII_CHECKER_HOOK_ENABLED` 时
-额外兼容旧开关 `PII_CHECKER_ENABLED`。Qwen Code PII hook 会读取并解析超过大小限制的
-hook 输入，而不是直接跳过。扫描文本通过 `scan-pii --max-bytes` 限制为前 1 MiB；发生
-截断时会向 stderr 写入诊断，并在告警消息或阻断理由中报告截断，避免静默放行未扫描的内容。
-若扫描器返回有效的 `summary.scanned_bytes`，提示会报告实际送入检测器的精确 UTF-8 前缀
-字节数；否则只报告截断而不声称具体字节数，不以旧字段 `bytes_scanned` 或配置上限代替。
+额外兼容旧开关 `PII_CHECKER_ENABLED`。Qwen Code PII hook 使用两个独立限制：完整
+HookInput JSON 信封在 JSON 解析和文本提取之前按 4 MiB（4,194,304 字节）读取预算处理；
+超出该预算时向 stderr 输出不含输入内容的 `[pii-checker]` 诊断，并以 fail-open 结束且不
+调用扫描器。输入解码与扫描器管道显式使用 UTF-8；编码或解码失败同样保持 fail-open，并
+输出不含输入或扫描器输出的诊断，不声称已扫描任何字节。提取后的扫描文本另通过
+`scan-pii --max-bytes` 限制为前 1 MiB；成功完成的
+部分扫描会在 stderr、告警消息和阻断理由中报告截断。若扫描器返回有效的
+`summary.scanned_bytes`，这些提示会报告实际送入检测器的精确 UTF-8 前缀字节数；否则只报告
+截断，不声称已扫描的字节数。旧字段 `bytes_scanned` 与配置上限不会作为已扫描字节数使用。
+截断本身绝不会阻断，只有扫描器 finding 和 hook policy 决定是否阻断。若超大输入的扫描未取得
+有效结果（包括 CLI 失败、超时、非法 JSON 或 `error` verdict），hook 保持 fail-open，并输出
+另一条不含输入内容的诊断，说明扫描不完整且不声称已扫描任何字节。
 
 `PII_CHECKER_HOOK_ENABLED` 和 `PII_CHECKER_MODE` 被全部六个宿主读取。另有两个变量只被部分
 宿主读取：

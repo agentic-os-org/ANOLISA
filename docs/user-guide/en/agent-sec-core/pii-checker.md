@@ -290,13 +290,22 @@ an unsupported `ask` or `block` boundary may fall back
 to `warn`; post-execution hooks never claim to undo an external side effect. The environment
 policy overrides Hermes/OpenClaw capability configuration. `debug` maps to `observe`, and `deny`
 maps to `block`. Qwen Code additionally accepts the legacy `PII_CHECKER_ENABLED` switch when
-`PII_CHECKER_HOOK_ENABLED` is absent. Qwen Code PII hooks read and parse oversized hook input
-instead of skipping it. Scan text is limited to the first 1 MiB through
-`scan-pii --max-bytes`; truncated scans report the truncation on stderr, in warning messages,
-and in block reasons instead of silently passing the input unscanned. When the scanner returns
-a valid `summary.scanned_bytes`, notices report that exact UTF-8 prefix passed to the detector;
-otherwise they report truncation without a byte count, never using the legacy `bytes_scanned`
-counter or the configured limit as the scanned count.
+`PII_CHECKER_HOOK_ENABLED` is absent. Qwen Code PII hooks apply two separate limits.
+The complete HookInput JSON envelope is read through a 4 MiB (4,194,304-byte) intake budget
+before JSON parsing or text extraction; input over that budget emits a content-free
+`[pii-checker]` stderr diagnostic and the hook fails open without calling the scanner.
+Input decoding and the scanner pipe use UTF-8 explicitly; encoding or decoding failures also
+fail open with a content-free diagnostic that does not log input or scanner output and does not
+claim any bytes were scanned. The
+extracted scan text is separately limited to the first 1 MiB through `scan-pii --max-bytes`; a
+successful partial scan reports truncation on stderr, in warning messages, and in block reasons.
+When the scanner returns a valid `summary.scanned_bytes`, those notices report that exact UTF-8
+prefix actually passed to the detector; otherwise they report truncation without a byte count.
+The legacy `bytes_scanned` counter and the configured limit are not used as scanned-byte claims.
+Truncation alone never blocks: only scanner findings and the hook policy do. If an oversized
+input scan does not produce a validated result, including scanner failure, timeout, invalid
+JSON, or an `error` verdict, the hook preserves fail-open behavior and emits a distinct
+content-free diagnostic that the scan was incomplete without claiming any bytes were scanned.
 
 `PII_CHECKER_HOOK_ENABLED` and `PII_CHECKER_MODE` are read by all six hosts. Two further
 variables are only read by some of them:

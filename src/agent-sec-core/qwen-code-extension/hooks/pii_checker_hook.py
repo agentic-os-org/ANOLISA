@@ -31,6 +31,9 @@ from trace_context import with_trace_context
 
 _DEFAULT_TIMEOUT_SECONDS = 5.0
 _MAX_TIMEOUT_SECONDS = 8.0
+# Bound the complete HookInput JSON envelope before decoding or extraction,
+# separately from the longer-lived 1 MiB scan-text prefix limit.
+_MAX_HOOK_INPUT_BYTES = 4 * 1024 * 1024
 _MAX_SCAN_BYTES = 1024 * 1024
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -86,12 +89,54 @@ def _timeout_seconds() -> float:
     return min(value, _MAX_TIMEOUT_SECONDS)
 
 
+def _intake_budget_notice() -> str:
+    return (
+        f"Hook input exceeds the {_MAX_HOOK_INPUT_BYTES}-byte intake budget; "
+        "the request was not parsed or scanned."
+    )
+
+
+def _incomplete_oversized_scan_notice() -> str:
+    return (
+        "Scan of oversized input was incomplete; no validated scanner result "
+        "was produced, so no bytes are confirmed scanned."
+    )
+
+
+def _input_encoding_notice() -> str:
+    return (
+        "Hook input could not be processed as UTF-8; the request was not "
+        "parsed or scanned."
+    )
+
+
+def _incomplete_encoding_scan_notice() -> str:
+    return (
+        "Scan was incomplete because the input or scanner output could not be "
+        "encoded or decoded as UTF-8; no validated scanner result was produced, "
+        "so no bytes are confirmed scanned."
+    )
+
+
 def _read_hook_input() -> dict[str, Any] | None:
-    """Read one Qwen Code HookInput object from stdin."""
+    """Read one bounded Qwen Code HookInput object from stdin."""
     try:
         stream = getattr(sys.stdin, "buffer", sys.stdin)
-        payload = stream.read()
-        input_data = json.loads(payload)
+        payload = stream.read(_MAX_HOOK_INPUT_BYTES + 1)
+        if isinstance(payload, bytes):
+            if len(payload) > _MAX_HOOK_INPUT_BYTES:
+                print(f"[pii-checker] {_intake_budget_notice()}", file=sys.stderr)
+                return None
+            payload_text = payload.decode("utf-8")
+        else:
+            if len(payload.encode("utf-8")) > _MAX_HOOK_INPUT_BYTES:
+                print(f"[pii-checker] {_intake_budget_notice()}", file=sys.stderr)
+                return None
+            payload_text = payload
+        input_data = json.loads(payload_text)
+    except UnicodeError:
+        print(f"[pii-checker] {_input_encoding_notice()}", file=sys.stderr)
+        return None
     except (json.JSONDecodeError, EOFError, OSError, TypeError, ValueError):
         return None
     return input_data if isinstance(input_data, dict) else None
@@ -147,6 +192,7 @@ def _scan_pii(
             input=text,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=_timeout_seconds(),
             check=False,
         )
@@ -157,7 +203,7 @@ def _scan_pii(
 
     try:
         scan_result = json.loads(result.stdout)
-    except (json.JSONDecodeError, TypeError, ValueError):
+    except (json.JSONDecodeError, TypeError):
         return None
     return scan_result if isinstance(scan_result, dict) else None
 
@@ -464,17 +510,34 @@ def main() -> None:
             print(json.dumps(_noop()))
             return
         event_name, source, text = target
-
-        scan_result = _scan_pii(input_data, text, source)
+        try:
+            text_truncated = len(text.encode("utf-8")) > _MAX_SCAN_BYTES
+            scan_result = _scan_pii(input_data, text, source)
+        except UnicodeError:
+            print(
+                f"[pii-checker] {_incomplete_encoding_scan_notice()}",
+                file=sys.stderr,
+            )
+            print(json.dumps(_noop()))
+            return
         if scan_result is None:
+            if text_truncated:
+                print(
+                    f"[pii-checker] {_incomplete_oversized_scan_notice()}",
+                    file=sys.stderr,
+                )
             print(json.dumps(_noop()))
             return
         validated = _validated_result(scan_result)
         if validated is None:
+            if text_truncated:
+                print(
+                    f"[pii-checker] {_incomplete_oversized_scan_notice()}",
+                    file=sys.stderr,
+                )
             print(json.dumps(_noop()))
             return
         verdict, findings = validated
-        text_truncated = len(text.encode("utf-8")) > _MAX_SCAN_BYTES
         summary = _truncation_summary(scan_result.get("summary"), force=text_truncated)
         if summary is None:
             summary = scan_result.get("summary")
