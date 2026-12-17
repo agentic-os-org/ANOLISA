@@ -8,6 +8,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -16,6 +17,21 @@ import tempfile
 import time
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
+
+
+class _NonFiniteNumberError(ValueError):
+    """Avoid accepting numbers that cannot be saved as strict JSON."""
+
+
+def _reject_nonfinite(_token: str) -> None:
+    raise _NonFiniteNumberError("non-finite JSON number")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
 
 
 class _DuplicateKeyError(ValueError):
@@ -30,6 +46,13 @@ def _unique_object(pairs: list) -> dict:
             raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
         obj[key] = value
     return obj
+
+
+_JSON_DECODE_OPTIONS = {
+    "object_pairs_hook": _unique_object,
+    "parse_constant": _reject_nonfinite,
+    "parse_float": _finite_float,
+}
 
 
 def _backup_privately(src_path, dst_path):
@@ -101,9 +124,9 @@ def merge(json_str, config_path):
 
     try:
         new = json.loads(
-            json_str.removeprefix("\ufeff"), object_pairs_hook=_unique_object
+            json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
         )
-    except (json.JSONDecodeError, _DuplicateKeyError) as e:
+    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -158,8 +181,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
-                existing = json.load(f, object_pairs_hook=_unique_object)
-        except _DuplicateKeyError as e:
+                existing = json.load(f, **_JSON_DECODE_OPTIONS)
+        except (_DuplicateKeyError, _NonFiniteNumberError) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -282,8 +305,13 @@ def check(config_path):
 
     try:
         with open(config_path, "r", encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=_unique_object)
-    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
+            data = json.load(f, **_JSON_DECODE_OPTIONS)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        _DuplicateKeyError,
+        _NonFiniteNumberError,
+    ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
