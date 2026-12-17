@@ -1015,7 +1015,9 @@ install_deps() {
     if [ "$DISTRO" = "ubuntu" ] || [ "$DISTRO" = "debian" ]; then
         local need_build_tools=false
         for pkg in gcc python3-dev libffi-dev; do
-            if ! dpkg -s "$pkg" &>/dev/null; then
+            local pkg_status
+            pkg_status="$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)"
+            if [ "$pkg_status" != "install ok installed" ]; then
                 need_build_tools=true
                 break
             fi
