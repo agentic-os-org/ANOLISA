@@ -107,6 +107,25 @@ class DeliveryTests(unittest.TestCase):
             env=environment,
         )
 
+    def test_make_in_checkout_with_spaces(self):
+        self.source = self.source.rename(self.base / "agent workspace")
+        build = self.make("-n", "build-mac")
+        self.assertEqual(build.returncode, 0, build.stderr)
+        self.assertIn("cargo build", build.stdout)
+        help_result = self.make("help")
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertIn("build-mac", help_result.stdout)
+        self.assertIn("test-batch-analysis", help_result.stdout)
+        check = self.make("delivery-validate-core", f"ENFORCER_BIN={self.enforcer}")
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+    def test_external_makefile_with_spaces(self):
+        source = self.source.rename(self.base / "agent workspace")
+        self.source = self.base
+        result = self.make("-f", str(source / "Makefile"), "-n", "build-mac")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cargo build", result.stdout)
+
     def test_root_layout_ignores_legacy_file_defaults_but_honors_explicit_inputs(self):
         result = self.make("layout")
         self.assertEqual(result.returncode, 0, result.stderr)
