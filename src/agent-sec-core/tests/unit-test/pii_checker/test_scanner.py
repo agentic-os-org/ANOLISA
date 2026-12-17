@@ -80,6 +80,14 @@ def test_cn_id_with_lowercase_x_is_detected():
     assert "cn_id" in _types(result)
 
 
+@pytest.mark.parametrize("suffix", ["\uff38", "\uff58"])
+def test_cn_id_with_fullwidth_x_is_detected(suffix):
+    result = _scan("id 11010519491231002" + suffix)
+
+    assert result["verdict"] == "warn"
+    assert "cn_id" in _types(result)
+
+
 def test_credentials_are_deny():
     token = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."

@@ -99,7 +99,7 @@ def luhn_check(value: str) -> bool:
 
 def validate_cn_id(value: str) -> bool:
     """Validate an 18-digit Chinese Resident Identity Card number."""
-    normalized = value.strip().upper()
+    normalized = value.strip().upper().replace("\uff38", "X")
     if not re.fullmatch(r"\d{17}[\dX]", normalized):
         return False
 

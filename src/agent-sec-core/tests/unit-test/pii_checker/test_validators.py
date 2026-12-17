@@ -39,6 +39,11 @@ def test_cn_id_accepts_lowercase_x_checksum():
     assert validate_cn_id("11010519491231002x")
 
 
+@pytest.mark.parametrize("suffix", ["\uff38", "\uff58"])
+def test_cn_id_accepts_fullwidth_x_checksum(suffix):
+    assert validate_cn_id("11010519491231002" + suffix)
+
+
 def test_cn_id_invalid_date():
     assert not validate_cn_id("11010519490231002X")
 
