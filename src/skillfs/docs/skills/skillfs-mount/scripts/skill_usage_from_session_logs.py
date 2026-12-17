@@ -26,12 +26,42 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def load_config_workspaces(config_file: Path) -> dict:
+class _ExportInputs:
+    """Protect both the files read and any replacements at their paths."""
+
+    def __init__(self) -> None:
+        self.paths: list[Path] = []
+        self.opened: dict[tuple[int, int], Path] = {}
+
+    def remember(self, path: Path, fd: int) -> None:
+        # A log can be renamed while its descriptor is still being read.
+        info = os.fstat(fd)
+        self.opened[info.st_dev, info.st_ino] = path
+
+    def conflict(self, destination: os.stat_result) -> Path | None:
+        original = self.opened.get((destination.st_dev, destination.st_ino))
+        if original is not None:
+            return original
+        # Also protect a new log at a rotated path and unreadable inputs.
+        for path in self.paths:
+            try:
+                if os.path.samestat(destination, path.stat()):
+                    return path
+            except FileNotFoundError:
+                continue
+        return None
+
+
+def load_config_workspaces(
+    config_file: Path, sources: _ExportInputs | None = None
+) -> dict:
     """Read agent_id -> workspace mapping from openclaw.json."""
     workspaces = {}
     if config_file.exists():
         try:
             with open(config_file, encoding="utf-8") as f:
+                if sources is not None:
+                    sources.remember(config_file, f.fileno())
                 config = json.load(f)
             agents = config.get("agents", {})
             for agent in agents.get("list", []):
@@ -48,11 +78,15 @@ def load_config_workspaces(config_file: Path) -> dict:
     return workspaces
 
 
-def get_workspace_from_session(session_file: Path) -> str | None:
+def get_workspace_from_session(
+    session_file: Path, sources: _ExportInputs | None = None
+) -> str | None:
     """Read cwd from the first event of a session file."""
     try:
         # Binary readline keeps decoding confined to the header itself.
         with open(session_file, "rb") as f:
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
             first_line = f.readline()
             if first_line.strip():
                 data = json.loads(first_line.decode("utf-8"))
@@ -265,13 +299,16 @@ def parse_timestamp(ts) -> str:
 
 
 def analyze_session_file(
-    session_file: Path, configured_workspace: str | None = None
+    session_file: Path,
+    configured_workspace: str | None = None,
+    *,
+    sources: _ExportInputs | None = None,
 ) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file) or configured_workspace
+    workspace = get_workspace_from_session(session_file, sources) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -286,6 +323,8 @@ def analyze_session_file(
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
         with open(session_file, "rb") as f:
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
             for line in f:
                 if not line.strip():
                     continue
@@ -327,12 +366,16 @@ def analyze_session_file(
     return workspace or "unknown", dict(by_skill), {k: dict(v) for k, v in by_date.items()}
 
 
-def analyze_all_sessions(logs_dir: Path) -> dict:
+def analyze_all_sessions(
+    logs_dir: Path, *, sources: _ExportInputs | None = None
+) -> dict:
     """Walk every agent's session files under logs_dir/agents/*."""
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
+    if sources is not None and config_file.is_file():
+        sources.paths.append(config_file)
 
-    configured = load_config_workspaces(config_file)
+    configured = load_config_workspaces(config_file, sources)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
@@ -355,11 +398,14 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
             continue
 
         session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
+        if sources is not None:
+            # Sessions without skill calls are absent from the report but still inputs.
+            sources.paths.extend(session_files)
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
             workspace, by_skill, by_date = analyze_session_file(
-                session_file, configured.get(agent_id)
+                session_file, configured.get(agent_id), sources=sources
             )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
@@ -440,24 +486,40 @@ def print_report(results: dict, mode: str = "summary"):
     print("=" * 60)
 
 
-def _write_report(path: str, report: dict) -> None:
+def _write_report(
+    path: str, report: dict, sources: _ExportInputs, parser: argparse.ArgumentParser
+) -> None:
     """Publish a regular report only after the complete JSON has been written."""
-    try:
-        current = os.stat(path)
-    except FileNotFoundError:
-        current = None
+    def check_input(destination: os.stat_result) -> None:
+        if stat.S_ISREG(destination.st_mode):
+            source = sources.conflict(destination)
+            if source is not None:
+                parser.error(f"--output would overwrite input file {source}")
 
-    # Replacing a stream or one name of a hard-linked file breaks its identity.
-    if current and (not stat.S_ISREG(current.st_mode) or current.st_nlink > 1):
-        with open(path, "w", encoding="utf-8") as stream:
-            json.dump(report, stream, indent=2, ensure_ascii=False)
-        return
+    def checked_stat() -> os.stat_result | None:
+        try:
+            destination = os.stat(path)
+        except FileNotFoundError:
+            return None
+        check_input(destination)
+        return destination
+
+    current = checked_stat()
+    if current:
+        # Check writability without truncating, then inspect the actual open file.
+        flags = os.O_WRONLY | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "w", encoding="utf-8") as stream:
+            current = os.fstat(stream.fileno())
+            check_input(current)
+            # Replacing a stream or one name of a hard-linked file breaks its identity.
+            if not stat.S_ISREG(current.st_mode) or current.st_nlink > 1:
+                if stat.S_ISREG(current.st_mode):
+                    stream.truncate(0)
+                json.dump(report, stream, indent=2, ensure_ascii=False)
+                return
 
     if os.path.islink(path):
         path = os.path.realpath(path)
-    if current:
-        # A writable parent alone should not let us replace a read-only file.
-        os.close(os.open(path, os.O_WRONLY))
 
     # A private directory on the same filesystem lets a new report use the
     # caller's umask and removes the staged file on write or rename failure.
@@ -469,6 +531,14 @@ def _write_report(path: str, report: dict) -> None:
             os.fsync(stream.fileno())
         if current:
             staged.chmod(current.st_mode & 0o777)
+        # Do not publish over an input or a changed destination after staging.
+        latest = checked_stat()
+        if latest is not None and (
+            current is None
+            or not os.path.samestat(current, latest)
+            or latest.st_nlink > 1
+        ):
+            raise OSError(f"Output changed while writing: {path}")
         os.replace(staged, path)
 
 
@@ -487,21 +557,23 @@ def main():
                         choices=["summary", "date", "session", "all"],
                         default="summary",
                         help="Report mode")
-    parser.add_argument("--output", "-o",
-                        help="Output file (JSON)")
+    parser.add_argument(
+        "--output", "-o", help="JSON report file, separate from config and session logs"
+    )
     args = parser.parse_args()
 
     print(f"Analyzing session logs under: {args.logs_dir}")
-    results = analyze_all_sessions(args.logs_dir)
+    sources = _ExportInputs() if args.output else None
+    results = analyze_all_sessions(args.logs_dir, sources=sources)
 
-    if args.output:
+    if sources is not None:
         output = {
             "workspaces": results["workspaces"],
             "by_agent": {k: dict(v) for k, v in results["by_agent"].items()},
             "by_date": {k: dict(v) for k, v in results["by_date"].items()},
             "by_session": results["by_session"],
         }
-        _write_report(args.output, output)
+        _write_report(args.output, output, sources, parser)
         print(f"Report saved to: {args.output}")
 
     print_report(results, args.mode)
