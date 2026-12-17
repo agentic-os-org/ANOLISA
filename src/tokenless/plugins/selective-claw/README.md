@@ -72,7 +72,7 @@ afterTurn() 生成摘要：
 
 请求期限与取消由宿主或 Provider 负责。多个停滞批次可能占满四个引擎名额，
 使其余请求继续等待。固定并发上限不代表每分钟配额。参见
-[用户指南](../../../../docs/user-guide/zh/tokenless/framework-integration.md#openclaw)。
+[摘要调度指南](../../../../docs/user-guide/zh/tokenless/framework-integration.md#selective-claw-摘要调度)。
 
 ## 快速上手
 

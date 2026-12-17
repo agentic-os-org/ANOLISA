@@ -552,6 +552,8 @@ can still limit output. Tokenless does not automatically read a saved full-outpu
 file or restore a discarded tail. Set `post_tool_enabled: false` to stop Tokenless
 from registering this middleware; other plugins may still register their own.
 
+#### selective-claw configuration
+
 The optional `selective-claw` context engine has its own configuration under
 `plugins.entries.selective-claw.config`, separate from the response adapter:
 
@@ -571,6 +573,31 @@ The optional `selective-claw` context engine has its own configuration under
 is `selective-claw.db` under `OPENCLAW_STATE_DIR`, or under `~/.openclaw` when that
 variable is unset. Setting the plugin's `enabled` option to `false` skips database,
 context engine and recall tool registration.
+
+#### selective-claw summary scheduling
+
+The engine allows four active summary requests across sessions. Each
+`assemble()` or `afterTurn()` invocation can use two slots and submits its next
+turn as a slot becomes available. Even on an idle engine, one large import
+uses at most two slots. Overlapping invocations can use all four. Fresh-tail
+turns need no request, and completed summaries keep their original turn
+labels even when requests finish out of order.
+
+The limits are fixed per engine instance. Provider quotas such as requests
+or tokens per minute still apply. Long histories can wait behind work already
+in the queue. If stalled requests occupy all four slots, every queued summary
+waits for a request to finish or for the host to cancel it. Configure provider
+deadlines in the host.
+
+For one session, identical in-flight inputs share a request. A provider failure
+or empty response triggers a 60-second cooldown. During that period the engine
+uses first-line previews and keeps the archived messages available through
+`expand_turn`. The next eligible request probes the provider. The invocation
+that starts the probe can resume its waiting turn if recovery succeeds. Only
+completed summaries are stored in the archive, and previews can be retried on
+later invocations.
+
+#### selective-claw context budget
 
 The context engine keeps the recent turns intact and fills the remaining locally
 estimated token budget with a contiguous suffix of historical summaries. Omitted

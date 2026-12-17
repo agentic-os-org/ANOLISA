@@ -38,10 +38,12 @@ export class SessionSummaryRequests {
     if (this.pending.size >= (probing ? 1 : MAX_PARALLEL_SUMMARIES)) {
       const preview = { preview: fallbackSummary(text) };
       const probe = this.probe;
-      // Avoid using previews for this invocation's entire backlog while its
-      // recovery probe is running. Other invocations can still return previews.
+      // Let the invocation that started the probe resume its waiting turn
+      // after recovery. Other invocations can still return previews immediately.
       return probe?.invocation === invocation
-        ? probe.result.then(() => preview)
+        ? probe.result.then(() => this.retryAt === 0
+          ? this.request(text, summarize, invocation)
+          : preview)
         : Promise.resolve(preview);
     }
 

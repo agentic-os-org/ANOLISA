@@ -9,7 +9,7 @@ import type {
   IngestResult,
 } from "./openclaw-bridge.js";
 import type { SelectiveClawConfig } from "./types.js";
-import { MAX_PARALLEL_SUMMARIES, SessionSummaryRequests, type SummarizeFn } from "./summarize.js";
+import { SessionSummaryRequests, type SummarizeFn } from "./summarize.js";
 import { runMigrations } from "./db/migration.js";
 import { MessageStore } from "./store/message-store.js";
 import type { MessageRecord } from "./store/message-store.js";
@@ -20,6 +20,7 @@ import { normalizeMessageRole } from "./openclaw-bridge.js";
 
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
+const MAX_CONCURRENT_SUMMARIES = 4;
 const MAX_SUMMARIES_PER_BATCH = 2;
 
 type ReconcileMessage = { role: string; content: string; toolIdentity: string | null };
@@ -414,7 +415,7 @@ export class SelectiveContextEngine implements ContextEngine {
 
   private async withSummarySlot(run: () => ReturnType<SummarizeFn>): ReturnType<SummarizeFn> {
     // Share capacity across sessions and lifecycle calls; the host owns request deadlines.
-    if (this.activeSummaries >= MAX_PARALLEL_SUMMARIES) {
+    if (this.activeSummaries >= MAX_CONCURRENT_SUMMARIES) {
       await new Promise<void>((resolve) => this.summaryWaiters.push(resolve));
     } else {
       this.activeSummaries++;

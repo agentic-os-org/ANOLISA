@@ -158,6 +158,23 @@ it("shares one bound between overlapping assemble and afterTurn sessions", async
   }
 });
 
+it("queues requests beyond engine capacity without losing archive coverage", async () => {
+  const provider = controlledProvider(CONCURRENCY);
+  const engine = registerEngine(provider.complete);
+  const sessions = ["first", "second", "third"];
+  const turnCount = 10;
+  await drain(Promise.all(sessions.map((sessionId) =>
+    engine.assemble({ sessionId, messages: history(sessionId, turnCount) }),
+  )), provider);
+
+  expect(provider.rejected).toBe(0);
+  expect(provider.completed).toHaveLength(sessions.length * (turnCount - FRESH_TURNS));
+  expect(provider.active).toBe(0);
+  for (const sessionId of sessions) {
+    expect(engine.getStore().getTurnSummaries(sessionId)).toEqual(expectedSummaries(sessionId, turnCount));
+  }
+});
+
 it("releases slots after synchronous throws and rejected summaries without stranding later calls", async () => {
   const provider = controlledProvider();
   const engine = registerEngine(provider.complete);

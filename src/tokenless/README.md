@@ -640,7 +640,7 @@ It allows four active summary requests per engine, with at most two per
 `assemble()` or `afterTurn()` invocation so one invocation cannot occupy every slot.
 Request deadlines remain the host's responsibility; multiple stalled batches can
 still exhaust all slots. See the
-[context engine notes](../../docs/user-guide/en/tokenless/framework-integration.md#openclaw)
+[context engine notes](../../docs/user-guide/en/tokenless/framework-integration.md#selective-claw-summary-scheduling)
 for latency and provider-limit boundaries.
 
 ## OpenClaw Plugin

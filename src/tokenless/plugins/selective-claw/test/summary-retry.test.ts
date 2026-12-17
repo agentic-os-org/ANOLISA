@@ -272,11 +272,9 @@ it("continues summarizing the same history after its recovery probe succeeds", a
     release();
     await recovered;
 
-    expect(model.mock.calls.length).toBeGreaterThan(1);
     const archived = engine.getStore().getTurnSummaries(sessionId);
-    expect(archived).toHaveLength(model.mock.calls.length);
-    expect(archived[0].turnSeq).toBe(1);
-    expect(archived.at(-1)?.turnSeq).toBe(8);
+    expect(archived.map((turn) => turn.turnSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(model).toHaveBeenCalledTimes(archived.length);
   } finally {
     closeConnection(db);
   }
@@ -306,6 +304,21 @@ it("keeps previews immediate in a different invocation while sharing identical p
     release();
   }
   expect(await same).toBe("ready");
-  expect(await sameBatch).toEqual({ preview: "same batch" });
-  expect(model).toHaveBeenCalledTimes(1);
+  expect(await sameBatch).toBe("ready");
+  expect(model.mock.calls).toEqual([["probe"], ["same batch"]]);
+});
+
+it("keeps the waiting turn as a preview if its recovery probe fails", async () => {
+  const requests = new SessionSummaryRequests((run) => run());
+  const invocation = Symbol();
+  const model = vi.fn(async () => { throw new Error("outage"); });
+  await requests.request("initial", model, invocation);
+  vi.setSystemTime(start + retryInterval);
+
+  const probe = requests.request("probe", model, invocation);
+  const waiting = requests.request("waiting", model, invocation);
+
+  await expect(probe).resolves.toEqual({ preview: "probe" });
+  await expect(waiting).resolves.toEqual({ preview: "waiting" });
+  expect(model.mock.calls).toEqual([["initial"], ["probe"]]);
 });
