@@ -558,3 +558,71 @@ def test_scan_pii_model_input_source(mode: str, tmp_path: Path) -> None:
     assert data["verdict"] == "deny"
     assert "redacted_text" not in data
     assert secret not in result.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize(
+    ("case_id", "token"),
+    (
+        ("gitlab", "glpat-AbCdEfGhIjKlMnOpQrSt"),
+        ("npm", "npm_A1b2C3d4E5f6G7h8I9j0K1l2"),
+        ("pypi", "pypi-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU"),
+    ),
+)
+def test_scan_pii_detects_gitlab_npm_pypi_tokens(
+    mode: str, case_id: str, token: str, tmp_path: Path
+) -> None:
+    result = _run_cli(
+        mode,
+        "scan-pii",
+        "--text",
+        token,
+        "--source",
+        "tool_output",
+        "--format",
+        "json",
+        "--redact-output",
+        data_dir=tmp_path / mode / f"token-{case_id}",
+    )
+    data = _load_json(result)
+
+    assert data["ok"] is True
+    assert data["verdict"] == "deny"
+    assert data["summary"]["by_type"] == {"api_key": 1}
+    assert len(data["findings"]) == 1
+    finding = data["findings"][0]
+    assert finding["type"] == "api_key"
+    assert finding["severity"] == "deny"
+    assert finding["metadata"]["pattern"] == "token_prefix"
+    expected_mask = f"{token[:4]}...[REDACTED]...{token[-4:]}"
+    assert finding["evidence_redacted"] == expected_mask
+    assert data["redacted_text"] == expected_mask
+    assert token not in result.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_scan_pii_ignores_short_and_embedded_gitlab_npm_pypi_prefixes(
+    mode: str, tmp_path: Path
+) -> None:
+    text = (
+        "glpat-short npm_short pypi-index "
+        "wordglpat-AbCdEfGhIjKlMnOpQrSt "
+        "xnpm_A1b2C3d4E5f6G7h8I9j0K1l2 "
+        "mypypi-AgEIcHlwcm90ZWN0aW9uX3Rva2VuX2hlcmU"
+    )
+    result = _run_cli(
+        mode,
+        "scan-pii",
+        "--text",
+        text,
+        "--source",
+        "tool_output",
+        "--format",
+        "json",
+        data_dir=tmp_path / mode / "token-negatives",
+    )
+    data = _load_json(result)
+
+    assert data["ok"] is True
+    assert data["verdict"] == "pass"
+    assert data["findings"] == []
