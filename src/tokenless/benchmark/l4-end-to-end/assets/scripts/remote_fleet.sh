@@ -357,8 +357,8 @@ count() { grep -c "\$1" "\$2" 2>/dev/null || true; }
 alive=no; pgrep -f remote_run.sh >/dev/null 2>&1 && alive=yes
 sum=\$W/out/repeat-${L4_REPEAT:-1}/sweep-summary.txt
 arms=\$(count '^\[sweep\] --- arm ' "\$sum")
-done_arms=\$(count 'runner rc=' "\$sum")
-guards=\$(count 'GUARD FAILED' "\$sum")
+done_arms=\$(count '^\[sweep\]   runner rc=' "\$sum")
+guards=\$(count '^[[:space:]]*GUARD FAILED' "\$sum")
 res=\$(ls \$W/out/repeat-${L4_REPEAT:-1}/arm-*/run/results/*.json 2>/dev/null | wc -l | tr -d ' ')
 echo "alive=\$alive arms_started=\${arms:-0} arms_finished=\${done_arms:-0} instances_done=\${res:-0} guard_failures=\${guards:-0}"
 REMOTE

@@ -97,7 +97,7 @@ def read_cell(runs, hdir, repeat, arm):
     excluded = set()
     with open(summary_path, encoding="utf-8") as summary:
         for line in summary:
-            start = re.search(r"sweep repeat=\d+ arms=([^ ]+)", line)
+            start = re.match(r"(?:\[sweep\] )?sweep repeat=\d+ arms=(\S+)", line)
             if start:
                 active = arm in start.group(1).split(",")
                 if active:
@@ -108,11 +108,11 @@ def read_cell(runs, hdir, repeat, arm):
                 if in_arm:
                     failed = False
                     excluded.clear()
-            elif active and "all arms produced evidence-backed results" in line:
+            elif active and re.match(r"(?:\[sweep\] )?all arms produced evidence-backed results\b", line):
                 completed = True
                 flagged = False
             elif active and (
-                bad := re.search(r"arms whose evidence did not hold:([^\n]*)", line)
+                bad := re.match(r"(?:\[sweep\] )?arms whose evidence did not hold:([^\n]*)", line)
             ):
                 # Older sweeps flagged the whole arm for a per-instance
                 # mismatch. Be stricter than guard_clean: without a notice
@@ -136,7 +136,13 @@ def read_cell(runs, hdir, repeat, arm):
     inst = json.load(open(rep_path)).get("instances", {})
     out = {}
     for f in sorted(glob.glob(f"{glob.escape(base)}/run/results/*.json")):
-        res = json.load(open(f))
+        try:
+            with open(f, encoding="utf-8") as stream:
+                res = json.load(stream)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{f}: unparseable: {exc}") from exc
+        if not isinstance(res, dict):
+            raise SystemExit(f"{f}: expected a JSON object")
         for field in ("success", "patch_produced"):
             if field in res and not isinstance(res[field], bool):
                 raise SystemExit(f"{f}: {field} must be a JSON boolean, got {res[field]!r}")
