@@ -177,7 +177,7 @@ def test_agent_loop_executes_four_backtick_heredoc_containing_task_complete(
         _reply(f"````bash\n{heredoc}\n````"),
         _reply("TASK_COMPLETE"),
     ]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )
@@ -204,7 +204,7 @@ def test_agent_loop_reprompts_instead_of_completing_on_unclosed_fence(
         _reply("```bash\necho step2\n```"),
         _reply("TASK_COMPLETE"),
     ]
-    agent._sync_run_openclaw = lambda cmd, env=None: replies.pop(0)
+    agent._sync_run_openclaw = lambda cmd, env=None, cancelled=None: replies.pop(0)
     agent._env_exec = AsyncMock(
         return_value=types.SimpleNamespace(exit_code=0, stdout="ok", stderr="")
     )

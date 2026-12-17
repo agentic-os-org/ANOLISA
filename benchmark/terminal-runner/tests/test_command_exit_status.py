@@ -23,7 +23,9 @@ def test_run_reports_command_failures_and_recovery(
     )
     prompts = []
 
-    def invoke(argv: list[str], extra_env: dict[str, str]) -> tuple[int, str, str]:
+    def invoke(
+        argv: list[str], extra_env: dict[str, str], cancelled: Any = None
+    ) -> tuple[int, str, str]:
         prompts.append(argv[argv.index("--message") + 1])
         return 0, json.dumps({"payloads": [{"text": next(replies)}]}), ""
 

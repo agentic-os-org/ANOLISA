@@ -64,7 +64,9 @@ def _run_loop(
     agent._harbor_container_id = "fixture-container"
     commands = []
 
-    def run(cmd: list[str], extra_env: Any = None) -> tuple[int, str, str]:
+    def run(
+        cmd: list[str], extra_env: Any = None, cancelled: Any = None
+    ) -> tuple[int, str, str]:
         if not commands and session_files:
             profile = cmd[cmd.index("--profile") + 1]
             sessions = (

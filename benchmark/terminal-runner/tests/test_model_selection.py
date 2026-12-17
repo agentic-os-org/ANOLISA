@@ -55,7 +55,9 @@ def test_run_selects_the_model_in_the_trial_profile(
     arguments: list[list[str]] = []
     replies = iter(["```bash\nprintf done\n```", "TASK_COMPLETE"])
 
-    def invoke(cmd: list[str], extra_env: dict[str, str]) -> tuple[int, str, str]:
+    def invoke(
+        cmd: list[str], extra_env: dict[str, str], cancelled: Any = None
+    ) -> tuple[int, str, str]:
         arguments.append(cmd)
         reply = {
             "meta": {"agentMeta": {"sessionId": "trial-session"}},
