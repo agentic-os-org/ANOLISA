@@ -166,9 +166,14 @@ def find_pairs(run_dir: Path):
     # root (logs, timers) do not represent trials with a missing archive.
     for trace in run_dir.glob("*.jsonl"):
         if trace.stem not in sessions and trace.is_file():
-            first = next(_iter_jsonl_records(trace), {})
-            if first.get("type") == "trace_start":
-                pairs.append((trace.stem, None, trace))
+            # Decode errors are signalled by None. Only the first readable
+            # object can identify a trace, even if a log mentions one later.
+            for record in _iter_jsonl_records(trace):
+                if record is None:
+                    continue
+                if record.get("type") == "trace_start":
+                    pairs.append((trace.stem, None, trace))
+                break
     pairs.sort(key=lambda pair: pair[0])
     return pairs
 
