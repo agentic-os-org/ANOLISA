@@ -609,6 +609,31 @@ class PluginTest(unittest.IsolatedAsyncioTestCase):
             ["none", "none", "none", "tool"],
         )
 
+    async def test_non_shell_recovery_requires_object_arguments(self) -> None:
+        requests = []
+
+        async def post(request):
+            requests.append(request)
+            return _post_response("small")
+
+        self.middleware.sdk.post_tool = post
+        for index, (name, payload) in enumerate([
+            ("read_file", "{'path':'/x'}"),
+            ("read_file", "[]"),
+            ("some_mcp_tool", "not json"),
+            ("read_file", '{"path":"/x"}'),
+        ]):
+            async def forward(**_kwargs):
+                yield _ToolResponse([_TextBlock("big")], _ResultState.SUCCESS)
+
+            call = _Call(str(index), name, payload)
+            await _collect(self.middleware.on_acting(self.agent, {"tool_call": call}, forward))
+
+        self.assertEqual(
+            [r.capabilities.recovery.kind for r in requests],
+            ["none", "none", "none", "tool"],
+        )
+
     async def test_non_object_shell_arguments_fail_open(self) -> None:
         """Non-object args are forwarded untransformed instead of raising.
 
