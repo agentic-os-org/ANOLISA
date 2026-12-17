@@ -2,6 +2,78 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn best_effort_report_only_recovers_completed_provider_faults() {
+    for (id, event, replaces_result) in [
+        ("sdk", "tool.before", false),
+        ("sdk", "tool.after", true),
+        ("pi", "tool.after", true),
+    ] {
+        let adapter = adapter::select(id).unwrap();
+        let neutral = adapter.reply(false);
+        let deliver = |fault, diagnostics: &mut Vec<u8>| {
+            StepDelivery {
+                on_error: "report",
+                replaces_result,
+                has_projection: replaces_result,
+                report_observer: false,
+            }
+            .reply(adapter, id, event, &Value::Null, fault, diagnostics)
+        };
+        // A failed invocation emits no effects even when the step can replace a result.
+        let timeout = json!({
+            "assurance":"best_effort", "kind":"provider", "status":"error",
+            "failure":"transport", "failure_detail":"deadline_exceeded",
+            "failure_action":"report", "effects":[]
+        });
+        for (key, value) in [
+            ("failure_detail", json!("cancelled")),
+            ("failure_detail", json!("cleanup")),
+            ("failure_detail", json!("other")),
+            ("failure_detail", Value::Null),
+            ("failure", json!("unknown")),
+            ("kind", json!("native")),
+            ("effects", json!([{"type":"observe"}])),
+        ] {
+            let mut fault = timeout.clone();
+            fault[key] = value.clone();
+            let mut diagnostics = Vec::new();
+            assert!(
+                deliver(fault, &mut diagnostics).is_err(),
+                "{id} {event} {key}={value}"
+            );
+            assert!(diagnostics.is_empty());
+        }
+        let native_timeout = json!({
+            "assurance":"best_effort","kind":"native","status":"error","native":null,
+            "failure":"transport","failure_detail":"deadline_exceeded","failure_action":"report"
+        });
+        assert!(!recoverable_provider_fault(&native_timeout));
+        let reply = deliver(native_timeout, &mut Vec::new()).unwrap();
+        assert!(matches!(reply.exit, Exit::Code(0)));
+        assert_eq!(reply.stdout, neutral.stdout);
+        for failure in [
+            "exit",
+            "incomplete_input",
+            "provider",
+            "protocol",
+            "transport",
+        ] {
+            let mut fault = timeout.clone();
+            if failure != "transport" {
+                fault["failure"] = json!(failure);
+                fault["failure_detail"] = Value::Null;
+            }
+            let mut diagnostics = Vec::new();
+            let reply = deliver(fault, &mut diagnostics).unwrap();
+            assert!(matches!(reply.exit, Exit::Code(0)));
+            assert_eq!(reply.stdout, neutral.stdout, "{id} {event} {failure}");
+            assert_eq!(reply.stderr, neutral.stderr);
+            assert!(String::from_utf8_lossy(&diagnostics).contains("optional step failed"));
+        }
+    }
+}
+
+#[test]
 fn report_faults_return_a_neutral_reply_for_pi_and_claude() {
     let adapter = adapter::select("pi").unwrap();
     let fault = json!({"kind":"provider", "status":"error",
