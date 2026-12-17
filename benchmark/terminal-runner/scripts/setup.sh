@@ -115,6 +115,13 @@ echo "==> Activating virtual environment ..."
 # shellcheck disable=SC1091
 source "$VENV_DIR/bin/activate"
 
+# Keep the ref out of Git's option and path modes. A missing ref that names
+# a tracked file would otherwise restore that file and discard local edits.
+checkout_ref() {
+    local repo="$1" ref="$2"
+    [[ "$ref" != -* ]] && git -C "$repo" checkout "$ref" --
+}
+
 # --- Harbor ---
 if [ -d "$ROOT_DIR/harbor" ]; then
     echo "==> harbor/ exists, checking out $HARBOR_REF ..."
@@ -123,7 +130,7 @@ else
     echo "==> Cloning harbor from $HARBOR_URL ..."
     git clone "$HARBOR_URL" "$ROOT_DIR/harbor"
 fi
-if ! git -C "$ROOT_DIR/harbor" checkout "$HARBOR_REF"; then
+if ! checkout_ref "$ROOT_DIR/harbor" "$HARBOR_REF"; then
     echo "ERROR: could not select Harbor ref '$HARBOR_REF'; installation stopped." >&2
     exit 1
 fi
@@ -141,7 +148,7 @@ else
     echo "==> Cloning dataset from HuggingFace (requires git-lfs) ..."
     git clone "$DATASET_URL" "$ROOT_DIR/dataset"
 fi
-if ! git -C "$ROOT_DIR/dataset" checkout "$DATASET_REF"; then
+if ! checkout_ref "$ROOT_DIR/dataset" "$DATASET_REF"; then
     echo "ERROR: could not select Dataset ref '$DATASET_REF'; installation stopped." >&2
     exit 1
 fi
