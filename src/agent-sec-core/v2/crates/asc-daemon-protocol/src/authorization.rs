@@ -427,8 +427,10 @@ pub enum ClaimPhase {
     AcceptAuto,
     /// Cancel a lost auto-review RPC and confirm that native approval is required.
     ManualFallback,
-    /// Reserve a shell invocation until expiry. Its native launcher supplies the environment.
-    AcceptShell,
+    /// Accept one shell decision and pin its execution plan before presenting approval.
+    PrepareShell,
+    /// Bind the shell approval or handoff outcome to the original prepared decision.
+    ResumeShell,
     /// Transfer a host-approved invocation with its pinned environment exactly once.
     Execute,
     /// Transfer a shell invocation once, exclusively to its native-environment execution path.
@@ -443,9 +445,15 @@ pub enum ClaimPhase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionClaim {
-    /// Decision previously returned to this Unix peer; omitted for run cleanup.
+    /// Decision previously returned to this Unix peer; omitted for run cleanup and shell resumption.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decision_id: String,
+    /// Original shell execution identifier used to resume a prepared decision.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub execution_id: String,
+    /// SHA-256 of the original shell input, required only for preparation and resumption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_input_digest: Option<String>,
     /// Requested handoff transition.
     pub phase: ClaimPhase,
     /// Cosh run owning this handoff, present on accept or run cleanup.
@@ -476,6 +484,9 @@ pub struct AcceptedAuthorization {
 pub struct ClaimResponse {
     /// Correlates this response with the requested decision.
     pub decision_id: String,
+    /// Original verdict for a resumed shell handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<DecisionVerdict>,
     /// Returned only to the first executor.
     pub authorization: Option<AcceptedAuthorization>,
 }

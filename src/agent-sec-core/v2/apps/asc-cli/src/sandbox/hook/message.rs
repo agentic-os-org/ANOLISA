@@ -85,16 +85,25 @@ fn command(decision: &Decision) -> String {
         .join(" ")
 }
 
-fn approval(decision: &Decision, facts: &[PathFact]) -> String {
+pub(crate) fn approval_items<'a>(
+    decision: &'a Decision,
+    default_message: &'a str,
+) -> BTreeMap<&'a ApprovalTarget, BTreeSet<&'a str>> {
     let mut items: BTreeMap<&ApprovalTarget, BTreeSet<&str>> = BTreeMap::new();
     for item in &decision.approval_requirements {
         items.entry(&item.target).or_default().insert(
             item.message
                 .as_deref()
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or("策略要求人工确认。"),
+                .map(str::trim)
+                .filter(|message| !message.is_empty())
+                .unwrap_or(default_message),
         );
     }
+    items
+}
+
+fn approval(decision: &Decision, facts: &[PathFact]) -> String {
+    let items = approval_items(decision, "策略要求人工确认。");
     let execution_only = items
         .keys()
         .all(|target| matches!(target, ApprovalTarget::Execution { .. }));

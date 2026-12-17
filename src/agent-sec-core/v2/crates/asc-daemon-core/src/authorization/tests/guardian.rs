@@ -61,6 +61,8 @@ fn accept_with(
     let decision = service.evaluate(peer(1), &input, 100).unwrap();
     let mut claim = DecisionClaim {
         decision_id: decision.decision_id.clone(),
+        execution_id: String::new(),
+        shell_input_digest: None,
         run_id: Some("run".into()),
         phase,
         execution: Some(execution(&decision)),
@@ -109,6 +111,8 @@ fn acceptance_binds_every_additional_scope_even_without_policy_file_constraints(
                 peer(1),
                 &DecisionClaim {
                     decision_id: decision.decision_id.clone(),
+                    execution_id: String::new(),
+                    shell_input_digest: None,
                     run_id: Some("run".into()),
                     phase,
                     execution: Some(plan),

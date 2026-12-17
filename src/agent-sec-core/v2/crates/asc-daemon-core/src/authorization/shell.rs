@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use super::{AuthorizationError, AuthorizationService, PendingDecision, host_finished_event};
+use super::{
+    AuthorizationError, AuthorizationService, DecisionVerdict, PendingDecision, host_finished_event,
+};
 use crate::PeerCredentials;
 use asc_security_events::SecurityEvent;
 
@@ -94,7 +96,7 @@ impl PendingDecision {
             if !executor.exited()? {
                 return Ok(None);
             }
-            host_finished_event(executor.peer, &self.decision, now, true)?
+            host_finished_event(executor.peer, self, now)?
         };
         self.reporting = true;
         self.shell_executor = None;
@@ -117,6 +119,13 @@ impl AuthorizationService {
         let mut result = Ok(());
         pending.retain(|id, item| {
             if item.unclaimed_expired(now) {
+                if item.accepted_at.is_some() && item.decision.verdict == DecisionVerdict::StepUp {
+                    match item.finish_event(item.peer, now) {
+                        Ok(event) => receipts.push((id.clone(), event)),
+                        Err(error) => result = Err(error),
+                    }
+                    return true;
+                }
                 return false;
             }
             match item.take_shell_receipt(now) {
