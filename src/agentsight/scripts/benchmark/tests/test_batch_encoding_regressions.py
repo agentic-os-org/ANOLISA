@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixture_launcher import PYTHON_LAUNCHER
 from test_batch_analyze import batch_analyze
 
 
@@ -20,7 +21,7 @@ class BatchAtifEncodingTests(unittest.TestCase):
             session.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
             analyzer = root / "analyzer.py"
             analyzer.write_text(
-                f"#!{sys.executable}\nimport json,sys\nfrom pathlib import Path\n"
+                f"{PYTHON_LAUNCHER}import json,sys\nfrom pathlib import Path\n"
                 "doc=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
                 "print(json.dumps({'document':json.dumps(doc)}))\n",
                 encoding="utf-8",
