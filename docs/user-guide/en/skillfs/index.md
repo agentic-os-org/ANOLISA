@@ -125,7 +125,9 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount uses different source and mountpoint directories:
+Use separate directories for the source and the mountpoint.
+SkillFS rejects a source below the mountpoint because the mount would
+hide the source. This check also applies to symbolic links.
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground
