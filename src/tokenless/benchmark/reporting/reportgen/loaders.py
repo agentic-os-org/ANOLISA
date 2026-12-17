@@ -353,7 +353,7 @@ def l3(path):
                 "headroom",
                 "pure_stage",
                 "headroom_pure_rate",
-                None,
+                "headroom_pure_ms",
                 None,
             ),
         ]
@@ -405,9 +405,15 @@ def l3(path):
                     )
             if side == "headroom":
                 if variant == "pure_stage":
-                    row.notes.append("基础会话流程未独立测量时延和重要信息；不借用内容分派流程成绩")
-                else:
+                    row.notes.append(
+                        "基础会话流程单独计时，未测量重要信息保持率"
+                        if row.latency_ms
+                        else "基础会话流程未独立测量时延和重要信息；不借用内容分派流程成绩"
+                    )
+                elif not latency(raw.get("headroom_pure_ms")):
                     row.notes.append("原报告共享参考流程时延；不是本分支独立计时")
+                elif row.latency_ms:
+                    row.notes.append("参考进程内内容分派计时，不含进程启动、管道传输或JSON封装")
             result.append(row)
     return result
 
