@@ -175,3 +175,37 @@ def test_equal_fresh_timestamps_have_deterministic_filename_order(prompt_session
 
     actions.append(created)
     assert module._send_prompt("prompt", "agent", 10) == str(last)
+
+
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [
+        ([], ""),
+        ([("assistant", [{"type": "toolCall"}]), ("toolResult", "done")], ""),
+        (
+            [
+                ("assistant", [{"type": "toolCall"}]),
+                ("toolResult", "done"),
+                ("assistant", "current answer"),
+            ],
+            "current answer",
+        ),
+        ([("assistant", [{"type": "text", "text": "new reply"}])], "new reply"),
+    ],
+)
+def test_reused_session_only_answers_the_latest_prompt(prompt_session, tail, expected):
+    module, sessions, actions, _, _ = prompt_session
+    path = sessions / "existing.jsonl"
+
+    def append(messages):
+        with path.open("a", encoding="utf-8") as stream:
+            for role, content in messages:
+                message = {"role": role, "content": content}
+                print(json.dumps({"type": "message", "message": message}), file=stream)
+
+    append([("user", "first"), ("assistant", "previous answer")])
+    actions.append(lambda: append([("user", "second"), *tail]))
+
+    selected = module._send_prompt("second", "agent", 10)
+    assert selected == str(path)
+    assert module._parse_assistant_response(selected) == expected
