@@ -5,6 +5,7 @@ import time
 from pathlib import Path
 
 import pytest
+
 from agent_sec_cli.pii_checker.detectors.base import PiiCandidate
 from agent_sec_cli.pii_checker.detectors.regex import RegexPiiDetector
 from agent_sec_cli.pii_checker.models import PiiFinding
@@ -97,6 +98,29 @@ def test_credentials_are_deny():
     assert {"bearer_token", "jwt", "api_key", "aliyun_access_key_secret"}.issubset(
         _types(result)
     )
+
+
+@pytest.mark.parametrize(
+    "token",
+    (
+        "glpat-A1b2C3d4E5f6G7h8I9j0",
+        "npm_A1b2C3d4E5f6G7h8I9j0",
+        "pypi-A1b2C3d4E5f6G7h8I9j0",
+    ),
+)
+def test_ci_cd_token_prefixes_are_detected_and_redacted(token):
+    result = _scan(token, raw_evidence=True, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    assert len(result["findings"]) == 1
+    assert result["findings"][0]["type"] == "api_key"
+    assert result["findings"][0]["raw_evidence"] == token
+    assert token not in result["redacted_text"]
+
+
+@pytest.mark.parametrize("token", ("glpat-short", "npm_short", "pypi-short"))
+def test_ci_cd_token_prefixes_keep_the_existing_length_floor(token):
+    assert _scan(token)["verdict"] == "pass"
 
 
 def test_bearer_jwt_preserves_both_types():
