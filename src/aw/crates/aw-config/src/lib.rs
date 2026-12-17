@@ -42,11 +42,20 @@ pub fn parse_value(input: &[u8]) -> Result<Value, Error> {
     parsing::parse(input)
 }
 
+/// Formats an optional one-based source location as ` (line L, column C)`.
+fn location(line: Option<usize>, column: Option<usize>) -> String {
+    match (line, column) {
+        (Some(line), Some(column)) => format!(" (line {line}, column {column})"),
+        (Some(line), None) => format!(" (line {line})"),
+        _ => String::new(),
+    }
+}
+
 /// Errors report locations and constraints without printing configuration values.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// Invalid, ambiguous, oversized or excessively nested YAML/JSON.
-    #[error("invalid AW configuration: {reason} (line {line:?}, column {column:?})")]
+    #[error("invalid AW configuration: {reason}{}", location(*.line, *.column))]
     Document {
         /// Constraint that failed, without source text.
         reason: &'static str,
