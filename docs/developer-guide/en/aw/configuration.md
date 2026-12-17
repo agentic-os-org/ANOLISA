@@ -75,7 +75,7 @@ The `aw/v1alpha1` envelope requires `apiVersion: aw/v1alpha1`, `kind: AWConfigur
 | --- | --- |
 | `metadata.name` (outside `spec`) | 1–128 ASCII letters, digits, `.`, `_`, `-` |
 | `daemon.startup` | `on_demand` (start or reuse) or `external` (must already run); validation starts neither |
-| `daemon.endpoint`, `daemon.state_dir` | Nonempty; `auto` picks a private config-scoped location, or both must be absolute paths agreeing on `aw.sock` |
+| `daemon.endpoint`, `daemon.state_dir` | Set each field to `auto` or an absolute path without `..` components. The endpoint must be `<state_dir>/aw.sock` and use fewer than 108 bytes. AW derives either path from the other. If both fields are `auto`, the launcher selects a private directory for the configuration. |
 | `execution.guarantee` | `native_hook` only |
 | `execution.explicit_hooks` | Set to `true` by the short-policy compiler to subscribe only to configured Hooks (omit to keep Adapter default observers) |
 | `execution.default_event_budget_ms` | Required positive shared event budget (not reset per step) |

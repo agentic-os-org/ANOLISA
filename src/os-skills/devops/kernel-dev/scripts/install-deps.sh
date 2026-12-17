@@ -55,13 +55,31 @@ echo ""
 # Verify installation
 echo "Verifying installation..."
 BUILD_DIR="/lib/modules/$KERNEL_VER/build"
+build_dir_ready=1
 if [ -L "$BUILD_DIR" ] || [ -d "$BUILD_DIR" ]; then
     echo -e "${GREEN}✓ Kernel build directory verified${NC}"
 else
     echo -e "${YELLOW}⚠ Kernel build directory not found${NC}"
+    build_dir_ready=0
 fi
 
 echo ""
+if [ "$build_dir_ready" -ne 1 ]; then
+    # `yum install kernel-devel-<release>` can succeed while the build
+    # directory is still absent (no matching package, a custom kernel, or a
+    # container without /lib/modules). Claiming completion here sends the user
+    # to a build that cannot work, so fail the way check-env/setup/verify-env do.
+    echo "========================================"
+    echo "  Installation Incomplete"
+    echo "========================================"
+    echo ""
+    echo "The kernel build directory was not found:"
+    echo "  $BUILD_DIR"
+    echo ""
+    echo "Install the kernel-devel package that matches the running kernel,"
+    echo "then run './check-env.sh' to verify the environment."
+    exit 1
+fi
 echo "========================================"
 echo "  Installation Complete!"
 echo "========================================"

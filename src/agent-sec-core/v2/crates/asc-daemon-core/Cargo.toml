@@ -25,6 +25,7 @@ asc-policy-types = { workspace = true }
 rustix = { workspace = true, features = ["event"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+asc-guardian.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

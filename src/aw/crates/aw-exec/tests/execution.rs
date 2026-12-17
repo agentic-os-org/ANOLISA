@@ -351,6 +351,20 @@ fn inherited_output_pipes_retain_the_leader_until_timeout_cleanup() {
 }
 
 #[test]
+fn cleanup_tolerates_grandchildren_reaped_as_the_leader_exits() {
+    let directory = Directory::new();
+    let mut command = directory.command("retiring");
+    let count = 8;
+    command.args.push(count.to_string().into());
+    let output = execute(&command, b"", limits(0, 0, 0)).unwrap();
+    assert!(output.status.success());
+    directory.assert_reaped();
+    for index in 0..count {
+        assert!(!directory.process(&format!("retiring-{index}")).is_live());
+    }
+}
+
+#[test]
 fn success_still_kills_descendants_that_closed_their_pipes() {
     let directory = Directory::new();
     let mut command = directory.command("descendant");

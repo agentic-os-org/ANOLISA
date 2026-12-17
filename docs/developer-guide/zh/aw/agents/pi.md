@@ -148,6 +148,9 @@ await runPiWorker({
 });
 ```
 
+处理 [sec-core Bash 审批](../providers/sec-core.md#bash-审批展示)时，`confirmToolCall` 还须在用户选择
+`allow_once` 前完整展示 `request.reason` 和 `request.toolCall.requestedPermissions`。
+
 原生权限回调可在展示前否决原命令。其他模型传输、任意层级重复 JSON 键（含 Unicode 转义解码同名）、原文缺失、数值精度丢失、
 同名工具覆盖、取消与超时均在执行前阻断调用。
 

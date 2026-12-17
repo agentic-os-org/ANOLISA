@@ -814,6 +814,17 @@ fn daemon_facing_arg_under_private_tmp(path: &Path) -> bool {
     }
 }
 
+// An in-place mount pins the source directory. A mount above it would
+// instead redirect subsequent source reads back into the FUSE worker.
+fn validate_source_location(source: &Path, mountpoint: &Path) -> Result<(), String> {
+    if source != mountpoint && source.starts_with(mountpoint) {
+        return Err(format!(
+            "source {source:?} and mountpoint {mountpoint:?} must not overlap: the mount would hide the source"
+        ));
+    }
+    Ok(())
+}
+
 async fn cmd_mount(
     source: PathBuf,
     mount_file: Option<mount_file::MountFile>,
@@ -947,8 +958,12 @@ async fn cmd_mount(
     //   --security + --decision-command           => scan -> resolve path
     //   --security + --activation-mode file        => activation.json consumer
     //   --security + both                          => startup error (dual source)
+    //   --decision-command without --security      => startup error
     //   --activation-mode file without --security  => startup error
     //   --security without either source           => startup error
+    if parsed_decision_command.is_some() && !security {
+        return Err("--decision-command requires --security".into());
+    }
     if activation_mode == ActivationMode::File && !security {
         return Err("--activation-mode file requires --security".into());
     }
@@ -1159,7 +1174,7 @@ async fn cmd_mount(
         }
     }
 
-    if security || parsed_decision_command.is_some() || events_log.is_some() {
+    if security {
         info!(
             security,
             decision_command = ?parsed_decision_command.as_ref().map(|c| {
@@ -1171,7 +1186,7 @@ async fn cmd_mount(
                 s
             }),
             events_log = ?events_log.as_ref().map(|p| p.display().to_string()),
-            "security mode: active resolver + refresh controller enabled"
+            "security mode configured"
         );
     }
 
@@ -1244,6 +1259,7 @@ async fn cmd_mount(
     let mount_canon = mountpoint
         .canonicalize()
         .unwrap_or_else(|_| mountpoint.clone());
+    validate_source_location(source_roots.physical_source_root(), &mount_canon)?;
     let in_place = source_roots.physical_source_root() == mount_canon;
     let notify_requires_resolver =
         notify_socket.is_some() && (in_place || ledger_backing_root.is_some());

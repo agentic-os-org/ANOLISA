@@ -107,6 +107,8 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # every 2nd M task
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
 
 Preview batch selection before evaluation with `ce-runner batch --dry-run
@@ -146,6 +148,14 @@ ID. If the continuation transcript is missing, the runner reports that failure.
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`) |
+| `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
+
+Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
+must be positive integers. `--grade-parallel` accepts zero for automatic worker
+selection or a positive worker count. Invalid limits fail before evaluation setup.
+Both `ce-runner run <task_dir>` and the legacy `ce-runner <task_dir>` accept
+the same `--timeout` values and use the same default.
 
 ## Output
 
@@ -153,6 +163,11 @@ Batch inputs must select each task YAML only once and declare unique, nonempty s
 `task_id` values. Duplicate selections (including directory aliases), conflicting IDs,
 and unreadable or invalid task YAMLs produce an error before gateway or worker setup.
 Use `--trials` to execute a task repeatedly.
+
+Before each batch trial, every declared `reset_endpoint` must return HTTP 2xx.
+If a reset fails, the runner records a trial error in `batch_results.json`
+and skips the agent and grader for that trial. Later trials attempt their own
+resets. This prevents a previous trial's actions from earning credit again.
 
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
@@ -269,9 +284,11 @@ must wait for service readiness. Services with a health URL retain health-based 
 
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
-Parallel worker port offsets apply to service health, reset, and tool URLs using
-`localhost`, `127.0.0.1`, or `[::1]`. Only an explicit URL authority port is shifted;
-remote hosts and URL paths, queries, and fragments are preserved.
+Parallel workers use the same port offset for health checks, resets, tool calls,
+and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
+the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
+are preserved. When the converter uses saved data, it records the same worker URL
+in `audit_snapshot` without making another request.
 
 ### Batch Cross-Task Isolation
 

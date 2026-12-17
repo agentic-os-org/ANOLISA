@@ -82,6 +82,39 @@ _CRON_JOB = re.compile(
 )
 
 
+def _valid_cron_path(path: str) -> bool:
+    # Python can preserve undecodable filesystem bytes as surrogate escapes.
+    try:
+        if os.fsencode(path) == path.encode("utf-8"):
+            return True
+    except UnicodeEncodeError:
+        pass
+    logger.warning("[ws-ckpt] Cannot schedule snapshots here. Use a valid UTF-8 path.")
+    return False
+
+
+def _cron_workspace(workspace: str) -> Optional[str]:
+    """Match the CLI's selector in the plugin's cwd, before cron changes it."""
+    if not workspace.strip():
+        return None
+    if os.path.isabs(workspace) or (
+        workspace.startswith("ws-") and "/" not in workspace and "\\" not in workspace
+    ):
+        return workspace
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        return None
+    if not _valid_cron_path(cwd):
+        return None
+    if workspace == ".":
+        return cwd
+    if workspace == "..":
+        return os.path.dirname(cwd)
+    # Preserve the registered symlink and any symlink/.. traversal.
+    return os.path.join(cwd, workspace)
+
+
 def _snapshot_args(workspace: str, id_flag: str) -> str:
     # Vixie cron turns unescaped % into newlines (stdin) even inside single quotes.
     quoted_ws = ("'" + workspace.replace("'", "'\\''") + "'").replace("%", "\\%")
@@ -109,7 +142,9 @@ def _read_crontab() -> Optional[List[str]]:
             if result.returncode == 1 and "no crontab for" in (result.stderr or ""):
                 return []
             return None
-        return [l for l in result.stdout.splitlines() if l]
+        # text=True already normalizes CR/LF. Other Unicode line separators
+        # can be part of a quoted path and must stay inside the same cron job.
+        return [line for line in result.stdout.split("\n") if line]
     except Exception:
         return None
 
@@ -128,7 +163,7 @@ def _write_crontab(lines: List[str]) -> bool:
         return False
 
 
-def _match_workspace(line: str, workspace: str) -> bool:
+def _match_workspace(line: str, workspace: str, target: Optional[str] = None) -> bool:
     job = _CRON_JOB.match(line)
     if job is None:
         return False
@@ -137,16 +172,36 @@ def _match_workspace(line: str, workspace: str) -> bool:
         launcher.startswith("/") and launcher.endswith("/ws-ckpt")
     ):
         return False
-    # The original plugin used -i for the generated snapshot ID.
+    # Older jobs used the literal relative selector or the original -i flag.
     args = line[job.end():]
-    return args == _snapshot_args(workspace, "-s") or args == _snapshot_args(workspace, "-i")
+    return any(
+        args == _snapshot_args(selector, flag)
+        for selector in {workspace, target} if selector is not None
+        for flag in ("-s", "-i")
+    )
+
+
+def _trim_cron_padding(expr: str) -> str:
+    return expr.strip(" \t")
+
+
+def _schedule_index(schedules: List[str], expr: str) -> Optional[int]:
+    # Prefer the exact saved entry; older configs may retain different padding.
+    normalized = _trim_cron_padding(expr)
+    fallback = None
+    for index, entry in enumerate(schedules):
+        if entry == expr:
+            return index
+        if fallback is None and isinstance(entry, str) and _trim_cron_padding(entry) == normalized:
+            fallback = index
+    return fallback
 
 
 def validate_cron_expr(expr: str) -> bool:
     """Return True if expr looks like a valid single-line 5-field cron expression."""
     if any(ch in expr for ch in _CRON_UNSAFE_SCHEDULE_CHARS):
         return False
-    return bool(_CRON_RE.match(expr.strip(" \t")))
+    return bool(_CRON_RE.match(_trim_cron_padding(expr)))
 
 
 def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[List[str]], Optional[str]]:
@@ -164,28 +219,36 @@ def parse_schedules_update(value: str, current: List[str]) -> tuple[Optional[Lis
 
     result = list(current)
     if sub_action == "add":
-        if not sub_val:
+        normalized = _trim_cron_padding(sub_val)
+        if not normalized:
             return None, "add requires a cron expression"
         if not validate_cron_expr(sub_val):
             return None, f'Invalid cron expression: "{sub_val}". Expected 5 fields, e.g. "0 * * * *"'
-        if sub_val not in result:
-            result.append(sub_val)
+        if _schedule_index(result, sub_val) is None:
+            result.append(normalized)
     elif sub_action == "remove":
-        if not sub_val:
+        normalized = _trim_cron_padding(sub_val)
+        if not normalized:
             return None, "remove requires a cron expression"
-        if sub_val in result:
-            result.remove(sub_val)
+        idx = _schedule_index(result, sub_val)
+        if idx is not None:
+            result.pop(idx)
         else:
-            return None, f'"{sub_val}" not found in current schedules'
+            return None, f'"{normalized}" not found in current schedules'
     elif sub_action == "set":
         try:
             parsed = _json.loads(sub_val)
             if not isinstance(parsed, list):
                 raise ValueError
-            for e in parsed:
-                if not validate_cron_expr(str(e)):
+            normalized_list: List[str] = []
+            for idx, e in enumerate(parsed):
+                if not isinstance(e, str):
+                    kind = "null" if e is None else type(e).__name__
+                    return None, f"cronSchedules[{idx}] must be a string; got {kind}"
+                if not validate_cron_expr(e):
                     return None, f'Invalid cron expression in array: "{e}"'
-            result = [str(e) for e in parsed]
+                normalized_list.append(_trim_cron_padding(e))
+            result = normalized_list
         except (ValueError, _json.JSONDecodeError):
             return None, "set requires a JSON array, e.g. '[\"0 * * * *\"]'"
     else:
@@ -262,12 +325,16 @@ class CrontabManager:
     @staticmethod
     def sync(workspace: str, schedules: List[str]) -> bool:
         _thread_state.last_lock_error = None
+        target = _cron_workspace(workspace)
+        if target is None:
+            return False
+
         def _do():
             # Fail closed: never touch the crontab when an interpolated
             # value could split a line or inject stdin via % (see _build_cron_line).
             if (
-                "\n" in workspace
-                or "\r" in workspace
+                "\n" in target
+                or "\r" in target
                 or any(
                     any(ch in s for ch in _CRON_UNSAFE_SCHEDULE_CHARS)
                     for s in schedules
@@ -277,7 +344,7 @@ class CrontabManager:
             # A backslash before % cannot reach the job intact, so refuse to
             # install new lines for it; removal (empty schedules) still drops
             # entries the exact ownership match recognizes.
-            if schedules and _CRON_UNSAFE_WORKSPACE_SEQ in workspace:
+            if schedules and _CRON_UNSAFE_WORKSPACE_SEQ in target:
                 return False
             binary = ""
             if schedules:
@@ -287,14 +354,16 @@ class CrontabManager:
                 # Save the discovered absolute command: cron has a restricted
                 # PATH, and resolving a launcher symlink would pin an old release.
                 binary = os.path.abspath(executable)
-                if any(character in binary for character in ("\n", "\r", "%")):
+                if not _valid_cron_path(binary) or any(
+                    character in binary for character in ("\n", "\r", "%")
+                ):
                     return False
             lines = _read_crontab()
             if lines is None:
                 return False
-            kept = [l for l in lines if not _match_workspace(l, workspace)]
+            kept = [l for l in lines if not _match_workspace(l, workspace, target)]
             for s in schedules:
-                kept.append(_build_cron_line(workspace, s, binary))
+                kept.append(_build_cron_line(target, s, binary))
             return _write_crontab(kept)
         return CrontabManager._with_lock(_do)
 
@@ -352,12 +421,15 @@ class CrontabManager:
 
     @staticmethod
     def list_installed(workspace: str) -> List[str]:
+        target = _cron_workspace(workspace)
+        if target is None:
+            return []
         lines = _read_crontab()
         if lines is None:
             return []
         result: List[str] = []
         for line in lines:
-            if not _match_workspace(line, workspace):
+            if not _match_workspace(line, workspace, target):
                 continue
             parts = line.split()
             if len(parts) >= 5:

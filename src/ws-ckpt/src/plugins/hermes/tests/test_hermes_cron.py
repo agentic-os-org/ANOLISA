@@ -124,6 +124,63 @@ class TestParseSchedulesUpdate:
         result, _ = parse_schedules_update("add '0 * * * *'", [])
         assert result == ["0 * * * *"]
 
+    def test_set_rejects_non_string_entries(self):
+        cases = [
+            ('set [[1, 2, 3, 4, 5]]', "cronSchedules[0] must be a string; got list"),
+            ('set [{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}]', "cronSchedules[0] must be a string; got dict"),
+            ('set [12345]', "cronSchedules[0] must be a string; got int"),
+            ('set [true]', "cronSchedules[0] must be a string; got bool"),
+            ('set ["0 * * * *", null]', "cronSchedules[1] must be a string; got null"),
+        ]
+        for payload, expected in cases:
+            result, err = parse_schedules_update(payload, [])
+            assert result is None
+            assert err == expected
+
+        bad_expr, bad_err = parse_schedules_update('set ["bad"]', [])
+        assert bad_expr is None
+        assert bad_err == 'Invalid cron expression in array: "bad"'
+
+    def test_trims_padded_cron_expressions_across_actions(self):
+        added, err = parse_schedules_update('add "  0 * * * *  "', [])
+        assert err is None
+        assert added == ["0 * * * *"]
+
+        deduped, err = parse_schedules_update('add "0 * * * *"', added)
+        assert err is None
+        assert deduped == ["0 * * * *"]
+
+        removed, err = parse_schedules_update('remove "  0 * * * *  "', deduped)
+        assert err is None
+        assert removed == []
+
+        legacy = ["  0 * * * *  ", "\t5 4 * * *\t"]
+        for expr in ("  0 * * * *  ", "0 * * * *", "\t0 * * * *\t"):
+            legacy_added, err = parse_schedules_update(f'add "{expr}"', legacy)
+            assert err is None
+            assert legacy_added == legacy
+
+            legacy_removed, err = parse_schedules_update(f'remove "{expr}"', legacy)
+            assert err is None
+            assert legacy_removed == ["\t5 4 * * *\t"]
+        assert legacy == ["  0 * * * *  ", "\t5 4 * * *\t"]
+
+        plain, padded = "0 * * * *", "  0 * * * *  "
+        assert parse_schedules_update(f'remove "{padded}"', [plain, padded]) == ([plain], None)
+        assert parse_schedules_update(f'remove "{plain}"', [padded, plain]) == ([padded], None)
+
+        cleared, err = parse_schedules_update("set []", legacy)
+        assert err is None
+        assert cleared == []
+
+        replaced, err = parse_schedules_update('set ["  0 * * * *  ", "\\t5 4 * * *\\t"]', [])
+        assert err is None
+        assert replaced == ["0 * * * *", "5 4 * * *"]
+
+        blank_res, blank_err = parse_schedules_update('add "   "', [])
+        assert blank_res is None
+        assert blank_err is not None and "add requires" in blank_err
+
 
 class TestBuildCronLine:
     def test_basic(self):
@@ -235,6 +292,111 @@ class TestWriteCrontab:
 
 
 class TestCrontabManagerSync:
+    @pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85", "\v", "\f", "\x1c"])
+    def test_unicode_cwd_round_trips_through_crontab(self, tmp_path, monkeypatch, separator):
+        launch = tmp_path / f"launch{separator}dir"
+        launch.mkdir()
+        monkeypatch.chdir(launch)
+        original = f"# unrelated{separator}comment\n"
+        table = original
+
+        def crontab(args, **kwargs):
+            nonlocal table
+            if args == ["crontab", "-"]:
+                table = kwargs["input"]
+            else:
+                assert args == ["crontab", "-l"]
+            return MagicMock(returncode=0, stdout=table)
+
+        with (
+            patch.object(CrontabManager, "_with_lock", side_effect=lambda action: action()),
+            patch("hermes.cron.subprocess.run", side_effect=crontab),
+        ):
+            for schedule in ["5 4 * * *", "7 6 * * *"]:
+                assert CrontabManager.sync("./project", [schedule])
+                assert CrontabManager.list_installed("./project") == [schedule]
+                assert table.count("checkpoint -w") == 1
+            assert CrontabManager.remove("./project")
+            assert table == original
+
+    @pytest.mark.parametrize(
+        "selector,expected",
+        [
+            ("relws", "/launch/session/relws"),
+            ("./project", "/launch/session/./project"),
+            ("ws-dir/project", "/launch/session/ws-dir/project"),
+            ("ws-dir\\project", "/launch/session/ws-dir\\project"),
+            ("./ws-abc", "/launch/session/./ws-abc"),
+            ("alias/../live", "/launch/session/alias/../live"),
+            ("a\\b", "/launch/session/a\\b"),
+            (".", "/launch/session"),
+            ("..", "/launch"),
+            ("ws-abc", "ws-abc"),
+            ("/project", "/project"),
+        ],
+    )
+    def test_schedule_keeps_the_cli_workspace_across_resync_and_removal(self, selector, expected):
+        binary = "/usr/bin/ws-ckpt"
+        other = _build_cron_line("/other/project", "0 9 * * *", binary)
+        custom = f"15 2 * * * ws-ckpt checkpoint -w '{selector}' -s nightly"
+        installed = [other, custom, _build_cron_line(selector, "5 3 * * *", binary)]
+
+        def write(lines):
+            installed[:] = lines
+            return True
+
+        with (
+            patch.object(CrontabManager, "_with_lock", side_effect=lambda action: action()),
+            patch("hermes.cron.os.getcwd", return_value="/launch/session"),
+            patch("hermes.cron._read_crontab", return_value=installed),
+            patch("hermes.cron._write_crontab", side_effect=write),
+        ):
+            assert CrontabManager.list_installed(selector) == ["5 3 * * *"]
+            for _ in range(2):
+                assert CrontabManager.sync(selector, ["5 4 * * *"])
+                assert installed == [other, custom, _build_cron_line(expected, "5 4 * * *", binary)]
+                assert CrontabManager.list_installed(selector) == ["5 4 * * *"]
+            assert CrontabManager.remove(selector)
+            assert installed == [other, custom]
+
+    @pytest.mark.parametrize("selector", ["", "   "])
+    def test_blank_workspace_does_not_schedule_the_launch_directory(self, selector):
+        with (
+            patch.object(cron_mod._thread_state, "last_lock_error", object(), create=True),
+            patch.object(CrontabManager, "_with_lock") as lock,
+            patch("hermes.cron._read_crontab") as read,
+        ):
+            assert not CrontabManager.sync(selector, ["5 4 * * *"])
+            assert CrontabManager.last_lock_error() is None
+            lock.assert_not_called()
+            read.assert_not_called()
+
+    @pytest.mark.parametrize("workspace", ["./app", "ws-existing"])
+    def test_non_utf8_cwd_is_rejected_before_reading_crontab(self, workspace, caplog):
+        binary = "bin/ws-ckpt" if workspace == "ws-existing" else "/usr/bin/ws-ckpt"
+        with (
+            patch("hermes.cron.os.getcwd", return_value=os.fsdecode(b"/session-\xff")),
+            patch("hermes.cron.shutil.which", return_value=binary),
+            patch("hermes.cron._read_crontab", return_value=[]) as read,
+            patch("hermes.cron._write_crontab", return_value=True) as write,
+        ):
+            assert not CrontabManager.sync(workspace, ["5 4 * * *"])
+            read.assert_not_called()
+            write.assert_not_called()
+            assert "UTF-8" in caplog.text
+
+    @pytest.mark.parametrize("cwd", ["/bad\nname", "/bad\\%name", OSError("cwd unavailable")])
+    def test_unusable_launch_directory_leaves_table_untouched(self, cwd):
+        with (
+            patch.object(CrontabManager, "_with_lock", side_effect=lambda action: action()),
+            patch("hermes.cron.os.getcwd", side_effect=[cwd]),
+            patch("hermes.cron._read_crontab") as read,
+            patch("hermes.cron._write_crontab") as write,
+        ):
+            assert not CrontabManager.sync("./project", ["5 4 * * *"])
+            read.assert_not_called()
+            write.assert_not_called()
+
     @pytest.mark.parametrize(
         "binary", ["/usr/bin/ws-ckpt", "/usr/local/bin/ws-ckpt", "/opt/owner/bin/ws-ckpt"]
     )

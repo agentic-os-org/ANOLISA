@@ -14,11 +14,20 @@ spec:
     tool.before:
       enabled: true
       required: true
+      # STEP_UP keeps one native call: confirm shows the exact command and
+      # requested permissions, then wrap replaces only its command.
+      approval_timeout_ms: 240000
       steps:
-        - id: sandbox-bash
+        - id: confirm
+          provider: security
+          operation: sandbox_bash_approval
+          match: {tools: &shell_tools ['native:pi:bash']}
+          effects: [ask, block]
+          on_error: block
+        - id: wrap
           provider: security
           operation: sandbox_bash
-          match: {tools: &shell_tools ['native:pi:bash']}
+          match: {tools: *shell_tools}
           # AW checks Pi's original arguments before this execution handoff.
           effects: [replace_input, block]
           on_error: block
@@ -40,3 +49,5 @@ spec:
         version: 1
         mode: block
         bash_sandbox: *shell_tools
+        # Pi Worker approvals combine ask and replace_input for one native confirmation.
+        bash_sandbox_approval: true

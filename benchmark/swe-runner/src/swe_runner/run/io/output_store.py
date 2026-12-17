@@ -171,7 +171,7 @@ class RunOutputStore:
             if instance_id not in predictions:
                 return
             del predictions[instance_id]
-            self.predictions_path.write_text(json.dumps(predictions, indent=2), encoding="utf-8")
+            _write_json_atomic(self.predictions_path, predictions)
         logger.info("OUTPUT_REMOVE_PREDICTION instance=%s preds_file=%s", instance_id, self.predictions_path)
 
     def _load_existing_run_metadata(self) -> dict[str, Any] | None:

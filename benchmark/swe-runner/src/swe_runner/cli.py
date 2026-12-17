@@ -15,7 +15,11 @@
 """CLI entry point for swe-runner."""
 
 import json
+import os
+import tempfile
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
@@ -276,6 +280,38 @@ def analyze_traces(
     console.print(f"[green]Trace metrics CSV:[/green] {result.trace_metrics_csv}")
 
 
+def _write_token_report(output: Path, report: dict[str, Any]) -> None:
+    """Publish a complete report without replacing any input transcript."""
+    # Follow an existing report symlink just as the original writer did.
+    destination = output.resolve()
+    previous_mode = None
+    if destination.exists():
+        if not destination.is_file():
+            raise OSError(f"report output is not a regular file: {output}")
+        for instance in report["instances"].values():
+            if destination.samefile(instance["store_path"]):
+                raise SqliteUsageError(f"report output refers to an input SQLite store: {output}")
+        if not os.access(destination, os.W_OK):
+            raise PermissionError(f"report output is not writable: {output}")
+        previous_mode = destination.stat().st_mode & 0o777
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=destination.parent, prefix=".token-report-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if previous_mode is not None:
+            os.chmod(temporary, previous_mode)
+        os.replace(temporary, destination)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(temporary)
+        raise
+
+
 @app.command("token-report")
 def token_report(
     profiles_dir: Path = typer.Option(..., "--profiles-dir", help="OpenClaw profiles root of a finished run"),
@@ -288,16 +324,15 @@ def token_report(
     agent recorded for the same session: the numbers stay in the report so the
     disagreement can be inspected, but they must not pass as corroborated.
     If a store contains billed turns from multiple sessions, the command exits
-    non-zero before writing a report.
+    non-zero before writing a report. Output must be a regular file distinct
+    from every input store. Failed writes leave the previous report intact.
     """
     try:
         report = build_usage_report(arm=arm, profiles_root=profiles_dir)
-    except SqliteUsageError as e:
+        _write_token_report(output, report)
+    except (SqliteUsageError, OSError) as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(code=1) from None
-
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     totals = report["totals"]
     console.print(f"[green]Token report:[/green] {output}")

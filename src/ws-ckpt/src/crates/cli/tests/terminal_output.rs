@@ -8,9 +8,10 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, GuardedRollbackEvidenceV2, GuardedRollbackOutcomeV2,
-    GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response, StatusReport,
-    WorkspaceGenerationTokenV2, WorkspaceInfo, GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
+    decode_payload, encode_frame, escape_terminal_text, ErrorCode, GuardedRollbackEvidenceV2,
+    GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
+    GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
 struct SocketDir(PathBuf);
@@ -46,6 +47,18 @@ fn run_cli_with_input(
     responses: Vec<Response>,
     input: Option<&Value>,
 ) -> Output {
+    let encoded = input.map(|value| serde_json::to_vec(value).unwrap());
+    run_cli_with_stdin(socket_dir, args, responses, encoded.as_deref())
+}
+
+/// Drive the CLI against a mock daemon that answers each request with the
+/// next entry of `responses`, feeding `stdin_bytes` to the child's stdin.
+fn run_cli_with_stdin(
+    socket_dir: &SocketDir,
+    args: &[&str],
+    responses: Vec<Response>,
+    stdin_bytes: Option<&[u8]>,
+) -> Output {
     let socket = socket_dir.0.join("ckpt.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -57,12 +70,11 @@ fn run_cli_with_input(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let stdin = child.stdin.take().unwrap();
-    if let Some(input) = input {
-        serde_json::to_writer(stdin, input).unwrap();
-    } else {
-        drop(stdin);
+    let mut stdin = child.stdin.take().unwrap();
+    if let Some(bytes) = stdin_bytes {
+        stdin.write_all(bytes).unwrap();
     }
+    drop(stdin);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     for response in responses {
@@ -559,4 +571,202 @@ fn partial_recovery_returns_failure_for_a_workspace_and_a_batch() {
             assert!(stdout.is_empty(), "{stdout}");
         }
     }
+}
+
+/// The workspace and retained recovery paths reach the `unregister`
+/// confirmation prompt and receipt escaped, so a newline, ESC or BEL in a
+/// name cannot add or rewrite terminal lines (#13180).
+#[test]
+fn unregister_prompt_and_receipt_escape_paths() {
+    let socket_dir = SocketDir::new();
+    let workspace = "ws\ntitle\u{1b}]0;w2pwn\u{7}\\tail";
+    let retained = "/var/tmp/retained\\path\n\u{1b}[31m".to_string();
+    let ok = Response::UnregisterOk {
+        workspace: workspace.into(),
+        retained_paths: vec![retained.clone()],
+    };
+
+    // Without --force the path is first shown in the confirmation prompt.
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["unregister", "-w", workspace],
+        vec![ok.clone()],
+        Some(b"y\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // The prompt shows the selector the CLI resolved, not the bare argument:
+    // a relative path is anchored to the CLI's directory before it is shown.
+    let resolved = std::env::current_dir()
+        .unwrap()
+        .join(workspace)
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(
+        stdout.lines().next(),
+        Some(
+            format!(
+                "Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.",
+                escape_terminal_text(&resolved)
+            )
+            .as_str()
+        ),
+        "{stdout:?}"
+    );
+    // The prompt, three receipt lines and the timing line.
+    assert_eq!(stdout.lines().count(), 5, "{stdout:?}");
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("Proceed? [y/N] "));
+
+    let output = run_cli(
+        &socket_dir,
+        &["unregister", "-w", workspace, "--force"],
+        vec![ok],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Registration removed: {}. The live subvolume was missing; no data was restored.",
+            escape_terminal_text(workspace)
+        )
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Retained recovery locations (if present): {}",
+            escape_terminal_text(&retained)
+        )
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "Restore or create the workspace directory before running init again."
+    );
+    let timing = lines.next().unwrap();
+    assert!(
+        timing.starts_with("Completed in ") && timing.ends_with('s'),
+        "{timing}"
+    );
+    assert_eq!(lines.next(), None);
+    assert!(!stdout.chars().any(|c| c.is_control() && c != '\n'));
+}
+
+fn recovery_preview(ws_id: &str, registration_path: &str, snapshot_count: u32) -> Response {
+    Response::RecoverPreviewOk {
+        preview: RecoveryPreview {
+            ws_id: Some(ws_id.into()),
+            registration_path: registration_path.into(),
+            snapshot_count,
+            confirmation_digest: [0; 32],
+        },
+    }
+}
+
+/// A registered path reaches every `recover` line through
+/// `escape_terminal_text`: the confirmation record, the batch listing and the
+/// per-workspace failure diagnostics each stay on one line (#13320).
+#[test]
+fn recover_confirmation_escapes_registration_paths() {
+    let socket_dir = SocketDir::new();
+    let path = "/tmp/base/p4\n\tws";
+    let escaped = escape_terminal_text(path);
+    assert_eq!(escaped, r"/tmp/base/p4\n\tws");
+
+    // Single workspace: the record is printed before the confirmation prompt.
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["recover", "-w", "ws"],
+        vec![
+            recovery_preview("ws", path, 1),
+            Response::RecoverOk {
+                workspace: "ws".into(),
+            },
+        ],
+        Some(b"y\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next(),
+        Some(format!("Workspace: {escaped} (1 snapshots)").as_str()),
+        "{stdout:?}"
+    );
+    // One record line, four warning lines, the receipt and the timing line.
+    assert_eq!(stdout.lines().count(), 7, "{stdout:?}");
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("Proceed? [y/N] "));
+
+    // Batch: the listing and both failure kinds name the path escaped. Two
+    // registered workspaces share the hostile path so that each failure kind
+    // is reported for it, and a healthy one sits between them.
+    let info = |ws_id: &str, path: &str, snapshot_count: u32| WorkspaceInfo {
+        ws_id: ws_id.into(),
+        path: path.into(),
+        snapshot_count,
+    };
+    let status = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![
+                info("ws", path, 1),
+                info("ws-ok", "/other", 0),
+                info("ws-again", path, 1),
+            ],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["recover", "--all"],
+        vec![
+            status,
+            recovery_preview("ws", path, 1),
+            recovery_preview("ws-ok", "/other", 0),
+            recovery_preview("ws-again", path, 1),
+            Response::Error {
+                code: ErrorCode::InternalError,
+                message: "unregister to finish".into(),
+            },
+            Response::RecoverOk {
+                workspace: "/other".into(),
+            },
+            Response::WatcherHealthOk {
+                workspaces_without_watcher: vec![],
+                watcher_queue_overflows: 0,
+            },
+        ],
+        Some(b"y\n"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let listing = [
+        "Recovering 3 workspace(s):".to_string(),
+        format!("  {escaped} (1 snapshots)"),
+        "  /other (0 snapshots)".to_string(),
+        format!("  {escaped} (1 snapshots)"),
+        "This will delete all snapshots and restore all workspaces to normal directories."
+            .to_string(),
+    ];
+    for (line, expected) in stdout.lines().take(5).zip(listing) {
+        assert_eq!(line, expected, "{stdout:?}");
+    }
+    // Four listing lines, four warning lines and the one success receipt.
+    assert_eq!(stdout.lines().count(), 9, "{stdout:?}");
+    assert!(
+        stderr.contains(&format!(
+            "\x1b[31mError [{:?}] recovering {escaped}: unregister to finish\x1b[0m",
+            ErrorCode::InternalError
+        )),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains(&format!("\x1b[33mUnexpected response for {escaped}\x1b[0m")),
+        "{stderr:?}"
+    );
 }

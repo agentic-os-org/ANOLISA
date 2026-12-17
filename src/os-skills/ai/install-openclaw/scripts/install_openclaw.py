@@ -11,6 +11,7 @@ import argparse
 import http.client
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -726,14 +727,45 @@ def write_private_json(target_path, data):
     _write_private_file(target_path, "w", _dump)
 
 
-def apply_config(config, config_path, *, dry_run=False):
-    print("\n--- Writing OpenClaw config ---\n")
-    if dry_run:
-        print(f"  # dry-run: would write OpenClaw config to {config_path}")
-        for key in config:
-            print(f"  [OK] {key}")
-        return
+def _try_config_lock(config_path: Path) -> int:
+    # The config may not exist yet, and every replacement changes its inode.
+    # Use a reservation that survives both creation and replacement.
+    if os.name == "nt":
+        guard = config_path.with_name(f".{config_path.name}.install.lock")
+        flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+        return os.open(guard, flags, 0o600)
 
+    import fcntl
+
+    fd = os.open(config_path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _lock_config(config_path: Path) -> int:
+    try:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                return _try_config_lock(config_path)
+            except (BlockingIOError, FileExistsError):
+                if time.monotonic() >= deadline:
+                    raise SystemExit(
+                        f"OpenClaw config busy: {config_path}. "
+                        "Retry after the other installer finishes."
+                    ) from None
+                time.sleep(0.025)
+    except OSError as exc:
+        raise SystemExit(f"Cannot lock OpenClaw config {config_path}: {exc}") from exc
+
+
+def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]":
+    """Read only after acquiring the lock and publish before releasing it."""
     existing = {}
     raw_existing = None
     if config_path.exists():
@@ -765,13 +797,28 @@ def apply_config(config, config_path, *, dry_run=False):
                 directories.append(directory)
         merged["skills"]["load"]["extraDirs"] = directories
 
-    config_path.parent.mkdir(parents=True, exist_ok=True)
     if raw_existing is not None:
         backup_path = config_path.with_name(config_path.name + ".bak")
         # The backup keeps the previous API key in cleartext.
         write_private_bytes(backup_path, raw_existing)
 
     write_private_json(config_path, merged)
+    return existing, merged
+
+
+def apply_config(config, config_path, *, dry_run=False):
+    print("\n--- Writing OpenClaw config ---\n")
+    if dry_run:
+        print(f"  # dry-run: would write OpenClaw config to {config_path}")
+        for key in config:
+            print(f"  [OK] {key}")
+        return
+
+    lock = _lock_config(config_path)
+    try:
+        existing, merged = _merge_config_locked(config, config_path)
+    finally:
+        os.close(lock)
 
     dropped_refs = find_dropped_provider_model_refs(existing, config, merged)
     if dropped_refs:
@@ -1149,7 +1196,7 @@ def ensure_openclaw(args):
         print("  [OK] OpenClaw requirement satisfied")
         return
 
-    if not command_exists("npm"):
+    if not args.dry_run and not command_exists("npm"):
         raise SystemExit("npm is required to install OpenClaw.")
 
     print("  # installing OpenClaw")
@@ -1164,14 +1211,16 @@ def ensure_openclaw(args):
 
 
 def tail_file(path, max_bytes=4000):
-    if not path.exists():
+    try:
+        with path.open("rb") as fh:
+            try:
+                fh.seek(-max_bytes, os.SEEK_END)
+            except OSError:
+                fh.seek(0)
+            return fh.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        # The gateway may rotate its fallback log while we report diagnostics.
         return ""
-    with path.open("rb") as fh:
-        try:
-            fh.seek(-max_bytes, os.SEEK_END)
-        except OSError:
-            fh.seek(0)
-        return fh.read().decode("utf-8", errors="replace")
 
 
 def gateway_port_listeners(args):
@@ -1315,9 +1364,9 @@ def print_gateway_logs(args):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
 
-    log_path = expand_config_path(args.gateway_log)
-    if log_path.exists():
-        print(tail_file(log_path))
+    log_tail = tail_file(expand_config_path(args.gateway_log))
+    if log_tail:
+        print(log_tail)
 
 
 def gateway_check_env(args):
@@ -1689,14 +1738,23 @@ def print_summary(metadata, args):
     print(f"  API key source: {metadata['api_key_url']}")
     print(f"  model catalog: {metadata['model_catalog_url']}")
 
+    config_path = openclaw_env(args, base={})[CONFIG_ENV_VAR]
+    default_path = str(expand_config_path(DEFAULT_CONFIG_PATH).absolute())
+    inherited_path = os.environ.get(CONFIG_ENV_VAR)
+    prefix = ""
+    if config_path != default_path or (inherited_path and inherited_path != config_path):
+        prefix = f"{CONFIG_ENV_VAR}={shlex.quote(config_path)} "
+
     print("\nUseful checks:")
-    print("  openclaw models list")
-    print('  openclaw agent --message "hello" --agent main')
-    print("  openclaw gateway health")
-    print("  openclaw status")
+    if prefix:
+        print("  # POSIX shell examples using the selected config.")
+    print(f"  {prefix}openclaw models list")
+    print(f'  {prefix}openclaw agent --message "hello" --agent main')
+    print(f"  {prefix}openclaw gateway health")
+    print(f"  {prefix}openclaw status")
     print("  # If agent output says EMBEDDED FALLBACK, rerun the installer or fix gateway.")
     print("\nFirst real task tip:")
-    print("  openclaw onboard --skip-bootstrap")
+    print(f"  {prefix}openclaw onboard --skip-bootstrap")
     print(
         "  # Run this if you want first real tasks to start without the "
         "BOOTSTRAP.md introduction flow interrupting them."
@@ -1706,7 +1764,7 @@ def print_summary(metadata, args):
         "under the OpenClaw workspace."
     )
     if args.dingtalk_client_id and args.dingtalk_client_secret:
-        print("  openclaw channels status --probe")
+        print(f"  {prefix}openclaw channels status --probe")
 
 
 def parse_args():

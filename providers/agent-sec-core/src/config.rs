@@ -20,6 +20,8 @@ pub(super) struct Config {
     pub(super) prompt: Option<Prompt>,
     pub(super) pii: Option<Pii>,
     pub(super) bash_sandbox: Option<Vec<String>>,
+    #[serde(default)]
+    pub(super) bash_sandbox_approval: bool,
     pub(super) session: Option<Session>,
 }
 
@@ -102,13 +104,17 @@ impl Language {
 impl Config {
     pub(super) fn parse(value: &Value) -> Result<Self, &'static str> {
         let config: Self = serde_json::from_value(value.clone()).map_err(|_| "invalid_config")?;
+        if config.bash_sandbox_approval && config.bash_sandbox.is_none() {
+            return Err("invalid_bash_sandbox_config");
+        }
         if config.version != 1
             || (config.tools.is_empty()
                 && !config.skill
                 && config.prompt.is_none()
                 && config.pii.is_none()
                 && config.bash_sandbox.is_none()
-                && config.session.is_none())
+                && config.session.is_none()
+                && !config.bash_sandbox_approval)
             || config.session.as_ref().is_some_and(|s| {
                 !s.registry_path.is_absolute()
                     || s.registry_path.file_name().is_none()

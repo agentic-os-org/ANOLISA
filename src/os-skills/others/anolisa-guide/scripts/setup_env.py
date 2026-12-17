@@ -37,9 +37,18 @@ VENV_CREATE_TIMEOUT = 60
 PIP_INSTALL_TIMEOUT = 120
 
 
+def _has_safe_venv_dirs() -> bool:
+    """Return True when VENV_DIR and its bin subdirectory are real directories."""
+    return (
+        not VENV_DIR.is_symlink()
+        and VENV_DIR.is_dir()
+        and not (VENV_DIR / "bin").is_symlink()
+    )
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
+    if not _has_safe_venv_dirs():
         return False
 
     venv_python = get_venv_python()
@@ -61,7 +70,14 @@ def check_venv() -> bool:
 
 def create_venv() -> bool:
     """创建虚拟环境"""
-    if VENV_DIR.is_symlink() or (VENV_DIR.exists() and not VENV_DIR.is_dir()):
+    if (
+        VENV_DIR.parent.is_symlink()
+        or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir())
+        or VENV_DIR.is_symlink()
+        or (VENV_DIR.exists() and not VENV_DIR.is_dir())
+        or CACHE_DIR.is_symlink()
+        or (CACHE_DIR.exists() and not CACHE_DIR.is_dir())
+    ):
         return False
 
     try:
@@ -84,7 +100,7 @@ def create_venv() -> bool:
 
 def install_dependencies() -> bool:
     """安装依赖"""
-    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
+    if not _has_safe_venv_dirs():
         return False
 
     venv_python = get_venv_python()
@@ -154,7 +170,11 @@ def main():
     if not install_dependencies():
         print("[失败] 安装依赖失败")
         sys.exit(1)
-    
+
+    if not check_venv():
+        print("[失败] 安装后无法导入虚拟环境依赖")
+        sys.exit(1)
+
     # 输出 Python 路径供后续使用
     print(f"[完成] {get_venv_python()}")
     sys.exit(0)

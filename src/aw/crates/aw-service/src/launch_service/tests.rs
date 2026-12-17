@@ -111,9 +111,15 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         let mut value = config();
         value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!(endpoint);
-        assert!(
-            matches!(resolve(&bytes(&value), None), Err(crate::Error::Rejected(actual)) if actual == code)
-        );
+        let error =
+            aw_config::service_paths::resolve(Path::new(state), Path::new(endpoint)).unwrap_err();
+        assert_eq!(error.to_string(), code);
+        assert!(matches!(
+            resolve(&bytes(&value), None),
+            Err(crate::Error::Configuration(
+                aw_config::Error::Invariant { .. }
+            ))
+        ));
     }
     let mut value = config();
     value["spec"]["daemon"]["state_dir"] = json!("/run/aw");
@@ -123,15 +129,21 @@ fn shared_path_rules_preserve_service_errors_and_component_normalization() {
         Path::new("/run/aw/aw.sock")
     );
     for (length, accepted) in [(98, true), (99, false)] {
-        value["spec"]["daemon"]["state_dir"] = json!(format!("/{}", "x".repeat(length)));
+        let state = format!("/{}", "x".repeat(length));
+        value["spec"]["daemon"]["state_dir"] = json!(state);
         value["spec"]["daemon"]["endpoint"] = json!("auto");
         let result = resolve(&bytes(&value), None);
         if accepted {
             assert_eq!(result.unwrap().socket.as_os_str().len(), 107);
         } else {
-            assert!(
-                matches!(result, Err(crate::Error::Rejected(code)) if code == "service_socket_path_too_long")
-            );
+            let error = aw_config::service_paths::resolve(Path::new(&state), Path::new("auto"))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "service_socket_path_too_long");
+            assert!(matches!(
+                result,
+                Err(crate::Error::Configuration(aw_config::Error::Invariant { path, .. }))
+                    if path == "/spec/daemon/state_dir"
+            ));
         }
     }
 }

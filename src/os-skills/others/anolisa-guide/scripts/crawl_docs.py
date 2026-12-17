@@ -12,7 +12,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Iterator, Optional, Tuple
+from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
 
 import markdownify
@@ -68,6 +68,25 @@ def get_page_content(url):
         print(f"  ❌ 获取失败: {e}")
         return None
 
+def _separate_cell_paragraphs(body):
+    """Keep adjacent paragraphs distinct without splitting a Markdown row."""
+    for cell in body.find_all(["td", "th"]):
+        previous_paragraph = False
+        for child in list(cell.children):
+            if isinstance(child, str) and not child.strip():
+                continue
+            if getattr(child, "name", None) != "p":
+                previous_paragraph = False
+                continue
+            if not child.get_text(strip=True):
+                continue
+            if previous_paragraph:
+                # A real HTML br is flattened by markdownify in inline mode.
+                # A text node leaves a literal break in the Markdown cell.
+                child.insert_before("<br>")
+            previous_paragraph = True
+
+
 def extract_markdown(html, url):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     if not isinstance(html, str) or not html.strip():
@@ -116,22 +135,17 @@ def extract_markdown(html, url):
             target = tag.get(attribute)
             if isinstance(target, str) and target:
                 try:
-                    tag[attribute] = urljoin(BASE_URL + url, target)
+                    tag[attribute] = urljoin(BASE_URL + url, target).replace(" ", "%20")
                 except ValueError:
                     # Keep malformed source targets rather than aborting the page.
                     continue
 
+    _separate_cell_paragraphs(markdown_body)
+
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式
     # bullets='- 使用 - 作为无序列表
-    content = markdownify.markdownify(
-        str(markdown_body),
-        heading_style="ATX",
-        bullets="-",
-        strip=["script", "style"],
-        # Alibaba Cloud guide tables often put column labels in ordinary td cells.
-        table_infer_header=True,
-    )
+    content = _convert_guide(str(markdown_body))
 
     # 后处理：优化格式
     content = post_process_markdown(content)
@@ -147,17 +161,41 @@ def extract_markdown(html, url):
         "content": content,
     }
 
+
+def _convert_guide(html: str) -> str:
+    """Choose fences while each pre element still has a known boundary."""
+    options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
+    if "<pre" not in html:
+        return markdownify.markdownify(html, **options)
+
+    class GuideConverter(markdownify.MarkdownConverter):
+        def convert_pre(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            if "```" not in text:
+                return super().convert_pre(el, text, *args, **kwargs)
+            fence = "`" * (1 + max(map(len, re.findall(r"`+", text))))
+            language = ""
+            code = el.find("code")
+            for name in code.get("class", []) if code else []:
+                if re.fullmatch(r"language-[\w.+#-]+", name):
+                    language = name[len("language-"):]
+                    break
+            body = text.strip("\n")
+            return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+
+    return GuideConverter(**options).convert(html)
+
+
 def _post_process_prose(segment, re_mod):
     """Apply Markdown prose cleanup outside fenced code blocks."""
     # 3. 清理多余的空行（连续超过3个）
     while '\n\n\n\n' in segment:
         segment = segment.replace('\n\n\n\n', '\n\n\n')
 
-    # 4. 确保列表项之间没有多余空行
-    segment = re_mod.sub(r'\n\n(- |\* |\d+\. )', r'\n\1', segment)
+    # Only an ordered list starting at 1 can interrupt a paragraph.
+    segment = re_mod.sub(r'\n\n(- |\* |1\. )', r'\n\1', segment)
 
     # 5. 修复 Markdown 链接文本末尾多余空格（不改普通方括号或行内代码）
-    spans = iter(_inline_code_spans(segment))
+    spans = iter(_protected_inline_spans(segment))
     span = next(spans, None)
 
     def _clean_links(match):
@@ -173,8 +211,8 @@ def _post_process_prose(segment, re_mod):
     return segment
 
 
-def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
-    """Find same-line backtick pairs without treating escaped openers as code."""
+def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
+    """Protect inline code and link targets from prose cleanup."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
@@ -211,6 +249,7 @@ def _inline_code_spans(text: str) -> Iterator[Tuple[int, int]]:
             if text[cursor + 1:cursor + 2] == '(':
                 target_end = _link_target_end(text, cursor + 2)
                 if target_end is not None:
+                    yield cursor + 1, target_end
                     cursor = target_end
                     continue
         cursor += 1
@@ -250,10 +289,10 @@ def _link_target_end(text: str, start: int) -> Optional[int]:
 
 
 def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
-    """Apply cleanup only to text outside inline code spans."""
+    """Apply cleanup only to text outside inline code and link targets."""
     parts = []
     cursor = 0
-    for start, end in _inline_code_spans(text):
+    for start, end in _protected_inline_spans(text):
         parts.append(transform(text[cursor:start]))
         parts.append(text[start:end])
         cursor = end
@@ -262,7 +301,7 @@ def _transform_inline_prose(text: str, transform: Callable[[str], str]) -> str:
 
 
 def _normalize_heading(title: str) -> str:
-    """Clean heading prose without rewriting matched inline code spans."""
+    """Clean heading prose without rewriting inline code or link targets."""
     return _transform_inline_prose(
         title, lambda prose: re.sub(r'\s+', ' ', prose.replace('**', ''))
     ).strip()

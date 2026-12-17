@@ -113,19 +113,69 @@ def test_analysis_chooses_batch_before_judge_validation(
     module = _script("analyze", monkeypatch)
     root = tmp_path / "traces"
     expected = _batch(root, "batch", 100)
+    (expected / "trace-1.jsonl").write_text("{}", encoding="utf-8")
     _newer_single(root)
     if direct:
         root = expected
         (root / "sessions").mkdir()
-    settings = {"trace_dir": str(root), "tasks_dir": str(tmp_path), "judge_api_key": ""}
+    output_base = tmp_path / "results"
+    settings = {
+        "trace_dir": str(root),
+        "tasks_dir": str(tmp_path),
+        "judge_api_key": "",
+        "judge_model_id": "",
+    }
     monkeypatch.setattr(module, "load_config", lambda *args: settings)
-    monkeypatch.setattr(sys, "argv", ["analyze.py"])
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "--output-dir", str(output_base)]
+    )
     with pytest.raises(SystemExit) as error:
         module.main()
     assert error.value.code == 1
     output = capsys.readouterr().err
     assert f"Using latest trace dir: {expected}" in output.splitlines()
     assert "judge api_key not configured" in output
+    assert not (output_base / "batch").exists()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_archived_batch_renders_summary_without_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    direct: bool,
+) -> None:
+    module = _script("analyze", monkeypatch)
+    root = tmp_path / "traces"
+    expected = _batch(root, "batch", 100)
+    _newer_single(root)
+    if direct:
+        root = expected
+    output_base = tmp_path / "results"
+    settings = {
+        "trace_dir": str(root),
+        "tasks_dir": str(tmp_path),
+        "judge_api_key": "",
+        "judge_model_id": "",
+    }
+    monkeypatch.setattr(module, "load_config", lambda *args: settings)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "--output-dir", str(output_base)]
+    )
+
+    module.main()
+
+    output_dir = output_base / "batch"
+    assert (output_dir / "summary.txt").is_file()
+    assert (output_dir / "summary.csv").is_file()
+    assert (output_dir / "report.json").is_file()
+    assert "Summary: 0 tasks, 0 passed (0.0%)" in (output_dir / "summary.txt").read_text(
+        encoding="utf-8"
+    )
+    output = capsys.readouterr().err
+    assert f"Using latest trace dir: {expected}" in output.splitlines()
+    assert "Step 2: Reading" in output
+    assert "Step 3: Building summary table" in output
 
 
 def test_analysis_without_batch_stops_before_reports(

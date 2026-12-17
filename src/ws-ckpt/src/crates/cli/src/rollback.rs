@@ -30,17 +30,25 @@ pub(super) fn succeeded(output: &Value) -> bool {
     )
 }
 
+/// `workspace` is the result of resolving the selector. A selector the CLI
+/// cannot resolve fails here, before any request is sent, as a preflight
+/// failure of the requested mode instead of escaping as plain text.
 pub(super) async fn run_json(
-    workspace: String,
+    workspace: Result<String>,
     snapshot: Option<String>,
     num_ancestors: Option<u32>,
     guarded: bool,
     mode: Mode,
 ) -> Value {
-    let result = if guarded {
-        guarded_json(workspace, snapshot, mode).await
-    } else {
-        ordinary_json(workspace, snapshot, num_ancestors, mode).await
+    let result = match workspace {
+        Ok(workspace) => {
+            if guarded {
+                guarded_json(workspace, snapshot, mode).await
+            } else {
+                ordinary_json(workspace, snapshot, num_ancestors, mode).await
+            }
+        }
+        Err(error) => Err(error),
     };
     let mut output = result.unwrap_or_else(|error| {
         let status = if matches!(mode, Mode::Execute) {

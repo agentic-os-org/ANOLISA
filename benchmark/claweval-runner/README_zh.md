@@ -100,6 +100,8 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # 每隔一个 M 任务
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
 
 运行 `ce-runner batch --dry-run --prefix T --range 1-10 --trials 3` 可在评测前
@@ -137,12 +139,24 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`） |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
+
+执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
+是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
+无效限制会在评测环境初始化前报错。
+`ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
+`--timeout` 取值范围和默认值相同。
 
 ## 输出
 
 批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。
 重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
 gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
+
+批量评测每轮开始前，任务声明的所有 `reset_endpoint` 都须返回 HTTP 2xx。
+如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
+智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
 
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
@@ -246,9 +260,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
-并发 worker 的端口偏移适用于使用 `localhost`、`127.0.0.1` 或 `[::1]` 的
-服务健康检查、重置及工具 URL。只调整 URL 主机部分的显式端口；远程主机、
-路径、查询参数和片段保持不变。
+并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
+工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
+远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
+不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
 
 ### 批量模式的跨任务隔离
 

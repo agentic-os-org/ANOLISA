@@ -119,6 +119,122 @@ def test_l3_companion_alias_cannot_be_overwritten(tmp_path, alias):
     assert destination.read_bytes() == original and companion.read_bytes() == original
 
 
+def test_l3_reports_keep_capability_overlays_out_of_native_savings(tmp_path):
+    scenarios, lifecycle = [], []
+    for name, overlay, rate in [
+        ("structured_100", False, 0.1),
+        ("buildlog_runtime", True, 0.9),
+    ]:
+        scenarios.append(
+            {
+                "suite": "scenario",
+                "scenario": name,
+                "content_type": "logs",
+                "headroom_native": not overlay,
+                "capability_overlay": overlay,
+                "tokens_before": 100,
+                "tokenless_rate": rate,
+                "headroom_router_rate": 0.4,
+                "tokenless_entry_points": ["post_tool_use"],
+            }
+        )
+        for side, mode in [("tokenless", "default"), ("headroom", "router")]:
+            lifecycle.append(
+                {
+                    "suite": "scenario",
+                    "scenario": name,
+                    "side": side,
+                    "mode_id": mode,
+                    "input": {"messages": [{"role": "user", "content": name}]},
+                    "output": {"messages": [{"role": "user", "content": name + side}]},
+                }
+            )
+    source = save(
+        tmp_path / "report.json",
+        {"summary": {"tokenless_mode": "default"}, "scenarios": scenarios},
+    )
+    save(tmp_path / "lifecycle.json", {"tokenless_mode": "default", "rows": lifecycle})
+    dest = tmp_path / "published"
+    generate(parser().parse_args(["--l3", str(source), "--out", str(dest)]))
+
+    for name in ["tokenless-report_zh.md", "comparison-report_zh.md"]:
+        lines = (dest / name).read_text(encoding="utf-8").splitlines()
+        findings = [
+            line for line in lines if line.startswith("- Tokenless／") and "总Token节省" in line
+        ]
+        assert len(findings) == 2
+        assert any("原生场景" in line and "总Token节省 10.0%" in line for line in findings)
+        assert any("能力补充场景" in line and "总Token节省 90.0%" in line for line in findings)
+        if name == "comparison-report_zh.md":
+            headroom = [
+                line for line in lines
+                if line.startswith("- Headroom／含内容分类分派流程／") and "总Token节省" in line
+            ]
+            assert len(headroom) == 2
+            for origin in ("原生场景", "能力补充场景"):
+                assert any(
+                    origin in line and "1 个结果行" in line and "总Token节省 40.0%" in line
+                    for line in headroom
+                )
+            pairs = [line for line in lines if line.startswith("| L3 |")]
+            assert len(pairs) == 2
+            assert any(
+                "原生场景" in line and "| 1 | 10.0% | 40.0% | -30.000 |" in line for line in pairs
+            )
+            assert any(
+                "能力补充场景" in line and "| 1 | 90.0% | 40.0% | 50.000 |" in line for line in pairs
+            )
+
+
+def test_l3_historical_origin_flags_keep_unknown_rows_separate(tmp_path):
+    source = data(tmp_path)["l3"]
+    scenario = json.loads(source.read_text())["scenarios"][0]
+    save(
+        source,
+        {
+            "scenarios": [
+                {**scenario, "scenario": "historical-native", "headroom_native": True},
+                {**scenario, "scenario": "historical-extra", "headroom_native": False},
+                {**scenario, "scenario": "overlay", "capability_overlay": True},
+                {**scenario, "scenario": "native", "capability_overlay": False},
+                {**scenario, "scenario": "origin-unknown"},
+            ]
+        },
+    )
+    rows = [row for row in l3(source) if row.side == "tokenless"]
+    assert [row.dataset for row in rows] == [
+        "l3-native", "l3-capability-overlay", "l3-capability-overlay", "l3-native", ""
+    ]
+    assert all(row.rate == 0.5 for row in rows)
+    documents = generate(parser().parse_args(["--l3", str(source), "--out", str(tmp_path / "out")]))
+    for document in documents.values():
+        findings = [line for line in document.splitlines() if line.startswith("- Tokenless／")]
+        assert len(findings) == 3
+        assert any("数据集：场景来源未记录" in line and "1 个结果行" in line for line in findings)
+
+
+@pytest.mark.parametrize(
+    ("flags", "error"),
+    [
+        ({"capability_overlay": False, "headroom_native": False}, "场景来源标记不一致"),
+        ({"capability_overlay": True, "headroom_native": True}, "场景来源标记不一致"),
+        ({"capability_overlay": "true"}, "capability_overlay"),
+        ({"capability_overlay": 1, "headroom_native": True}, "capability_overlay"),
+        ({"headroom_native": 0, "capability_overlay": True}, "headroom_native"),
+        ({"headroom_native": None}, "headroom_native"),
+    ],
+)
+def test_l3_rejects_invalid_origin_before_publishing(tmp_path, flags, error):
+    source = data(tmp_path)["l3"]
+    scenario = json.loads(source.read_text())["scenarios"][0]
+    save(source, {"scenarios": [scenario, {**scenario, "scenario": "invalid", **flags}]})
+    dest = tmp_path / "published"
+    args = parser().parse_args(["--l3", str(source), "--out", str(dest)])
+    with pytest.raises(ReportError, match=f"L3 行 1 .*{error}"):
+        generate(args)
+    assert not dest.exists()
+
+
 def test_l3_model_score_requires_matching_source_document(tmp_path):
     row = Row(
         "l3",

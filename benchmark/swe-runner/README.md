@@ -413,6 +413,12 @@ and evaluates only instances with non-empty `model_patch` values.
 When `--subset` points to a local dataset, a relative path is resolved from
 the directory where you invoke the command, including when `--output` is elsewhere.
 
+On a rerun, the evaluator checks the saved prediction snapshot against the
+SHA-256 of the current normalized predictions. If the file has changed,
+`evaluate` stops before grading and preserves both the snapshot and the last
+published `predictions.normalized.json`. Use a fresh `--output` directory to
+continue while you inspect the old snapshot.
+
 Default evaluation:
 
 ```bash

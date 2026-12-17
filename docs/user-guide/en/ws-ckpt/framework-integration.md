@@ -117,6 +117,19 @@ error and skips that turn's checkpoint.
 
 When OpenClaw or Hermes synchronizes the `cronSchedules` setting, it manages entries that use the generated snapshot ID, message, and cron metadata. You can keep a separate nightly checkpoint for the same workspace by giving that job its own snapshot ID or message.
 
+For scheduled checkpoints, both plugins treat a single name starting with
+`ws-` as a workspace ID. Use `./ws-project` to select a directory with that name.
+For a relative workspace path such as `project` or `./project`, both plugins save an
+absolute path based on the Agent's working directory at sync time. The job
+keeps that target when cron runs from another directory. The next sync
+replaces old generated entries that used the same relative spelling.
+If resolving the workspace or launcher requires a working directory whose
+path is not valid UTF-8, sync leaves the crontab unchanged. Start the Agent
+from a directory with a valid UTF-8 path and sync again.
+If you launch the Agent from different directories, use an absolute path
+or a registered workspace ID for a stable schedule. Remove the old schedule
+from its original directory before changing the launch directory.
+
 Scheduled checkpoints support workspace paths that contain `%`. A path with a
 literal backslash immediately before `%` (for example `/data/a\%b`) is a
 permanent limitation: cron consumes backslashes in front of `%`, so no

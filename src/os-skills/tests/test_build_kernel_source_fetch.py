@@ -60,7 +60,12 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 PARALLEL_JOBS="2"
                 uname() {{ echo "6.6.102-5.2.alnx4.x86_64"; }}
                 yumdownloader() {{ touch "{yd_marker}"; return 0; }}
-                rpm() {{ return 0; }}
+                rpm() {{
+                    case "$1" in
+                        -qp) echo "kernel-6.6.102-5.2.alnx4:1" ;;
+                        -qpl) echo kernel.spec ;;
+                    esac
+                }}
                 rpmbuild() {{ return 0; }}
                 build_srpm
                 """
@@ -86,7 +91,12 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 PARALLEL_JOBS="2"
                 uname() {{ echo "6.6.102-5.2.alnx4.x86_64"; }}
                 yumdownloader() {{ touch "{yd_marker}"; return 0; }}
-                rpm() {{ return 0; }}
+                rpm() {{
+                    case "$1" in
+                        -qp) echo "kernel-6.6.99-1.alnx4:1" ;;
+                        -qpl) echo kernel.spec ;;
+                    esac
+                }}
                 rpmbuild() {{ return 0; }}
                 build_srpm
                 """
@@ -94,6 +104,93 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertEqual(res_explicit.returncode, 0, msg=res_explicit.stdout + res_explicit.stderr)
             self.assertIn("Building kernel: 6.6.99-1.alnx4.x86_64", res_explicit.stdout)
             self.assertFalse(yd_marker.exists())
+
+    def _select_srpm(self, root, *, cached=True, header="kernel-6.6.102-5.2.alnx4:1",
+                     spec="kernel.spec", corrupt=False):
+        out = root / "rpmbuild"
+        cache = out / "SRPMS"
+        cache.mkdir(parents=True)
+        (out / "SPECS").mkdir()
+        (root / "custom-specs").mkdir()
+        (out / "SPECS/kernel.spec").write_text("stale spec", encoding="utf-8")
+        # Carry each source release through extraction to the spec read by rpmbuild.
+        other = cache / "kernel-6.6.200-7.alnx4.src.rpm"
+        other.write_text("6.6.200-7.alnx4", encoding="utf-8")
+        wanted = cache / "kernel-6.6.102-5.2.alnx4.src.rpm"
+        if cached:
+            wanted.write_text("" if corrupt else "6.6.102-5.2.alnx4", encoding="utf-8")
+        return self._run_bash(
+            f"""
+            source "{SCRIPT}"
+            OUTPUT_DIR="{out}"
+            LOG_FILE="{root}/build.log"
+            KERNEL_VERSION=6.6.102-5.2.alnx4.aarch64
+            yumdownloader() {{
+                echo "$*" > "{root}/download"
+                echo 6.6.102-5.2.alnx4 > "{wanted}"
+            }}
+            rpm() {{
+                case "$1" in
+                    -qp) echo "{header}" ;;
+                    -qpl) echo "{spec}" ;;
+                    -ivh)
+                        printf '%s\\n' "$@" > "{root}/extract"
+                        # A configured _specdir can be independent of _topdir.
+                        local specdir="{root}/custom-specs"
+                        for arg in "$@"; do
+                            case "$arg" in
+                                "_specdir "*) specdir="${{arg#_specdir }}" ;;
+                                *.src.rpm)
+                                    [ -s "$arg" ] || return 1
+                                    cat "$arg" > "$specdir/kernel.spec"
+                                    ;;
+                            esac
+                        done
+                        ;;
+                    *) return 9 ;;
+                esac
+            }}
+            rpmbuild() {{
+                echo "$1 $(cat "$2")" >> "{root}/build"
+            }}
+            build_srpm
+            """
+        )
+
+    def test_srpm_uses_only_the_requested_source_release(self):
+        for cached in (True, False):
+            with self.subTest(cached=cached), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                result = self._select_srpm(root, cached=cached)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                download = root / "download"
+                if cached:
+                    self.assertFalse(download.exists())
+                else:
+                    self.assertIn("kernel-6.6.102-5.2.alnx4", download.read_text().split())
+                extracted = (root / "extract").read_text().splitlines()
+                self.assertEqual(
+                    [Path(arg).name for arg in extracted if arg.endswith(".rpm")],
+                    ["kernel-6.6.102-5.2.alnx4.src.rpm"],
+                )
+                self.assertEqual(
+                    (root / "build").read_text().splitlines(),
+                    ["-bp 6.6.102-5.2.alnx4", "-bc 6.6.102-5.2.alnx4"],
+                )
+
+    def test_srpm_does_not_build_a_stale_spec_on_failure(self):
+        for failure in (
+            {"header": "kernel-6.6.200-7.alnx4:1"},
+            {"header": "kernel-6.6.102-5.2.alnx4:(none)"},
+            {"spec": "other.spec"},
+            {"corrupt": True},
+        ):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                result = self._select_srpm(root, **failure)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((root / "build").exists())
+                self.assertEqual((root / "extract").exists(), "corrupt" in failure)
 
     def test_build_upstream_derives_major_version_series_url(self):
         for version, expected_series in (("5.15.160", "v5.x"), ("7.0.2", "v7.x")):

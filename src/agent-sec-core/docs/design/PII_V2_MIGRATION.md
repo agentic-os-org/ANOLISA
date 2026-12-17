@@ -62,7 +62,7 @@ Builtin word and decimal classes are frozen to Python 3.11 / Unicode 14; exhaust
 scalar classification and case-folding fixtures protect the V1 boundary semantics.
 Elapsed time, additive V2 metadata and the explicitly upgraded engine identity are excluded from comparisons.
 
-Detection semantics are versioned as `summary.scanner_version=2.2.1`, included in `ruleset_id`
+Detection semantics are versioned as `summary.scanner_version=2.2.2`, included in `ruleset_id`
 and successful/failed reports and audit results. Built-in engine identity is `regex_v2`; custom
 identity is `fancy_regex`. This version is independent of the package version. Version 2.0.0 fixes
 empty-claims JWT detection, retains nonrecursive structural checks for large integers/deep JSON,
@@ -110,9 +110,14 @@ Version 2.2.1 accepts the approved card-recognition contract adjustment in both 
 and Rust V2. When the complete expression fails validation, whitespace-delimited fragments
 are validated independently after trimming trailing spaces/hyphens from each fragment, and
 only fragments that pass the supported structure and Luhn checks are masked; hyphen-connected
-and other malformed fragments remain rejected. The shared
-`tests/fixtures/credit_cards.json` updates the space-joined card case and adds adjacency
-and trailing-hyphen fragment regressions; the historical V1 oracle is unchanged.
+and other malformed fragments remain rejected.
+
+Rust V2 scanner 2.2.2 checks up to five complete space-delimited groups at each field
+boundary and selects the longest valid card. The existing grouping, network and Luhn
+checks apply to the original span. This preserves neighboring fields and avoids retrying
+inside malformed tokens. In `tests/fixtures/credit_cards.json`, `cases` remains shared
+and `v2_cases` covers grouped cards beside other numbers. The historical V1 oracle is
+unchanged.
 
 Remote-identity classification requires the URI prefix to end immediately before the address.
 The V1 oracle anchored `_REMOTE_EMAIL_URI_RE` with `$`, which in Python also matches before
@@ -241,7 +246,7 @@ and bounded shutdown; PII adds no second propagation or output pipeline.
 | Identity | UID/GID/PID from UDS peer; trace and `agent_name` never confer authority |
 | Trace | Top-level CLI `--trace-context`, V1 aliases/trim/256-character limits; shared Context/top-level carrier; opaque labels are not OTel IDs |
 | Rules | Versioned change from V1 per-user/next-scan reload to central/startup load |
-| Detection version | `scanner_version=2.2.1`. Builtin quality changes and native custom syntax have separate cases. |
+| Detection version | `scanner_version=2.2.2`. Builtin quality changes and native custom syntax have separate cases. |
 | Regex | Native fancy-regex; actual invalid syntax, YAML alias/multiple-document rejection, execution budgets/engine limits |
 | Runtime | Rust detector/client/daemon; retained V1 is an independent rollback oracle |
 

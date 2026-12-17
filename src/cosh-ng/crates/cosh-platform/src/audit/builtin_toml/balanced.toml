@@ -789,7 +789,10 @@ arg = [{ key = { glob = "*.gnupg/*" } }]
 
 # ==========================================================================
 # Shell: read-only single-token commands. Safe unless arguments reference
-# sensitive paths (guarded above).
+# sensitive paths (guarded above). Built-in evaluation also verifies the
+# argument grammar for commands whose output, exec, or mutation forms cannot
+# be expressed by the token matcher (date/ip/journalctl/rg/uniq); those forms
+# fall through to this preset's default instead of receiving this Allow.
 # ==========================================================================
 
 [[rules]]

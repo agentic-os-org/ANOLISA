@@ -220,7 +220,8 @@ bubblewrap 初始化期间，父进程被终止可能留下尚未启动目标的
 默认 Linux 后端和上述前置条件不变。镜像提供可信基础文件系统，仅挂载明确获准的宿主
 文件或目录；工作目录必须被授权覆盖。deny、noexec 和运行时保留路径会被拒绝，不做近似映射。
 Docker 仅接受 OS permission JSON；Cedar 原文和 Cedar source envelope 必须使用 Linux 后端，
-在调用 Docker 前即被拒绝。
+在调用 Docker 前即被拒绝。Docker 专用选项（`--image`、`--docker-cli`、`--docker-host`、
+`--memory`、`--cpus`、`--pids-limit`）在 Linux 后端会被拒绝。
 
 目标程序必须使用容器内的绝对路径；后端显式覆盖镜像 ENTRYPOINT，参数仅使用请求值，
 空参数列表也不会继承镜像 CMD。启动前核验实际 executable、args、工作目录和安全选项，
@@ -330,7 +331,7 @@ PEP 须在 60 秒内一次性接收决定；接收后的审批等待、安装和
 策略更新影响后续请求，已接收决定仍绑定原命令和权限；拒绝或执行失败后不能复用决定。
 
 `authorization.evaluate` 返回 ALLOW、DENY、MODIFY、STEP_UP 或 DEFER，不执行命令。
-STEP_UP 在本地 ask，通过后直接执行，不再次 evaluate。事实齐备时，PDP 在同一次求值中完成
+STEP_UP 获得批准后直接执行，不再次 evaluate。事实齐备时，PDP 在同一次求值中完成
 修改后命令与权限的授权，PEP 本地核验后执行；权限收窄也返回 MODIFY。DEFER 结束本次申请。
 策略中的 warn advice 通过 warnings 返回，不要求审批，也不新增第六种决策。示例在执行或 ask 前显示警告，
 并将其放入 JSON 结果；daemon 同时把警告记录到执行回执事件。
@@ -479,19 +480,106 @@ Hook 按 JSON 的 `outcome` 分支，不能仅凭退出码放行：
 PAP 中的精确文件许可不会被扩大。
 
 意图生成 RPC 期限 38 秒、子进程 40 秒；生成与 prepare 共用 55 秒，外层 Hook 60 秒。
-每次授权 RPC 最多 5 秒，且不超过剩余预算扣除 1 秒预留后的三分之一。
+扣除 1 秒预留后，每次本地授权 RPC 最多 5 秒，且不超过剩余预算的三分之一。
+启用 Guardian 时，三次本地调用各预留不超过四分之一，剩余时间供复核使用，最多 20 秒。
 finish RPC 为 8 秒、子进程 10 秒、外层 Hook 15 秒。原生 ask 与目标执行沿用原生命周期。
 
 每次调用独享 mode 0600 的候选临时文件；prepare 结束、转换失败或子进程超时后均清理。
 daemon 保管已接受的调用，后续审批、执行、finish 不重读候选文件；动态模式的 finish
 无需固定模板，回执失败不重跑目标。将来源设回 `fixed`、确认安装模板有效并重启 Cosh，
-即可恢复固定授权。本功能不采集任务、不自动发布任务策略、不路由多任务，也不接入
+即可恢复固定授权。本功能不自动发布任务策略、不路由多任务，也不接入
 AgentSight/Gateway。
 
 Hook 通过私有 `sandbox hook prepare` 入口准备权限申请。ALLOW/MODIFY 替换为获准命令的执行入口；
-STEP_UP 使用 Cosh 原生 ask，warn 显示为通知。daemon 保管完整请求和决定，包装命令只携带决定 ID。
+STEP_UP 默认使用 Cosh 原生 ask，warn 显示为通知。daemon 保管完整请求和决定，包装命令只携带决定 ID。
 `authorization.claim` 的 accept 阶段在期限内接收决定；execute 阶段仅向同一 UID 转交一次，
 不会再次求值。审批后按原权限执行；拒绝时 abandon 并上报未执行回执。
+
+#### Guardian
+
+使用配套的 V2 CLI、daemon 和 Cosh 扩展，按上文启用全 shell 的 command 模式，并配置 daemon 的
+Intent 模型。启动 Cosh 前设置 `AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE=shadow` 可观察审批建议，
+设为 `auto` 可委托符合条件的沙箱审批。默认值 `manual` 关闭 Guardian。非法值阻断 command 模式的
+准备阶段。capabilities 视图按字面值展示设置。改回 `manual` 并重启 Cosh 即可停止复核。
+
+Guardian 和意图漂移共用 Cosh 已有的用户输入和 Stop Hook。单独启用任一功能时也请保留这些 Hook。
+只开 Guardian 不会写入漂移任务快照或触发漂移检查。两者都开启时，漂移检查可以继续使用已确认的
+会话目标，Guardian 使用本轮原话，包含用户新加的限制。如果追问太简短，缺少明确授权，仍需人工确认。
+
+**任务有效期**　daemon 按 UID 和会话在内存中保存一条任务，轮次和工作目录必须匹配。
+收到对应轮次的 Stop 或绑定下一轮任务时释放旧任务。如果没有收到 Stop，空闲 30 分钟后任务失效。
+同一轮沙箱命令获接收、开始执行和提交执行回执时都会重新计时。命令执行期间，即使没有其他活动，
+任务也可保留最多 24 小时。过期或 daemon 重启后，在下一次绑定前需要用户手动确认审批请求。
+
+在 `auto` 模式下，复核完成前命令不能执行。如果执行前本轮任务结束、被替换或过期，
+单次自动批准随之失效。如果 CLI 未收到复核结果，只有 daemon 确认转人工后才会提示用户审批。
+无法确认时，命令停止执行。
+
+**数据发送范围**　两种可选模式都会将本轮用户输入（最多 4096 个 UTF-8 字节）交给本机 daemon。
+绑定要求 CLI 及安装路径由 root 所有，且组和其他用户不可写。绑定任务不会触发模型调用。
+只启用意图漂移时，用户输入和 Stop Hook 同样会检查 CLI 的可信性。
+如果 `PATH` 中的 CLI 未通过检查，意图漂移会尝试使用 `/usr/local/bin` 或 `/usr/bin` 中通过检查的
+CLI，且不启用 Guardian。如果没有可信的 CLI，Hook 会提示漂移检查不可用，保留人工审批。
+未通过检查的 CLI 不会收到输入。
+复核时可能向配置的模型发送用户输入、
+完整命令、Shell、工作目录、最终权限、目录范围和路径别名。Guardian 不附带文件正文或环境变量值，
+但用户输入、命令和路径本身也可能含有敏感信息。
+
+Guardian 只处理等待确认的 `STEP_UP`。策略中的 `escalate` advice 会要求审批。
+显式追加权限也要求审批，无需 advice。两者同时出现时只复核一次最终执行计划。
+
+| 模式 | ALLOW 或 MODIFY | STEP_UP |
+| --- | --- | --- |
+| `manual`（默认） | 按最终权限执行 | 用户确认 |
+| `shadow` | 按最终权限执行 | 记录复核建议，仍由用户确认 |
+| `auto` | 按最终权限执行 | 单次批准、转用户确认或明确拒绝后停止 |
+
+Guardian 不能恢复被移除的权限，不能放行 `DENY`、`DEFER`，也不能取消其他 Hook 的确认。
+没有匹配任务、超时或模型不可用时保留人工确认。三种模式下普通命令均跳过 Guardian。
+
+如需在授权前检查普通 Shell 命令是否与会话任务冲突，请在 Cosh 中同时设置
+`ASC_INTENT_DRIFT_MODE=block`。独立的[事前动作检查](policy-cli.md#事前动作检查pre-action-check)
+可在进入 PDP 前拒绝冲突命令。关闭漂移检查时，普通放行不检查任务一致性。
+
+**追加权限**　接入 command Hook 的宿主可以在新调用中提供 `tool_input.additional_permissions`。
+例如，为报告申请写入已有的输出目录。
+
+```json
+{"command":"make report","additional_permissions":{"file_system":{"write":["/workspace/out"]}}}
+```
+
+`file_system.read`、`file_system.write` 和 `network.enabled` 合计最多 32 项。
+路径必须存在，使用规范绝对路径，不接受根目录。目录授权覆盖后代，联网覆盖整个进程树。
+PAP 当前生效的策略集必须完整允许追加范围，部分允许时阻断本次申请。每次调用重新授权。
+Hook 不修改 PAP，不重跑失败的命令。再次申请前请先确认已发生的副作用。
+只有 PDP 移除了覆盖字面重定向目标的写权限，且最终计划仍不允许写入该目标时，Hook 才会在启动前报告。
+其他操作仍可能在运行时失败。
+
+复核时，模型可能收到原始命令权限（含启动依赖）、各项追加申请和最终权限。
+追加联网时，启动依赖可能包括读取域名解析配置的权限。每项权限都要单独确认
+其必要性和授权依据。请在任务中写明新增文件或目录的路径及操作。对于真正新增的文件权限，
+Guardian 要求仅从用户原话中提取出对应路径和操作。证据不足或逐项检查不完整时转人工确认。
+`auto` 模式下明确拒绝会阻止本次操作。
+
+- **用户限制**在首次符合条件的审批时由模型从用户原话中提取。核对原文后，按任务缓存操作类别
+  和路径约束。模型未返回路径列表或无法核实禁止项时保留人工确认。每次审批都对照原始任务和
+  统一的风险策略复核具体操作。两次模型调用共用审批期限，
+  都可能产生费用，也可能误解同一条指令。强制边界应通过 PAP 设置。
+- **本地操作**可包括读取、管道和写入。例如，用户要求保存构建结果摘要时，可考虑自动批准写入
+  `out/summary.txt`。复核覆盖全部授权，包括可写目录的后代。写入须在工作目录内，若工作目录
+  本身可写，须有高等级的用户授权。Guardian 按整条命令的实际影响（含管道和重定向）评估风险，
+  工具名称不能作为授权依据。写入 Git 元数据要求离线执行和高等级授权。工作目录可写时也适用
+  这一要求，除非最终策略禁止写入整个 `.git` 子树。
+  `.git` 目录的可写范围超出索引，委托前请确认仓库、钩子和过滤器可信。
+- **联网操作**支持读取多个公开 HTTPS 目标和下载。命令未提供可核验的目标时转人工确认，
+  Guardian 不根据工具名称推断默认包源。变更远端状态仍要求单个可识别的目标、高等级授权，
+  用户输入中须包含完整目标 URL，并明确要求发送给定的非敏感字面数据。
+  沙箱的 `full` 允许整个进程树联网。检查 URL 无法约束 DNS、重定向或实际流量。
+- **自动批准**仅在 `auto` 模式下生效。操作须符合任务、范围明确、风险为低或中、用户授权至少为中，
+  且复核建议批准。高风险、私有数据外发、副作用不明、命令改写、缺少任务、超时或回答无效时
+  保留原生 ask。模型可能误判，建议先用 `shadow` 对照人工决定。
+
+授权或交接失败仍阻断执行。沙箱回执分别记录模式、复核结果、可用的结构化评估及执行结果。
 
 沙箱审批将最终命令缩进并独立成段，下面只列出需要确认的资源操作及策略原因，不显示工作目录。
 操作使用“读”“写”短标签；目录权限包括后代，写权限包括读、新增、修改和删除。文件与目录按本地
@@ -533,7 +621,7 @@ Cosh 不会自动强制执行该限制。
 | QwenPaw 2.2.2.post1 | `execute_shell_command` | 已用同一较早构建在两个工作目录实跑 |
 | OpenClaw、Codex、DeepSeek Harness | 本地 Shell | 当前无法通过此方式接入，三个 AW 适配器均缺少同次调用的输入改写能力 |
 
-2026 年 12 月 8 日的 Hermes 和 Pi 验收使用 AW 0.2.4 与 AgentSecCore 1.4.0，覆盖策略拒绝、要求审批时阻断、daemon 离线、准备超时、沙箱启动失败、领取前取消、并发权限隔离，以及过期决定失效。
+2026 年 12 月 8 日的 Hermes 和 Pi 验收使用 AW 0.2.4 与 AgentSecCore 1.4.0，覆盖策略拒绝、要求审批时阻断、daemon 离线、准备超时、沙箱启动失败、领取前取消、并发权限隔离，以及过期决定失效。这些验收未覆盖下文的两步审批流程。
 在 `26bbe7798` 另验了 CLI 和 Provider 能区分拒绝回执已确认和回执确认失败。[PR 验收记录](https://github.com/agentic-os-org/ANOLISA/pull/11762)
 
 使用支持同次输入改写的 AW 构建，并配套部署 AgentSecCore daemon、CLI 与 Provider。Provider 和工具使用
@@ -546,13 +634,30 @@ Cosh 不会自动强制执行该限制。
 启用 daemon 的[命令意图服务](policy-cli.md)，并发布允许所选 Adapter 类型和目标资源的策略。
 CLI 按原始命令申请权限，daemon 保管获准的执行计划，决定到期前仅可领取一次。启动器将原生工具
 传给它的环境交给沙箱内的 Bash，保留工具的 PATH 和凭据过滤结果。可执行文件及其依赖仍须在
-获准访问的范围内。策略拒绝、要求审批或准备失败时，调用终止。若无法确认被阻断调用的回执已上报，
-`prepare-shell` 以状态码 74 退出，Provider 向 AW Host 返回 `shell_denial_receipt_failed`。
+获准访问的范围内。策略拒绝和准备失败会终止调用。启用两步模式后，遇到 `STEP_UP` 时，Provider 会请求用户
+确认一次。用户批准后，AW 恢复原调用，使用已固定的执行计划。daemon 将该计划绑定到 Unix UID、
+执行 ID、启动参数、生效权限和 agent。
+
+若无法确认被阻断调用的回执已上报，`prepare-shell` 以状态码 74 退出，Provider 向 AW Host 返回
+`shell_denial_receipt_failed`。待审批名额用尽或 `granted` 请求到达时决定已过期，若 daemon
+在处理该请求时写入未执行回执失败，也会返回此错误。
+若 `single` 模式遇到 `STEP_UP`，或 `granted` 模式找不到可恢复的决定，
+`prepare-shell` 以状态码 77 退出，Provider 返回 `shell_approval_not_granted`。
 AW Service 的 journal 将 Provider 错误统一记录为 `failure: provider`。
 
 集成程序通过标准输入把 JSON 对象交给 `agent-sec-cli sandbox prepare-shell`。对象包含
-`command`、绝对路径 `cwd`、`agent_type` 和 64 位十六进制字符串 `invocation_id`。
-成功响应包含 `decision_id`。执行时在获准工作目录调用
+`command`、绝对路径 `cwd`、`agent_type`、64 位十六进制字符串 `invocation_id`，以及可选的
+`approval` 模式。不带 `approval` 时保持原有 `{"decision_id": ...}` 单步响应，且只有 `allow` 或
+`modify` 会准备交接。`"approval": "single"` 只求值一次并返回裁决，`allow` 或 `modify` 时固定一次
+交接；`step_up` 因单步路径没有原生审批提示而直接失败，不准备交接。`"approval": "request"`
+在任何审批提示前完成一次求值并固定计划：`verdict` 为 `allow` 或 `modify` 时无需原生询问，`step_up`
+返回 `reason` 和 `requested_permissions`，`deny` 或 `defer` 表示阻断。`"approval": "granted"`
+只在原生宿主批准后恢复同一已固定决定，消费一次性批准并返回带原始裁决的 `decision_id`，不再次
+求值。同一 UID 下，同一次调用的两步沿用同一 `invocation_id`。每次重试都须分配新 ID，即使原决定已经
+过期。重复申请仍在等待的决定会被拒绝，原决定保持有效。
+AW 的 sec-core Provider 还会传入可选的 `input_sha256`（完整工具输入的 SHA-256 摘要，64 位十六进制）。
+恢复时，原始命令、规范化工作目录、Agent 类型和该摘要都必须与申请时一致。校验失败不会消耗原审批。
+通信失败和响应 ID 不匹配仍是各自独立的错误。执行时在获准工作目录调用
 `agent-sec-cli sandbox execute-shell <decision_id>`，使用同一个 daemon socket 和 UID。
 如果授权后准备过程被中断，或原生工具在启动器领取前取消调用，daemon 会在决定到期后的下一轮定时清理中释放名额。
 启动器领取决定后，命令可以运行至决定到期之后。daemon 通过 Linux procfs 跟踪启动器。
@@ -562,13 +667,45 @@ daemon 在内存中保留原回执并重试写入。存储长期不可用时，�
 Pi 等工具使用 Unix socket pair 传递标准输出时，执行监督进程通过普通管道转发 stdout 和 stderr，
 沙箱不会继承这些 socket。工具结果可能包含沙箱写入 stderr 的诊断，例如仅对部分路径授予写权限时的硬链接提示。
 
-Shell 工具名只在步骤的 `match.tools` 中列一次。按示例给这个列表加上 YAML 锚点
-`&shell_tools`，在 Provider 配置中用 `bash_sandbox: *shell_tools` 引用它。
-请使用精确选择器。空列表和通配符会在 Provider 配置校验时被拒绝。
-所有适用的 AW `tool.before` 步骤均设置 `on_error: block`。Pi 内置 `bash` 的
-`sandbox_bash` 放在末位，配置 `effects: [replace_input, block]`。原生前置回调可以在
-Provider 准备授权前拒绝原始命令。需要扫描原始输入时，将扫描步骤放在这次交接之前。
-Hermes 将 `sandbox_bash` 放在首位，配置 `effects: [replace_input]`，后续步骤收到启动器命令。
+当入口只支持 `replace_input` 而不支持 `ask` 时，只配置 `sandbox_bash`，这也是默认模式
+（`bash_sandbox_approval: false`）。单步授权对原始命令只求值一次，固定一个 decision ID，并把同一次
+调用改写为沙箱启动器。此类入口无法展示 `step_up`，因此会在不准备、不执行的情况下安全失败。
+
+要在执行前由原生宿主询问，配置两个 `tool.before` 步骤并在 Provider 配置中设置
+`bash_sandbox_approval: true`。`sandbox_bash_approval` confirm 步骤返回 `ask`，展示策略处理后的
+最终命令。请在审批正文中核对解析出的可执行文件路径、完整参数列表（含 `argv[0]`）和工作目录
+（`cwd`）。CLI 为参数和路径加上引号并转义控制字符。即使只申请网络访问权限，审批正文也会
+标明私有工作目录。
+
+请同时查看请求的权限。仅获准进入私有 `cwd` 时，进程无权读取宿主目录本身，只能看到另行授权的
+宿主子路径。权限列表展示网络模式。每条文件权限列出操作（进入私有工作目录、读取或写入）、
+目标路径和适用的排除路径。列表放不下的条目会完整移到审批正文中。
+
+CLI 可以缩短或省略策略说明。仅缺少说明时仍可审批。如果正文和权限列表合起来也无法完整展示
+最终命令、工作目录和待审批权限，CLI 会阻断调用并上报未执行回执。使用 Pi 时，请先配置
+[审批界面](../../../developer-guide/zh/aw/providers/sec-core.md#bash-审批展示)，确保同时展示这两个字段。
+
+AW 在原生宿主询问期间保持本次调用，只有 `allow_once`
+才恢复同一已固定决定。随后 `sandbox_bash` wrap 步骤消费这次批准，通过 `replace_input` 返回启动器。
+拒绝、取消、过期或批准不可用时不会进入 wrap 步骤，命令不会执行。AW 不会将审批结果发给 Provider。
+daemon 从准备交接起最多保留待审批的 `STEP_UP` 决定 300 秒。若到期仍未恢复，daemon 会释放名额，
+并记录命令未启动。此时 daemon 无法判断用户的选择，回执中的 `approval` 为 `null`。
+一旦恢复成功，即使启动器未领取决定或启动失败，回执仍保留 `approval: true`。
+
+同一 UID 最多占用 32 个待审批名额。
+名额用尽时，daemon 立即结束新增的待审批申请，释放该次授权占用的容量并记录未执行回执。
+已有审批仍可恢复。请等到有名额释放后再申请。建议将 `tool.before` 的 `approval_timeout_ms` 设为小于
+300000 的值，为交接留出时间。Pi 示例使用 240000。
+
+两个步骤共用同一个 `match.tools` 列表：按示例给这个列表加上 YAML 锚点 `&shell_tools`，在 Provider
+配置中用 `bash_sandbox: *shell_tools` 引用它。请使用精确选择器，空列表和通配符会在 Provider 配置
+校验时被拒绝。所有适用的 AW `tool.before` 步骤均设置 `on_error: block`。Pi 内置 `bash` 配合同时
+支持 `ask` 与 `replace_input` 的交互式 `pi-worker-approvals` profile 时，将 `sandbox_bash_approval`
+与 `sandbox_bash` 放在末位：原生输入扫描先运行，原生前置回调可以在 Provider 准备授权前拒绝原始
+命令，且 `sandbox_bash` 必须是最后改写输入的步骤。Hermes 0.23.1 本地 chat 保持单步示例，其目录
+profile 支持 `replace_input` 但不支持 `ask`；`hermes-gateway-approvals` 支持 `ask` 却缺少
+`replace_input`，因此为这两种 Hermes 入口编译两步示例都会被拒绝。需要两步审批时请使用同时支持
+两种效果的交互式入口。
 
 - **原生命令规则。** Hermes 0.23.1 的本地 `terminal` 在 AW 改写后检查启动器命令。
   原本会根据命令文本拒绝执行或要求审批的规则，此时可能不会触发。依赖这些规则的部署应暂缓为 Hermes 启用包装。[AW 执行交接跟踪](https://github.com/agentic-os-org/ANOLISA/issues/10744)

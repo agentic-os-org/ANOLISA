@@ -166,6 +166,46 @@ impl DaemonDispatcher {
         })
     }
 
+    fn guardian(
+        &self,
+        request_id: RequestId,
+        peer: PeerCredentials,
+        control: &asc_daemon_service::DispatchControl,
+        request: DaemonRequest,
+    ) -> DaemonResponse {
+        let (Some(service), Some(intent)) = (&self.authorization, &self.intent) else {
+            return DaemonResponse::error(
+                request_id,
+                error_code::UNAVAILABLE,
+                "guardian unavailable",
+            );
+        };
+        let result = if request.method == method::GUARDIAN_BIND {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|task| service.bind_task(peer, task))
+                .map(|()| serde_json::Value::Null)
+        } else if request.method == method::GUARDIAN_END {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|end| service.end_task(peer, end))
+                .map(|()| serde_json::Value::Null)
+        } else {
+            serde_json::from_value(request.params)
+                .map_err(|_| asc_daemon_core::AuthorizationError::InvalidArgument)
+                .and_then(|review| {
+                    service.review(peer, &review, intent, control.deadline(), || {
+                        control.is_cancelled()
+                    })
+                })
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map_err(|_| asc_daemon_core::AuthorizationError::Internal)
+                })
+        };
+        crate::authorization::response(request_id, result)
+    }
+
     fn handle_inner(
         &self,
         request_id: RequestId,
@@ -192,6 +232,9 @@ impl DaemonDispatcher {
             );
         }
         match method_id {
+            MethodId::GuardianBind | MethodId::GuardianEnd | MethodId::GuardianReview => {
+                self.guardian(request_id, peer, control, request)
+            }
             MethodId::IntentPropose
             | MethodId::IntentProposeCommand
             | MethodId::IntentDrift
@@ -295,6 +338,9 @@ impl RequestDispatcher for DaemonDispatcher {
                 .map(std::time::Duration::from_millis);
         }
         let request: DaemonRequest = serde_json::from_slice(payload).ok()?;
+        if request.method == method::GUARDIAN_REVIEW {
+            return Some(std::time::Duration::from_secs(20));
+        }
         if method::is_intent_method(&request.method) {
             return Some(std::time::Duration::from_secs(35));
         }
@@ -565,11 +611,12 @@ mod tests {
             V1,
         }
 
-        struct AllowEvaluator {
+        struct ShellEvaluator {
+            verdict: DecisionVerdict,
             calls: AtomicUsize,
         }
 
-        impl AuthorizationEvaluator for AllowEvaluator {
+        impl AuthorizationEvaluator for ShellEvaluator {
             fn evaluate(
                 &self,
                 request: &OsAuthorizationRequest,
@@ -585,10 +632,11 @@ mod tests {
                     expires_at: now + 60,
                     principal: request.context.agent.clone(),
                     launch: request.context.launch.clone(),
-                    verdict: DecisionVerdict::Allow,
+                    verdict: self.verdict,
                     effective_permissions: Some(request.context.requested_permissions.clone()),
                     reason: "test".into(),
                     approval_requirements: vec![],
+                    permission_removals: vec![],
                     warnings: vec![],
                     require_files: vec![],
                 };
@@ -715,6 +763,58 @@ mod tests {
             serde_json::from_slice(&output).expect("claim response is JSON")
         }
 
+        fn prepare_claim(decision: &Decision) -> DecisionClaim {
+            let mut plan = shell_execution(decision);
+            plan.spec.launch.env.clear();
+            DecisionClaim {
+                decision_id: decision.decision_id.clone(),
+                execution_id: String::new(),
+                shell_input_digest: Some("a".repeat(64)),
+                phase: ClaimPhase::PrepareShell,
+                run_id: None,
+                execution: Some(plan),
+            }
+        }
+
+        #[test]
+        fn failed_quota_receipt_reaches_the_wire_as_a_distinct_error() {
+            struct FailedSink;
+            impl AuthorizationReceiptSink for FailedSink {
+                fn record(&self, _: &SecurityEvent) -> Result<(), AuthorizationError> {
+                    Err(AuthorizationError::Storage)
+                }
+            }
+
+            let service = Arc::new(AuthorizationService::new(
+                Arc::new(ShellEvaluator {
+                    verdict: DecisionVerdict::StepUp,
+                    calls: AtomicUsize::new(0),
+                }),
+                Arc::new(FailedSink),
+            ));
+            let dispatcher = authorized_dispatcher(service.clone());
+            let peer = PeerCredentials::new(2000, 2000, std::process::id());
+            let mut request = shell_request();
+            for index in 0..=32 {
+                request.context.execution_id = format!("prompt-{index}");
+                let decision = service.evaluate(peer, &request, now_secs()).unwrap();
+                let claim = prepare_claim(&decision);
+                if index < 32 {
+                    service.claim(peer, &claim, now_secs()).unwrap();
+                } else {
+                    let result = dispatch_claim(
+                        &dispatcher,
+                        Dialect::V2,
+                        peer.uid(),
+                        peer.pid(),
+                        PeerPidfd::Unsupported,
+                        &claim,
+                    );
+                    assert_eq!(result["error"]["code"], "receipt_storage_failed");
+                }
+            }
+        }
+
         fn accept_shell_claim(
             dispatcher: &DaemonDispatcher,
             dialect: Dialect,
@@ -722,13 +822,26 @@ mod tests {
             proc_id: u32,
             decision: &Decision,
         ) {
-            let mut plan = shell_execution(decision);
-            plan.spec.launch.env.clear();
-            let accept = DecisionClaim {
-                decision_id: decision.decision_id.clone(),
-                phase: ClaimPhase::AcceptShell,
+            let prepare = prepare_claim(decision);
+            let response = dispatch_claim(
+                dispatcher,
+                dialect,
+                peer_uid,
+                proc_id,
+                PeerPidfd::Unsupported,
+                &prepare,
+            );
+            assert!(
+                response.get("error").is_none(),
+                "{dialect:?} prepare failed: {response}"
+            );
+            let resume = DecisionClaim {
+                decision_id: String::new(),
+                execution_id: decision.execution_id.clone(),
+                shell_input_digest: Some("a".repeat(64)),
+                phase: ClaimPhase::ResumeShell,
                 run_id: None,
-                execution: Some(plan),
+                execution: None,
             };
             let response = dispatch_claim(
                 dispatcher,
@@ -736,11 +849,11 @@ mod tests {
                 peer_uid,
                 proc_id,
                 PeerPidfd::Unsupported,
-                &accept,
+                &resume,
             );
             assert!(
                 response.get("error").is_none(),
-                "{dialect:?} accept failed: {response}"
+                "{dialect:?} resume failed: {response}"
             );
         }
 
@@ -775,7 +888,8 @@ mod tests {
         fn both_wire_dialects_refuse_unavailable_shell_claims_without_consuming_the_handoff() {
             for dialect in [Dialect::V2, Dialect::V1] {
                 let service = Arc::new(AuthorizationService::new(
-                    Arc::new(AllowEvaluator {
+                    Arc::new(ShellEvaluator {
+                        verdict: DecisionVerdict::Allow,
                         calls: AtomicUsize::new(0),
                     }),
                     Arc::new(RecordingSink::default()),
@@ -791,6 +905,8 @@ mod tests {
 
                 let execute = DecisionClaim {
                     decision_id: decision.decision_id.clone(),
+                    execution_id: String::new(),
+                    shell_input_digest: None,
                     phase: ClaimPhase::ExecuteShell,
                     run_id: None,
                     execution: None,
@@ -835,7 +951,8 @@ mod tests {
         fn both_wire_dialects_use_open_peer_pidfd_instead_of_procfs_fallback() {
             for dialect in [Dialect::V2, Dialect::V1] {
                 let service = Arc::new(AuthorizationService::new(
-                    Arc::new(AllowEvaluator {
+                    Arc::new(ShellEvaluator {
+                        verdict: DecisionVerdict::Allow,
                         calls: AtomicUsize::new(0),
                     }),
                     Arc::new(RecordingSink::default()),
@@ -852,6 +969,8 @@ mod tests {
 
                 let execute = DecisionClaim {
                     decision_id: decision.decision_id.clone(),
+                    execution_id: String::new(),
+                    shell_input_digest: None,
                     phase: ClaimPhase::ExecuteShell,
                     run_id: None,
                     execution: None,
@@ -876,7 +995,8 @@ mod tests {
         fn refused_unavailable_claim_keeps_quota_until_expiry_releases_it() {
             for dialect in [Dialect::V2, Dialect::V1] {
                 let service = Arc::new(AuthorizationService::new(
-                    Arc::new(AllowEvaluator {
+                    Arc::new(ShellEvaluator {
+                        verdict: DecisionVerdict::Allow,
                         calls: AtomicUsize::new(0),
                     }),
                     Arc::new(RecordingSink::default()),
@@ -896,6 +1016,8 @@ mod tests {
                     PeerPidfd::Unavailable,
                     &DecisionClaim {
                         decision_id: decision.decision_id.clone(),
+                        execution_id: String::new(),
+                        shell_input_digest: None,
                         phase: ClaimPhase::ExecuteShell,
                         run_id: None,
                         execution: None,
@@ -909,20 +1031,24 @@ mod tests {
                     "{dialect:?}: {refused}"
                 );
 
-                // Fill the per-UID decision capacity with unclaimed shell handoffs.
-                for _ in 1..128 {
-                    service.evaluate(peer, &shell_request(), now).unwrap();
+                // Distinct calls must still fill all remaining per-UID slots.
+                let mut request = shell_request();
+                for index in 1..128 {
+                    request.context.execution_id = format!("pending-{index}");
+                    service.evaluate(peer, &request, now).unwrap();
                 }
+                request.context.execution_id = "overflow".into();
                 assert!(matches!(
-                    service.evaluate(peer, &shell_request(), now),
+                    service.evaluate(peer, &request, now),
                     Err(AuthorizationError::ResourceExhausted)
                 ));
 
                 // Once every unclaimed handoff has expired, capacity is fully released.
                 service.reap_shell_receipts(decision.expires_at).unwrap();
-                for _ in 0..128 {
+                for index in 0..128 {
+                    request.context.execution_id = format!("pending-{index}");
                     service
-                        .evaluate(peer, &shell_request(), decision.expires_at)
+                        .evaluate(peer, &request, decision.expires_at)
                         .unwrap_or_else(|error| {
                             panic!("{dialect:?} leaked an unclaimed slot: {error}")
                         });

@@ -14,7 +14,8 @@ DINGTALK_CLIENT_ID="${2:-}"
 DINGTALK_CLIENT_SECRET="${3:-}"
 MODEL_NAME="${4:-qwen3-max}"
 
-if [ -z "$DASHSCOPE_API_KEY" ] || [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
+if [ "$#" -gt 4 ] || [ -z "$DASHSCOPE_API_KEY" ] ||
+   [ -z "$DINGTALK_CLIENT_ID" ] || [ -z "$DINGTALK_CLIENT_SECRET" ]; then
   echo "用法: bash setup.sh <百炼API_KEY> <钉钉CLIENT_ID> <钉钉CLIENT_SECRET> [模型名称]"
   echo ""
   echo "必填参数:"
@@ -47,12 +48,16 @@ echo ""
 
 # ── 步骤 1: 检查并安装 uv ─────────────────────────────────
 echo "[1/6] 检查 uv..."
+uv_command=uv
 if command -v uv &>/dev/null; then
   echo "  uv 已安装: $(uv --version 2>/dev/null)"
 else
   echo "  uv 未安装，正在安装..."
   if pip install uv -i https://mirrors.aliyun.com/pypi/simple/ -q 2>/dev/null; then
-    echo "  uv 安装完成 (pip): $(uv --version 2>/dev/null)"
+    if ! command -v uv &>/dev/null && [ -x "$HOME/.local/bin/uv" ]; then
+      uv_command="$HOME/.local/bin/uv"
+    fi
+    echo "  uv 安装完成 (pip): $("$uv_command" --version 2>/dev/null)"
   else
     echo "  pip 安装失败，尝试官方脚本..."
     curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -63,10 +68,17 @@ fi
 
 # ── 步骤 2: 安装 QwenPaw ──────────────────────────────────
 echo "[2/6] 安装 QwenPaw..."
+# Non-login shells may not have read the PATH entry written by setup.
+if ! command -v qwenpaw &>/dev/null \
+  && [ -n "${QWENPAW_DIR:-}" ] \
+  && [ -f "${QWENPAW_DIR}/bin/qwenpaw" ] \
+  && [ -x "${QWENPAW_DIR}/bin/qwenpaw" ]; then
+  export PATH="$PATH:${QWENPAW_DIR}/bin"
+fi
 if command -v qwenpaw &>/dev/null; then
   echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
 else
-  if uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
+  if "$uv_command" pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
     echo "  安装完成 (阿里云镜像)"
   else
     echo "  阿里云镜像安装失败，尝试官方脚本..."
@@ -207,11 +219,18 @@ render_json_template \
   "model" "QP_MODEL_NAME"
 echo "  active_model.json 已写入"
 
-# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/
+# 3d: Markdown 文件 — 复制到 ~/.qwenpaw/（原子替换避免写穿已有符号链接）
 for md_file in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
   src="$SKILL_DIR/reference/$md_file"
+  dest="$QWENPAW_DIR/$md_file"
   if [ -f "$src" ]; then
-    cp "$src" "$QWENPAW_DIR/$md_file"
+    tmp_md=$(mktemp "$QWENPAW_DIR/.${md_file}.XXXXXX")
+    if cp "$src" "$tmp_md" && chmod 644 "$tmp_md" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_md" "$dest"; then
+      :
+    else
+      rm -f "$tmp_md"
+      exit 1
+    fi
   else
     echo "  警告: 找不到 $src，跳过"
   fi

@@ -44,9 +44,8 @@ Scanner 2.2.1 validates whitespace-delimited card fragments independently when t
 complete expression is invalid, trimming trailing spaces/hyphens from each fragment,
 in both Python V1 and Rust V2.
 
-`credit_cards.json` is a separate, explicit card-structure corpus shared by the retained
-Python detector and Rust 2.2.1. It includes synthetic network/format boundaries,
-adjacent card/number regressions, trailing-hyphen fragment cases and the original
-214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs, with input SHA-256
-identities. Its expected findings and redactions describe the new contract; adding or
-changing these cases does not regenerate the historical `v1.json` oracle.
+`credit_cards.json` keeps `cases` shared by the retained Python detector and Rust V2.
+It covers network and format boundaries, adjacent numbers, trailing hyphens, and the
+original 214-byte OpenClaw and 840-byte Cosh-NG benign tool outputs with input SHA-256
+identities. Rust scanner 2.2.2 also runs `v2_cases` for space-grouped cards adjacent
+to other numeric fields. Both suites leave the historical `v1.json` oracle unchanged.

@@ -8,6 +8,7 @@ Usage:
 """
 
 import json
+import math
 import os
 import shutil
 import stat
@@ -16,6 +17,21 @@ import tempfile
 import time
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
+
+
+class _NonFiniteNumberError(ValueError):
+    """Avoid accepting numbers that cannot be saved as strict JSON."""
+
+
+def _reject_nonfinite(_token: str) -> None:
+    raise _NonFiniteNumberError("non-finite JSON number")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
 
 
 class _DuplicateKeyError(ValueError):
@@ -30,6 +46,13 @@ def _unique_object(pairs: list) -> dict:
             raise _DuplicateKeyError(f"duplicate JSON key {key!a}")
         obj[key] = value
     return obj
+
+
+_JSON_DECODE_OPTIONS = {
+    "object_pairs_hook": _unique_object,
+    "parse_constant": _reject_nonfinite,
+    "parse_float": _finite_float,
+}
 
 
 def _backup_privately(src_path, dst_path):
@@ -101,9 +124,9 @@ def merge(json_str, config_path):
 
     try:
         new = json.loads(
-            json_str.removeprefix("\ufeff"), object_pairs_hook=_unique_object
+            json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
         )
-    except (json.JSONDecodeError, _DuplicateKeyError) as e:
+    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -118,7 +141,7 @@ def merge(json_str, config_path):
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
     # Reject the entire update before touching the settings or their backup.
-    if not _check_servers(servers, warn_unsupported=False):
+    if not _check_servers(servers, warn_unsupported=False, check_args=False):
         sys.exit(1)
 
     # Follow an existing dotfile link, but replace a dangling link itself.
@@ -158,8 +181,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
-                existing = json.load(f, object_pairs_hook=_unique_object)
-        except _DuplicateKeyError as e:
+                existing = json.load(f, **_JSON_DECODE_OPTIONS)
+        except (_DuplicateKeyError, _NonFiniteNumberError) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -282,8 +305,13 @@ def check(config_path):
 
     try:
         with open(config_path, "r", encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=_unique_object)
-    except (UnicodeDecodeError, json.JSONDecodeError, _DuplicateKeyError) as e:
+            data = json.load(f, **_JSON_DECODE_OPTIONS)
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        _DuplicateKeyError,
+        _NonFiniteNumberError,
+    ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     except OSError as e:
@@ -301,13 +329,13 @@ def check(config_path):
         print(f"No mcpServers in {config_path}")
         return
 
-    ok = _check_servers(servers, warn_unsupported=True)
+    ok = _check_servers(servers, warn_unsupported=True, check_args=True)
     if ok:
         print(f"OK: {len(servers)} server(s) in {config_path}")
     sys.exit(0 if ok else 1)
 
 
-def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
+def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
         if not isinstance(cfg, dict):
@@ -334,6 +362,16 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
                 )
                 ok = False
 
+        if check_args and has == ["command"] and "args" in cfg:
+            args = cfg["args"]
+            if not isinstance(args, list) or not all(
+                isinstance(arg, str) for arg in args
+            ):
+                print(
+                    f"ERROR: [{name}] args must be an array of strings", file=sys.stderr
+                )
+                ok = False
+
         if warn_unsupported:
             bad = FORBIDDEN_FIELDS & cfg.keys()
             if bad:
@@ -346,17 +384,16 @@ def _check_servers(servers: dict, *, warn_unsupported: bool) -> bool:
 
 def main():
     args = sys.argv[1:]
-    if not args:
-        print(__doc__)
-        sys.exit(1)
+    if len(args) == 2 and args[0] == "--check":
+        check(os.path.expanduser(args[1]))
+        return
 
-    if args[0] == "--check":
-        check(os.path.expanduser(args[1]) if len(args) > 1 else "")
-    elif len(args) >= 3 and args[1] == "--merge":
+    if len(args) == 3 and args[0] != "--check" and args[1] == "--merge":
         merge(args[0], os.path.expanduser(args[2]))
-    else:
-        print(__doc__)
-        sys.exit(1)
+        return
+
+    print(__doc__)
+    sys.exit(1)
 
 
 if __name__ == "__main__":

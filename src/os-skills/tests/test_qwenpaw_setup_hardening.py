@@ -201,6 +201,33 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertIn("JSON OK:", res.stdout)
             self.assertNotIn("JSON ERROR:", res.stdout)
 
+    def test_markdown_copy_replaces_symlinks_without_writing_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+
+            external = tmp / "external-secret.md"
+            external.write_text("DO NOT OVERWRITE\n", encoding="utf-8")
+            soul = qwenpaw_dir / "SOUL.md"
+            soul.symlink_to(external)
+
+            dangling = qwenpaw_dir / "MEMORY.md"
+            dangling.symlink_to(tmp / "nonexistent-memory.md")
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertFalse(soul.is_symlink())
+            self.assertTrue(soul.is_file())
+            self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT OVERWRITE\n")
+            self.assertFalse(dangling.is_symlink())
+            self.assertTrue(dangling.is_file())
+            self.assertEqual(list(qwenpaw_dir.glob(".SOUL.md.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

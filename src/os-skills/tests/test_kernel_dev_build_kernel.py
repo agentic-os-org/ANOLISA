@@ -1,0 +1,112 @@
+"""Regression tests for kernel-dev/scripts/build-kernel.sh."""
+
+import os
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "devops"
+    / "kernel-dev"
+    / "scripts"
+    / "build-kernel.sh"
+)
+
+
+def _write_exe(path: Path, body: str) -> None:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
+class TestBuildKernelScript(unittest.TestCase):
+    def _prepare(self, root: Path, arch: str = "x86_64") -> tuple[Path, Path, Path]:
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        call_log = root / "calls.log"
+        call_log.write_text("", encoding="utf-8")
+
+        _write_exe(
+            fake_bin / "uname",
+            f"#!/bin/sh\ncase \"$1\" in\n-m) echo {arch} ;;\n-r) echo 6.6.0-fake ;;\nesac\n",
+        )
+        _write_exe(fake_bin / "nproc", "#!/bin/sh\necho 4\n")
+        _write_exe(fake_bin / "sudo", '#!/bin/sh\nexec "$@"\n')
+        _write_exe(
+            fake_bin / "rpm",
+            f'#!/bin/sh\necho "rpm $*" >> "{call_log}"\nexit 0\n',
+        )
+        _write_exe(
+            fake_bin / "grub2-mkconfig",
+            f'#!/bin/sh\necho "grub2 $*" >> "{call_log}"\nexit 0\n',
+        )
+
+        os_release = root / "os-release"
+        os_release.write_text('ID="alinux"\n', encoding="utf-8")
+
+        patched = root / "build-kernel.sh"
+        text = (
+            SCRIPT.read_text(encoding="utf-8")
+            .replace("/etc/os-release", str(os_release))
+            .replace('OUTPUT_DIR="/root/rpmbuild"', f'OUTPUT_DIR="{root}/rpmbuild"')
+            .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{root}/upstream-kernel"')
+            .replace('LOG_FILE="/tmp/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
+        )
+        _write_exe(patched, text)
+        return patched, fake_bin, call_log
+
+    def test_help_exits_zero_without_requiring_supported_arch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="riscv64")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(patched), "--help"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Usage:", proc.stdout)
+
+    def test_install_srpm_uses_detected_aarch64_rpm_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, call_log = self._prepare(root, arch="aarch64")
+            rpm_dir = root / "rpmbuild" / "RPMS" / "aarch64"
+            rpm_dir.mkdir(parents=True)
+            (rpm_dir / "kernel-6.6.0.aarch64.rpm").write_text("rpm", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "srpm"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            logged = call_log.read_text(encoding="utf-8")
+            self.assertIn(f"{rpm_dir}/kernel-6.6.0.aarch64.rpm", logged)
+
+    def test_install_upstream_rejects_traversal_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "upstream", "../evil"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

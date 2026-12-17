@@ -58,6 +58,30 @@ class ChatLogsTestCase(unittest.TestCase):
         )
 
 
+class TestSkillArguments(ChatLogsTestCase):
+    def test_invocations_are_distinct_from_list_requests(self):
+        def call(**args):
+            return {"functionCall": {"name": "skill", "args": args}}
+
+        self.write_log([event([
+            skill_call("legacy"),
+            call(action="invoke", name="triage"),
+            call(name="triage"),
+            call(action="list", name="ignored", skill="ignored"),
+            call(action="invoke", name=["bad"]),
+            call(action="invoke", name="triage", skill="legacy"),
+            {"functionCall": {"name": "read", "args": {"name": "ignored"}}},
+        ])])
+        proc = self.run_cli("--all-tools")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("7 tool calls total", proc.stdout)
+        self.assertIn("skill: 6", proc.stdout)
+        self.assertIn("legacy: 1", proc.stdout)
+        self.assertIn("triage: 3", proc.stdout)
+        self.assertNotIn("ignored", proc.stdout)
+        self.assertIn("Total skill invocations: 4", proc.stdout)
+
+
 class TestMalformedEntries(ChatLogsTestCase):
     @mock.patch.dict("os.environ", PYTHONINTMAXSTRDIGITS="4300")
     def test_json_decoder_limits_do_not_hide_valid_calls(self) -> None:

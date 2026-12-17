@@ -100,6 +100,28 @@ integration, construct `Instance` with an absolute `endpoint`, configured
 `install(routes)` callback (optional: `cwd`, `environment`, `config`,
 `timeout_ms`, `reconnect_ms`). Match `cwd` to the native Agent's directory.
 
+### Run file operations on a dedicated Python thread
+
+Copy [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py)
+into your application. Configure [TidCarrier](../providers/sec-core.md#attribute-custom-sdk-tools)
+and verify that the session policy is active. Use an acknowledged SDK `task`,
+the original dispatch `session_id` and `epoch`, and an authorized `Path` named
+`path`. Keep the same worker for successive calls.
+
+```python
+from tool_worker import tool_worker
+
+with tool_worker(carrier.run_tool) as run:
+    text = await run(task, session_id, epoch, path.read_text, encoding="utf-8")
+```
+
+The worker copies the caller's context and sets the marker on the thread that
+opens and reads the file. Pass a bounded synchronous operation. Include any
+private path checks in that operation. Keep the Task and locks until the call
+returns or raises. Cancellation removes queued work and waits for active work
+to finish. If the carrier fails, the worker stops and cancels queued calls.
+Check the carrier and policy before you start a new worker.
+
 ### QwenPaw plugin setup
 
 1. Install `anolisa-aw-sdk` and `anolisa-aw-sdk-qwenpaw` (legacy `aw_sdk.qwenpaw`

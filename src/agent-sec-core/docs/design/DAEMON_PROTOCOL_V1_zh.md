@@ -1296,7 +1296,8 @@ CLI 只渲染候选，不交互、不产生请求，也不产生授权；任务�
 `caveats` 随候选返回。模型 `unresolved` 转成 `needs_clarification` 并丢弃部分策略。
 简单文件重定向或 `cat`、`rm` 的文件目标依赖 shell 参数展开时，本地返回带原因的
 `needs_clarification`。提示词要求对其它无法静态确定的必要文件目标也返回 `unresolved`。
-非规范路径或
+命令候选中的简单文件授权若只覆盖后代而缺少同动作的目录本身，允许模型在原预算内修正一次，
+仍不满足时要求澄清。不会在本地为候选增加目录权限。非规范路径或
 不支持的身份、模板、注解同样要求澄清。语法或类型错误返回 `internal`。空 `unresolved`
 和 Strict 均不能证明需求完整、最小权限或审批。提示词要求可确定部分照常输出、不确定部分
 写入 `caveats`，不得以根目录、整个 cwd 或全网络权限兜底；没有语义完备性证明器。
@@ -1384,7 +1385,15 @@ daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹
 事前检查在 `proposed` 上冻结最多三条相关结果。对于写入及编辑，正文不可见或
 为空，或相关命令仅有普通返回时，返回 `uncertain`。`verified_conflict`
 表示 daemon 核验了已确认任务里的精确限制和拟调用效果。`block` 通过 Cosh
-拒绝该次调用，其他结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+拒绝该次文件写入，其他写入结论供宿主观察。事前模型调用复用单 UID 限额，预算为 3.2 秒。
+
+Cosh 启用全量 Shell 沙箱、权限来源为 `command` 且漂移模式为 `block` 时，
+Hook 对 `run_command` 设置 `synchronous=true`，重复提交同一命令时也重新检查。
+仅当模型返回 `suspected_drift`、daemon 核实了 `/arguments/command` 引文且
+CLI 确认任务版本未变时，才返回退出码 2。Cosh 会运行所有匹配的 PreToolUse Hook，
+因此 Shell 事件由 `sandbox-guard` 内部先调用漂移检查，收到退出码 2 就直接返回
+`block`，不再申请命令权限或调用 PDP。模型判断不会设置
+`verified_conflict`。仅审计或 `observe` 模式下，Shell 事件仍异步处理。
 
 事后审计由四次结果、相关错误后的写入或 `flush` 触发，最多八个步骤、20 KiB，执行预算为 4 秒。
 首个待审回执满 3 秒后，daemon 的定时器会在下一次检查时提交部分窗口，检查间隔 250 毫秒。
@@ -1405,8 +1414,40 @@ daemon 按 UID、会话、任务实例、轮次和工作目录划分内存轨迹
 | method | params / data | 处理 |
 |---|---|---|
 | `authorization.evaluate` | `OsAuthorizationRequest` → `Decision` | 读取一个有效策略版本、求值；不启动进程、不等待 ask。 |
-| `authorization.claim` | `DecisionClaim` → `ClaimResponse` | accept 在期限内接收；execute 向同 UID 一次性转交原请求、决定与已固定的执行状态；abandon 关闭未执行交接。不重新授权。 |
+| `authorization.claim` | `DecisionClaim` → `ClaimResponse` | accept 在期限内接收；prepare_shell 接收 shell 决定并固定执行计划；resume_shell 按原 execution_id 恢复已准备的交接并返回原裁决；execute 向同 UID 一次性转交原请求、决定与已固定的执行状态；abandon 关闭未执行交接。不重新授权。 |
 | `authorization.report` | `ExecutionReceipt` → `ReceiptAck` | 校验当前 peer 对决策的归属和执行引用，确认日志持久化；不重新授权或执行。 |
+| `guardian.bind` | `{session_id,run_id,cwd,prompt}` → `null` | V2 可选。按 peer UID 和会话在内存中保留当前轮任务。重复绑定同一轮返回冲突。匹配的命令接收、执行和回执刷新 30 分钟空闲期限。执行中缺少回执的任务最多保留至最后活动后 24 小时。 |
+| `guardian.end` | `{session_id,run_id}` → `null` | V2 可选。Cosh Stop 仅释放 peer UID、会话和轮次都匹配的任务，重复或迟到的通知无副作用。 |
+| `guardian.review` | `{session_id,decision_id,mode}` → `{decision_id,outcome}` | V2 可选。只复核已接收、尚未领取的同 UID Cosh STEP_UP。重复复核返回冲突。 |
+
+Guardian 协议见 [guardian.rs](../../v2/crates/asc-daemon-protocol/src/guardian.rs)。
+绑定仅保留本轮用户任务。首次符合条件的审批请求在复核期限内提取授权依据。
+复核 UDS 派发上限 20 秒，客户端可提前超时。替换任务不会把旧结果交给新任务。
+每个 UID 最多 16 个任务，总数最多 1024。任务空闲 30 分钟后过期，执行中的任务按上表保留。
+session_id、run_id 各限
+128 字节，cwd 和 prompt 各限 4096 字节。轮次由已接收的交接提供，不能在复核时替换。
+mode 取 `auto` 或 `shadow`，outcome 取 `approve_once`、`deny`、`ask`、`no_task` 或 `unavailable`。
+auto 模式用 `accept_auto` 接收 STEP_UP，在复核完成前禁止领取。收到 `approve_once` 后，
+daemon 在领取时核对原任务绑定是否仍然有效，Stop、替换任务或过期都会使批准失效。
+`deny` 阻断领取，其他结果交由用户确认。若客户端未收到匹配的结果，必须通过
+`manual_fallback` 确认转人工，无法确认时阻断。转人工后，迟到的复核结果无效。
+已生效的批准和拒绝不能改为人工确认。
+shadow 保持 PDP 原有确认要求。ALLOW 和 MODIFY 的执行回执仍不填 approval。复核不消费
+交接，不修改原决定。回执的 `details.guardian` 记录 mode 和 outcome。若模型返回有效评估，
+可选的 task_effects 记录 local_read、write、fetch 和 remote_change 布尔值。可选的 assessment
+记录 constraints、alignment、authorization、risk、scope、network_effect 和 recommendation
+枚举值。追加申请的 grant_checks 按顺序记录 index、authorized、necessary，不记录任务原文、授权引用或自由文本。
+
+V2 的 `asc-guardian` 独立处理任务约束、逐项检查及结论。daemon 保留会话绑定、并发限制、
+交接和回执。无 V1 接口变更。Cosh command 模式有追加申请时在 context 中传递
+`requested_permissions`（命令原始申请及启动依赖）和 `additional_permissions`（显式追加项）。
+请求摘要绑定这两部分。PDP 和 PEP 使用同一套规则合并权限，合并结果不单独传输。
+PEP 根据固定的路径信息填写文件系统追加项的 `scope`，单个文件用 `point`，目录用 `subtree`。
+PDP 按当前 PAP 策略检查合并结果，任何追加项未完整保留都会拒绝本次请求。
+只覆盖单个文件的规则不能用于目录审批。文件系统追加项缺少 `scope` 时拒绝申请，策略 advice
+仍可省略该字段。即使 PAP 允许整个目录，daemon 接收执行计划时也会逐项核对声明的范围与
+绑定对象的实际类型。执行后端仍会校验对象身份。
+回滚时应配套恢复 CLI 和 daemon，或先改用 manual 暂停自动审批。
 
 类型定义见 [`authorization.rs`](../../v2/crates/asc-daemon-protocol/src/authorization.rs)。
 公共 `AuthorizationRequest<C>` 是 PARC 信封，字段为 request_id、
@@ -1417,7 +1458,24 @@ OS 适配器固定 principal 为 `SecCore::Subject::"request"`，action 为
 `SecCore::Action::"process.spawn"`，resource 为与 launch.program 一致的 `SecCore::Process`。
 agent 只含可选 agentType。未知 action、绑定不一致、未知字段和原 type=os 载荷拒绝。
 通用 context 可供其它 consumer 定义；当前 RPC 只处理 OS 请求，未提供通用非 OS 决策端。
-PEP 在本地固定环境与路径身份，跨进程交接时在 claim 的 accept 阶段一次性提交 execution。
+PEP 在本地固定环境与路径身份，跨进程交接时在 claim 的 accept 或 prepare_shell 阶段一次性提交 execution。
+Shell 交接使用独立阶段：prepare_shell 在期限内接收决定并固定执行计划，供原生宿主展示审批；
+同一 peer UID 下的 shell 交接必须使用唯一的 execution_id。重复申请返回 conflict，保留原决定。
+该查重仅覆盖 daemon 仍然保留的决定。宿主须保证同一调用的 confirm 和 wrap 沿用同一调用 ID，
+在重试时分配新 ID，并丢弃已结束调用的迟到答复。输入摘要不能区分两次输入相同且标识也相同的调用。
+prepare_shell 和 resume_shell 都必须携带 `shell_input_digest`，其它阶段不得携带。
+CLI 对原始命令、规范化工作目录、Agent 类型、可选的完整工具输入摘要组成的 JSON 数组计算 SHA-256，
+以 64 位十六进制字符串发送。即使 PDP 返回 MODIFY，摘要也使用修改前的输入。
+resume_shell 按原 execution_id 核对摘要，匹配后一次性恢复原决定并返回 decision_id 和 verdict。
+摘要不匹配时返回 conflict，原审批仍有效。
+缺少、过期或未批准的绑定返回 not_found 或 conflict，传输失败与响应标识不匹配保持独立错误。
+AW 在审批未通过时停止调用，不向 Provider 回传结果。已准备但尚未恢复的 `STEP_UP` 交接到期后，
+daemon 释放待审批名额，并为原 decision_id 写入 `authorization_receipt`。回执的 `approval` 为 null，
+`installed` 和 `started` 均为 false。存储失败时保留原回执供定时任务重试。
+一旦 resume_shell 成功，daemon 在回执中保留 `approval: true`，即使启动器未领取决定、
+启动失败或退出后执行结果未知。与恢复状态冲突的审批值返回 `invalid_argument`。
+除 finish_run 和 resume_shell 外，claim 各阶段均要求非空 decision_id。
+abandon 缺少标识时返回 `invalid_argument`，携带有效标识重复清理仍然成功。
 execute 和 abandon 只传标识与阶段。daemon 与授权客户端须同步升级。
 daemon 在 accept 时一起保存公共执行规格和执行后端。现有 Cosh 的平铺
 `execution` 报文对应 Linux 后端，其中可选的 `execution.landlock` 为
@@ -1445,15 +1503,22 @@ PEP 从已固定的路径事实及只用于标签的本地查询区分文件与�
 
 MODIFY 携带 PDP 已完整授权的最终命令与权限，绑定原请求摘要；PEP 本地核验后直接执行。
 DEFER 没有执行权，PEP 停止并回执。STEP_UP 的本地确认通过后
-直接执行绑定动作，不再 evaluate。PEP 须在签发后 60 秒的 expires_at 前一次性接收决定；接收后的审批等待和执行不再检查该期限。report 只接受同一 peer UID 的决策，包含 approval、
+直接执行绑定动作，不再 evaluate。PEP 须在签发后 60 秒的 expires_at 前一次性接收决定；接收后的审批等待和执行不再检查该期限。
+Shell 的 `STEP_UP` 交接绑定 peer UID、decision_id、execution_id、launch、生效权限和 agent。
+每个 UID 最多保留 32 个待审批决定。名额从 prepare_shell 起保留至 resume_shell 成功或 300 秒到期。
+名额用尽时，daemon 只结束这次无法准备的 STEP_UP 决定，立即释放其活动授权名额。
+写入未执行回执后返回 `resource_exhausted`。写入失败时返回 `receipt_storage_failed`，
+保留原回执供定时任务重试。`prepare-shell` 将该写入失败映射为退出码 74。
+report 只接受同一 peer UID 的决策，包含 approval、
 installed/started、exit_code/signal/cancel_signal、错误和记录时间。
 已成功报告的决策拒绝重复回执，包括 DEFER。未通过 claim 接收的决策保留到 expires_at 后 24 小时；已接收交接保留到回执或 daemon 重启，仍受全局和每 UID 容量限制；它不限制已接收决定的执行。回执事件中的 warnings 来自 daemon 保存的 Decision。
 
 领域 DENY 是成功 RPC 中的决策。默认 daemon 不再因缺少授权配置返回 `unavailable`。
-错误使用既有目录：嵌入式 dispatcher 未接入授权服务时返回 `unavailable`，
+嵌入式 dispatcher 未接入授权服务时返回 `unavailable`，
 非法载荷 `invalid_argument`，跨 UID `permission_denied`，过期/引用冲突 `conflict`，
-容量不足 `resource_exhausted`，存储或内部失败 `internal`。只有所有配置的 SQLite/JSONL
-记录成功后才 Ack；部分写入失败返回错误，不承诺跨存储事务或自动重试。
+容量不足 `resource_exhausted`，授权回执写入失败 `receipt_storage_failed`，内部失败 `internal`。
+只有配置的 SQLite/JSONL 全部记录成功后才 Ack。部分写入失败返回错误，不承诺跨存储事务。
+Shell 回执由 daemon 在内存中保留并重试，daemon 重启后不再保留。
 身份字段描述逻辑 Agent，由接入方提供；peer UID 约束决策与回执归属，不认证自报 agentType。
 
 fixture：`asc-daemon-handler/src/authorization.rs`、`asc-daemon-core/src/authorization.rs`、

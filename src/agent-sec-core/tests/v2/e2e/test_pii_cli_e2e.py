@@ -10,17 +10,19 @@ from pathlib import Path
 
 import pytest
 
+CARD_CORPUS = json.loads(
+    (
+        Path(__file__).resolve().parents[3]
+        / "v2/crates/asc-capability-pii-scan/tests/fixtures/credit_cards.json"
+    ).read_text()
+)
+
 
 @pytest.mark.parametrize(
     "case",
     [
         case
-        for case in json.loads(
-            (
-                Path(__file__).resolve().parents[3]
-                / "v2/crates/asc-capability-pii-scan/tests/fixtures/credit_cards.json"
-            ).read_text()
-        )["cases"]
+        for case in CARD_CORPUS["cases"] + CARD_CORPUS["v2_cases"]
         if case["id"]
         in {
             "openclaw-B-tool-output",
@@ -32,6 +34,11 @@ import pytest
             "adjacent-phone-hyphen-card",
             "adjacent-order-id",
             "adjacent-phone-trailing-hyphen",
+            "adjacent-space-grouped-phone",
+            "adjacent-space-grouped-order-id",
+            "adjacent-space-grouped-label",
+            "adjacent-space-grouped-reverse",
+            "prefix-label-number-adjacent-card",
         }
     ],
     ids=lambda case: case["id"],
@@ -101,7 +108,7 @@ def test_alibaba_cloud_assignment_keeps_full_mask_and_audit_metadata(
         input_text=f'{prefix}{key}"',
     )
     assert report["verdict"] == "deny"
-    assert report["summary"]["scanner_version"] == "2.2.1"
+    assert report["summary"]["scanner_version"] == "2.2.2"
     assert report["summary"]["total"] == 1
     assert report["redacted_text"] == f'{prefix}[REDACTED_API_KEY]"'
     [finding] = report["findings"]
@@ -142,7 +149,7 @@ def test_cjk_adjacent_key_is_redacted_in_all_input_channels(
             input_text=stdin,
         )
         assert report["verdict"] == "deny"
-        assert report["summary"]["scanner_version"] == "2.2.1"
+        assert report["summary"]["scanner_version"] == "2.2.2"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         [finding] = report["findings"]
         assert finding["type"] == "api_key"
@@ -170,7 +177,7 @@ def test_negative_context_words_and_sanitized_audit(
         "--raw-evidence",
         "--redact-output",
     )
-    assert report["summary"]["scanner_version"] == "2.2.1"
+    assert report["summary"]["scanner_version"] == "2.2.2"
     if confidence is None:
         assert report["findings"] == []
         assert report["verdict"] == "pass"
@@ -226,7 +233,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
         }
         assert report["ok"] and report["verdict"] == "deny"
         assert report["summary"]["source"] == source
-        assert report["summary"]["scanner_version"] == "2.2.1"
+        assert report["summary"]["scanner_version"] == "2.2.2"
         assert report["summary"]["coverage"] == {"status": "complete", "reasons": []}
         assert not report["summary"].get("findings_truncated", False)
         assert not report["summary"].get("redacted_text_omitted", False)
@@ -246,7 +253,7 @@ def test_input_modes_unicode_redaction_and_one_event_per_scan(
     for event in events:
         assert event["result"] == "succeeded"
         assert event["details"]["request"]["text_length"] == len(text)
-        assert event["details"]["result"]["summary"]["scanner_version"] == "2.2.1"
+        assert event["details"]["result"]["summary"]["scanner_version"] == "2.2.2"
         assert event["details"]["result"]["summary"]["source"] == source
     audit = json.dumps(events)
     for forbidden in [

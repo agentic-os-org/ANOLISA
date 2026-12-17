@@ -4,7 +4,12 @@ Use this when non-interactive OpenClaw installation or Alibaba Cloud Model Studi
 
 ## Quick Checks
 
-Always start by rerunning the one entry script. It checks Node.js/npm, installs
+If the script reports `OpenClaw config busy`, wait until the other installer
+finishes before retrying. If it reports `Cannot lock OpenClaw config`, check
+directory permissions and local filesystem locking support first. Keep the
+existing configuration and backup in place.
+
+For a retry, run the same entry script. It checks Node.js/npm, installs
 missing prerequisites with `dnf`/`yum` on Alibaba Cloud Linux 4 or Anolis-like
 images, installs OpenClaw with npm, writes config, and restarts the gateway.
 

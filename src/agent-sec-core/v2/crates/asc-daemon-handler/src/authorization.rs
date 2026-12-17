@@ -32,16 +32,22 @@ pub(crate) fn handle(
         );
     };
     let result = dispatch(service, peer, peer_pidfd, method, params);
+    response(id, result)
+}
+
+pub(crate) fn response(id: RequestId, result: Result<Value, AuthorizationError>) -> DaemonResponse {
     match result {
         Ok(value) => DaemonResponse::success(id, value),
         Err(error) => {
             let code = match error {
                 AuthorizationError::InvalidArgument => error_code::INVALID_ARGUMENT,
                 AuthorizationError::Forbidden => error_code::PERMISSION_DENIED,
+                AuthorizationError::NotFound => error_code::NOT_FOUND,
                 AuthorizationError::Conflict => error_code::CONFLICT,
                 AuthorizationError::Unavailable => error_code::UNAVAILABLE,
                 AuthorizationError::ResourceExhausted => error_code::RESOURCE_EXHAUSTED,
-                AuthorizationError::Storage | AuthorizationError::Internal => error_code::INTERNAL,
+                AuthorizationError::Storage => error_code::RECEIPT_STORAGE_FAILED,
+                AuthorizationError::Internal => error_code::INTERNAL,
             };
             DaemonResponse::error(id, code, &error.to_string())
         }

@@ -180,26 +180,39 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
         raise
 
 
-def reset_services_with_offset(task_yaml: str, port_offset: int):
-    """Reset services for a task with port offset."""
+def reset_services_with_offset(
+    task_yaml: str, port_offset: int, *, require_success: bool = False
+) -> None:
+    """Require a clean service state for batch trials, but allow cold-start resets."""
     task = load_task_yaml(task_yaml) or {}
     for svc in task.get("services") or []:
         if not isinstance(svc, dict):
             continue
         name = svc["name"]
         reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
-        if reset_ep:
-            try:
-                r = httpx.post(reset_ep, json={}, timeout=5)
-                if r.status_code >= 400:
-                    log(f"  [WARNING] reset {name} returned {r.status_code}")
-            except httpx.ConnectError:
-                # Expected on cold start: services are killed before reset
-                # runs, so the endpoint is unreachable. The subsequent
-                # start_mock_services() call will bring it up fresh.
-                log(f"  [INFO] reset {name} skipped (service not running yet — cold start, normal)")
-            except Exception as exc:
+        if not reset_ep:
+            continue
+        try:
+            response = httpx.post(reset_ep, json={}, timeout=5)
+        except Exception as exc:
+            if require_success:
+                raise RuntimeError(
+                    f"reset {name} failed ({type(exc).__name__})"
+                ) from exc
+            # Single-task setup resets before starting its mock services.
+            if isinstance(exc, httpx.ConnectError):
+                log(
+                    f"  [INFO] reset {name} skipped (service not running yet — cold start, normal)"
+                )
+            else:
                 log(f"  [WARNING] reset {name} failed: {exc}")
+            continue
+
+        if not 200 <= response.status_code < 300:
+            message = f"reset {name} returned HTTP {response.status_code}"
+            if require_success:
+                raise RuntimeError(message)
+            log(f"  [WARNING] {message}")
 
 
 def cleanup_parallel_workers(config_path: str, setup_info: dict, skip_dirs: bool = False):

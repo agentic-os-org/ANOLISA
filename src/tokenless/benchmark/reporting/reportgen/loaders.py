@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .model import ReportError, Row, count, digest, number, read_json
+from .terms import L3_NATIVE, L3_OVERLAY
 
 
 def latency(value, scale=1):
@@ -271,6 +272,21 @@ def conversation_hash(document):
     return digest("\n".join(parts))
 
 
+def l3_origin(raw, index):
+    for flag in ("headroom_native", "capability_overlay"):
+        if flag in raw and not isinstance(raw[flag], bool):
+            raise ReportError(f"L3 行 {index} 的 {flag} 必须是布尔值")
+    native = raw.get("headroom_native")
+    overlay = raw.get("capability_overlay")
+    if overlay is None:
+        if native is None:
+            return ""
+        overlay = not native
+    elif overlay == native:
+        raise ReportError(f"L3 行 {index} 的场景来源标记不一致")
+    return L3_OVERLAY if overlay else L3_NATIVE
+
+
 def l3(path):
     path = Path(path)
     doc = read_json(path)
@@ -309,6 +325,7 @@ def l3(path):
             text_field(raw.get("scenario"), "l3", index, "scenario"),
         )
         sample = "/".join(identity)
+        dataset = l3_origin(raw, index)
         before = count(raw.get("tokens_before"))
         tl_mode = mode
         details = raw.get("tokenless_lifecycle") or {}
@@ -350,6 +367,7 @@ def l3(path):
                 after,
                 input_hash=hashes.get((*identity, side, variant)),
                 output_hash=output_hashes.get((*identity, side, variant)),
+                dataset=dataset,
                 tokenizer="o200k_base",
                 disposition=joined_flags(details.get("dispositions"), "l3", index, "dispositions")
                 if side == "tokenless"

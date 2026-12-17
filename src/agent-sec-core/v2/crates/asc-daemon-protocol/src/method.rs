@@ -35,6 +35,12 @@ pub const AUTHORIZATION_EVALUATE: &str = "authorization.evaluate";
 pub const AUTHORIZATION_REPORT: &str = "authorization.report";
 /// Accept or consume a host handoff without reevaluating its policy.
 pub const AUTHORIZATION_CLAIM: &str = "authorization.claim";
+/// Bind a user prompt to one Cosh run, without granting permissions.
+pub const GUARDIAN_BIND: &str = "guardian.bind";
+/// Release a finished Cosh turn without affecting the next one.
+pub const GUARDIAN_END: &str = "guardian.end";
+/// Review one pending, accepted Cosh invocation.
+pub const GUARDIAN_REVIEW: &str = "guardian.review";
 /// Complete runtime authorization inventory.
 pub const AUTHORIZATION_METHODS: [&str; 3] = [
     AUTHORIZATION_EVALUATE,
@@ -289,6 +295,12 @@ pub enum MethodId {
     IntentDriftObservations,
     /// Native trajectory ingestion and shadow review.
     IntentTrajectory,
+    /// Record the task for automatic review.
+    GuardianBind,
+    /// Release the matching task at turn end.
+    GuardianEnd,
+    /// Review an immutable sandbox handoff.
+    GuardianReview,
     /// Runtime authorization and owner-bound execution reporting.
     Authorization(AuthorizationMethod),
     /// Process health for any authenticated local peer.
@@ -354,6 +366,9 @@ impl MethodId {
             | Self::IntentDriftObserve
             | Self::IntentDriftObservations
             | Self::IntentTrajectory
+            | Self::GuardianBind
+            | Self::GuardianEnd
+            | Self::GuardianReview
             | Self::Gateway(GatewayMethod::Status | GatewayMethod::Ca)
             | Self::Authorization(_)
             | Self::Action(_)
@@ -376,6 +391,9 @@ pub fn resolve(method: &str) -> Option<MethodId> {
         INTENT_DRIFT_OBSERVE => Some(MethodId::IntentDriftObserve),
         INTENT_TRAJECTORY => Some(MethodId::IntentTrajectory),
         INTENT_DRIFT_OBSERVATIONS => Some(MethodId::IntentDriftObservations),
+        GUARDIAN_BIND => Some(MethodId::GuardianBind),
+        GUARDIAN_END => Some(MethodId::GuardianEnd),
+        GUARDIAN_REVIEW => Some(MethodId::GuardianReview),
         AUTHORIZATION_EVALUATE => Some(MethodId::Authorization(AuthorizationMethod::Evaluate)),
         AUTHORIZATION_REPORT => Some(MethodId::Authorization(AuthorizationMethod::Report)),
         AUTHORIZATION_CLAIM => Some(MethodId::Authorization(AuthorizationMethod::Claim)),

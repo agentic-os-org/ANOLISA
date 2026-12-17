@@ -138,11 +138,11 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 | `--openclaw ABS_FILE` | 未提供 `--qoder` 时必填 | 可读的 OpenClaw 入口脚本（需 `--node`） |
 | `--provider none\|command` | 默认 `none` | 空策略或布尔命令规则；与 `--template` 互斥 |
 | `--template ABS_FILE` | 可选 | 显式 Provider/发行模板 |
-| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录 `aw.deployment.json`（命令规则保持 `v1alpha1`） |
+| `--short` | 默认关闭 | 生成 `aw/v1alpha2` 短策略及同目录的 `<config-stem>.deployment.json` 文件。AW 使用部署绑定验证短策略时，将命令规则展开为 `aw/v1alpha1`。 |
 | `--template-var NAME=VALUE` | 配合 `--template` 可重复 | 字面模板替换（`NAME` 为 1–128 位 ASCII 大写字母/数字/`_`，`PREFIX` 与 `STATE` 为保留变量） |
 | `--check ABS_PROGRAM` | `--provider command` 必填 | 布尔规则可执行文件 |
 | `--effect block\|observe` | `--provider command` 必填 | `--check` 返回 `true` 时的动作 |
-| `--reason-code CODE` | `--provider command` 必填 | 1–128 位 ASCII 字母/数字/`_`/`.`/`-` |
+| `--reason-code CODE` | `--provider command` 必填 | 使用 1–128 个 ASCII 字母、数字、`_`、`.` 或 `-`，顺序不限。例如，两种格式都接受 `--reason-code=-x`。 |
 | `-- CHECK_ARGS...` | `--provider command` 可选 | 传给 `--check` 的字面参数 |
 | 共用输出选项 | 可选 | 见[输出选项](#输出选项) |
 

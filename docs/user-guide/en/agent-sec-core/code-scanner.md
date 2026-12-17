@@ -36,9 +36,11 @@ agent-sec-cli --socket /run/agent-sec-core/daemon.sock \
 ```
 
 The default V2 engine uses embedded regex rules. `--mode llm` sends the scan to
-the daemon's local Ollama-compatible model service. V2 does not yet accept
-`--trace-context` or write code-scan telemetry, so Agent hooks that depend on
-those features remain deferred until their migration is complete.
+the daemon's local Ollama-compatible model service. `--mode` accepts only
+`regex` or `llm`; any other value is rejected locally with a usage error before
+the daemon is contacted. V2 does not yet accept `--trace-context` or write
+code-scan telemetry, so Agent hooks that depend on those features remain
+deferred until their migration is complete.
 
 ### Source input channels
 

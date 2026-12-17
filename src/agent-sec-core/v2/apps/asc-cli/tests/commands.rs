@@ -144,6 +144,30 @@ fn scan_code_matches_the_v1_parameters_and_rejects_empty_input() {
 }
 
 #[test]
+fn scan_code_rejects_unknown_and_empty_modes_before_building_a_request() {
+    for mode in ["bogus", "", "Regex", "llm "] {
+        let cli = Cli::parse_from([
+            "agent-sec-cli",
+            "--socket",
+            "/run/asc.sock",
+            "scan-code",
+            "--code",
+            "rm -rf /",
+            "--mode",
+            mode,
+        ])
+        .unwrap();
+        let error = cli.request().expect_err("an invalid mode is rejected");
+        assert!(matches!(&error, InputError::InvalidCodeMode(value) if value == mode));
+        assert!(error.is_usage_hint());
+        assert_eq!(
+            error.to_string(),
+            format!("Error: Invalid mode '{mode}'. Choose from: regex, llm")
+        );
+    }
+}
+
+#[test]
 fn scan_code_reads_a_file_source_and_rejects_conflicting_channels() {
     let directory = tempfile::tempdir().expect("create the temporary directory");
     let source = directory.path().join("source.py");

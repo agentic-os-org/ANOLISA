@@ -70,6 +70,18 @@ def main() -> None:
             # Keep memory use stable even when the test runner is oversubscribed.
             time.sleep(0.0005)
         raise TimeoutError("flood fixture exceeded its 10-second lifetime")
+    elif scenario == "retiring":
+        # Closing the leader's last writer releases the grandchildren together.
+        reader, writer = os.pipe()
+        for index in range(int(arguments[0])):
+            if os.fork() == 0:
+                os.close(writer)
+                record_process(directory, f"retiring-{index}")
+                os.close(1)
+                os.close(2)
+                os.read(reader, 1)
+                os._exit(0)
+        os._exit(0)
     elif scenario == "descendant":
         reader, writer = os.pipe()
         if os.fork() == 0:

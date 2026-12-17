@@ -57,6 +57,9 @@ impl PdpRuntime {
         decision: &mut Decision,
     ) -> Result<(), PdpError> {
         let mut current = input.clone();
+        if !input.context.additional_permissions.is_empty() {
+            current.context.requested_permissions = input.context.combined_permissions()?;
+        }
         let (mut projection, advice) = self.authorize(&current)?;
         let mut requirements = Requirements::collect(advice)?;
         if let Some(transform) = requirements.transform.take() {
@@ -111,6 +114,17 @@ impl PdpRuntime {
                     .extend(final_requirements.approval_reasons);
             }
         }
+        decision.permission_removals = std::mem::take(&mut projection.removals);
+        for target in &input.context.additional_permissions {
+            if !projection.permits_extra(target) {
+                return Err(self.extra_denial(&current, target, &decision.permission_removals));
+            }
+            requirements.approval = true;
+            requirements.approval_items.push(ApprovalRequirement {
+                target: target.clone(),
+                message: Some("Additional permission for this command".into()),
+            });
+        }
         requirements.warnings.sort();
         requirements.warnings.dedup();
         decision.warnings = requirements.warnings;
@@ -122,7 +136,7 @@ impl PdpRuntime {
             DecisionVerdict::Allow
         };
         decision.launch = current.context.launch;
-        decision.require_files = projection.require_files;
+        decision.require_files = projection.require_files.into_keys().collect();
         decision.effective_permissions = Some(projection.permissions);
         requirements.approval_items.sort();
         requirements.approval_items.dedup();
@@ -201,6 +215,7 @@ impl PdpRuntime {
             verdict: DecisionVerdict::Deny,
             effective_permissions: None,
             reason: String::new(),
+            permission_removals: vec![],
             approval_requirements: Vec::new(),
             warnings: Vec::new(),
             require_files: Vec::new(),

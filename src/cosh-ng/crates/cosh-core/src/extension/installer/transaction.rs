@@ -267,6 +267,21 @@ impl ExtensionInstaller {
                     return Err(error);
                 }
                 if !expected.changed {
+                    // An interrupted switch may have left the only installation
+                    // copy in the rollback slot; restore it before reporting
+                    // success so finalization cannot delete the last copy.
+                    if current == rollback.as_path() {
+                        if let Err(error) = fs::rename(&rollback, &destination) {
+                            remove_file_if_exists(&journal_path)?;
+                            return Err(InstallerError::new(
+                                "extension_update_restore_failed",
+                                format!(
+                                    "failed to restore interrupted update for {}: {error}",
+                                    expected.name
+                                ),
+                            ));
+                        }
+                    }
                     let result = mutation_result(operation_id, expected);
                     return Ok(PendingMutation { result, lock });
                 }
@@ -370,12 +385,15 @@ impl ExtensionInstaller {
         Ok(result)
     }
 
-    /// Restores package and state after candidate construction or health validation fails.
+    /// Restores package and state and discards the rejected candidate.
     pub fn rollback_pending(&self, pending: PendingMutation) -> Result<(), InstallerError> {
-        let operation_id = pending.result.operation_id.clone();
-        self.rollback_pending_locked(&operation_id, &pending.lock)?;
-        drop(pending.lock);
-        Ok(())
+        let operation_id = &pending.result.operation_id;
+        self.rollback_pending_locked(operation_id, &pending.lock)?;
+        // Explicit rejection ends this operation. Crash recovery still calls
+        // rollback_pending_locked directly so interrupted commits can be retried.
+        // Drop the record first so recovery can reap staging if cleanup stops.
+        remove_file_if_exists(&self.store.operation(operation_id))?;
+        remove_dir_if_exists(&self.store.staging(operation_id))
     }
 
     /// Starts a crash-recoverable desired-state or source-selection mutation.

@@ -517,6 +517,238 @@ fn test_audit_check_pkg_search_is_allow() {
 }
 
 #[test]
+fn test_audit_check_structured_shell_target_sensitive_paths_require_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    // Baseline raw action string matches sensitive-path guard.
+    let raw_output = cosh_bin_with_audit_sandbox(&log)
+        .args(["audit", "check", "--action-string", "cat /etc/passwd"])
+        .output()
+        .unwrap();
+    let raw_json = assert_audit_success(&raw_output);
+    assert_eq!(raw_json["data"]["outcome"], "RequireApproval");
+    assert_eq!(
+        raw_json["data"]["matched_rule"],
+        "shell-sensitive-system-files"
+    );
+
+    // Equivalent structured invocations carrying the sensitive path in --target
+    // must match the same guard rather than falling through to Allow.
+    for (operation, target, expected_rule) in [
+        ("cat", "/etc/passwd", "shell-sensitive-system-files"),
+        ("cat", "/etc/shadow", "shell-sensitive-system-files"),
+        ("head", "/etc/sudoers", "shell-sensitive-system-files"),
+        ("cat", "/etc/sudoers.d/admin", "shell-sensitive-sudoersd"),
+        ("cat", "/proc/self/environ", "shell-sensitive-proc-self"),
+        ("cat", "~/.ssh/id_rsa", "shell-sensitive-ssh-tilde"),
+        (
+            "cat",
+            "~/.aws/credentials",
+            "shell-sensitive-aws-credentials",
+        ),
+        ("cat", "//etc/./passwd", "shell-sensitive-system-files"),
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args([
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                operation,
+                "--target",
+                target,
+            ])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "RequireApproval",
+            "structured {operation} --target {target} returned: {json}"
+        );
+        assert_eq!(
+            json["data"]["matched_rule"], expected_rule,
+            "structured {operation} --target {target} matched unexpected rule: {json}"
+        );
+    }
+
+    // Destructive shell flags passed via --target must also match arg-based deny rules.
+    for (operation, target_flag, expected_rule) in [
+        ("find", "--target=-delete", "shell-deny-find-destructive"),
+        ("sed", "--target=-i", "shell-deny-sed-inplace-short"),
+        (
+            "git",
+            "--target=--exec-path=/tmp/evil",
+            "shell-deny-git-dangerous-flags-eq",
+        ),
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args([
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                operation,
+                target_flag,
+            ])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "Deny",
+            "structured {operation} {target_flag} returned: {json}"
+        );
+        assert_eq!(json["data"]["matched_rule"], expected_rule);
+    }
+}
+
+#[test]
+fn test_audit_check_structured_shell_target_non_sensitive_still_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    for (operation, target, expected_rule) in [
+        ("cat", "/etc/hosts", "shell-allow-readonly-singletons"),
+        ("cat", "/tmp/test.txt", "shell-allow-readonly-singletons"),
+        ("git", "stash", "shell-allow-git-readonly"),
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args([
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                operation,
+                "--target",
+                target,
+            ])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], "Allow",
+            "structured {operation} --target {target} returned: {json}"
+        );
+        assert_eq!(json["data"]["matched_rule"], expected_rule);
+    }
+}
+
+#[test]
+fn test_audit_check_structured_shell_target_combined_with_arg_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "cat",
+                "--target",
+                "/etc/passwd",
+                "--arg-key=-n",
+                "--arg-value",
+                "",
+            ],
+            "RequireApproval",
+            "shell-sensitive-system-files",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "cat",
+                "--target=-n",
+                "--arg-key",
+                "/etc/passwd",
+                "--arg-value",
+                "",
+            ],
+            "RequireApproval",
+            "shell-sensitive-system-files",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "cat",
+                "--target",
+                "/etc/passwd",
+                "--arg-key",
+                "/etc/passwd",
+                "--arg-value",
+                "",
+            ],
+            "RequireApproval",
+            "shell-sensitive-system-files",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "cat",
+                "--target",
+                "/etc/hosts",
+                "--arg-key=-n",
+                "--arg-value",
+                "",
+            ],
+            "Allow",
+            "shell-allow-readonly-singletons",
+        ),
+        (
+            &[
+                "audit",
+                "check",
+                "--subsystem",
+                "shell",
+                "--operation",
+                "git",
+                "--target",
+                "stash",
+                "--arg-key",
+                "drop",
+                "--arg-value",
+                "",
+            ],
+            "Deny",
+            "shell-deny-git-stash-mutating",
+        ),
+    ];
+
+    for (args, expected_outcome, expected_rule) in cases {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(*args)
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["outcome"], *expected_outcome,
+            "args {args:?} returned: {json}"
+        );
+        assert_eq!(
+            json["data"]["matched_rule"], *expected_rule,
+            "args {args:?} matched unexpected rule: {json}"
+        );
+    }
+}
+
+#[test]
 fn test_audit_check_allows_allow_when_v1_storage_is_unavailable() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("audit.log");
@@ -1069,6 +1301,56 @@ fn test_audit_policy_explain_returns_match_decision() {
         json["data"]["decision"]["matched_rule"],
         "shell-deny-git-mutating"
     );
+}
+
+#[test]
+fn test_audit_policy_explain_requires_approval_for_write_capable_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+
+    for cmd in [
+        "ip link set eth0 down",
+        "date -s 2020-01-01",
+        "journalctl --vacuum-time=1s",
+        "rg --pre id foo",
+        "uniq /etc/hosts /tmp/out",
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "policy", "explain", cmd])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["decision"]["outcome"], "RequireApproval",
+            "expected RequireApproval for {cmd:?}"
+        );
+        assert!(
+            json["data"]["decision"].get("matched_rule").is_none(),
+            "expected no Allow matched_rule for {cmd:?}"
+        );
+    }
+
+    for cmd in [
+        "ip addr show",
+        "date",
+        "journalctl -n 1",
+        "rg foo",
+        "uniq /etc/hosts",
+    ] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(["audit", "policy", "explain", cmd])
+            .output()
+            .unwrap();
+        let json = assert_audit_success(&output);
+        assert_eq!(
+            json["data"]["decision"]["outcome"], "Allow",
+            "expected Allow for {cmd:?}"
+        );
+        assert_eq!(
+            json["data"]["decision"]["matched_rule"], "shell-allow-readonly-singletons",
+            "expected readonly singleton rule for {cmd:?}"
+        );
+    }
 }
 
 #[test]

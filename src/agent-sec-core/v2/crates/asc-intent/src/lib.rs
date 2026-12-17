@@ -16,6 +16,7 @@ mod spec;
 mod task_normalization;
 mod task_render;
 
+pub use command_files::required_outputs;
 pub use intent_extraction::{
     CommandInput, DRAFT_VERSION, INTENT_BUDGET, IntentError, MAX_COMMAND_BYTES, MAX_CWD_BYTES,
     PROMPT_VERSION, PolicyDraft, PolicyResponse, TaskInput, generate_policy_draft, reasons_valid,
