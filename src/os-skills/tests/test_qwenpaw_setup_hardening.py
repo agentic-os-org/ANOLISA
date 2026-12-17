@@ -228,6 +228,39 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertTrue(dangling.is_file())
             self.assertEqual(list(qwenpaw_dir.glob(".SOUL.md.*")), [])
 
+    def test_rejects_symlinked_qwenpaw_dir_without_writing_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            external = tmp / "external-qwenpaw"
+            external.mkdir()
+            (home / ".qwenpaw").symlink_to(external)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(list(external.iterdir()), [])
+
+    def test_rejects_symlinked_qwenpaw_log_without_clobbering_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            external = tmp / "external-log.txt"
+            external.write_text("DO NOT CLOBBER\n", encoding="utf-8")
+            (qwenpaw_dir / "qwenpaw.log").symlink_to(external)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT CLOBBER\n")
+
 
 if __name__ == "__main__":
     unittest.main()
