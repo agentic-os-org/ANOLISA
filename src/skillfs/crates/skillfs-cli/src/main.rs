@@ -958,8 +958,12 @@ async fn cmd_mount(
     //   --security + --decision-command           => scan -> resolve path
     //   --security + --activation-mode file        => activation.json consumer
     //   --security + both                          => startup error (dual source)
+    //   --decision-command without --security      => startup error
     //   --activation-mode file without --security  => startup error
     //   --security without either source           => startup error
+    if parsed_decision_command.is_some() && !security {
+        return Err("--decision-command requires --security".into());
+    }
     if activation_mode == ActivationMode::File && !security {
         return Err("--activation-mode file requires --security".into());
     }
@@ -1170,7 +1174,7 @@ async fn cmd_mount(
         }
     }
 
-    if security || parsed_decision_command.is_some() || events_log.is_some() {
+    if security {
         info!(
             security,
             decision_command = ?parsed_decision_command.as_ref().map(|c| {
@@ -1182,7 +1186,7 @@ async fn cmd_mount(
                 s
             }),
             events_log = ?events_log.as_ref().map(|p| p.display().to_string()),
-            "security mode: active resolver + refresh controller enabled"
+            "security mode configured"
         );
     }
 
