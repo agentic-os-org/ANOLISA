@@ -1073,7 +1073,8 @@ fn toon_declines_numbers_it_cannot_retain() {
         "1.234567890123456789",
         "18446744073709551617",
     ] {
-        let input = keyed_records(ratio);
+        let compact = keyed_records(ratio);
+        let input = format!("{{\n{}\n}}", &compact[1..compact.len() - 1]);
         let result = compress_toon(&input, true, MIN_TOON_CHARS).unwrap();
         assert_eq!(
             result.disposition,
@@ -1086,6 +1087,36 @@ fn toon_declines_numbers_it_cannot_retain() {
             "ratio {ratio} must not report a candidate"
         );
         assert_eq!(result.before_tokens, result.after_tokens, "ratio {ratio}");
+    }
+}
+
+#[test]
+fn toon_compacts_repeated_json_members_without_loss() {
+    let input = r#" {
+  "record": {
+    "code": "inventory-A",
+    "\u0063ode": "warehouse-B"
+  },
+  "code": "outer-1",
+  "code": "outer-2"
+} "#;
+    let expected = r#"{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"},"code":"outer-1","code":"outer-2"}"#;
+    for compression_enabled in [false, true] {
+        let result = compress_toon(input, compression_enabled, 0).unwrap();
+        assert_eq!(
+            result.disposition,
+            if compression_enabled {
+                Disposition::Applied
+            } else {
+                Disposition::DryRun
+            }
+        );
+        assert_eq!(result.compressed_output, expected);
+        assert_eq!(
+            result.output,
+            if compression_enabled { expected } else { input }
+        );
+        assert!(result.after_tokens < result.before_tokens);
     }
 }
 

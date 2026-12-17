@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
-use tokenless_compressors::{JsonCompressionConfig, parse_toon_input};
+use tokenless_compressors::{
+    JsonCompressionConfig, compact_json_losslessly, has_repeated_json_members, parse_toon_input,
+};
 use tokenless_protocol::{
     AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
     ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
@@ -714,6 +716,11 @@ fn finish_schema_compression(
 /// JSON domain applies before TOON may replace exact JSON. Size alone never
 /// authorizes a lossy encoding.
 ///
+/// Objects with repeated member names skip TOON. When formatting whitespace
+/// can still be removed, the direct entry returns lossless Compact JSON and
+/// reports the predicted or applied savings; already-compact input remains a
+/// byte-for-byte passthrough.
+///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] for oversized or invalid JSON input, and for
@@ -733,7 +740,11 @@ pub fn compress_toon(
         return Ok(toon_passthrough(input, before_tokens));
     }
     let Some(value) = parse_toon_input(input)? else {
-        return Ok(toon_passthrough(input, before_tokens));
+        return Ok(if has_repeated_json_members(input) {
+            compact_json_fallback(input, before_tokens, compression_enabled)
+        } else {
+            toon_passthrough(input, before_tokens)
+        });
     };
     let compressed_output = toon_format::encode_default(&value)
         .map_err(|error| RuntimeError::ToonEncode(error.to_string()))?
@@ -788,6 +799,45 @@ fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {
         disposition: Disposition::Passthrough,
         before_tokens,
         after_tokens: before_tokens,
+        stash_writes: None,
+        stash_errors: None,
+        unrecoverable_truncations: None,
+        stash_size: None,
+    }
+}
+
+/// Lossless whitespace-only fallback for valid JSON that TOON cannot represent,
+/// including objects with repeated member names.
+fn compact_json_fallback(
+    input: &str,
+    before_tokens: usize,
+    compression_enabled: bool,
+) -> CompressResult {
+    let Some(compact) = compact_json_losslessly(input) else {
+        return toon_passthrough(input, before_tokens);
+    };
+    if compact == input {
+        return toon_passthrough(input, before_tokens);
+    }
+    let after_tokens = estimate_tokens(&compact);
+    let disposition = if after_tokens >= before_tokens {
+        Disposition::NoSavings
+    } else if !compression_enabled {
+        Disposition::DryRun
+    } else {
+        Disposition::Applied
+    };
+    let output = if disposition == Disposition::Applied {
+        compact.clone()
+    } else {
+        input.to_string()
+    };
+    CompressResult {
+        output,
+        compressed_output: compact,
+        disposition,
+        before_tokens,
+        after_tokens,
         stash_writes: None,
         stash_errors: None,
         unrecoverable_truncations: None,

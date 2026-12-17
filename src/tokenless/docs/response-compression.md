@@ -783,9 +783,9 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 | 入口 | 保真校验 | 不过校验时 |
 | --- | --- | --- |
 | PostTool JSON 域（`compress-response` / 各 Adapter hook） | R8 的 `ExactValue` 携带源字面量，`toon_candidate()` 要求解码结果在结构、字符串、数值类型与精确十进制值上都与原文档一致 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
-| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 复用 JSON 域解析器确认每个对象内的成员名唯一、数字能精确保留，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this JSON payload exactly` |
+| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 复用 JSON 域解析器确认每个对象内的成员名唯一、数字能精确保留，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 数值保真不过关时以 `passthrough` 逐字节原样输出输入 JSON；对象内出现同名成员时跳过 TOON，若仍有格式空白可移除则输出无损 Compact JSON 并记录节省，否则逐字节透传 |
 
-两个入口都会原样返回对象内含同名成员的 JSON，保留每次出现的值。
+两个入口都会保留对象内同名成员的每次出现、顺序和值；PostTool 与直接入口都只做字符串之外的空白压紧，不改变转义拼写或数字字面量。
 
 直接入口的闸门是本次升级补上的：0.5.0 下按 ID 建键与嵌套两种形状编不出比 JSON 更短的文本，
 带这类数值的载荷根本进不了 TOON；0.7.0 让它们跨过尺寸门槛后，缺闸门就等于把 `1e-400` 静默

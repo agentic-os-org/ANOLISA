@@ -3735,6 +3735,53 @@ fn keyed_record_map(ratio: &str) -> String {
     format!(r#"{{"users":{{{entries}}}}}"#)
 }
 
+#[test]
+fn compress_toon_compacts_repeated_members_without_loss() {
+    let fixture = match TempDataDir::new() {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    let input = r#" {
+  "record": {
+    "code": "inventory-A",
+    "\u0063ode": "warehouse-B"
+  },
+  "code": "outer-1",
+  "code": "outer-2"
+} "#;
+    let expected = r#"{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"},"code":"outer-1","code":"outer-2"}"#;
+
+    let output = run_compress_toon(
+        &fixture,
+        input,
+        "1",
+        "toon-repeated-compact",
+        &["--min-toon-chars", "0"],
+    );
+    assert!(
+        output.status.success(),
+        "compress-toon failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+
+    let dry_run = run_compress_toon(
+        &fixture,
+        input,
+        "0",
+        "toon-repeated-dry-run",
+        &["--min-toon-chars", "0"],
+    );
+    assert!(dry_run.status.success());
+    assert_eq!(String::from_utf8(dry_run.stdout).unwrap(), input);
+
+    let recorder = StatsRecorder::new(fixture.data_dir.join("stats.db")).unwrap();
+    let records = recorder
+        .records_by_session("toon-repeated-compact", None)
+        .unwrap();
+    assert_eq!(records.len(), 1);
+}
+
 /// TOON's numeric domain is narrower than JSON's. Spec v4.4 brought keyed
 /// object maps inside the size gate, so the direct `compress-toon` entry has to
 /// apply the same fidelity gate the PostTool JSON domain applies instead of

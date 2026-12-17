@@ -382,21 +382,84 @@ fn build_candidate(
     }
 }
 
+/// Whether valid JSON contains an object with repeated decoded member names.
+///
+/// The exact scanner rejects only valid documents it cannot represent without
+/// dropping a member. Callers that need the syntax diagnostic should parse with
+/// `serde_json` first.
+#[must_use]
+pub fn has_repeated_json_members(input: &str) -> bool {
+    exact::parse(input).is_err()
+}
+
+/// Removes formatting whitespace outside JSON strings without parsing the
+/// document into a map.
+///
+/// This is the lossless fallback for valid JSON that [`exact::parse`] cannot
+/// represent structurally, such as an object with repeated member names. It
+/// preserves every member occurrence, its order, string escape spelling, and
+/// numeric literal while still making formatted responses smaller.
+///
+/// Returns `None` when `input` is not valid JSON.
+#[must_use]
+pub fn compact_json_losslessly(input: &str) -> Option<String> {
+    serde_json::from_str::<Value>(input).ok()?;
+    let mut output = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for character in input.chars() {
+        if in_string {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else {
+            match character {
+                '"' => {
+                    in_string = true;
+                    output.push(character);
+                }
+                ' ' | '\t' | '\n' | '\r' => {}
+                _ => output.push(character),
+            }
+        }
+    }
+    Some(output)
+}
+
 /// Outcome for a document the exact scanner does not accept.
 ///
 /// A syntax error uses `serde_json`'s diagnostic. Valid JSON that cannot be
-/// represented exactly, such as an object with repeated member names, keeps
-/// the source response unchanged.
+/// represented exactly, such as an object with repeated member names, is
+/// compacted without dropping or reordering any member.
 fn rejected(source: &str, input: &str) -> Result<JsonOutcome, JsonError> {
     match serde_json::from_str::<Value>(source) {
         Err(error) => Err(JsonError::InvalidJson(error)),
-        Ok(_) => Ok(JsonOutcome {
-            output: input.to_owned(),
-            operations: Vec::new(),
-            recoverability: Recoverability::Lossless,
-            stash_writes: Vec::new(),
-            metrics: JsonMetrics::default(),
-        }),
+        Ok(_) => {
+            if let Some(compact) = compact_json_losslessly(source)
+                .filter(|candidate| strictly_smaller(candidate, source))
+            {
+                let prefix = &input[..input.len() - source.len()];
+                return Ok(JsonOutcome {
+                    output: format!("{prefix}{compact}"),
+                    operations: vec![JsonOperation::Cleanup],
+                    recoverability: Recoverability::Lossless,
+                    stash_writes: Vec::new(),
+                    metrics: JsonMetrics::default(),
+                });
+            }
+            Ok(JsonOutcome {
+                output: input.to_owned(),
+                operations: Vec::new(),
+                recoverability: Recoverability::Lossless,
+                stash_writes: Vec::new(),
+                metrics: JsonMetrics::default(),
+            })
+        }
     }
 }
 

@@ -34,22 +34,35 @@ fn output_value(outcome: &JsonOutcome) -> Value {
 }
 
 #[test]
-fn repeated_object_members_keep_the_original_json() {
+fn repeated_object_members_are_compacted_without_loss() {
     let store = InMemoryStore::new();
     let mut context = context(Some(&store));
     context.allow_toon = true;
     context.min_toon_chars = 0;
-    for input in [
-        " { \"id\": \"item-101\", \"id\": \"warehouse-01\" } \n",
-        r#"[{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"}}]"#,
-    ] {
-        let outcome = JsonCompressor::new(JsonCompressionConfig::default())
-            .compress(input, &context)
-            .unwrap();
-        assert_eq!(outcome.output, input);
-        assert!(outcome.operations.is_empty());
-        assert!(outcome.stash_writes.is_empty());
-    }
+    let input = r#" {
+  "record": {
+    "code": "inventory-A",
+    "\u0063ode": "warehouse-B"
+  },
+  "code": "outer-1",
+  "code": "outer-2"
+} "#;
+    let expected = r#"{"record":{"code":"inventory-A","\u0063ode":"warehouse-B"},"code":"outer-1","code":"outer-2"}"#;
+    let outcome = JsonCompressor::new(JsonCompressionConfig::default())
+        .compress(input, &context)
+        .unwrap();
+    assert_eq!(outcome.output, expected);
+    assert_eq!(outcome.operations, [JsonOperation::Cleanup]);
+    assert_eq!(outcome.recoverability, Recoverability::Lossless);
+    assert!(outcome.stash_writes.is_empty());
+
+    // Already-compact repeated members have no whitespace left to remove.
+    let outcome = JsonCompressor::new(JsonCompressionConfig::default())
+        .compress(expected, &context)
+        .unwrap();
+    assert_eq!(outcome.output, expected);
+    assert!(outcome.operations.is_empty());
+    assert!(outcome.stash_writes.is_empty());
     assert_eq!(store.len(), 0);
 }
 
