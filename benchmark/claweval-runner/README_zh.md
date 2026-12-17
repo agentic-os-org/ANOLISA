@@ -139,7 +139,7 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`） |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
@@ -400,6 +400,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
+
+使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
+用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 
 | 问题 | 修复 |
 |---|---|
