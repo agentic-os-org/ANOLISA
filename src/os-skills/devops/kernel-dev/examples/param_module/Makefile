@@ -41,9 +41,9 @@ reload: unload install
 
 status status-after-unload:
 	@echo "=== Module Status ==="
-	@if lsmod | grep -q $(MODULE_NAME); then \
+	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
 		echo "Module is loaded"; \
-		lsmod | grep $(MODULE_NAME); \
+		lsmod | grep "^$(MODULE_NAME) "; \
 	else \
 		echo "Module is not loaded"; \
 	fi
