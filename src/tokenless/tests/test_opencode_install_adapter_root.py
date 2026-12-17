@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""OpenCode installer must accept a relative adapter root containing spaces."""
+"""OpenCode lifecycle scripts must accept a relative adapter root.
+
+install, detect and uninstall all resolve ``ANOLISA_ADAPTER_DIR`` the same
+way, so a link created from one working directory is recognised and removed
+from another.
+"""
 
 import os
 import subprocess
@@ -8,62 +13,106 @@ import unittest
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_INSTALL = _REPO_ROOT / "adapters" / "tokenless" / "opencode" / "scripts" / "install.sh"
+_SCRIPTS = _REPO_ROOT / "adapters" / "tokenless" / "opencode" / "scripts"
 
 
-class OpenCodeInstallAdapterRootTests(unittest.TestCase):
+class OpenCodeAdapterRootTests(unittest.TestCase):
+    def _fixture(self, root: Path, adapter_name: str):
+        plugin = root / adapter_name / "opencode" / "plugin.js"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("// plugin\n", encoding="utf-8")
+        cli = root / "bin" / "opencode"
+        cli.parent.mkdir()
+        cli.write_text("#!/usr/bin/env bash\necho 1.0.0\n", encoding="utf-8")
+        cli.chmod(0o755)
+        config = root / "config root" / "opencode"
+        return plugin, cli, config
+
+    def _env(self, root: Path, adapter_root: str, cli: Path, config: Path) -> dict:
+        env = dict(os.environ)
+        env.pop("CDPATH", None)
+        env.update({
+            "ANOLISA_ADAPTER_DIR": adapter_root,
+            "TOKENLESS_OPENCODE_CONFIG_DIR": str(config),
+            "OPENCODE_BIN": str(cli),
+            "HOME": str(root / "home"),
+            "ANOLISA_DRY_RUN": "0",
+        })
+        return env
+
+    def _run(self, script: str, cwd: Path, env: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(_SCRIPTS / script)],
+            cwd=cwd, env=env, capture_output=True, text=True,
+        )
+
     def test_relative_adapter_root_with_spaces(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            plugin = root / "adapter root" / "opencode" / "plugin.js"
-            plugin.parent.mkdir(parents=True)
-            plugin.write_text("// plugin\n", encoding="utf-8")
-            config = root / "config root" / "opencode"
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            cli = fake_bin / "opencode"
-            cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            cli.chmod(0o755)
-            env = dict(os.environ)
-            env.update({
-                "ANOLISA_ADAPTER_DIR": "./adapter root",
-                "TOKENLESS_OPENCODE_CONFIG_DIR": str(config),
-                "OPENCODE_BIN": str(cli),
-                "ANOLISA_DRY_RUN": "0",
-            })
-            result = subprocess.run(
-                ["bash", str(_INSTALL)], cwd=root, env=env, capture_output=True, text=True
-            )
+            plugin, cli, config = self._fixture(root, "adapter root")
+            env = self._env(root, "./adapter root", cli, config)
+            result = self._run("install.sh", root, env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             link = config / "plugins" / "tokenless.js"
             self.assertTrue(link.is_symlink(), f"{link} is not a symlink")
             self.assertEqual(link.resolve(), plugin.resolve())
 
+    def test_bare_relative_root_ignores_cdpath(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapterroot")
+            (root / "decoy" / "adapterroot" / "opencode").mkdir(parents=True)
+            env = self._env(root, "adapterroot", cli, config)
+            env["CDPATH"] = str(root / "decoy")
+            result = self._run("install.sh", root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((config / "plugins" / "tokenless.js").resolve(), plugin.resolve())
+
+    def test_install_detect_uninstall_from_different_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapter root")
+            # Same relative root, resolved from two different directories.
+            other = root / "other"
+            (other / "adapter root" / "opencode").mkdir(parents=True)
+            (other / "adapter root" / "opencode" / "plugin.js").write_text(
+                "// plugin\n", encoding="utf-8"
+            )
+            env = self._env(root, "./adapter root", cli, config)
+            self.assertEqual(self._run("install.sh", root, env).returncode, 0)
+            link = config / "plugins" / "tokenless.js"
+            self.assertTrue(link.is_symlink())
+
+            detect = self._run("detect.sh", root, env)
+            self.assertEqual(detect.returncode, 0, detect.stdout + detect.stderr)
+
+            # From the other directory the relative root names a different
+            # file, so the link is not ours and must be left alone.
+            foreign = self._run("uninstall.sh", other, env)
+            self.assertEqual(foreign.returncode, 0, foreign.stdout + foreign.stderr)
+            self.assertTrue(link.is_symlink(), "unmanaged link must be kept")
+
+            removed = self._run("uninstall.sh", root, env)
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertFalse(link.exists() or link.is_symlink(), "managed link must be removed")
+
+    def test_missing_relative_root_keeps_installer_diagnostic(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, cli, config = self._fixture(root, "adapter")
+            env = self._env(root, "./nope", cli, config)
+            result = self._run("install.sh", root, env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("OpenCode plugin source not found", result.stderr)
+
     def test_absolute_adapter_root_still_works(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            plugin = root / "adapter" / "opencode" / "plugin.js"
-            plugin.parent.mkdir(parents=True)
-            plugin.write_text("// plugin\n", encoding="utf-8")
-            config = root / "config" / "opencode"
-            fake_bin = root / "bin"
-            fake_bin.mkdir()
-            cli = fake_bin / "opencode"
-            cli.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-            cli.chmod(0o755)
-            env = dict(os.environ)
-            env.update({
-                "ANOLISA_ADAPTER_DIR": str(plugin.parent.parent),
-                "TOKENLESS_OPENCODE_CONFIG_DIR": str(config),
-                "OPENCODE_BIN": str(cli),
-                "ANOLISA_DRY_RUN": "0",
-            })
-            result = subprocess.run(
-                ["bash", str(_INSTALL)], cwd=root, env=env, capture_output=True, text=True
-            )
+            plugin, cli, config = self._fixture(root, "adapter")
+            env = self._env(root, str(plugin.parent.parent), cli, config)
+            result = self._run("install.sh", root, env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            link = config / "plugins" / "tokenless.js"
-            self.assertEqual(link.resolve(), plugin.resolve())
+            self.assertEqual((config / "plugins" / "tokenless.js").resolve(), plugin.resolve())
 
 
 if __name__ == "__main__":

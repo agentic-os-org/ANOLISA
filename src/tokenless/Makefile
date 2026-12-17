@@ -461,6 +461,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'python3 tests/test_uninstall_path.py' \
 		'python3 tests/test_qwencode_install.py' \
 		'bash tests/test-opencode-adapter-install.sh' \
+		'python3 tests/test_opencode_install_adapter_root.py' \
 		'node tests/test-opencode-plugin.mjs' \
 		'bash tests/test-qwenpaw-adapter-install.sh' \
 		'python3 tests/test_qwenwork_install.py'
