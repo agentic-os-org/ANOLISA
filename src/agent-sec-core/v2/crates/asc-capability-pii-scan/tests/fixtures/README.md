@@ -51,3 +51,4 @@ identities. Rust scanner 2.2.2 also runs `v2_cases` for space-grouped cards adja
 to other numeric fields. Both suites leave the historical `v1.json` oracle unchanged.
 Scanner 2.2.3 also treats `Cookie`/`Set-Cookie`/`set_cookie` as secret fields.
 Scanner 2.2.4 classifies standalone AWS access key IDs starting with `ASIA` as `api_key`.
+Scanner 2.2.5 also classifies Slack `xoxe-` tokens as `api_key` findings.

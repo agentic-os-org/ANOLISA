@@ -19,7 +19,7 @@ fn frozen_v1_builtin_responses_match() {
         let result = scanner
             .scan(case["text"].as_str().unwrap(), &options)
             .unwrap();
-        assert_eq!(result.summary.scanner_version, "2.2.4");
+        assert_eq!(result.summary.scanner_version, "2.2.5");
         assert!(
             result
                 .findings
@@ -382,14 +382,22 @@ fn mixed_unicode_positions_and_overlapping_credentials_are_redacted() {
 
 #[test]
 fn scanner_version_reflects_detection_semantics() {
-    assert_eq!(SCANNER_VERSION, "2.2.4");
+    // Slack xoxe- token prefixes change findings on top of the 2.2.4
+    // ASIA access key IDs; version the report and ruleset digest
+    // while retaining the previously added token prefixes.
+    assert_eq!(SCANNER_VERSION, "2.2.5");
     let scanner = PiiScanner::new().unwrap();
     for token in [
         "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
         "ASIAA1B2C3D4E5F6G7H8",
+        concat!(
+            "xoxe-",
+            "1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w"
+        ),
+        "github_pat_11ABCDEFG0abcdefghijabcdefghij1234567890ABCDEFGHIJKL",
     ] {
         let report = scanner.scan(token, &PiiScanOptions::default()).unwrap();
-        assert_eq!(report.summary.scanner_version, "2.2.4");
+        assert_eq!(report.summary.scanner_version, "2.2.5");
         assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
     }
 }
