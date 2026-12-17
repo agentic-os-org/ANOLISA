@@ -34,12 +34,6 @@ fn strip_trailing_slashes(s: &str) -> &str {
     }
 }
 
-/// Workspace IDs are single `ws-...` components. They must never fall back to
-/// a same-named relative path in the daemon's working directory.
-fn is_workspace_id(value: &str) -> bool {
-    !value.contains('/') && !value.contains('\\') && value.starts_with("ws-")
-}
-
 /// Re-adopt storage only through a verified user-facing registration anchor.
 async fn adopt_existing_subvol(
     state: &Arc<DaemonState>,
@@ -192,31 +186,11 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     // concurrent initialization of unrelated workspaces becomes necessary.
     let init_guard = state.init_lock.lock().await;
 
-    // A bare workspace ID is a registry key, not a relative filesystem path.
-    // Reject unknown IDs before resolution can canonicalize a same-named
-    // directory in the daemon's working directory.
-    if is_workspace_id(workspace) {
-        let Some(existing) = state.get_by_wsid(workspace) else {
-            return Ok(error_resp(
-                ErrorCode::WorkspaceNotFound,
-                format!("workspace ID is not registered: {workspace}"),
-            ));
-        };
-        if let Some(error) = state.detached_registration_error(&existing).await {
-            return Ok(error);
-        }
-        return Ok(Response::InitOk {
-            ws_id: existing.read().await.ws_id.clone(),
-        });
-    }
-
-    if let Some(existing) = state.resolve_workspace(workspace).await {
-        if let Some(error) = state.detached_registration_error(&existing).await {
-            return Ok(error);
-        }
-        return Ok(Response::InitOk {
-            ws_id: existing.read().await.ws_id.clone(),
-        });
+    if state.resolve_workspace(workspace).await.is_some() {
+        return Ok(error_resp(
+            ErrorCode::AlreadyInitialized,
+            format!("workspace is already registered: {workspace}"),
+        ));
     }
     if let Some(original) = orphan_workspace_path(workspace).await? {
         if state.registration_path_is_internal(&original)? || original == std::path::Path::new("/")
@@ -325,16 +299,11 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
             _ => None,
         };
         if let Some(ws_id) = single {
-            if let Some(existing) = state.get_by_wsid(&ws_id) {
-                let ws = existing.read().await;
-                warn!(
-                    "init target {} resolves to managed subvolume {:?}; \
-                     treating as already initialized",
-                    workspace, abs_path
-                );
-                return Ok(Response::InitOk {
-                    ws_id: ws.ws_id.clone(),
-                });
+            if state.get_by_wsid(&ws_id).is_some() {
+                return Ok(error_resp(
+                    ErrorCode::AlreadyInitialized,
+                    format!("workspace is already registered: {workspace}"),
+                ));
             }
             // Orphan subvol — re-adopt if its snapshot bucket exists
             // (created at init, proving it was a real workspace).
@@ -1091,71 +1060,6 @@ mod tests {
     // ── Non-ignored async tests (use tempdir, no btrfs needed) ──
 
     #[tokio::test]
-    async fn init_unregistered_workspace_id_rejects_daemon_namesake_directory() {
-        let state = Arc::new(DaemonState::new(
-            test_config(),
-            test_backend(),
-            test_state_dir(),
-        ));
-        let ws_id = format!("ws-unregistered-{}", std::process::id());
-        let namesake = PathBuf::from(&ws_id);
-        std::fs::create_dir(&namesake).unwrap();
-
-        let result = init(&state, &ws_id).await;
-        std::fs::remove_dir(&namesake).unwrap();
-        let response = result.unwrap();
-
-        match response {
-            Response::Error {
-                code: ErrorCode::WorkspaceNotFound,
-                message,
-            } => {
-                assert!(message.contains(&ws_id), "{message}");
-            }
-            other => panic!("expected WorkspaceNotFound, got {other:?}"),
-        }
-        assert!(state.get_by_wsid(&ws_id).is_none());
-    }
-
-    #[tokio::test]
-    async fn init_registered_workspace_id_does_not_use_daemon_namesake_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let registered_path = tmp.path().join("registered");
-        std::fs::create_dir(&registered_path).unwrap();
-        let state = Arc::new(DaemonState::new(
-            test_config(),
-            test_backend(),
-            test_state_dir(),
-        ));
-        let ws_id = format!("ws-registered-{}", std::process::id());
-        state
-            .register_workspace(
-                ws_id.clone(),
-                registered_path.clone(),
-                SnapshotIndex::new(registered_path),
-            )
-            .unwrap();
-        let namesake = PathBuf::from(&ws_id);
-        std::fs::create_dir(&namesake).unwrap();
-
-        let result = init(&state, &ws_id).await;
-        std::fs::remove_dir(&namesake).unwrap();
-        let response = result.unwrap();
-
-        // The fixture is deliberately detached. The registered-ID path must
-        // report that registration error rather than initializing the namesake
-        // relative directory as a new workspace.
-        match response {
-            Response::Error {
-                code: ErrorCode::InternalError,
-                message,
-            } => assert!(message.contains(&format!("ws_id={ws_id}")), "{message}"),
-            other => panic!("expected registered workspace error, got {other:?}"),
-        }
-        assert!(state.get_by_wsid(&ws_id).is_some());
-    }
-
-    #[tokio::test]
     async fn init_nonexistent_path_returns_invalid_path() {
         let state = Arc::new(DaemonState::new(
             test_config(),
@@ -1268,7 +1172,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_already_initialized_returns_ok() {
+    async fn init_already_initialized_returns_already_initialized() {
         let state = Arc::new(DaemonState::new(
             test_config(),
             test_backend(),
@@ -1288,11 +1192,21 @@ mod tests {
             )
             .unwrap();
         let resp = init(&state, &ws_link.to_string_lossy()).await.unwrap();
+        assert!(tokio::fs::symlink_metadata(&ws_link)
+            .await
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(tokio::fs::metadata(&subvol).await.unwrap().is_dir());
         let _ = tokio::fs::remove_dir_all(&subvol).await;
         match resp {
-            Response::InitOk { ws_id } => assert_eq!(ws_id, "ws-exist"),
-            _ => panic!("expected InitOk for already-initialized workspace"),
+            Response::Error {
+                code: ErrorCode::AlreadyInitialized,
+                message,
+            } => assert!(message.contains("already registered"), "{message}"),
+            other => panic!("expected AlreadyInitialized for registered workspace, got {other:?}"),
         }
+        assert!(state.get_by_wsid("ws-exist").is_some());
     }
 
     #[tokio::test]
@@ -1578,7 +1492,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_registered_but_regular_dir_returns_error_with_hint() {
+    async fn init_registered_but_regular_dir_returns_already_initialized() {
         let state = Arc::new(DaemonState::new(
             test_config(),
             test_backend(),
@@ -1597,13 +1511,15 @@ mod tests {
         let resp = init(&state, &path).await.unwrap();
         match resp {
             Response::Error { code, message } => {
-                assert_eq!(code, ErrorCode::InternalError);
+                assert_eq!(code, ErrorCode::AlreadyInitialized);
                 assert!(
-                    message.contains("regular directory"),
+                    message.contains("already registered"),
                     "hint missing: {message}"
                 );
             }
-            _ => panic!("expected error for registered workspace whose symlink was replaced"),
+            _ => panic!(
+                "expected AlreadyInitialized for registered workspace whose symlink was replaced"
+            ),
         }
     }
 
@@ -1670,10 +1586,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_canonical_into_managed_subvol_is_idempotent() {
+    async fn init_canonical_into_registered_managed_subvol_is_rejected() {
         // User-facing path resolves (via bind mount / symlink chain) into
         // `mount_path/<ws_id>` for a workspace that's already registered.
-        // Expectation: warn + InitOk, not InvalidPath.
+        // Re-init must not migrate or replace the managed subvolume.
         let mount_dir = tempfile::tempdir().unwrap();
         let mount_path = tokio::fs::canonicalize(mount_dir.path()).await.unwrap();
         let ws_id = "ws-abc123";
@@ -1700,8 +1616,11 @@ mod tests {
 
         let resp = init(&state, &subvol_path.to_string_lossy()).await.unwrap();
         match resp {
-            Response::InitOk { ws_id: returned } => assert_eq!(returned, ws_id),
-            other => panic!("expected idempotent InitOk, got {:?}", other),
+            Response::Error {
+                code: ErrorCode::AlreadyInitialized,
+                message,
+            } => assert!(message.contains("already registered"), "{message}"),
+            other => panic!("expected AlreadyInitialized for managed subvolume, got {other:?}"),
         }
     }
 
@@ -1738,7 +1657,13 @@ mod tests {
             .unwrap();
         for path in [&subvol, &alias] {
             let response = init(&state, path.to_str().unwrap()).await.unwrap();
-            assert!(matches!(response, Response::InitOk { ws_id } if ws_id == "ws-existing"));
+            assert!(matches!(
+                response,
+                Response::Error {
+                    code: ErrorCode::AlreadyInitialized,
+                    ..
+                }
+            ));
             let resolved = state
                 .resolve_workspace(path.to_str().unwrap())
                 .await

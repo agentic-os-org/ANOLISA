@@ -56,6 +56,11 @@ The commands below are independent, single-command examples, not a complete scri
 intended to be executed in order. Snapshot IDs such as `snap-001` and `snap-002`
 are illustrative; replace them with actual snapshot IDs when using these commands.
 
+`init` accepts directory paths only. Relative paths are resolved from the
+caller's working directory, so a bare name such as `ws-abc123` is still a path,
+not a registry ID. Re-initializing an already registered path returns
+`AlreadyInitialized` without migrating or replacing it.
+
 ```bash
 # Initialize a workspace
 ws-ckpt init -w /home/user/projects/my-project

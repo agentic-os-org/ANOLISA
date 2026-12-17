@@ -146,7 +146,7 @@ enum Commands {
 
     /// Initialize a workspace for btrfs snapshot management
     Init {
-        /// Workspace path or ID (absolute path, relative path, or workspace ID)
+        /// Workspace directory path (absolute or relative to the caller's directory)
         #[arg(long, short = 'w', value_parser = workspace_value_parser())]
         workspace: String,
     },
@@ -479,14 +479,9 @@ fn load_daemon_config(
 }
 
 /// Whether `init` must still reach the daemon for a target this process
-/// cannot see. The daemon resolves a workspace ID to its registration, and it
-/// restores a directory whose interrupted initialization left only the
-/// `.pre-init-bak` sibling behind.
+/// cannot see. The daemon restores a directory whose interrupted initialization
+/// left only the `.pre-init-bak` sibling behind.
 fn daemon_resolves_missing_init_target(workspace: &str) -> bool {
-    // Generated workspace IDs are single `ws-...` components.
-    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
-        return true;
-    }
     std::fs::symlink_metadata(format!("{}.pre-init-bak", workspace.trim_end_matches('/'))).is_ok()
 }
 
@@ -506,7 +501,7 @@ async fn run(cli: Cli) -> Result<()> {
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
-            let workspace = resolve_workspace_arg(&workspace);
+            let workspace = resolve_init_workspace_arg(&workspace);
             // Catch a plain missing path here so the caller gets that answer
             // instead of the daemon's namespace-scoped one, which has to hedge
             // about shared volumes. symlink_metadata, not exists(): a dangling
@@ -1004,11 +999,20 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// `workspace_value_parser` has already rejected blanks and expanded standalone
 /// `.` and `..` in the caller's directory.
 fn resolve_workspace_arg(workspace: &str) -> String {
-    let path = std::path::Path::new(workspace);
     // If it looks like a workspace ID (no path separators), pass through unchanged
     if !workspace.contains('/') && !workspace.contains('\\') {
         return workspace.to_string();
     }
+    resolve_path_arg(workspace)
+}
+
+/// Resolve an init target as a filesystem path, including bare `ws-*` names.
+fn resolve_init_workspace_arg(workspace: &str) -> String {
+    resolve_path_arg(workspace)
+}
+
+fn resolve_path_arg(workspace: &str) -> String {
+    let path = std::path::Path::new(workspace);
     // Convert to absolute path WITHOUT following symlinks
     if path.is_absolute() {
         workspace.to_string()
@@ -4965,9 +4969,9 @@ mod tests {
     }
 
     #[test]
-    fn init_daemon_resolves_workspace_ids_and_interrupted_initializations() {
-        // A generated ID names a registered workspace, so the daemon decides.
-        assert!(daemon_resolves_missing_init_target("ws-abc123"));
+    fn init_daemon_resolves_only_interrupted_initializations() {
+        // A bare `ws-*` name is still a caller-relative path, not a registry ID.
+        assert!(!daemon_resolves_missing_init_target("ws-abc123"));
         // Any other name is a path, like anything that contains a separator.
         assert!(!daemon_resolves_missing_init_target("myws"));
         assert!(!daemon_resolves_missing_init_target("ws-abc123/sub"));

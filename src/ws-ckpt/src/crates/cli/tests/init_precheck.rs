@@ -1,5 +1,5 @@
-//! `ws-ckpt init` refuses a plain missing path locally, but still sends the
-//! daemon a workspace ID and an interrupted initialization.
+//! `ws-ckpt init` accepts only filesystem paths, refuses a plain missing path
+//! locally, and still sends an interrupted initialization to the daemon.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -96,10 +96,17 @@ impl Drop for Sandbox {
 }
 
 #[test]
-fn init_sends_a_workspace_id_to_the_daemon() {
+fn init_treats_a_bare_ws_name_as_a_caller_relative_path() {
     let sandbox = Sandbox::new();
+    let workspace = sandbox.root.join("ws-abc123");
+    std::fs::create_dir(&workspace).unwrap();
+
     let (output, request) = sandbox.init("ws-abc123");
-    assert_eq!(request.as_deref(), Some("ws-abc123"));
+    assert_eq!(
+        request.as_deref(),
+        Some(workspace.to_str().unwrap()),
+        "the daemon must receive the caller's absolute path, not a registry ID"
+    );
     assert!(output.status.success(), "{output:?}");
 }
 
