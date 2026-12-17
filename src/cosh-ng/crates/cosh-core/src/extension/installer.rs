@@ -867,6 +867,62 @@ mod tests {
     }
 
     #[test]
+    fn no_op_update_resumes_interrupted_switch_without_losing_installation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.noop", "1.0.0", false);
+        let state_dir = temporary.path().join("states");
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            state_dir.clone(),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/noop.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let unchanged = installer.preflight_update("example.noop").unwrap();
+        assert!(!unchanged.changed);
+        // Crash window: the atomic switch moved the only installation copy to
+        // the rollback slot before the no-op commit was finalized.
+        fs::rename(
+            installer.store.installation("example.noop"),
+            installer.store.rollback(&unchanged.operation_id),
+        )
+        .unwrap();
+
+        let result = installer
+            .commit(&unchanged.operation_id, &unchanged.capability_fingerprint)
+            .unwrap();
+
+        assert!(!result.changed);
+        assert_eq!(result.action, "update");
+        let metadata =
+            read_installation_metadata(&installer.store.installation("example.noop")).unwrap();
+        assert_eq!(metadata.version, "1.0.0");
+        assert!(!installer.store.rollback(&unchanged.operation_id).exists());
+        assert!(!installer.store.staging(&unchanged.operation_id).exists());
+        assert!(!installer
+            .store
+            .pending_commit_journal(&unchanged.operation_id)
+            .exists());
+        assert_eq!(installer.result(&unchanged.operation_id).unwrap(), result);
+        // The restored installation must keep the state reference consistent:
+        // the selection still resolves to a present managed installation.
+        assert!(state::load(Some(&state_dir))
+            .unwrap()
+            .state
+            .source_selections
+            .contains_key("example.noop"));
+        assert!(installer
+            .store
+            .installation("example.noop")
+            .join(PAYLOAD_DIR)
+            .is_dir());
+    }
+
+    #[test]
     fn recovery_restores_interrupted_update_before_publication() {
         let temporary = tempfile::tempdir().unwrap();
         let repository = git_fixture(temporary.path(), "example.recover", "1.0.0", false);
@@ -1058,6 +1114,47 @@ mod tests {
 
         assert_eq!(error.code(), "extension_update_switch_failed");
         assert_commit_journal_discarded(&installer, &update.operation_id);
+    }
+
+    #[test]
+    fn no_op_update_restore_failure_keeps_rollback_copy() {
+        let temporary = tempfile::tempdir().unwrap();
+        let repository = git_fixture(temporary.path(), "example.restore", "1.0.0", false);
+        let installer = ExtensionInstaller::new_with_git_fixture(
+            temporary.path().join("extensions"),
+            temporary.path().join("states"),
+            repository,
+        );
+        let install = installer
+            .preflight_git_install("https://example.com/restore.git", None)
+            .unwrap();
+        installer
+            .commit(&install.operation_id, &install.capability_fingerprint)
+            .unwrap();
+        let unchanged = installer.preflight_update("example.restore").unwrap();
+        assert!(!unchanged.changed);
+        let destination = installer.store.installation("example.restore");
+        let rollback = installer.store.rollback(&unchanged.operation_id);
+        fs::rename(&destination, &rollback).unwrap();
+        // Replace the managed directory with a regular file so the restore
+        // rename fails with ENOTDIR on every platform, for root too.
+        let managed = destination.parent().unwrap();
+        fs::remove_dir(managed).unwrap();
+        fs::write(managed, "not a directory").unwrap();
+
+        let error = installer
+            .commit(&unchanged.operation_id, &unchanged.capability_fingerprint)
+            .unwrap_err();
+
+        assert_eq!(error.code(), "extension_update_restore_failed");
+        assert!(rollback.join(PAYLOAD_DIR).is_dir());
+        assert!(installer.store.staging(&unchanged.operation_id).is_dir());
+        assert!(installer.store.operation(&unchanged.operation_id).exists());
+        assert!(!destination.exists());
+        assert!(!installer
+            .store
+            .pending_commit_journal(&unchanged.operation_id)
+            .exists());
     }
 
     #[test]
