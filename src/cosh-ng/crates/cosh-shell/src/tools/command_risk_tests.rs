@@ -321,6 +321,17 @@ library_tests! {
     }
 
     #[test]
+    fn literal_sensitive_paths_survive_normalization() {
+        // Normalizing these collapses them to a path the sensitive rules
+        // do not match, so the literal spelling must still be checked.
+        for command in ["cat ~/.ssh/..", "cat ~/.aws/credentials/.."] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
+    #[test]
     fn sensitive_search_is_never_auto_allowed() {
         for command in [
             "grep password notes.txt",
