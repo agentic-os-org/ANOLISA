@@ -20,7 +20,9 @@ def test_data_dir_ignores_unusable_xdg_data_home(tmp_path, monkeypatch, value):
     else:
         monkeypatch.setenv("XDG_DATA_HOME", value)
 
-    assert paths.get_data_dir() == home / ".local" / "share" / "agent-sec" / "skill-ledger"
+    assert (
+        paths.get_data_dir() == home / ".local" / "share" / "agent-sec" / "skill-ledger"
+    )
 
 
 @pytest.mark.parametrize("suffix", ["/./y", "/../y"])
@@ -28,7 +30,9 @@ def test_data_dir_ignores_dot_segments(tmp_path, monkeypatch, suffix):
     home = _fake_home(monkeypatch, tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data") + suffix)
 
-    assert paths.get_data_dir() == home / ".local" / "share" / "agent-sec" / "skill-ledger"
+    assert (
+        paths.get_data_dir() == home / ".local" / "share" / "agent-sec" / "skill-ledger"
+    )
 
 
 def test_data_dir_uses_absolute_xdg_data_home(tmp_path, monkeypatch):
