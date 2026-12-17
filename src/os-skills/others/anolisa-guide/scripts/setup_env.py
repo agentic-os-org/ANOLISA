@@ -38,12 +38,33 @@ PIP_INSTALL_TIMEOUT = 120
 
 
 def _has_safe_venv_dirs() -> bool:
-    """Return True when VENV_DIR and its bin subdirectory are real directories."""
+    """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
     return (
-        not VENV_DIR.is_symlink()
+        not VENV_DIR.parent.is_symlink()
+        and VENV_DIR.parent.is_dir()
+        and not VENV_DIR.is_symlink()
         and VENV_DIR.is_dir()
         and not (VENV_DIR / "bin").is_symlink()
+        and (VENV_DIR / "bin").is_dir()
     )
+
+
+def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink or non-directory."""
+    candidates = [cache_dir, cache_dir.parent]
+    try:
+        rel = cache_dir.relative_to(base_dir)
+        current = base_dir
+        candidates.append(current)
+        for part in rel.parts:
+            current = current / part
+            candidates.append(current)
+    except ValueError:
+        pass
+    for path in candidates:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            return True
+    return False
 
 
 def check_venv() -> bool:
@@ -75,8 +96,7 @@ def create_venv() -> bool:
         or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir())
         or VENV_DIR.is_symlink()
         or (VENV_DIR.exists() and not VENV_DIR.is_dir())
-        or CACHE_DIR.is_symlink()
-        or (CACHE_DIR.exists() and not CACHE_DIR.is_dir())
+        or _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR)
     ):
         return False
 
@@ -144,15 +164,21 @@ def main():
             sys.exit(1)
     
     # 强制重建
-    if args.force and (VENV_DIR.is_symlink() or VENV_DIR.exists()):
-        try:
-            if VENV_DIR.is_symlink() or VENV_DIR.is_file():
-                VENV_DIR.unlink()
-            else:
-                shutil.rmtree(VENV_DIR)
-        except OSError as e:
-            print(f"[失败] 无法清理旧虚拟环境: {e}")
+    if args.force:
+        if VENV_DIR.parent.is_symlink() or (
+            VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()
+        ):
+            print(f"[失败] 虚拟环境父目录不安全: {VENV_DIR.parent}")
             sys.exit(1)
+        if VENV_DIR.is_symlink() or VENV_DIR.exists():
+            try:
+                if VENV_DIR.is_symlink() or VENV_DIR.is_file():
+                    VENV_DIR.unlink()
+                else:
+                    shutil.rmtree(VENV_DIR)
+            except OSError as e:
+                print(f"[失败] 无法清理旧虚拟环境: {e}")
+                sys.exit(1)
     
     # 检查是否已就绪
     if check_venv():
