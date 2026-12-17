@@ -8,8 +8,11 @@ ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 # A relative adapter root is interpreted by the caller, not by the plugin
 # directory. Resolve it up front so the symlinks we create later point at the
 # real source even when the path contains spaces.
+# If it cannot be resolved, keep the original value so the source check below
+# reports it with the usual diagnostic.
 if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
-    ADAPTER_DIR="$(cd "$ADAPTER_DIR" && pwd)"
+    resolved_adapter_dir="$(CDPATH='' cd -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
+    [ -z "$resolved_adapter_dir" ] || ADAPTER_DIR="$resolved_adapter_dir"
 fi
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 HERMES_BIN="${HERMES_BIN:-}"
