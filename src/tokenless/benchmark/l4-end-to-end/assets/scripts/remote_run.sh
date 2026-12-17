@@ -607,12 +607,12 @@ for path in files:
     d = json.loads(path.read_text())
     for field in ("success", "patch_produced"):
         if field in d and not isinstance(d[field], bool):
-            print(f"  WARNING {path}: {field} must be a JSON boolean, got {d[field]!r}")
+            print(f"  WARNING {str(path)!r}: {field} must be a JSON boolean, got {d[field]!r}")
     if d.get("success") is not True:
         failed.append(d)
 print(f"  instances_completed={len(files) - len(failed)} harness_failures={len(failed)}")
 for d in failed[:5]:
-    print(f"    failed {d.get('instance_id')}: {d.get('error')}")
+    print(f"    failed {d.get('instance_id')!r}: {d.get('error')!r}")
 PY
 
     if [ -n "$PORT" ]; then
