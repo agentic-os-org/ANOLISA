@@ -81,7 +81,7 @@ class TestSetupEnvStatOSError(unittest.TestCase):
         self.assertEqual(self._run_main(["--check"], [mock.patch.object(Path, "is_symlink", deny_tree)]), (1, "NOT_READY\n", ""))
         code, _, stderr_text = self._run_main([], [mock.patch.object(Path, "is_symlink", deny_tree)])
         self.assertEqual((code, "Traceback" in stderr_text, f"[失败] 无法访问虚拟环境父目录: {self.user_cache_dir}" in stderr_text), (1, False, True), stderr_text)
-        for label, extra in (("venv_stat", mock.patch.object(Path, "is_symlink", _raise_on_match(Path.is_symlink, lambda p: p == self.venv_dir, _EACCES))), ("rmtree", mock.patch.object(setup_env.shutil, "rmtree", side_effect=_EACCES(self.venv_dir)))):
+        for label, extra in (("venv_stat", mock.patch.object(Path, "is_symlink", _raise_on_match(Path.is_symlink, lambda p: p == self.venv_dir, _EACCES))), ("stage_replace", mock.patch.object(setup_env.os, "replace", side_effect=_EACCES(self.venv_dir)))):
             with self.subTest(force_case=label):
                 code, _, stderr_text = self._run_main(["--force"], [mock.patch.object(setup_env, "acquire_dir_lock", return_value=(-1, False)), extra])
                 self.assertEqual((code, "[失败] 无法清理旧虚拟环境:" in stderr_text), (1, True), stderr_text)
