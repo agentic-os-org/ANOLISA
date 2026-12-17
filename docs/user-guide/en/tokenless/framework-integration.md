@@ -98,8 +98,9 @@ Native shell envelopes expose their dominant `stdout` or `stderr` text from 200 
 onward, so short logs reach the same domain compressors as plain text. Qoder's native Bash
 selects only string `stdout`, including short or empty values. If `stdout` is missing or is
 not a string, the original result is not replaced. `stderr` and other fields stay unchanged.
-Claude Code's Bash selects string `stdout` at any length when `stderr` is empty, because the
-host has already merged both streams for a successful command. Qoder's native Bash stdout and
+Claude Code's Bash selects a non-empty string `stdout` at any length when `stderr` is empty: the
+envelope then carries that single stream, whether the command succeeded or failed. When both are
+empty, the envelope keeps its usual route. Qoder's native Bash stdout and
 Claude Code keep object replacements. QwenWork forwards `exit_code` on shell results, composes
 any local `[stderr]`, `[stdout]`, and `[exit code: N]` into a single text string only when net
 benefit holds and no unrecognized metadata, interruption, or image is present, passes through

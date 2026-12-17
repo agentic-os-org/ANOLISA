@@ -367,14 +367,15 @@ Protocol v2 调用 Core，由 Core
 即使确认输出未变，回退也仅接受无损候选。缺少稳定 Tool Call ID 时保持原命令不变；宿主未发送
 PostTool 事件时遗留的状态会在后续 PreTool 调用中按 24 小时 TTL 和 1024 个文件上限清理。
 
-Adapter 按宿主信封选择交给 Core 的文本：结构化 Shell 包装中的 `stdout` 或 `stderr` 字符串达到长度
-下限（通常 200 字符，Cosh-NG 旧结构化信封为 2000）后才进入文本路由；Claude Code Bash 在 `stderr` 为
-空字符串时选择 `stdout`，不限长度；Cosh-NG 的 Shell 文本带宿主框架（捕获不完整时的状态行、`[stderr]` 段、
-退出状态行、输出截断提示）时按框架拆分，不限长度，只把主流交给 Core，并在替换值中原样恢复框架。
-`[stderr]` 段从最后一个 `\n[stderr]\n` 标记开始：stdout 自己打印该标记时，主流在最后一个标记处结束，
-其余原文保留在 stderr 位置。拆出的流是命令自己的输出，即使能解析为带 `stdout`、`stderr`、`exit_code`
-键的 JSON，也按文本处理，不当宿主信封读取；宿主打印的退出状态行作为 `exit_code` 透传，宿主没有
-打印时不上报。
+Adapter 按宿主信封选择交给 Core 的文本。结构化 Shell 包装中的 `stdout` 或 `stderr` 字符串达到长度
+下限（通常 200 字符，Cosh-NG 旧结构化信封为 2000）后才进入文本路由。以下文本槽不受该下限约束，短输出
+同样交给 Core：Claude Code Bash 在 `stderr` 为空字符串且 `stdout` 非空时选择 `stdout`，两者都为空时仍按
+信封路由；Qoder 原生 Bash 只选择字符串 `stdout`，包括空值（见路径 4）；Cosh-NG 的 Shell 文本带宿主框架
+（捕获不完整时的状态行、`[stderr]` 段、退出状态行、输出截断提示）时按框架拆分，只把主流交给 Core，并在
+替换值中原样恢复框架。`[stderr]` 段从最后一个 `\n[stderr]\n` 标记开始：stdout 自己打印该标记时，主流在
+最后一个标记处结束，其余原文保留在 stderr 位置。拆出的流是命令自己的输出，即使能解析为带 `stdout`、
+`stderr`、`exit_code` 键的 JSON，也按文本处理，不当宿主信封读取；宿主打印的退出状态行作为 `exit_code`
+透传，宿主没有打印时不上报。
 
 **TOON 效果**：对结构化/表格数据可额外节省 30-60%，整体压缩效果 = 响应压缩节省 + TOON 语法消除。例如：原始 JSON 4480 字节，经响应压缩至 625 字节（~86%），再经 TOON 编码进一步缩减。实测表格数据（`[{"id":...}]`）可达到 44% 的 TOON 单独节省。自 toon-format 0.7.0（TOON spec v4.4）起，嵌套 Record 数组与按 ID 建键的对象映射也进入可节省范围，编码形式与版本兼容性见 §9.4。
 
@@ -427,7 +428,7 @@ stdout/stderr 合并进入 `tool_response.stdout`，`tool_response.stderr` 为�
 
 通过 `run-hook.sh` 调度器定位共享 hook 脚本，调用 `compress_response_hook.py`。Claude Code 复制插件到版本化缓存目录，因此 `run-hook.sh` 通过 FHS 路径查找共享 hook。
 
-与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；Bash 信封的 `stderr` 为空字符串时直接选择 `stdout` 文本槽，不限长度（成功命令的 stderr 已由宿主并入 stdout）；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
+与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；Bash 信封的 `stderr` 为空字符串且 `stdout` 非空时直接选择 `stdout` 文本槽，不限长度，此时信封只有这一个流，`stdout` 也为空时按原信封路由；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
 
 ### 路径 6：Codex 插件（`PostToolUse` hook）
 
