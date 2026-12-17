@@ -194,14 +194,19 @@ class PiiScanner:
                     category=candidate.category,
                     severity=candidate.severity,
                     confidence=candidate.confidence,
-                    evidence_redacted=redact_value(
-                        candidate.value,
-                        candidate.pii_type,
-                        category=candidate.category,
+                    evidence_redacted=(
+                        candidate.full_mask
+                        if candidate.full_mask is not None
+                        else redact_value(
+                            candidate.value,
+                            candidate.pii_type,
+                            category=candidate.category,
+                        )
                     ),
                     span=candidate.span,
                     metadata=metadata,
                     raw_evidence=candidate.value if raw_evidence else None,
+                    full_mask=candidate.full_mask,
                 )
             )
         return findings

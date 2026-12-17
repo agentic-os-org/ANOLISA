@@ -86,6 +86,7 @@ def redact_text(text: str, findings: list[PiiFinding]) -> str:
         selected = min(
             group,
             key=lambda item: (
+                item.full_mask is None,
                 item.category != PiiCategory.CUSTOM.value,
                 item.severity != PiiSeverity.DENY.value,
                 item.type,
@@ -94,7 +95,7 @@ def redact_text(text: str, findings: list[PiiFinding]) -> str:
         start = min(item.span[0] for item in group)
         end = max(item.span[1] for item in group)
         replacement = selected.evidence_redacted
-        if len({item.span for item in group}) > 1:
+        if len({item.span for item in group}) > 1 and selected.full_mask is None:
             replacement = f"[{selected.type.upper()}_REDACTED]"
         replacements.append((start, end, replacement))
 

@@ -558,3 +558,67 @@ def test_scan_pii_model_input_source(mode: str, tmp_path: Path) -> None:
     assert data["verdict"] == "deny"
     assert "redacted_text" not in data
     assert secret not in result.stdout
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_scan_pii_alibaba_cloud_credential_aliases(mode: str, tmp_path: Path) -> None:
+    key_id = "qwertyFixtureKeyIdValue"
+    secret = "aB3dE5gH7jK9mN1pQ3sT5vX7z"
+    api_key = "sk-abcdefghijklmnopqrstuvwxyzFixture"
+    text = (
+        f"export ALIBABA_CLOUD_ACCESS_KEY_ID={key_id}\n"
+        f'export ALIBABA_CLOUD_ACCESS_KEY_SECRET="{secret}"\n'
+        f'export DASHSCOPE_API_KEY="{api_key}"\n'
+        "OSS_ACCESS_KEY_SECRET=<your_access_key_secret>\n"
+    )
+    data_dir = tmp_path / mode / "aliyun-aliases"
+    result = _run_cli(
+        mode,
+        "scan-pii",
+        "--stdin",
+        "--source",
+        "tool_output",
+        "--format",
+        "json",
+        "--redact-output",
+        data_dir=data_dir,
+        input_text=text,
+    )
+    data = _load_json(result)
+
+    assert data["verdict"] == "deny"
+    assert data["summary"]["total"] == 3
+    assert [
+        (f["type"], f["severity"], f["evidence_redacted"]) for f in data["findings"]
+    ] == [
+        ("aliyun_access_key_id", "warn", "qwer...[REDACTED]...alue"),
+        ("aliyun_access_key_secret", "deny", "[REDACTED_SECRET]"),
+        ("api_key", "deny", "[REDACTED_API_KEY]"),
+    ]
+    assert [f["metadata"]["credential_kind"] for f in data["findings"]] == [
+        "access_key_id",
+        "access_key_secret",
+        "model_studio_api_key",
+    ]
+    assert all(f["metadata"]["provider"] == "alibaba_cloud" for f in data["findings"])
+    assert data["redacted_text"] == (
+        "export ALIBABA_CLOUD_ACCESS_KEY_ID=qwer...[REDACTED]...alue\n"
+        'export ALIBABA_CLOUD_ACCESS_KEY_SECRET="[REDACTED_SECRET]"\n'
+        'export DASHSCOPE_API_KEY="[REDACTED_API_KEY]"\n'
+        "OSS_ACCESS_KEY_SECRET=<your_access_key_secret>\n"
+    )
+    for raw in (key_id, secret, api_key):
+        assert raw not in result.stdout
+
+    events = _read_events(mode, data_dir)
+    assert len(events) == 1
+    audited = events[0]["details"]["result"]["findings"]
+    assert [f["metadata"]["credential_kind"] for f in audited] == [
+        "access_key_id",
+        "access_key_secret",
+        "model_studio_api_key",
+    ]
+    assert all(f["metadata"]["provider"] == "alibaba_cloud" for f in audited)
+    events_json = json.dumps(events)
+    for raw in (key_id, secret, api_key):
+        assert raw not in events_json
