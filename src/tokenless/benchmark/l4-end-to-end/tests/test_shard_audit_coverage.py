@@ -158,3 +158,31 @@ def test_gold_files_decodes_c_style_escapes() -> None:
         'diff --git "a/back\\\\slash.py" "b/back\\\\slash.py"\n'
     )
     assert audit.gold_files(patch) == {"café.py", 'quote".py', "back\\slash.py"}
+
+
+def test_gold_files_ignores_malformed_and_empty_paths() -> None:
+    spec = importlib.util.spec_from_file_location("audit_bad_paths", SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+
+    patch = (
+        'diff --git "a/\\xzz.py" "b/\\xzz.py"\n'
+        'diff --git "a/unterminated.py\n'
+        'diff --git "a/x.py" "b/y.py" junk\n'
+        "diff --git a/ b/\n"
+        'diff --git "" ""\n'
+        "diff --git a/src b/1.py b/other-src b/1.py\n"
+    )
+    assert audit.gold_files(patch) == set()
+
+
+def test_gold_files_decodes_mixed_quoted_rename_endpoints() -> None:
+    spec = importlib.util.spec_from_file_location("audit_mixed_paths", SCRIPT)
+    audit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(audit)
+
+    patch = (
+        'diff --git "a/caf\\303\\251.py" b/moved_cafe.py\n'
+        'diff --git a/plain.py "b/renam\\303\\251d.py"\n'
+    )
+    assert audit.gold_files(patch) == {"café.py", "plain.py"}

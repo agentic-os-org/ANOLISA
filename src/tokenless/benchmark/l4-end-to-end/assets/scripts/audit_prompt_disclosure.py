@@ -71,8 +71,11 @@ def _decode_git_path(path):
     """Decode Git's C-style path quoting, including octal UTF-8 bytes."""
     if not (path.startswith('"') and path.endswith('"')):
         return path
-    raw = path[1:-1].encode("utf-8")
-    decoded, _ = codecs.escape_decode(raw)
+    try:
+        decoded, _ = codecs.escape_decode(path[1:-1].encode("utf-8"))
+    except ValueError:
+        return None
+    # Invalid UTF-8 stays unmatched rather than being lossy like prompt reads.
     return decoded.decode("utf-8", errors="surrogateescape")
 
 
@@ -108,14 +111,25 @@ def _git_diff_paths(header):
         # filename can itself contain the apparent " b/" separator.
         match = re.fullmatch(r"a/(.+) b/\1", remainder)
         if match:
-            return match.group(1), match.group(1)
-        match = re.fullmatch(r"a/(.*?) b/(.*)", remainder)
-        if not match:
-            return None
-        first, second = f"a/{match.group(1)}", f"b/{match.group(2)}"
+            first = second = f"a/{match.group(1)}"
+        else:
+            # More than one separator makes the source/destination split
+            # ambiguous; ignore it rather than publishing a truncated prefix.
+            if remainder.count(" b/") > 1:
+                return None
+            match = re.fullmatch(r"a/(.*?) b/(.*)", remainder)
+            if not match:
+                return None
+            first, second = f"a/{match.group(1)}", f"b/{match.group(2)}"
 
-    first = _decode_git_path(first).removeprefix("a/")
-    second = _decode_git_path(second).removeprefix("b/")
+    first = _decode_git_path(first)
+    second = _decode_git_path(second)
+    if first is None or second is None:
+        return None
+    first = first.removeprefix("a/")
+    second = second.removeprefix("b/")
+    if not first or not second:
+        return None
     return first, second
 
 
@@ -126,7 +140,7 @@ def gold_files(patch):
         if not line.startswith("diff --git "):
             continue
         paths = _git_diff_paths(line.rstrip("\r"))
-        if paths:
+        if paths and paths[0]:
             # Preserve the original source-path convention for renames.
             files.add(paths[0])
     return files
