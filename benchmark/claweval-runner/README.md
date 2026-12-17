@@ -176,6 +176,12 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+The runner reports `BATCH COMPLETE` after publishing the final checkpoint,
+results, session map and summary. Each JSON file is replaced atomically in
+UTF-8. This applies to individual files. A failed save can leave them at
+different stages of the run. If final publication fails, check the error
+and resume from the same trace directory after fixing the write problem.
+
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.

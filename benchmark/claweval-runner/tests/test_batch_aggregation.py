@@ -32,6 +32,7 @@ import importlib.util
 import json
 import math
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -58,10 +59,27 @@ def _aggregate_completed_trials(entries: list[dict[str, Any]], *, report_context
         node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "pass_at_k"
     )
     context = {"math": math, "batch_results": entries}
+    helpers = [estimator]
     if report_context is not None:
+        from ce_runner.batch_resume import atomic_write_json, write_batch_checkpoint
+
+        # Final reports now use the same checkpoint writer as completed chunks.
+        helpers.append(
+            next(
+                node
+                for node in run.body
+                if isinstance(node, ast.FunctionDef) and node.name == "_save_checkpoint"
+            )
+        )
+        context.update(
+            results_lock=threading.Lock(),
+            write_batch_checkpoint=write_batch_checkpoint,
+            atomic_write_json=atomic_write_json,
+            detach_log_file=lambda: None,
+        )
         context.update(report_context)
-        end = next(i for i, node in enumerate(run.body) if assigns(node, "session_map_entries")) - 1
-    module = ast.Module(body=[estimator, *run.body[begin : end + 1]], type_ignores=[])
+        end = len(run.body) - 1
+    module = ast.Module(body=[*helpers, *run.body[begin : end + 1]], type_ignores=[])
     exec(compile(module, str(source), "exec"), context)
     return context
 

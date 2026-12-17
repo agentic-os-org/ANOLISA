@@ -37,8 +37,12 @@ from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
                        load_task_yaml, log, make_trace_dir,
                        require_valid_config)
 from .agent import last_agent_error, run_agent, run_agent_with_user_agent
-from .batch_resume import (load_resume_state, validate_resume_args,
-                           write_batch_checkpoint)
+from .batch_resume import (
+    atomic_write_json,
+    load_resume_state,
+    validate_resume_args,
+    write_batch_checkpoint,
+)
 from .infra import (check_gateway, cleanup_mock_services,
                     ensure_user_session_persistent, kill_mcp_bridges,
                     reap_orphan_agent_processes, restart_gateway,
@@ -343,7 +347,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     wall_start = time.time()
     results_lock = __import__("threading").Lock()
 
-    def _save_checkpoint():
+    def _save_checkpoint(*, final_results=None):
         with results_lock:
             snapshot = list(batch_results)
         return write_batch_checkpoint(
@@ -355,6 +359,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             n_chunks=n_chunks,
             web_real_warned_tasks=_web_real_warned_tasks,
             pass_at_k_fn=pass_at_k,
+            final_results=final_results,
         )
 
     # Grade pool is sized independently of exec pool: each grader subprocess
@@ -829,13 +834,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
 
     grade_pool.shutdown(wait=True)
 
-    # Persist final checkpoint covering all retained + newly executed trials
-    try:
-        _save_checkpoint()
-    except Exception as e:
-        log(f"[WARN] Failed to save final batch checkpoint: {e}")
-
-    # ── Aggregate results per task ───────────────────────────────────────
+    # Aggregate results per task.
     task_results = {}
     for entry in batch_results:
         tid = entry["task_id"]
@@ -893,6 +892,49 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         else None
     )
 
+    # Publish the final scores and session map through the checkpoint writer.
+    # Reopening those files in place can truncate valid results on failure.
+    final_results = [
+        {
+            "task_id": tr["task_id"],
+            "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
+            "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
+            "trials": tr["trials"],
+            "error": tr["error"],
+            "avg_score": tr["avg_score"],
+            "pass_at_1": tr["pass_at_1"],
+            "pass_hat_k": tr["pass_hat_k"],
+            "avg_passed": tr["avg_passed"],
+            "task_note": (
+                ["SERP_DEV_KEY not set — web_search returns empty results"]
+                if tr["task_id"] in _web_real_warned_tasks
+                else []
+            ),
+        }
+        for tr in task_results.values()
+    ]
+    summary_file = os.path.join(trace_dir, "batch_summary.json")
+    try:
+        _save_checkpoint(final_results=final_results)
+        atomic_write_json(
+            summary_file,
+            {
+                "tasks": len(task_results),
+                "trials_per_task": trials,
+                "chunk_size": chunk_size,
+                "n_chunks": n_chunks,
+                f"pass_hat_{trials}": n_pass_hat_1,
+                f"pass_at_{trials}": tasks_with_pass,
+                "mean_pass_at_1": mean_pass_at_1,
+                "errored": n_errored,
+                "avg_score": round(avg_score_final, 4),
+                "total_wall_time_s": round(total_wall_time, 2),
+            },
+        )
+    except Exception:
+        detach_log_file()
+        raise
+
     # ── Print summary ────────────────────────────────────────────────────
     log("=" * 60)
     log(f"BATCH COMPLETE -- {len(task_results)} tasks, {parallel} workers, {n_chunks} chunks")
@@ -938,76 +980,6 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     log("\u2500" * 60)
     log(f"Trace dir: {trace_dir}")
 
-    # ── Write batch_results.json ─────────────────────────────────────────
-    results_file = os.path.join(trace_dir, "batch_results.json")
-    with open(results_file, "w") as f:
-        json.dump([
-            {
-                "task_id": tr["task_id"],
-                "task_name": task_meta.get(tr["task_id"], {}).get("task_name", ""),
-                "difficulty": task_meta.get(tr["task_id"], {}).get("difficulty", ""),
-                "trials": tr["trials"],
-                "error": tr["error"],
-                "avg_score": tr["avg_score"],
-                "pass_at_1": tr["pass_at_1"],
-                "pass_hat_k": tr["pass_hat_k"],
-                "avg_passed": tr["avg_passed"],
-                "task_note": (
-                    ["SERP_DEV_KEY not set — web_search returns empty results"]
-                    if tr["task_id"] in _web_real_warned_tasks else []
-                ),
-            }
-            for tr in task_results.values()
-        ], f, indent=2, ensure_ascii=False)
-
-    # ── Write batch_summary.json ─────────────────────────────────────────
-    summary_file = os.path.join(trace_dir, "batch_summary.json")
-    with open(summary_file, "w") as f:
-        json.dump(
-            {
-                "tasks": len(task_results),
-                "trials_per_task": trials,
-                "chunk_size": chunk_size,
-                "n_chunks": n_chunks,
-                f"pass_hat_{trials}": n_pass_hat_1,
-                f"pass_at_{trials}": tasks_with_pass,
-                "mean_pass_at_1": mean_pass_at_1,
-                "errored": n_errored,
-                "avg_score": round(avg_score_final, 4),
-                "total_wall_time_s": round(total_wall_time, 2),
-            },
-            f,
-            indent=2,
-        )
-
-    log(f"Results: {results_file}")
-
-    # ── Write session_map.json (trace ↔ openclaw session mapping) ───────────
-    session_map_entries = []
-    for entry in batch_results:
-        tid = entry["task_id"]
-        t = entry["trial"]
-        trace_path = t.get("trace_file")
-        archive_path = t.get("session_archive_file")
-        if not trace_path and not archive_path:
-            continue
-        session_map_entries.append({
-            "task_id": tid,
-            "trial": t.get("trial"),
-            "session_id": t.get("session_id", ""),
-            "trace_file": (os.path.relpath(trace_path, trace_dir)
-                           if trace_path else ""),
-            "session_file": (os.path.relpath(archive_path, trace_dir)
-                             if archive_path else ""),
-            "original_session_path": t.get("session_origin_file") or "",
-        })
-    session_map_file = os.path.join(trace_dir, "session_map.json")
-    with open(session_map_file, "w") as f:
-        json.dump({
-            "trace_dir": trace_dir,
-            "sessions_dir": "sessions",
-            "entries": session_map_entries,
-        }, f, indent=2, ensure_ascii=False)
-    log(f"Session map: {session_map_file}")
-
+    log(f"Results: {os.path.join(trace_dir, 'batch_results.json')}")
+    log(f"Session map: {os.path.join(trace_dir, 'session_map.json')}")
     detach_log_file()

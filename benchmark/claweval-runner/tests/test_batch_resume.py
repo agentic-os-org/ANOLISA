@@ -622,6 +622,68 @@ def test_run_batch_already_complete_resume_skips_gateway_and_containers(
     assert summary["avg_score"] == 0.95
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "batch_checkpoint.json",
+        "batch_results.json",
+        "session_map.json",
+        "batch_summary.json",
+    ],
+)
+def test_final_write_failure_preserves_published_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: str
+) -> None:
+    """A failed resume must not truncate the last readable file or claim success."""
+    tasks = tmp_path / "tasks"
+    trace = tmp_path / "run"
+    _make_task_dir(tasks, "T001", "T001")
+    entry = _trial_entry("T001", 1, trace_file=str(trace / "trace.jsonl"))
+    batch_resume.write_batch_checkpoint(
+        trace,
+        [entry],
+        task_meta={"T001": {}},
+        trials_per_task=1,
+        chunk_size=1,
+        n_chunks=1,
+    )
+    summary = trace / "batch_summary.json"
+    summary.write_text('{"tasks": 1}', encoding="utf-8")
+    previous = (trace / target).read_bytes()
+    _patch_batch_env(
+        monkeypatch,
+        executed_calls=[],
+        setup_chunks=[],
+        gateway_calls=[],
+        score_by_call={},
+    )
+    messages: list[str] = []
+    monkeypatch.setattr(batch_runner, "log", messages.append)
+    dump = json.dump
+
+    def short_write(payload: Any, stream: Any, **kwargs: Any) -> None:
+        name = Path(stream.name).name
+        if name == target or name.startswith(f".{target}."):
+            stream.write('{"incomplete":')
+            raise OSError("disk full")
+        dump(payload, stream, **kwargs)
+
+    monkeypatch.setattr(json, "dump", short_write)
+    with pytest.raises(OSError, match="disk full"):
+        batch_runner.run_batch(
+            _make_batch_args(tasks, trials=1, resume_from=str(trace)),
+            get_judge_config=lambda _: {"model": "m", "base_url": "u"},
+            get_model_config=lambda _: {"model_id": "m", "base_url": "u"},
+            get_user_agent_config=lambda _: {},
+            discover_tasks=run_task.discover_tasks,
+        )
+
+    assert (trace / target).read_bytes() == previous
+    assert json.loads(summary.read_bytes()) == {"tasks": 1}
+    assert not any("BATCH COMPLETE" in line for line in messages)
+    assert not list(trace.glob(".*.tmp"))
+
+
 def test_run_batch_exits_before_gateway_when_retry_failed_without_resume_from(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
