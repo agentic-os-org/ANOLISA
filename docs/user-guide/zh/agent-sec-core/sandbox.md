@@ -220,7 +220,8 @@ bubblewrap 初始化期间，父进程被终止可能留下尚未启动目标的
 默认 Linux 后端和上述前置条件不变。镜像提供可信基础文件系统，仅挂载明确获准的宿主
 文件或目录；工作目录必须被授权覆盖。deny、noexec 和运行时保留路径会被拒绝，不做近似映射。
 Docker 仅接受 OS permission JSON；Cedar 原文和 Cedar source envelope 必须使用 Linux 后端，
-在调用 Docker 前即被拒绝。
+在调用 Docker 前即被拒绝。Docker 专用选项（`--image`、`--docker-cli`、`--docker-host`、
+`--memory`、`--cpus`、`--pids-limit`）在 Linux 后端会被拒绝。
 
 目标程序必须使用容器内的绝对路径；后端显式覆盖镜像 ENTRYPOINT，参数仅使用请求值，
 空参数列表也不会继承镜像 CMD。启动前核验实际 executable、args、工作目录和安全选项，

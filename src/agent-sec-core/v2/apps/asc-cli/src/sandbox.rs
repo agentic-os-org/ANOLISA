@@ -58,12 +58,13 @@ pub struct SandboxRun {
     /// Operator-pinned container image, preferably by digest (docker backend).
     #[arg(long, required_if_eq("backend", "docker"))]
     pub image: Option<String>,
-    /// Trusted docker CLI absolute path (docker backend).
-    #[arg(long, default_value = "/usr/bin/docker")]
-    pub docker_cli: PathBuf,
-    /// Trusted local Docker Unix endpoint; personal contexts are not used.
-    #[arg(long, default_value = "unix:///var/run/docker.sock")]
-    pub docker_host: String,
+    /// Trusted docker CLI absolute path (docker backend; defaults to /usr/bin/docker).
+    #[arg(long)]
+    pub docker_cli: Option<PathBuf>,
+    /// Trusted local Docker Unix endpoint; personal contexts are not used
+    /// (docker backend; defaults to `unix:///var/run/docker.sock`).
+    #[arg(long)]
+    pub docker_host: Option<String>,
     /// Container memory limit in docker syntax, such as 512m (docker backend).
     #[arg(long)]
     pub memory: Option<String>,
@@ -113,6 +114,7 @@ impl SandboxCommand {
             .ok_or(SandboxError::MissingCommand)?;
         let result = match options.backend {
             BackendKind::Linux => {
+                reject_docker_options(options)?;
                 let permissions = read_permissions(&options.permissions)?;
                 let launch = asc_pep_runtime::prepare_launch(
                     program,
@@ -138,6 +140,27 @@ impl SandboxCommand {
         };
         exit_status(result)
     }
+}
+
+const DEFAULT_DOCKER_CLI: &str = "/usr/bin/docker";
+const DEFAULT_DOCKER_HOST: &str = "unix:///var/run/docker.sock";
+
+/// Rejects docker-only options before the linux backend can silently drop them.
+fn reject_docker_options(options: &SandboxRun) -> Result<(), SandboxError> {
+    let provided = [
+        ("--image", options.image.is_some()),
+        ("--docker-cli", options.docker_cli.is_some()),
+        ("--docker-host", options.docker_host.is_some()),
+        ("--memory", options.memory.is_some()),
+        ("--cpus", options.cpus.is_some()),
+        ("--pids-limit", options.pids_limit.is_some()),
+    ];
+    if let Some((option, _)) = provided.into_iter().find(|(_, present)| *present) {
+        return Err(SandboxError::Execution(format!(
+            "{option} requires the docker backend"
+        )));
+    }
+    Ok(())
 }
 
 fn shell_client(
@@ -174,8 +197,14 @@ fn docker_execute(
         env: target_environment()?,
     };
     let backend = DockerBackend::new(DockerConfig {
-        cli: options.docker_cli.clone(),
-        host: options.docker_host.clone(),
+        cli: options
+            .docker_cli
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DOCKER_CLI)),
+        host: options
+            .docker_host
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DOCKER_HOST.to_owned()),
         guard: None,
         image: options.image.clone().unwrap_or_default(),
         memory: options.memory.clone(),
