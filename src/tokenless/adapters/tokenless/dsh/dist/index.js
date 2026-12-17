@@ -598,12 +598,12 @@ export function apply(ctx, config = {}) {
       }
       if (streams) {
         // Keep the other stream and whatever the host rendered around the
-        // frame, such as its trailing exit-code line, and only shrink relative
-        // to the rendered text.
+        // frame, such as its trailing exit-code line, and only shrink the
+        // model-visible UTF-8 payload relative to the rendered text.
         const updated = (streams.stderrLeads
           ? renderDominantStderr(streams.head, response.output, streams.hostTail)
           : renderShellStreams(response.output, streams.stderr) + streams.hostTail)
-        if (updated.length >= rendered.length) return decision
+        if (Buffer.byteLength(updated, 'utf8') >= Buffer.byteLength(rendered, 'utf8')) return decision
         return {
           ...decision,
           content: [{ type: 'text', text: updated }],
