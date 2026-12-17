@@ -122,7 +122,8 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount 使用不同的 source 和 mountpoint 目录：
+普通挂载使用不同的源目录和挂载点。挂载会遮住挂载点下的内容，
+因此 SkillFS 会拒绝位于挂载点下的源目录。检查时会解析符号链接。
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground

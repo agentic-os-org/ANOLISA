@@ -80,6 +80,31 @@ fn empty_source() -> tempfile::TempDir {
 }
 
 #[test]
+fn positional_mount_rejects_a_source_hidden_by_the_mountpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mount = dir.path().join("outer");
+    let source = mount.join("inner");
+    std::fs::create_dir_all(&source).unwrap();
+    std::os::unix::fs::symlink(&source, dir.path().join("alias")).unwrap();
+    let runtime = dir.path().join("runtime");
+    for (path, mode) in [("outer/inner", "--foreground"), ("alias", "--managed")] {
+        let out = Command::new(bin_path())
+            .current_dir(dir.path())
+            .env("XDG_RUNTIME_DIR", &runtime)
+            .args(["mount", path, "outer", mode])
+            // Keep a regression from mounting over the fixture.
+            .args(["--audit-log", "outer/inner/audit.jsonl"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(stderr.contains("must not overlap"), "{stderr}");
+        assert!(!runtime.exists());
+        assert!(!is_mounted(&mount));
+    }
+}
+
+#[test]
 fn relative_skill_discover_root_fails_before_mount() {
     let source = empty_source();
     let mount = tempfile::tempdir().expect("mount tempdir");

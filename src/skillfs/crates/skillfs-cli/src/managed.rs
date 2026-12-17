@@ -802,6 +802,7 @@ pub fn run_client(
 
     let normalized = normalize_mountpoint(mountpoint);
     let source_norm = normalize_mountpoint(source);
+    super::validate_source_location(&source_norm, &normalized)?;
     let instance_id = instance_id_for(&normalized);
     let paths = ManagedPaths::new(&instance_id);
 
