@@ -45,6 +45,106 @@ fn search_path_sharing_is_lossless_without_stash_or_recovery() {
 }
 
 #[test]
+fn windows_drive_path_search_results_compress_losslessly() {
+    let backslash_rows = (10..15)
+        .map(|line| format!(r"C:\repo\long_directory_name\src\main.rs:{line}:    let x = {line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slash_rows = (20..25)
+        .map(|line| {
+            format!("D:/repo/long_directory_name/src/lib.rs:{line}:pub fn run_{line}() {{}}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = format!("{backslash_rows}\n{slash_rows}\n");
+    let mut req = request(&input);
+    req.tool_name = "SearchFiles".into();
+    req.content_origin = ContentOrigin::ApiResponse;
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::SearchPathSharing]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.output.len() < input.len());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn error_prefixed_search_matches_keep_path_sharing_route() {
+    let three_rows = (1..=3)
+        .map(|line| {
+            format!(
+                "src/configuration/production_services/long_directory_name/nested/errors.yaml:{line}:error: disabled\n"
+            )
+        })
+        .collect::<String>();
+    let thirty_rows = (1..=30)
+        .map(|line| {
+            format!(
+                "config/services/internationalization/production/messages.yaml:{line}:  error: Unable to start service 0\n"
+            )
+        })
+        .collect::<String>();
+
+    for input in [three_rows, thirty_rows] {
+        let mut req = request(&input);
+        req.tool_name = "SearchFiles".into();
+        req.content_origin = ContentOrigin::ApiResponse;
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::SearchPathSharing]
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.output.len() < input.len());
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn windows_go_diagnostics_keep_build_log_route_on_error() {
+    let mut input = String::new();
+    for line in 1..=50 {
+        input.push_str(&format!(
+            r"C:\repo\long_directory_name\pkg\main.go:{line}:2: undefined: value"
+        ));
+        input.push('\n');
+    }
+    for idx in 0..50 {
+        input.push_str(&format!("ok  \tgithub.com/acme/pkg{idx:02}\t0.010s\n"));
+    }
+    input.push_str("FAIL\tgithub.com/acme/pkg\t0.100s\n");
+
+    let mut req = request(&input);
+    req.command = Some("go test ./...".into());
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::BuildLogReduction]
+    );
+    assert!(run.response.output.len() < input.len());
+}
+
+#[test]
 fn grep_protection_is_independent_of_the_search_switch() {
     for (input, origin, content_type) in [
         (
