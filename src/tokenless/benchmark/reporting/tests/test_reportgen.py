@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from reportgen import ReportError, Row
-from reportgen.__main__ import generate, parser
+from reportgen.__main__ import generate, main, parser
 from reportgen.loaders import l1, l2, l3
 from reportgen.model import combine, digest
 from reportgen.privacy import check_output
@@ -406,6 +406,48 @@ def test_l3_no_entry_preserves_counts_without_polluting_statistics(tmp_path):
     applicable = next(row for row in l3(path) if row.side == "tokenless")
     assert applicable.applicable and applicable.rate == 0
     assert summary([applicable])["measured"] == 1
+
+
+@pytest.mark.parametrize("field", ["started_at", "ended_at"])
+@pytest.mark.parametrize("offset", ["+00:60", "-0060", "+00:00:60", "-00:60:00.5"])
+def test_l4_invalid_offset_does_not_publish_duration(tmp_path, capsys, field, offset):
+    root = tmp_path / "input"
+    meta = {
+        "instance_ids": ["case-one"],
+        "started_at": "2026-12-01T01:45:00Z",
+        "ended_at": "2026-12-01T02:00:00Z",
+    }
+    meta[field] = meta[field].removesuffix("Z") + offset
+    save(root / "out/repeat-1/arm-a/run/run_metadata.json", meta)
+    out = tmp_path / "reports"
+
+    assert main(["--l4", str(root), "--out", str(out)]) == 2
+    assert "L4 时间记录不可解析" in capsys.readouterr().err
+    assert not list(out.glob("*.md"))
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [
+        ("01:45:00+00:00", "02:00:00Z"),
+        ("07:15:00.125+05:30", "02:00:00.125Z"),
+        ("01:45:00-0330", "05:30:00+00:00"),
+        ("01:45:00+00:59:59", "02:00:00+00:59:59"),
+        ("01:45:00", "02:00:00"),
+    ],
+)
+def test_l4_duration_respects_valid_offsets(tmp_path, start, end):
+    root = tmp_path / "input"
+    save(
+        root / "out/repeat-1/arm-a/run/run_metadata.json",
+        {
+            "instance_ids": ["case-one"],
+            "started_at": f"2026-12-01T{start}",
+            "ended_at": f"2026-12-01T{end}",
+        },
+    )
+    args = parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "reports")])
+    assert "| 900.000 s |" in generate(args)["tokenless-report_zh.md"]
 
 
 def test_l4_metadata_identity_survives_relocation(tmp_path):
