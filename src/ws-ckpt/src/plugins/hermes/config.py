@@ -1,11 +1,22 @@
 """Configuration for the ws-ckpt Hermes plugin."""
 
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Any, List
 
 # Message truncation length, hardcoded at 80 characters.
 MSG_TRUNCATE_LEN = 80
+
+
+def emit_diagnostic(message: str) -> None:
+    """Print a hook diagnostic even when stdout cannot encode the text."""
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = message.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, flush=True)
 
 
 @dataclass
@@ -79,9 +90,8 @@ def load_config() -> HermesPluginConfig:
     # workspace: env > yaml > empty (no fallback — caller must handle absence)
     env_ws_raw = os.environ.get("WS_CKPT_WORKSPACE", "")
     if isinstance(env_ws_raw, str) and _has_control_chars(env_ws_raw):
-        print(
-            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters",
-            flush=True,
+        emit_diagnostic(
+            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters"
         )
         workspace = ""
     else:
@@ -89,9 +99,8 @@ def load_config() -> HermesPluginConfig:
         yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
         workspace = env_ws or yaml_ws
         if _has_control_chars(workspace):
-            print(
-                "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters",
-                flush=True,
+            emit_diagnostic(
+                "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters"
             )
             workspace = ""
 
@@ -119,7 +128,7 @@ def load_config() -> HermesPluginConfig:
             elif entry is not None:
                 skipped.append(entry)
         if skipped:
-            print(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}", flush=True)
+            emit_diagnostic(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}")
         cron_schedules = valid
 
     return HermesPluginConfig(

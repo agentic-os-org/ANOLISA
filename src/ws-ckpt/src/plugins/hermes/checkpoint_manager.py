@@ -16,7 +16,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .config import HermesPluginConfig, MSG_TRUNCATE_LEN, load_config
+from .config import (
+    HermesPluginConfig,
+    MSG_TRUNCATE_LEN,
+    emit_diagnostic,
+    load_config,
+)
 
 # Allows the daemon's 180 s bounded reclamation plus RPC overhead.
 DEFAULT_TIMEOUT_S = 240
@@ -164,6 +169,8 @@ class CheckpointManager:
                 [WS_CKPT_BIN, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=DEFAULT_TIMEOUT_S,
                 env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
             )
@@ -281,7 +288,7 @@ def get_manager() -> CheckpointManager:
             if _manager is None:
                 config = load_config()
                 _manager = CheckpointManager(config)
-                print("[ws-ckpt] Plugin initialized", flush=True)
+                emit_diagnostic("[ws-ckpt] Plugin initialized")
     return _manager
 
 
