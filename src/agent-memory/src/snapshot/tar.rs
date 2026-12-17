@@ -86,6 +86,7 @@ pub(crate) fn restore_lock(mount: &MountPoint) -> Result<Option<Flock<File>>> {
 /// repair path: the validator's "would restore accept this archive"
 /// claim is true by construction.
 pub(crate) struct EntryGate {
+    meta_dir_name: String,
     files: std::collections::HashSet<PathBuf>,
     dirs: std::collections::HashSet<PathBuf>,
     /// Every strict ancestor of an admitted member — the names extraction
@@ -97,8 +98,9 @@ pub(crate) struct EntryGate {
 }
 
 impl EntryGate {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(meta_dir_name: impl Into<String>) -> Self {
         Self {
+            meta_dir_name: meta_dir_name.into(),
             files: std::collections::HashSet::new(),
             dirs: std::collections::HashSet::new(),
             populated: std::collections::HashSet::new(),
@@ -148,6 +150,18 @@ impl EntryGate {
         // the containment checks, since every path starts with it.
         if normalised.as_os_str().is_empty() {
             return Ok(());
+        }
+        // 2b. Entries under the reserved mount metadata directory (`.anolisa`)
+        // can never be legitimately produced by `create_tarball` and would
+        // collide with the live metadata/lock/rollback directory in step 2b.
+        if let Some(std::path::Component::Normal(first)) = normalised.components().next() {
+            if first == std::ffi::OsStr::new(&self.meta_dir_name) {
+                return Err(MemoryError::InvalidArgument(format!(
+                    "entry targets reserved metadata directory '{}': {}",
+                    self.meta_dir_name,
+                    path.display()
+                )));
+            }
         }
         // 3. the name was already extracted. For a *directory* entry only a
         //    prior regular file at the same name is a refusal: `unpack_dir`
@@ -236,9 +250,9 @@ pub(crate) fn validate_snapshot_id(id: &str) -> Result<()> {
             id.len()
         )));
     }
-    if id.contains("..") {
+    if id == "." || id.contains("..") {
         return Err(MemoryError::InvalidArgument(format!(
-            "snapshot id '{id}' contains '..'"
+            "snapshot id '{id}' contains reserved dot component"
         )));
     }
     for ch in id.chars() {
@@ -451,7 +465,7 @@ pub fn restore_tarball(mount: &MountPoint, id: &str) -> Result<()> {
         // Regular files use overwrite=false. Directory entries are deferred
         // until children exist, then applied child-first with archived modes.
         let mut directories = Vec::new();
-        let mut gate = EntryGate::new();
+        let mut gate = EntryGate::new(mount.meta_dir_name());
         for entry in tar
             .entries()
             .map_err(|e| MemoryError::Other(format!("tar entries: {e}")))?
@@ -902,7 +916,33 @@ mod tests {
         assert!(validate_snapshot_id("a\0b").is_err());
         assert!(validate_snapshot_id("a\nb").is_err());
         assert!(validate_snapshot_id("/abs").is_err());
+        assert!(validate_snapshot_id(".").is_err());
         // 128-byte limit is enforced.
         assert!(validate_snapshot_id(&"a".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn entry_gate_rejects_reserved_meta_directory_entries() {
+        let mut gate = EntryGate::new(".anolisa");
+        assert!(
+            gate.admit(::tar::EntryType::Regular, Path::new("notes/a.md"))
+                .is_ok()
+        );
+        assert!(
+            gate.admit(::tar::EntryType::Directory, Path::new(".anolisa"))
+                .is_err()
+        );
+        assert!(
+            gate.admit(::tar::EntryType::Regular, Path::new(".anolisa/evil"))
+                .is_err()
+        );
+        assert!(
+            gate.admit(::tar::EntryType::Regular, Path::new("./.anolisa/evil"))
+                .is_err()
+        );
+        assert!(
+            gate.admit(::tar::EntryType::Regular, Path::new("/.anolisa/evil"))
+                .is_err()
+        );
     }
 }
