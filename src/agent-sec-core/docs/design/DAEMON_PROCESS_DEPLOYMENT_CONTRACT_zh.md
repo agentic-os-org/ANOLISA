@@ -249,6 +249,14 @@ WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL�
 可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
 替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
+**[TARGET V2] DPROC-025 审计写连接页缓存。** daemon 启动时读取
+`AGENT_SEC_AUDIT_CACHE_KIB`，接受 1 到 65535 的整数，单位 KiB。未设置时沿用 SQLite
+默认值，非法值额外产生诊断。配置有效时，每次打开安全事件写连接均按负 KiB 设置
+`cache_size`，包括关闭后重连与损坏恢复。只读连接、策略库、可观测库及双写约定保持不变。
+验证见 `asc-daemon` 的 `audit_cache_accepts_only_positive_bounded_kib`、
+`asc-sqlite-kernel` 的 `a_corrupt_database_is_rebuilt_on_open` 和
+`asc-event-sink` 的 `cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone`。
+
 Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
 否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
 `/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，

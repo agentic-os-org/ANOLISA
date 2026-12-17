@@ -643,6 +643,8 @@ Details: [Observability User Guide](../../docs/user-guide/en/agent-sec-core/inde
 ## Security Events
 
 Security events are written both as JSONL and into a SQLite store.
+The V2 daemon uses the SQLite default page cache budget for the security event writer.
+Operators can override it with [`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/en/agent-sec-core/index.md#security-events).
 
 If a JSONL file ends without a newline after an interrupted append, the writer
 preserves those bytes and separates the next record with a newline. It does not
