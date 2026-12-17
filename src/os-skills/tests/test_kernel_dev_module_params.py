@@ -247,6 +247,43 @@ class TestModuleParameterPassing(unittest.TestCase):
         self.assertNotIn("Module failed to load", proc.stdout)
         self.assertTrue(self.loaded.exists())
 
+    def test_preloaded_module_that_stays_loaded_aborts_before_insmod(self) -> None:
+        self.loaded.touch()
+        proc = self._run(
+            [],
+            module_name="hello-module",
+            kernel_name="hello_module",
+            keep_loaded=True,
+        )
+        self.assertEqual(proc.returncode, 1, self._report(proc))
+        self.assertIn("still loaded", proc.stderr)
+        self.assertNotIn("Module is not loaded", proc.stdout)
+        self.assertEqual(
+            self.commands.read_text().splitlines(),
+            ["rmmod:hello-module"],
+        )
+
+    def test_preloaded_module_rmmod_error_aborts_before_insmod(self) -> None:
+        self.loaded.touch()
+        (self.tmp / "bin" / "rmmod").write_text(
+            "#!/bin/bash\n"
+            f'printf \'rmmod:%s\\n\' "$1" >> "{self.commands}"\n'
+            'echo "rmmod: ERROR: Module is in use" >&2\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        (self.tmp / "bin" / "rmmod").chmod(0o755)
+
+        proc = self._run([], module_name="hello-module", kernel_name="hello_module")
+        self.assertEqual(proc.returncode, 1, self._report(proc))
+        self.assertIn("Module is in use", proc.stderr)
+        self.assertIn("Failed to unload existing module", proc.stderr)
+        self.assertNotIn("Module is not loaded", proc.stdout)
+        self.assertEqual(
+            self.commands.read_text().splitlines(),
+            ["rmmod:hello-module"],
+        )
+
 
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

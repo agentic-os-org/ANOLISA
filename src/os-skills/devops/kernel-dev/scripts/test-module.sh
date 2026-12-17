@@ -78,8 +78,15 @@ echo -e "${BLUE}Step 2: Check Existing Module${NC}"
 # with this one (hello_module2 vs hello_module) must not be confused with it.
 if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
     echo -e "${YELLOW}⚠${NC} Module is already loaded, unloading..."
-    rmmod "$MODULE_NAME" 2>/dev/null || true
+    if ! rmmod "$MODULE_NAME"; then
+        echo -e "${RED}✗${NC} Failed to unload existing module: $MODULE_NAME" >&2
+        exit 1
+    fi
     sleep 1
+    if lsmod | grep -q "^${KERNEL_MODULE_NAME} "; then
+        echo -e "${RED}✗${NC} Module is still loaded after unload attempt: $MODULE_NAME" >&2
+        exit 1
+    fi
 fi
 echo -e "${GREEN}✓${NC} Module is not loaded"
 echo ""
