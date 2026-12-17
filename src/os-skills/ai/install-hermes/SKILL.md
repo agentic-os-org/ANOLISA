@@ -57,6 +57,8 @@ hermes doctor      # 验证
 | `--skip-tokenless` | 跳过 tokenless 插件自动安装 |
 | `--no-venv` | 不创建虚拟环境直接安装；安装后依次在 `PATH`、所选 Python 同级/`sysconfig` scripts 目录及 `~/.local/bin`（Termux 为 `$PREFIX/bin`）中定位 `hermes` 并补齐软链与 `PATH` |
 
+更新已有仓库时，安装脚本会尝试恢复暂存区和工作区各自的修改。如果恢复失败，脚本会停止并保留自动创建的 Git stash。请先用 `git status` 检查冲突，再按提示处理。若选择稍后恢复，请使用脚本输出的 `git stash apply --index` 命令和对应的提交哈希。
+
 ### 首次配置
 
 ```bash

@@ -1022,7 +1022,8 @@ clone_repo() {
 
                 if [ "$restore_now" = "yes" ]; then
                     log_info "Restoring local changes..."
-                    if git stash apply "$autostash_ref"; then
+                    # The index can contain edits absent from the working tree.
+                    if git stash apply --index "$autostash_ref"; then
                         local autostash_selector
                         autostash_selector="$(git stash list --format='%gd %H' |
                             awk -v oid="$autostash_ref" '$2 == oid { print $1; exit }')"
@@ -1032,16 +1033,16 @@ clone_repo() {
                             log_warn "The restored autostash is no longer listed; other stashes were left unchanged."
                         fi
                         log_warn "Local changes were restored on top of the updated codebase."
-                        log_warn "Review git diff / git status if Hermes behaves unexpectedly."
+                        log_warn "Review git status, git diff and git diff --cached if Hermes behaves unexpectedly."
                     else
                         log_error "Update succeeded, but restoring local changes failed. Your changes are still preserved in git stash."
-                        log_info "Resolve manually with: git stash apply $autostash_ref"
+                        log_info "Check git status and resolve conflicts before retrying git stash apply --index $autostash_ref"
                         exit 1
                     fi
                 else
                     log_info "Skipped restoring local changes."
                     log_info "Your changes are still preserved in git stash."
-                    log_info "Restore manually with: git stash apply $autostash_ref"
+                    log_info "Restore manually with git stash apply --index $autostash_ref"
                 fi
             fi
         else
