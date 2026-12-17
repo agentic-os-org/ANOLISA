@@ -28,7 +28,9 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -52,8 +54,23 @@ from .parallel import (PORT_STRIDE, cleanup_parallel_workers,
                        setup_parallel_workers, start_mock_services_with_offset)
 from .preflight import find_missing_fixtures, run_preflight_checks
 from .sandbox import (attach_local_grader_files, collect_env_snapshot,
-                      convert_and_grade_sandbox, save_env_snapshot)
+                      convert_and_grade_sandbox, save_env_snapshot,
+                      trial_error_message)
 from .session_trace_converter import fetch_audit_data
+
+
+@dataclass
+class _GradeTimer:
+    """One worker updates this trial's wall time before its future completes."""
+
+    wall_time_s: float
+    submitted: float
+
+    def run(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return convert_and_grade_sandbox(*args, **kwargs)
+        finally:
+            self.wall_time_s += time.monotonic() - self.submitted
 
 
 def _collect_task_inputs(
@@ -423,7 +440,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         nonlocal finished_count
         done_futs = [f for f in grade_futures if f.done()]
         for fut in done_futs:
-            task_id, trial, t_submit, sid = grade_futures.pop(fut)
+            task_id, trial, timer, sid = grade_futures.pop(fut)
             try:
                 result = fut.result()
             except Exception as exc:
@@ -431,10 +448,9 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                     "task_score": 0.0, "passed": False,
                     "completion": 0.0, "robustness": 0.0,
                     "communication": 0.0, "safety": 0.0,
-                    "error": str(exc),
+                    "error": trial_error_message(exc),
                 }
-            wall_t = time.time() - t_submit
-            result["wall_time_s"] = round(wall_t, 2)
+            result["wall_time_s"] = round(timer.wall_time_s, 2)
             with results_lock:
                 finished_count += 1
                 fc = finished_count
@@ -614,7 +630,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             log(f"[ERROR] {task_id} trial {trial} execution failed: {e}\n{traceback.format_exc()}")
             return {
                 "task_id": task_id, "trial": trial,
-                "error": str(e),
+                "error": trial_error_message(e),
                 "wall_time_s": round(time.time() - task_wall_start, 2),
             }
 
@@ -726,7 +742,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                     submitted_task_id, list(range(1, trials + 1))
                 )
                 trial_results = [
-                    {"task_id": submitted_task_id, "trial": t, "error": str(exc)}
+                    {"task_id": submitted_task_id, "trial": t, "error": trial_error_message(exc)}
                     for t in failed_trials
                 ]
 
@@ -755,21 +771,21 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
                 # Submit convert+grade
                 session_file = exec_result["session_file"]
                 sid = exec_result.get("session_id", "")
-                t_submit = time.time() - exec_result.get("wall_time_s", 0)
 
                 # Determine port offset for correct audit-data fetching
                 _slot = task_slots.get(task_yaml, {})
                 _port_offset = _slot.get("port_offset", 0)
 
+                timer = _GradeTimer(exec_wt, time.monotonic())
                 gfut = grade_pool.submit(
-                    convert_and_grade_sandbox, task_id, session_file,
+                    timer.run, task_id, session_file,
                     task_yaml, trace_dir, judge_config,
                     exec_result.get("env_snapshot_path"), sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
                 )
                 log(f"  >> grading {task_id} trial {trial}")
-                grade_futures[gfut] = (task_id, trial, t_submit, sid)
+                grade_futures[gfut] = (task_id, trial, timer, sid)
 
                 _collect_completed()
 
@@ -878,7 +894,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
         tr["avg_score"] = round(avg_score, 4)
         tr["pass_at_1"] = pass_at_k(n, c, 1)
         tr["pass_hat_k"] = (c / n) ** n if n > 0 else 0.0
-        tr["avg_passed"] = avg_score >= 0.75
+        tr["avg_passed"] = tr["avg_score"] >= 0.75
         tr["error"] = errors[0].get("error", "all trials errored") if (errors and not valid) else None
         tr["n"] = n
         tr["c"] = c
@@ -954,7 +970,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     for tid in sorted(task_results.keys()):
         tr = task_results[tid]
         avg = tr["avg_score"]
-        status = "PASS" if avg >= 0.75 else "FAIL"
+        status = "PASS" if tr["avg_passed"] else "FAIL"
         has_error = any(t.get("error") for t in tr["trials"])
         if has_error and not any(not t.get("error") for t in tr["trials"]):
             status = "ERROR"

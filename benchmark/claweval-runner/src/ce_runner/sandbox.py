@@ -99,6 +99,12 @@ def _decode_json_object(resp: httpx.Response, endpoint: str) -> tuple[dict | Non
     return payload, None
 
 
+def trial_error_message(exc: Exception) -> str:
+    # Dispatch and aggregation use a nonempty error to identify failed trials.
+    message = str(exc)
+    return message if message.strip() else type(exc).__name__
+
+
 def _normalize_read_response(data: dict) -> dict:
     """Convert media-format /read responses to the standard encoding/content format.
 
@@ -510,5 +516,5 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
         result.update(scores)
         result["trace_file"] = trace_file
     except Exception as e:
-        result["error"] = str(e)
+        result["error"] = trial_error_message(e)
     return result
