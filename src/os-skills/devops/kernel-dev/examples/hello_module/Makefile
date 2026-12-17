@@ -12,8 +12,8 @@ endif
 all: check-deps modules
 
 check-deps:
-	@if [ ! -d "$(KERNEL_DIR)" ]; then \
-		echo "Error: Kernel build directory not found: $(KERNEL_DIR)"; \
+	@if [ ! -d "$(KERNEL_DIR)" ] || [ ! -f "$(KERNEL_DIR)/Makefile" ]; then \
+		echo "Error: Kernel build directory not found or incomplete: $(KERNEL_DIR)"; \
 		echo "Please run: sudo yum install kernel-devel-$(shell uname -r)"; \
 		exit 1; \
 	fi
