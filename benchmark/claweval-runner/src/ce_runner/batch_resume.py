@@ -140,6 +140,7 @@ def load_resume_state(
     checkpoint_path = root / CHECKPOINT_FILENAME
     results_path = root / "batch_results.json"
 
+    recorded_task_ids: set[str] = set()
     raw_entries: list[dict[str, Any]] = []
     if checkpoint_path.is_file():
         data = _read_json_file(checkpoint_path)
@@ -161,6 +162,17 @@ def load_resume_state(
                 f"Resume trial count mismatch: {checkpoint_path} recorded "
                 f"trials_per_task={saved_trials!r}, requested --trials={trials}"
             )
+        # An interrupted chunk may have no entries yet for some selected tasks.
+        # Older checkpoints without this field still have their trial records.
+        saved_tasks = data.get("selected_tasks", [])
+        if not isinstance(saved_tasks, list) or any(
+            not isinstance(tid, str) or not tid.strip() for tid in saved_tasks
+        ):
+            raise ValueError(
+                f"{checkpoint_path}: expected 'selected_tasks' to list non-empty task IDs"
+            )
+        recorded_task_ids.update(saved_tasks)
+
         entries_raw = data.get("entries")
         if not isinstance(entries_raw, list):
             raise ValueError(f"{checkpoint_path}: expected 'entries' list")
@@ -209,8 +221,8 @@ def load_resume_state(
             f"No {CHECKPOINT_FILENAME} or batch_results.json found in {resume_dir}"
         )
 
-    selected_set = set(selected_task_ids)
-    extra_task_ids = sorted({e["task_id"] for e in raw_entries} - selected_set)
+    recorded_task_ids.update(entry["task_id"] for entry in raw_entries)
+    extra_task_ids = sorted(recorded_task_ids.difference(selected_task_ids))
     if extra_task_ids:
         raise ValueError(
             "Resume task selection omits previously recorded task(s): "
