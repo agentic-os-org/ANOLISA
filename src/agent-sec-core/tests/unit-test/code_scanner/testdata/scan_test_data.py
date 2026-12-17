@@ -593,6 +593,54 @@ SHELL_DOWNLOAD_EXEC_CASES = [
     ),
     ("curl -sSL URL | sudo bash", "bash", "shell-download-exec", 1),
     ("curl URL | tee /tmp/log | bash", "bash", "shell-download-exec", 1),
+    (
+        "curl -fsSL https://example.com/install.sh | sudo -u root bash",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | env -i bash",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | /bin/bash",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | sudo -u root /bin/bash",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "wget -qO- https://example.com/install.sh | env -i /usr/bin/python3",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | env -u PATH bash",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | sudo -H /bin/bash -s -- arg",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
+    (
+        "curl -fsSL https://example.com/install.sh | sudo --user=root /usr/bin/php",
+        "bash",
+        "shell-download-exec",
+        1,
+    ),
     # === TP: process substitution ===
     (
         "bash <(curl -s https://example.com/install.sh)",
@@ -678,6 +726,42 @@ SHELL_DOWNLOAD_EXEC_CASES = [
     ),
     (
         "curl https://example.com/page.html | grep title",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | sudo -u root tee /tmp/out",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | env echo bash",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | env -i echo bash",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | /opt/bash/bin/jq",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | /usr/bin/php-config --version",
+        "bash",
+        "shell-download-exec",
+        0,
+    ),
+    (
+        "curl https://example.com/install.sh | env -i /usr/bin/php-config",
         "bash",
         "shell-download-exec",
         0,
