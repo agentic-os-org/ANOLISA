@@ -1083,6 +1083,10 @@ Cedar 源码，混合 header 整份报错。有效集摘要覆盖成员、revisi
 Scope/Binding 的选择、固定版本、部署和清理均不改变。
 PEP 须在 expires_at 前接收决定；接收后的 ask 等待、安装和运行不再因该期限失败，
 策略更新不撤回已接收的决定。MODIFY 在事实齐备时由 PDP 同次完成最终授权；缺事实才 DEFER。
+AW 两步 Shell 审批需要配套的 sec-core Provider、CLI 和 daemon。daemon 按 peer UID 和 execution_id
+唯一定位原决定，恢复时核对原始输入摘要。待审批名额用尽时，立即结束新增申请，原审批仍可恢复或到期回收。
+前台授权请求只回收同一 UID 的过期 Shell 交接。后台定时任务负责所有 UID 的回收和回执重试。
+详见[授权协议](DAEMON_PROTOCOL_V1_zh.md)。
 
 `make build-sandbox` 生成静态 Linux helper，发布验证拒绝动态加载器或 DT_NEEDED。
 严格模式要求具备 FD 挂载能力的非 setuid bubblewrap、user namespace；请求 noexec 时还需 mount_setattr。
@@ -1096,6 +1100,7 @@ PEP 须在 expires_at 前接收决定；接收后的 ask 等待、安装和运�
 | TTY 输入、默认信号行为、父进程退出及后台子进程清理 | `v2/apps/asc-cli/tests/sandbox.rs`（`ASC_SANDBOX_INTEGRATION=1`） |
 | Cosh Hook 授权、一次性交接、拒绝清理、越界写保护 | `tests/e2e/linux-sandbox/authorized_cli.py` 与原版 Cosh 的 `cosh_host.py` 端到端用例 |
 | 真实授权、ask 后直行、版本更新、双存储回执 | `tests/e2e/linux-sandbox/authorized_cli.py` |
+| Shell 审批交接、到期回收和回执重试 | `v2/crates/asc-daemon-core/src/authorization.rs` 和 `v2/crates/asc-daemon-handler/src/dispatcher.rs` |
 | agentType 分类匹配、PAP 全集刷新、删除后空集 DENY | `tests/e2e/linux-sandbox/authorized_cli.py`；`v2/apps/asc-daemon/src/authorization.rs` |
 | v3 通过 principal 自动发现进程、更新 Binding 并核验本轮 UID | `v2/crates/asc-pap/tests/automatic_scopes.rs` |
 | 实际进程树文件保护、自动 Gateway 发布与撤回 | `tests/v2/e2e/test_agentsight_directory_read_live.py`、`v2/crates/asc-gateway-runtime/src/tests/automatic.rs` |

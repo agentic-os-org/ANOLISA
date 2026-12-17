@@ -267,6 +267,21 @@ impl ExtensionInstaller {
                     return Err(error);
                 }
                 if !expected.changed {
+                    // An interrupted switch may have left the only installation
+                    // copy in the rollback slot; restore it before reporting
+                    // success so finalization cannot delete the last copy.
+                    if current == rollback.as_path() {
+                        if let Err(error) = fs::rename(&rollback, &destination) {
+                            remove_file_if_exists(&journal_path)?;
+                            return Err(InstallerError::new(
+                                "extension_update_restore_failed",
+                                format!(
+                                    "failed to restore interrupted update for {}: {error}",
+                                    expected.name
+                                ),
+                            ));
+                        }
+                    }
                     let result = mutation_result(operation_id, expected);
                     return Ok(PendingMutation { result, lock });
                 }
@@ -370,12 +385,15 @@ impl ExtensionInstaller {
         Ok(result)
     }
 
-    /// Restores package and state after candidate construction or health validation fails.
+    /// Restores package and state and discards the rejected candidate.
     pub fn rollback_pending(&self, pending: PendingMutation) -> Result<(), InstallerError> {
-        let operation_id = pending.result.operation_id.clone();
-        self.rollback_pending_locked(&operation_id, &pending.lock)?;
-        drop(pending.lock);
-        Ok(())
+        let operation_id = &pending.result.operation_id;
+        self.rollback_pending_locked(operation_id, &pending.lock)?;
+        // Explicit rejection ends this operation. Crash recovery still calls
+        // rollback_pending_locked directly so interrupted commits can be retried.
+        // Drop the record first so recovery can reap staging if cleanup stops.
+        remove_file_if_exists(&self.store.operation(operation_id))?;
+        remove_dir_if_exists(&self.store.staging(operation_id))
     }
 
     /// Starts a crash-recoverable desired-state or source-selection mutation.
@@ -444,6 +462,11 @@ impl ExtensionInstaller {
     }
 
     /// Cancels a prepared operation and removes its staged payload.
+    ///
+    /// Only a still-prepared operation can be cancelled: a receipt means the
+    /// operation already completed, and a missing record means the operation
+    /// id never existed in this store. Both must report an error instead of a
+    /// silent `cancelled` success that leaves committed state untouched.
     pub fn cancel(&self, operation_id: &str) -> Result<(), InstallerError> {
         self.recover()?;
         validate_operation_id(operation_id)?;
@@ -457,8 +480,21 @@ impl ExtensionInstaller {
                 "operation has entered atomic switch and cannot be cancelled",
             ));
         }
+        let operation = self.store.operation(operation_id);
+        if !operation.exists() {
+            if self.store.receipt(operation_id).exists() {
+                return Err(InstallerError::new(
+                    "extension_operation_already_committed",
+                    "operation has already completed and cannot be cancelled",
+                ));
+            }
+            return Err(InstallerError::new(
+                "extension_operation_not_found",
+                format!("no prepared operation exists for {operation_id}"),
+            ));
+        }
         remove_dir_if_exists(&self.store.staging(operation_id))?;
-        remove_file_if_exists(&self.store.operation(operation_id))
+        remove_file_if_exists(&operation)
     }
 
     /// Removes one managed installation and rolls back if state persistence fails.

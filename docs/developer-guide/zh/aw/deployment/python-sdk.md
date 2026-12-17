@@ -77,16 +77,35 @@ Python SDK 会抛出 `AwError`，其 `code` 为 `input_limit`。
 1. 在应用环境安装核心 wheel，并按需安装所用的可选框架适配 wheel：
 
 ```bash
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk-0.3.1-py3-none-any.whl
 # 可选框架适配包（按需安装）：
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.0-py3-none-any.whl
-python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.0-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_qwenpaw-0.3.1-py3-none-any.whl
+python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-any.whl
 ```
 
 顶层 `aw_sdk` 导入不加载任何 Agent 框架，核心 wheel 也不含二进制、策略引擎或框架私有适配源码。
 直接集成时，构造 `Instance` 传入绝对 `endpoint`、`target`、原生 `capabilities`、显式 `availability`
 和 `install(routes)` 回调（可选：`cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`），
 确保 `cwd` 与原生 Agent 工作目录一致。
+
+### 在专用 Python 线程执行文件操作
+
+将 [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py) 复制到应用。
+配置 [TidCarrier](../providers/sec-core.md#自定义-sdk-工具的线程归属) 并确认会话策略已生效。
+使用已确认的 SDK `task`、派发时的 `session_id` 和 `epoch`，以及已获授权的 `Path` 对象 `path`。
+连续调用可复用同一个工作线程。
+
+```python
+from tool_worker import tool_worker
+
+with tool_worker(carrier.run_tool) as run:
+    text = await run(task, session_id, epoch, path.read_text, encoding="utf-8")
+```
+
+工作线程复制调用方上下文，在实际打开和读取文件的线程上设置标记。
+传入有时限的同步操作，并在操作内执行私有路径检查。调用返回或抛出异常后再释放 Task 和锁。
+取消时移除排队任务，等待已开始的操作结束。载体失败时，工作线程停用并取消排队任务。
+启动新工作线程前先检查载体和策略。
 
 ### QwenPaw 插件配置步骤
 

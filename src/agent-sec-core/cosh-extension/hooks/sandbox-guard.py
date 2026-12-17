@@ -19,6 +19,7 @@ import subprocess
 import sys
 from typing import Any
 
+import intent_drift_hook
 from sandbox_authorization import (
     BLOCK_PATTERNS,
     all_shell_enabled,
@@ -328,7 +329,23 @@ def main() -> None:
             )
         )
         return
-    command = tool_input["command"]
+    # Cosh runs all matching pre-tool hooks, even after a block. Keep both
+    # stages in one hook so a conflicting command never reaches authorization.
+    blocked, notice = intent_drift_hook.check_shell(input_data)
+    if blocked:
+        result = {"decision": "block", "reason": notice, "systemMessage": notice}
+    else:
+        result = _prepare_shell(input_data, tool_input["command"], all_shell)
+        if notice:
+            result["systemMessage"] = "\n".join(
+                filter(None, (notice, result.get("systemMessage")))
+            )
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def _prepare_shell(
+    input_data: dict[str, Any], command: str, all_shell: bool
+) -> dict[str, Any]:
     cwd = input_data.get("cwd")
     if not isinstance(cwd, str) or not cwd:
         cwd = "/tmp"
@@ -364,13 +381,11 @@ def main() -> None:
         if all_shell:
             message = f"Explicit sandbox policy blocked execution: {reasons_str}"
             result = authorization_error(message)
-        print(json.dumps(result, ensure_ascii=False))
-        return
+        return result
 
     if all_shell:
         # Authorization, native approval and execution must bind the original command.
-        print(json.dumps(prepare_authorized(input_data, command), ensure_ascii=False))
-        return
+        return prepare_authorized(input_data, command)
 
     # 第二优先级：替换为沙箱执行（文件系统/权限类风险）
     sandbox_reasons = detect_patterns(eval_command, DANGEROUS_PATTERNS)
@@ -394,11 +409,8 @@ def main() -> None:
                 ),
                 "hookSpecificOutput": {"tool_input": {"command": stripped_command}},
             }
-            print(json.dumps(result, ensure_ascii=False))
-        else:
-            # 安全命令（含非 root 的合法 sudo），直接放行
-            print(json.dumps({"decision": "allow"}))
-        return
+            return result
+        return {"decision": "allow"}
 
     # 底层命令危险：进沙箱隔离。
     # 沙箱内不支持 sudo/pkexec 等提权机制，因此始终以剥离后的命令入沙箱，
@@ -449,7 +461,7 @@ def main() -> None:
         cwd=cwd,
     )
 
-    print(json.dumps(result, ensure_ascii=False))
+    return result
 
 
 if __name__ == "__main__":

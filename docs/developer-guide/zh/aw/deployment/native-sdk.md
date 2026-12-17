@@ -507,8 +507,13 @@ asyncio.run(main())
   与 `instrument`，Python 提供 `wrap_input`、`wrap_tool` 与 `instrument`。被阻断的 `input.submit` 和
   `tool.before` 在原生执行前抛出 `SourceDenied`。包装器在准入前深拷贝普通 JSON 参数，供提取与原生执行
   （含流首次读取）共用。类实例等自定义参数须提供 `snapshotArg`（TypeScript）或 `snapshot_arg`（Python）
-  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）；缺少回调或返回原对象报
-  `source_input_snapshot_required`。可在 `toolMethods`／`tool_methods` 中逐方法设置（Python 也支持在
+  返回独立副本（例如 `snapshotArg: req => new RequestData(req.text)`）。
+  TypeScript 的 `Uint8Array` 和 Python 的 `bytes` 等二进制参数也需要快照
+  （Python 示例为 `lambda v: memoryview(v).tobytes()`）。
+  使用 `extractInput` 或 `extract_input` 生成无损 JSON 投影。
+  缺少快照回调或返回原对象会触发 `source_input_snapshot_required`。
+  仅当参数是 Python 内置 `bytes` 类型的空对象时，快照回调可以返回原对象。
+  可在 `toolMethods`／`tool_methods` 中逐方法设置快照回调（Python 也支持在
   `instrument` 上设置默认值）。自定义提取器须读取参数副本并覆盖所有策略检查字段，SDK 会在派发前复核投影。
 - **工具执行上下文**。要在嵌套操作中识别当前工具，Python 调用 `aw_sdk.sources` 的
   `current_execution_context()`，Node.js 调用 `@anolisa/aw-sdk/sources` 的
@@ -612,17 +617,45 @@ SDK 在本地计算 SHA-256，AW 仅收到
 [模型元数据](../providers/protocol.md#模型发送与上下文压缩)。通用函数 Profile 无法凭请求对象确认发送边界，
 内置 Agent 入口另行验收。
 
+## 在 Linux 上直接写入线程身份
+
+可信宿主提供派发时的身份，且读取端支持以下布局时，可使用 SDK 的可选写入器。
+部署前先确认双方使用同一布局。[注册表载体](../providers/sec-core.md)沿用独立的 16 字节记录。
+
+1. 为每个进程实例创建清零的可写 `BPF_F_MMAPABLE` 数组。使用 1,024 条记录、
+   32 位键和 1,024 字节的值。只委托该数组的文件描述符。测试可用相同总大小、
+   权限为 0600 的私有文件。
+2. Python 从 `aw_sdk.session_writer` 导入 `SessionWriter`，调用
+   `writer = SessionWriter(fd)`。Node.js 先[编译原生扩展](../providers/sec-core.md)，
+   从 `@anolisa/aw-sdk/tid-carrier` 导入 `createSessionWriter`，在工作线程调用
+   `const writer = createSessionWriter(fd)`。创建完成后可以关闭原描述符。
+3. 每个写入器配一个宿主回调。每次写入非空身份前，回调须根据当前授权核验 SDK 实例、原始会话和派发代次。
+   不匹配时拒绝调用并保持原表项。写入器只存储传入的身份。
+   在执行线程上按顺序写入 SDK 实例 ID、会话 ID 和原始派发代次。
+   Python 传入三元组，JavaScript 传入含 `instanceId`、`sessionId` 和 `sessionEpoch` 的对象。
+   确认写入返回真值后再执行工具。在 `finally` 中恢复上层身份，最外层用 `None` 或 `null` 清除。
+   恢复失败时停用工作线程。全部调用结束后执行 `writer.close()`。
+
+读取端按已核验的进程实例选择数组。索引为 `local_tid % 1024`。
+每条记录含两个本机字节序的 64 位整数，随后是按上述顺序排列、尾部补零的 UTF-8 字段，
+分别占 256、512、240 字节。字段内含 NUL 或超长时写入失败。记录已占用时，其他写入器会被拒绝。
+
+按 acquire 语义读取偏移 8 的序号。复制偏移 0 的线程标识和偏移 16 开始的三个字段。
+确保复制在第二次读取序号前完成。要求两次序号相等且为偶数，线程标识等于
+`(local_tgid << 32) | local_tid`，三个字段均非空。使用写入端 PID 命名空间的进程和线程编号。
+允许访问前，读取端还需按生效策略核验身份和代次。表项仅表示执行身份，宿主提供策略和读取端。
+
 ## 安装与连接
 
 1. 在应用目录安装核心候选 tarball，并按需安装所用的可选框架适配包：
 
 ```bash
-npm install /absolute/artifacts/anolisa-aw-sdk-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-0.3.1.tgz
 # 可选框架适配包（按需安装）：
-npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.0.tgz
-npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.0.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-qoder-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-pi-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-deepseek-harness-0.3.1.tgz
+npm install /absolute/artifacts/anolisa-aw-sdk-openclaw-0.3.1.tgz
 ```
 
 2. 在应用用户持有的私有目录配置绝对状态目录与 socket 路径，并以同一用户独立启动 Service：

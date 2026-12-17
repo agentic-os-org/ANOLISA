@@ -118,7 +118,14 @@ build_srpm() {
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
         kernel_ver="$(uname -r)"
     fi
-    local spec_file="$OUTPUT_DIR/SPECS/kernel.spec"
+    # uname -r includes the binary architecture, but a source RPM normally
+    # uses just the version and release. Also accept the old cache spelling.
+    local release="$kernel_ver"
+    case "$release" in
+        *.x86_64|*.aarch64) release="${release%.*}" ;;
+    esac
+    local package="kernel-$release"
+    local srpm="$OUTPUT_DIR/SRPMS/$package.src.rpm"
     
     info "Building kernel: $kernel_ver"
     info "Output directory: $OUTPUT_DIR"
@@ -127,18 +134,35 @@ build_srpm() {
     # Create RPM build directory structure
     mkdir -p "$OUTPUT_DIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     
-    # Download SRPM if not exists
-    if [ ! -f "$OUTPUT_DIR/SRPMS/kernel-${kernel_ver}.src.rpm" ]; then
-        info "Downloading SRPM for $kernel_ver"
-        cd "$OUTPUT_DIR/SRPMS"
-        yumdownloader --source kernel --releasever=4 2>/dev/null || {
-            error "Failed to download SRPM"
-            exit 1
-        }
+    if [ ! -f "$srpm" ] && [ -f "$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm" ]; then
+        srpm="$OUTPUT_DIR/SRPMS/kernel-$kernel_ver.src.rpm"
     fi
-    
-    # Install SRPM to extract spec and sources
-    rpm -ivh "$OUTPUT_DIR/SRPMS/"*.src.rpm 2>/dev/null || true
+    if [ ! -f "$srpm" ]; then
+        info "Downloading SRPM for $kernel_ver"
+        if ! (cd "$OUTPUT_DIR/SRPMS" && yumdownloader --source "$package" --releasever=4) ||
+            [ ! -f "$srpm" ]; then
+            error "Failed to download $package.src.rpm"
+            exit 1
+        fi
+    fi
+
+    # A filename alone cannot establish what will replace SPECS/kernel.spec.
+    local identity
+    if ! identity=$(rpm -qp --queryformat '%{NAME}-%{VERSION}-%{RELEASE}:%{SOURCEPACKAGE}' "$srpm") ||
+        [ "$identity" != "$package:1" ]; then
+        error "Expected a source RPM for $package, got $srpm"
+        exit 1
+    fi
+    if ! rpm -qpl "$srpm" | grep -Fx 'kernel.spec' >/dev/null; then
+        error "Cannot find kernel.spec in $srpm"
+        exit 1
+    fi
+    # A custom _specdir can otherwise leave rpmbuild reading an old spec.
+    if ! rpm -ivh --define "_topdir $OUTPUT_DIR" \
+        --define "_specdir $OUTPUT_DIR/SPECS" "$srpm"; then
+        error "Failed to extract $srpm"
+        exit 1
+    fi
     
     # Prepare build
     info "Preparing build environment..."
@@ -168,7 +192,15 @@ build_srpm() {
     wait $build_pid
     
     success "SRPM build completed"
-    info "RPMs location: $OUTPUT_DIR/RPMS/x86_64/"
+    info "RPMs location: $OUTPUT_DIR/RPMS/$ARCH/"
+}
+
+validate_upstream_version() {
+    local kernel_ver="$1"
+    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
+        error "Invalid kernel version: $kernel_ver"
+        exit 1
+    fi
 }
 
 # Build using Upstream method (kernel.org)
@@ -181,11 +213,8 @@ build_upstream() {
     else
         kernel_ver="$KERNEL_VERSION"
     fi
+    validate_upstream_version "$kernel_ver"
     local major_ver="${kernel_ver%%.*}"
-    if [[ ! "$kernel_ver" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?(-rc[0-9]+)?$ ]]; then
-        error "Invalid kernel version: $kernel_ver"
-        exit 1
-    fi
     local download_url="https://cdn.kernel.org/pub/linux/kernel/v${major_ver}.x/linux-$kernel_ver.tar.xz"
     
     local src_dir="$WORK_DIR/linux-$kernel_ver"
@@ -296,7 +325,7 @@ install_kernel() {
     
     if [ "$method" = "srpm" ]; then
         info "Installing RPM packages..."
-        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/x86_64/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
+        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/$ARCH/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
         
         info "Updating GRUB2 configuration..."
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
@@ -306,11 +335,12 @@ install_kernel() {
     elif [ "$method" = "upstream" ]; then
         local requested_ver="${2:-latest}"
         local kernel_ver
-        if [ "$requested_ver" = "latest" ] || [ -z "$requested_ver" ]; then
+        if [ -z "$requested_ver" ] || [ "$requested_ver" = "latest" ]; then
             kernel_ver=$(get_latest_kernel)
         else
             kernel_ver="$requested_ver"
         fi
+        validate_upstream_version "$kernel_ver"
         local src_dir="$WORK_DIR/linux-$kernel_ver"
         
         cd "$src_dir"
@@ -387,6 +417,13 @@ EOF
 
 # Main execution
 main() {
+    case "$BUILD_METHOD" in
+        help|--help|-h)
+            usage
+            exit 0
+            ;;
+    esac
+
     echo "========================================"
     echo "  Alinux4 Kernel Build Automation"
     echo "========================================"
@@ -409,10 +446,6 @@ main() {
             ;;
         status)
             show_status
-            ;;
-        help|--help|-h)
-            usage
-            exit 0
             ;;
         *)
             error "Unknown method: $BUILD_METHOD"

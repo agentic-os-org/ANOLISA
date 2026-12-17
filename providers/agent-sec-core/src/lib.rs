@@ -183,6 +183,9 @@ fn dispatch(
         }
         if !cli.as_os_str().is_empty() {
             operations.push(json!({
+                "name":"sandbox_bash_approval", "events":["tool.before"], "effects":["ask","block"]
+            }));
+            operations.push(json!({
                 "name":"sandbox_bash", "events":["tool.before"], "effects":["replace_input","block"]
             }));
         }
@@ -206,6 +209,16 @@ fn dispatch(
         remaining_budget(value, timeout, started)
     };
     let event = &value["event"];
+    if value["operation"] == "sandbox_bash_approval" && event["name"] == "tool.before" {
+        if !config.bash_sandbox_approval {
+            return Err("bash_sandbox_approval_not_configured");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        return sandbox::confirm(value, sandbox, cli, socket, backend_budget()?);
+    }
     if value["operation"] == "sandbox_bash" && event["name"] == "tool.before" {
         if !admitted(value, "replace_input") {
             return Err("replacement_not_admitted");
@@ -214,7 +227,10 @@ fn dispatch(
             .bash_sandbox
             .as_ref()
             .ok_or("bash_sandbox_not_configured")?;
-        return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+        if config.bash_sandbox_approval {
+            return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+        }
+        return sandbox::single(value, sandbox, cli, socket, backend_budget()?);
     }
     if matches!(
         value["operation"].as_str(),

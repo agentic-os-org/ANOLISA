@@ -131,7 +131,7 @@ class TestMainFallbackBehavior(unittest.TestCase):
 
         with (
             mock.patch.object(setup_env, "VENV_DIR", venv_link),
-            mock.patch.object(setup_env, "check_venv", return_value=False),
+            mock.patch.object(setup_env, "check_venv", side_effect=[False, True]),
             mock.patch.object(setup_env, "create_venv", return_value=True),
             mock.patch.object(setup_env, "install_dependencies", return_value=True),
             mock.patch.object(sys, "argv", ["setup_env.py", "--force"]),

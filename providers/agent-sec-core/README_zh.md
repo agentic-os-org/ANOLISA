@@ -13,7 +13,8 @@
 | `scan_prompt`、`scan_user_input` | `input.submit` | 模型调用前阻断提示词注入与敏感用户输入 | [提交检查配置](../../docs/developer-guide/zh/aw/providers/sec-core.md#用户提交检查) |
 | `scan_tool_input`、`scan_tool_output`、`check_final_tool_output` | `tool.before`、`tool.after` | 阻断敏感工具参数，并对工具输出中的 PII 脱敏或替换 | [工具 PII 示例](examples/aw.tool-pii.yaml) |
 | `check_skill` | `tool.before`、`input.submit` | 加载前校验原生 `Skill`（Hermes 为 `skill_view`，Pi 为斜杠 Skill 输入） | [Skill 校验](../../docs/developer-guide/zh/aw/providers/sec-core.md#加载前校验-skill) · [Pi 接线](../../docs/developer-guide/zh/aw/agents/pi.md#校验-skill-输入) |
-| `sandbox_bash` | `tool.before` | 通过 `replace_input` 为单次 Bash 调用准备沙箱权限 | [AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱) |
+| `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时向原生宿主询问一次，展示命令、目录与申请的权限 | [AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱) |
+| `sandbox_bash` | `tool.before` | 通过 `replace_input` 为单次 Bash 调用准备沙箱权限；默认单步，配置 `bash_sandbox_approval: true` 时消费前一步 confirm 批准 | [AW Bash 沙箱指南](../../docs/user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱) |
 | `bind_session` | `session.start` | 为 Linux 工具线程归属分配持久会话槽号 | [会话注册表约定](../../docs/developer-guide/zh/aw/providers/sec-core.md#绑定-linux-工具会话) |
 
 ## 选择传输方式与失败行为
@@ -24,6 +25,7 @@
 | `pii.output_mode` | `mask` \| `replace_result` \| `observe` | `mask` 脱敏敏感片段并保留上下文（需返回 `summary.ruleset_id` 的 V2 后端）；`replace_result` 用安全提示替换整段文本槽；`observe` 仅报告风险。 |
 | `unmapped_tool` | 报错（默认）\| `observe` | 被选中但未在 `config.tools` 中映射的工具默认返回错误；设为 `observe` 后仅观察不扫描。 |
 | `on_error` | `block` \| `withhold_result` | 必需的前置安全检查使用 `mode: block` 和 `on_error: block`；必需的输出检查使用 `on_error: withhold_result`。 |
+| `bash_sandbox_approval` | `false`（默认）\| `true` | `false` 为仅支持 `replace_input` 的入口运行单步 `sandbox_bash`；`true` 为同时支持 `ask` 与 `replace_input` 的交互式入口启用 `sandbox_bash_approval` 加 `sandbox_bash` wrap。须配置 `bash_sandbox`。 |
 
 在每个 Hook 步骤中，使用 `match.tools` 按标准名（如 `bash`）或精确选择器（`native:<adapter>:<name>`）匹配工具，并在 `config.tools` 中按规范化的 `event.tool.name` 映射输入。
 随附的 [Qoder 示例](examples/aw.yaml)在前后两个阶段都匹配原生 `Bash`，未列出的工具保持原生行为。

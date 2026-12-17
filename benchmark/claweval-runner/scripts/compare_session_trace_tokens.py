@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -162,7 +164,7 @@ def main():
     ap.add_argument("--root", default="claw-eval/traces", help="traces root dir")
     ap.add_argument("--run", help="only one run dir name; default: scan all")
     ap.add_argument("--detail", action="store_true", help="print per-trial rows even when matched")
-    ap.add_argument("--csv", help="optional CSV output path")
+    ap.add_argument("--csv", help="CSV path separate from session and trace inputs")
     args = ap.parse_args()
 
     root = Path(args.root)
@@ -181,6 +183,7 @@ def main():
         runs = sorted(p for p in root.iterdir() if p.is_dir())
 
     rows = []
+    sources: list[Path] = []
     summary = {
         "total_pairs": 0,
         "matched": 0,
@@ -201,6 +204,8 @@ def main():
                 ap.error(f"no session/trace pairs found in selected run: {args.run}")
             continue
         for stem, sess, trace in pairs:
+            if args.csv:
+                sources.extend(path for path in (sess, trace) if path is not None)
             summary["total_pairs"] += 1
             if sess is None:
                 summary["missing_session"] += 1
@@ -279,7 +284,15 @@ def main():
 
     if args.csv:
         import csv
-        with open(args.csv, "w", newline="", encoding="utf-8") as f:
+
+        # Check the opened file before truncation, including links to an input.
+        with open(args.csv, "a", newline="", encoding="utf-8") as f:
+            destination = os.fstat(f.fileno())
+            if stat.S_ISREG(destination.st_mode):
+                for source in sources:
+                    if os.path.samestat(destination, source.stat()):
+                        ap.error(f"--csv would overwrite input file {source}")
+                f.truncate(0)
             w = csv.writer(f)
             w.writerow([
                 "run", "trial", "status",

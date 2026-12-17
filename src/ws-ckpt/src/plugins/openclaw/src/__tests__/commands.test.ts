@@ -345,6 +345,36 @@ describe("CommandExecutor", () => {
       await expect(exec.rollback("/ws")).rejects.toThrow("Either");
     });
 
+    it.each([false, true])(
+      "rejects target together with numAncestors without running the CLI (preview=%s)",
+      async (preview) => {
+        mockSuccess("rolled back");
+        const exec = new CommandExecutor();
+        await expect(exec.rollback("/ws", "snap-1", 2, preview)).rejects.toThrow(
+          "'target' and 'numAncestors' are mutually exclusive",
+        );
+        expect(promisifiedMock).not.toHaveBeenCalled();
+      },
+    );
+
+    it("passes only --snapshot when only target is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "snap-1");
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--snapshot", "snap-1",
+      ]);
+    });
+
+    it("treats an empty target as absent when numAncestors is given", async () => {
+      mockSuccess("ok");
+      const exec = new CommandExecutor();
+      await exec.rollback("/ws", "", 2);
+      expect(promisifiedMock.mock.calls[0][1]).toEqual([
+        "rollback", "--workspace", "/ws", "--num-ancestors", "2",
+      ]);
+    });
+
     it("uses numAncestors when target is undefined", async () => {
       mockSuccess("ok");
       const exec = new CommandExecutor();

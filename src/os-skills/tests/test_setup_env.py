@@ -166,6 +166,109 @@ class TestSetupEnvSubprocessResilience(unittest.TestCase):
                 self.assertFalse(setup_env.install_dependencies())
             run_mock.assert_called_once()
 
+    def test_check_and_install_reject_symlinked_bin_dir(self):
+        external_bin = self.root / "external_bin"
+        external_bin.mkdir()
+        (external_bin / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.venv_dir.mkdir(parents=True)
+        (self.venv_dir / "bin").symlink_to(external_bin)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", self.venv_dir),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.check_venv())
+            self.assertFalse(setup_env.install_dependencies())
+            run_mock.assert_not_called()
+
+    def test_create_venv_rejects_symlinked_cache_dir(self):
+        external_cache = self.root / "external_cache"
+        external_cache.mkdir()
+        cache_link = self.root / "cache_link"
+        cache_link.symlink_to(external_cache)
+        fresh_venv = self.root / "fresh_parent" / ".venv"
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", fresh_venv),
+            mock.patch.object(setup_env, "CACHE_DIR", cache_link),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.create_venv())
+            run_mock.assert_not_called()
+
+    def test_create_venv_rejects_symlinked_parent_dir(self):
+        external_parent = self.root / "external_parent"
+        external_parent.mkdir()
+        parent_link = self.root / "parent_link"
+        parent_link.symlink_to(external_parent)
+        cache_dir = self.root / "cache_dir"
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", parent_link / ".venv"),
+            mock.patch.object(setup_env, "CACHE_DIR", cache_dir),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.create_venv())
+            run_mock.assert_not_called()
+
+    def test_check_and_install_reject_symlinked_parent_dir(self):
+        external_parent = self.root / "external_parent"
+        (external_parent / ".venv" / "bin").mkdir(parents=True)
+        (external_parent / ".venv" / "bin" / "python").write_text(
+            "#!/bin/sh\nexit 0\n", encoding="utf-8"
+        )
+        parent_link = self.root / "parent_link"
+        parent_link.symlink_to(external_parent)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", parent_link / ".venv"),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.check_venv())
+            self.assertFalse(setup_env.install_dependencies())
+            run_mock.assert_not_called()
+
+    def test_force_rejects_symlinked_parent_without_deleting_target(self):
+        external_parent = self.root / "external_parent"
+        target_venv = external_parent / ".venv"
+        target_venv.mkdir(parents=True)
+        sentinel = target_venv / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        parent_link = self.root / "parent_link"
+        parent_link.symlink_to(external_parent)
+
+        with (
+            mock.patch.object(setup_env, "VENV_DIR", parent_link / ".venv"),
+            mock.patch.object(setup_env, "CACHE_DIR", self.root / "cache_dir"),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+            mock.patch.object(sys, "argv", ["setup_env.py", "--force"]),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                setup_env.main()
+
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertTrue(sentinel.exists())
+        run_mock.assert_not_called()
+
+    def test_create_venv_rejects_symlinked_cache_ancestor(self):
+        base_dir = self.root / "anolisa"
+        base_dir.mkdir()
+        external_skills = self.root / "external_skills"
+        external_skills.mkdir()
+        (base_dir / "skills").symlink_to(external_skills)
+        cache_dir = base_dir / "skills" / "anolisa-guide" / "reference"
+
+        with (
+            mock.patch.object(setup_env, "USER_CACHE_DIR", base_dir),
+            mock.patch.object(setup_env, "VENV_DIR", base_dir / ".venv"),
+            mock.patch.object(setup_env, "CACHE_DIR", cache_dir),
+            mock.patch.object(setup_env.subprocess, "run") as run_mock,
+        ):
+            self.assertFalse(setup_env.create_venv())
+
+        run_mock.assert_not_called()
+        self.assertEqual(list(external_skills.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

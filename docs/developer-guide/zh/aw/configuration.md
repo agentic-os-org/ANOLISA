@@ -75,7 +75,7 @@ hooks:
 | --- | --- |
 | `metadata.name`（在 `spec` 外） | 1–128 位 ASCII 字母、数字、`.`、`_`、`-` |
 | `daemon.startup` | `on_demand`（按需启动/复用）或 `external`（要求服务已存在）；校验均不启动服务 |
-| `daemon.endpoint`、`daemon.state_dir` | 非空；`auto` 选用配置专属私有目录，显式路径须为绝对路径并指向同一 `aw.sock` |
+| `daemon.endpoint`、`daemon.state_dir` | 每个字段可设为 `auto` 或不含 `..` 路径段的绝对路径。端点必须是 `<state_dir>/aw.sock`，长度须小于 108 字节。AW 可根据任一显式路径推导另一路径。两项均为 `auto` 时，启动器为配置选择专属私有目录。 |
 | `execution.guarantee` | 仅支持 `native_hook` |
 | `execution.explicit_hooks` | 短策略编译器设为 `true`，仅订阅已配置 Hook（省略时保留 Adapter 默认观察） |
 | `execution.default_event_budget_ms` | 必填正整数共享事件预算（不按步骤重置） |

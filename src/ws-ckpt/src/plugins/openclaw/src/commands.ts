@@ -164,6 +164,9 @@ export class CommandExecutor {
     numAncestors?: number,
     preview: boolean = false,
   ): Promise<CommandOutput> {
+    if (target && numAncestors !== undefined) {
+      throw new Error("'target' and 'numAncestors' are mutually exclusive");
+    }
     if (!target && numAncestors === undefined) {
       throw new Error("Either 'target' or 'numAncestors' is required");
     }

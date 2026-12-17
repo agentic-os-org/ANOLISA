@@ -388,6 +388,7 @@ dependencies = [
  "asc-action-types",
  "asc-daemon-protocol",
  "asc-foundation-types",
+ "asc-guardian",
  "asc-intent",
  "asc-model-client",
  "asc-observability",
@@ -542,6 +543,16 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "asc-guardian"
+version = "1.4.1"
+dependencies = [
+ "asc-daemon-protocol",
+ "serde",
+ "serde_json",
+ "url",
 ]
 
 [[package]]

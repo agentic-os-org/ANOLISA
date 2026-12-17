@@ -26,6 +26,37 @@ fn configure(root: &Path, sources: &[PathBuf], packages: &str) -> PathBuf {
 }
 
 #[test]
+fn offline_projection_does_not_hold_a_descriptor_per_skill() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let path = configure(root, &[], &package(root, "big", &["demo"]));
+    for i in 0..120 {
+        let name = format!("s{i:03}");
+        skill(
+            &root.join("big/skills"),
+            &name,
+            &format!("---\nname: {name}\ndescription: Example\n---\n"),
+        );
+    }
+    // Limit only this child process so parallel tests keep their own limits.
+    let output = Command::new("sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .current_dir(root)
+        .args(["-c", r#"ulimit -n 64 && exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_skillfs"))
+        .args(["explain", "--config"])
+        .arg(path)
+        .args(["--skill", "demo", "--format", "json"])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{result}");
+    assert_eq!(named(&result, "demo")["selected"]["package_id"], "big");
+}
+
+#[test]
 fn projections_require_an_unclaimed_valid_skill_name() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -2,7 +2,7 @@
 
 use aw_contracts::deployment::{Availability, DeploymentDescriptor};
 use aw_core::{
-    admission::AdapterCapabilities,
+    admission::{AdapterCapabilities, AdmissionError},
     descriptor::{
         compile, compile_with_options, verify, verify_with_options, CompileOptions, DescriptorError,
     },
@@ -260,7 +260,12 @@ fn socket_path_capacity_is_measured_in_bytes_including_the_terminator() {
             if accepted {
                 assert_eq!(result.unwrap().endpoint().len(), 107);
             } else {
-                assert!(matches!(result, Err(DescriptorError::Endpoint)));
+                assert!(matches!(
+                    result,
+                    Err(DescriptorError::Admission(AdmissionError::Configuration(
+                        aw_config::Error::Invariant { .. }
+                    )))
+                ));
             }
         }
     }

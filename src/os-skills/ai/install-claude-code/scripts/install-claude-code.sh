@@ -584,9 +584,18 @@ main() {
   # Step 3: Verify
   echo ""
   info "Verifying installation..."
-  if command_exists claude || [[ -x "$HOME/.local/bin/claude" ]]; then
-    ok "claude found at: $(which claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
-    claude --version 2>/dev/null && ok "Version check passed." || true
+  local claude_path
+  claude_path=$(command -v claude || true)
+  if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    claude_path="$HOME/.local/bin/claude"
+  fi
+  if [[ -n "$claude_path" ]]; then
+    ok "claude found at: $claude_path"
+    if "$claude_path" --version 2>/dev/null; then
+      ok "Version check passed."
+    else
+      warn "Version check failed (exit $?); recheck after restarting your shell."
+    fi
   else
     warn "claude binary not found in PATH. You may need to restart your shell."
     warn "Try: source ~/.bashrc && claude --version"

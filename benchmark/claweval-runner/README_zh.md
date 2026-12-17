@@ -100,6 +100,8 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # 每隔一个 M 任务
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
 
 运行 `ce-runner batch --dry-run --prefix T --range 1-10 --trials 3` 可在评测前
@@ -137,6 +139,14 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
+
+执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
+是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
+无效限制会在评测环境初始化前报错。
+`ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
+`--timeout` 取值范围和默认值相同。
 
 ## 输出
 
@@ -144,12 +154,20 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
 gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
 
+批量评测每轮开始前，任务声明的所有 `reset_endpoint` 都须返回 HTTP 2xx。
+如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
+智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace
 ├── batch_results.json     # 每次试验结果
 └── batch_summary.json     # 聚合汇总
 ```
+
+运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
+每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
+可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
 
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
@@ -246,9 +264,10 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
-并发 worker 的端口偏移适用于使用 `localhost`、`127.0.0.1` 或 `[::1]` 的
-服务健康检查、重置及工具 URL。只调整 URL 主机部分的显式端口；远程主机、
-路径、查询参数和片段保持不变。
+并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
+工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
+远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
+不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
 
 ### 批量模式的跨任务隔离
 
@@ -342,6 +361,10 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
 
+使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
+如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+命令也会报错退出并保留原始内容。
+
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
@@ -385,6 +408,9 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
+
+使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
+用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 
 | 问题 | 修复 |
 |---|---|

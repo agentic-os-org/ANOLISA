@@ -69,6 +69,9 @@ class _SimpleTag:
     def get(self, key: str, default=None):
         return self.attrs.get(key, default)
 
+    def __setitem__(self, key: str, value: str) -> None:
+        self.attrs[key] = value
+
     def _matches(self, name=None, attrs=None, class_=None) -> bool:
         if name is not None:
             names = name if isinstance(name, (list, tuple, set)) else (name,)
@@ -94,6 +97,11 @@ class _SimpleTag:
     def get_text(self, strip: bool = False) -> str:
         text = "".join(c if isinstance(c, str) else c.get_text(False) for c in self.children)
         return text.strip() if strip else text
+
+    def insert_before(self, text: str) -> None:
+        assert self.parent is not None
+        siblings = self.parent.children
+        siblings.insert(siblings.index(self), html.escape(text))
 
     def decompose(self) -> None:
         if self.parent is not None and self in self.parent.children:
@@ -196,6 +204,26 @@ CACHED_VALID_MD = (
 )
 
 
+class CrawlDocsDestinationTests(unittest.TestCase):
+    def test_spaces_in_link_and_image_targets(self) -> None:
+        crawler = _load_crawl_docs()
+        html = (
+            '<div class="markdown-body">'
+            '<a href="a b%20c.html?q=one two#part">Read more</a>'
+            '<img src="/图 1.png" alt="First diagram"></div>'
+        )
+        with mock.patch.object(crawler.markdownify, "markdownify", return_value="ok") as md:
+            crawler.extract_markdown(html, "/docs/index.html")
+        body = _simple_soup(md.call_args.args[0])
+        self.assertEqual(
+            body.find("a").get("href"),
+            crawler.BASE_URL + "/docs/a%20b%20c.html?q=one%20two#part",
+        )
+        self.assertEqual(body.find("a").get_text(), "Read more")
+        self.assertEqual(body.find("img").get("src"), crawler.BASE_URL + "/图%201.png")
+        self.assertEqual(body.find("img").get("alt"), "First diagram")
+
+
 class CrawlDocsHttpErrorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -266,6 +294,22 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             with self.subTest(case=label), contextlib.redirect_stdout(io.StringIO()):
                 self.assertIsNone(self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq"))
 
+    def test_embedded_fences_stay_inside_their_example(self) -> None:
+        if not hasattr(self.crawl_docs.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        for length in (3, 4):
+            with self.subTest(length=length):
+                ticks = chr(96) * length
+                outer = ticks + chr(96)
+                body = f"before\n{ticks}\n\n\n\n- next"
+                html = (
+                    '<div class="markdown-body"><pre><code class="language-md">'
+                    f"{body}\n</code></pre><pre><code>plain</code></pre></div>"
+                )
+                content = self.crawl_docs.extract_markdown(html, "/guide")["content"]
+                self.assertIn(f"{outer}md\n{body}\n{outer}\n", content)
+                self.assertTrue(content.rstrip().endswith("```\nplain\n```"))
+
     def test_extract_markdown_supports_fallback_container(self) -> None:
         html_doc = '<html><head><title>Guide</title></head><body><div class="doc-content"><p>Fallback body.</p></div></body></html>'
         with contextlib.redirect_stdout(io.StringIO()):
@@ -302,6 +346,32 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                         "| limit | Count |",
                     ],
                 )
+
+    def test_extract_markdown_preserves_paragraph_breaks_in_table_cells(self) -> None:
+        html_doc = (
+            '<div class="markdown-body"><p>Before</p><p>After</p>'
+            '<table><tr><td>Tool</td><td>Purpose</td></tr>'
+            '<tr><td><p>Read</p>\n<p>Write</p></td>'
+            '<td><p>Inspect</p><p> </p><p>Save</p></td></tr>'
+            '<tr><td><p>One</p></td><td><p>Only</p></td></tr>'
+            '<tr><td><p>A</p>and<p>B</p></td><td>Mixed</td></tr></table></div>'
+        )
+        converter = self.crawl_docs.markdownify
+        render = converter.markdownify
+        with mock.patch.object(converter, "markdownify", wraps=render) as convert:
+            data = self.crawl_docs.extract_markdown(html_doc, "/zh/alinux/faq")
+        # The dependency-free renderer can only check the converter input.
+        self.assertEqual(convert.call_args.args[0].count("&lt;br&gt;"), 2)
+        if render is not _simple_markdownify:
+            rows = [
+                line for line in data["content"].splitlines() if line.startswith("|")
+            ]
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(
+                " ".join(rows[2].split()), "| Read <br> Write | Inspect <br> Save |"
+            )
+            self.assertEqual(rows[3], "| One | Only |")
+            self.assertNotIn("<br>", rows[4])
 
     def test_crawl_all_docs_preserves_cached_md_on_http_error(self) -> None:
         for code, body, reason in ((502, ERROR_502_HTML, "Bad Gateway"), (404, ERROR_404_HTML, "Not Found")):
@@ -358,6 +428,34 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual(list(ref_dir.glob("*.tmp")), [])
             self.assertEqual((summary["success_count"], summary["failed_count"]), (1, 1))
             self.assertEqual({r["filename"]: r["status"] for r in summary["results"]}, {"good": "success", "bad": "failed"})
+
+    def test_conversion_failure_preserves_cache_and_continues(self) -> None:
+        for failure in (ValueError, RecursionError):
+            with self.subTest(error=failure), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cached = root / "bad.md"
+                cached.write_text(CACHED_VALID_MD, encoding="utf-8")
+                pages = [("bad", "/bad"), ("next", "/next")]
+                replies = {
+                    "https://help.aliyun.com" + path: self._response(200, VALID_DOC_HTML, "OK")
+                    for _, path in pages
+                }
+                with mock.patch.object(
+                    self.crawl_docs,
+                    "_convert_guide",
+                    side_effect=[failure("page contents"), "Next page"],
+                ):
+                    code, error = self._run_main(root, pages, replies)
+                self.assertEqual(code, 1)
+                self.assertIn("bad.md", error)
+                self.assertIn(failure.__name__, error)
+                self.assertNotIn("page contents", error)
+                self.assertEqual(cached.read_text(encoding="utf-8"), CACHED_VALID_MD)
+                self.assertIn("Next page", (root / "next.md").read_text(encoding="utf-8"))
+                report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
+                self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
+                self.assertIn(failure.__name__, report["results"][0]["error"])
 
     def test_page_write_failure_preserves_target_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

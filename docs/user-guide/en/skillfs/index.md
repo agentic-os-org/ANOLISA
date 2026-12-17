@@ -125,7 +125,9 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount uses different source and mountpoint directories:
+Use separate directories for the source and the mountpoint.
+SkillFS rejects a source below the mountpoint because the mount would
+hide the source. This check also applies to symbolic links.
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground
@@ -318,7 +320,8 @@ Reopen a file to read edits within the same Skill directory. Open handles
 keep the transformed text they received at open. If you replace a Skill
 directory or change its link target, SkillFS hides that Skill in both the
 package and its flat projection. Remount to load the new directory.
-The mount keeps one directory handle per accepted Skill. If startup reports
+Offline `skillfs explain --config` releases Skill directory handles as it
+scans the package. The mount keeps one handle per accepted Skill. If startup reports
 `Too many open files`, raise the open file limit or mount fewer packages.
 
 A Skill directory link must resolve inside the package. SkillFS skips a
@@ -758,6 +761,16 @@ skill names and source paths. When security activation is enabled,
 each description from the approved version. Secondary-view `source_path`
 values point to the readable SkillFS view by default.
 
+In the Hermes layout, use the Skill directory name in each view. For
+`apple/notes/SKILL.md`, use `notes`. The category stays visible when
+a secondary view hides the Skill from directory listings. The virtual
+`skill-discover` keeps the category in the path under `--skill-discover-root`.
+Hermes reserves the top-level name `skill-discover` for the generated
+`SKILL.md`. If a physical category has this name, its contents are hidden
+from discovery and direct reads through the mount. Rename the category
+in the source and remount to expose its Skills.
+The reserved `.skill-meta` directory stays hidden.
+
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
 to persist assignments and remount to apply changed view configuration.
@@ -833,6 +846,8 @@ including neighboring shell commands, inline code in lists or prose, and command
 followed by parenthetical notes. Each inline code span is inspected separately.
 Interpreter-specific `python -m pip` calls remain unchanged. Unfinished arguments,
 line continuations, and command substitutions also keep the original pip invocation.
+For example, SkillFS preserves both `echo $(pip install requests)` and
+`pip install $(cat reqs)`.
 
 Pip is also preserved when `PIP_USER` is present in the mount-startup environment
 snapshot or referenced before the invocation on the same line, including
@@ -1265,6 +1280,9 @@ integrations.
 
 `--security --decision-command <COMMAND>` is the legacy compatibility path.
 SkillFS invokes the external command for scan and resolve decisions.
+Pass `--security` when you use `--decision-command` or set `command` in
+the `[decision]` section of the security configuration. Otherwise, the
+mount fails at startup.
 
 Decision-command mode is mutually exclusive with activation file mode,
 `--notify-socket`, `--activation-events-log`, `--ledger-backing-root`, and
@@ -1364,7 +1382,7 @@ shares the same file for compatibility.
 | `--trusted-peer-gid <GID>` | Additionally constrain the control socket peer's GID (from `SO_PEERCRED`) |
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
-| `--decision-command <CMD>` | Use legacy external decision mode |
+| `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
 | `--pid-file <PATH>` | Write a process pid file |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |

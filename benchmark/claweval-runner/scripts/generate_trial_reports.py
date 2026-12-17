@@ -43,7 +43,6 @@ Usage:
 import argparse
 import json
 import os
-import glob
 import sys
 from pathlib import Path
 
@@ -342,7 +341,10 @@ def main():
     trace_dir = settings["trace_dir"]
     output_dir = settings["output_dir"]
 
-    trace_files = sorted(glob.glob(os.path.join(trace_dir, "*.jsonl")))
+    # Match only filenames and keep skipping hidden traces as glob.glob did.
+    trace_files = sorted(
+        str(path) for path in Path(trace_dir).glob("*.jsonl") if not path.name.startswith(".")
+    )
     try:
         trace_files = select_task_traces(trace_files, args.task_id)
     except ValueError as error:

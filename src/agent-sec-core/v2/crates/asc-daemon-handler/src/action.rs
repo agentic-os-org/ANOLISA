@@ -25,7 +25,8 @@ impl CodeScanHandler {
     ///
     /// A scan that produces an error verdict is still a successful request: the
     /// scan ran and returned a verdict the caller must act on. Only malformed
-    /// parameters or an unsupported language name become protocol errors.
+    /// parameters, an unsupported language name, or an unsupported engine mode
+    /// become protocol errors.
     pub(super) fn handle(
         &self,
         request_id: RequestId,
@@ -64,7 +65,10 @@ impl CodeScanHandler {
                 "capability execution failed",
             );
         };
-        if outcome.error_type == "ErrUnsupportedLang" {
+        if matches!(
+            outcome.error_type.as_str(),
+            "ErrUnsupportedLang" | "ErrInvalidMode"
+        ) {
             let message = outcome
                 .error
                 .as_deref()
@@ -241,6 +245,25 @@ mod tests {
             )),
             error_code::INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn an_unsupported_mode_is_invalid_argument() {
+        for mode in ["bogus", ""] {
+            let response =
+                response(serde_json::json!({"code": "rm -rf /", "language": "bash", "mode": mode}));
+            assert_eq!(error_code_of(response), error_code::INVALID_ARGUMENT);
+            let response = self::response(
+                serde_json::json!({"code": "rm -rf /", "language": "bash", "mode": mode}),
+            );
+            let DaemonResponse::Error(error) = response else {
+                panic!("expected an error response");
+            };
+            assert_eq!(
+                error.error.message(),
+                format!("invalid mode '{mode}'. Choose from: regex, llm")
+            );
+        }
     }
 
     #[test]

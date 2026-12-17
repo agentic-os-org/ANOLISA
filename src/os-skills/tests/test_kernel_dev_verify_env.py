@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for kernel-dev verify-env.sh build-directory checks.
+"""Regression tests for kernel-dev verify-env.sh environment checks.
 
 Drives a path-redirected copy of verify-env.sh under a hermetic mock PATH
 (stubbed uname/rpm/gcc/cc/make/kmod/git/ccache, redirected /etc/os-release,
@@ -8,6 +8,7 @@ tested without host privileges or kernel-devel packages.
 """
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -118,9 +119,21 @@ def build_env(root: Path, *, build_dir_mode: str) -> Path:
 
 
 def run_verify_env(
-    root: Path, bash: str, *, build_dir_mode: str
+    root: Path, bash: str, *, build_dir_mode: str, probe=None
 ) -> subprocess.CompletedProcess[str]:
     bindir = build_env(root, build_dir_mode=build_dir_mode)
+    if probe is not None:
+        # Only override --version: a successful mock build must not hide a bad probe.
+        tool, banner, status = probe
+        stub = bindir / tool
+        stub.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f"  echo {shlex.quote(banner)}\n"
+            f"  exit {status}\n"
+            "fi\n" + stub.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
     source = VERIFY_ENV_SH.read_text(encoding="utf-8")
     source = source.replace("/etc/os-release", str(root / "etc" / "os-release"))
     source = source.replace("/lib/modules/", str(root / "lib" / "modules") + os.sep)
@@ -172,6 +185,47 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertIn("Kbuild Makefile exists", proc.stdout)
         self.assertIn("Environment is ready for kernel development", proc.stdout)
 
+    def check_probe(self, tool, banner, status, error=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_verify_env(
+                Path(tmp).resolve(),
+                self.bash,
+                build_dir_mode="valid_symlink",
+                probe=(tool, banner, status),
+            )
+        self.assertIn("Test module compiled successfully", proc.stdout)
+        self.assertEqual(proc.returncode, int(error is not None), proc.stdout + proc.stderr)
+        if error:
+            self.assertIn(error, proc.stdout)
+            self.assertNotIn("Environment is ready", proc.stdout)
+        else:
+            self.assertIn("Environment is ready", proc.stdout)
+
+    def test_minimum_tool_versions_pass(self) -> None:
+        self.check_probe("gcc", "gcc (GCC) 10.0.0 20200501 (Anolis 10.0.0-1)", 0)
+        self.check_probe("make", "GNU Make 4.0\nBuilt for x86_64", 0)
+
+    def test_old_gcc_fails_despite_distribution_numbers(self) -> None:
+        self.check_probe("gcc", "gcc (Ubuntu 9.5.0-1~22.04) 9.5.0", 0, "GCC >= 10.0")
+
+    def test_old_make_fails(self) -> None:
+        self.check_probe("make", "GNU Make 3.82", 0, "Make >= 4.0")
+
+    def test_failed_probes_do_not_pass_even_with_output(self) -> None:
+        for tool, banner in (
+            ("gcc", "gcc (GCC) 12.3"),
+            ("make", "GNU Make 4.3"),
+            ("kmod", "kmod version 28"),
+        ):
+            with self.subTest(tool=tool):
+                self.check_probe(tool, banner, 127, f"{tool} --version failed")
+
+    def test_unknown_banners_do_not_pass(self) -> None:
+        with self.subTest(tool="gcc"):
+            self.check_probe("gcc", "unknown compiler 14.0", 0, "GCC >= 10.0")
+        with self.subTest(tool="make"):
+            self.check_probe("make", "GNU Make unknown", 0, "Make >= 4.0")
+
     def test_dangling_build_symlink_does_not_report_build_dir_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -207,6 +261,26 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertNotIn("Build directory exists:", proc.stdout)
         self.assertIn("Build directory not found:", proc.stdout)
+
+    def test_failed_optional_tool_probes_warn_instead_of_passing(self) -> None:
+        for tool, banner, status in (
+            ("git", "git version 2.43.0", 127),
+            ("git", "", 0),
+            ("ccache", "ccache version 4.9", 127),
+            ("ccache", "", 0),
+        ):
+            with self.subTest(tool=tool, status=status, banner=banner):
+                with tempfile.TemporaryDirectory() as tmp:
+                    proc = run_verify_env(
+                        Path(tmp).resolve(),
+                        self.bash,
+                        build_dir_mode="valid_symlink",
+                        probe=(tool, banner, status),
+                    )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"{tool} --version failed (optional)", proc.stdout)
+                if banner:
+                    self.assertNotIn(banner, proc.stdout)
 
 
 if __name__ == "__main__":

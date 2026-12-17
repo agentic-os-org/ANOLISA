@@ -39,6 +39,131 @@ fn redacts_suffixed_secret_key_assignments() {
 }
 
 #[test]
+fn redacts_quoted_values_without_consuming_json_siblings() {
+    for (input, expected) in [
+        (
+            r#"{"API_KEY_V2":"secret-value","next":"ok"}"#,
+            r#"{"API_KEY_V2":<redacted>,"next":"ok"}"#,
+        ),
+        (r#"{"token":"secret-value"}"#, r#"{"token":<redacted>}"#),
+        (
+            r#"{"password":'secret-value',"next":"ok"}"#,
+            r#"{"password":<redacted>,"next":"ok"}"#,
+        ),
+        (
+            r#"run --token="secret-value" --region cn"#,
+            r#"run --token=<redacted> --region cn"#,
+        ),
+        (
+            r#"{"cookie":"secret-value","next":"ok"}"#,
+            r#"{"cookie":<redacted>,"next":"ok"}"#,
+        ),
+        (
+            "run --password \"joined secret\"tail --region cn",
+            "run --password <redacted> --region cn",
+        ),
+        (
+            r#"run --token="tok-secret","next":"ok"}"#,
+            r#"run --token=<redacted>,"next":"ok"}"#,
+        ),
+        (
+            r#"{"outer":{"token":"secret-value"},"next":"ok"}"#,
+            r#"{"outer":{"token":<redacted>},"next":"ok"}"#,
+        ),
+        (
+            r#"{"outer":{"inner":{"token":"secret-value"}}}"#,
+            r#"{"outer":{"inner":{"token":<redacted>}}}"#,
+        ),
+    ] {
+        let (redacted, changed) = redact_sensitive_text(input);
+
+        assert!(changed, "{input}");
+        assert_eq!(redacted, expected, "{input}");
+    }
+}
+
+#[test]
+fn keeps_redacting_the_whole_value_around_a_closing_quote() {
+    for (input, expected) in [
+        (
+            r#"run --password="part1",part2 --region cn"#,
+            r#"run --password=<redacted> --region cn"#,
+        ),
+        (
+            r#"run --password="part1"}tail --region cn"#,
+            r#"run --password=<redacted> --region cn"#,
+        ),
+        (
+            r#"API_KEY="part1",part2 next=ok"#,
+            r#"API_KEY=<redacted> next=ok"#,
+        ),
+        (
+            r#"cookie="part1",part2 next=ok"#,
+            r#"cookie=<redacted> next=ok"#,
+        ),
+        (
+            r"run --password \scritic-region --region cn",
+            r"run --password <redacted> --region cn",
+        ),
+        (
+            r"API_KEY=\scritic-value next=ok",
+            r"API_KEY=<redacted> next=ok",
+        ),
+        (
+            r"cookie=\scritic-value next=ok",
+            r"cookie=<redacted> next=ok",
+        ),
+        (
+            r#"run --password="p1"},p2 --region cn"#,
+            r#"run --password=<redacted> --region cn"#,
+        ),
+        (
+            r#"run --password="p1"}}p2 --region cn"#,
+            r#"run --password=<redacted> --region cn"#,
+        ),
+        (
+            r#"API_KEY="p1"},p2 next=ok"#,
+            r#"API_KEY=<redacted> next=ok"#,
+        ),
+        (
+            r#"API_KEY="p1"}}p2 next=ok"#,
+            r#"API_KEY=<redacted> next=ok"#,
+        ),
+        (r#"cookie="p1"},p2 next=ok"#, r#"cookie=<redacted> next=ok"#),
+        (r#"cookie="p1"}}p2 next=ok"#, r#"cookie=<redacted> next=ok"#),
+    ] {
+        let (redacted, changed) = redact_sensitive_text(input);
+
+        assert!(changed, "{input}");
+        assert_eq!(redacted, expected, "{input}");
+    }
+}
+
+#[test]
+fn redacts_append_assignments_like_plain_assignments() {
+    let input = concat!(
+        "MY_SECRET_KEY+=append-secret-value ",
+        "TOKEN+=appended-token /usr/bin/true ",
+        "token_type+=ordinary_value next=ok"
+    );
+
+    let (redacted, changed) = redact_sensitive_text(input);
+
+    assert!(changed);
+    for secret in ["append-secret-value", "appended-token"] {
+        assert!(!redacted.contains(secret), "{redacted}");
+    }
+    for expected in [
+        "MY_SECRET_KEY+=<redacted>",
+        "TOKEN+=<redacted>",
+        "token_type+=ordinary_value",
+        "next=ok",
+    ] {
+        assert!(redacted.contains(expected), "{redacted}");
+    }
+}
+
+#[test]
 fn redacts_sensitive_patterns_adjacent_to_cjk_text() {
     for secret in [
         "ghp_abcdefghijklmnopqrstuvwxyz123456",

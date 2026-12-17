@@ -15,7 +15,12 @@ class HermesFullRerunTest(unittest.TestCase):
         # Use the real option parser and only the steps that reuse the venv.
         script = source[: source.index("# Helper functions")]
         script += "VENV_DEPS_OK=false\n"
-        for name in ("check_venv_deps_satisfied", "setup_venv", "install_deps"):
+        for name in (
+            "check_venv_deps_satisfied",
+            "setup_venv",
+            "install_deps",
+            "install_python_packages",
+        ):
             start = source.index(f"{name}() {{")
             script += source[start : source.index("\n}", start) + 2] + "\n"
         script += r"""

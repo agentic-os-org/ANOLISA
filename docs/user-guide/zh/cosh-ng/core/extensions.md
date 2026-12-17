@@ -33,7 +33,10 @@ Extension 可以打包 Skills、Hooks、MCP server、设置、上下文或 Agent
 /extensions cancel <operation-id>
 ```
 
-确认前检查来源和能力差异。使用 `/extensions enable <name>`、`/extensions disable <name>` 和 `/extensions reload` 控制已安装的软件包。如果系统目录和用户目录同时找到同一个 Extension，请明确选择来源：
+确认前检查来源和能力差异。`cancel` 只放弃仍在等待确认的操作：取消已提交的
+operation id 会返回 `extension_operation_already_committed`，取消从未存在的
+operation id 会返回 `extension_operation_not_found`。使用 `/extensions enable <name>`、
+`/extensions disable <name>` 和 `/extensions reload` 控制已安装的软件包。如果系统目录和用户目录同时找到同一个 Extension，请明确选择来源：
 
 ```text
 /extensions select-source <name> user

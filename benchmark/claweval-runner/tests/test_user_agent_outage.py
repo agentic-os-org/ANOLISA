@@ -1,0 +1,135 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for UserAgent failures in ClawEval dialogues."""
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from ce_runner import agent
+
+
+@pytest.fixture(autouse=True)
+def _clear_error():
+    agent._clear_agent_error()
+    yield
+    agent._clear_agent_error()
+
+
+def _failing_openai(exc: Exception) -> MagicMock:
+    sdk = MagicMock()
+    sdk.OpenAI.return_value.chat.completions.create.side_effect = exc
+    return sdk
+
+
+def _replying_openai(text: str) -> MagicMock:
+    sdk = MagicMock()
+    response = MagicMock()
+    response.choices[0].message.content = text
+    sdk.OpenAI.return_value.chat.completions.create.return_value = response
+    return sdk
+
+
+def _write_task(tmp_path: Path) -> Path:
+    task = tmp_path / "task.yaml"
+    task.write_text(
+        "task_id: C01\n"
+        "prompt: Ask for a date\n"
+        "user_agent:\n"
+        "  enabled: true\n"
+        "  persona: p\n"
+        "  max_rounds: 3\n",
+        encoding="utf-8",
+    )
+    return task
+
+
+def _write_transcript(tmp_path: Path) -> Path:
+    transcript = tmp_path / "first.jsonl"
+    transcript.write_text(
+        '{"type":"message","message":{"role":"assistant",'
+        '"content":"Which day?"}}\n',
+        encoding="utf-8",
+    )
+    return transcript
+
+
+def test_ua_outage_marks_failed_dialogue_as_error(tmp_path):
+    task = _write_task(tmp_path)
+    transcript = _write_transcript(tmp_path)
+    sdk = _failing_openai(TimeoutError())
+    cfg = {"model_id": "offline", "api_key": "offline", "base_url": "http://localhost"}
+
+    with (
+        patch.dict("sys.modules", {"openai": sdk}),
+        patch.object(agent, "run_agent", return_value=str(transcript)),
+        patch.object(agent.time, "sleep") as pause,
+        patch.object(agent, "_run_agent_continue") as continue_run,
+    ):
+        session = agent.run_agent_with_user_agent("C01-t1", str(task), 10, cfg)
+
+    assert not session
+    assert "user_agent_llm_failed_after_10_retries" in agent.last_agent_error()
+    assert sdk.OpenAI.return_value.chat.completions.create.call_count == 10
+    assert pause.call_count == 10
+    continue_run.assert_not_called()
+    assert transcript.is_file()
+
+
+def test_ua_blank_reply_is_an_error_not_satisfaction(tmp_path):
+    task = _write_task(tmp_path)
+    transcript = _write_transcript(tmp_path)
+    sdk = _replying_openai("   ")
+    cfg = {"model_id": "offline", "api_key": "offline", "base_url": "http://localhost"}
+
+    with (
+        patch.dict("sys.modules", {"openai": sdk}),
+        patch.object(agent, "run_agent", return_value=str(transcript)),
+    ):
+        session = agent.run_agent_with_user_agent("C01-t1", str(task), 10, cfg)
+
+    assert not session
+    assert agent.last_agent_error() == "user_agent_llm_empty_response"
+
+
+def test_ua_missing_openai_reports_unavailable(tmp_path):
+    cfg = {"model_id": "offline", "api_key": "offline", "base_url": "http://localhost"}
+
+    with patch.dict("sys.modules", {"openai": None}):
+        reply = agent._call_user_agent_llm(cfg, "persona", [])
+
+    assert reply is None
+    assert "user_agent_llm_unavailable" in agent.last_agent_error()
+
+
+def test_ua_done_still_completes_dialogue(tmp_path):
+    task = _write_task(tmp_path)
+    transcript = _write_transcript(tmp_path)
+    sdk = _replying_openai("[DONE]")
+    cfg = {"model_id": "offline", "api_key": "offline", "base_url": "http://localhost"}
+
+    with (
+        patch.dict("sys.modules", {"openai": sdk}),
+        patch.object(agent, "run_agent", return_value=str(transcript)),
+    ):
+        session = agent.run_agent_with_user_agent("C01-t1", str(task), 10, cfg)
+
+    assert session == str(transcript)
+    assert agent.last_agent_error() == ""

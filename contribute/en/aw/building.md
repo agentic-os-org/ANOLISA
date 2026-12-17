@@ -64,7 +64,7 @@ executable explicitly; installation paths are not discovered automatically.
 Use a clean source checkout and an empty absolute output directory:
 
 ```bash
-make -C distribution aw-packages VERSION=0.3.0 COMPONENTS='core sec-core tokenless ws-ckpt' \
+make -C distribution aw-packages VERSION=0.3.1 COMPONENTS='core sec-core tokenless ws-ckpt' \
   OUTPUT="$PWD/target/aw-packages"
 cd target/aw-packages
 sha256sum -c SHA256SUMS
@@ -74,10 +74,10 @@ The explicit `COMPONENTS` list selects independent archives:
 
 | Entry | Archive | Contents |
 | --- | --- | --- |
-| `core` | `aw-core-0.3.0-linux-<arch>.tar.gz` | `bin/aw`, ordinary installation Makefile and source/license documents |
-| `sec-core` | `aw-provider-sec-core-0.3.0-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, schema, examples and configuration templates |
-| `tokenless` | `aw-provider-tokenless-0.3.0-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, examples and configuration templates |
-| `ws-ckpt` | `aw-provider-ws-ckpt-0.3.0-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, bundled Skill, example and Qoder template |
+| `core` | `aw-core-0.3.1-linux-<arch>.tar.gz` | `bin/aw`, ordinary installation Makefile and source/license documents |
+| `sec-core` | `aw-provider-sec-core-0.3.1-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, schema, examples and configuration templates |
+| `tokenless` | `aw-provider-tokenless-0.3.1-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, examples and configuration templates |
+| `ws-ckpt` | `aw-provider-ws-ckpt-0.3.1-linux-<arch>.tar.gz` | Provider `package.json`, bridge payload, bundled Skill, example and Qoder template |
 
 Select one or more entries without `all` or a combined archive. `VERSION` labels
 artifacts; it does not select a source tag. `distribution/packaging/aw/` owns

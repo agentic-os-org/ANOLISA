@@ -428,6 +428,9 @@ pub enum InputError {
     /// `--code` was combined with a second source channel.
     #[error("Error: --code cannot be combined with --code-file or --stdin")]
     CodeSourceConflict,
+    /// The scan-code engine mode is neither `regex` nor `llm`.
+    #[error("Error: Invalid mode '{0}'. Choose from: regex, llm")]
+    InvalidCodeMode(String),
     /// Policy template file access failed.
     #[error("cannot read Policy template: {0}")]
     Read(#[from] std::io::Error),
@@ -477,7 +480,10 @@ impl InputError {
     #[must_use]
     pub const fn is_usage_hint(&self) -> bool {
         match self {
-            Self::EmptyCode | Self::Events(_) | Self::CodeSourceConflict => true,
+            Self::EmptyCode
+            | Self::Events(_)
+            | Self::CodeSourceConflict
+            | Self::InvalidCodeMode(_) => true,
             Self::ScanPrompt(error) => error.is_usage_hint(),
             Self::PiiRead(_)
             | Self::Observability(_)

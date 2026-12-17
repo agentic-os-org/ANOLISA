@@ -1,0 +1,88 @@
+"""Regression test for ANOLISA guide's local dependency verification."""
+import contextlib
+import importlib.util
+import io
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "others/anolisa-guide/scripts/setup_env.py"
+
+
+class SetupEnvironmentTests(unittest.TestCase):
+    def run_setup(self, *, install_status=0, imports_after=False, existing=False, args=()):
+        spec = importlib.util.spec_from_file_location("guide_setup", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        with tempfile.TemporaryDirectory() as tmp:
+            guide.VENV_DIR = Path(tmp) / "venv"
+            guide.CACHE_DIR = Path(tmp) / "docs"
+            venv_python = guide.get_venv_python()
+            imports_work = existing
+            calls = []
+
+            def create():
+                venv_python.parent.mkdir(parents=True, exist_ok=True)
+                venv_python.touch()
+
+            if existing:
+                create()
+
+            def run(command, **_):
+                if command[:3] == [sys.executable, "-m", "venv"]:
+                    calls.append("create")
+                    create()
+                    return subprocess.CompletedProcess(command, 0)
+                if command[:4] == [str(venv_python), "-m", "pip", "install"]:
+                    nonlocal imports_work
+                    calls.append("install")
+                    imports_work = imports_after
+                    return subprocess.CompletedProcess(command, install_status)
+                if command[:2] == [str(venv_python), "-c"]:
+                    calls.append("check")
+                    return subprocess.CompletedProcess(command, int(not imports_work))
+                raise AssertionError(f"Unexpected command: {command[:3]}")
+
+            out = io.StringIO()
+            with (
+                contextlib.redirect_stdout(out),
+                patch.object(guide.sys, "argv", [str(SCRIPT), *args]),
+                patch.object(guide.subprocess, "run", side_effect=run),
+                self.assertRaises(SystemExit) as exit_call,
+            ):
+                guide.main()
+            return exit_call.exception.code, out.getvalue(), calls
+
+    def test_pip_success_does_not_imply_importable_dependencies(self):
+        status, output, calls = self.run_setup()
+        self.assertEqual(status, 1, output)
+        self.assertNotIn("[完成]", output)
+        self.assertEqual(calls, ["create", "install", "check"])
+
+    def test_fresh_working_environment_reports_success(self):
+        status, output, _ = self.run_setup(imports_after=True)
+        self.assertEqual(status, 0, output)
+        self.assertIn("[完成]", output)
+
+    def test_existing_working_environment_is_reused(self):
+        status, output, calls = self.run_setup(existing=True)
+        self.assertEqual(status, 0, output)
+        self.assertEqual(calls, ["check"])
+
+    def test_failed_pip_never_reports_success(self):
+        status, output, calls = self.run_setup(install_status=1)
+        self.assertEqual(status, 1, output)
+        self.assertEqual(calls, ["create", "install"])
+
+    def test_check_only_has_no_install(self):
+        status, output, calls = self.run_setup(args=("--check",))
+        self.assertEqual(status, 1, output)
+        self.assertIn("NOT_READY", output)
+        self.assertEqual(calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

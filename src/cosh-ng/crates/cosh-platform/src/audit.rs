@@ -10,6 +10,7 @@ pub mod log;
 pub mod policy;
 pub mod query;
 pub mod reader;
+mod readonly_guard;
 pub mod redact;
 pub mod retention;
 pub mod state;

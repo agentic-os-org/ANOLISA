@@ -1,8 +1,8 @@
 //! Cross-field constraints for desired configuration; no capability discovery.
 
-use crate::{requirements::step_enabled, Error};
+use crate::{requirements::step_enabled, service_paths, Error};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::Path};
 
 fn require(condition: bool, path: &str, reason: &'static str) -> Result<(), Error> {
     if condition {
@@ -15,10 +15,38 @@ fn require(condition: bool, path: &str, reason: &'static str) -> Result<(), Erro
     }
 }
 
+fn validate_daemon_paths(daemon: &Value) -> Result<(), Error> {
+    use service_paths::Error as PathError;
+
+    const STATE: &str = "/spec/daemon/state_dir";
+    const ENDPOINT: &str = "/spec/daemon/endpoint";
+    let state = daemon["state_dir"].as_str().ok_or(Error::InvalidSchema)?;
+    let endpoint = daemon["endpoint"].as_str().ok_or(Error::InvalidSchema)?;
+    let (path, reason) = match service_paths::resolve(Path::new(state), Path::new(endpoint)) {
+        // The launcher supplies the runtime directory when both fields are auto.
+        Ok(_) | Err(PathError::Unresolved) => return Ok(()),
+        Err(PathError::Absolute) => (
+            if state == "auto" { ENDPOINT } else { STATE },
+            "must be an absolute path without .. components",
+        ),
+        Err(PathError::EndpointName) => (ENDPOINT, "socket filename must be aw.sock"),
+        Err(PathError::Mismatch) => (ENDPOINT, "must match the absolute path <state_dir>/aw.sock"),
+        Err(PathError::TooLong) => (
+            if endpoint == "auto" { STATE } else { ENDPOINT },
+            "resolved aw.sock path must be shorter than 108 bytes",
+        ),
+    };
+    Err(Error::Invariant {
+        path: path.into(),
+        reason,
+    })
+}
+
 pub(super) fn validate(document: &Value) -> Result<(), Error> {
     // Called only after schema validation; these conversions still propagate a
     // visible error if the bundled shape and semantic validator ever diverge.
     let spec = &document["spec"];
+    validate_daemon_paths(&spec["daemon"])?;
     let mut adapters = BTreeSet::new();
     let agents = spec["agents"].as_object().ok_or(Error::InvalidSchema)?;
     for (name, agent) in agents {

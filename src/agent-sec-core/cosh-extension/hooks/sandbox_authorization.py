@@ -20,6 +20,7 @@ from typing import Any
 
 ALL_SHELL_ENV = "AGENT_SEC_COSH_SANDBOX_ALL_SHELL"
 SOURCE_ENV = "AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE"
+APPROVAL_ENV = "AGENT_SEC_COSH_SANDBOX_APPROVAL_MODE"
 RUNTIME_ENV = "AGENT_SEC_COSH_SANDBOX_RUNTIME_PERMISSIONS"
 # Leave time for Python startup and error projection inside the 60 s / 15 s hooks.
 PREPARE_TIMEOUT = 55
@@ -40,6 +41,14 @@ def all_shell_enabled() -> bool:
     if normalized in ("0", "false"):
         return False
     raise ValueError(f"{ALL_SHELL_ENV} must be 1/true or 0/false")
+
+
+def guardian_mode() -> str:
+    """An unknown mode can never opt the user into model review."""
+    value = os.environ.get(APPROVAL_ENV, "manual")
+    if value not in ("manual", "auto", "shadow"):
+        raise ValueError(f"{APPROVAL_ENV} must be manual, shadow or auto")
+    return value
 
 
 def _display(value: str) -> str:
@@ -181,9 +190,12 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
         if executable is None:
             raise ValueError("agent-sec-cli is required for sandbox authorization")
         payload = dict(input_data)
+        payload.pop("guardian", None)
+        payload.pop("command_mode", None)
         payload["tool_input"] = {"command": command}
         extra = []
         if source == "command":
+            mode = guardian_mode()
             preset = os.environ.get(RUNTIME_ENV)
             if preset is not None and not os.path.isabs(preset):
                 raise ValueError(
@@ -203,7 +215,16 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
                 for key in ("session_id", "run_id")
                 if key in input_data
             }
-            payload.update(cwd=cwd, tool_input={"command": command})
+            tool_input: dict[str, Any] = {"command": command}
+            original = input_data.get("tool_input")
+            if isinstance(original, dict) and "additional_permissions" in original:
+                extra_request = original["additional_permissions"]
+                if not isinstance(extra_request, dict) or not extra_request:
+                    raise ValueError("invalid additional permission request")
+                tool_input["additional_permissions"] = extra_request
+            payload.update(cwd=cwd, tool_input=tool_input, command_mode=True)
+            if mode != "manual":
+                payload["guardian"] = mode
             proposal = _propose(executable, command, cwd, deadline)
             temporary = tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", suffix=".cedar"
@@ -226,8 +247,15 @@ def prepare_authorized(input_data: dict[str, Any], command: str) -> dict[str, An
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             raise ValueError("sandbox authorization time budget exhausted")
-        # FinishRun, evaluate and accept/report share the remaining subprocess budget.
-        rpc_ms = max(1, int(min(5, (remaining - 1) / 3) * 1000))
+        # The CLI caps each local authorization call at five seconds. Give review
+        # the remaining budget without extending the outer preparation deadline.
+        budget = remaining - 1
+        if "guardian" in payload:
+            local = min(5, budget / 4)
+            rpc_seconds = min(20, budget - 3 * local)
+        else:
+            rpc_seconds = min(5, budget / 3)
+        rpc_ms = max(1, int(rpc_seconds * 1000))
         result = subprocess.run(
             [
                 executable,

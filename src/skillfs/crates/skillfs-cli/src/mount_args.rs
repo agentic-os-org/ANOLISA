@@ -85,7 +85,7 @@ pub(super) struct Mount {
     /// External command used by the legacy scan/resolve security flow.
     ///
     /// SkillFS appends `scan <skill_dir> --json` and
-    /// `resolve <skill_dir> --json`. Mutually exclusive with
+    /// `resolve <skill_dir> --json`. Requires `--security`. Mutually exclusive with
     /// `--activation-mode file`.
     #[arg(long, value_name = "COMMAND", help_heading = help_text::HEADING_SECURITY)]
     pub(super) decision_command: Option<String>,

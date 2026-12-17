@@ -188,6 +188,76 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertEqual(config_path.read_text(encoding="utf-8"), original)
             self.assertEqual(list(qwenpaw_dir.glob(".config.json.*")), [])
 
+    def test_late_template_failure_preserves_the_whole_config_set(self) -> None:
+        for name, content in (
+            ("dashscope.json", None),
+            ("active_model.json", "{invalid"),
+            ("active_model.json", "{}"),
+        ):
+            with (
+                self.subTest(template=name, content=content),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                tmp = Path(td)
+                skill = tmp / "install-qwenpaw"
+                shutil.copytree(SKILL_DIR, skill)
+                template = skill / "reference" / name
+                if content is None:
+                    template.unlink()
+                else:
+                    template.write_text(content, encoding="utf-8")
+
+                home = tmp / "home"
+                providers = home / ".qwenpaw.secret" / "providers"
+                previous = {
+                    home / ".qwenpaw" / "config.json": b'{"channels": {}}\n',
+                    providers / "builtin" / "dashscope.json": b'{"id": "local"}\n',
+                    providers / "active_model.json": b'{"model": "old"}\n',
+                }
+                for path, original in previous.items():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(original)
+                    path.chmod(0o600)
+
+                stubs = tmp / "stubs"
+                _create_stubs(stubs)
+                res = self._run_setup(
+                    home,
+                    stubs,
+                    "sk-test",
+                    "ding-test",
+                    "test",
+                    script=skill / "scripts" / "setup.sh",
+                )
+                self.assertNotEqual(res.returncode, 0)
+                for path, original in previous.items():
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(_mode_of(path), 0o600)
+                    self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+                self.assertIn(name, res.stderr)
+
+    def test_blocked_model_path_does_not_publish_a_partial_install(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            providers = home / ".qwenpaw.secret" / "providers"
+            model = providers / "active_model.json"
+            model.mkdir(parents=True)
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-test", "ding-test", "test")
+
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("active_model.json", res.stderr)
+            self.assertTrue(model.is_dir())
+            for path in (
+                home / ".qwenpaw" / "config.json",
+                providers / "builtin" / "dashscope.json",
+            ):
+                self.assertFalse(path.exists())
+                self.assertEqual(list(path.parent.glob(f".{path.name}.*")), [])
+
     def test_home_with_single_quote_and_space_passes_json_validation(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -200,6 +270,66 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
             self.assertIn("JSON OK:", res.stdout)
             self.assertNotIn("JSON ERROR:", res.stdout)
+
+    def test_markdown_copy_replaces_symlinks_without_writing_targets(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+
+            external = tmp / "external-secret.md"
+            external.write_text("DO NOT OVERWRITE\n", encoding="utf-8")
+            soul = qwenpaw_dir / "SOUL.md"
+            soul.symlink_to(external)
+
+            dangling = qwenpaw_dir / "MEMORY.md"
+            dangling.symlink_to(tmp / "nonexistent-memory.md")
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            self.assertFalse(soul.is_symlink())
+            self.assertTrue(soul.is_file())
+            self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT OVERWRITE\n")
+            self.assertFalse(dangling.is_symlink())
+            self.assertTrue(dangling.is_file())
+            self.assertEqual(list(qwenpaw_dir.glob(".SOUL.md.*")), [])
+
+    def test_rejects_symlinked_qwenpaw_dir_without_writing_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            external = tmp / "external-qwenpaw"
+            external.mkdir()
+            (home / ".qwenpaw").symlink_to(external)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(list(external.iterdir()), [])
+
+    def test_rejects_symlinked_qwenpaw_log_without_clobbering_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            external = tmp / "external-log.txt"
+            external.write_text("DO NOT CLOBBER\n", encoding="utf-8")
+            (qwenpaw_dir / "qwenpaw.log").symlink_to(external)
+
+            stubs = tmp / "stubs"
+            _create_stubs(stubs)
+
+            res = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT CLOBBER\n")
 
 
 if __name__ == "__main__":

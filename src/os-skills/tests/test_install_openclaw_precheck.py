@@ -204,6 +204,46 @@ class OpenClawPrecheckTests(unittest.TestCase):
                 self.assertTrue(actions[expected_action].call_args.args[0].dry_run)
                 actions["install_openclaw"].assert_not_called()
 
+    def test_dry_run_can_use_planned_npm(self) -> None:
+        for manager in ("dnf", "yum"):
+            with self.subTest(manager=manager):
+                available = {manager, "sudo", "env"}
+                argv = [
+                    str(SCRIPT), "--dry-run", "--skip-preflight", "--skip-tokenless",
+                    "--skip-gateway", "--api-key", "test-placeholder-key",
+                ]
+                output = io.StringIO()
+                before = self.snapshot(self.root)
+                with (
+                    patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+                    patch.object(sys, "argv", argv),
+                    patch.object(os, "geteuid", return_value=1000),
+                    patch.object(
+                        self.installer,
+                        "find_command",
+                        side_effect=lambda name, **_: name if name in available else "",
+                    ),
+                    patch.object(self.installer, "command_output", return_value=""),
+                    patch.object(
+                        self.installer.subprocess,
+                        "run",
+                        side_effect=AssertionError("unexpected host command"),
+                    ),
+                    patch.object(
+                        self.installer.urllib.request,
+                        "urlopen",
+                        side_effect=AssertionError("unexpected network call"),
+                    ),
+                    redirect_stdout(output),
+                ):
+                    self.installer.main()
+
+                plan = output.getvalue()
+                self.assertIn(f"{manager} install -y nodejs nodejs-npm", plan)
+                self.assertIn("npm install -g openclaw@latest", plan)
+                self.assertIn("would write OpenClaw config", plan)
+                self.assertEqual(self.snapshot(self.root), before)
+
     def test_automatic_install_precheck_can_plan_a_missing_cli(self) -> None:
         config = self.root / "automatic" / "openclaw.json"
         before = self.snapshot(self.root)

@@ -53,7 +53,7 @@ pub struct ReleaseArtifact {
     /// Architecture selector matching [`current_arch`].
     pub arch: String,
 
-    /// Download URL for the gzipped tar archive containing the CLI binary.
+    /// Download URL for the gzipped tar archive containing the CLI and optional telemetry worker.
     pub url: String,
 
     /// Expected SHA256 digest of the tar.gz archive.
@@ -449,7 +449,11 @@ pub fn download_with_progress(
 
 // -- Binary replacement -----------------------------------------------
 
-/// Download the new binary and atomically replace the current executable.
+/// Download and replace the CLI and its optional sibling telemetry worker.
+///
+/// Each rename is atomic, but the pair is not a crash-atomic transaction.
+/// A CLI-only archive retires the previous worker so discovery falls back to
+/// the updated CLI. Ordinary replacement failures restore both programs.
 ///
 /// An exclusive lock derived from `current_exe` (`{exe}.update-lock`) is
 /// held for the duration, preventing concurrent self-updates targeting
@@ -490,10 +494,29 @@ pub fn perform_update(
         on_progress,
     )?;
 
-    // Extract the binary from the verified archive.
-    let extract_result = extract_binary_from_archive(&archive, &staging);
+    // One verified archive carries both programs; legacy CLI-only archives
+    // still upgrade.
+    let worker = current_exe.with_file_name(crate::telemetry::TELEMETRY_WORKER_BIN);
+    let worker_staging = staging_path(&worker);
+    let worker_backup = backup_path(&worker);
+    let extract_result = (|| {
+        clean_staging(&worker_staging)?;
+        extract_binary_from_archive(&archive, &staging)?;
+        extract_named_binary(
+            &archive,
+            &worker_staging,
+            crate::telemetry::TELEMETRY_WORKER_BIN,
+        )
+    })();
     let _ = fs::remove_file(&archive);
-    extract_result?;
+    let has_worker = match extract_result {
+        Ok(found) => found,
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(&worker_staging);
+            return Err(error);
+        }
+    };
 
     let orig_meta = fs::metadata(current_exe).map_err(|source| SelfUpdateError::Io {
         path: current_exe.to_path_buf(),
@@ -528,24 +551,122 @@ pub fn perform_update(
         })?;
     }
 
-    // The executable path never disappears on same-filesystem rename.
-    if let Err(err) = rename_or_copy(&staging, current_exe) {
-        if let Err(rb_err) = rename_or_copy(&backup, current_exe) {
-            let _ = fs::remove_file(&staging);
-            return Err(SelfUpdateError::RollbackFailed {
-                path: current_exe.to_path_buf(),
-                source: match rb_err {
-                    SelfUpdateError::Io { source, .. } => source,
-                    _ => io::Error::other(rb_err.to_string()),
-                },
+    let replacement = (|| {
+        if has_worker {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                apply_original_ownership(&worker_staging, &orig_meta);
+                // The worker runs unprivileged, so it mirrors the CLI's mode
+                // with the elevated bits dropped — never a widened 0755.
+                fs::set_permissions(
+                    &worker_staging,
+                    fs::Permissions::from_mode(worker_mode(&orig_meta)),
+                )
+                .map_err(|source| SelfUpdateError::Io {
+                    path: worker_staging.clone(),
+                    source,
+                })?;
+            }
+        }
+        replace_binary_pair(
+            current_exe,
+            &worker,
+            &staging,
+            has_worker.then_some(worker_staging.as_path()),
+        )
+    })();
+    if let Err(error) = replacement {
+        let _ = fs::remove_file(&staging);
+        let _ = fs::remove_file(&worker_staging);
+        // Preserve backups only when rollback failed and they may be the
+        // sole recovery copy; otherwise clean up the transaction leftovers.
+        if !matches!(error, SelfUpdateError::RollbackFailed { .. }) {
+            let _ = fs::remove_file(&backup);
+            let _ = fs::remove_file(&worker_backup);
+        }
+        return Err(error);
+    }
+    let _ = fs::remove_file(&backup);
+    let _ = fs::remove_file(&worker_backup);
+
+    Ok(())
+}
+
+// Replace the worker first and commit the CLI last; a failed second step
+// restores the original worker.
+fn replace_binary_pair(
+    cli: &Path,
+    worker: &Path,
+    cli_staging: &Path,
+    worker_staging: Option<&Path>,
+) -> Result<(), SelfUpdateError> {
+    let worker_backup = backup_path(worker);
+    clean_staging(&worker_backup)?;
+    let had_worker = match fs::symlink_metadata(worker) {
+        Ok(meta) if meta.is_file() => {
+            fs::hard_link(worker, &worker_backup).map_err(|source| {
+                SelfUpdateError::BackupFailed {
+                    path: worker_backup.clone(),
+                    source,
+                }
+            })?;
+            true
+        }
+        Ok(_) => {
+            return Err(SelfUpdateError::Io {
+                path: worker.to_path_buf(),
+                source: io::Error::other("telemetry worker must be a regular file, not a symlink"),
             });
         }
-        let _ = fs::remove_file(&staging);
-        return Err(err);
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(source) => {
+            return Err(SelfUpdateError::Io {
+                path: worker.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let replace_worker = if let Some(staging) = worker_staging {
+        rename_or_copy(staging, worker)
+    } else if had_worker {
+        // A CLI-only release must not keep executing a retired old worker.
+        fs::remove_file(worker).map_err(|source| SelfUpdateError::Io {
+            path: worker.to_path_buf(),
+            source,
+        })
+    } else {
+        Ok(())
+    };
+    let result = replace_worker.and_then(|()| {
+        if let Err(error) = rename_or_copy(cli_staging, cli) {
+            rename_or_copy(&backup_path(cli), cli).map_err(|rollback| {
+                SelfUpdateError::RollbackFailed {
+                    path: cli.to_path_buf(),
+                    source: io::Error::other(rollback.to_string()),
+                }
+            })?;
+            return Err(error);
+        }
+        Ok(())
+    });
+    if let Err(error) = result {
+        let rollback = if had_worker {
+            rename_or_copy(&worker_backup, worker)
+        } else if worker_staging.is_some() && worker.exists() {
+            fs::remove_file(worker).map_err(|source| SelfUpdateError::Io {
+                path: worker.to_path_buf(),
+                source,
+            })
+        } else {
+            Ok(())
+        };
+        rollback.map_err(|error| SelfUpdateError::RollbackFailed {
+            path: worker.to_path_buf(),
+            source: io::Error::other(error.to_string()),
+        })?;
+        return Err(error);
     }
-
-    let _ = fs::remove_file(&backup);
-
     Ok(())
 }
 
@@ -618,6 +739,20 @@ fn apply_original_ownership(path: &Path, orig_meta: &fs::Metadata) {
     );
 }
 
+/// Mode applied to the telemetry worker: the CLI's own mode with the
+/// setuid/setgid/sticky bits dropped.
+///
+/// The worker runs unprivileged beside the CLI, so it must never carry the
+/// elevated bits. Everything else — including a hardened 0700/0750 install —
+/// carries over, so `update self` cannot silently widen permissions the
+/// operator chose for the pair (the worker is executable by the same users
+/// as the CLI, and `telemetry upload` needs no root).
+#[cfg(unix)]
+fn worker_mode(orig_meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    orig_meta.permissions().mode() & !0o7000
+}
+
 fn clean_staging(staging: &Path) -> Result<(), SelfUpdateError> {
     match fs::symlink_metadata(staging) {
         Ok(meta) if meta.file_type().is_symlink() => Err(SelfUpdateError::Io {
@@ -660,14 +795,29 @@ fn backup_path(current_exe: &Path) -> PathBuf {
 /// Extract the `anolisa` binary from a gzipped tar archive.
 ///
 /// Searches for an entry whose file name is exactly `anolisa` (at any
-/// nesting depth). The first match is written to `dest`.
+/// nesting depth). Duplicate binary entries are rejected.
 fn extract_binary_from_archive(archive_file: &Path, dest: &Path) -> Result<(), SelfUpdateError> {
+    if extract_named_binary(archive_file, dest, "anolisa")? {
+        Ok(())
+    } else {
+        Err(SelfUpdateError::ExtractFailed {
+            reason: "archive does not contain a regular file named 'anolisa'".to_string(),
+        })
+    }
+}
+
+fn extract_named_binary(
+    archive_file: &Path,
+    dest: &Path,
+    name: &str,
+) -> Result<bool, SelfUpdateError> {
     let file = File::open(archive_file).map_err(|source| SelfUpdateError::Io {
         path: archive_file.to_path_buf(),
         source,
     })?;
     let decoder = GzDecoder::new(BufReader::new(file));
     let mut tar = Archive::new(decoder);
+    let mut found = false;
 
     for entry in tar.entries().map_err(|e| SelfUpdateError::ExtractFailed {
         reason: format!("cannot read tar entries: {e}"),
@@ -676,16 +826,22 @@ fn extract_binary_from_archive(archive_file: &Path, dest: &Path) -> Result<(), S
             reason: format!("corrupt tar entry: {e}"),
         })?;
 
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-
         let path = entry.path().map_err(|e| SelfUpdateError::ExtractFailed {
             reason: format!("invalid entry path: {e}"),
         })?;
         let file_name = path.file_name().unwrap_or_default();
-        if file_name != "anolisa" {
+        if file_name != name || entry.header().entry_type().is_dir() {
             continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            return Err(SelfUpdateError::ExtractFailed {
+                reason: format!("archive entry {name} must be a regular file"),
+            });
+        }
+        if found {
+            return Err(SelfUpdateError::ExtractFailed {
+                reason: format!("archive contains duplicate {name} entries"),
+            });
         }
 
         let declared_size = entry.header().size().unwrap_or(0);
@@ -723,12 +879,10 @@ fn extract_binary_from_archive(archive_file: &Path, dest: &Path) -> Result<(), S
             });
         }
 
-        return Ok(());
+        found = true;
     }
 
-    Err(SelfUpdateError::ExtractFailed {
-        reason: "archive does not contain a regular file named 'anolisa'".to_string(),
-    })
+    Ok(found)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -904,6 +1058,246 @@ mod tests {
         assert!(m.artifact_for("darwin", "x86_64").is_none());
     }
 
+    fn make_pair_archive(worker: Option<&[u8]>) -> Vec<u8> {
+        use flate2::{Compression, write::GzEncoder};
+        let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        let mut files = vec![("bin/anolisa", b"new-cli".as_slice())];
+        if let Some(worker) = worker {
+            files.push(("bin/anolisa-telemetry", worker));
+        }
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, name, data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn update_replaces_or_retires_worker_from_the_same_archive() {
+        for payload in [Some(b"new-worker".as_slice()), None] {
+            let dir = tempdir().unwrap();
+            let cli = dir.path().join("anolisa");
+            let worker = dir.path().join("anolisa-telemetry");
+            fs::write(&cli, b"old-cli").unwrap();
+            fs::write(&worker, b"old-worker").unwrap();
+            let archive = make_pair_archive(payload);
+            let sha256 = sha256_of(&archive);
+            let size = archive.len() as u64;
+            let artifact = ReleaseArtifact {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                url: serve_once(Box::leak(archive.into_boxed_slice())),
+                sha256,
+                size: Some(size),
+            };
+            perform_update(&artifact, &cli, None).unwrap();
+            assert_eq!(fs::read(&cli).unwrap(), b"new-cli");
+            if let Some(payload) = payload {
+                assert_eq!(fs::read(&worker).unwrap(), payload);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    // The worker mirrors the CLI's own mode (here whatever
+                    // fs::write produced under the umask) with the elevated
+                    // bits dropped — the umask decides the exact value.
+                    let cli_mode = fs::metadata(&cli).unwrap().permissions().mode();
+                    assert_eq!(
+                        fs::metadata(&worker).unwrap().permissions().mode(),
+                        cli_mode & !0o7000
+                    );
+                }
+            } else {
+                assert!(!worker.exists());
+            }
+            assert!(!backup_path(&worker).exists());
+            assert!(!staging_path(&worker).exists());
+        }
+    }
+
+    #[test]
+    fn pair_replacement_rolls_back_worker_when_cli_commit_fails() {
+        for payload in [Some(b"new-worker".as_slice()), None] {
+            let dir = tempdir().unwrap();
+            let cli = dir.path().join("anolisa");
+            let worker = dir.path().join("anolisa-telemetry");
+            let staged = staging_path(&worker);
+            fs::write(&cli, b"old-cli").unwrap();
+            fs::hard_link(&cli, backup_path(&cli)).unwrap();
+            fs::write(&worker, b"old-worker").unwrap();
+            if let Some(payload) = payload {
+                fs::write(&staged, payload).unwrap();
+            }
+            let result = replace_binary_pair(
+                &cli,
+                &worker,
+                &staging_path(&cli),
+                payload.map(|_| staged.as_path()),
+            );
+            assert!(result.is_err());
+            assert_eq!(fs::read(&worker).unwrap(), b"old-worker");
+            assert_eq!(fs::read(&cli).unwrap(), b"old-cli");
+        }
+    }
+
+    #[test]
+    fn checksum_failure_preserves_both_installed_binaries() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("anolisa");
+        let worker = dir.path().join("anolisa-telemetry");
+        fs::write(&cli, b"old-cli").unwrap();
+        fs::write(&worker, b"old-worker").unwrap();
+        let archive = make_pair_archive(Some(b"new-worker"));
+        let artifact = ReleaseArtifact {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            url: serve_once(Box::leak(archive.into_boxed_slice())),
+            sha256: "0".repeat(64),
+            size: None,
+        };
+        assert!(matches!(
+            perform_update(&artifact, &cli, None),
+            Err(SelfUpdateError::ChecksumMismatch { .. })
+        ));
+        assert_eq!(fs::read(&cli).unwrap(), b"old-cli");
+        assert_eq!(fs::read(&worker).unwrap(), b"old-worker");
+    }
+
+    #[test]
+    fn update_installs_worker_for_a_legacy_cli() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("anolisa");
+        fs::write(&cli, b"old-cli").unwrap();
+        let archive = make_pair_archive(Some(b"new-worker"));
+        let artifact = ReleaseArtifact {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            sha256: sha256_of(&archive),
+            size: None,
+            url: serve_once(Box::leak(archive.into_boxed_slice())),
+        };
+        perform_update(&artifact, &cli, None).unwrap();
+        assert_eq!(
+            fs::read(cli.with_file_name("anolisa-telemetry")).unwrap(),
+            b"new-worker"
+        );
+        assert_eq!(fs::read(&cli).unwrap(), b"new-cli");
+    }
+
+    #[test]
+    fn pair_failure_removes_a_first_time_worker() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("anolisa");
+        let worker = cli.with_file_name("anolisa-telemetry");
+        fs::write(&cli, b"old-cli").unwrap();
+        fs::hard_link(&cli, backup_path(&cli)).unwrap();
+        let staged_worker = staging_path(&worker);
+        fs::write(&staged_worker, b"new-worker").unwrap();
+        assert!(
+            replace_binary_pair(&cli, &worker, &staging_path(&cli), Some(&staged_worker)).is_err()
+        );
+        assert_eq!(fs::read(&cli).unwrap(), b"old-cli");
+        assert!(!worker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pair_replacement_rejects_an_installed_worker_symlink() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("anolisa");
+        let worker = cli.with_file_name("anolisa-telemetry");
+        let target = dir.path().join("unrelated");
+        fs::write(&cli, b"old-cli").unwrap();
+        fs::write(&target, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&target, &worker).unwrap();
+        fs::write(staging_path(&cli), b"new-cli").unwrap();
+        assert!(replace_binary_pair(&cli, &worker, &staging_path(&cli), None).is_err());
+        assert_eq!(fs::read(&cli).unwrap(), b"old-cli");
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        assert!(
+            fs::symlink_metadata(&worker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_update_cleans_backup_when_worker_symlink_is_rejected() {
+        let dir = tempdir().unwrap();
+        let cli = dir.path().join("anolisa");
+        let worker = cli.with_file_name("anolisa-telemetry");
+        let target = dir.path().join("unrelated");
+        fs::write(&cli, b"old-cli").unwrap();
+        fs::write(&target, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&target, &worker).unwrap();
+        let archive = make_pair_archive(Some(b"new-worker"));
+        let sha256 = sha256_of(&archive);
+        let artifact = ReleaseArtifact {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            url: serve_once(Box::leak(archive.into_boxed_slice())),
+            sha256,
+            size: None,
+        };
+        assert!(perform_update(&artifact, &cli, None).is_err());
+        assert_eq!(fs::read(&cli).unwrap(), b"old-cli");
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated");
+        assert!(
+            fs::symlink_metadata(&worker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!backup_path(&cli).exists());
+        assert!(!backup_path(&worker).exists());
+        assert!(!staging_path(&cli).exists());
+        assert!(!staging_path(&worker).exists());
+    }
+
+    #[test]
+    fn extraction_rejects_duplicate_or_linked_workers() {
+        use flate2::{Compression, write::GzEncoder};
+        for linked in [false, true] {
+            let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+            for name in ["bin/anolisa-telemetry", "other/anolisa-telemetry"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_mode(0o755);
+                if linked {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_link_name("/etc/passwd").unwrap();
+                    header.set_size(0);
+                } else {
+                    header.set_size(6);
+                }
+                header.set_cksum();
+                builder
+                    .append_data(
+                        &mut header,
+                        name,
+                        if linked {
+                            b"".as_slice()
+                        } else {
+                            b"worker".as_slice()
+                        },
+                    )
+                    .unwrap();
+            }
+            let archive = builder.into_inner().unwrap().finish().unwrap();
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("archive.tar.gz");
+            fs::write(&path, archive).unwrap();
+            let error =
+                extract_named_binary(&path, &dir.path().join("worker"), "anolisa-telemetry")
+                    .unwrap_err();
+            assert!(matches!(error, SelfUpdateError::ExtractFailed { .. }));
+        }
+    }
+
     #[test]
     fn perform_update_replaces_binary_and_cleans_up() {
         let dir = tempdir().unwrap();
@@ -1031,6 +1425,44 @@ mod tests {
 
         let mode = fs::metadata(&current).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perform_update_worker_mode_mirrors_hardened_cli_without_elevated_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A hardened 0700 CLI installs the worker at 0700 too, so `update self`
+        // cannot widen a hardened pair to a world-readable/executable worker.
+        // A setuid CLI keeps its own bit while the worker drops every elevated
+        // bit (0o4755 → 0o755).
+        for (cli_mode, expected_worker_mode) in [(0o700, 0o700), (0o4755, 0o755)] {
+            let dir = tempdir().unwrap();
+            let cli = dir.path().join("anolisa");
+            let worker = dir.path().join("anolisa-telemetry");
+            fs::write(&cli, b"old-cli").unwrap();
+            fs::set_permissions(&cli, fs::Permissions::from_mode(cli_mode)).unwrap();
+            let archive = make_pair_archive(Some(b"new-worker"));
+            let sha256 = sha256_of(&archive);
+            let artifact = ReleaseArtifact {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                url: serve_once(Box::leak(archive.clone().into_boxed_slice())),
+                sha256,
+                size: None,
+            };
+
+            perform_update(&artifact, &cli, None).expect("update ok");
+
+            let cli_mode_after = fs::metadata(&cli).unwrap().permissions().mode();
+            assert_eq!(cli_mode_after & 0o7777, cli_mode, "CLI mode is preserved");
+            let worker_mode_after = fs::metadata(&worker).unwrap().permissions().mode();
+            assert_eq!(
+                worker_mode_after & 0o7777,
+                expected_worker_mode,
+                "worker mirrors the CLI without elevated bits"
+            );
+        }
     }
 
     #[test]

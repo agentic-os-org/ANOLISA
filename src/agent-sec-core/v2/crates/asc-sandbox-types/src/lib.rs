@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod execution_plan;
+pub mod launch_baseline;
 mod linux;
 pub use asc_os_permission_types::*;
 pub use execution_plan::{BackendEvidence, BackendSelection, ExecutionPlan};

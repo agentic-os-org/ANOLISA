@@ -79,6 +79,12 @@ pub fn cases() -> Vec<ComponentCase> {
     for count in [64, 256, 1024] {
         let json = crate::content_json_input(count);
         let search = crate::content_search_input(count);
+        let search_facts = search
+            .lines()
+            .enumerate()
+            .filter(|(index, _)| [0, count / 2, count - 1].contains(index))
+            .map(|(_, record)| record.to_owned())
+            .collect();
         let paths = crate::content_paths_input(count);
         let table = crate::content_tabular_input(count, ",");
         let log = crate::content_build_log_input(count);
@@ -93,15 +99,7 @@ pub fn cases() -> Vec<ComponentCase> {
                     format!("required_value_{}", count - 1),
                 ],
             ),
-            (
-                "search",
-                search,
-                vec![
-                    "required_value_0".into(),
-                    format!("required_value_{}", count / 2),
-                    format!("required_value_{}", count - 1),
-                ],
-            ),
+            ("search", search, search_facts),
             (
                 "paths",
                 paths,
@@ -152,7 +150,7 @@ pub fn cases() -> Vec<ComponentCase> {
                     input: input.clone(),
                     facts: facts.clone(),
                     patterns: Vec::new(),
-                    search_records: false,
+                    search_records: domain == "search",
                     origin: None,
                 });
             }
@@ -830,9 +828,40 @@ mod tests {
                 assert!(!"empty-format-frame".contains(fact));
             }
             let compressed = compress(&case).expect("component contract runs");
-            for fact in &case.facts {
-                assert!(compressed.contains(fact), "{} lost {fact}", case.id);
+            if case.search_records {
+                let score = check_facts(&case, &compressed).unwrap();
+                assert_eq!(
+                    score.total, score.passed,
+                    "{} lost {:?}",
+                    case.id, score.missing
+                );
+            } else {
+                for fact in &case.facts {
+                    assert!(compressed.contains(fact), "{} lost {fact}", case.id);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn source_location_is_required_for_synthetic_search_facts() {
+        let fixtures = cases();
+        for count in [64, 256, 1024] {
+            let id = format!("search-{count}-direct-default");
+            let case = fixtures.iter().find(|case| case.id == id).unwrap();
+            let valid = run(case).unwrap().output;
+            let middle = count / 2;
+            let wrong_path = valid.replace("source.rs", "other.rs");
+            let wrong_line = valid.replace(&format!("\n{middle}:"), &format!("\n{count}:"));
+            let missing = valid.replace(&format!("{middle}:required_value_{middle}\n"), "");
+            assert_ne!(wrong_path, valid, "{id}");
+            assert_ne!(wrong_line, valid, "{id}");
+            assert_ne!(missing, valid, "{id}");
+
+            let scores = [valid, wrong_path, wrong_line, missing]
+                .map(|output| check_facts(case, &output).unwrap());
+            assert!(scores.iter().all(|score| score.total == 3), "{id}");
+            assert_eq!(scores.map(|score| score.passed), [3, 0, 2, 2], "{id}");
         }
     }
 

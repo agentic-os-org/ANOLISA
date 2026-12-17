@@ -242,6 +242,23 @@ def test_scan_code_rejects_empty_input_before_contacting_the_daemon(cli) -> None
     )
 
 
+@pytest.mark.parametrize("mode", ["bogus", ""])
+def test_scan_code_rejects_invalid_mode_before_contacting_the_daemon(cli, mode) -> None:
+    result = cli(
+        "--socket",
+        "/run/does-not-exist.sock",
+        "scan-code",
+        "--code",
+        "rm -rf /",
+        "--mode",
+        mode,
+    )
+
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr == f"Error: Invalid mode '{mode}'. Choose from: regex, llm\n"
+
+
 # The 520819-byte source from the report is well past MAX_ARG_STRLEN (128 KiB on
 # Linux), so it can only reach the scanner through a non-argv channel. The engine
 # may decline a source this dense on its own budget, so these tests assert

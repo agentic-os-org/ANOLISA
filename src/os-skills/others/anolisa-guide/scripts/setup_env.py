@@ -37,9 +37,39 @@ VENV_CREATE_TIMEOUT = 60
 PIP_INSTALL_TIMEOUT = 120
 
 
+def _has_safe_venv_dirs() -> bool:
+    """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
+    return (
+        not VENV_DIR.parent.is_symlink()
+        and VENV_DIR.parent.is_dir()
+        and not VENV_DIR.is_symlink()
+        and VENV_DIR.is_dir()
+        and not (VENV_DIR / "bin").is_symlink()
+        and (VENV_DIR / "bin").is_dir()
+    )
+
+
+def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink or non-directory."""
+    candidates = [cache_dir, cache_dir.parent]
+    try:
+        rel = cache_dir.relative_to(base_dir)
+        current = base_dir
+        candidates.append(current)
+        for part in rel.parts:
+            current = current / part
+            candidates.append(current)
+    except ValueError:
+        pass
+    for path in candidates:
+        if path.is_symlink() or (path.exists() and not path.is_dir()):
+            return True
+    return False
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
+    if not _has_safe_venv_dirs():
         return False
 
     venv_python = get_venv_python()
@@ -61,7 +91,13 @@ def check_venv() -> bool:
 
 def create_venv() -> bool:
     """创建虚拟环境"""
-    if VENV_DIR.is_symlink() or (VENV_DIR.exists() and not VENV_DIR.is_dir()):
+    if (
+        VENV_DIR.parent.is_symlink()
+        or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir())
+        or VENV_DIR.is_symlink()
+        or (VENV_DIR.exists() and not VENV_DIR.is_dir())
+        or _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR)
+    ):
         return False
 
     try:
@@ -84,7 +120,7 @@ def create_venv() -> bool:
 
 def install_dependencies() -> bool:
     """安装依赖"""
-    if VENV_DIR.is_symlink() or not VENV_DIR.is_dir():
+    if not _has_safe_venv_dirs():
         return False
 
     venv_python = get_venv_python()
@@ -128,15 +164,21 @@ def main():
             sys.exit(1)
     
     # 强制重建
-    if args.force and (VENV_DIR.is_symlink() or VENV_DIR.exists()):
-        try:
-            if VENV_DIR.is_symlink() or VENV_DIR.is_file():
-                VENV_DIR.unlink()
-            else:
-                shutil.rmtree(VENV_DIR)
-        except OSError as e:
-            print(f"[失败] 无法清理旧虚拟环境: {e}")
+    if args.force:
+        if VENV_DIR.parent.is_symlink() or (
+            VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()
+        ):
+            print(f"[失败] 虚拟环境父目录不安全: {VENV_DIR.parent}")
             sys.exit(1)
+        if VENV_DIR.is_symlink() or VENV_DIR.exists():
+            try:
+                if VENV_DIR.is_symlink() or VENV_DIR.is_file():
+                    VENV_DIR.unlink()
+                else:
+                    shutil.rmtree(VENV_DIR)
+            except OSError as e:
+                print(f"[失败] 无法清理旧虚拟环境: {e}")
+                sys.exit(1)
     
     # 检查是否已就绪
     if check_venv():
@@ -154,7 +196,11 @@ def main():
     if not install_dependencies():
         print("[失败] 安装依赖失败")
         sys.exit(1)
-    
+
+    if not check_venv():
+        print("[失败] 安装后无法导入虚拟环境依赖")
+        sys.exit(1)
+
     # 输出 Python 路径供后续使用
     print(f"[完成] {get_venv_python()}")
     sys.exit(0)

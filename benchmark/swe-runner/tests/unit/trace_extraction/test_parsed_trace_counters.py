@@ -84,3 +84,23 @@ def test_metrics_disabled_keep_legacy_summary_shape(tmp_path: Path):
     rows, summaries = analysis.analyze_trace_files(tmp_path)
     assert "tool_call_counts" not in rows[0]
     assert "tool_call_counts" not in summaries[0]
+
+
+def test_overlapping_selections_count_each_trace_once(tmp_path: Path, monkeypatch):
+    directory = tmp_path / "case"
+    directory.mkdir()
+    monkeypatch.chdir(directory)
+    first, second = directory / "trace1.json", directory / "trace2.json"
+    for path, tokens in [(first, 10), (second, 30)]:
+        data = {"session_id": "shared", "total_input_tokens": tokens, "tool_call_counts": {"read": 1}}
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    rows, summaries = analysis.analyze_trace_files(
+        tmp_path,
+        trace_files=[first, second, first, Path(first.name)],
+        include_metrics=True,
+    )
+    assert len(rows) == 2
+    assert summaries[0]["execution_count"] == 2
+    assert summaries[0]["avg_input_tokens"] == "20.00"
+    assert json.loads(summaries[0]["tool_call_counts"]) == {"read": 2}

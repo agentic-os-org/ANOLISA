@@ -449,6 +449,174 @@ fn compress_schema_stdout_is_byte_exact() {
     );
 }
 
+fn schema_with_numeric_constraint(number: &str) -> String {
+    let description =
+        serde_json::to_string(&"Numeric schema parameter contract details. ".repeat(40)).unwrap();
+    let numeric_text = serde_json::to_string(
+        r#"Literal "1e-400", 18446744073709551617 and 1.234567890123456789 after \\ escaped text"#,
+    )
+    .unwrap();
+    format!(
+        r#"{{"function":{{"name":"numeric_schema","description":{description},"parameters":{{"type":"object","properties":{{"amount":{{"type":"number","minimum":{number}}},"label":{{"type":"string","enum":[{numeric_text}]}}}}}}}}}}"#
+    )
+}
+
+#[test]
+fn compress_schema_inexact_numbers_pass_through_without_state_or_stats() {
+    for number in ["18446744073709551617", "1.234567890123456789", "1e-400"] {
+        let input = schema_with_numeric_constraint(number);
+        for compression_enabled in ["1", "0"] {
+            for no_stash in [false, true] {
+                let fixture = TempDataDir::new().expect("create isolated data directory");
+                let mut command = fixture.command();
+                command
+                    .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                    .env("TOKENLESS_STATS_ENABLED", "1")
+                    .env("TOKENLESS_SLS_ENABLED", "0");
+                let args: &[&str] = if no_stash {
+                    &["compress-schema", "--no-stash"]
+                } else {
+                    &["compress-schema"]
+                };
+                let output = spawn_with_stdin(&mut command, args, &input);
+                assert!(
+                    output.status.success(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert_eq!(
+                    output.stdout,
+                    input.as_bytes(),
+                    "number={number}, compression={compression_enabled}, no_stash={no_stash}"
+                );
+                assert!(
+                    !fixture.data_dir.join("stash.db").exists(),
+                    "an inexact schema must not open the stash"
+                );
+                assert!(
+                    !fixture.data_dir.join("stats.db").exists(),
+                    "an inexact schema must not record actual or predicted savings"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compress_schema_inexact_batch_only_compacts_formatting_without_stash() {
+    let first = schema_with_numeric_constraint("1.25");
+    let second = schema_with_numeric_constraint("1e-400");
+    let input = format!("[\n    {first},\n    {second}\n]\n");
+    let compact = format!("[{first},{second}]");
+    assert!(estimate_tokens(&compact) < estimate_tokens(&input));
+    for compression_enabled in ["1", "0"] {
+        for no_stash in [false, true] {
+            let fixture = TempDataDir::new().expect("create isolated data directory");
+            let mut command = fixture.command();
+            command
+                .env("TOKENLESS_COMPRESSION_ENABLED", compression_enabled)
+                .env("TOKENLESS_STATS_ENABLED", "1")
+                .env("TOKENLESS_SLS_ENABLED", "0")
+                .args([
+                    "compress-schema",
+                    "--batch",
+                    "--session-id",
+                    "schema-numeric-formatting",
+                ]);
+            if no_stash {
+                command.arg("--no-stash");
+            }
+            let output = spawn_with_stdin(&mut command, &[], &input);
+            assert!(
+                output.status.success(),
+                "compression={compression_enabled}, no_stash={no_stash}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let expected = if compression_enabled == "1" {
+                &compact
+            } else {
+                &input
+            };
+            assert_eq!(output.stdout, expected.as_bytes());
+            assert!(!fixture.data_dir.join("stash.db").exists());
+            let stats = fixture.data_dir.join("stats.db");
+            assert!(stats.is_file());
+            let records = StatsRecorder::new(stats)
+                .unwrap()
+                .records_by_session("schema-numeric-formatting", None)
+                .unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].before_text.as_deref(), Some(input.as_str()));
+            assert_eq!(records[0].after_text.as_deref(), Some(compact.as_str()));
+            assert_eq!(records[0].after_tokens, estimate_tokens(&compact));
+            assert_eq!(
+                records[0].mode,
+                if compression_enabled == "1" {
+                    CompressionMode::Active
+                } else {
+                    CompressionMode::DryRun
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn compress_schema_validates_json_and_batch_shape_before_numeric_passthrough() {
+    let input = schema_with_numeric_constraint("1e-400");
+    for (payload, code, message) in [
+        (input.clone(), 1, "Expected a JSON array for --batch mode"),
+        (format!("{input} trailing"), 2, "JSON parse error"),
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let output = run_stdin_command(&fixture, "1", &["compress-schema", "--batch"], &payload);
+        assert_eq!(output.status.code(), Some(code));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!fixture.data_dir.join("stash.db").exists());
+    }
+}
+
+#[test]
+fn compress_schema_exact_numbers_and_quoted_numeric_text_still_compress() {
+    for number in [
+        "1.25",
+        "1.2500",
+        "18446744073709551615",
+        "-9223372036854775808",
+    ] {
+        let fixture = TempDataDir::new().expect("create isolated data directory");
+        let input = schema_with_numeric_constraint(number);
+        let original: serde_json::Value = serde_json::from_str(&input).unwrap();
+        let output = run_stdin_command(&fixture, "1", &["compress-schema"], &input);
+        assert!(
+            output.status.success(),
+            "number={number}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stdout.len() < input.len(), "number={number}");
+        let compressed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            compressed["function"]["parameters"], original["function"]["parameters"],
+            "number={number}"
+        );
+        let description = compressed["function"]["description"].as_str().unwrap();
+        let hash = extract_hash(description).expect("compressed description has a recovery marker");
+        let stash = fixture.data_dir.join("stash.db");
+        assert!(stash.is_file());
+        let store = SqliteStore::new(stash).unwrap();
+        assert_eq!(
+            store.retrieve(hash).unwrap().as_deref(),
+            original["function"]["description"].as_str(),
+            "number={number}"
+        );
+    }
+}
+
 #[test]
 fn compress_schema_batch_mode() {
     let schemas = r#"[{"function":{"name":"a","parameters":{"type":"object","properties":{}}}},{"function":{"name":"b","parameters":{"type":"object","properties":{}}}}]"#;
@@ -8681,4 +8849,101 @@ fn summary_preserves_strict_retrieve_errors_for_complete_windows() {
     assert_eq!(complete.status.code(), Some(1));
     assert!(complete.stdout.is_empty());
     assert!(String::from_utf8_lossy(&complete.stderr).contains("Failed to query retrieve events"));
+}
+
+#[test]
+fn html_code_edges_preserve_syntax_and_recover_the_page() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("data");
+    for (body, expected) in [
+        (
+            "<p><a><code>a</code></a><a><code>b</code></a></p>",
+            "`a`<!-- -->`b`",
+        ),
+        (
+            "<p><a href=\"javascript:void(0)\"><kbd>Ctrl</kbd></a><a><kbd>Alt</kbd></a><a><kbd>Del</kbd></a></p>",
+            "`Ctrl`<!-- -->`Alt`<!-- -->`Del`",
+        ),
+        (
+            "<p>Use <code>`orders`</code>, <kbd>``literal`</kbd> and <samp>`</samp>.</p>",
+            "Use `` `orders` ``, ``` ``literal` ``` and `` ` ``.",
+        ),
+        (
+            "<p><code>alpha</code><code>beta</code></p>",
+            "`alpha`<!-- -->`beta`",
+        ),
+        (
+            r"<p>x\<code>a</code><code>b</code></p>",
+            r"x\\`a`<!-- -->`b`",
+        ),
+        (
+            r"<p>x\\<a><code>a</code></a><a><code>b</code></a></p>",
+            r"x\\\\`a`<!-- -->`b`",
+        ),
+        (r"<p>x\<a>\<code>y</code></a></p>", r"x\\\\`y`"),
+        ("<p>x`<code>b</code></p>", "x``b`"),
+    ] {
+        let html = format!(
+            "<!DOCTYPE html><html><head><title>Reference</title></head><body>\
+             <p>This reference preserves command syntax and numbered steps so readers \
+             can follow the instructions without changing their meaning.</p>{body}\
+             <script>{}</script></body></html>",
+            "var padding = 12345; ".repeat(100)
+        );
+        let mut request: serde_json::Value = serde_json::from_str(&post_tool_request_json(
+            &html,
+            true,
+            "html_code_edges_preserve_syntax_and_recover_the_page",
+        ))
+        .unwrap();
+        request["input"]["capabilities"]["replace_with_text"] = true.into();
+        let output = spawn_with_stdin(
+            tokenless_bin()
+                .env("TOKENLESS_DATA_DIR", &state)
+                .env_remove("TOKENLESS_STATS_DB")
+                .env_remove("TOKENLESS_STASH_DB")
+                .env("TOKENLESS_HTML_EXTRACTION_ENABLED", "1")
+                .env("TOKENLESS_COMPRESSION_ENABLED", "1")
+                .env("TOKENLESS_STATS_ENABLED", "0")
+                .env("TOKENLESS_SLS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let result = &response["result"];
+        assert_eq!(result["content_type"], "html");
+
+        assert_eq!(result["disposition"], "applied");
+        assert_eq!(
+            result["applied_operations"],
+            serde_json::json!(["html_extraction"])
+        );
+        assert_eq!(result["recoverability"], "retrievable");
+        let rendered = result["output"].as_str().unwrap();
+        let body = rendered
+            .split_once("their meaning.\n\n")
+            .unwrap()
+            .1
+            .split_once("\n[End page]")
+            .unwrap()
+            .0;
+        assert_eq!(body, expected);
+
+        let hash = result["stash_keys"][0].as_str().unwrap();
+        let retrieved = tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", &state)
+            .env_remove("TOKENLESS_STASH_DB")
+            .env("TOKENLESS_STATS_ENABLED", "0")
+            .env("TOKENLESS_SLS_ENABLED", "0")
+            .args(["retrieve", hash])
+            .output()
+            .unwrap();
+        assert!(retrieved.status.success());
+        assert_eq!(retrieved.stdout, html.as_bytes());
+    }
 }

@@ -607,8 +607,34 @@ fn next_card_fragment(
         if value_end > start && validators::credit_card(value) {
             return Ok(Some(start..value_end));
         }
+        if let Some(length) = grouped_card_len(tail) {
+            *search = start + length;
+            return Ok(Some(start..*search));
+        }
     }
     Ok(None)
+}
+
+// Supported space-grouped formats start with four digits and span 3–5 groups.
+// Keep the longest valid sequence of whole fields. Bounded lookahead keeps
+// retries linear even for a long run of short numeric fields.
+fn grouped_card_len(tail: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut longest = None;
+    for (index, group) in tail.split(' ').take(5).enumerate() {
+        if group.is_empty() || (index == 0 && group.chars().take(5).count() != 4) {
+            break;
+        }
+        let end = offset + group.trim_end_matches('-').len();
+        if index >= 2 && validators::credit_card(&tail[..end]) {
+            longest = Some(end);
+        }
+        if group.contains('-') {
+            break;
+        }
+        offset += group.len() + 1;
+    }
+    longest
 }
 
 fn card_candidate<'a>(text: &Text<'a>, matched: Range<usize>) -> Candidate<'a> {

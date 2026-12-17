@@ -122,7 +122,8 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount 使用不同的 source 和 mountpoint 目录：
+普通挂载使用不同的源目录和挂载点。挂载会遮住挂载点下的内容，
+因此 SkillFS 会拒绝位于挂载点下的源目录。检查时会解析符号链接。
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground
@@ -283,7 +284,8 @@ skillfs stop /mnt/skillfs
 SkillFS 不启动服务。重启挂载可刷新发现结果和 JSON。更新同一 Skill 目录内的文件后，
 重新打开文件即可读取最新内容。已打开的句柄保留打开时的转换结果。
 替换 Skill 目录或更改目录链接的目标后，SkillFS 会在插件包和扁平投影中同时隐藏该 Skill。
-请重新挂载以加载新目录。挂载期间，每个已接受的 Skill 占用一个目录句柄。
+请重新挂载以加载新目录。离线运行 `skillfs explain --config` 时，SkillFS 在扫描过程中
+逐个释放 Skill 目录句柄。挂载期间，每个已接受的 Skill 占用一个目录句柄。
 如果启动时提示 `Too many open files`，请提高进程的文件描述符上限或减少挂载的插件包。
 
 Skill 目录链接的目标必须位于包内。指向 `skills` 目录本身或其任一上级目录
@@ -670,6 +672,14 @@ default view 会直接出现在挂载后的 skill 视图中。Secondary views �
 并显示其已批准版本的描述。Secondary view 中的 `source_path` 默认指向可读取的
 SkillFS 挂载视图。
 
+Hermes 布局使用 Skill 目录名配置视图。例如，`apple/notes/SKILL.md` 对应的名称是
+`notes`。目录列表会隐藏只属于次级视图的 Skill，同时保留分类目录。
+虚拟的 `skill-discover` 在 `--skill-discover-root` 下保留分类路径。
+Hermes 将顶层目录 `skill-discover` 留给自动生成的 `SKILL.md`。
+如果源目录中有同名分类，发现列表会忽略其中的 Skill，挂载点也无法直接读取该分类的内容。
+请在源目录中重命名该分类并重新挂载，即可访问其中的 Skill。
+保留目录 `.skill-meta` 不出现在列表中。
+
 未分配到任何 view 的 skill 会纳入内存中的有效 default view。挂载不改写
 `skillfs-views.toml`；需要持久化分配时显式编辑配置，修改视图配置后重挂载生效。
 
@@ -733,7 +743,8 @@ uv 可用时，启发式归一化保留 `pip install --user` 和 `pip3 install -
 重定向之前或之后。普通 pip 安装仍可改写成 `uv pip install`，包括相邻的 shell
 命令、列表或散文中的行内代码，以及后接括号说明的命令。每个行内代码片段单独
 检查。指定解释器的 `python -m pip` 调用保持不变。未结束的参数、续行和命令
-替换也会保留原始 pip 调用。
+替换也会保留原始 pip 调用。例如，SkillFS 会保留 `echo $(pip install requests)`
+和 `pip install $(cat reqs)`。
 
 挂载启动时的环境快照中存在 `PIP_USER`，或同一行调用前的文本引用了该变量时，
 也会保留 pip，包括 `PIP_USER=1 pip install requests` 和
@@ -1103,6 +1114,8 @@ control socket。
 
 `--security --decision-command <COMMAND>` 是旧的兼容路径。SkillFS 调用外部命令执行
 scan 和 resolve 决策。
+使用 `--decision-command` 或在安全配置的 `[decision]` 节中设置 `command` 时，
+必须同时指定 `--security`，否则挂载会在启动时失败。
 
 Decision-command mode 与 activation file mode、`--notify-socket`、
 `--activation-events-log`、`--ledger-backing-root` 和 `--control-socket` 互斥。
@@ -1189,7 +1202,7 @@ mount-session summary 仍共享同一个文件。
 | `--trusted-peer-gid <GID>` | 额外约束 control socket peer 的 GID（取自 `SO_PEERCRED`） |
 | `--trusted-writer-exe <PATH>` | 固定可信 mount-path writer |
 | `--ledger-backing-root <PATH>` | 提供 daemon 可见的 source view |
-| `--decision-command <CMD>` | 使用旧 external decision 模式 |
+| `--decision-command <CMD>` | 使用旧 external decision 模式。必须同时指定 `--security`。 |
 | `--pid-file <PATH>` | 写进程 pid file |
 | `--allow-other` | 允许其他用户访问 FUSE mount |
 | `--read-only` | FUSE 挂载以 `EROFS` 拒绝修改；独立的物理源目录仍可由其所有者写入 |

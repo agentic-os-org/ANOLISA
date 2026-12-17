@@ -25,8 +25,18 @@ esac
 case "$EPOCH" in
     '' | *[!0-9]*) die "SOURCE_DATE_EPOCH must be a non-negative integer" ;;
 esac
+# The CLI is mandatory; the slim telemetry worker beside it is optional and
+# only staged when the build produced it. A CLI-only archive matches the
+# installer's CLI fallback, so packaging degrades instead of failing — but
+# the worker's absence is a loud warning because official builds ship it.
 [ -x "$BIN_DIR/anolisa" ] || die "missing executable: $BIN_DIR/anolisa"
-[ ! -L "$BIN_DIR/anolisa" ] || die "ANOLISA CLI binary must not be a symbolic link"
+[ ! -L "$BIN_DIR/anolisa" ] || die "anolisa must not be a symbolic link"
+if [ -e "$BIN_DIR/anolisa-telemetry" ] || [ -L "$BIN_DIR/anolisa-telemetry" ]; then
+    [ ! -L "$BIN_DIR/anolisa-telemetry" ] || die "anolisa-telemetry must not be a symbolic link"
+    [ -x "$BIN_DIR/anolisa-telemetry" ] || die "missing executable: $BIN_DIR/anolisa-telemetry"
+else
+    printf 'WARN: no anolisa-telemetry beside the CLI: packaging a CLI-only archive\n' >&2
+fi
 [ -f "$BUILD_METADATA" ] || die "missing build metadata: $BUILD_METADATA"
 tar --version 2>/dev/null | grep -q 'GNU tar' || \
     die "GNU tar is required for reproducible prebuilt packages"
@@ -55,6 +65,10 @@ trap cleanup EXIT
 STAGE="$WORK/stage"
 install -d -m 0755 "$STAGE/bin" "$OUTPUT_DIR"
 install -p -m 0755 "$BIN_DIR/anolisa" "$STAGE/bin/anolisa"
+# Stage the worker only when the build produced it; see the BIN_DIR checks.
+if [ -x "$BIN_DIR/anolisa-telemetry" ]; then
+    install -p -m 0755 "$BIN_DIR/anolisa-telemetry" "$STAGE/bin/anolisa-telemetry"
+fi
 for component in cosh-ng sec-core agentsight tokenless skillfs ws-ckpt agent-memory; do
     install -d -m 0755 "$STAGE/share/anolisa/components/$component"
     install -p -m 0644 "$SOURCE_ROOT/manifests/components/$component/component.toml" \

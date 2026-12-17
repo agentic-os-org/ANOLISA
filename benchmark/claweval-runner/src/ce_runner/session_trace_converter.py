@@ -59,6 +59,12 @@ except ImportError:
     sys.exit(1)
 
 
+if __package__:
+    from .mcp_mock_services import _shift_url
+else:  # Also support running session_trace_converter.py directly.
+    from mcp_mock_services import _shift_url
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -173,13 +179,7 @@ def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
     if not isinstance(reset_ep, str) or not reset_ep:
         return ""
     audit_url = reset_ep.rsplit("/reset", 1)[0] + "/audit"
-    if port_offset:
-        audit_url = re.sub(
-            r"localhost:(\d+)",
-            lambda m: f"localhost:{int(m.group(1)) + port_offset}",
-            audit_url,
-        )
-    return audit_url
+    return _shift_url(audit_url, port_offset)
 
 
 def fetch_audit_data(task: dict, port_offset: int = 0) -> dict[str, dict]:
@@ -415,12 +415,11 @@ def convert_session_to_trace(
 
         result_body = tc_info.get("result", "")
         is_error = tc_info.get("is_error", False)
-        # mcporter prints failures as "Error: ..." lines (including its
-        # "Error: unknown tool ..." form), so that marker alone identifies an
-        # error. Matching the bare word "unknown" instead would flip a
-        # successful call whose body merely contains it (for example
-        # "from": "unknown@example.com") to HTTP 500.
-        if "Error:" in result_body:
+        # mcporter emits diagnostics on their own lines. JSON result fields
+        # can contain the same text without indicating a failed call.
+        # splitlines() also splits Unicode separators inside valid JSON strings.
+        lines = result_body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if any(line.lstrip().startswith("Error:") for line in lines):
             is_error = True
 
         return {

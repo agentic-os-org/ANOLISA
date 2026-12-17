@@ -456,8 +456,26 @@ with the current action and up to three relevant tool outcomes already
 observed in this turn. The model call has a 3.2-second budget.
 `observe` reports the result and continues through the host permission flow.
 `block` also rejects a pending write when SecCore can verify an explicit
-task prohibition locally. Semantic findings, uncertain results and timeouts
-continue through the host permission flow.
+task prohibition locally. For these file tools, semantic findings, uncertain
+results and timeouts continue through the host permission flow.
+
+With [command-mode sandboxing](sandbox.md#guardian), Cosh also checks
+`shell` and `run_shell_command` before authorization. Enable this check with
+`ASC_INTENT_DRIFT_MODE=block`,
+`AGENT_SEC_COSH_SANDBOX_ALL_SHELL=1` and
+`AGENT_SEC_COSH_SANDBOX_PERMISSION_SOURCE=command`. A screened command and the
+session task can be sent to the model even without policy advice. A suspected
+conflict must cite a matching excerpt from the current command. Keep the
+`sandbox-guard` hook enabled for shell checks. It runs the drift adapter once
+before requesting permissions. If the adapter confirms the task revision and
+returns exit code 2, the hook blocks the call before policy generation.
+A model can misclassify commands. Missing evidence, unavailable checks and timeouts
+leave the host in control. This does not inspect additional permission requests.
+
+Use `/hooks disable intent-drift` to skip the shell drift check while keeping
+sandbox authorization active. Restore it with `/hooks enable intent-drift`.
+If the drift adapter’s combined stdout and stderr exceed 64 KiB, the hook
+reports the check as unavailable and continues with sandbox authorization.
 
 To try the explicit prohibition, start Cosh with the following environment,
 then send this two-line user prompt in a new session.
@@ -609,7 +627,12 @@ exact Cedar when a condition cannot be summarized. `--format cedar` writes `cave
 `// Not covered:` comments; a clarification prints only comments, so no permit can be
 mistaken for a result. When a required file target depends on shell parameter expansion,
 such as in `printf x > "$TARGET"` or `rm -rf "$DIR"`, supply the literal target path.
-The result is `needs_clarification` with a reason and no partial policy. Commands with no
+The result is `needs_clarification` with a reason and no partial policy.
+For a directory tree, request both the directory and its descendants for the same
+action. If a simple grant covers only descendants, the generator asks the model
+to correct it once. A repeated mismatch requires clarification. Check assumptions
+about local Git metadata and build output directories against your project.
+Commands with no
 file, process or network action, such as `pwd` or `echo` without redirection, can
 produce an empty candidate. It grants nothing and keeps its `caveats`. The CLI
 re-runs Cedar validation before rendering. Both outcomes exit `0`; an input the daemon
