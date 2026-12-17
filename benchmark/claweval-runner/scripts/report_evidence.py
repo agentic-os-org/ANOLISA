@@ -74,7 +74,7 @@ def load_grading_result(
     """Read the last grading and trace-end events independently from JSONL."""
     grading = None
     trace_end = None
-    with open(trace_path) as file:
+    with open(trace_path, encoding="utf-8") as file:
         for line in file:
             event = json.loads(line)
             if event.get("type") == "grading_result":
