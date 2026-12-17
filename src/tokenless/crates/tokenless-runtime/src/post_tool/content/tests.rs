@@ -274,6 +274,53 @@ fn windows_compiler_diagnostics_stay_build_log() {
 }
 
 #[test]
+fn windows_go_diagnostics_stay_build_log() {
+    let go_log = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:1:2: undefined: value",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:2:2: undefined: value",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:3:2: undefined: value",
+    );
+    assert_eq!(detect(go_log), ContentType::BuildLog);
+
+    let go_grep = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:10:func main() {",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\util.go:20:    return ok",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\util.go:21:}",
+    );
+    assert_eq!(detect(go_grep), ContentType::SearchResults);
+}
+
+#[test]
+fn error_prefixed_search_matches_stay_search_results() {
+    let posix_unindented = concat!(
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:1:error: disabled\n",
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:2:error: disabled\n",
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:3:error: disabled",
+    );
+    assert_eq!(detect(posix_unindented), ContentType::SearchResults);
+
+    let posix_indented = concat!(
+        "config/services/internationalization/production/messages.yaml:1:  error: Unable to start service 0\n",
+        "config/services/internationalization/production/messages.yaml:2:  error: Unable to start service 0\n",
+        "config/services/internationalization/production/messages.yaml:3:  error: Unable to start service 0",
+    );
+    assert_eq!(detect(posix_indented), ContentType::SearchResults);
+
+    let windows_yaml = concat!(
+        r"C:\repo\config\errors.yaml:1:error: disabled",
+        "\n",
+        r"C:\repo\config\errors.yaml:2:error: disabled",
+        "\n",
+        r"C:\repo\config\errors.yaml:3:error: disabled",
+    );
+    assert_eq!(detect(windows_yaml), ContentType::SearchResults);
+}
+
+#[test]
 fn detects_build_log() {
     let cargo = "   \u{1b}[1m\u{1b}[32mCompiling\u{1b}[0m serde v1.0.229\n\
                  warning: unused variable: `seam`\n\

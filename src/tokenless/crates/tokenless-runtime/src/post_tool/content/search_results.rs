@@ -3,8 +3,8 @@ use super::non_empty_lines;
 /// `path:line[:col]:text` listings: at least 3 non-empty lines, and at least
 /// 80% of the inspected ones carry a path-like prefix and a line number.
 /// A leading `C:\` or `C:/` drive prefix is skipped before locating `:line:`,
-/// and compiler diagnostic lines (`path:line[:col]: warning:/error:/...`) are
-/// excluded so `build_log` retains ownership.
+/// and Windows C/C++ or Go compiler diagnostic lines are excluded so
+/// `build_log` retains ownership without affecting ordinary search matches.
 pub(super) fn is_search_results(scan: &str) -> bool {
     let mut total = 0usize;
     let mut hits = 0usize;
@@ -41,22 +41,38 @@ fn line_is_search_hit(line: &str) -> bool {
     if digits == 0 || rest.as_bytes().get(digits) != Some(&b':') {
         return false;
     }
-    !is_compiler_diagnostic_body(&rest[digits + 1..])
+    !has_drive_prefix || !is_windows_compiler_diagnostic(path, &rest[digits + 1..])
 }
 
-fn is_compiler_diagnostic_body(after_line_colon: &str) -> bool {
+fn is_windows_compiler_diagnostic(path: &str, after_line_colon: &str) -> bool {
     let col_digits = after_line_colon
         .bytes()
         .take_while(u8::is_ascii_digit)
         .count();
-    let after_col = if col_digits >= 1 && after_line_colon.as_bytes().get(col_digits) == Some(&b':')
-    {
+    let has_column = col_digits >= 1 && after_line_colon.as_bytes().get(col_digits) == Some(&b':');
+    if has_ascii_suffix_ignore_case(path, ".go") && has_column {
+        return true;
+    }
+    let is_c_family = [".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"]
+        .iter()
+        .any(|suffix| has_ascii_suffix_ignore_case(path, suffix));
+    if !is_c_family {
+        return false;
+    }
+    let after_col = if has_column {
         &after_line_colon[col_digits + 1..]
     } else {
         after_line_colon
     };
-    let trimmed = after_col.trim_start_matches(' ');
+    let Some(body) = after_col.strip_prefix(' ') else {
+        return false;
+    };
     ["warning:", "error:", "fatal error:", "note:"]
         .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+        .any(|prefix| body.starts_with(prefix))
+}
+
+fn has_ascii_suffix_ignore_case(path: &str, suffix: &str) -> bool {
+    path.len() >= suffix.len()
+        && path.as_bytes()[path.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
