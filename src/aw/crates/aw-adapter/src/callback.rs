@@ -238,6 +238,10 @@ fn replacement_failure(
     }
 }
 
+fn transport_deadline(output: &Value) -> bool {
+    output["failure"] == "transport" && output["failure_detail"] == "deadline_exceeded"
+}
+
 /// Identifies completed Provider faults eligible for the configured failure action.
 pub fn recoverable_provider_fault(output: &Value) -> bool {
     output["status"] == "error"
@@ -246,8 +250,7 @@ pub fn recoverable_provider_fault(output: &Value) -> bool {
         && (matches!(
             output["failure"].as_str(),
             Some("exit" | "incomplete_input" | "provider" | "protocol")
-        ) || (output["failure"] == "transport"
-            && output["failure_detail"] == "deadline_exceeded"))
+        ) || transport_deadline(output))
 }
 
 /// Delivery facts from the admitted route and the normalized event.
@@ -261,6 +264,8 @@ pub struct StepDelivery<'a> {
     /// Whether this caller can continue after an audited observation fault.
     pub report_observer: bool,
 }
+
+const STEP_FAILED: &str = "step execution failed; query the instance audit for metadata";
 
 impl StepDelivery<'_> {
     /// Adopt a completed step consistently across bound, SDK and reloaded callbacks.
@@ -279,6 +284,15 @@ impl StepDelivery<'_> {
             && output["status"] == "error"
             && output["failure_action"] == "report"
         {
+            // Stop before adapter-specific report handling can turn a failure into success.
+            // Native timeouts carry a null command result instead of Provider effects.
+            let native_timeout = output["kind"] == "native"
+                && output.get("native") == Some(&Value::Null)
+                && output.get("effects").is_none()
+                && transport_deadline(&output);
+            if !native_timeout && !recoverable_provider_fault(&output) {
+                return Err(STEP_FAILED.into());
+            }
             writeln!(
                 diagnostics,
                 "AW optional step failed; see the instance audit"
@@ -413,7 +427,7 @@ pub fn response(
             .ok();
             return Ok(adapter.reply(false));
         }
-        return Err("step execution failed; query the instance audit for metadata".into());
+        return Err(STEP_FAILED.into());
     }
     if adapter_id == "hermes"
         && event == "tool.after"
