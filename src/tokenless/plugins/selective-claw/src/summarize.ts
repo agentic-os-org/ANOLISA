@@ -15,21 +15,47 @@ const RETRY_COOLDOWN_MS = 60_000;
 export class SessionSummaryRequests {
   private readonly pending = new Map<string, Promise<SummaryResult>>();
   private retryAt = 0;
+  private retired = false;
+  private probe?: { invocation: symbol; result: Promise<SummaryResult> };
 
-  request(text: string, summarize: SummarizeFn): Promise<SummaryResult> {
+  constructor(
+    private readonly runBounded: (run: () => Promise<SummaryResult>) => Promise<SummaryResult>,
+  ) {}
+
+  retire(): void {
+    this.retired = true;
+  }
+
+  request(text: string, summarize: SummarizeFn, invocation: symbol): Promise<SummaryResult> {
     const existing = this.pending.get(text);
     if (existing) return existing;
 
-    const probing = this.retryAt !== 0;
-    if (Date.now() < this.retryAt || this.pending.size >= (probing ? 1 : MAX_PARALLEL_SUMMARIES)) {
+    const admittedRetryAt = this.retryAt;
+    const probing = admittedRetryAt !== 0;
+    if (this.retired || Date.now() < admittedRetryAt) {
       return Promise.resolve({ preview: fallbackSummary(text) });
+    }
+    if (this.pending.size >= (probing ? 1 : MAX_PARALLEL_SUMMARIES)) {
+      const preview = { preview: fallbackSummary(text) };
+      const probe = this.probe;
+      // Avoid using previews for this invocation's entire backlog while its
+      // recovery probe is running. Other invocations can still return previews.
+      return probe?.invocation === invocation
+        ? probe.result.then(() => preview)
+        : Promise.resolve(preview);
     }
 
     // Reserve the slot before invoking even a synchronously throwing host callback.
     const request = Promise.resolve()
-      .then(() => summarize(text))
-      .catch(() => undefined)
-      .then((result) => {
+      .then(() => this.runBounded(async () => {
+        // A queued request may reach the provider after its session was retired
+        // or after a different in-flight request started a cooldown.
+        if (this.retired || (this.retryAt !== 0 && this.retryAt !== admittedRetryAt)) {
+          return { preview: fallbackSummary(text) };
+        }
+        const result = await Promise.resolve()
+          .then(() => summarize(text))
+          .catch(() => undefined);
         if (typeof result === "string" && result.length > 0) {
           if (probing) this.retryAt = 0;
           return result;
@@ -37,9 +63,13 @@ export class SessionSummaryRequests {
         this.retryAt = Date.now() + RETRY_COOLDOWN_MS;
         const preview = typeof result === "object" ? result?.preview : undefined;
         return { preview: typeof preview === "string" && preview.length > 0 ? preview : fallbackSummary(text) };
-      })
-      .finally(() => this.pending.delete(text));
+      }))
+      .finally(() => {
+        this.pending.delete(text);
+        if (probing) this.probe = undefined;
+      });
     this.pending.set(text, request);
+    if (probing) this.probe = { invocation, result: request };
     return request;
   }
 }
