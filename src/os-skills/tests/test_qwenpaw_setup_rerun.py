@@ -64,9 +64,10 @@ class QwenPawSetupRerunTests(unittest.TestCase):
             '[ "$1" != --version ] || echo qwenpaw-fixture',
         )
 
-    def run_setup(self):
+    def run_setup(self, script=SETUP_SCRIPT, cwd=None):
         result = subprocess.run(
-            ["/bin/bash", str(SETUP_SCRIPT), "sk-fixture", "fixture-id", "fixture-value"],
+            ["/bin/bash", str(script), "sk-fixture", "fixture-id", "fixture-value"],
+            cwd=cwd,
             env=self.env,
             capture_output=True,
             text=True,
@@ -81,6 +82,13 @@ class QwenPawSetupRerunTests(unittest.TestCase):
                 return events
             time.sleep(0.01)
         self.fail(f"fixture did not complete: {events}")
+
+    def test_relative_setup_ignores_cdpath(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        self.env["CDPATH"] = "."
+        root = SETUP_SCRIPT.parents[1]
+        events = self.run_setup(SETUP_SCRIPT.relative_to(root), cwd=root)
+        self.assertNotIn("package-install", events)
 
     def test_non_login_rerun_reuses_installed_qwenpaw(self):
         self.make_qwenpaw(self.local_bin / "qwenpaw", "local")

@@ -129,6 +129,26 @@ class TestInstallOpenclawWrapper(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertEqual(captured[1:], [])
 
+    def test_relative_wrapper_ignores_cdpath(self) -> None:
+        proc = subprocess.run(
+            [
+                self.bash,
+                str(WRAPPER_SH.relative_to(WRAPPER_SH.parents[1])),
+                "--precheck-only",
+                "--skip-install-openclaw",
+                "--skip-gateway",
+            ],
+            cwd=WRAPPER_SH.parents[1],
+            env={**os.environ, "CDPATH": "."},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("install_openclaw=skipped", proc.stdout)
+
     def test_real_python_accepts_help_after_end_of_options_marker(self) -> None:
         proc = subprocess.run(
             [self.bash, str(WRAPPER_SH), "--", "--help"],
