@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
@@ -23,15 +24,25 @@ pub(crate) fn acquire(lockfile_path: &Path) -> anyhow::Result<LockfileHolder> {
             .with_context(|| format!("Failed to create lockfile directory: {:?}", parent))?;
     }
 
-    let lockfile_existed = lockfile_path.exists();
+    let lockfile_existed = std::fs::symlink_metadata(lockfile_path).is_ok();
 
-    // Open or create lockfile
+    // Open or create lockfile without following symlinks so a planted link
+    // cannot redirect the subsequent set_len(0) truncation to an arbitrary file.
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(lockfile_path)
         .with_context(|| format!("Failed to open lockfile: {:?}", lockfile_path))?;
+
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to stat lockfile: {:?}", lockfile_path))?;
+    if !metadata.is_file() {
+        anyhow::bail!("Lockfile {:?} is not a regular file", lockfile_path);
+    }
 
     // Attempt non-blocking lock acquisition
     let fd = file.as_raw_fd();
@@ -108,5 +119,40 @@ mod tests {
         let path = dir.path().join("subdir").join("ws-ckpt.lock");
         let _holder = acquire(&path).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn acquire_rejects_symlink_and_preserves_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        std::fs::write(&target, "do-not-truncate").unwrap();
+        let link = dir.path().join("ws-ckpt.lock");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = acquire(&link).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to open lockfile"),
+            "expected open failure on symlink, got: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "do-not-truncate",
+            "symlink target must not be truncated or overwritten"
+        );
+    }
+
+    #[test]
+    fn acquire_sets_owner_only_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ws-ckpt.lock");
+        let _holder = acquire(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "lockfile should not grant group/other access: {mode:o}"
+        );
     }
 }
