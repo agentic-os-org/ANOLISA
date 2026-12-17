@@ -90,8 +90,13 @@ pub(crate) fn run_raw(
         shell_kind
     };
     let adapter = build_adapter(kind);
-    let work_dir =
-        std::env::temp_dir().join(format!("cosh-shell-raw-session-{}", std::process::id()));
+    let work_dir = match raw_session_work_dir() {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("failed to create raw session directory: {err}");
+            return 1;
+        }
+    };
     let _work_dir_cleanup = TempSessionDir::new(work_dir.clone());
     let session_id = format!(
         "raw-session-{}-{}",
@@ -538,6 +543,16 @@ pub(crate) fn run_adapter_demo(adapter_name: &str) -> i32 {
 
 fn render_loop_from_events(events: &[ShellEvent]) -> i32 {
     render_loop_from_events_with_adapter(events, &FakeAgentAdapter)
+}
+
+fn raw_session_work_dir() -> std::io::Result<PathBuf> {
+    // PIDs are only unique inside one PID namespace. Independent namespaces can
+    // reuse the same PID while sharing /tmp, so a PID-only path can make two
+    // Native sessions open the same event journal and transcript files.
+    tempfile::Builder::new()
+        .prefix("cosh-shell-raw-session-")
+        .tempdir()
+        .map(tempfile::TempDir::keep)
 }
 
 struct TempSessionDir {
