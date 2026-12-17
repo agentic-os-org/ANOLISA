@@ -26,6 +26,8 @@ Baseline on unchanged main:
   redirection operator.
 """
 
+import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -76,6 +78,87 @@ class SessionLogsTestCase(unittest.TestCase):
             text=True,
             timeout=timeout,
         )
+
+
+class TestSessionExportInputs(SessionLogsTestCase):
+    def export_after_rotation(self, report: Path, *, replace: bool) -> None:
+        # Rotate between the read and the export without racing a subprocess.
+        spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        analyze = mod.analyze_all_sessions
+
+        def rotate(*args: object, **kwargs: object) -> dict:
+            results = analyze(*args, **kwargs)
+            self.log.rename(self.log.with_suffix(".jsonl.old"))
+            if replace:
+                self.write_log(['{"type": "session"}'])
+            return results
+
+        argv = [str(SCRIPT), "--logs-dir", str(self.logs_dir), "--output", str(report)]
+        with (
+            mock.patch.object(mod, "analyze_all_sessions", side_effect=rotate),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch("sys.stdout", new_callable=io.StringIO),
+            mock.patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            mod.main()
+
+    def test_rotated_session_hard_link_is_still_protected(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        original = self.log.read_bytes()
+        report = self.logs_dir / "report.json"
+        os.link(self.log, report)
+        with self.assertRaises(SystemExit) as error:
+            self.export_after_rotation(report, replace=True)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.log.with_suffix(".jsonl.old").read_bytes(), original)
+
+    def test_moved_session_allows_unrelated_export(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        report = self.logs_dir / "report.json"
+        report.write_text("stale report", encoding="utf-8")
+        self.export_after_rotation(report, replace=False)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["by_agent"]["agent-1"], {"web": 1})
+
+    def test_replacement_at_original_path_is_also_protected(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        with self.assertRaises(SystemExit) as error:
+            self.export_after_rotation(self.log, replace=True)
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), '{"type": "session"}\n')
+
+    def assert_preserved(self, source: Path, destination: Path) -> None:
+        original = source.read_bytes()
+        result = self.run_cli("--output", str(destination))
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--output", result.stderr)
+        self.assertNotIn("Report saved", result.stdout)
+
+    def test_cannot_replace_config_or_session_with_no_calls(self) -> None:
+        config = self.logs_dir / "openclaw.json"
+        config.write_text('{"agents": {"list": []}}', encoding="utf-8")
+        self.write_log(['{"type": "session"}'])
+        for source in (config, self.log):
+            with self.subTest(source=source):
+                self.assert_preserved(source, source)
+
+    def test_cannot_replace_session_through_hard_link(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        alias = self.logs_dir / "report.json"
+        os.link(self.log, alias)
+        self.assert_preserved(self.log, alias)
+
+    def test_existing_unrelated_output_is_replaced(self) -> None:
+        self.write_log([tool_call("cat /tmp/skills/web/SKILL.md")])
+        report = self.logs_dir / "report.json"
+        report.write_text("previous" * 500, encoding="utf-8")
+        result = self.run_cli("--output", str(report))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(data["by_agent"]["agent-1"], {"web": 1})
 
 
 class TestNativeSkillReads(SessionLogsTestCase):
@@ -257,8 +340,6 @@ class TestDateBuckets(SessionLogsTestCase):
                 )
 
     def test_boolean_timestamps_are_rejected_and_ignored(self):
-        import importlib.util
-
         spec = importlib.util.spec_from_file_location("skill_usage_session", SCRIPT)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)

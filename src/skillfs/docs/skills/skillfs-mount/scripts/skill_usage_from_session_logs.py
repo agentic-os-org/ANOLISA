@@ -17,18 +17,50 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 
-def load_config_workspaces(config_file: Path) -> dict:
+class _ExportInputs:
+    """Protect both the files read and any replacements at their paths."""
+
+    def __init__(self) -> None:
+        self.paths: list[Path] = []
+        self.opened: dict[tuple[int, int], Path] = {}
+
+    def remember(self, path: Path, fd: int) -> None:
+        # A log can be renamed while its descriptor is still being read.
+        info = os.fstat(fd)
+        self.opened[info.st_dev, info.st_ino] = path
+
+    def conflict(self, destination: os.stat_result) -> Path | None:
+        original = self.opened.get((destination.st_dev, destination.st_ino))
+        if original is not None:
+            return original
+        # Also protect a new log at a rotated path and unreadable inputs.
+        for path in self.paths:
+            try:
+                if os.path.samestat(destination, path.stat()):
+                    return path
+            except FileNotFoundError:
+                continue
+        return None
+
+
+def load_config_workspaces(
+    config_file: Path, sources: _ExportInputs | None = None
+) -> dict:
     """Read agent_id -> workspace mapping from openclaw.json."""
     workspaces = {}
     if config_file.exists():
         try:
             with open(config_file, encoding="utf-8") as f:
+                if sources is not None:
+                    sources.remember(config_file, f.fileno())
                 config = json.load(f)
             agents = config.get("agents", {})
             for agent in agents.get("list", []):
@@ -45,11 +77,15 @@ def load_config_workspaces(config_file: Path) -> dict:
     return workspaces
 
 
-def get_workspace_from_session(session_file: Path) -> str | None:
+def get_workspace_from_session(
+    session_file: Path, sources: _ExportInputs | None = None
+) -> str | None:
     """Read cwd from the first event of a session file."""
     try:
         # Binary readline keeps decoding confined to the header itself.
         with open(session_file, "rb") as f:
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
             first_line = f.readline()
             if first_line.strip():
                 data = json.loads(first_line.decode("utf-8"))
@@ -262,13 +298,16 @@ def parse_timestamp(ts) -> str:
 
 
 def analyze_session_file(
-    session_file: Path, configured_workspace: str | None = None
+    session_file: Path,
+    configured_workspace: str | None = None,
+    *,
+    sources: _ExportInputs | None = None,
 ) -> tuple[str, dict, dict]:
     by_skill = defaultdict(int)
     by_date = defaultdict(lambda: defaultdict(int))
     session_date = "unknown"
 
-    workspace = get_workspace_from_session(session_file) or configured_workspace
+    workspace = get_workspace_from_session(session_file, sources) or configured_workspace
     # ``None`` means "discovery could not answer"; an empty dict means it
     # answered and there are no skill directories.  The difference decides
     # whether a bare ``skills/<name>`` may be taken on shape alone.
@@ -283,6 +322,8 @@ def analyze_session_file(
     try:
         # Decode each physical line separately so corrupt bytes cannot abort the file.
         with open(session_file, "rb") as f:
+            if sources is not None:
+                sources.remember(session_file, f.fileno())
             for line in f:
                 if not line.strip():
                     continue
@@ -324,12 +365,16 @@ def analyze_session_file(
     return workspace or "unknown", dict(by_skill), {k: dict(v) for k, v in by_date.items()}
 
 
-def analyze_all_sessions(logs_dir: Path) -> dict:
+def analyze_all_sessions(
+    logs_dir: Path, *, sources: _ExportInputs | None = None
+) -> dict:
     """Walk every agent's session files under logs_dir/agents/*."""
     agents_dir = logs_dir / "agents"
     config_file = logs_dir / "openclaw.json"
+    if sources is not None and config_file.is_file():
+        sources.paths.append(config_file)
 
-    configured = load_config_workspaces(config_file)
+    configured = load_config_workspaces(config_file, sources)
     results = {
         "by_agent": defaultdict(lambda: defaultdict(int)),
         "by_date": defaultdict(lambda: defaultdict(int)),
@@ -352,11 +397,14 @@ def analyze_all_sessions(logs_dir: Path) -> dict:
             continue
 
         session_files = [path for path in sessions_dir.glob("*.jsonl") if path.is_file()]
+        if sources is not None:
+            # Sessions without skill calls are absent from the report but still inputs.
+            sources.paths.extend(session_files)
         print(f"Analyzing agent '{agent_id}': {len(session_files)} session files")
 
         for session_file in session_files:
             workspace, by_skill, by_date = analyze_session_file(
-                session_file, configured.get(agent_id)
+                session_file, configured.get(agent_id), sources=sources
             )
 
             if workspace != "unknown" and agent_id not in results["workspaces"]:
@@ -452,21 +500,30 @@ def main():
                         choices=["summary", "date", "session", "all"],
                         default="summary",
                         help="Report mode")
-    parser.add_argument("--output", "-o",
-                        help="Output file (JSON)")
+    parser.add_argument(
+        "--output", "-o", help="JSON report file, separate from config and session logs"
+    )
     args = parser.parse_args()
 
     print(f"Analyzing session logs under: {args.logs_dir}")
-    results = analyze_all_sessions(args.logs_dir)
+    sources = _ExportInputs() if args.output else None
+    results = analyze_all_sessions(args.logs_dir, sources=sources)
 
-    if args.output:
+    if sources is not None:
         output = {
             "workspaces": results["workspaces"],
             "by_agent": {k: dict(v) for k, v in results["by_agent"].items()},
             "by_date": {k: dict(v) for k, v in results["by_date"].items()},
             "by_session": results["by_session"],
         }
-        with open(args.output, "w", encoding="utf-8") as f:
+        # Inspect the actual destination before truncating, including hard links.
+        with open(args.output, "a", encoding="utf-8") as f:
+            destination = os.fstat(f.fileno())
+            if stat.S_ISREG(destination.st_mode):
+                source = sources.conflict(destination)
+                if source is not None:
+                    parser.error(f"--output would overwrite input file {source}")
+                f.truncate(0)
             json.dump(output, f, indent=2, ensure_ascii=False)
         print(f"Report saved to: {args.output}")
 
