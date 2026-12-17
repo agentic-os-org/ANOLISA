@@ -816,6 +816,32 @@ describe("handleConfig", () => {
     expect(r.isError).toBe(true);
   });
 
+  it.each(["", "   "])("update maxSnapshotsNum blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsNum", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsNum padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsNum", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
+  it.each(["", "   "])("update maxSnapshotsDuration blank value %j returns error", async (value) => {
+    const r = await handleConfig("update", "maxSnapshotsDuration", value);
+    expect(r.isError).toBe(true);
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("update maxSnapshotsDuration padded unset resets", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "reset", stderr: "" });
+    const r = await handleConfig("update", "maxSnapshotsDuration", "  unset  ");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(["config", "-w", "/ws", "--format", "json", "--reset"]);
+  });
+
   it("update maxSnapshotsDuration without value returns error", async () => {
     const r = await handleConfig("update", "maxSnapshotsDuration");
     expect(r.isError).toBe(true);
