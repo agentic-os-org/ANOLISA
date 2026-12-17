@@ -58,6 +58,37 @@ class ChatLogsTestCase(unittest.TestCase):
         )
 
 
+class TestChatReportEncoding(ChatLogsTestCase):
+    @mock.patch.dict("os.environ", PYTHONIOENCODING="ascii:strict")
+    def test_narrow_output_keeps_tool_and_skill_totals(self):
+        self.write_log([event([
+            {"functionCall": {"name": "查找"}},
+            skill_call("部署"),
+            skill_call("deploy"),
+        ])])
+        result = self.run_cli("--all-tools")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"\u67e5\u627e: 1", result.stdout)
+        self.assertIn(r"\u90e8\u7f72: 1", result.stdout)
+        self.assertIn("deploy: 1", result.stdout)
+        self.assertIn("Total skill invocations: 2", result.stdout)
+
+    @mock.patch.dict("os.environ", PYTHONIOENCODING="utf-8:strict")
+    def test_utf8_keeps_readable_names_around_an_unpaired_surrogate(self):
+        self.write_log([
+            event([skill_call("bad")]).replace('"bad"', r'"bad\ud800"'),
+            event([skill_call("部署")]),
+        ])
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--logs-dir", str(self.logs_dir)],
+            capture_output=True, encoding="utf-8", timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"bad\ud800: 1", result.stdout)
+        self.assertIn("部署: 1", result.stdout)
+        self.assertIn("Total skill invocations: 2", result.stdout)
+
+
 class TestSkillArguments(ChatLogsTestCase):
     def test_invocations_are_distinct_from_list_requests(self):
         def call(**args):

@@ -146,4 +146,8 @@ def main():
 
 
 if __name__ == "__main__":
+    # Keep the caller's output encoding. A name outside its repertoire
+    # (or a lone surrogate from a JSON escape) must not cut off the report.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     main()
