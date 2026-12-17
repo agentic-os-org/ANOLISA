@@ -61,8 +61,10 @@ aggregate input. Missing row-level information stays unmeasured. L3 rates above
 Statistical summaries count identical input bytes once per product, mode and
 processing condition even when multiple sample aliases refer to them. Aliases
 remain visible for provenance; different outputs are excluded from stable
-summaries. PureStage facts and latency remain unmeasured when only Router
-measurements exist. Timing descriptions retain their actual measurement bases.
+summaries. For L3, `headroom_pure_ms` records PureStage latency and
+`headroom_ms` records Router latency. When only Router measurements exist,
+PureStage facts and latency remain unmeasured. Timing descriptions retain
+their actual measurement bases.
 
 Optional model-result directories contain `plan.json` and `stats.json` generated
 by the evaluator. Only matching layer, row, product, mode and both original-input

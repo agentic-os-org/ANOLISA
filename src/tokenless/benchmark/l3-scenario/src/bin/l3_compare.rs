@@ -198,6 +198,7 @@ fn main() -> Result<()> {
             tokenless_ms: tl.compress_ms,
             tokenless_lifecycle: tl_summary,
             headroom_pure_rate: None,
+            headroom_pure_ms: None,
             headroom_router_rate: None,
             headroom_ccr_entries: None,
             headroom_retention: None,
@@ -238,7 +239,10 @@ fn main() -> Result<()> {
                             ));
                         }
                         match variant {
-                            Variant::PureStage => row.headroom_pure_rate = rate,
+                            Variant::PureStage => {
+                                row.headroom_pure_rate = rate;
+                                row.headroom_pure_ms = Some(r.compress_ms);
+                            }
                             Variant::Router => {
                                 row.headroom_router_rate = rate;
                                 row.headroom_ccr_entries = Some(r.ccr.len());
