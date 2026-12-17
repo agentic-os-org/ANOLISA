@@ -27,7 +27,7 @@ case "$*" in
     "plugin marketplace list")
         if [ -f "$HOME/.registered" ]; then echo "anolisa-tokenless"; fi
         # Trailing output makes a grep -q pipe close early and SIGPIPE us.
-        for i in $(seq 1 200000); do echo "other-marketplace-$i"; done
+        awk 'BEGIN { for (i = 1; i <= 200000; i++) print "other-marketplace-" i }'
         exit 0 ;;
     *) exit 0 ;;
 esac

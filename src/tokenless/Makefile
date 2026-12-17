@@ -457,6 +457,7 @@ test-adapters: build-openclaw-plugin build-dsh-plugin test-npm-package
 		'bash tests/test-qoder-adapter-install.sh' \
 		'bash tests/test-claude-code-adapter-install.sh' \
 		'bash tests/test-codex-adapter-install.sh' \
+		'bash tests/test-marketplace-grep-sigpipe.sh' \
 		'python3 tests/test_uninstall_path.py' \
 		'python3 tests/test_qwencode_install.py' \
 		'bash tests/test-opencode-adapter-install.sh' \
