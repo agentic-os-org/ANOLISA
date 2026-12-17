@@ -158,6 +158,11 @@ gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials
 如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
 智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
 
+单任务和批量评测都会检查沙箱实际收到的文件数。如果 `sandbox_files`（为空时
+使用 `environment.fixtures`）未传齐，运行器会在调用智能体前停止该轮。若智能体
+执行后 `sandbox_grader_files` 未传齐，该轮会跳过评分。错误信息包含文件列表名称
+和上传数量。解决传输问题后，可用 `--resume-from DIR --retry-failed` 重试出错的批量试次。
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # 转换后的 trace
