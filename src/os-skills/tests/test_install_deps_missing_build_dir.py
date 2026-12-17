@@ -12,7 +12,7 @@ the script's root check passes without touching the host. The fake kernel
 release has no /lib/modules entry, so the build directory is always
 missing.
 
-Usage: python3 src/os-skills/devops/kernel-dev/scripts/test_install_deps_missing_build_dir.py
+Usage: python3 src/os-skills/tests/test_install_deps_missing_build_dir.py
 """
 
 import os
@@ -22,7 +22,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).with_name("install-deps.sh")
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "devops"
+    / "kernel-dev"
+    / "scripts"
+    / "install-deps.sh"
+)
 FAKE_KERNEL = "9.9.9-fake"
 
 UNAME_STUB = """#!/bin/sh
