@@ -99,7 +99,8 @@ Core 策略。Hook 只把宿主对象映射为 v2 字段；它可以跳过明显
 Shell 包装保持透传，并为非 Shell 的结构化 MCP 结果保留对象和数组类型。
 OpenCode 保留字符串输出契约，并把整型 `metadata.exit` 作为 `exit_code` 透传给 Core。Cosh-NG 解包 `llmContent` 内的 Shell JSON 后，会把更新后的包装
 序列化为其要求的字符串替换值；带宿主框架的 Shell 文本不限长度地按框架拆分，只把主流交给 Core，
-捕获不完整时的状态行、`[stderr]` 段、退出状态行和宿主的输出截断提示都在替换值周围原样恢复。
+捕获不完整时的状态行、`[stderr]` 段、宿主的输出截断提示，以及截断提示后的保留或未保留输出行都在替换值周围原样恢复。
+行尾 `[exit code: N]` 只在 `run_command` 中属于框架；`shell` 仅在捕获不完整时打印退出状态行。
 宿主打印的退出状态作为 `exit_code` 透传；拆出的流即使能解析为 JSON 也按文本处理。
 
 Common BeforeModel Hook 同样没有 Marker 授权恢复路径。当前 Schema 变换均为有损，因此 Core
@@ -276,7 +277,7 @@ PreTool RTK 改写（`tools/pre-execute`）默认关闭（`rtkEnabled: false`）
 
 Plugin 在 DSH 的 `tools/post-execute` Waterfall 上运行，把包含一个文本块、可替换的
 根调用结果——以及非 `isError`、无 signal、未超时的可替换结构化命令失败结果——连同 `exit_code` 一起发送给 `tokenless compress`。
-成功的前台 Shell 结果若在结构化 `result.value` 中带有 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架开头，则只提交较长的一段流：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值保留另一段流及其后的宿主内容（如 `[exit code: N]`），并且只在整体变短时采用。被截断的流不提交：`stdout` 被截断，或较长的 `stderr` 被截断时，仍提交渲染文本。其余结果仍提交渲染文本。
+成功的前台 Shell 结果若在结构化 `result.value` 中带有 `stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架开头，则只提交较长的一段流：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值保留另一段流及其后的宿主内容（如 `[exit code: N]`），并且只在模型可见文本的 UTF-8 字节数变小时采用。被截断的流不提交：`stdout` 被截断，或较长的 `stderr` 被截断时，仍提交渲染文本。其余结果仍提交渲染文本。
 内容检测、JSON / Build Log / 诊断错误日志压缩、
 TOON 选择、大小门禁、基于工具来源的阈值和最终接受均由 Core 负责（环境错误归因已下线）。不受支持的内容域与文件内容结果会
 透传。当裸

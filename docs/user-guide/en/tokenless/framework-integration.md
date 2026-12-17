@@ -108,10 +108,11 @@ non-replaceable envelopes untouched, and keeps object and array types for struct
 MCP results. Cosh-NG unwraps shell JSON carried in `llmContent` and serializes the updated
 envelope into its required string replacement; shell text that carries host framing is split
 around it at any length, so only the primary stream goes to Core and the framing — status
-lines for an incomplete capture, the `[stderr]` section, exit-status lines, and the host's
-output-truncation notice — is restored verbatim around the replacement. The exit status the
-host printed is forwarded as `exit_code`, and the peeled stream is handled as text even when it
-parses as JSON. OpenCode keeps its
+lines for an incomplete capture, the `[stderr]` section, the host's output-truncation notice,
+and the retained or not-retained line behind a truncation notice — is restored verbatim around
+the replacement. A trailing `[exit code: N]` line is framing only for `run_command`; `shell`
+prints one only for an incomplete capture. The exit status the host printed is forwarded as
+`exit_code`, and the peeled stream is handled as text even when it parses as JSON. OpenCode keeps its
 string output contract and forwards integer `metadata.exit` as `exit_code`.
 
 The Common BeforeModel hook likewise has no marker-authorized recovery path. Current schema
@@ -332,7 +333,7 @@ successful foreground shell result whose structured `result.value` holds `stdout
 `stderr` sends only the longer stream when the rendered text starts with the host's frame for those
 streams — stdout on equal lengths, so stderr alone when stdout is empty. The replacement keeps the
 other stream and whatever the host rendered after it, such as `[exit code: N]`, and is applied only
-when the whole text shrinks. A truncated stream is never sent: a truncated stdout, or a truncated
+when the whole model-visible text shrinks in UTF-8 bytes. A truncated stream is never sent: a truncated stdout, or a truncated
 stderr that is the longer stream, keeps the rendered text. Every other result sends the rendered
 text. Core owns
 content detection, JSON, Build Log, and diagnostic error compression, TOON selection, size gates,

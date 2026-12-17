@@ -43,6 +43,10 @@ writeFileSync(
     '    process.stdout.write(JSON.stringify({ protocol_version: 2, operation: request.operation, attribution: request.attribution, result: { output: "{\\"ok\\":true}\\n", disposition: "applied" } }));\n' +
     '    return;\n' +
     '  }\n' +
+    '  if (mode === "applied-multibyte" && request.operation === "post_tool") {\n' +
+    '    process.stdout.write(JSON.stringify({ protocol_version: 2, operation: request.operation, attribution: request.attribution, result: { output: "界".repeat(8), disposition: "applied" } }));\n' +
+    '    return;\n' +
+    '  }\n' +
     '  const result = request.operation === "pre_tool"\n' +
     '    ? { arguments: { ...request.input.arguments, command: "tokenless rtk git status" }, action: "block_and_suggest", output_optimization: "rtk" }\n' +
     '    : ["applied", "wrong-version", "future-version"].includes(mode)\n' +
@@ -245,11 +249,19 @@ assert.deepEqual(requests(), [{
 
 // The host bash tool renders a finished run as stdout, then a marked stderr
 // section behind a single newline, then status markers such as an exit code.
+// A truncated stream carries its spill notice inside that stream's text.
+function streamText(output) {
+  if (typeof output === 'string') return output
+  if (!output.truncated) return output.text
+  return `${output.text}\n[output truncated; full output: ${output.spillPath ?? '(unavailable)'}]`
+}
+
 function renderResult(stdout, stderr, markers = []) {
-  let body = stdout
-  if (stderr.length > 0) {
+  let body = streamText(stdout)
+  const err = streamText(stderr)
+  if (err.length > 0) {
     if (body.length > 0 && !body.endsWith('\n')) body += '\n'
-    body += `[stderr]\n${stderr}`
+    body += `[stderr]\n${err}`
   }
   if (markers.length === 0) return body
   if (!body.endsWith('\n')) body += '\n'
@@ -335,34 +347,36 @@ assert.equal(requests()[0].request.input.content, briefStdout)
 
 // A truncated stdout carries its truncation notice inside the rendered text,
 // so the result keeps the rendered-content path instead of rewriting it.
+const truncatedStdout = { text: shellStdout, truncated: true }
 clearRequests()
 const truncApplied = await listener(
   shellSuccessExec,
-  success(renderResult(`${shellStdout}[output truncated; full output: (unavailable)]`, shellStderr), {
+  success(renderResult(truncatedStdout, shellStderr), {
     ...shellValue(),
-    stdout: { text: shellStdout, truncated: true },
+    stdout: truncatedStdout,
   }),
   async () => ({ kind: 'accept' }),
 )
 assert.deepEqual(truncApplied.content, [{ type: 'text', text: '{"ok":true}' }])
 assert.equal(
   requests()[0].request.input.content,
-  renderResult(`${shellStdout}[output truncated; full output: (unavailable)]`, shellStderr),
+  renderResult(truncatedStdout, shellStderr),
 )
 // The notice stays out of Core's reach when the structured stdout itself
-// already ends with it.
-const noticedStdout = `${shellStdout}[output truncated; full output: (unavailable)]`
+// already ends with it; the host then appends its own spill notice as well.
+const noticedStdout = `${shellStdout}\n[output truncated; full output: command output]`
+const noticedStdoutValue = { text: noticedStdout, truncated: true }
 clearRequests()
 const innerNoticeApplied = await listener(
   shellSuccessExec,
-  success(renderResult(noticedStdout, shellStderr), {
+  success(renderResult(noticedStdoutValue, shellStderr), {
     ...shellValue(),
-    stdout: { text: noticedStdout, truncated: true },
+    stdout: noticedStdoutValue,
   }),
   async () => ({ kind: 'accept' }),
 )
 assert.deepEqual(innerNoticeApplied.content, [{ type: 'text', text: '{"ok":true}' }])
-assert.equal(requests()[0].request.input.content, renderResult(noticedStdout, shellStderr))
+assert.equal(requests()[0].request.input.content, renderResult(noticedStdoutValue, shellStderr))
 
 // Stdout without a stderr section keeps the rendered path, status markers
 // included.
@@ -380,19 +394,19 @@ for (const rendered of [shellStdout, renderResult(shellStdout, '', ['[exit code:
 
 // A truncated stderr keeps its truncation notice verbatim in the host tail
 // while the complete stdout is compressed.
-const noticedStderr = `${shellStderr}[output truncated; full output: (unavailable)]`
+const truncatedStderr = { text: shellStderr, truncated: true }
 clearRequests()
 const noticedApplied = await listener(
   shellSuccessExec,
-  success(renderResult(shellStdout, noticedStderr), {
+  success(renderResult(shellStdout, truncatedStderr), {
     ...shellValue(),
-    stderr: { text: shellStderr, truncated: true },
+    stderr: truncatedStderr,
   }),
   async () => ({ kind: 'accept' }),
 )
 assert.deepEqual(noticedApplied.content, [{
   type: 'text',
-  text: renderResult('{"ok":true}', noticedStderr),
+  text: renderResult('{"ok":true}', truncatedStderr),
 }])
 assert.equal(requests()[0].request.input.content, shellStdout)
 
@@ -543,18 +557,41 @@ for (const [rendered, value] of [
   ), equalDecision)
 }
 
+// UTF-16 length is not the model-visible size: a shorter multibyte string can
+// still be larger in UTF-8 bytes, so it must not replace the rendered result.
+process.env.TOKENLESS_TEST_MODE = 'applied-multibyte'
+const multibyteStdout = 'a'.repeat(20)
+const multibyteRendered = renderResult(multibyteStdout, 'b')
+const multibyteValue = {
+  kind: 'foreground',
+  exitCode: 0,
+  signal: null,
+  timedOut: false,
+  stdout: { text: multibyteStdout, truncated: false },
+  stderr: { text: 'b', truncated: false },
+}
+const multibyteDecision = { kind: 'accept' }
+clearRequests()
+assert.strictEqual(await listener(
+  shellSuccessExec,
+  success(multibyteRendered, multibyteValue),
+  async () => multibyteDecision,
+), multibyteDecision)
+assert.equal(requests()[0].request.input.content, multibyteStdout)
+process.env.TOKENLESS_TEST_MODE = 'applied'
+
 // The host places the truncation notice behind a truncated stream, so a
 // dominant stderr that is truncated is not offered: the result keeps the
 // rendered path rather than losing the notice.
-const heavyNotice = `${heavyStderr}[output truncated; full output: (unavailable)]`
+const heavyTruncatedStderr = { text: heavyStderr, truncated: true }
 clearRequests()
 const heavyTruncated = await listener(
   shellSuccessExec,
-  success(renderResult(brief, heavyNotice), stderrValue(brief, heavyStderr, true)),
+  success(renderResult(brief, heavyTruncatedStderr), stderrValue(brief, heavyStderr, true)),
   async () => ({ kind: 'accept' }),
 )
 assert.deepEqual(heavyTruncated.content, [{ type: 'text', text: '{"ok":true}' }])
-assert.equal(requests()[0].request.input.content, renderResult(brief, heavyNotice))
+assert.equal(requests()[0].request.input.content, renderResult(brief, heavyTruncatedStderr))
 
 // Rendered text that does not start with the frame keeps the rendered path
 // for a dominant stderr too.
