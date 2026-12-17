@@ -187,6 +187,12 @@ pub fn memory_import(
                     strategy == ImportStrategy::Overwrite,
                 )
                 .is_err()
+                    || check_entry_write_cap(
+                        svc,
+                        mem,
+                        &reconstruct_markdown(&mem.frontmatter, &mem.content),
+                    )
+                    .is_err()
             })
     };
     if archive_is_malformed {
@@ -389,6 +395,19 @@ fn check_and_record_entry_path(
     Ok(target)
 }
 
+fn check_entry_write_cap(svc: &MemoryService, mem: &ExportedMemory, content: &str) -> Result<()> {
+    let cap = svc.config.memory.max_write_bytes;
+    if content.len() as u64 > cap {
+        return Err(MemoryError::InvalidArgument(format!(
+            "archive entry '{}' exceeds write limit: {} > {} bytes",
+            mem.path,
+            content.len(),
+            cap
+        )));
+    }
+    Ok(())
+}
+
 fn import_single(
     svc: &MemoryService,
     mem: &ExportedMemory,
@@ -398,6 +417,11 @@ fn import_single(
     seen: &mut std::collections::HashSet<String>,
 ) -> Result<ImportAction> {
     let target_path = check_and_record_entry_path(svc, mem, seen, dry_run && clear_planned)?;
+
+    // Reconstruct once so the write-size cap is checked uniformly across
+    // dry-run and real imports (matching the overwrite pre-pass).
+    let content = reconstruct_markdown(&mem.frontmatter, &mem.content);
+    check_entry_write_cap(svc, mem, &content)?;
 
     let exists = target_path.exists();
 
@@ -413,9 +437,6 @@ fn import_single(
             ImportAction::Imported
         });
     }
-
-    // Reconstruct the markdown file
-    let content = reconstruct_markdown(&mem.frontmatter, &mem.content);
 
     // Resolve the write within the mount.
     let rel_path = crate::ns::paths::relative_to_mount(&svc.mount, &target_path);
@@ -755,5 +776,94 @@ mod tests {
         let archive: AmaArchive = serde_json::from_str(json).unwrap();
         assert_eq!(archive.total_memories, 1);
         assert_eq!(archive.memories[0].path, "facts/lesson/test.md");
+    }
+
+    fn setup_service(max_write_bytes: u64) -> (tempfile::TempDir, MemoryService) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().to_string();
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().to_string();
+        config.memory.max_write_bytes = max_write_bytes;
+        let svc = MemoryService::new(config).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn import_rejects_entry_exceeding_max_write_bytes() {
+        let (_tmp, svc) = setup_service(32);
+        let archive = serde_json::json!({
+            "version": "1.0",
+            "format": "anolisa-memory-archive",
+            "exported_at": "2026-06-11T14:00:00Z",
+            "agent_id": "test",
+            "user_id": "alice",
+            "total_memories": 2,
+            "memories": [
+                {
+                    "path": "notes/small.md",
+                    "frontmatter": {},
+                    "content": "short"
+                },
+                {
+                    "path": "notes/oversized.md",
+                    "frontmatter": {},
+                    "content": "x".repeat(64)
+                }
+            ],
+            "tasks": [],
+            "stats": {"by_category": {}, "by_source": {}, "total_bytes": 69}
+        });
+
+        let summary =
+            memory_import(&svc, &archive.to_string(), ImportStrategy::Merge, false).unwrap();
+        assert!(summary.contains("1 imported"), "summary: {summary}");
+        assert!(summary.contains("1 errors"), "summary: {summary}");
+        assert!(
+            summary.contains("exceeds write limit"),
+            "summary: {summary}"
+        );
+        assert!(svc.mount.root.join("notes/small.md").exists());
+        assert!(!svc.mount.root.join("notes/oversized.md").exists());
+    }
+
+    #[test]
+    fn overwrite_import_skips_wipe_when_entry_exceeds_max_write_bytes() {
+        let (_tmp, svc) = setup_service(32);
+        svc.write("notes/existing.md", "keep me", false).unwrap();
+
+        let archive = serde_json::json!({
+            "version": "1.0",
+            "format": "anolisa-memory-archive",
+            "exported_at": "2026-06-11T14:00:00Z",
+            "agent_id": "test",
+            "user_id": "alice",
+            "total_memories": 1,
+            "memories": [
+                {
+                    "path": "notes/oversized.md",
+                    "frontmatter": {},
+                    "content": "x".repeat(64)
+                }
+            ],
+            "tasks": [],
+            "stats": {"by_category": {}, "by_source": {}, "total_bytes": 64}
+        });
+
+        let summary =
+            memory_import(&svc, &archive.to_string(), ImportStrategy::Overwrite, false).unwrap();
+        assert!(summary.contains("1 errors"), "summary: {summary}");
+        assert!(
+            summary.contains("exceeds write limit"),
+            "summary: {summary}"
+        );
+        assert_eq!(
+            svc.read("notes/existing.md").unwrap(),
+            "keep me",
+            "overwrite must not wipe existing memories when an archive entry exceeds max_write_bytes"
+        );
+        assert!(!svc.mount.root.join("notes/oversized.md").exists());
     }
 }

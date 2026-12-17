@@ -290,7 +290,7 @@ Plugin config (via OpenClaw UI or `openclaw.json` `plugins.entries["memory-anoli
 | `userId` | env `USER_ID` → OS `uid` → env `$USER` | namespace `user_id`; same validation as Rust side |
 | `profile` | `advanced` | profile gate, passed as `MEMORY_PROFILE` env; `basic` or `advanced` only — the plugin rejects `expert` at load (see Profiles below) |
 | `maxReadBytes` | `1048576` (1 MiB) | `mem_read` cap, passed as `MEMORY_MAX_READ_BYTES` |
-| `maxWriteBytes` | `16777216` (16 MiB) | `mem_write` cap, passed as `MEMORY_MAX_WRITE_BYTES` |
+| `maxWriteBytes` | `16777216` (16 MiB) | per-write cap (`mem_write` and `mem_import` entries), passed as `MEMORY_MAX_WRITE_BYTES` |
 | `sessionId` | env `MEMORY_SESSION_ID` → new `ses_<random>` | namespace session; must be fixed |
 | `sessionDir` | env `MEMORY_SESSION_DIR` → `/run/anolisa/sessions` | session scratch + log root |
 
@@ -513,10 +513,14 @@ The `category` filter matches an explicit `category` in frontmatter or the categ
 
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
 
-`mem_import` checks memory and task paths before an `overwrite` clears existing
-Markdown files. Empty, non-Markdown, duplicate, absolute, traversal, reserved and
-symlink paths skip the whole-store clear. Valid entries still import, including
-replacing matching paths, while invalid entries appear in the error list.
+`mem_import` checks memory and task paths and reconstructed Markdown sizes
+against `memory.max_write_bytes` before an `overwrite` clears existing Markdown
+files. Empty, non-Markdown, duplicate, absolute, traversal, reserved, symlink,
+and oversized entries skip the whole-store clear. Valid entries still import,
+including replacing matching paths, while invalid or oversized entries appear in
+the error list (under `strategy="skip-existing"`, an oversized entry for an
+existing path is also reported as an error rather than skipped, leaving the
+existing file unchanged).
 `dry_run=true` performs validation without writing or creating a backup.
 For a valid overwrite, an existing regular Markdown file that will be cleared
 may become a directory, such as `notes/old.md` for `notes/old.md/new.md`.
@@ -770,7 +774,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_SESSION_END` | session end action (discard/keep) | discard |
 | `MEMORY_MOUNT_STRATEGY` | mount strategy (auto/userland/userns) | auto |
 | `MEMORY_MAX_READ_BYTES` | per-read cap | 1 MiB |
-| `MEMORY_MAX_WRITE_BYTES` | per-write cap | 16 MiB |
+| `MEMORY_MAX_WRITE_BYTES` | per-write cap (`mem_write` and `mem_import` entries) | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | per-append cap | 4 MiB |
 | `MEMORY_INDEX_ENABLED` | enable FTS5 index | true |
 | `MEMORY_INDEX_TIME_DECAY_LAMBDA` | time decay (finite, ≥0) | 0.01 |
