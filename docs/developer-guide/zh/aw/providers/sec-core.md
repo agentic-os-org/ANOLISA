@@ -29,7 +29,7 @@ aw-provider-sec-core [--transport cli|daemon] [--cli ABSOLUTE_PATH] --socket ABS
 | --- | --- | --- |
 | `--transport cli\|daemon` | 可选（默认 `cli`） | `daemon` 直连 `--socket`（校验 `SO_PEERCRED` UID 0、`DaemonRequest` 与 `TraceCarrierV1`），不拉起 `agent-sec-cli`；切回 `cli` 即可回退。 |
 | `--socket ABSOLUTE_PATH` | 必填 | 已有 V2 daemon Unix socket 绝对路径。 |
-| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill` 与 `sandbox_bash`）。 |
+| `--cli ABSOLUTE_PATH` | `cli`、`check_skill`、`sandbox_bash_approval`、`sandbox_bash` 必填 | `agent-sec-cli` 绝对路径（daemon 模式下省略时 `describe` 不宣告 `check_skill`、`sandbox_bash_approval` 与 `sandbox_bash`）。 |
 | `--wait-for-backend` | 可选 | 并行启动阶段在调用预算内等待缺失的 socket 就绪。 |
 
 ## 绑定 Linux 工具会话
@@ -189,7 +189,8 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 | `prompt` | 可选 `{mode: observe\|block, scan_mode: fast}`，用于 `scan_prompt` |
 | `pii` | 可选 `{input_mode: observe\|block, output_mode: observe\|mask\|replace_result}` |
 | `skill` | 可选布尔值（默认 `false`），启用 `check_skill` |
-| `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash` |
+| `bash_sandbox` | 匹配步骤 `match.tools` 的精确 Shell 选择器，用于 `sandbox_bash_approval` 与 `sandbox_bash` |
+| `bash_sandbox_approval` | 可选布尔值（默认 `false`）；设为 `true` 时启用 `sandbox_bash_approval`，并让 `sandbox_bash` 消费其一次性批准。须同时配置 `bash_sandbox`；省略时 `sandbox_bash` 采用单步模式 |
 | `tools` | 最多 128 个规范化 `event.tool.name`（配置 `skill`/`prompt`/`pii`/`session`/`bash_sandbox` 时可省略） |
 | `tools.<name>.language` | `bash` 或 `python` |
 | `tools.<name>.input_pointer` | 指向 `event.tool.input` 中字符串的 JSON Pointer（`""` 表示根、`/command`、`/items/0`） |
@@ -198,12 +199,36 @@ Host `match.tools`（`native:<adapter>:<name>`）匹配 `event.tool.native_name`
 
 | 操作 | 事件 | 结果 |
 | --- | --- | --- |
-| `sandbox_bash` | `tool.before` | 授权后返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
+| `sandbox_bash_approval` | `tool.before` | 须配置 `bash_sandbox_approval: true`；PDP 要求审批时返回 `ask`（命令、目录与权限摘要；超出范围且准入 `block` 时返回 `block`），否则返回空效果以继续链 |
+| `sandbox_bash` | `tool.before` | 默认单步模式：只求值一次并固定一个决定，`allow`/`modify` 返回 `replace_input`，`step_up` 安全失败。配置 `bash_sandbox_approval: true` 时消费 confirm 步骤的一次性批准并返回 `replace_input`（超出范围且准入 `block` 时返回 `block`） |
 | `scan_code` | `tool.before` | `pass` -> `observe/code_pass`；`warn`/`deny` 按 `mode` 返回 `observe/code_risk` 或 `block/code_risk`（使用 `--mode regex`，不执行代码） |
 | `check_skill` | `tool.before`、`input.submit` | `pass` -> `observe/skill_pass`；不可信状态按 `mode` 观察或阻断 |
 | `observe_tool` | `tool.after` | `observe/tool_observed`（不访问后端） |
 
-已映射工具缺少输入或非字符串时一律返回 `invalid_tool_input`（即使 `mode: observe` 或 `unmapped_tool: observe`）。CLI stdout 上限 `1 MiB`、stderr 上限 `64 KiB`、调用预算上限 `60 s`。
+已映射工具缺少输入或非字符串时一律返回 `invalid_tool_input`（即使 `mode: observe` 或 `unmapped_tool: observe`）。CLI 调用的 stdout 上限通常为 `1 MiB`，其中 `sandbox prepare-shell` 上限为 `32 KiB`，PII 脱敏上限为 `4 MiB`。stderr 上限为 `64 KiB`，调用预算上限为 `60 s`。
+
+### Bash 审批展示
+
+请同步升级 sec-core Provider、CLI 和 daemon。仅当宿主能在 confirm 和 wrap 两步之间保留同一会话、
+原生调用 ID 和完整工具输入时，才启用两步模式。每次重试必须使用新调用 ID，即使原决定已经过期。
+daemon 会拒绝仍在等待的重复申请。原决定释放后，仅凭输入摘要无法区分两次输入相同的调用。
+即使只修改工具超时参数，恢复也会失败，原决定仍然有效。将 `approval_timeout_ms` 设为小于 300000
+的值并丢弃迟到答复。AW 在审批步骤终止调用后，Provider 不会再收到请求。
+
+处理 [Pi Bash 单次审批](../agents/pi.md#内建-bash-单次审批)时，`onApprovalRequested` 界面须展示
+会话、原生调用 ID、工作目录和未经改写的
+`request.toolCall.rawInputJson`，并同时展示 **`request.reason` 和
+`request.toolCall.requestedPermissions`**。策略处理后的命令可能与原始输入不同。
+审批正文展示最终解析出的可执行文件路径、完整参数列表（含 `argv[0]`）和工作目录（`cwd`），
+以及权限列表无法容纳的文件权限条目。列表最多 32 项，每项最多 512 个字符。
+仅获准进入私有 `cwd` 时，进程无权读取宿主目录本身，只能看到另行授权的宿主子路径。
+
+允许用户选择 `allow_once` 前，须完整展示正文（最多 4096 个字符）和每项权限。
+若界面无法完整展示或收到中止信号，应取消审批。
+
+策略说明可以为空。若 CLI 回包缺少审批正文或网络模式等必要信息，Provider 返回
+`incomplete_shell_approval`，不会发出 `ask`。两步都要配置 `on_error: block`。
+待审批名额上限和到期回收规则见 [Bash 沙箱指南](../../../../user-guide/zh/agent-sec-core/sandbox.md#为-aw-的-bash-调用启用沙箱)。
 
 ## 用户提交检查
 

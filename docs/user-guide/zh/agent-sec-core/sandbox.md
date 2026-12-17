@@ -620,7 +620,7 @@ Cosh 不会自动强制执行该限制。
 | QwenPaw 2.2.2.post1 | `execute_shell_command` | 已用同一较早构建在两个工作目录实跑 |
 | OpenClaw、Codex、DeepSeek Harness | 本地 Shell | 当前无法通过此方式接入，三个 AW 适配器均缺少同次调用的输入改写能力 |
 
-2026 年 12 月 8 日的 Hermes 和 Pi 验收使用 AW 0.2.4 与 AgentSecCore 1.4.0，覆盖策略拒绝、要求审批时阻断、daemon 离线、准备超时、沙箱启动失败、领取前取消、并发权限隔离，以及过期决定失效。
+2026 年 12 月 8 日的 Hermes 和 Pi 验收使用 AW 0.2.4 与 AgentSecCore 1.4.0，覆盖策略拒绝、要求审批时阻断、daemon 离线、准备超时、沙箱启动失败、领取前取消、并发权限隔离，以及过期决定失效。这些验收未覆盖下文的两步审批流程。
 在 `26bbe7798` 另验了 CLI 和 Provider 能区分拒绝回执已确认和回执确认失败。[PR 验收记录](https://github.com/agentic-os-org/ANOLISA/pull/11762)
 
 使用支持同次输入改写的 AW 构建，并配套部署 AgentSecCore daemon、CLI 与 Provider。Provider 和工具使用
@@ -633,13 +633,30 @@ Cosh 不会自动强制执行该限制。
 启用 daemon 的[命令意图服务](policy-cli.md)，并发布允许所选 Adapter 类型和目标资源的策略。
 CLI 按原始命令申请权限，daemon 保管获准的执行计划，决定到期前仅可领取一次。启动器将原生工具
 传给它的环境交给沙箱内的 Bash，保留工具的 PATH 和凭据过滤结果。可执行文件及其依赖仍须在
-获准访问的范围内。策略拒绝、要求审批或准备失败时，调用终止。若无法确认被阻断调用的回执已上报，
-`prepare-shell` 以状态码 74 退出，Provider 向 AW Host 返回 `shell_denial_receipt_failed`。
+获准访问的范围内。策略拒绝和准备失败会终止调用。启用两步模式后，遇到 `STEP_UP` 时，Provider 会请求用户
+确认一次。用户批准后，AW 恢复原调用，使用已固定的执行计划。daemon 将该计划绑定到 Unix UID、
+执行 ID、启动参数、生效权限和 agent。
+
+若无法确认被阻断调用的回执已上报，`prepare-shell` 以状态码 74 退出，Provider 向 AW Host 返回
+`shell_denial_receipt_failed`。待审批名额用尽或 `granted` 请求到达时决定已过期，若 daemon
+在处理该请求时写入未执行回执失败，也会返回此错误。
+若 `single` 模式遇到 `STEP_UP`，或 `granted` 模式找不到可恢复的决定，
+`prepare-shell` 以状态码 77 退出，Provider 返回 `shell_approval_not_granted`。
 AW Service 的 journal 将 Provider 错误统一记录为 `failure: provider`。
 
 集成程序通过标准输入把 JSON 对象交给 `agent-sec-cli sandbox prepare-shell`。对象包含
-`command`、绝对路径 `cwd`、`agent_type` 和 64 位十六进制字符串 `invocation_id`。
-成功响应包含 `decision_id`。执行时在获准工作目录调用
+`command`、绝对路径 `cwd`、`agent_type`、64 位十六进制字符串 `invocation_id`，以及可选的
+`approval` 模式。不带 `approval` 时保持原有 `{"decision_id": ...}` 单步响应，且只有 `allow` 或
+`modify` 会准备交接。`"approval": "single"` 只求值一次并返回裁决，`allow` 或 `modify` 时固定一次
+交接；`step_up` 因单步路径没有原生审批提示而直接失败，不准备交接。`"approval": "request"`
+在任何审批提示前完成一次求值并固定计划：`verdict` 为 `allow` 或 `modify` 时无需原生询问，`step_up`
+返回 `reason` 和 `requested_permissions`，`deny` 或 `defer` 表示阻断。`"approval": "granted"`
+只在原生宿主批准后恢复同一已固定决定，消费一次性批准并返回带原始裁决的 `decision_id`，不再次
+求值。同一 UID 下，同一次调用的两步沿用同一 `invocation_id`。每次重试都须分配新 ID，即使原决定已经
+过期。重复申请仍在等待的决定会被拒绝，原决定保持有效。
+AW 的 sec-core Provider 还会传入可选的 `input_sha256`（完整工具输入的 SHA-256 摘要，64 位十六进制）。
+恢复时，原始命令、规范化工作目录、Agent 类型和该摘要都必须与申请时一致。校验失败不会消耗原审批。
+通信失败和响应 ID 不匹配仍是各自独立的错误。执行时在获准工作目录调用
 `agent-sec-cli sandbox execute-shell <decision_id>`，使用同一个 daemon socket 和 UID。
 如果授权后准备过程被中断，或原生工具在启动器领取前取消调用，daemon 会在决定到期后的下一轮定时清理中释放名额。
 启动器领取决定后，命令可以运行至决定到期之后。daemon 通过 Linux procfs 跟踪启动器。
@@ -649,13 +666,45 @@ daemon 在内存中保留原回执并重试写入。存储长期不可用时，�
 Pi 等工具使用 Unix socket pair 传递标准输出时，执行监督进程通过普通管道转发 stdout 和 stderr，
 沙箱不会继承这些 socket。工具结果可能包含沙箱写入 stderr 的诊断，例如仅对部分路径授予写权限时的硬链接提示。
 
-Shell 工具名只在步骤的 `match.tools` 中列一次。按示例给这个列表加上 YAML 锚点
-`&shell_tools`，在 Provider 配置中用 `bash_sandbox: *shell_tools` 引用它。
-请使用精确选择器。空列表和通配符会在 Provider 配置校验时被拒绝。
-所有适用的 AW `tool.before` 步骤均设置 `on_error: block`。Pi 内置 `bash` 的
-`sandbox_bash` 放在末位，配置 `effects: [replace_input, block]`。原生前置回调可以在
-Provider 准备授权前拒绝原始命令。需要扫描原始输入时，将扫描步骤放在这次交接之前。
-Hermes 将 `sandbox_bash` 放在首位，配置 `effects: [replace_input]`，后续步骤收到启动器命令。
+当入口只支持 `replace_input` 而不支持 `ask` 时，只配置 `sandbox_bash`，这也是默认模式
+（`bash_sandbox_approval: false`）。单步授权对原始命令只求值一次，固定一个 decision ID，并把同一次
+调用改写为沙箱启动器。此类入口无法展示 `step_up`，因此会在不准备、不执行的情况下安全失败。
+
+要在执行前由原生宿主询问，配置两个 `tool.before` 步骤并在 Provider 配置中设置
+`bash_sandbox_approval: true`。`sandbox_bash_approval` confirm 步骤返回 `ask`，展示策略处理后的
+最终命令。请在审批正文中核对解析出的可执行文件路径、完整参数列表（含 `argv[0]`）和工作目录
+（`cwd`）。CLI 为参数和路径加上引号并转义控制字符。即使只申请网络访问权限，审批正文也会
+标明私有工作目录。
+
+请同时查看请求的权限。仅获准进入私有 `cwd` 时，进程无权读取宿主目录本身，只能看到另行授权的
+宿主子路径。权限列表展示网络模式。每条文件权限列出操作（进入私有工作目录、读取或写入）、
+目标路径和适用的排除路径。列表放不下的条目会完整移到审批正文中。
+
+CLI 可以缩短或省略策略说明。仅缺少说明时仍可审批。如果正文和权限列表合起来也无法完整展示
+最终命令、工作目录和待审批权限，CLI 会阻断调用并上报未执行回执。使用 Pi 时，请先配置
+[审批界面](../../../developer-guide/zh/aw/providers/sec-core.md#bash-审批展示)，确保同时展示这两个字段。
+
+AW 在原生宿主询问期间保持本次调用，只有 `allow_once`
+才恢复同一已固定决定。随后 `sandbox_bash` wrap 步骤消费这次批准，通过 `replace_input` 返回启动器。
+拒绝、取消、过期或批准不可用时不会进入 wrap 步骤，命令不会执行。AW 不会将审批结果发给 Provider。
+daemon 从准备交接起最多保留待审批的 `STEP_UP` 决定 300 秒。若到期仍未恢复，daemon 会释放名额，
+并记录命令未启动。此时 daemon 无法判断用户的选择，回执中的 `approval` 为 `null`。
+一旦恢复成功，即使启动器未领取决定或启动失败，回执仍保留 `approval: true`。
+
+同一 UID 最多占用 32 个待审批名额。
+名额用尽时，daemon 立即结束新增的待审批申请，释放该次授权占用的容量并记录未执行回执。
+已有审批仍可恢复。请等到有名额释放后再申请。建议将 `tool.before` 的 `approval_timeout_ms` 设为小于
+300000 的值，为交接留出时间。Pi 示例使用 240000。
+
+两个步骤共用同一个 `match.tools` 列表：按示例给这个列表加上 YAML 锚点 `&shell_tools`，在 Provider
+配置中用 `bash_sandbox: *shell_tools` 引用它。请使用精确选择器，空列表和通配符会在 Provider 配置
+校验时被拒绝。所有适用的 AW `tool.before` 步骤均设置 `on_error: block`。Pi 内置 `bash` 配合同时
+支持 `ask` 与 `replace_input` 的交互式 `pi-worker-approvals` profile 时，将 `sandbox_bash_approval`
+与 `sandbox_bash` 放在末位：原生输入扫描先运行，原生前置回调可以在 Provider 准备授权前拒绝原始
+命令，且 `sandbox_bash` 必须是最后改写输入的步骤。Hermes 0.23.1 本地 chat 保持单步示例，其目录
+profile 支持 `replace_input` 但不支持 `ask`；`hermes-gateway-approvals` 支持 `ask` 却缺少
+`replace_input`，因此为这两种 Hermes 入口编译两步示例都会被拒绝。需要两步审批时请使用同时支持
+两种效果的交互式入口。
 
 - **原生命令规则。** Hermes 0.23.1 的本地 `terminal` 在 AW 改写后检查启动器命令。
   原本会根据命令文本拒绝执行或要求审批的规则，此时可能不会触发。依赖这些规则的部署应暂缓为 Hermes 启用包装。[AW 执行交接跟踪](https://github.com/agentic-os-org/ANOLISA/issues/10744)

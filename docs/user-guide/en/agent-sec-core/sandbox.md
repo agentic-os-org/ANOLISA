@@ -856,8 +856,9 @@ same call in `tool.before`.
 | OpenClaw, Codex, DeepSeek Harness | Local Shell | Unavailable through this integration. These AW adapters lack same-call input replacement |
 
 The December 8, 2026 Hermes and Pi runs used AW 0.2.4 and AgentSecCore 1.4.0. They covered policy denial,
-required approval (blocked), daemon outage, preparation timeout, sandbox startup failure,
+a required approval that blocked the call, daemon outage, preparation timeout, sandbox startup failure,
 cancellation before claim, concurrent permission isolation and expired decisions.
+Those runs did not cover the two-step approval flow described below.
 At `26bbe7798`, CLI and Provider tests also distinguished a confirmed denial receipt from a
 failed receipt acknowledgement. See the [PR validation record](https://github.com/agentic-os-org/ANOLISA/pull/11762).
 
@@ -876,15 +877,39 @@ selected adapter type and intended resources. The CLI requests permissions from 
 The daemon retains the authorized launch and gives it to the caller once before the decision expires.
 The launcher passes the environment it receives from the native tool to the sandboxed Bash.
 This preserves the tool's PATH and credential filtering. The executable and its dependencies
-must still be accessible under the granted policy. Policy refusal, a required approval or a
-preparation failure stops the call. If a blocked call's receipt cannot be confirmed,
-`prepare-shell` exits with status 74 and the Provider returns `shell_denial_receipt_failed`
-to the AW Host. The AW Service journal groups Provider errors under `failure: provider`.
+must still be accessible under the granted policy. Policy refusal and preparation failures stop
+the call. In two-step mode, a `STEP_UP` decision prompts the user once. If the user approves,
+AW resumes the same invocation with the pinned plan. The daemon binds that plan to the Unix UID,
+execution ID, launch, effective permissions and agent.
+
+If a blocked call's receipt cannot be confirmed, `prepare-shell` exits
+with status 74 and the Provider returns `shell_denial_receipt_failed` to the AW Host.
+This includes a failed receipt write when the approval queue is full or when a
+`granted` request reaches the daemon after the decision has expired.
+If `single` mode encounters `STEP_UP` or `granted` mode finds no matching active approval,
+`prepare-shell` exits with status 77 and the Provider returns
+`shell_approval_not_granted`. The AW Service journal groups Provider errors under
+`failure: provider`.
 
 For an integration, `agent-sec-cli sandbox prepare-shell` reads a JSON object on stdin containing
-`command`, absolute `cwd`, `agent_type` and a 64-digit hex `invocation_id`. A successful response
-contains `decision_id`. Run `agent-sec-cli sandbox execute-shell <decision_id>` with the same
-daemon socket and UID from the authorized working directory.
+`command`, absolute `cwd`, `agent_type` and a 64-digit hex `invocation_id`, plus an optional
+`approval` mode. Without an `approval` mode the original single-step response
+`{"decision_id": ...}` is unchanged and only `allow` or `modify` prepares a handoff.
+`"approval": "single"` evaluates once, returns the verdict and pins one handoff for `allow` or
+`modify`; `step_up` fails without preparing because the legacy single-step path has no native
+approval prompt. `"approval": "request"` evaluates once and pins the plan before any approval
+prompt: `allow` or `modify` in `verdict` continues without a native ask, `step_up` carries `reason`
+and `requested_permissions`, and `deny` or `defer` reports the blocked verdict.
+`"approval": "granted"` resumes that same pinned decision only after the native host approved it,
+consumes the one-time grant and returns `decision_id` with the original verdict instead of
+evaluating again. Under one UID, use the same `invocation_id` for both steps of one call and
+a fresh ID for every retry, even after expiry. A duplicate pending request leaves the original
+decision intact. The sec-core Provider also sends the optional `input_sha256`,
+a 64-digit hex SHA-256 digest of the entire tool input. The original command, canonical working
+directory, agent type and digest must match on resume. A mismatch leaves the grant unused.
+Communication failures and response ID mismatches remain separate errors. Run
+`agent-sec-cli sandbox execute-shell <decision_id>` with the same daemon socket and UID from the
+authorized working directory.
 If preparation is interrupted after authorization, or the native tool cancels before claiming the
 decision, the daemon automatically releases the unclaimed slot at expiry on its next maintenance pass.
 Once the launcher claims the decision, a running command can finish after the decision expires.
@@ -897,14 +922,55 @@ stdout and stderr through ordinary pipes. The sandbox never inherits these socke
 The tool result can include sandbox diagnostics on stderr, such as the hardlink warning
 when specific paths are writable.
 
-List the Shell tools once in the step's `match.tools`. Give that list the YAML anchor
-`&shell_tools` and reference it in the Provider with `bash_sandbox: *shell_tools`, as in the
-examples. Use exact selectors. Empty lists and wildcards fail Provider validation.
-Set `on_error: block` on every applicable AW `tool.before` step. For Pi's built-in
-`bash`, put `sandbox_bash` last with `effects: [replace_input, block]`. A native
-before callback can veto the original command before the Provider prepares a decision.
-Put any original-input scans before this handoff. For Hermes, use `sandbox_bash` first
-with `effects: [replace_input]`. Subsequent steps receive the launcher command.
+Configure `sandbox_bash` alone when the entrypoint supports `replace_input` but not `ask`, which
+is the default (`bash_sandbox_approval: false`). Single-step authorization evaluates the original
+command once, pins one decision ID and rewrites the same call to the sandbox launcher. A `step_up`
+cannot be shown by such an entrypoint and fails closed without preparing or executing.
+
+To ask natively before execution, configure two `tool.before` steps and set
+`bash_sandbox_approval: true` in the Provider config. The `sandbox_bash_approval` confirm step
+reports `ask` with the final command after policy changes. Check the resolved executable path,
+all arguments (including `argv[0]`) and the working directory (`cwd`) in the approval text.
+The CLI quotes arguments and paths and escapes control characters. It labels a private
+working directory even when the approval only concerns network access.
+
+Review the requested permissions as well. Permission to enter a private `cwd` does not grant
+read access to the host directory. Only separately authorized host subpaths are visible there.
+The permissions list shows the network mode. Each filesystem entry identifies the operation
+(enter a private working directory, read or write), the target path and any exclusions.
+If an entry cannot fit in the list, the CLI puts the entire entry in the approval text.
+
+The CLI can shorten or omit policy explanations. A missing explanation alone does not block
+approval. If the final command, directory and required permissions cannot be shown in full
+across both fields, the CLI records non-execution without asking. For Pi, configure the
+[approval presenter](../../../developer-guide/en/aw/providers/sec-core.md#bash-approval-display)
+to show both fields before enabling this mode.
+
+AW holds the call while the native host asks, and only `allow_once` resumes the same
+pinned decision. The `sandbox_bash` wrap step then consumes that one-time approval and returns the
+launcher through `replace_input`. A rejected, cancelled, expired or unavailable approval never
+reaches the wrap step, so the command does not run. AW does not send the outcome to the
+Provider. The daemon keeps each pending `STEP_UP` for up to 300 seconds from preparation.
+If the decision expires before resumption, the daemon frees the slot and records non-execution
+with `approval: null` because it cannot determine the user's choice. After successful resumption,
+the receipt retains `approval: true` even if the launcher fails or never claims the decision.
+
+Each UID has 32 pending slots. When all slots are in use, the daemon closes the new request,
+frees its decision slot and records non-execution. Existing prompts remain valid. Wait for a
+slot to free up before requesting another approval.
+Set `approval_timeout_ms` below 300000 to leave time for the handoff. The Pi example uses 240000.
+
+Both steps share one `match.tools` list. List the Shell tools once with the YAML anchor `&shell_tools`
+and reference it in the Provider with `bash_sandbox: *shell_tools`. Use exact selectors. Empty lists and
+wildcards fail Provider validation. Set `on_error: block` on every applicable AW `tool.before`
+step. For Pi's built-in `bash` with the interactive `pi-worker-approvals` profile, which supports
+both `ask` and `replace_input`, put `sandbox_bash_approval` and then `sandbox_bash` last: native
+pre-tool scans run first, a native before callback can veto the original command before the
+Provider prepares a decision, and `sandbox_bash` must remain the last step that rewrites the
+input. For Hermes 0.23.1 local chat, keep the single-step example: its catalog profile supports
+`replace_input` but not `ask`. `hermes-gateway-approvals` supports `ask` but lacks
+`replace_input`, so compiling the two-step example for either Hermes entrypoint is rejected;
+use an interactive entrypoint that supports both effects.
 
 - **Native command rules.** Hermes 0.23.1 local `terminal` checks the launcher command after
   AW replaces the input. A rule that would deny the original command or require approval
