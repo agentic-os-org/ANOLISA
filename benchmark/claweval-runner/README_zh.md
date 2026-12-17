@@ -357,6 +357,10 @@ uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件�
 trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
 省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
 
+使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
+如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+命令也会报错退出并保留原始内容。
+
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
