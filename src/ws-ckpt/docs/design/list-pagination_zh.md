@@ -47,8 +47,10 @@ O(N) 的常驻身份存储，不改变持久化索引或游标格式。稀疏 or
 
 现有 `ws-ckpt-list` 工具在出现 `limit` 或 `cursor` 任意键时启用单页 JSON 输出。
 handler 区分键缺失与 null，在调用 CLI 前拒绝类型或范围错误的 limit、空或非字符串
-cursor，并原样传递不透明游标。仅传 cursor 时不添加 CLI limit 参数，沿用默认值 1000。
-两个键都不存在时，保留原有表格命令及 `{success, output}` 响应。
+cursor，以及非布尔值 `reverse`，并原样传递不透明游标。仅传 cursor 时不添加 CLI limit
+参数，沿用默认值 1000。`reverse` 为 true 时添加 `--reverse`，调用者必须在每次续页时
+重复该参数。两个分页键都不存在时，保留原有表格命令及 `{success, output}` 响应；请求
+倒序时通过 `--reverse` 选择最新快照优先。
 
 分页响应必须是对象，包含元素均为对象的 `snapshots` 数组，以及显式存在、值为 null
 或非空字符串的 `next_cursor`。handler 返回含 `success`、`snapshots` 和 `next_cursor`

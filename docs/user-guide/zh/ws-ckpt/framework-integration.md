@@ -185,7 +185,18 @@ Hermes 自 2026.6.19 起向工具 handler 传递 `session_id`；更早的版本�
 小数、字符串和显式 null 均无效。`cursor` 必须是非空字符串，显式 null 无效。
 仅传游标时沿用 CLI 的默认页大小 1000。
 
-两个键都不传时，`{}` 保留完整表格及原有
+添加 `"reverse":true` 可从最新快照开始。每次续页都必须重复相同的值；游标与
+方向绑定，省略或改变方向会返回 CLI 错误，不会静默切换顺序：
+
+```json
+{"limit":2,"reverse":true}
+{"limit":2,"cursor":"<next_cursor>","reverse":true}
+```
+
+`reverse` 必须是布尔值；省略或传 `false` 保持最早的快照优先。未传 `limit` 和
+`cursor` 时仍返回完整表格，包括同时传 `reverse` 的情况。
+
+未传 `limit` 或 `cursor` 时，`{}` 保留完整表格及原有
 `{"success":true,"output":"..."}` 响应。显式分页只执行一次 CLI 调用，
 返回 `snapshots` 和 `next_cursor`，不添加 `output` 包装，也不自动遍历。
 分页需要支持该功能的 CLI 和匹配的 daemon；这里不指定未经验证的最低发行版本。
