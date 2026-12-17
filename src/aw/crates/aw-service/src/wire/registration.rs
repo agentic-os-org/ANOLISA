@@ -68,6 +68,25 @@ pub enum CallbackWindow {
     },
 }
 
+pub(crate) fn valid_callback_windows(windows: &BTreeMap<String, CallbackWindow>) -> bool {
+    use aw_contracts::source::{is_hook_event, HOOK_EVENTS};
+    // Workers may declare windows for known events before a policy enables them.
+    windows.len() <= HOOK_EVENTS.len()
+        && windows
+            .keys()
+            .all(|event| event.len() <= 64 && is_hook_event(event))
+}
+
+fn callback_windows<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, CallbackWindow>, D::Error> {
+    let windows = BTreeMap::deserialize(d)?;
+    if !valid_callback_windows(&windows) {
+        return Err(serde::de::Error::custom("invalid callback windows"));
+    }
+    Ok(windows)
+}
+
 /// Independent lifecycle commands. Ready acknowledges installed native routes;
 /// registration alone establishes no native interception or effect adoption.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -98,7 +117,11 @@ pub enum RegistrationCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_digests: Option<BTreeMap<String, String>>,
         /// Bounded native callbacks declared by the installed worker, keyed by event.
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "callback_windows",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
         callback_windows: BTreeMap<String, CallbackWindow>,
         /// Use application scopes as the idle boundary for policy updates.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

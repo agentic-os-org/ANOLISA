@@ -247,6 +247,11 @@ impl Runtime {
     }
 
     pub(super) fn approval_next(&self, root: &str, active: &[String]) -> Result<Value> {
+        if !crate::wire::valid_active_approvals(active) {
+            return Err(rejected("approval_active_invalid"));
+        }
+        let mut cancelled: std::collections::BTreeSet<_> =
+            active.iter().map(String::as_str).collect();
         let instances = self
             .instances
             .lock()
@@ -254,8 +259,6 @@ impl Runtime {
         let mut entries = self.approvals.entries()?;
         let now = Instant::now();
         let mut request = Value::Null;
-        let mut cancelled: std::collections::BTreeSet<_> =
-            active.iter().map(String::as_str).collect();
         for p in entries.values_mut().filter(|p| {
             p.root == root
                 && p.live(&instances)
@@ -272,6 +275,8 @@ impl Runtime {
                 p.delivered = true;
             }
         }
+        drop(entries);
+        drop(instances);
         Ok(json!({"request":request,"cancelled":cancelled}))
     }
 
@@ -347,14 +352,18 @@ impl Runtime {
         let id = p.request["instanceId"]
             .as_str()
             .ok_or_else(|| rejected("approval_unknown"))?;
-        self.check_execution_admission(id, p.execution.as_ref())?;
+        if let Err(error) = self.check_execution_admission(id, p.execution.as_ref()) {
+            p.cancelled.store(true, Ordering::Release);
+            self.resolve_approval(event, &p, "approval_cancelled")?;
+            return Err(error);
+        }
         let instances = self
             .instances
             .lock()
             .map_err(|_| rejected("state_poisoned"))?;
         let live = p.live(&instances) && !p.cancelled.load(Ordering::Acquire);
         let reason = if live { reason } else { "approval_cancelled" };
-        self.audit.append(event,json!({"phase":"approval_resolved","request_id":request_id,"digest":p.digest,"decision":reason}))?;
+        self.resolve_approval(event, &p, reason)?;
         if reason == "allow_once"
             && Instant::now() < p.expiry
             && !p.cancelled.load(Ordering::Acquire)
@@ -377,12 +386,28 @@ impl Runtime {
         }
     }
 
-    pub(super) fn discard_approval(&self, event: &str) -> Result<()> {
-        if let Some(p) = self.approvals.entries()?.remove(event) {
-            self.audit.append(event,json!({"phase":"approval_resolved","request_id":p.request["requestId"],
-                "digest":p.digest,"decision":if Instant::now() >= p.expiry {"approval_expired"} else {"approval_cancelled"}}))?;
-        }
+    fn resolve_approval(&self, event: &str, pending: &PendingApproval, reason: &str) -> Result<()> {
+        self.audit.append(
+            event,
+            json!({
+                "phase":"approval_resolved", "request_id":pending.request["requestId"],
+                "digest":pending.digest, "decision":reason
+            }),
+        )?;
         Ok(())
+    }
+
+    pub(super) fn discard_approval(&self, event: &str) -> Result<Option<&'static str>> {
+        let Some(p) = self.approvals.entries()?.remove(event) else {
+            return Ok(None);
+        };
+        let reason = if Instant::now() >= p.expiry {
+            "approval_expired"
+        } else {
+            "approval_cancelled"
+        };
+        self.resolve_approval(event, &p, reason)?;
+        Ok(Some(reason))
     }
 }
 
