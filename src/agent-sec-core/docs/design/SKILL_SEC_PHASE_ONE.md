@@ -437,7 +437,8 @@ registered by this batch.
 
 Service now supplies `decide`, `clear_decision`, `show`, `activate`, `rollback` and `backups`. Scan and certify
 publish activation before releasing the same Skill lock. `allow`, `always_allow`, `block` and
-`rollback` retain V1 selection rules; only `always_allow` inherits into a new content version.
+`rollback` retain V1 decision handling. Only `always_allow` inherits into a new content version.
+Automatic policy fallback stops at the first authenticated version with an explicit `block`.
 `active` exports the selected authenticated snapshot. `show` is read-only and keeps latest/active,
 source consistency, findings and bounded review messages separate.
 
