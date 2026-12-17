@@ -734,6 +734,7 @@ fn pre_tool_reserves_supported_build_and_test_commands_for_post_tool() {
         "npm rum build",
         "npm urn test:unit",
         "npm x --yes jest",
+        "npm exec --package jest -- jest",
         "pnpm exec jest --runInBand",
         "npx jest",
         "go test ./... 2>&1 | tail -40",
@@ -753,6 +754,7 @@ fn pre_tool_reserves_supported_build_and_test_commands_for_post_tool() {
         "npm run lint",
         "npm rum start",
         "npm x --yes node script.js",
+        "npm exec --package jest -- node script.js",
         "cat build.log",
         "echo 'cargo test'",
         "echo 'rg pytest README.md'",
@@ -2243,6 +2245,9 @@ fn npm_script_aliases_and_flags_keep_build_log_ownership() {
         ["exec", "--", "jest"].as_slice(),
         ["x", "--yes", "jest"].as_slice(),
         ["dlx", "-q", "jest"].as_slice(),
+        ["exec", "--package", "jest", "--", "jest"].as_slice(),
+        ["x", "-p", "jest", "jest"].as_slice(),
+        ["exec", "--package=jest", "jest"].as_slice(),
     ] {
         assert!(owned(args), "expected BuildLog ownership for {args:?}");
     }
@@ -2255,6 +2260,17 @@ fn npm_script_aliases_and_flags_keep_build_log_ownership() {
         ["exec"].as_slice(),
         ["x", "--yes"].as_slice(),
         ["x", "--yes", "node", "script.js"].as_slice(),
+        // The value of a `--package` selector is not the runner, and an
+        // option the `npx` rules do not know leaves the runner unresolved.
+        ["exec", "--package", "jest", "--", "node", "script.js"].as_slice(),
+        ["exec", "-p", "jest", "--", "node", "script.js"].as_slice(),
+        ["exec", "--package=jest", "--", "node", "script.js"].as_slice(),
+        ["exec", "--package", "jest"].as_slice(),
+        ["exec", "-c", "jest"].as_slice(),
+        ["exec", "--call", "jest"].as_slice(),
+        ["exec", "--workspace", "jest", "--", "node", "script.js"].as_slice(),
+        ["exec", "--filter", "jest"].as_slice(),
+        ["exec", "--filter", "pkg", "jest"].as_slice(),
     ] {
         assert!(!owned(args), "unexpected BuildLog ownership for {args:?}");
     }
