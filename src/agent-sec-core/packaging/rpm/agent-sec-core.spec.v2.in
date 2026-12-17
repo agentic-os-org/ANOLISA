@@ -44,7 +44,7 @@ Requires:       systemd
 Conflicts:      anolisa < 0.3.21
 Requires:       bubblewrap
 Requires(pre):  rpm coreutils grep systemd
-Requires(post): systemd
+Requires(post): coreutils systemd
 Requires(posttrans): coreutils systemd
 Requires:       rpm coreutils grep
 Requires(postun): rpm coreutils grep systemd
@@ -254,6 +254,22 @@ state_dir=/run/agent-sec-core-rpm
 %{asc_capture_service}
 
 %post
+# Only seed a new installation. An upgrade may rely on the old implicit
+# discovery setting, even if the administrator never created a config file.
+if [ "$1" -eq 1 ] && [ ! -f /run/agent-sec-core-rpm/state ]; then
+    config_dir=%{_sysconfdir}/agent-sec
+    config="$config_dir/skillsec.json"
+    if [ ! -e "$config" ] && [ ! -L "$config" ]; then
+        if [ -L "$config_dir" ] || [ ! -O "$config_dir" ]; then
+            echo 'ERROR: unsafe SkillSec configuration directory' >&2
+            exit 1
+        fi
+        tmp=$(mktemp "$config_dir/.skillsec.XXXXXXXX") || exit 1
+        trap 'rm -f "$tmp"' EXIT
+        cat %{_datadir}/anolisa/sec-core/skillsec.json > "$tmp" || exit 1
+        mv -nT "$tmp" "$config" || exit 1
+    fi
+fi
 # Transfers, including offline ones, must not be mistaken for fresh installs.
 if [ ! -f /run/agent-sec-core-rpm/state ] && [ -d /run/systemd/system ]; then
     %systemd_post agent-sec-core.service
@@ -330,7 +346,9 @@ fi
 %dir %{_sysconfdir}/agent-sec
 %dir %attr(0755,root,root) %{_sysconfdir}/agent-sec/sandbox
 %config(noreplace) %attr(0644,root,root) %{_sysconfdir}/agent-sec/sandbox/permissions.json.template
-%config(noreplace) %attr(0600,root,root) %{_sysconfdir}/agent-sec/skillsec.json
+# Keep RPM ownership without replacing an unedited legacy config on upgrade.
+%ghost %config(noreplace) %attr(0600,root,root) %{_sysconfdir}/agent-sec/skillsec.json
+%{_datadir}/anolisa/sec-core/skillsec.json
 %ifarch x86_64
 %defattr(-,root,root,0755)
 /usr/lib/agent-sec-core/skill-score/
@@ -421,6 +439,8 @@ make build-all-v2-offline
 %install
 rm -rf $RPM_BUILD_ROOT
 make install-all-for-rpmbuild-v2 DESTDIR=$RPM_BUILD_ROOT
+mv "$RPM_BUILD_ROOT%{_sysconfdir}/agent-sec/skillsec.json" \
+    "$RPM_BUILD_ROOT%{_datadir}/anolisa/sec-core/skillsec.json"
 %ifarch x86_64
 python3 packaging/skill-score/package-optional.py \
     "$RPM_BUILD_ROOT/usr/lib/agent-sec-core/skill-score" --rpm-stage \

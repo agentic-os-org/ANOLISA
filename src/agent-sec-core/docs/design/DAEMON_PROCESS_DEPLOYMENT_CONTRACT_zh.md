@@ -723,11 +723,15 @@ CLI/进程均支持显式 --socket 和非空 AGENT_SEC_DAEMON_SOCKET 覆盖；�
 
 领域状态默认 `/var/lib/agent-sec/skillsec`，root 所有、0700，当前 signing-key.pk8 为 0600。
 `/etc/agent-sec/skillsec.json` 或 --skillsec-config 可注入 stateDir、精确 managedSkillDirs、
-scanners 和 parsers，以及默认开启的 enableDefaultSkillDirs；配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+scanners、parsers 和 enableDefaultSkillDirs。配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+新装 V2 RPM 和首次创建 unit 与配置的核心源码安装显式关闭默认发现。升级保留已有配置。
+源码重装时，只有识别到沿用隐式默认路径的旧 unit 且默认文件缺失，才补写开启配置。
+显式配置丢失、仅有屏蔽链接或失效链接时，新生成的配置关闭默认发现。
+未指定配置且无默认文件、配置未写该字段时仍开启发现，兼容旧部署和 raw 包。
 公开 file-only `make install` / `make install-core` 生成的 system unit 使用
 `--skillsec-config CONFIGDIR/skillsec.json`，读取本次安装的配置；`DESTDIR` 只用于暂存，
 不进入服务参数。RPM/raw 原有 unit 继续使用 native 配置默认值，配置和状态的安全校验不变。
-默认授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
+开启默认发现后，授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
 登录 shell 排除账户，不采信客户端环境。禁用默认目录不影响显式配置或 SkillFS；账户变化重启后生效。
 DPROC-SG-007 的可执行边界为 `apps/asc-daemon/src/skill_sec/defaults.rs` 及 capability 的 `tests/scope.rs`。
 配置、状态与 runtime 路径校验不跟随符号链接。客户端有业务访问权限不意味着有密钥或配置权限。
