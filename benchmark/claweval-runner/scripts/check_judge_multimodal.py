@@ -32,7 +32,53 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
+
+# Phrases emitted by text-only models or image-stripping proxies that refuse
+# vision inputs without echoing the exact ``NO_IMAGE`` token.
+_NO_VISION_PATTERNS = (
+    re.compile(r"\bno[_ ]+image\b"),
+    re.compile(r"\bno[_ ]+picture\b"),
+    re.compile(r"\bno[_ ]+visual\b"),
+    re.compile(r"\b(?:cannot|can't|unable to)\s+(?:see|view|process|read|access|inspect)\b"),
+    re.compile(r"\bdo(?:n't| not)\s+(?:see|have access to)\s+(?:any|the|an)\s+(?:image|picture|visual)"),
+    re.compile(r"\btext[- ]only\b"),
+    re.compile(r"\bimage\s+(?:was|is)\s+not\s+(?:provided|attached|visible|included)\b"),
+)
+
+
+def _configure_stdio_safe() -> None:
+    """Prevent UnicodeEncodeError when printing non-ASCII text under ASCII locales."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
+def _extract_response_text(resp) -> str:
+    """Safely extract text content from an OpenAI chat completion response."""
+    choices = getattr(resp, "choices", None)
+    if not choices:
+        return ""
+    message = getattr(choices[0], "message", None)
+    if message is None:
+        return ""
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict) and part.get("text") is not None:
+                parts.append(str(part["text"]))
+            elif isinstance(part, str):
+                parts.append(part)
+        return " ".join(parts)
+    return ""
 
 # ── Tiny 1x1 red PNG (base64) ──────────────────────────────────────────
 TINY_RED_PNG_B64 = (
@@ -81,13 +127,24 @@ def check_multimodal(model: str, base_url: str, api_key: str,
         temperature=0.0,
         max_tokens=16,
     )
-    text = (resp.choices[0].message.content or "").strip().lower()
+    text = _extract_response_text(resp).strip().lower()
 
-    if "no_image" in text:
-        return False
     if not text:
         return False
+    if "no_image" in text or any(p.search(text) for p in _NO_VISION_PATTERNS):
+        return False
     return True
+
+
+def _clean_yaml_str(field: str, value: object) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        print(
+            f"[ERROR] Invalid 'judge.{field}' value: expected string, got {type(value).__name__}"
+        )
+        sys.exit(1)
+    return value.strip()
 
 
 def _load_config_yaml(config_path: str) -> dict:
@@ -97,18 +154,40 @@ def _load_config_yaml(config_path: str) -> dict:
     except ImportError:
         print("[ERROR] pyyaml required; install with: pip install pyyaml")
         sys.exit(1)
-    with open(config_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    judge = data.get("judge", {})
+    if os.path.isdir(config_path):
+        print(f"[ERROR] Config path is a directory: {config_path}")
+        sys.exit(1)
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        print(f"[ERROR] Failed to load config {config_path}: {exc}")
+        sys.exit(1)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        print(
+            f"[ERROR] Invalid config {config_path}: root must be a YAML mapping"
+        )
+        sys.exit(1)
+    judge = data.get("judge")
+    if judge is None:
+        judge = {}
+    if not isinstance(judge, dict):
+        print(
+            f"[ERROR] Invalid 'judge' section in {config_path}: expected a YAML mapping"
+        )
+        sys.exit(1)
     return {
-        "model": judge.get("model_id", ""),
-        "base_url": judge.get("base_url", ""),
-        "api_key": judge.get("api_key", ""),
+        "model": _clean_yaml_str("model_id", judge.get("model_id")),
+        "base_url": _clean_yaml_str("base_url", judge.get("base_url")),
+        "api_key": _clean_yaml_str("api_key", judge.get("api_key")),
     }
 
 
-def main():
+def main(argv: list[str] | None = None):
     """CLI entry point."""
+    _configure_stdio_safe()
     parser = argparse.ArgumentParser(
         description="Check whether a judge model supports multimodal (vision) input",
     )
@@ -116,17 +195,17 @@ def main():
     parser.add_argument("--model", help="Judge model ID")
     parser.add_argument("--base-url", help="Judge API base URL")
     parser.add_argument("--api-key", help="Judge API key")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.config:
         cfg = _load_config_yaml(args.config)
-        model = args.model or cfg["model"]
-        base_url = args.base_url or cfg["base_url"]
-        api_key = args.api_key or cfg["api_key"]
+        model = (args.model or "").strip() or cfg["model"]
+        base_url = (args.base_url or "").strip() or cfg["base_url"]
+        api_key = (args.api_key or "").strip() or cfg["api_key"]
     else:
-        model = args.model or os.environ.get("JUDGE_MODEL_ID", "")
-        base_url = args.base_url or os.environ.get("JUDGE_BASE_URL", "")
-        api_key = args.api_key or os.environ.get("JUDGE_API_KEY", "")
+        model = (args.model or "").strip() or os.environ.get("JUDGE_MODEL_ID", "").strip()
+        base_url = (args.base_url or "").strip() or os.environ.get("JUDGE_BASE_URL", "").strip()
+        api_key = (args.api_key or "").strip() or os.environ.get("JUDGE_API_KEY", "").strip()
 
     if not model:
         print("[ERROR] Judge model not specified.")
