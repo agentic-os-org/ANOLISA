@@ -1652,27 +1652,27 @@ def test_report_runtime_facts_do_not_inherit_authored_defaults(tmp_path: Path) -
     ]
 
 
-@pytest.mark.parametrize("directory", ("runs", "configs", "host"))
-def test_run_report_treats_input_directories_as_literal_paths(
-    tmp_path: Path, directory: str
-) -> None:
-    runs = tmp_path / "runs"
-    repeat = runs / "host1" / "out" / "repeat-1"
+def _write_report_host(host: Path, arms: str = "ab", failed: str | None = None) -> None:
+    repeat = host / "out" / "repeat-1"
     repeat.mkdir(parents=True)
+    verdict = "all arms produced evidence-backed results"
+    if failed:
+        verdict = f"arms whose evidence did not hold: {failed}"
     (repeat / "sweep-summary.txt").write_text(
-        "[sweep] sweep repeat=1 arms=a,b instances=1\n"
-        "[sweep] all arms produced evidence-backed results\n",
+        f"[sweep] sweep repeat=1 arms={','.join(arms)} instances=1\n[sweep] {verdict}\n",
         encoding="utf-8",
     )
-    for arm, tokens in (("a", 100), ("b", 50)):
+    case = f"case-{host.name}"
+    for arm in arms:
         run = repeat / f"arm-{arm}" / "run"
         (run / "results").mkdir(parents=True)
+        tokens = {"a": 100, "b": 50, "c": 75}[arm]
+        usage = {"prompt_tokens": tokens, "requests": 1}
         (run.parent / "report.json").write_text(
-            json.dumps({"instances": {"case": {"prompt_tokens": tokens, "requests": 1}}}),
-            encoding="utf-8",
+            json.dumps({"instances": {case: usage}}), encoding="utf-8"
         )
-        (run / "results" / "case.json").write_text(
-            '{"instance_id":"case","success":true,"patch_produced":true}',
+        (run / "results" / f"{case}.json").write_text(
+            json.dumps({"instance_id": case, "success": True, "patch_produced": True}),
             encoding="utf-8",
         )
         (run / "run_metadata.json").write_text(
@@ -1681,7 +1681,49 @@ def test_run_report_treats_input_directories_as_literal_paths(
         )
     evidence = repeat / "arm-b" / "run" / "openclaw-tokenless-evidence"
     evidence.mkdir()
-    (evidence / "case.json").write_text('{"strong":true}', encoding="utf-8")
+    (evidence / f"{case}.json").write_text('{"strong":true}', encoding="utf-8")
+
+
+@pytest.mark.parametrize("failed", [None, "b", "a"])
+def test_paired_report_reuses_only_identical_host_pools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: str | None
+) -> None:
+    analysis = load_analysis()
+    _write_report_host(tmp_path / "host1", "abc")
+    _write_report_host(tmp_path / "host2", "abc", failed)
+
+    samples = []
+    boot_ci = analysis.boot_ci
+
+    def record_interval(values):
+        samples.append(len(values))
+        return boot_ci(values)
+
+    out = tmp_path / "report.json"
+    monkeypatch.setattr(analysis, "boot_ci", record_interval)
+    args = ["analyze_runs", "--runs", str(tmp_path), "-o", str(out)]
+    monkeypatch.setattr(sys, "argv", args)
+    analysis.main()
+    pools = json.loads(out.read_text())["paired_prompt_tokens"]
+    for target, ratio in (("b", 0.5), ("c", 0.75)):
+        guarded = pools["guard_clean_pool"][target]
+        all_hosts = pools["salvage_all_hosts_pool"][target]
+        assert all_hosts["n"] == 2
+        assert all_hosts["prompt_token_ratio_median"] == ratio
+        if failed in ("a", target):
+            assert guarded["n"] == 1
+        else:
+            assert guarded == all_hosts
+    # One token interval and one request interval per target for the full fleet.
+    assert samples.count(2) == 4
+
+
+@pytest.mark.parametrize("directory", ("runs", "configs", "host"))
+def test_run_report_treats_input_directories_as_literal_paths(
+    tmp_path: Path, directory: str
+) -> None:
+    runs = tmp_path / "runs"
+    _write_report_host(runs / "host1")
     configs = shutil.copytree(SCRIPTS.parent / "configs", tmp_path / "configs")
 
     def report(run_dir: Path, config_dir: Path) -> dict:
