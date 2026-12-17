@@ -262,6 +262,26 @@ class TestKernelDevVerifyEnv(unittest.TestCase):
         self.assertNotIn("Build directory exists:", proc.stdout)
         self.assertIn("Build directory not found:", proc.stdout)
 
+    def test_failed_optional_tool_probes_warn_instead_of_passing(self) -> None:
+        for tool, banner, status in (
+            ("git", "git version 2.43.0", 127),
+            ("git", "", 0),
+            ("ccache", "ccache version 4.9", 127),
+            ("ccache", "", 0),
+        ):
+            with self.subTest(tool=tool, status=status, banner=banner):
+                with tempfile.TemporaryDirectory() as tmp:
+                    proc = run_verify_env(
+                        Path(tmp).resolve(),
+                        self.bash,
+                        build_dir_mode="valid_symlink",
+                        probe=(tool, banner, status),
+                    )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(f"{tool} --version failed (optional)", proc.stdout)
+                if banner:
+                    self.assertNotIn(banner, proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

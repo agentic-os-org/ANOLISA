@@ -178,15 +178,21 @@ else
 fi
 
 if command -v git &>/dev/null; then
-    GIT_VERSION=$(git --version)
-    check_pass "$GIT_VERSION"
+    if GIT_VERSION=$(version_line git) && [[ -n $GIT_VERSION ]]; then
+        check_pass "$GIT_VERSION"
+    else
+        check_warn "git --version failed (optional)"
+    fi
 else
     check_warn "Git not found (optional)"
 fi
 
 if command -v ccache &>/dev/null; then
-    CCACHE_VERSION=$(ccache --version | head -1)
-    check_pass "$CCACHE_VERSION"
+    if CCACHE_VERSION=$(version_line ccache) && [[ -n $CCACHE_VERSION ]]; then
+        check_pass "$CCACHE_VERSION"
+    else
+        check_warn "ccache --version failed (optional)"
+    fi
 else
     check_warn "Ccache not found (optional, for faster builds)"
 fi
