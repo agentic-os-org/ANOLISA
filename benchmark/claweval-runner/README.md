@@ -176,6 +176,11 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # Aggregate summary
 ```
 
+Only one batch can write to a trace directory at a time. If a new run or
+another resume is still using the directory, `--resume-from DIR` exits
+with status 1 before loading its checkpoint or starting workers. Wait for
+the active batch to exit and retry. Use a filesystem that supports locking.
+
 The runner reports `BATCH COMPLETE` after publishing the final checkpoint,
 results, session map and summary. Each JSON file is replaced atomically in
 UTF-8. This applies to individual files. A failed save can leave them at
