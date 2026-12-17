@@ -809,6 +809,19 @@ fn secret<'a>(
         return Ok(None);
     };
     let name = field.as_str();
+    let normalized = name.to_lowercase().replace(['-', '_'], "");
+    // Cookie fields are in scope only under the exact Cookie, Set-Cookie
+    // and set_cookie names. A hyphenated prefix (feature-cookie) is a
+    // different field, not a compound secret keyword; the pattern's
+    // boundary already rejects word-character prefixes (feature_cookie).
+    if matches!(normalized.as_str(), "cookie" | "setcookie")
+        && text.input[..field.start()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c == '-' || token_word(c))
+    {
+        return Ok(None);
+    }
     if value.as_str().chars().count() < 12 && !name.to_lowercase().starts_with("accesskey") {
         return Ok(None);
     }
@@ -826,7 +839,6 @@ fn secret<'a>(
     }
     let mut metadata = BTreeMap::new();
     metadata.insert("field".into(), json!(field_label(captures)?));
-    let normalized = name.to_lowercase().replace(['-', '_'], "");
     let kind = if normalized == "apikey" {
         "api_key"
     } else {
