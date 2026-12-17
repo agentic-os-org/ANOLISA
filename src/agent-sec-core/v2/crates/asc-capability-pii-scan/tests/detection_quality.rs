@@ -954,3 +954,48 @@ fn ordinary_and_empty_cookie_fields_are_not_flagged() {
         );
     }
 }
+
+#[test]
+fn slack_xoxe_tokens_are_classified_and_redacted() {
+    let scanner = PiiScanner::new().unwrap();
+    let token = concat!(
+        "xoxe-",
+        "1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w"
+    );
+    let input = format!("leaked {token} in output");
+    let report = scanner
+        .scan(
+            &input,
+            &PiiScanOptions {
+                redact_output: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.verdict, Verdict::Deny);
+    let finding = report
+        .findings
+        .iter()
+        .find(|f| f.pii_type == "api_key")
+        .expect("xoxe- token classified as api_key");
+    // The finding covers the entire token span, not just the prefix.
+    let start = input.find(token).unwrap();
+    assert_eq!(finding.span.start, start);
+    assert_eq!(finding.span.end, start + token.chars().count());
+    assert!(!report.redacted_text.unwrap().contains(token));
+}
+
+#[test]
+fn slack_token_lookalikes_are_not_flagged() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        "xoxe-short",
+        "xoxz-1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w",
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions::default()).unwrap();
+        assert!(
+            !report.findings.iter().any(|f| f.pii_type == "api_key"),
+            "{input}"
+        );
+    }
+}
