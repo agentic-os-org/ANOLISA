@@ -266,11 +266,33 @@ fn windows_compiler_diagnostics_stay_build_log() {
     let compiler_log = concat!(
         r"C:\proj\src\a.c:12:5: warning: unused variable 'x' [-Wunused-variable]",
         "\n",
-        r"C:\proj\src\b.c:30:9: warning: comparison of distinct pointer types",
+        r"C:\proj\src\b.c:30:9: fatal error: missing.h: No such file or directory",
         "\n",
-        r"C:\proj\src\c.c:45:1: error: expected ';' before '}' token",
+        r"C:\proj\src\c.c:45: note: declared here",
+        "\n",
+        r"C:/repo/long_directory_name/src/remarks.c:2:25: remark: 'add1' inlined into 'foo' [-Rpass=inline]",
+        "\n",
+        r"C:\proj\src\d.cpp:50:1: error: expected ';' before '}' token",
     );
     assert_eq!(detect(compiler_log), ContentType::BuildLog);
+
+    let c_column_grep = concat!(
+        r"C:\repo\src\app.c:12:5:int needle = 1;",
+        "\n",
+        r"C:\repo\src\app.c:13:5: * needle",
+        "\n",
+        r"C:\repo\src\app.c:14:  int needle2 = 2;",
+    );
+    assert_eq!(detect(c_column_grep), ContentType::SearchResults);
+
+    let c_plain_grep = concat!(
+        r"C:\repo\src\app.c:12:int needle = 1;",
+        "\n",
+        r"C:\repo\src\app.c:13:error: not a diagnostic",
+        "\n",
+        r"C:\repo\src\app.c:14:  remark: indented yaml or comment",
+    );
+    assert_eq!(detect(c_plain_grep), ContentType::SearchResults);
 }
 
 #[test]
@@ -283,6 +305,15 @@ fn windows_go_diagnostics_stay_build_log() {
         r"C:\repo\long_directory_name\pkg\main.go:3:2: undefined: value",
     );
     assert_eq!(detect(go_log), ContentType::BuildLog);
+
+    let go_column_grep = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:3:5:var needle01 = 1",
+        "\n",
+        "C:\\repo\\long_directory_name\\pkg\\main.go:4:1:\tvar needle02 = 2",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:5:1:  var needle03 = 3",
+    );
+    assert_eq!(detect(go_column_grep), ContentType::SearchResults);
 
     let go_grep = concat!(
         r"C:\repo\long_directory_name\pkg\main.go:10:func main() {",
