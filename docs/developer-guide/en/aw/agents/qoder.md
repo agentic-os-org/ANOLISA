@@ -74,6 +74,28 @@ Runtime notes:
   compaction running. Print, preinstalled, and reloadable entries do not
   advertise this event.
 
+## Resume a saved conversation
+
+After the previous process exits, set `SESSION_ID` to the saved Qoder session ID.
+Run one of these commands in the original working directory.
+
+For a managed launch from `src/aw`, put `--resume` after the AW separator `--` and before `-p`.
+
+```bash
+target/debug/aw run --config crates/aw-service/examples/aw.qoder.yaml --agent qoder -- --resume "$SESSION_ID" -p 'Summarize our previous conversation.'
+```
+
+With preinstalled startup Hooks, run Qoder directly.
+
+```bash
+qodercli --resume "$SESSION_ID" -p 'Summarize our previous conversation.'
+```
+
+Qoder restores the conversation. AW applies the current launch policy to
+new input and tool calls. Provider events keep the original session ID.
+AW also accepts `--resume=<id>`. It rejects an empty ID, bare `--resume`,
+`-r`, `--continue`, and `-c`.
+
 ## Single-use tool approvals
 
 The standalone `qoder` CLI adapter rejects `permission.request` and
@@ -114,7 +136,7 @@ target/debug/aw update --config aw.yaml --instance INSTANCE_ID
 ```
 
    Print requests keep their startup policy; custom settings sources, disabled
-   Hooks, worktrees, resume, and remote entrypoints remain unsupported.
+   Hooks, worktrees, and remote entrypoints remain unsupported.
 
 3. After all owners exit (and Service cleanup settles after any abnormal exit),
    remove the installation cleanly:
@@ -192,6 +214,6 @@ Constraints:
   later AW callback receiving changed input fails per its `on_error`.
 - **Rejected flags and scopes**: AW rejects raw `--settings`,
   `--setting-sources`, `--headless-fast-hooks`, and conflicting settings rather
-  than overriding disabled Hooks. Custom config roots, resumed/remote sessions,
+  than overriding disabled Hooks. Custom config roots, remote sessions,
   and worktree launches are unsupported. Pass short options separately, and
   launch from your intended working directory.
