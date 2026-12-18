@@ -7,7 +7,7 @@
  */
 
 import { CommandExecutor, extractTiming, isWorkspacePathSelector } from "./commands.js";
-import { SnapshotStore } from "./snapshot-store.js";
+import { SnapshotStore, sortNewestFirst } from "./snapshot-store.js";
 import type {
   CheckpointResult,
   CleanupResult,
@@ -286,7 +286,9 @@ export class BtrfsManager {
         this.replaceSnapshotCache(parsed);
         return this.store.getAll();
       }
-      return parsed;
+      // A newer cache update won; leave it alone, but answer in the order
+      // the cached path uses so parallel lists of the same rows match.
+      return sortNewestFirst(parsed);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[ws-ckpt] List error: ${message}`);
