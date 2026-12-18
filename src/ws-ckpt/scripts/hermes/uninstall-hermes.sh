@@ -10,7 +10,7 @@ PLUGIN_DST="${HERMES_HOME%/}/plugins/ws-ckpt"
 SKILL_DST="${HERMES_SKILLS_DIR%/}/ws-ckpt"
 
 if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+    HERMES_BIN="$(PATH="$PATH:$HOME/.local/bin:${HERMES_HOME%/}/bin:/usr/local/bin" command -v hermes 2>/dev/null || true)"
 fi
 
 HERMES_CONFIG="${HERMES_CONFIG_PATH:-${HERMES_HOME%/}/config.yaml}"

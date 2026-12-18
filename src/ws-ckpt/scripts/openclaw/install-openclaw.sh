@@ -21,6 +21,12 @@ fi
 
 # 1. Check OpenClaw compatibility before any mutation. Dry-run should not require the CLI.
 if [ "$DRY_RUN" != "1" ]; then
+    if [[ "$OPENCLAW_BIN" != */* ]]; then
+        resolved_openclaw_bin="$(PATH="$PATH:$HOME/.local/bin:${OPENCLAW_STATE_DIR%/}/bin:/usr/local/bin" command -v "$OPENCLAW_BIN" 2>/dev/null || true)"
+        if [ -n "$resolved_openclaw_bin" ]; then
+            OPENCLAW_BIN="$resolved_openclaw_bin"
+        fi
+    fi
     if ! command -v "$OPENCLAW_BIN" &>/dev/null; then
         echo "ERROR: openclaw is not installed, please install openclaw first"
         exit 1

@@ -49,7 +49,7 @@ reserve_backup_slot() {
 }
 
 if [ -z "$HERMES_BIN" ]; then
-    HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+    HERMES_BIN="$(PATH="$PATH:$HOME/.local/bin:${HERMES_HOME%/}/bin:/usr/local/bin" command -v hermes 2>/dev/null || true)"
 fi
 
 # 1. Try plugin install (preferred)
