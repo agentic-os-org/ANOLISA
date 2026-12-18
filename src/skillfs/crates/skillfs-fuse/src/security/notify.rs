@@ -1039,6 +1039,14 @@ pub struct NotifyController {
     inner: Arc<NotifyInner>,
 }
 
+type OneShotTestHook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct RetryDispatchTestHooks {
+    before_requeue: Option<OneShotTestHook>,
+    after_failed_commit: Option<OneShotTestHook>,
+}
+
 struct NotifyInner {
     client: Arc<dyn NotifyClient>,
     protocol_event_writer: Arc<dyn ProtocolEventWriter>,
@@ -1065,6 +1073,7 @@ struct NotifyInner {
     attempted: AtomicU64,
     succeeded: AtomicU64,
     failed: AtomicU64,
+    retry_test_hooks: Mutex<RetryDispatchTestHooks>,
     notify: TokioNotify,
     sender: mpsc::UnboundedSender<NotifyCommand>,
 }
@@ -1258,6 +1267,7 @@ impl NotifyController {
             attempted: AtomicU64::new(0),
             succeeded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            retry_test_hooks: Mutex::new(RetryDispatchTestHooks::default()),
             notify: TokioNotify::new(),
             sender: tx,
         });
@@ -1419,6 +1429,19 @@ impl NotifyController {
             .attempted
             .load(Ordering::Relaxed)
             .saturating_sub(attempted_before) as usize
+    }
+
+    /// Install one-shot synchronization hooks around retry requeue and
+    /// `failed` metric commit for integration tests.
+    #[doc(hidden)]
+    pub fn set_retry_dispatch_hooks_for_testing(
+        &self,
+        before_requeue: impl FnOnce() + Send + 'static,
+        after_failed_commit: impl FnOnce() + Send + 'static,
+    ) {
+        let mut hooks = self.inner.retry_test_hooks.lock();
+        hooks.before_requeue = Some(Box::new(before_requeue));
+        hooks.after_failed_commit = Some(Box::new(after_failed_commit));
     }
 
     /// Number of skills currently queued and awaiting a successful
@@ -1842,6 +1865,7 @@ impl NotifyInner {
             return;
         }
         let delay = reconcile_retry_delay(attempts, random_permille());
+        self.run_before_retry_requeue_hook();
         self.merge_pending(NotifyPendingState {
             skill_id: skill_id.to_string(),
             event_kind: NotifyEventKind::Reconcile,
@@ -1875,6 +1899,7 @@ impl NotifyInner {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
+        self.run_before_retry_requeue_hook();
         self.merge_pending(NotifyPendingState {
             skill_id: skill_id.to_string(),
             event_kind: NotifyEventKind::Reconcile,
@@ -1892,6 +1917,20 @@ impl NotifyInner {
         );
         let _ = self.sender.send(NotifyCommand::Wakeup);
         self.notify.notify_one();
+    }
+
+    fn run_before_retry_requeue_hook(&self) {
+        let hook = self.retry_test_hooks.lock().before_requeue.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn run_after_failed_commit_hook(&self) {
+        let hook = self.retry_test_hooks.lock().after_failed_commit.take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Deliver one drained entry and apply the retry policy to the result.
@@ -1942,6 +1981,7 @@ impl NotifyInner {
             SendOutcome::Retry => {
                 self.requeue_reconcile(&skill_id, attempted, reconcile_generation);
                 self.failed.fetch_add(1, Ordering::Release);
+                self.run_after_failed_commit_hook();
             }
             SendOutcome::RetryBounded => {
                 match self.record_ambiguous_failure(reconcile_generation) {
@@ -1975,6 +2015,7 @@ impl NotifyInner {
                     }
                 }
                 self.failed.fetch_add(1, Ordering::Release);
+                self.run_after_failed_commit_hook();
             }
             SendOutcome::Failed => {
                 // Deliberately not requeued: an identical retry would

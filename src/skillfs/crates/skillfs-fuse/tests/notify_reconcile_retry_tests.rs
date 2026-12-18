@@ -645,43 +645,12 @@ impl ProtocolEventWriter for GatedReloadEventWriter {
     }
 }
 
-/// Transiently failing client for two queued skills: call #1 fails
-/// transiently immediately so the worker requeues it and commits `failed = 1`,
-/// then call #2 parks the single worker thread on a channel so the test can
-/// inspect `failed == 1 && pending == 1` with zero retry-window race.
-struct TwoStepTransientClient {
-    attempts: AtomicU64,
-    second_entered_tx: Mutex<Option<SyncSender<()>>>,
-    second_release_rx: Mutex<Option<Receiver<()>>>,
-}
+/// Client that always fails transiently so the reconcile worker enters
+/// `requeue_reconcile` and commits `failed` afterward.
+struct AlwaysTransientClient;
 
-impl TwoStepTransientClient {
-    fn new() -> (Self, Receiver<()>, SyncSender<()>) {
-        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
-        let (release_tx, release_rx) = mpsc::sync_channel(1);
-        (
-            Self {
-                attempts: AtomicU64::new(0),
-                second_entered_tx: Mutex::new(Some(entered_tx)),
-                second_release_rx: Mutex::new(Some(release_rx)),
-            },
-            entered_rx,
-            release_tx,
-        )
-    }
-}
-
-impl NotifyClient for TwoStepTransientClient {
+impl NotifyClient for AlwaysTransientClient {
     fn send(&self, _event: &NotifyChangeEvent) -> Result<(), NotifyError> {
-        let attempt = self.attempts.fetch_add(1, Ordering::AcqRel) + 1;
-        if attempt == 2 {
-            if let Some(tx) = self.second_entered_tx.lock().take() {
-                let _ = tx.send(());
-            }
-            if let Some(rx) = self.second_release_rx.lock().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(5));
-            }
-        }
         Err(NotifyError::EndpointUnavailable(
             "daemon offline".to_string(),
         ))
@@ -877,31 +846,62 @@ fn failed_waits_for_post_delivery_reload_poll_and_reconcile_requeue() {
     );
     ctrl.shutdown();
 
-    // Subcase B: transient reconcile failure must already be requeued in
-    // `pending` the moment `failed == 1` becomes visible. Queue two skills so
-    // the second send deterministically parks the single worker thread before
-    // the first skill can be drained for retry #2.
+    // Subcase B: transient reconcile failure must requeue into `pending`
+    // *before* incrementing `failed`. Pause the worker right before the first
+    // retry enqueue to confirm `failed == 0 && pending == 0`, then release it
+    // and pause right after `failed` commits (before the next worker drain)
+    // to confirm `failed == 1 && pending == 1`.
     let root = tempfile::tempdir().unwrap();
-    let (retry_client, second_entered_rx, second_release_tx) = TwoStepTransientClient::new();
     let retry_ctrl = NotifyController::new(
-        Arc::new(retry_client),
+        Arc::new(AlwaysTransientClient),
         root.path().to_path_buf(),
         Duration::from_millis(20),
         500,
     );
-    retry_ctrl.enqueue_startup_reconcile(&["alpha".to_string(), "beta".to_string()]);
-
-    second_entered_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("worker must park inside second skill attempt after first failure");
-    let snap = retry_ctrl.metrics();
-    assert_eq!(snap.attempted, 2);
-    assert_eq!(snap.failed, 1);
-    assert_eq!(
-        snap.pending, 1,
-        "transiently failed reconcile must already be requeued in pending when failed == 1, got {snap:?}"
+    let (before_requeue_tx, before_requeue_rx) = mpsc::sync_channel(1);
+    let (release_requeue_tx, release_requeue_rx) = mpsc::sync_channel(1);
+    let (after_commit_tx, after_commit_rx) = mpsc::sync_channel(1);
+    let (release_commit_tx, release_commit_rx) = mpsc::sync_channel(1);
+    retry_ctrl.set_retry_dispatch_hooks_for_testing(
+        move || {
+            let _ = before_requeue_tx.send(());
+            let _ = release_requeue_rx.recv_timeout(Duration::from_secs(5));
+        },
+        move || {
+            let _ = after_commit_tx.send(());
+            let _ = release_commit_rx.recv_timeout(Duration::from_secs(5));
+        },
     );
-    let _ = second_release_tx.send(());
+    retry_ctrl.enqueue_startup_reconcile(&["alpha".to_string()]);
+
+    before_requeue_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must pause right before the first retry is enqueued");
+    let pre_requeue = retry_ctrl.metrics();
+    assert_eq!(pre_requeue.attempted, 1);
+    assert_eq!(
+        pre_requeue.failed, 0,
+        "failed must remain 0 before the first retry is enqueued, got {pre_requeue:?}"
+    );
+    assert_eq!(
+        pre_requeue.pending, 0,
+        "retry must not be in pending before requeue runs, got {pre_requeue:?}"
+    );
+
+    release_requeue_tx
+        .send(())
+        .expect("release worker to enqueue retry and commit failed");
+    after_commit_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker must reach post-commit pause after failed increments");
+    let post_commit = retry_ctrl.metrics();
+    assert_eq!(post_commit.attempted, 1);
+    assert_eq!(post_commit.failed, 1);
+    assert_eq!(
+        post_commit.pending, 1,
+        "transiently failed reconcile must already be requeued in pending when failed == 1, got {post_commit:?}"
+    );
+    let _ = release_commit_tx.send(());
     retry_ctrl.shutdown();
 }
 
