@@ -22,6 +22,21 @@ from typing import Any
 import yaml
 
 
+def _mapping_section(
+    config: dict[str, Any], name: str, config_file: Path
+) -> dict[str, Any]:
+    """Return an optional mapping section, treating null as absent."""
+    value = config.get(name)
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"Report configuration {config_file}: {name} must be a mapping, "
+            f"got {type(value).__name__}"
+        )
+    return value
+
+
 def resolve_report_configuration(
     config_path: str | None,
     *,
@@ -47,18 +62,27 @@ def resolve_report_configuration(
     if config_path:
         config_file = Path(config_path)
         with config_file.open() as handle:
-            config = yaml.safe_load(handle) or {}
-        judge = config.get("judge", {})
-        defaults = config.get("defaults", {})
-        result["judge_api_key"] = judge.get("api_key", "")
-        result["judge_base_url"] = judge.get("base_url", "")
-        result["judge_model_id"] = judge.get("model_id", "")
-        result["trace_dir"] = str(
-            config_file.parent / defaults.get("trace_dir", "traces")
-        )
-        result["tasks_dir"] = str(
-            config_file.parent / defaults.get("tasks_dir", "tasks")
-        )
+            config = yaml.safe_load(handle)
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise ValueError(
+                f"Report configuration {config_file} must contain a YAML mapping "
+                f"at the root, got {type(config).__name__}"
+            )
+        judge = _mapping_section(config, "judge", config_file)
+        defaults = _mapping_section(config, "defaults", config_file)
+        result["judge_api_key"] = judge.get("api_key") or ""
+        result["judge_base_url"] = judge.get("base_url") or ""
+        result["judge_model_id"] = judge.get("model_id") or ""
+        for key, fallback in (("trace_dir", "traces"), ("tasks_dir", "tasks")):
+            value = defaults.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"Report configuration {config_file}: defaults.{key} must be a "
+                    f"string or null, got {type(value).__name__}"
+                )
+            result[key] = str(config_file.parent / (value or fallback))
         if include_output_dir:
             result["output_dir"] = str(config_file.parent / "reports")
 
