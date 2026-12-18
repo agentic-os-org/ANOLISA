@@ -228,11 +228,10 @@ fn compaction_fixture_preserves_telemetry_environment() {
 }
 
 #[test]
-fn kongche_trial_candidates_do_not_recommend_an_unusable_standalone_compactor() {
+fn background_compaction_recommends_ecs_auto_after_use() {
     let _environment = disabled_telemetry();
-    let (_root, runtime, mut engine) = background_compaction_fixture();
+    let (_root, mut runtime, mut engine) = background_compaction_fixture();
     engine.config.session.compaction.auto = true;
-    engine.config.session.compaction.model_context_window = Some(2_000_000);
     engine.config.session.compaction.auto_compact_token_limit = Some(1500);
     engine.config.session.compaction.preserve_recent_runs = 1;
     engine.config.ai.active_provider = Some("mine".into());
@@ -275,4 +274,34 @@ fn kongche_trial_candidates_do_not_recommend_an_unusable_standalone_compactor() 
         runtime.recommend_auto_compaction(&mut engine, &mut output);
         assert!(output.is_empty(), "{}", String::from_utf8_lossy(&output));
     }
+
+    engine.model = crate::auth::trial_policy::MODEL.into();
+    runtime.record.ecs_auto_history_tokens = Some(650_000);
+    runtime.record.ecs_auto_prefix_tokens = Some(150_000);
+    engine.config.session.compaction.auto_compact_token_limit = None;
+    let live_prefix = engine.estimate_prefix_tokens();
+    assert!(live_prefix < 150_000);
+    let capability = ModelCapability::resolve(
+        &engine.config.session.compaction,
+        engine.config.agent.session_token_limit,
+        &engine.model,
+        trial::ecs_auto_compactor(&engine.config)
+            .as_ref()
+            .map(|provider| provider as &dyn crate::provider::ContentGenerator),
+    );
+    let budget = ContextBudget::compute(capability, 150_000, &engine.config.session.compaction);
+    let live_budget =
+        ContextBudget::compute(capability, live_prefix, &engine.config.session.compaction);
+    assert!(budget.over_trigger(650_000));
+    assert!(!live_budget.over_trigger(650_000));
+
+    engine.messages.insert(0, Message::user("failed run"));
+    let mut output = Vec::new();
+    runtime.recommend_auto_compaction(&mut engine, &mut output);
+    assert!(output.is_empty());
+    engine.messages.remove(0);
+    runtime.recommend_auto_compaction(&mut engine, &mut output);
+    assert!(String::from_utf8(output)
+        .unwrap()
+        .contains(&format!(":650000:{}", budget.usable_history)));
 }

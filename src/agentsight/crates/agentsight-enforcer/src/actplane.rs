@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,43 +65,6 @@ fn normalize_actplane_policy_payload(
     let normalized = file_protection_policy::normalize(policy)
         .map_err(|error| BackendError::CompileFailure(error.to_string()))?;
     Ok(Some(normalized))
-}
-
-/// Maps structured targets onto the identities scanned in `/proc` maps before
-/// attach: exact files by device/inode, trees by path prefix minus exclusions.
-fn structured_protected_entries(
-    policy: &NormalizedFileProtectionPolicy,
-) -> Result<Vec<preexisting_maps::ProtectedEntry>, BackendError> {
-    let mut entries = Vec::new();
-    for target in &policy.targets {
-        // Structured delete-only targets leave writes genuinely unmediated,
-        // so pre-existing write access in the binding tree must not reject
-        // them. Legacy guards need no such filter: their unlink clauses
-        // lower to write-op rules and mediate writes anyway.
-        if !target.ordinary_write {
-            continue;
-        }
-        let scope = match target.kind {
-            FileProtectionTargetKind::ExactFile => {
-                let metadata = fs::metadata(&target.path).map_err(|error| {
-                    BackendError::CompileFailure(format!(
-                        "cannot stat protected path '{}': {error}",
-                        target.path
-                    ))
-                })?;
-                preexisting_maps::ProtectedScope::Exact {
-                    dev: inode_policy::userspace_dev_to_kernel(metadata.dev()),
-                    ino: metadata.ino(),
-                }
-            }
-            FileProtectionTargetKind::DirectoryTree => tree_scope(target),
-        };
-        entries.push(preexisting_maps::ProtectedEntry {
-            path: target.path.clone(),
-            scope,
-        });
-    }
-    Ok(entries)
 }
 
 /// Matches `/proc` entries lexically under a tree target minus its exclusions.
@@ -373,17 +335,23 @@ impl ActPlaneBackend {
         let kernel_pid = identity.kernel_pid;
         let procfs_start_time_bias = identity.procfs_start_time_bias;
         if let Some(policy) = normalized {
-            // Writable shared mappings held before attach bypass every LSM
-            // hook, so refuse the binding instead of claiming coverage.
-            preexisting_maps::reject_preexisting_write_access(
-                request.root_pid,
-                &structured_protected_entries(&policy)?,
-            )?;
             let topology = file_protection_topology::prepare(
                 &policy,
                 request.root_pid,
                 request.process_start_time,
             )?;
+            // 预检与策略激活共用已固定的目标身份，不能查询 enforcer 的同名路径。
+            let mut write_entries = Vec::new();
+            for record in &topology.direct_targets {
+                let target = &policy.targets[record.target_id as usize - 1];
+                if target.ordinary_write {
+                    write_entries.extend(preexisting_maps::structured_write_entries(
+                        target,
+                        &record.path,
+                    )?);
+                }
+            }
+            preexisting_maps::reject_preexisting_write_access(request.root_pid, &write_entries)?;
             let mut read_entries = Vec::new();
             for record in &topology.direct_targets {
                 let target = &policy.targets[record.target_id as usize - 1];

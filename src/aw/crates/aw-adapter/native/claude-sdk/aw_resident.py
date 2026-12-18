@@ -25,13 +25,13 @@ if __package__:
     from .aw_claude import Bridge, CallbackFailure, _deny
     from .aw_scope import Scope
     from .aw_invocations import Invocations, digest
-    from .aw_model import ModelRelay
+    from .aw_model import ModelRelay, model_endpoint
     from .aw_transport import ManagedTransport
 else:
     from aw_claude import Bridge, CallbackFailure, _deny
     from aw_scope import Scope
     from aw_invocations import Invocations, digest
-    from aw_model import ModelRelay
+    from aw_model import ModelRelay, model_endpoint
     from aw_transport import ManagedTransport
 
 _active: set[ManagedClient] = set()
@@ -59,6 +59,7 @@ class ResidentBridge(Bridge):
         self.scope = Scope(self.config) if scope is None else scope
         self.scope.on_failure = self.scope_failed
         self.failure: str | None = None
+        self.approvals = None
         self.mcp_names: set[str] = set()
         self.mcp_servers: set[str] = set()
         self.invocations = Invocations(self)
@@ -72,9 +73,20 @@ class ResidentBridge(Bridge):
             self.request_stop()
 
     async def _transport(self, hook: dict[str, Any], payload: dict[str, Any]) -> tuple[int, bytes]:
+        if self.approvals and hook["event"] == "tool.before" and not self.approvals.current_directory():
+            return 2, b'"The Bash working directory changed"'
         return await self.scope.invoke(hook, payload)
 
     def failure_reply(self, event: str, hook: dict[str, Any]) -> dict[str, Any]:
+        if event == "tool.before" and hook:
+            # Attached SDK scopes already return verified denials through _invoke.
+            # Propagate an unconfirmed reply to callback's stop path before retirement.
+            if not isinstance(self.scope, Scope):
+                raise CallbackFailure("unconfirmed_native_response")
+            if not self.failure and not self.scope.failed:
+                return _deny("AW could not confirm this tool check")
+        if event == "tool.after" and hook.get("on_error") == "report" and not self.failure and not self.scope.failed:
+            return {}
         self.failure = "AW managed task stopped after a callback failure"
         if event == "tool.before":
             return {**_deny(self.failure), "continue_": False, "stopReason": self.failure}
@@ -90,15 +102,31 @@ class ResidentBridge(Bridge):
                 tool_use_id is not None and payload.get("tool_use_id") != tool_use_id
             ):
                 raise CallbackFailure("task identity or lifecycle failure")
+            if reason := self.invocations.rejection_reason(tool_use_id, payload["tool_name"]):
+                if event == "tool.before":
+                    return _deny(reason)
+                if payload.get("hook_event_name") == "PostToolUseFailure":
+                    return {}
+                raise CallbackFailure("AW rejected invocation reported completion")
             # Managed handlers own both AW phases; preserve caller/native Hooks
             # while avoiding a second invocation with incomplete MCP error data.
             if payload.get("tool_name") in self.mcp_names:
                 return {}
             phase = "before" if event == "tool.before" else "after"
+            if self.invocations.direct:
+                tool_use_id = self.invocations.native_ids.get(tool_use_id)
+                payload = {**payload, "tool_use_id": tool_use_id}
             entry = self.invocations.claim(
                 tool_use_id, payload["tool_name"], payload["tool_input"], phase
             )
+            if phase == "before" and self.approvals:
+                if not self.approvals.bind(entry, payload):
+                    await self.invocations.finish(entry)
+                    return _deny("AW could not bind the Bash arguments and current directory")
+                payload = {**payload, "raw_input_json": entry.raw_input_json}
             reply = await super().callback(payload, tool_use_id, context)
+            if phase == "before" and self.approvals and not self.approvals.current_directory():
+                reply = _deny("The approved Bash directory changed")
             denied = reply.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
             if phase == "after" or denied:
                 await self.invocations.finish(entry)
@@ -138,6 +166,30 @@ class ResidentBridge(Bridge):
             raise
 
 
+class DetachedClient(ClaudeSDKClient):
+    """Run a native conversation for an optional policy until this client disconnects."""
+
+    def __init__(self, options: ClaudeAgentOptions, check_open: Callable[[], None]) -> None:
+        from .aw_mcp import native_servers
+
+        servers = native_servers(options.mcp_servers)
+        super().__init__(options=options if servers is options.mcp_servers else replace(options, mcp_servers=servers))
+        self._aw_check_open = check_open
+        self._aw_opening = False
+
+    @property
+    def _aw_live(self) -> bool:
+        return self._aw_opening or self._query is not None
+
+    async def connect(self, prompt: str | AsyncIterable[dict[str, Any]] | None = None) -> None:
+        self._aw_check_open()
+        self._aw_opening = True
+        try:
+            await super().connect(prompt)
+        finally:
+            self._aw_opening = False
+
+
 class ManagedClient(ClaudeSDKClient):
     """A public SDK client retains its conversation across drained executions."""
 
@@ -149,6 +201,7 @@ class ManagedClient(ClaudeSDKClient):
         *,
         scope_factory: Callable[[Callable[[dict], bool]], Any] | None = None,
         allow_plaintext_http_hosts: list[str] | None = None,
+        model_transport: str = "relay",
     ) -> None:
         if sys.version_info < (3, 11):
             raise RuntimeError("AW resident Claude SDK requires Python >=3.11")
@@ -167,8 +220,18 @@ class ManagedClient(ClaudeSDKClient):
             allow_plaintext_http_hosts if self._aw_cooperative
             else self._aw_bridge.config.get("allow_plaintext_http_hosts", [])
         )
+        mode = model_transport if self._aw_cooperative else self._aw_bridge.config.get("model_transport", "relay")
+        if mode not in ("relay", "direct"):
+            raise ValueError("Unsupported Claude model transport")
+        self._aw_bridge.invocations.direct = mode == "direct"
         self._aw_bridge.stop = self._aw_stop_native
         self._aw_cwd = str(Path(options.cwd or os.getcwd()).resolve())
+        if self._aw_cooperative and getattr(self._aw_bridge.scope, "interactive", False):
+            from .aw_approvals import BashApprovals
+
+            if mode != "relay":
+                raise ValueError("Claude approvals require the resident Messages relay")
+            self._aw_bridge.approvals = BashApprovals(self._aw_bridge, self._aw_cwd)
         self._aw_environment = {**os.environ, **options.env}
         self._aw_state = "new"
         self._aw_task_started = False
@@ -198,6 +261,10 @@ class ManagedClient(ClaudeSDKClient):
         ):
             raise ValueError("AW resident policy handoff is malformed")
         self._aw_bridge.set_routes(snapshot["hooks"])
+        if approvals := self._aw_bridge.approvals:
+            before = [hook for hook in snapshot["hooks"] if hook["event"] == "tool.before"]
+            timeout_ms = snapshot["events"].get("tool.before", {}).get("approval_timeout_ms", 0)
+            approvals.wait_seconds = len(before) * (timeout_ms / 1000 + 3)
         self._aw_compose(self._aw_options)
         return True
 
@@ -210,7 +277,13 @@ class ManagedClient(ClaudeSDKClient):
         self._aw_observe_sessions = any(
             hook["event"] in {"session.start", "session.end"} for hook in self._aw_bridge.config["hooks"]
         )
+        approvals = self._aw_bridge.approvals
+        if approvals:
+            approvals.validate_options(options)
         composed = self._aw_bridge.options(options)
+        if approvals:
+            composed.env = {**composed.env, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1"}
+            composed.can_use_tool = approvals.compose(composed.can_use_tool)
         # Track caller hooks as well as AW hooks: SDK cancellation removes its
         # in-flight index before a callback's asynchronous finally has drained.
         for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
@@ -249,7 +322,9 @@ class ManagedClient(ClaudeSDKClient):
 
         composed.hooks = {
             event: [
-                replace(matcher, hooks=[tracked(callback, event) for callback in matcher.hooks])
+                replace(matcher, hooks=[tracked(callback, event) for callback in matcher.hooks],
+                        timeout=(matcher.timeout or 60) + approvals.wait_seconds
+                        if approvals and event == "PreToolUse" else matcher.timeout)
                 for matcher in matchers
             ]
             for event, matchers in composed.hooks.items()
@@ -304,17 +379,20 @@ class ManagedClient(ClaudeSDKClient):
                     async with asyncio.timeout(5):
                         transport = self._custom_transport
                         environment = await transport.model_environment(self._query)
-                        self._aw_relay = ModelRelay(
-                            self._aw_bridge, {**self._aw_environment, **environment},
-                            allow_plaintext_http_hosts=self._aw_http_hosts,
-                        )
-                        endpoint = await self._aw_relay.start()
-                        await transport.route_model(
-                            self._query, endpoint, self._aw_environment, environment,
-                        )
-                    self.options = replace(
-                        self.options, env={**self.options.env, "ANTHROPIC_BASE_URL": endpoint}
-                    )
+                        effective = {**self._aw_environment, **environment}
+                        if self._aw_bridge.invocations.direct:
+                            model_endpoint(effective, self._aw_http_hosts)
+                        else:
+                            self._aw_relay = ModelRelay(
+                                self._aw_bridge, effective, allow_plaintext_http_hosts=self._aw_http_hosts,
+                            )
+                            endpoint = await self._aw_relay.start()
+                            await transport.route_model(
+                                self._query, endpoint, self._aw_environment, environment,
+                            )
+                            self.options = replace(
+                                self.options, env={**self.options.env, "ANTHROPIC_BASE_URL": endpoint}
+                            )
                 finally:
                     self._aw_connect_task = None
                 self._aw_check()
@@ -422,12 +500,16 @@ class ManagedClient(ClaudeSDKClient):
                 await self._aw_bridge.stop_task()
                 raise CallbackFailure("AW received an unsolicited execution result")
             try:
-                await self._aw_relay.drain()
+                if self._aw_relay is not None:
+                    await self._aw_relay.drain()
                 await self._aw_bridge.invocations.drain()
             except BaseException as error:
                 self._aw_bridge.failure_reply("tool.after", {})
                 await self._aw_bridge.stop_task()
-                if isinstance(error, TimeoutError):
+                if isinstance(error, TimeoutError) and (
+                    self._aw_bridge.invocations.pending or
+                    (self._aw_relay is not None and self._aw_relay.exchanges)
+                ):
                     fail_stop(self._aw_bridge.group)
                 raise
             self._aw_query_finished = True
@@ -485,6 +567,7 @@ class ManagedClient(ClaudeSDKClient):
     async def _aw_cleanup(self) -> None:
         global _poisoned
         self._aw_state = "closing"
+        native_drained = False
         try:
             # Stay in the SDK caller's task and shield teardown from request scopes.
             with anyio.CancelScope(shield=True):
@@ -511,6 +594,7 @@ class ManagedClient(ClaudeSDKClient):
                                 await self._aw_relay.close()
                         finally:
                             await self._aw_bridge.invocations.drain()
+                    native_drained = True
                     if self._aw_observe_sessions:
                         await self._aw_bridge.session_disconnected(self._aw_cwd, reason)
                 finally:
@@ -522,6 +606,12 @@ class ManagedClient(ClaudeSDKClient):
                 if self._aw_bridge.config.get("resident_policy_reload") and not self._aw_cooperative:
                     await self._aw_bridge.scope.release()
         except BaseException:
+            if native_drained:
+                # Service release may need reconciliation. This disconnected client
+                # is unusable, but its CLI and callbacks can no longer execute.
+                self._aw_state = "closed"
+                _active.discard(self)
+                raise
             _poisoned = True
             # An undrained callback may still execute caller code. Close the
             # AW-owned process group rather than returning a reusable host.

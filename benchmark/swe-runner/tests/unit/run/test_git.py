@@ -44,6 +44,7 @@ def test_run_git_adds_worktree_and_config_options() -> None:
     mock_run.assert_called_once_with(
         ("git", "-C", "/tmp/repo", "-c", "core.quotepath=off", "diff"),
         timeout=5,
+        preserve_newlines=False,
     )
     assert result.stdout == "ok\n"
 
@@ -96,6 +97,6 @@ def test_stage_all_and_cached_diff_use_high_level_git_commands() -> None:
 
     assert calls == [
         ("add", "-A"),
-        ("diff", "--cached", "--no-color", "--no-ext-diff", "base", "--", ".", ":(exclude)tests/**"),
+        ("diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv", "base", "--", ".", ":(exclude)tests/**"),
     ]
     assert result == "diff text"

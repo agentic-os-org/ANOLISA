@@ -1,15 +1,17 @@
 /** Direct and prewarmed application-owned Queries confirm the full root lifecycle. */
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { runFixture } from "@qoder-ai/qoder-agent-sdk";
 const { createQuery, startup } = await import(pathToFileURL(process.env.AW_QODER_SDK_BRIDGE));
 const config = JSON.parse(fs.readFileSync(process.env.AW_QODER_SDK_CONFIG));
 const binding = JSON.parse(fs.readFileSync(config.binding));
+const managementSocket = join(dirname(binding.socket), "aw.sock");
 const options = { cwd: process.cwd(), settingSources: [] };
 function status() {
-  const result = spawnSync(config.executable, ["service", "status", "--socket", binding.socket],
+  const result = spawnSync(config.executable, ["service", "status", "--socket", managementSocket],
     { encoding: "utf8", timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
   return JSON.parse(result.stdout).result;

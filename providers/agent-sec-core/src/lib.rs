@@ -5,7 +5,9 @@ pub mod daemon_client;
 pub mod health;
 pub mod pii;
 mod prompt;
+mod sandbox;
 mod scan;
+mod session;
 mod skill;
 mod startup;
 mod tool_pii;
@@ -171,6 +173,7 @@ fn dispatch(
             json!({"name":"scan_tool_input", "events":["tool.before"], "effects":["observe","block"]}),
             json!({"name":"scan_tool_output", "events":["tool.after"], "effects":["observe","replace_result"]}),
             json!({"name":"check_final_tool_output", "events":["security.violation"], "effects":["observe","block"]}),
+            json!({"name":"bind_session","events":["session.start","session.end"],"effects":["observe"]}),
         ];
         if !matches!(transport, Transport::Daemon) || !cli.as_os_str().is_empty() {
             operations.insert(
@@ -178,12 +181,23 @@ fn dispatch(
                 json!({"name":"check_skill", "events":["tool.before","input.submit"], "effects":["observe","block"], "event_adapters":{"input.submit":["pi"]}}),
             );
         }
+        if !cli.as_os_str().is_empty() {
+            operations.push(json!({
+                "name":"sandbox_bash_approval", "events":["tool.before"], "effects":["ask","block"]
+            }));
+            operations.push(json!({
+                "name":"sandbox_bash", "events":["tool.before"], "effects":["replace_input","block"]
+            }));
+        }
         return Ok(serde_json::Map::from_iter([(
             "operations".to_owned(),
             Value::Array(operations),
         )]));
     }
     let config = Config::parse(&value["config"])?;
+    if config.bash_sandbox.is_some() && cli.as_os_str().is_empty() {
+        return Err("cli_path_required");
+    }
     if value["method"] == "validate_config" {
         return Ok(serde_json::Map::new());
     }
@@ -195,6 +209,29 @@ fn dispatch(
         remaining_budget(value, timeout, started)
     };
     let event = &value["event"];
+    if value["operation"] == "sandbox_bash_approval" && event["name"] == "tool.before" {
+        if !config.bash_sandbox_approval {
+            return Err("bash_sandbox_approval_not_configured");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        return sandbox::confirm(value, sandbox, cli, socket, backend_budget()?);
+    }
+    if value["operation"] == "sandbox_bash" && event["name"] == "tool.before" {
+        if !admitted(value, "replace_input") {
+            return Err("replacement_not_admitted");
+        }
+        let sandbox = config
+            .bash_sandbox
+            .as_ref()
+            .ok_or("bash_sandbox_not_configured")?;
+        if config.bash_sandbox_approval {
+            return sandbox::wrap(value, sandbox, cli, socket, backend_budget()?);
+        }
+        return sandbox::single(value, sandbox, cli, socket, backend_budget()?);
+    }
     if matches!(
         value["operation"].as_str(),
         Some("scan_tool_input" | "scan_tool_output" | "check_final_tool_output")
@@ -207,6 +244,30 @@ fn dispatch(
         return Ok(fields);
     }
     let (effect, reason) = match (value["operation"].as_str(), event["name"].as_str()) {
+        (Some("bind_session"), Some("session.start" | "session.end")) => {
+            let session = config.session.as_ref().ok_or("session_not_configured")?;
+            if !admitted(value, "observe") {
+                return Err("effect_not_admitted");
+            }
+            let reason = session::bind(
+                session,
+                event,
+                &value["identity"],
+                || remaining_budget(value, timeout, started),
+                |params| {
+                    daemon_client::call(
+                        socket,
+                        "session.bind",
+                        params,
+                        &trace_context::from_event(event),
+                        backend_budget()?,
+                    )?;
+                    Ok(())
+                },
+            )?;
+            // Session publication has its own deadline check at rename.
+            return Ok(effect_fields(value, "observe", reason));
+        }
         (Some("scan_prompt"), Some("input.submit")) => {
             let mode = config.prompt.as_ref().ok_or("prompt_not_configured")?.mode;
             if mode == Mode::Block && !admitted(value, "block") {
@@ -339,13 +400,17 @@ fn dispatch(
     if !admitted(value, effect) {
         return Err("effect_not_admitted");
     }
-    Ok(serde_json::Map::from_iter([
+    Ok(effect_fields(value, effect, reason))
+}
+
+fn effect_fields(value: &Value, effect: &str, reason: &str) -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([
         ("input_digest".to_owned(), value["input_digest"].clone()),
         (
             "effects".to_owned(),
             json!([{"type":effect,"reason_code":reason}]),
         ),
-    ]))
+    ])
 }
 
 fn admitted(request: &Value, effect: &str) -> bool {

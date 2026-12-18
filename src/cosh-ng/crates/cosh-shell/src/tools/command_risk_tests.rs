@@ -267,6 +267,262 @@ fn command_risk_assessment_high_risk_cases() {
     assert_interpreter_inline_code_is_high_risk();
 }
 
+// Lib-only so the exact lib/bin overlap ceiling stays unchanged.
+library_tests! {
+    #[test]
+    fn command_risk_sensitive_credential_stores_require_approval() {
+        // The standard per-user credential stores that the platform audit
+        // guard already gates (#4972) must stay gated on the shell side too:
+        // `is_sensitive_target` is shared by the simple assessment, the
+        // pipeline stages, and the guarded/readonly validators, so every
+        // spelling below resolves to the same AskUser/High/sensitive-path
+        // verdict instead of an AutoAllow through the readonly broker.
+        for command in [
+            "cat ~/.git-credentials",
+            "grep token /home/deploy/.git-credentials",
+            "cat ~/.docker/config.json",
+            "cat ~/.config/gh/hosts.yml",
+            "cat ~/.gnupg/secring.gpg",
+            "head /root/.gnupg/private-keys-v1.d/1.key",
+            "cat ~/.git-credentials | head -1",
+            "pwd && cat ~/.docker/config.json",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+        }
+    }
+}
+
+library_tests! {
+    #[test]
+    fn proc_credential_paths_require_approval() {
+        // Mirrors the platform audit guard's `/proc/*/...` and sudoers.d
+        // rules; its `*` crosses `/`, so task/<tid> spellings are gated too.
+        for command in [
+            "cat /proc/self/environ",
+            "cat /proc/1234/environ",
+            "cat /proc/self/cmdline",
+            "cat /proc/1234/mem",
+            "cat /proc/self/fd/3",
+            "cat /proc/1234/root/etc/shadow",
+            "cat /proc/1234/task/1234/environ",
+            "cat /etc/sudoers.d/anolisa",
+            "cat //proc/self/environ",
+            "cat /proc/./self/environ",
+            "cat /proc/self/../1/environ",
+            "cat //etc/sudoers.d/anolisa",
+            "head -1 /proc/self/environ",
+            "cat /proc/self/environ | head -1",
+            "ls -la /proc/1234/root/root",
+            "ls -la /proc/1234/root/fd",
+            "ls -la /proc/1234/fd/fd",
+            "cat proc/self/environ",
+            "cat ./proc/1234/environ",
+            "cat ../proc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_proc_files_are_not_sensitive_paths() {
+        for command in [
+            "cat /proc/meminfo",
+            "cat /proc/uptime",
+            "cat /proc/1/status",
+            "cat myproc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert!(
+                !assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+}
+
+library_tests! {
+    #[test]
+    fn noncanonical_sensitive_paths_require_approval() {
+        for command in [
+            "cat //etc/shadow",
+            "cat /etc/./shadow",
+            "cat /etc/../etc/shadow",
+            "cat //etc/sudoers",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
+    #[test]
+    fn literal_sensitive_paths_survive_normalization() {
+        // Normalizing these collapses them to a path the sensitive rules
+        // do not match, so the literal spelling must still be checked.
+        for command in ["cat ~/.ssh/..", "cat ~/.aws/credentials/.."] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+        }
+    }
+
+    #[test]
+    fn sensitive_search_is_never_auto_allowed() {
+        for command in [
+            "grep password notes.txt",
+            "grep -rn password .",
+            "grep -ri token src",
+            "rg secret",
+            "rg -n api_key config",
+            "find . -name credential",
+            "head token",
+            "tail -n 5 secret",
+            "cat password",
+            "pwd && grep password notes.txt",
+            "grep -rn token . ; pwd",
+            "ls || rg secret",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-search"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn sensitive_search_stays_gated_when_wrapped() {
+        for command in [
+            "grep password notes.txt 2>/dev/null",
+            "rg secret 2>/dev/null",
+            "rtk grep password notes.txt",
+            "rtk rg secret",
+        ] {
+            let assessment = auto(command);
+            assert_ne!(
+                assessment.execution,
+                ExecutionDecision::AutoAllow,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn allowlisted_interpreter_version_checks_hand_off_to_foreground() {
+        // The allowlist admits these argv shapes, but the stage rule marks
+        // interpreters as `requires-tty`; the direct readonly grant must not
+        // override an interaction requirement.
+        for command in [
+            "python --version",
+            "python3 -V",
+            "node --version",
+            "node -v",
+            "ruby --version",
+            "ruby -v",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::ForegroundHandoffRequired,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert_eq!(assessment.impact, RiskImpact::Medium, "{command}");
+            assert!(assessment.auto_allow.is_none(), "{command}");
+            assert!(
+                assessment.reasons.contains(&"requires-tty"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn compound_grant_refuses_segments_that_require_interaction() {
+        for command in [
+            "python --version && pwd",
+            "pwd && python --version",
+            "python3 -V && pwd",
+            "pwd && python3 --version",
+            "pwd ; python3 -V",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AskUser,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(assessment.auto_allow.is_none(), "{command}");
+            assert_ne!(
+                assessment.interaction,
+                InteractionRequirement::None,
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_sensitive_readonly_search_is_still_auto_allowed() {
+        for command in [
+            "pwd",
+            "grep TODO notes.txt",
+            "grep -n TODO notes.txt",
+            "rg -n parse_command",
+            "find . -name Cargo.toml",
+            "head -n 5 README.md",
+            "cat Cargo.toml",
+            "pwd && grep TODO notes.txt",
+            "ls && cat Cargo.toml",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(
+                assessment.execution,
+                ExecutionDecision::AutoAllow,
+                "{command}: {:?}",
+                assessment.reasons
+            );
+            assert!(
+                !assessment.reasons.contains(&"sensitive-search"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+}
+
 fn assert_interpreter_inline_code_is_high_risk() {
     for command in [
         "python -c 'print(1)'",

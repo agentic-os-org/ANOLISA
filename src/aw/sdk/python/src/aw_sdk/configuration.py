@@ -11,16 +11,22 @@ import subprocess
 from aw_sdk.transport import AwError
 
 
-def http_host_hint(document: dict, profile: dict) -> dict:
+def claude_transport_hints(document: dict, profile: dict) -> dict:
+    hints = {}
+    if "model_transport" in document:
+        mode = document["model_transport"]
+        if profile["adapter"] != "claude-sdk" or mode not in ("direct", "relay"):
+            raise ValueError("invalid Claude model transport")
+        hints["model_transport"] = mode
     if "allow_plaintext_http_hosts" not in document:
-        return {}
+        return hints
     from aw_sdk.aw_http_hosts import host_grants
 
     if profile["adapter"] != "claude-sdk":
         raise ValueError("unexpected HTTP host grants")
     entries = document["allow_plaintext_http_hosts"]
     host_grants(entries)
-    return {"allow_plaintext_http_hosts": entries}
+    return {**hints, "allow_plaintext_http_hosts": entries}
 
 
 def load_configuration(
@@ -55,24 +61,25 @@ def load_configuration(
         for key in ("input_enabled", "target_requires_service")
     ):
         raise AwError("sdk_configuration_invalid")
+    if type(projection.get("observe_session_start", False)) is not bool:
+        raise AwError("sdk_configuration_invalid")
     try:
-        hosts = http_host_hint(projection, profile)
+        hints = claude_transport_hints(projection, profile)
     except ValueError:
         raise AwError("sdk_configuration_invalid") from None
-    daemon = projection["daemon"]
-    endpoint = daemon["endpoint"]
-    if endpoint == "auto":
-        endpoint = str(Path(daemon["state_dir"]) / "aw.sock")
-    if not Path(endpoint).is_absolute():
+    endpoint = projection.get("endpoint")
+    if not isinstance(endpoint, str) or not Path(endpoint).is_absolute():
         raise AwError("sdk_explicit_service_path_required")
     return {
-        **hosts,
+        **hints,
+        **({"tool_policy": projection["tool_policy"]} if "tool_policy" in projection else {}),
+        **({"session_start_enabled": True} if projection.get("observe_session_start") else {}),
         "target": selected,
         "endpoint": endpoint,
         "input_enabled": projection["input_enabled"],
         "availability": (
             "required"
-            if requires_service or projection["target_requires_service"]
+            if (requires_service and "tool_policy" not in projection) or projection["target_requires_service"]
             else "native_fallback"
         ),
     }

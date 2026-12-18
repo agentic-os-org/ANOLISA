@@ -1,0 +1,63 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Drive the integration CLI with an isolated batch producer."""
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    ("results", "summary", "trials", "exit_code"),
+    [
+        ([{"task_id": "T001", "trials": [{}]}], {"pass_hat_1": 1}, 1, 0),
+        (None, {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{}]}], None, 1, 1),
+        (None, None, 1, 1),
+        ([{"task_id": "T002", "trials": [{}]}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": "x"}], {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{}, {}]}, {"task_id": "extra", "trials": []}],
+         {"pass_hat_2": 1}, 2, 0),
+        ({"tasks": []}, {"pass_hat_1": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": [{}]}], ["pass_hat_1"], 1, 1),
+        ([{"task_id": "T001", "trials": [{}]}], {"pass_hat_2": 1}, 1, 1),
+        ([{"task_id": "T001", "trials": []}], {"pass_hat_1": 1}, 1, 1),
+    ],
+)
+def test_integration_exit_for_batch_artifacts(tmp_path, monkeypatch, results, summary, trials, exit_code):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "src"))
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import run_integration_test as integration
+
+    run = tmp_path / "openclaw_current"
+    run.mkdir()
+    trace = run / "T001_12345678.jsonl"
+    trace.touch()
+    for filename, value in [("batch_results.json", results), ("batch_summary.json", summary)]:
+        if value is not None:
+            (run / filename).write_text(json.dumps(value), encoding="utf-8")
+
+    monkeypatch.setattr(integration, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(integration, "_discover_tasks", lambda kind: ["T001"])
+    monkeypatch.setattr(integration, "run_ce_runner_batch", lambda **kwargs: {"T001": trace})
+    monkeypatch.setattr(sys, "argv", [
+        "integration", "--mode", "ce-runner", "--tasks-string", "T001",
+        "--trials", str(trials), "--no-pytest",
+    ])
+    with pytest.raises(SystemExit) as result:
+        integration.main()
+    assert result.value.code == exit_code

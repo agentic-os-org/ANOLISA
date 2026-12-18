@@ -135,6 +135,7 @@ pub fn model_max_output_tokens(model: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
 
@@ -200,4 +201,5 @@ mod tests {
         );
         assert_eq!(model_max_output_tokens("qwen3.7-max-latest"), Some(65_536));
     }
+}
 }

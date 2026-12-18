@@ -162,6 +162,7 @@ impl ContentGenerator for MockProvider {
 }
 
 #[cfg(test)]
+library_tests! {
 mod tests {
     use super::*;
     use futures::StreamExt;
@@ -217,4 +218,5 @@ mod tests {
         let e2: Vec<_> = s2.collect().await;
         assert!(matches!(&e2[0], GenerateEvent::TextDelta(t) if t == "second"));
     }
+}
 }

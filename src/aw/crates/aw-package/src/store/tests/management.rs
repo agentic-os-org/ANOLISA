@@ -21,9 +21,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/package-management");
-        fs::create_dir_all(&target).unwrap();
-        let directory = tempfile::tempdir_in(target.canonicalize().unwrap()).unwrap();
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let paths = DatabasePaths::user(Some(directory.path()), None).unwrap();
         let prefix = directory.path().join("installed");

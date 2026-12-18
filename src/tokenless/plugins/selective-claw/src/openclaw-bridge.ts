@@ -1,3 +1,5 @@
+export { TokenBudgetExceededError } from "./budget-error.js";
+
 export type AgentMessage = {
   role: string;
   content?: any;
@@ -7,6 +9,15 @@ export type AgentMessage = {
   toolName?: string;
   isError?: boolean;
 };
+
+/** Map a host message to the role used by archival storage and turn grouping. */
+export function normalizeMessageRole(role: string): "system" | "user" | "assistant" | "tool" {
+  if (role === "toolResult" || role === "tool_result") return "tool";
+  if (role === "system" || role === "user" || role === "assistant" || role === "tool") {
+    return role;
+  }
+  return "user";
+}
 
 export type ContextEngineInfo = {
   id: string;
@@ -49,6 +60,7 @@ export type ContextEngine = {
     sessionKey?: string;
     message: AgentMessage;
   }): Promise<IngestResult>;
+  /** @throws {TokenBudgetExceededError} When the protected recent tail exceeds the budget. */
   assemble(params: {
     sessionId: string;
     sessionKey?: string;
@@ -74,6 +86,9 @@ export type OpenClawPluginApi = {
   pluginConfig?: Partial<import("./types.js").SelectiveClawConfig>;
   runtime?: any;
   logger?: any;
-  registerContextEngine: (id: string, factory: () => ContextEngine | Promise<ContextEngine>) => void;
+  registerContextEngine: (
+    id: string,
+    factory: () => ContextEngine | Promise<ContextEngine>,
+  ) => void;
   [key: string]: any;
 };

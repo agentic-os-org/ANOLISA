@@ -23,6 +23,13 @@ use support::{Fixture, Service};
 mod tool_scope;
 
 fn blocked(adapter: &str, output: &std::process::Output) -> bool {
+    // These fixtures select every security check with on_error=block. The
+    // bridge applies that action to command errors as well as explicit vetoes.
+    if matches!(adapter, "pi" | "deepseek-harness") && output.status.code() == Some(1) {
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("aw hook failed"));
+        return true;
+    }
     if output.status.code() == Some(2) {
         return true;
     }
@@ -58,7 +65,7 @@ print(json.dumps(reply))
 "#).unwrap();
         let mut document = f.document();
         document["spec"]["agents"] = json!({"agent":{"adapter":adapter,"argv":["/bin/true"]}});
-        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha1","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
+        document["spec"]["providers"] = json!({"policy":{"protocol":"aw-provider/v1alpha2","transport":{"type":"stdio","location":"agent","argv":[f.python,provider]},"timeout_ms":2000,"max_output_bytes":4096,"config":{}}});
         document["spec"]["events"] = json!({"tool.before":{"enabled":true,"steps":[
             {"id":"security","provider":"policy","operation":"scan","effects":["observe","block"],"on_error":"block"},
             {"id":"rewrite","provider":"policy","operation":"pre_tool","effects":["block"],"on_error":"report"}]}});
@@ -71,6 +78,7 @@ print(json.dumps(reply))
                     Operation::Bind {
                         target: "agent".into(),
                         capabilities: Capabilities {
+                            post_permission: false,
                             failure_actions: Default::default(),
                             adapter: adapter.into(),
                             version: "fixture".into(),

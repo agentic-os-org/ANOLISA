@@ -1,5 +1,6 @@
 //! Bounded metadata chains using the existing durable journal storage contract.
 
+pub(crate) mod query;
 pub(crate) mod shadow;
 pub(crate) mod source;
 mod stop;
@@ -22,8 +23,6 @@ use std::{
 };
 
 use crate::{rejected, Result};
-
-const MAX_AUDIT_QUERY_BYTES: u64 = 1024 * 1024;
 
 pub(crate) struct Audit {
     journal: Mutex<FileJournal>,
@@ -230,45 +229,6 @@ impl Audit {
             journal.release(key);
         }
     }
-
-    pub(crate) fn read(&self, key: &str) -> Result<Value> {
-        if key.len() != 64
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(rejected("invalid_audit_key"));
-        }
-        // A well-formed key without a journal is an unknown handle, not a
-        // service failure; every other stat error keeps propagating as one.
-        let metadata = match fs::symlink_metadata(self.directory.join(format!("{key}.jsonl"))) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(rejected("unknown_audit_key"));
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_file() || metadata.len() > MAX_AUDIT_QUERY_BYTES {
-            return Err(rejected("audit_query_limit"));
-        }
-        let records = self
-            .journal
-            .lock()
-            .map_err(|_| rejected("audit_unavailable"))?
-            .read(key)
-            .map_err(|_| rejected("audit_invalid"))?;
-        let terminal = records
-            .last()
-            .is_some_and(|record| record["record"]["phase"] == "closed");
-        let mut result = json!({"records": records, "terminal": terminal});
-        if let Some(records) = self
-            .shadow
-            .read(key, MAX_AUDIT_QUERY_BYTES - metadata.len())
-        {
-            result["shadow_records"] = json!(records);
-        }
-        Ok(result)
-    }
 }
 
 fn check_directory(directory: &Path) -> Result<()> {
@@ -308,6 +268,18 @@ pub(crate) fn shadow_reply() -> Value {
     })
 }
 
+pub(crate) fn failure_kind(error: &Failure) -> &'static str {
+    match error {
+        Failure::NativeEnvironment(_) => "native_environment",
+        Failure::Transport(_) => "transport",
+        Failure::Exit => "exit",
+        Failure::IncompleteInput => "incomplete_input",
+        Failure::Provider { .. } => "provider",
+        Failure::Protocol(_) => "protocol",
+        Failure::Decision(_) => "decision",
+    }
+}
+
 pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
     let metadata = call(&value.record);
     let skipped = matches!(value.result, Ok(StepOutput::Skipped));
@@ -334,19 +306,7 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
                 "exit_code": output.status.code(), "signal": output.status.signal()});
             ("ok", Value::Null, None)
         }
-        Err(error) => (
-            "error",
-            json!([]),
-            Some(match error {
-                Failure::NativeEnvironment(_) => "native_environment",
-                Failure::Transport(_) => "transport",
-                Failure::Exit => "exit",
-                Failure::IncompleteInput => "incomplete_input",
-                Failure::Provider { .. } => "provider",
-                Failure::Protocol(_) => "protocol",
-                Failure::Decision(_) => "decision",
-            }),
-        ),
+        Err(error) => ("error", json!([]), Some(failure_kind(&error))),
     };
     let action = value.failure_action.map(|action| match action {
         FailureAction::Report => "report",
@@ -379,6 +339,10 @@ pub(crate) fn invocation(value: Invocation) -> (Value, Value) {
     }
     let mut result = json!({"kind": kind, "status": status, "failure": failure,
         "failure_detail": failure_detail, "failure_action": action, "call": metadata});
+    if value.best_effort {
+        result["assurance"] = json!("best_effort");
+        record["assurance"] = json!("best_effort");
+    }
     if shadow && status == "error" {
         // Shadow failures remain available in the journal. An SDK callback
         // interprets an error status as a failed invocation even in report mode.
@@ -442,6 +406,7 @@ mod tests {
             ),
         ] {
             let (record, response) = invocation(Invocation {
+                best_effort: false,
                 record: CallRecord {
                     config_revision: "fixture".into(),
                     binding_id: "fixture".into(),
@@ -451,6 +416,7 @@ mod tests {
                     event_id: Some("fixture".into()),
                     step_id: Some("fixture".into()),
                     elapsed: std::time::Duration::ZERO,
+                    provider_execution_failed: false,
                     process: None,
                 },
                 result: Err(Failure::Transport(error)),
@@ -469,6 +435,7 @@ mod tests {
     #[test]
     fn shadow_failure_is_audited_and_returns_neutral_callback_effects() {
         let (record, response) = invocation(Invocation {
+            best_effort: false,
             record: CallRecord {
                 config_revision: "fixture".into(),
                 binding_id: "fixture".into(),
@@ -478,6 +445,7 @@ mod tests {
                 event_id: Some("fixture".into()),
                 step_id: Some("fixture".into()),
                 elapsed: Duration::ZERO,
+                provider_execution_failed: false,
                 process: None,
             },
             result: Err(Failure::Transport(aw_exec::Error::DeadlineExceeded)),
@@ -543,6 +511,7 @@ mod tests {
             Operation::Bind {
                 target: "qoder".into(),
                 capabilities: Capabilities {
+                    post_permission: false,
                     failure_actions: Default::default(),
                     adapter: "qoder".into(),
                     version: "fixture".into(),

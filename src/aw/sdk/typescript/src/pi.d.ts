@@ -1,10 +1,14 @@
+import type { ApprovalPresenter } from "./index.js";
+
 export interface PiWorkerOptions {
+  /** Present a single-use policy request for the pinned built-in Bash tool. */
+  onApprovalRequested?: ApprovalPresenter;
   /** Absolute .mjs file exporting createSession and runWorker (or run). */
   application: string;
   args?: string[];
   /** Absolute AW configuration used by the deployment controller. */
   configFile: string;
-  /** Trusted `aw config descriptor --profile pi-worker-hooks` output; skips the parser. */
+  /** Trusted descriptor for pi-worker-hooks or the presenter-equipped pi-worker-approvals profile. */
   descriptorFile?: string;
   target?: string;
   executable?: string;

@@ -55,14 +55,14 @@ impl RemovedConnection {
                         }
                     }
                 }
-                ConnectionState::Idle => {}
+                ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. } => {}
             }
             if let ConnectionState::RequestBodyPending { body_buffer, .. } = &mut state {
                 *body_buffer = Vec::new();
             }
         }
         let partial = match state {
-            ConnectionState::Idle => return None,
+            ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. } => return None,
             ConnectionState::RequestPending { request } => AggregatedResult::RequestOnly {
                 connection_id: id,
                 request,
@@ -215,6 +215,7 @@ impl HttpConnectionAggregator {
         self.idle_snapshotted.pop(key);
         self.sse_errors.pop(key);
         self.request_chunks.pop(key);
+        self.pipelined.remove(key);
         continuation
     }
 
@@ -244,6 +245,7 @@ impl HttpConnectionAggregator {
                 None
             }
         });
+        self.abandon_pipelined(key, reason);
         let continuation = self.cleanup(key).filter(|_| !reason.metadata_only());
         if matches!(
             reason,
@@ -256,6 +258,7 @@ impl HttpConnectionAggregator {
         }
         let kind = match &state {
             ConnectionState::Idle => "idle",
+            ConnectionState::RequestHeadersPending { .. } => "request_headers_pending",
             ConnectionState::RequestPending { .. } => "request_pending",
             ConnectionState::RequestBodyPending { .. } => "request_body_pending",
             ConnectionState::ResponsePending { .. } => "response_pending",
@@ -447,8 +450,10 @@ impl HttpConnectionAggregator {
             .last_activity
             .iter()
             .filter_map(|(key, time)| {
-                (matches!(self.connections.peek(key), Some(ConnectionState::Idle))
-                    && now.saturating_duration_since(*time) >= self.idle_timeout)
+                (matches!(
+                    self.connections.peek(key),
+                    Some(ConnectionState::Idle | ConnectionState::RequestHeadersPending { .. })
+                ) && now.saturating_duration_since(*time) >= self.idle_timeout)
                     .then_some(*key)
             })
             .collect();
@@ -565,11 +570,13 @@ impl HttpConnectionAggregator {
     pub(crate) fn cleanup_completed(&mut self, id: &ConnectionId) {
         if !self.connections.contains(id) {
             let tracked = self.last_activity.contains(id);
+            let queued = self.pipelined.remove(id).unwrap_or_default();
             self.cleanup(id);
             self.sse_streams.pop(id);
             if tracked {
                 self.recently_completed.put(*id, Instant::now());
             }
+            self.replay_pipelined(queued);
         }
     }
 
@@ -590,6 +597,10 @@ impl HttpConnectionAggregator {
             ),
             _ => return,
         };
+        // 内层完成已经重放了下一条请求时，外层包装器不能再次记账。
+        if self.connections.contains(&id) {
+            return;
+        }
         if self.last_activity.contains(&id) {
             metrics::counter!("agentsight_http_conn_removed_total", "reason" => "completed", "state" => state).increment(1);
         }

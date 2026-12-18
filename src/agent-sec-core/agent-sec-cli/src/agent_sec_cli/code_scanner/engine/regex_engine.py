@@ -4,7 +4,78 @@ from typing import List
 from agent_sec_cli.code_scanner.errors import ErrRegexCompile
 from agent_sec_cli.code_scanner.models import Finding, Language, RuleDefinition
 
-_SEGMENT_SPLIT = re.compile(r"[;\n|]|&&")
+
+def _find_closing_quote(
+    code: str, start: int, quote: str, *, escape_in_single: bool, triple: bool
+) -> int:
+    """Return index immediately after matching closing quote, or -1."""
+    allow_escape = quote == '"' or escape_in_single
+    delim = quote * 3 if triple else quote
+    i = start + len(delim)
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if allow_escape and ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if code.startswith(delim, i):
+            return i + len(delim)
+        i += 1
+    return -1
+
+
+def _split_segments(code: str, language: Language) -> list[str]:
+    """Split *code* on unquoted command separators (``;``, ``\\n``, ``|``, ``&&``).
+
+    Separators inside matched single- or double-quoted strings do not split a
+    segment, so commands like ``sed -i 's|a|b|' /etc/shadow`` or
+    ``tar -czf "a|b.tgz" /etc/shadow`` stay intact for target matching.
+    Unquoted ``#`` comments run until newline so apostrophes in comments do not
+    merge adjacent lines.
+    """
+    escape_in_single = language == Language.PYTHON
+    segments: list[str] = []
+    start = 0
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "\\" and i + 1 < n and code[i + 1] != "\n":
+            i += 2
+            continue
+        if ch == "#" and (
+            language == Language.PYTHON or i == 0 or code[i - 1] in " \t\n;|&("
+        ):
+            nl = code.find("\n", i + 1)
+            if nl == -1:
+                break
+            segments.append(code[start:nl])
+            i = nl + 1
+            start = i
+            continue
+        if ch in ("'", '"'):
+            triple = language == Language.PYTHON and code.startswith(ch * 3, i)
+            end_quote = _find_closing_quote(
+                code, i, ch, escape_in_single=escape_in_single, triple=triple
+            )
+            if end_quote != -1:
+                i = end_quote
+                continue
+            i += 1
+            continue
+        if ch in (";", "\n", "|"):
+            segments.append(code[start:i])
+            i += 1
+            start = i
+            continue
+        if ch == "&" and i + 1 < n and code[i + 1] == "&":
+            segments.append(code[start:i])
+            i += 2
+            start = i
+            continue
+        i += 1
+    segments.append(code[start:])
+    return segments
 
 
 def _normalize_python_parens(code: str) -> str:
@@ -33,7 +104,7 @@ def _match_with_targets(
 ) -> list[str]:
     """Segment-level matching for rules with *target_regexes*.
 
-    Splits *code* by command separators (``;``, ``\n``, ``|``, ``&&``),
+    Splits *code* by unquoted command separators (``;``, ``\n``, ``|``, ``&&``),
     then checks each segment for **both** the main regex and at least one
     target regex.  Returns a list of matched segments (empty = no match).
 
@@ -42,7 +113,7 @@ def _match_with_targets(
     """
     if language == Language.PYTHON:
         code = _normalize_python_parens(code)
-    segments = _SEGMENT_SPLIT.split(code)
+    segments = _split_segments(code, language)
     try:
         main_pat = re.compile(rule.regex)
         target_pats = [re.compile(t) for t in rule.target_regexes]  # type: ignore[union-attr]

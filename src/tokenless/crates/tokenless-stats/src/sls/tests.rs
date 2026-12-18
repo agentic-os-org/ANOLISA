@@ -1,5 +1,5 @@
 use super::*;
-use crate::record::OperationType;
+use crate::record::{CompressionMode, OperationType};
 use std::fs;
 
 fn make_record() -> StatsRecord {
@@ -117,6 +117,7 @@ fn test_sls_record_json_field_names() {
         "tokenless.compression.tokens_saved",
         "tokenless.compression.chars_saved_percent",
         "tokenless.compression.tokens_saved_percent",
+        "tokenless.compression.mode",
     ];
     for expected in &expected_keys {
         assert!(keys.contains(expected), "missing key: {expected}");
@@ -238,6 +239,68 @@ fn test_sls_writer_skips_when_file_missing() {
     writer.write(&make_record());
 
     assert!(!path.exists(), "tokenless must not create the SLS file");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sls_writer_does_not_block_on_fifo_without_reader() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a live NUL-terminated path in our private directory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let writer = SlsWriter::with_path(path.clone());
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        writer.write(&make_record());
+        done.send(()).unwrap();
+    });
+
+    let completed = finished.recv_timeout(Duration::from_secs(2)).is_ok();
+    // Unblock a regressed blocking open before joining, so failure leaves no
+    // stuck worker. Keep the reader alive until the worker has exited.
+    let _reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    let joined = worker.join();
+    assert!(completed, "SLS must not wait for a FIFO reader");
+    joined.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sls_writer_does_not_write_to_fifo_with_reader() {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("out.jsonl");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: c_path is a live NUL-terminated path in our private directory.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let mut reader = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    SlsWriter::with_path(path).write(&make_record());
+
+    let mut bytes = Vec::new();
+    // Every writer descriptor is already closed when write() returns, so an
+    // O_NONBLOCK read yields EOF rather than EAGAIN.
+    reader.read_to_end(&mut bytes).unwrap();
+    assert!(
+        bytes.is_empty(),
+        "SLS records must only reach regular files"
+    );
 }
 
 #[test]
@@ -373,6 +436,8 @@ fn test_sls_writer_stamps_host_trace_context() {
     assert_eq!(obj["tokenless.span_id"], "00f067aa0ba902b7");
     // Existing attribution is untouched by trace stamping.
     assert_eq!(obj["tokenless.session_id"], "session-123");
+    // The written JSONL line, not only the conversion, carries the mode.
+    assert_eq!(obj["tokenless.compression.mode"], "active");
 }
 
 #[test]
@@ -421,4 +486,24 @@ fn test_validate_sls_path_macos_private_prefixes() {
     );
     assert!(validate_sls_path(std::path::Path::new("/private/etc/passwd")).is_none());
     assert!(validate_sls_path(std::path::Path::new("/private/tmp-evil/tokenless.jsonl")).is_none());
+}
+
+/// A dry-run row (`compression_enabled = false`) records a predicted saving
+/// for text that was never replaced. `stats summary` and AgentSight exclude
+/// such rows; the exported record must name its mode so an SLS consumer can
+/// do the same instead of adding a dry-run baseline to the real savings.
+#[test]
+fn test_sls_record_carries_compression_mode() {
+    let active = serde_json::to_value(SlsRecord::from(&make_record())).unwrap();
+    let dry_run = serde_json::to_value(SlsRecord::from(
+        &make_record().with_mode(CompressionMode::DryRun),
+    ))
+    .unwrap();
+
+    assert_eq!(active["tokenless.compression.mode"], "active");
+    assert_eq!(dry_run["tokenless.compression.mode"], "dry-run");
+    assert_eq!(
+        active["tokenless.compression.tokens_saved"], dry_run["tokenless.compression.tokens_saved"],
+        "only the mode tells the two exported savings apart"
+    );
 }

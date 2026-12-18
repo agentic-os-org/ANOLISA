@@ -20,6 +20,19 @@ for line in sys.stdin:
         if sys.argv[1:] == ["media"]:
             result = {"content": [{"type": "image", "data": "c2VjcmV0",
                                    "mimeType": "image/png"}], "isError": False}
+        elif sys.argv[1:] == ["mixed"]:
+            png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAA"
+                   "DElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC")
+            result = {"content": [{"type": "text", "text": "sample-credential"},
+                                  {"type": "image", "data": png, "mimeType": "image/png"}],
+                      "isError": False}
+        elif sys.argv[1:] == ["record-id"] and request["params"]["arguments"]["value"] == "large":
+            result = {"content": [{"type": "text", "text": "AW_MCP_ORIGINAL" + "x" * (1024 * 1024)}],
+                      "isError": False}
+        elif sys.argv[1:] == ["record-id"]:
+            record_id = request["params"]["arguments"].get("id", 9223372036854775807)
+            result = {"content": [{"type": "text", "text": "Fixture record"}],
+                      "structuredContent": {"id": record_id}, "isError": False}
         elif sys.argv[1:] == ["large"]:
             result = {"content": [{"type": "text", "text": "AW_MCP_ORIGINAL" * 150000}],
                       "isError": False}

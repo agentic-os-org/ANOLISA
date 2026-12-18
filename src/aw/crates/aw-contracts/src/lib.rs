@@ -5,6 +5,7 @@
 //! records. Validation establishes consistency of supplied evidence, never OS
 //! ownership, scanner correctness, durable storage or remote model consumption.
 
+pub mod approval;
 pub mod canonical;
 pub mod deployment;
 pub mod evidence;

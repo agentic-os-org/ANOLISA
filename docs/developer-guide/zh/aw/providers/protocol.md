@@ -4,248 +4,159 @@
 
 [设计索引](../../../../../src/aw/docs/design/zh/README.md) · [架构总览](../../../../../src/aw/docs/design/zh/architecture.md)
 
-`aw-provider` 定义实验性的 `aw-provider/v1alpha1` 接口，供外部策略程序使用，
-并离线检查消息和请求的能力。它将统一配置衔接到 Provider 合同，本身不启动进程、
-安装 Agent Hook 或建立运行时绑定。原生接入由 `aw-adapter` 实现、`aw-cli` 编排，支持范围见[能力矩阵](../../../../user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
-
+`aw-provider` 定义外部策略程序的 `aw-provider/v1alpha2` stdio JSON 协议，并离线校验请求、响应与能力准入。
+Host（`aw-host`）通过 `aw-exec` 执行 Provider，`aw-adapter` 负责在原生框架中采纳返回效果；各框架支持范围见[能力矩阵](../../../../user-guide/zh/aw/capabilities.md#hook-支持矩阵)。
 
 ## 传输约定
 
-执行约定为每个方法启动一个进程：调用方按配置的 argv 启动程序，将一个 UTF-8
-JSON 对象写入 stdin 后关闭 stdin。Provider 仅在 stdout 返回一个 JSON 对象，
-诊断写入 stderr；不隐式执行 shell 展开。`aw-provider` 定义并校验消息，
-[本地 Provider Host](../../../../../src/aw/docs/design/zh/runtime/provider-host.md) 通过 `aw-exec` 执行交互。
+- **每方法一进程**：Host 按 `transport.argv` 启动进程（不经 Shell 展开），向 stdin 写入单个 UTF-8 JSON 对象后关闭 stdin。
+- **stdout 与 stderr 分离**：stdout 仅输出单个 UTF-8 JSON 对象，诊断日志写 stderr。
+- **退出码语义**：放行和策略 `block` 均须以 `0` 退出；任何非零退出、非法 JSON、超限消息、身份不匹配或非法效果均属执行故障，按 `on_error` 处置（不会转为策略 `block`）。
+- **上限与 Schema**：消息上限 `1 MiB`、嵌套上限 `32` 层（Host 可设更小限制），拒绝重复键、多余文档和公共信封未知字段。
+  - [请求 Schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha2.schema.json)
+  - [响应 Schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha2.schema.json)
+- **版本匹配**：发现阶段拒绝协议版本不匹配的 Provider；升级时同步更新二进制与配置。
 
-策略阻断是成功结果，进程退出码必须为零。非零退出码表示执行失败，不论 stdout
-内容是什么。JSON 非法、消息超限、身份不匹配和效果不合法都属于失败，不是策略判断。
-Host 在应用配置的失败策略时必须保留这一区别；本离线库不执行原生效果。
-
-请求和响应 Schema 随 crate 提供：
-
-- [请求 Schema](../../../../../src/aw/crates/aw-provider/schemas/request-v1alpha1.schema.json)
-- [响应 Schema](../../../../../src/aw/crates/aw-provider/schemas/response-v1alpha1.schema.json)
-
-`Protocol::new` 无需网络即可编译 Schema。`Protocol::parse_request` 校验请求，
-`Request::as_value` 提供已检查的值。`Protocol::check_response` 将响应与请求
-匹配，返回 `Reply::Description`、`Reply::Configuration` 或 `Reply::Invocation`。
-消息最多 1 MiB、32 层嵌套，Host 可以设置更小的输出上限。解析拒绝重复键和额外
-JSON 文档。公共信封拒绝未知字段；Provider 私有配置和原生
-载荷保持为 JSON 数据，不作为可执行内容或原生设置解释。
+在 Rust 中，`Protocol::new` 离线编译两份 Schema，`Protocol::parse_request` 校验请求，`Protocol::check_response` 返回 `Reply::Description`、`Reply::Configuration` 或 `Reply::Invocation`。
 
 ## 三个方法
 
-每条请求包含 `api_version`、`method` 和请求 ID。Provider 必须返回相同版本和
-请求 ID。调用方分配 ID，并负责其生命周期及与所选 Provider 实例的关联。
+每条请求均携带 `api_version`、`method` 与 `request_id`，Provider 必须原样回传 `api_version` 与 `request_id`。
 
 | 方法 | 调用时机 | 关键请求字段 | 关键成功响应字段 |
 | --- | --- | --- | --- |
-| `describe` | 能力发现／准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`） |
+| `describe` | 发现 / 准入 | `api_version`、`method`、`request_id` | `operations[]`（`name`、`events`、`effects`、可选 `event_adapters`） |
 | `validate_config` | 配置准入 | `config`（私有 JSON 对象） | `status: "ok"`（或 `status: "error"`、`error_code`） |
-| `invoke` | 运行时 Hook 评估 | `operation`、`config`、`config_revision`、`budget_ms`、`allowed_effects`、`input_digest`、`event` | `input_digest`（原样回传）、`effects[]` |
+| `invoke` | 运行时 Hook 评估 | `operation`、`config`、`config_revision`、`budget_ms`、`allowed_effects`、`input_digest`、`identity`、`event` | `input_digest`（原样回传）、`effects[]` |
 
 ### `describe`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"describe-1"}
+{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"describe-1"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"describe-1","status":"ok","operations":[{"name":"check","events":["tool.before"],"effects":["observe","block"]},{"name":"record","events":["tool.after"],"effects":["observe"]}]}
 ```
 
-描述最多声明 64 个操作及其支持的事件和效果，操作名不得为空或重复。声明来自 Provider，不能
-扩大 Adapter 的可信能力或证明运行时身份。词表识别配置中的全部 16 个事件。Provider 执行链按三类门禁在所选 Adapter 支持相应
-事件与效果时准入运行时 Hook：生命周期事件（`session.start`、`session.end`）、
-决策门禁（`input.submit`、`turn.stop`、`security.violation`）以及按槽位约束的
-改写门禁（`tool.before`、`tool.after`）。提交检查需要受支持的 resident 入口，
-例如 Qoder SDK、QwenPaw 或 Pi；内置框架能力集仅在对应原生 Source 接通并验收后
-声明 `session.start`、`session.end` 和 `turn.stop`。
-
-操作可以通过可选 `event_adapters` 限制某个事件支持的 Adapter，例如
-`"event_adapters":{"input.submit":["pi"]}`。键必须出现在该操作的 `events` 中；
-每个列表包含 1–64 个不重复 ID，ID 最多 128 个 ASCII 小写字母、数字或连字符，
-且以字母开头。未列出的事件没有 Provider 声明的 Adapter 限制。
-准入会在原生 Hook 就绪前，将当前目标的可信 Adapter ID 与列表核对。
-不匹配时准备失败，`on_error` 不会改变该结果，也不会静默跳过步骤。
-此声明约束能力，配置目标选择仍遵循现有规则。此类 Provider 应与支持该字段的
-Host 一起部署；旧 Host 在发现阶段会拒绝未知字段。
+- 最多声明 `64` 个唯一操作名，覆盖 16 个 AW 事件并分为三类门禁：生命周期事件（`session.start`、`session.end`、`compact.after`）、决策门禁（`input.submit`、`permission.request`、`turn.stop`、`model.before_request`、`compact.before`、`security.violation`）和改写门禁（`tool.before`、`tool.after`）。
+- 可选 `event_adapters`（如 `{"input.submit":["pi"]}`）将事件限定为 1–64 个 Adapter ID（`[a-z][a-z0-9-]{0,127}`）。准入时若 Adapter 不匹配直接拒绝，不受 `on_error` 影响（需支持该字段的 Host）。
 
 ### `validate_config`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
+{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"validate-1","config":{"rule_sets":["command-safety"]}}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"validate-1","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"validate-1","status":"ok"}
 ```
 
-`config` 是必填 JSON 对象。Provider 定义其 Schema，必须拒绝不支持或非法的设置。AW 检查响应，
-并保留它与本次校验的精确配置之间的关联。成功响应不代表 Agent 配置通过校验、
-规则已经安装或 Provider 可执行文件已经认证。
+Provider 定义 `config` 私有 Schema 并负责拒绝非法配置；AW 将校验结果绑定到该精确配置对象。
 
 ### `invoke`
 
 ```json
-{"api_version":"aw-provider/v1alpha1","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}}}
+{"api_version":"aw-provider/v1alpha2","method":"invoke","request_id":"invoke-1","operation":"check","config":{"blocked_tools":["Bash"]},"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","budget_ms":5000,"allowed_effects":["observe","block"],"event":{"name":"tool.before","agent":{"adapter":"qoder","binding_id":"qoder","instance_id":"inst-1"},"session_id":"sess-1","tool":{"name":"bash","native_name":"Bash","call_id":"call-1","input":{"command":"ls"},"result":null},"native":{}},"identity":{"configuration":{"config_revision":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","deployment_id":null,"provenance":"platform_confirmed"},"instance":{"target":"qoder","instance_id":"inst-1","startup_generation":"f046ddf1d886f3288ab54ede06cc962b9adc8486e37313b6e3a85fb62c6dbccb","managed_target":null,"provenance":"platform_confirmed"},"session":{"instance_id":"inst-1","native_session_id":"sess-1","binding_generation":"8c7285878b143f2ae6854f6fff028852bfb1279335f100b9447e34874c7b27f1","provenance":"application_reported"},"invocation":{"task_id":null,"call_id":"call-1","tool_name":"bash","input_sha256":"4cf29611a66934862f29acfcc817e30b905c1ab73d5e65831413eb6b454d49db","provenance":"application_reported"}},"input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d"}
 ```
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"invoke-1","status":"ok","input_digest":"sha256:d1d08ad48a88a42c28b16a17b8ef9e7b22ba2021b38b8cd32f739846fa38ac13","effects":[{"type":"block","reason_code":"tool_policy"}]}
+{"api_version":"aw-provider/v1alpha2","request_id":"invoke-1","status":"ok","input_digest":"sha256:8755b1d11db881b393b36d752d17c984dd238793b3686649ac98c5e78ccf6b3d","effects":[{"type":"block","reason_code":"tool_policy"}]}
 ```
 
-调用包含配置的操作、私有配置、配置版本、剩余预算、允许的效果、统一事件和不透明
-输入摘要。随附 JSON Schema 校验消息信封与各事件字段形状，`Protocol` 进一步校验
-各事件门禁允许的效果集合及请求-响应绑定。通过检查的成功响应返回相同摘要及候选
-效果列表。空列表不增加约束；`observe` 请求观测；`block` 可拒绝待提交输入、过早
-轮次停止或尚未执行的工具调用，也可在支持 `security.violation` 的 Adapter 边界
-暂扣最终工具结果；生命周期事件（`session.start`、`session.end`）仅允许
-`observe`。候选效果在本库中不写入审计记录，也不授予原生权限。
-`Outcome::requests_block()` 只报告候选效果中是否包含阻断请求。
-
-| 调用字段 | 含义 |
+| 字段 | 含义 |
 | --- | --- |
-| `operation`、`config` | 所选 Provider 操作及已校验的私有设置 |
-| `config_revision` | 调用方精确配置文档的 SHA-256，以 64 位小写十六进制表示 |
+| `operation`、`config` | 所选操作及已校验私有配置 |
+| `config_revision` | 调用方精确配置的 64 位小写十六进制 SHA-256 |
 | `budget_ms` | Host 提供并执行的正数剩余预算 |
-| `allowed_effects` | 为本次操作和事件准入的效果 |
-| `event.agent` | Adapter、配置的 `binding_id` 和可空的运行时 `instance_id` |
-| `event.session_id`、`event.tool.call_id` | 原生标识；`session.start`、`session.end`、`input.submit` 与 `turn.stop` 上 `session_id` 非空，工具事件缺失时为 null |
-| `event.tool` | 工具事件（`tool.before`、`tool.after`、`security.violation`）上的 `name`、`native_name`、`call_id`、`input`、`result`；工具执行前的 `result` 必须为 null |
-| `event.turn_id` | `input.submit` 与 `turn.stop` 必填的非空轮次标识；工具事件与会话生命周期事件不含该字段 |
-| `event.input.text` | 提交事件专用的完整用户文本；事件不带 `tool` |
-| `event.native` | Adapter 回调快照；提交快照带 Adapter 生成的 `aw_turn_id` |
-| `input_digest` | 为完整调用生成的不透明绑定 |
+| `allowed_effects` | 本次操作和事件已准入的效果集合 |
+| `event.cwd` | 可选，Host 绑定的绝对工作目录（`<= 4096` 字符，不含控制字符） |
+| `event.agent` | Adapter ID、`binding_id` 与可空 `instance_id` |
+| `event.session_id`、`event.tool.call_id` | 会话/轮次/提交/模型/压缩事件非空；工具事件缺失时为 `null` |
+| `event.tool` | `name`、`native_name`、`call_id`、`input`、`result`（`tool.before` 与 `permission.request` 要求 `result: null`） |
+| `event.turn_id` | `input.submit` 与 `turn.stop` 必填；模型/压缩可选；工具与会话生命周期省略 |
+| `event.input.text` | 完整用户提交文本（无 `tool`） |
+| `event.native` | 模型/压缩固定为 `{}`；其他事件保留原生快照（提交事件含 `aw_turn_id`） |
+| `input_digest` | `Protocol::bind_invocation` 生成的 `sha256:<hex>` 绑定，Provider 原样回传 |
 
-事件保留配置中的 Adapter 和绑定、可获得的原生会话及调用标识、任意工具名、JSON
-参数、工具结果和原始载荷。缺失的标识为 null。JSON 对象键可以包含 Unicode。
-负整数字面量必须落在 `i64` 范围内，非负整数字面量必须落在 `u64` 范围内；
-超出范围的整数字面量被拒绝。小数和指数形式按有限 IEEE-754 `f64` 值处理。
-协议不支持任意精度数字，也不保证原始数字拼写的无损往返；以字符串表示的大标识
-仍保持字符串。
+响应约束：
+- 最多返回 `64` 个候选效果（`[]` 不施加额外限制；生命周期事件仅接受 `observe`）。
+- 失败返回 `status: "error"` 和 `error_code`（不含成功字段；`reason_code` 与 `error_code` 为 1–128 位 `[A-Za-z0-9._-]`）。
+- 负整数须在 `i64` 内、非负整数须在 `u64` 内，小数与科学计数法按有限 IEEE-754 `f64` 解析。
 
-私有值和工具结果在上述数字范围内保留 JSON 类型和 Unicode 数据。字符串结果
-不会被悄悄解析成另一个对象，null 结果也不证明执行成功。协议不推断未知工具属于
-shell，不认证其参数来源。
+### 身份
 
-`Protocol::bind_invocation` 接收不含 `input_digest` 的本地调用，对紧凑 JSON
-序列化计算摘要，再加入 `sha256:` 前缀的绑定。`parse_request` 校验此绑定；Provider
-在响应中原样返回，无需重新实现序列化。该摘要域与 `aw-contracts` 更严格的
-canonical wire 编码不同。摘要一致不证明发送方已认证或效果已采用。
-`config_revision` 标识调用方提供的配置；本库仅检查其格式，不核实配置文件的存在或内容。
+每条 `invoke` 携带四层 `identity`，每层标注 `provenance`（`platform_confirmed`、`peer_verified`、`application_reported` 或 `unknown`）：
 
-错误响应使用 `status: "error"` 和 `error_code`，不得包含成功字段。非法响应或
-Provider 错误产生协议错误，协议检查器不会将其转成成功的 `block` 结果。
-最多返回 64 个效果。`reason_code` 和 `error_code` 由 1–128 个 ASCII 字母、数字、
-下划线、连字符或句点组成。库的错误显示不回显不可信代码或载荷，其诊断用途由调用方控制。
+| 层级 | 字段 |
+| --- | --- |
+| `configuration` | `config_revision`、预留 `deployment_id`（本地 Service 为 `null`） |
+| `instance` | `target`、根 `instance_id`、`startup_generation`、预留 `managed_target`（本地 Service 为 `null`） |
+| `session` | 根 `instance_id`、`native_session_id`、`binding_generation` |
+| `invocation` | 任务 Scope `task_id`、`call_id`、标准化 `tool_name`、`input_sha256` |
+
+跨会话起止与工具回调关联时使用 `identity.instance.instance_id` 与 `identity.session.binding_generation`（`event.agent.instance_id` 标识当前任务 Scope，预约代次记于 `binding.task_version`）。`Protocol::bind_obligation` 复用既有 `identity` 与 `binding` 构造 `execute_obligation`。
+
+### 模型发送与上下文压缩
+
+以下事件均需具体实例与会话身份（详见[模型发送检查](../deployment/native-sdk.md#在模型发送前检查每次尝试)、[通用应用接入](../deployment/native-sdk.md#通用应用接入)与[协议样例](../../../../../src/aw/crates/aw-provider/tests/fixtures/model-compaction.json)）：
+
+| 事件 | 元数据 | 效果与采纳边界 |
+| --- | --- | --- |
+| `model.before_request` | `model_request`：会话内唯一 `request_id`、从 1 计数的 `attempt`、`model`、`api`（`responses` \| `chat-completions` \| `anthropic-messages`）、`body_sha256`（压缩前） | `observe`、`block`（在发往传输层前拦截；首发、重试、切模型或正文变更均须重新决策） |
+| `compact.before` | `compaction.id`、`trigger`（`manual` \| `automatic` \| `unknown`）、可选 `context_revision` | `observe`、可选 `block`（须保证原生否决保留原历史）；选定压缩内容后每次逻辑尝试触发一次 |
+| `compact.after` | 同一 `compaction.id` 与 `trigger`、已提交 `context_revision` | 仅在原生提交新历史后 `observe`（取消、失败或无变化不触发） |
+
+- **上下文正文授权**：`compact.before` 默认仅传元数据（`event.native: {}`）。仅当部署者在单个结构化 Provider 顶层设置 `include_compaction_context: true`（私有 `config` 无权授权）时，Host 才透传 `event.compaction_context`（`{"scope":"selected"|"history","messages":[...]}`，1–4096 对象，`<= 256 KiB`）。示例见 [compress2file](../../../../../providers/compress2file/README_zh.md)。
+- **API 协议族映射**：`responses`（OpenAI Responses、Codex `wire_api="responses"`、Pi `openai-responses`）、`chat-completions`（Pi `openai-completions`）、`anthropic-messages`（Pi `anthropic-messages`）。
 
 ## 离线准入
 
-`admission::preflight(config, target, capabilities)` 根据受支持的模型和可信 Adapter
-能力检查已启用的配置需求，不执行发现或启动进程。Host 在启动任何 Provider 前运行
-预检。返回的步骤仍是候选项；预检不证明 Provider 支持这些需求。
-
-`admission::admit` 接收已通过静态检查的 `aw_config::Configuration`、目标 ID、
-调用方信任的 `AdapterCapabilities`，以及按配置 Provider ID 绑定的证据。每项
-Provider 证据包括已检查的描述和私有配置校验结果。Adapter 证据包含 Adapter、
-版本、入口及支持的事件与效果；调用方须从与实际运行时匹配的可信来源取得这些事实。
-
-准入逐项确认启用且选中的步骤具有受支持的操作、事件和效果，配置校验证据与该
-Provider 的精确私有配置一致。成功返回已检查的步骤；不返回 Core `PreparedPlan`，
-不安装绑定、不启动 Agent，也不报告 `Ready`。
-当前传输模型要求 `stdio` 和 `location: agent`。禁用事件和步骤不要求发现证据。
-准入保留单个事件内的步骤顺序，不调度不同事件，也不选择串行或并行执行。
+`admission::preflight(config, target, capabilities)` 离线检查静态要求；`admission::admit` 依据 Provider 的 `describe` / `validate_config` 证据和可信 `AdapterCapabilities` 逐项校验启用步骤。
 
 | 请求 | 准入结果 |
 | --- | --- |
-| `session.start`、`session.end`：`observe` | Provider 与 Adapter 均支持时通过；拒绝阻断、改写、启用态工具选择器和原始 native-hook 步骤 |
-| `input.submit`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝工具选择器和原始 native-hook 步骤 |
-| `turn.stop`：`observe`、`block` | Provider 与 Adapter 均支持时通过；拒绝改写、启用态工具选择器和原始 native-hook 步骤 |
-| `tool.before`：`observe`、`block`、`replace_input` | 所选操作和 Adapter 均支持全部请求效果时通过 |
-| `tool.after`：`observe` | 双方均支持时通过 |
-| `tool.after`：`replace_result` | 单个结构化步骤与可信文本替换能力 |
-| `security.violation`：`observe`、`block` | Provider 与 Adapter 均支持时用于 DeepSeek Harness 最终结果边界 |
-| `ask`、生命周期阻断、`tool.after` 阻断 | 拒绝 |
-| 启用 Adapter 不支持的事件 | 拒绝，`required: false` 也不例外 |
-| `events.tool.before.guard` 配置字段 | 运行时准入拒绝；工具执行前的检查配置在 `tool.before` 步骤中 |
-| 事件与步骤的 `match.tools` | 工具事件（`tool.before`、`tool.after`、`security.violation`）接受；Host 仅调用同时匹配两层选择器的工具 |
-| 高于 `native_hook` 的保证 | 拒绝 |
-| 缺少 Provider、操作、能力或匹配的配置校验证据 | 拒绝，并给出明确原因 |
+| `session.start`、`session.end`：`observe` | 双方均支持时通过（拒绝阻断、改写、工具选择器、原生步骤） |
+| `input.submit`、`turn.stop`：`observe`、`block` | 双方均支持时通过（拒绝工具选择器与原生步骤） |
+| `tool.before`：`observe`、`block`、`ask`、`replace_input` | 双方支持全部请求效果时通过 |
+| `tool.after`：`observe` / `replace_result` | `observe` 支持时通过；最多一个位于末位的结构化 `replace_result` |
+| `security.violation`：`observe`、`block` | 已验证最终结果边界（如 DeepSeek Harness）通过 |
+| Adapter 不支持的启用事件（含 `required: false`） | 拒绝 |
+| `events.tool.before.guard` 或高于 `native_hook` 的保证 | 拒绝 |
 
-生命周期事件（`session.start`、`session.end`）仅支持 `on_error: report`。决策与工具执行前门禁（`input.submit`、`turn.stop`、`tool.before`、`security.violation`）的 `on_error` 支持 `report`；Adapter 支持阻断时，也可以使用 `block`。
-工具执行后的失败支持 `report`；已准备的 Adapter 显式声明该事件失败动作时，
-还支持 `withhold_result`。目前普通 Qoder SDK 和 QwenPaw resident 入口声明该能力。其他动作拒绝。
-
-`required: false` 不允许静默丢弃已启用但不受支持的步骤。所有启用的结构化
-Provider 仍须在运行时选择工具之前提供发现证据和精确的配置校验证据。
-
-事件与步骤选择器取交集；任一层省略或使用 `["*"]` 时，该层覆盖全部工具。
-标准选择器 `bash`、`file_read`、`file_write` 匹配规范化的 `event.tool.name`；
-精确的 `native:<adapter>:<name>` 匹配 `event.agent.adapter` 和保留的
-`event.tool.native_name`。名称区分大小写，不提供 glob 或正则模式，见
-[配置参考](../configuration.md#事件效果与工具选择)。回调归一化、绑定检查和单次
-执行占用之后，未匹配步骤返回 Host 生成的跳过结果，不调用 Provider，也不产生
-效果。事件校验、共享期限、取消、顺序和完成审计仍生效。
-Provider 只接收选中的调用，负责私有的输入提取和后端策略。
-
-原生拒绝和待确认权限请求优先于中立或跳过结果；不受支持的参数改写仍被拒绝。
-Provider 结果不授予原生权限。`permission.request` 保留为词汇，AW 尚未实现
-对应的交互审批。
-
-`aw-host` 在本地执行时落实超时、事件预算和输出限制。离线准入本身无法落实耗时
-限制、进程回收、原生调度或失败处理。因此，准入通过只是建立可运行原生绑定的
-前置条件之一。
-
+- **错误动作**：生命周期事件（`session.start`、`session.end`、`compact.after`）仅允许 `report`；决策与前置门禁允许 `report` 或 `block`（需 Adapter 支持）；`tool.after` 允许 `report` 或 `withhold_result`（需 Adapter 声明）。
+- **`permission.request`**：携带逻辑工具与 `result: null`，准入 `observe`、`block`、`ask`。`ask` 可附 `reason_code`、`text` 与 `requested_permissions`（最多 16 类、每类最多 32 项、每项 `<= 512` 字符）。未准入 `ask` 时返回 `decision: "ask"` 会以 `provider_decision_approval_required` 阻断。
+- **工具选择器**：事件与步骤的 `match.tools` 取交集（`*`、`bash`、`file_read`、`file_write`、`native:<adapter>:<name>`），未命中返回 Host `skipped` 且不启动 Provider。见[事件、效果与工具选择](../configuration.md#事件效果与工具选择)。
 
 ## 独立 stdio 示例
 
-[policy.rs](../../../../../src/aw/crates/aw-provider/examples/policy.rs) 以独立程序实现三个方法。
-从仓库根目录运行：
+在仓库根目录运行 [policy.rs](../../../../../src/aw/crates/aw-provider/examples/policy.rs) 验证 `describe` 与 `validate_config`：
 
 ```bash
 cd src/aw
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"describe","request_id":"demo-describe"}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"describe","request_id":"demo-describe"}' | \
   cargo run --locked -q -p aw-provider --example policy
-printf '%s\n' '{"api_version":"aw-provider/v1alpha1","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
+printf '%s\n' '{"api_version":"aw-provider/v1alpha2","method":"validate_config","request_id":"demo-config","config":{"blocked_tools":["example_tool"]}}' | \
   cargo run --locked -q -p aw-provider --example policy
 ```
 
-每条命令启动一个独立 Provider 进程。`printf` 添加换行并关闭管道，示例读取 stdin
-直到 EOF，再解析唯一的 JSON 请求。换行属于 JSON 空白，不表示第二条消息。
-第一条命令输出 `check` 的 JSON 描述；第二条在 stdout 输出以下 JSON 确认，
-字段顺序不影响含义：
+确认第二条命令输出：
 
 ```json
-{"api_version":"aw-provider/v1alpha1","request_id":"demo-config","status":"ok"}
+{"api_version":"aw-provider/v1alpha2","request_id":"demo-config","status":"ok"}
 ```
-
-示例只接受一项私有设置 `blocked_tools`，其值为工具名数组。`invoke` 在工具执行前
-匹配 `event.tool.native_name`，命中且本次调用允许 `block` 时请求阻断；其他调用，
-包括工具执行后事件，返回空效果列表。这是示例策略，不是 sec-core 实现或内置安全
-规则集。运行示例不会启动 Agent，也不使 AW 库开始执行命令。
-
 
 ## PostTool 文本替换
 
-结构化 `tool.after` 操作在可信 Adapter 能力支持时可以请求 `replace_result`，并且
-必须是事件最后一个启用步骤；之前可保留观察、布尔 Hook 和原生 Hook。第二个替换
-步骤或替换之后还有启用步骤时，准入会拒绝。布尔 Hook 不能请求该效果。Provider 与 Adapter 证据仍
-分别检查。工具选择器保留这一准入顺序；未匹配的替换步骤返回跳过，保留原始结果。
-只有已准入的替换步骤获得可选投影，既有观察步骤保持原事件形态。Adapter 可提供 `event.tool.result_projection`，包含 `text`、`status`、
-`content_origin` 及可选 Shell `command`。原 `result` 和原生载荷保留，并参与请求绑定。
-
-可选的 `text_paths` 包含两个相对于 `tool.result` 的不同 JSON Pointer。两者须指向与投影一致的文本。
-Adapter 向两处同时写入同一个替换文本，保留其他字段。
-
-`replace_result` 效果要求字符串 `text`；`block` 可携带非空、有界的 `text` 原因，其他效果拒绝该字段。响应最多包含一个
-替换，且要求输入中存在投影。缺少投影时只允许不替换的结果。Adapter 替换选定文本
-槽并保留原生 envelope 和失败状态。这是候选效果，不证明模型已消费；AW Journal 不记录文本。
-Schema 增量沿用实验性的 v1alpha1 协议。CLI、服务及 Provider 须使用经共同验证的兼容版本；
-旧实现会拒绝不支持的投影或效果，不会静默忽略。
+- 必须位于 `tool.after` 的**最后**一个启用步骤（前置观察、布尔/原生 Hook 照常保留；第二个替换或替换后仍有步骤均在准入时拒绝）。
+- 仅替换步骤接收 `event.tool.result_projection`（含 `text`、`status`、`content_origin`、可选 `command` 与可选 `text_paths` 双 JSON Pointer）。
+- `replace_result` 必填字符串 `text` 且要求存在输入投影；`block` 可选有界 `text`。替换保留原生 envelope 与失败状态（Qoder SDK 前台 Bash 失败例外，Worker 仅在正文中保留退出码并移除结构化 `exitCode`）。
+- CLI、服务与 Provider 须同版配套部署：Host 在每条 `invoke` 中附加 `event.cwd`，旧版闭环 Schema Provider 会拒绝该字段。
 
 ### Tokenless 组合
 
-PreTool 可返回单个 `replace_input` 效果，以对象 `input` 提供候选参数并保留全部原参数键。该步骤须位于首个适用 before 位置，只声明该效果，所有 before 步骤使用 `on_error: block`。后续检查接收候选参数，最后一个成功回调沿用原身份和预算交付改写，保留原生授权。旧 `block` 重试建议继续受支持；PostTool 只替换获准文本槽。 SDK 托管 MCP handler 的输入替换在候选检查前拒绝；未改写的 MCP 调用及 PostTool 沿用既有路径。
-RTK 归属、结果分类和遥测设置见[Tokenless 参考](tokenless.md)。
-当前接入的恢复能力为 `none`，Schema/BeforeModel 与 Retrieve 接点尚未开放。
-Core 计划 API 的独立合同见[Core 执行](../../../../../src/aw/docs/design/zh/core-execution.md)。
+- `tool.before` 最多允许一个强制 `replace_input` 步骤，且该事件全部强制步骤须用 `on_error: block`。
+- **首位逻辑改写**（`[replace_input]` + 可选 `observe`）：后续检查读取改写后参数（支持 Qoder、Claude SDK、QwenPaw、Hermes、Pi、AgentScope）。
+- **末位执行交接**（位于其他检查之后或同时声明 `block`）：支持 Pi 受管/SDK worker 内置执行器（Hermes 准入期拒绝，因终端检查在工具内部执行）。
+- 需要工作区目录时读取顶层 `event.cwd`（工具参数中的 `cwd`/`workdir` 可能指向其他目录）。
+- 旧 `block` 重试建议继续支持；SDK 托管 MCP handler 拒绝输入改写；当前恢复能力为 `none`。见 [Tokenless 参考](tokenless.md)与 [Core 执行](../../../../../src/aw/docs/design/zh/core-execution.md)。

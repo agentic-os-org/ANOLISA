@@ -84,6 +84,37 @@ fn unified_install_init_and_uninstall_preserve_external_and_unowned_files() {
     );
 }
 
+#[test]
+fn config_init_identifies_rejected_check_programs_and_agent_entrypoints() {
+    let f = Fixture::new();
+    let missing = f.root.join("missing");
+    let relative = std::path::Path::new("bundle/payload/bin/provider");
+    let non_executable = f.root.join("check");
+    fs::write(&non_executable, b"").unwrap();
+    let absolute = "an existing absolute file";
+    let executable = "executable by the current user";
+    for mode in [None, Some("--short")] {
+        for (path, requirement) in [
+            (missing.as_path(), absolute),
+            (relative, absolute),
+            (non_executable.as_path(), executable),
+        ] {
+            let mut check = f.init();
+            check.args(["--provider", "command", "--check"]).arg(path);
+            check.args(["--effect", "block", "--reason-code", "R"]);
+            let mut agent = f.init();
+            agent.args(["--openclaw", "/bin/true", "--node"]).arg(path);
+
+            for (mut command, label) in [(check, "Check program"), (agent, "Agent entrypoint")] {
+                let output = support::invoke(command.args(mode));
+                assert_eq!(output.status.code(), Some(1));
+                let expected = format!("aw: {label} must be {requirement}: {}\n", path.display());
+                assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+            }
+        }
+    }
+}
+
 /// The documented `~/.local` core prefix combined with XDG state
 /// (`~/.local/state/aw`) is a supported layout: state is a writable
 /// sibling of the installed payloads, not one of them, so `config init`
@@ -241,6 +272,7 @@ fn packaged_templates_route_both_agents_without_losing_security_scans() {
                 before_effects.push("replace_input".into());
             }
             let capabilities = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.into(),
                 version: "fixture".into(),
                 entrypoint: "fixture".into(),
@@ -284,7 +316,7 @@ fn unified_configuration_edits_are_offline_and_guard_provider_references() {
     fs::write(
         f.root.join("provider.json"),
         serde_json::to_vec(&json!({
-            "protocol":"aw-provider/v1alpha1",
+            "protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":["/unexecuted/provider"]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}
         }))

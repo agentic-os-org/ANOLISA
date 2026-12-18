@@ -125,7 +125,9 @@ fusermount3 -u /mnt/skillfs
 
 ### Normal Mount
 
-Normal mount uses different source and mountpoint directories:
+Use separate directories for the source and the mountpoint.
+SkillFS rejects a source below the mountpoint because the mount would
+hide the source. This check also applies to symbolic links.
 
 ```bash
 skillfs mount /path/to/skills /mnt/skillfs --foreground
@@ -172,10 +174,28 @@ skillfs stop /mnt/skillfs
 
 `skillfs stop <MOUNTPOINT>` clears desired state, terminates the supervisor and
 worker, and unmounts. It is idempotent and safe to run when the mount is already
-stopped. Successful cleanup removes runtime state and any frozen mount
-configuration. For configuration-based mounts, if the mount is busy or unmount
-cannot be confirmed, `stop` returns an error and retains the `stopped` state and
-frozen configuration. Resolve the cause and run `stop` again to retry cleanup.
+stopped. Mount and stop require exclusive access to the managed instance.
+Mount rejects an occupied endpoint and accepts an active instance only when the
+requested mount options match. Stop leaves foreign mounts in place. If the
+mount is busy, release the files or working directories holding it and run
+`stop` again. The worker keeps its control socket and monitoring active until
+FUSE unmounts. If the worker exits during backing cleanup, `stop` can release
+the recorded bind mount and empty directory in the original mount namespace.
+If startup was interrupted before SkillFS recorded their identities, inspect
+the reported backing path, restore its previous mount and directory, and retry
+`stop`.
+Successful cleanup removes runtime state and any frozen mount
+configuration. Manage an endpoint with one user, mount namespace and runtime
+directory. Positional security TOML is frozen at startup. Reusing the instance
+accepts the same TOML values. Reissue commands using a security file or external
+decision command from the original working directory so relative paths retain
+their meaning. To apply changes, stop and start the instance.
+
+Stop older managed instances with their original binary before upgrading. The
+new client refuses to unmount an unnamed FUSE endpoint. If one remains after
+an upgrade, identify the old supervisor, worker and mount in their original
+mount namespace. Stop the supervisor first to prevent a remount, retire the
+verified worker and mount, then run `skillfs stop` to clear the stale state.
 
 Managed mode also detects stale or dead FUSE endpoints after unexpected worker
 termination, clears them, and remounts with bounded recovery retries. Default
@@ -207,8 +227,8 @@ The view is exposed at `/mnt/skillfs/skills`, and discovery advertises mounted
 paths. The existing directory-name identity is retained; this does not implement
 OpenClaw's frontmatter-name precedence rules.
 
-The file accepts only `mountpoint` and `sources`. Supply at least one source and
-absolute paths (no `~` or environment expansion). Sources must exist and be
+Supply `mountpoint` and at least one source or package. Use absolute paths
+(no `~` or environment expansion). Sources must exist and be
 readable; canonical duplicate roots are removed, preserving order. Sources and
 the mountpoint must not contain one another. Invalid skills or a combined skill
 count above the existing limit fail startup.
@@ -228,7 +248,7 @@ Mount configuration cannot be mixed with positional paths or security,
 activation, installation, or layout options. The supported optional flags are
 `--foreground`, `--managed`, `--allow-other`, `--read-only`, `--verbose`, and
 `--log-file`. Existing positional `mount SOURCE MOUNTPOINT --config security.toml`
-usage is unchanged for files without `sources` or `mountpoint`.
+usage is unchanged for files without `sources`, `packages` or `mountpoint`.
 
 To keep this mount running across launcher restarts, use the same TOML file
 with `--managed`:
@@ -255,9 +275,11 @@ skillfs stop /mnt/skillfs &&
 
 An active managed instance created from a mount configuration is not updated
 in place. A later request for the same mountpoint must match its source paths
-and order, input mode (mount configuration or positional paths), and effective
-read-only and `--allow-other` settings. A different configuration is rejected
-until the existing instance is stopped.
+and order, input mode (mount configuration or positional paths), and the
+worker's effective settings. Both modes compare read-only access, `--allow-other`,
+`--verbose`, and the `--log-file` path, including its `{pid}` template.
+Spelling out a default such as `--skill-layout auto` in positional mode reuses
+the instance. Stop the existing instance before changing its settings.
 
 For OpenClaw, point the intended skill loader at the mounted `skills` directory
 and verify actual loaded paths. Adding it as an extra directory alone does not
@@ -265,6 +287,73 @@ replace higher-priority original sources. Direct source access remains outside
 this mount's coverage. To roll back, stop a managed mount with
 `skillfs stop /mnt/skillfs`, or unmount a foreground mount with
 `fusermount3 -u /mnt/skillfs`, then return to the existing single-source command.
+
+### Mount Agent Plugins packages (Experimental)
+
+Use a build with `[[packages]]` support to give a client a complete
+Agent Plugins 1.0.0 directory. Released builds through v0.6.1 lack this
+mount option. Save the following as `mount.toml`, replacing the paths with
+your mountpoint and the directory containing `plugin.json`.
+
+```toml
+mountpoint = "/mnt/skillfs"
+
+[[packages]]
+root = "/srv/plugins/reports"
+id = "reports"
+```
+
+```bash
+skillfs validate --package /srv/plugins/reports
+skillfs mount --config mount.toml --managed
+ls /mnt/skillfs/plugins/reports
+skillfs stop /mnt/skillfs
+```
+
+The read-only directory contains the original manifest, valid Skills and
+their resources. SkillFS applies the usual read transforms to `SKILL.md`.
+Top-level dot entries and extension directories are hidden. The mount
+keeps the original bytes of a valid `mcp.json`, including any skipped
+server entries. Review diagnostics before enabling a server in your client.
+SkillFS starts no servers. Restart the mount to refresh discovery and JSON.
+Reopen a file to read edits within the same Skill directory. Open handles
+keep the transformed text they received at open. If you replace a Skill
+directory or change its link target, SkillFS hides that Skill in both the
+package and its flat projection. Remount to load the new directory.
+Offline `skillfs explain --config` releases Skill directory handles as it
+scans the package. The mount keeps one handle per accepted Skill. If startup reports
+`Too many open files`, raise the open file limit or mount fewer packages.
+
+A Skill directory link must resolve inside the package. SkillFS skips a
+link to the `skills` directory itself or any of its ancestors, including
+the package root. Other Skills remain available. Remove the skipped name
+from `project` or correct the link before mounting.
+
+Repeat `[[packages]]` for more plugins. Each `id` defaults to the manifest
+name and must be a unique path segment. Package roots must be separate
+from each other, sources and the mountpoint. Avoid hard links and bind aliases.
+To mix legacy Skills with packages, add `sources` before the first package.
+Only legacy sources supply views and an installation inbox. Package-only mounts
+are read-only. This mode does not support in-place mounts or Skill activation.
+
+For an agent that reads only the flat Skill tree, add this line under
+`[[packages]]` in the example above if the package contains `skills/summarize`.
+
+```toml
+project = ["summarize"]
+```
+
+Run `skillfs explain --config mount.toml --skill summarize` to check the
+package ID, version (when declared) and root. After mounting, read
+`/mnt/skillfs/skills/summarize/SKILL.md` for the same transformed document as
+in the package. Use the package view for links outside the Skill directory.
+Omit `project` to keep all Skills in the package view only.
+
+Use exact Skill directory names. Unknown or repeated names, conflicts with
+legacy Skills or other projections, and the reserved name `skill-discover`
+stop startup. Remove the conflicting selection and remount. Projections
+follow the existing view configuration, stay read-only and reserve their
+names until remount, including in the installation inbox.
 
 ## CLI Utilities
 
@@ -295,7 +384,8 @@ An explicitly requested log file still follows the existing create/append rules.
 No stop or rollback operation is needed after diagnosis.
 
 Processing order is fixed: parse configuration, validate and normalize **all**
-sources, load skills in source order, then read the first normalized source's
+sources, load skills in source order, apply package projections, then read
+the first normalized source's
 `skillfs-views.toml`. A blocker stops later phases. For example, an invalid later
 source leaves no skill-loading evidence from earlier sources. Filtering is
 applied after diagnosis and cannot hide an unrelated blocker. Earlier sources
@@ -317,13 +407,18 @@ argument parsing still emit the report, provided stdout can be written.
 | --- | --- |
 | `schema_version`, `target`, `status` | `1`, `"configuration"`, and `"complete"` or `"incomplete"` |
 | `config_path`, `mountpoint`, `sources` | Input config path, normalized mountpoint (or `null`), and confirmed canonical source order |
-| `phase`, `blocker` | Present on incomplete reports: `config`, `source_validation`, `source_loading` or `views_loading`, with a contextual error |
+| `phase`, `blocker` | Present on incomplete reports: `config`, `source_validation`, `source_loading`, `package_loading` or `views_loading`, with a contextual error |
 | `requested_skill`, `selection_status` | Requested exact name (or `null`); `all`, `discovered`, `not_discovered` or `unknown` |
 | `views` | First source's views `path`, `status`, and effective default view name (or `null`) |
 | `skills` | Confirmed winners, filtered only after all diagnostic work |
 | `skills[].selected`, `skills[].shadowed` | Copies with canonical `source`, `SKILL.md` `path`, `parse_status`, `parse_message` and `enabled` metadata |
 | `skills[].effective_default`, `default_reason` | Boolean membership or `"unknown"`, plus the reason below |
 | `skills[].configured_views`, `secondary_views` | All configured/secondary view names in configuration order, or `null` while unknown |
+
+For a projection, `selected.source` is the canonical package root. Both
+configuration and supported runtime reports include `selected.package_id`
+and the declared `selected.version` when present. Skills available only in
+the package view have no flat selection.
 
 Selected copies have `ok` or `degraded` parse status. Shadowed copies can also be
 `error` or `unloadable`; an unloadable copy has `enabled: null`. Parse messages
@@ -352,6 +447,57 @@ Membership is not exclusive: a skill may belong to the effective default and
 multiple secondary views simultaneously. Later views marked `default = true`
 remain secondary. With no default view, explicitly assigned secondary skills
 stay secondary and unassigned skills remain in the effective default.
+
+#### Check which source wins for a duplicate skill
+
+To verify source precedence on disk without creating a mountpoint or starting a
+FUSE session, create a temporary Linux directory with two sources that each
+provide `demo/SKILL.md`, write a mount configuration using absolute paths, and
+compare the JSON output before and after reversing `sources`:
+
+```bash
+tmp=$(mktemp -d)
+mkdir -p "$tmp/source-a/demo" "$tmp/source-b/demo"
+
+cat > "$tmp/source-a/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source A
+---
+Body from source A.
+EOF
+
+cat > "$tmp/source-b/demo/SKILL.md" <<'EOF'
+---
+name: demo
+description: Demo skill from source B
+---
+Body from source B.
+EOF
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-a", "$tmp/source-b"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+
+cat > "$tmp/mount.toml" <<EOF
+mountpoint = "$tmp/mnt"
+sources = ["$tmp/source-b", "$tmp/source-a"]
+EOF
+
+skillfs explain --config "$tmp/mount.toml" --skill demo --format json
+rm -rf "$tmp"
+```
+
+Both commands exit `0` with `status: "complete"` and
+`selection_status: "discovered"`. In the first report,
+`skills[0].selected.source` is the canonical path to `"$tmp/source-a"` and
+`skills[0].shadowed[0].source` is the canonical path to `"$tmp/source-b"` (with
+their corresponding `SKILL.md` paths in `path`). After reversing `sources`,
+`skills[0].selected.source` and `skills[0].shadowed[0].source` exchange places:
+`"$tmp/source-b"` wins and `"$tmp/source-a"` moves into `shadowed[0]`.
 
 #### Inspect the running mount
 
@@ -443,6 +589,127 @@ are parsed normally, and malformed bullets produce a warning and a
 In JSON output, error and warning entries include a `path` field so consumers
 can locate the exact offending skill file.
 
+#### Validate an Agent Plugins package (Experimental)
+
+`--package` requires a `skillfs` build newer than `v0.5.9` (`skillfs/v0.5.9`
+and earlier support only the `skillfs validate <SOURCE>` mode), and you can
+check your build with `skillfs validate --help`.
+
+Use the package root that contains `plugin.json`.
+
+```bash
+skillfs validate --package /path/to/package
+skillfs validate --package /path/to/package --format json
+```
+
+The command validates Agent Plugins 1.0 manifests, discovers valid skills and
+MCP server configurations, and reports diagnostics. It runs offline and leaves
+the package files untouched. MCP validation checks configuration without
+starting servers or connecting to endpoints.
+
+For stdio servers, each `env` key must be nonempty and must exclude `=` and NUL.
+SkillFS reserves `PLUGIN_ROOT` and `PLUGIN_DATA`. If a key violates these rules,
+SkillFS skips that server and reports the key in `diagnostics`.
+
+The validator caps each `plugin.json`, `mcp.json`, and `SKILL.md` file at 1 MiB.
+It checks `${PLUGIN_DATA}` paths against a virtual data root, and the MCP
+consumer must enforce containment in the actual data directory at runtime.
+For skill frontmatter, this experimental validator uses `serde_yaml` and
+treats explicit YAML scalar tags such as `!!int 42` as literal strings.
+
+Exit code 0 means the package root and manifest were accepted. The report may
+still contain warnings, disabled components, or skipped skills and servers.
+Exit code 1 means the package was rejected. With `--format json`, both cases
+produce a report with `accepted` and `diagnostics`.
+
+### Run plugin tools from a shell (experimental)
+
+A shell agent can run tools from a trusted local stdio server as commands.
+This Linux workflow requires FUSE 3, Bash, a build with `skillfs tools` and
+a separately installed [mcpfs-fusefs](https://github.com/openai/mcpfs/tree/48b359f59fb58b7d679594d42dadaa205fd2e62c)
+on `PATH`. Use only packages and servers you trust. Selecting a server runs
+its code with your account and inherited environment, independently of Skill
+activation. Review its `mcp.json` entry and dependencies first.
+
+Use an existing empty mountpoint for each server and a persistent data
+directory per installed package. Keep both outside the package and separate
+from each other. SkillFS creates the data directory if needed, sets
+`PLUGIN_DATA` to that directory and uses the resolved package path for
+`PLUGIN_ROOT` and the default working directory. A failed server leaves
+other tool mounts running.
+
+#### Find a local plugin with Agentlas-OS
+
+Use the [Agentlas-OS](https://github.com/agentlas-ai/Agentlas-OS/tree/914bc10a24909cef8ccf5097e4860855c218dddd)
+package to read a Skill and search for installed plugins. This example
+uses a [SkillFS development build](https://github.com/agentic-os-org/ANOLISA/tree/ef1983d49fa28f1fb185efd5ed8c7283819383b7/src/skillfs).
+You need Python 3.9 or later, curl, tar, sha256sum and two Bash terminals.
+Both mounts must permit execution.
+
+In the first terminal, download the archive (about 145 MiB). Check its
+SHA-256 digest before you extract it.
+
+```bash
+work=$(mktemp -d "$HOME/agentlas.XXXXXXXX") && cd "$work"
+rev=914bc10a24909cef8ccf5097e4860855c218dddd
+digest=3a0fed0d8b743d19b34de49a1852b4acbe5af65255c8846f342cddcf177b3547
+mkdir source view mcp
+curl -fsSL "https://codeload.github.com/agentlas-ai/Agentlas-OS/tar.gz/$rev" -o plugin.tar.gz &&
+  printf '%s  plugin.tar.gz\n' "$digest" | sha256sum -c - &&
+  tar -xzf plugin.tar.gz --strip-components=1 -C source
+skillfs validate --package source
+```
+
+Check that the report lists `agentlas` and `hephaestus-network`. Mount
+the package with the `agentlas` Skill in the flat view.
+
+```bash
+cat > mount.toml <<TOML
+mountpoint = "$PWD/view"
+[[packages]]
+root = "$PWD/source"
+project = ["agentlas"]
+TOML
+skillfs mount --config mount.toml --managed
+head view/skills/agentlas/SKILL.md
+cat view/plugins/hephaestus/mcp.json
+```
+
+The Skill starts with `name: agentlas` in its header. Check that
+`hephaestus-network` runs `./bin/hephaestus mcp serve`. Start the
+server in the foreground. Keep this terminal open.
+
+```bash
+printf 'cd %q\n' "$PWD"
+skillfs tools "$PWD/view/plugins/hephaestus" hephaestus-network "$PWD/mcp" \
+  --data-dir "$PWD/data"
+```
+
+In the second terminal, run the `cd` command that the first terminal
+printed. When `mcp/tools` appears, list the tools and search for
+`hephaestus` locally.
+
+```bash
+ls mcp/tools
+mcp/tools/agentlas_resolve_plugins --help
+printf '%s\n' '{"need":"hephaestus","use_hub":false}' | mcp/tools/agentlas_resolve_plugins
+```
+
+With only this plugin installed, the JSON result shows `local.count` of
+`1` and `hub.status` of `skipped`. Unmount the tools before you stop
+the package mount.
+
+```bash
+fusermount3 -u -- "$PWD/mcp"
+skillfs stop "$PWD/view"
+```
+
+Help reads the tool description without calling it. The tool writes the
+result to stdout and returns a nonzero status on error. The backend may
+also expose its own `resources/` and `skills/` beside `tools/`. Those files
+remain outside SkillFS discovery and activation. Unmounting ends the
+foreground session. Restart it to refresh the catalog.
+
 ### list and classify
 
 ```bash
@@ -457,9 +724,17 @@ skillfs classify /path/to/skills --dry-run
 to a secondary view.
 
 To choose which skills to keep in the default view, use the `skillfs-mount`
-skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. It counts
-references such as `skills/triage/SKILL.md`, not ordinary project files such
-as `docs/soft-skills/communication/README.md`.
+skill's `skill_usage_from_session_logs.py` report on OpenClaw logs. The script
+in this source tree counts both shell references such as
+`cat skills/triage/SKILL.md` and native `read` requests for
+`skills/<name>/SKILL.md`. It uses `path`, or `file_path` if `path` is absent.
+Reading `docs/soft-skills/communication/SKILL.md` adds no calls. Counts
+estimate usage from requests, even if a read later fails. The script shipped
+with v0.6.1 only checks shell commands.
+
+For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
+decreasing call count, then by ascending name before applying `--top N`
+(default: 50). The optional `--all-tools` list uses the same rule separately.
 
 ## Views and Discovery
 
@@ -481,7 +756,20 @@ skills = ["apple-notes", "blogwatcher"]
 
 The default view appears directly in the mounted skill view. Secondary views
 are listed by the virtual `skill-discover` skill, whose `SKILL.md` includes the
-skill names and source paths.
+skill names and source paths. When security activation is enabled,
+`skill-discover/SKILL.md` lists skills with a readable activation and takes
+each description from the approved version. Secondary-view `source_path`
+values point to the readable SkillFS view by default.
+
+In the Hermes layout, use the Skill directory name in each view. For
+`apple/notes/SKILL.md`, use `notes`. The category stays visible when
+a secondary view hides the Skill from directory listings. The virtual
+`skill-discover` keeps the category in the path under `--skill-discover-root`.
+Hermes reserves the top-level name `skill-discover` for the generated
+`SKILL.md`. If a physical category has this name, its contents are hidden
+from discovery and direct reads through the mount. Rename the category
+in the source and remount to expose its Skills.
+The reserved `.skill-meta` directory stays hidden.
 
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
@@ -492,13 +780,16 @@ to persist assignments and remount to apply changed view configuration.
 | Operation | Behavior |
 | --- | --- |
 | `readdir` | Controlled by views and runtime activation state |
-| Read `SKILL.md` | Compiled content by default; the selected target's raw content when the directive stage is disabled with no other transform |
+| Read `SKILL.md` | Serves compiled content by default and raw content when no transform is enabled. The daemon reads regular manifests below the selected source or snapshot, including when refreshing discovery after writes or renames. |
 | Read ordinary files | Passes through to the physical source tree |
 | Write `SKILL.md` | Writes through and reparses the store |
 | Write ordinary files | Writes through without changing skill metadata |
 | Rename skill directory | Uses the directory name as the authoritative key |
-| Symlink or hardlink | Restricted to safe same-skill relative targets |
+| Read or create a symlink | The target must be relative. Leading `..` steps may ascend within the skill. A `..` after a named component is rejected because that component can itself be a symlink. This applies to pre-existing links too. |
+| Create a hardlink | Restricted to ordinary files within the same skill |
 | `user.*` xattr | Conservative passthrough on ordinary paths |
+
+Installer staging and pending-install roots must be directories. When reading mounted files or listing a staging directory, the daemon follows no directory links beneath the configured source. Discovery also requires `_category.yaml` to be a regular file and uses the directory name if the metadata is unavailable.
 
 In-place authoring supports newly created skill directories. A fresh directory
 does not expose a phantom `SKILL.md` before the manifest exists; once
@@ -555,6 +846,8 @@ including neighboring shell commands, inline code in lists or prose, and command
 followed by parenthetical notes. Each inline code span is inspected separately.
 Interpreter-specific `python -m pip` calls remain unchanged. Unfinished arguments,
 line continuations, and command substitutions also keep the original pip invocation.
+For example, SkillFS preserves both `echo $(pip install requests)` and
+`pip install $(cat reqs)`.
 
 Pip is also preserved when `PIP_USER` is present in the mount-startup environment
 snapshot or referenced before the invocation on the same line, including
@@ -569,6 +862,11 @@ Known pip-only options `--root`, `--report`, `--platform`, `--implementation`,
 and `--option=value` spellings. For example, `pip install --root=/tmp/rootz requests`
 stays unchanged. These options are checked within each invocation's arguments;
 ordinary installs in neighboring commands can still use uv.
+
+Python can create several environments in one invocation. SkillFS keeps
+`python3 -m venv build test` unchanged because `uv venv` accepts one target
+directory. Each invocation is checked separately. For example,
+`python -m venv --prompt 'CI job' .venv` has one directory and can still use uv.
 
 When heuristic normalization selects Yarn, only a bare `npm install` is rewritten
 to `yarn install`. Install commands with package names, flags, or redirections
@@ -748,7 +1046,9 @@ overlay, hot reload, per-rule identifier, or export command.
   matches the input, otherwise matching protection still preserves the span.
 - A many-to-one forward mapping must resolve reverse ambiguity explicitly: mark
   one pair `bidirectional` (canonical reverse) and the alternates
-  `ubuntu_to_alinux_only`. Colliding `bidirectional` reverses are rejected.
+  `ubuntu_to_alinux_only`. SkillFS checks active mappings in
+  both directions at startup, regardless of `target_os`. Each source can
+  have at most one active mapping per direction.
 
 When enabled, a missing/unreadable external `rules_path`, a blank `rules_path`,
 malformed YAML, a missing or invalid `direction`/`auto_apply` value, an invalid
@@ -855,6 +1155,12 @@ priority:
 1. CLI `--control-socket <PATH>`
 2. `[control_socket].path` in the config file
 3. the default per-user endpoint `/run/user/<uid>/skillfs/control.sock`
+
+Use a dedicated directory for the control socket. Before binding, SkillFS
+creates missing directories with mode `0700`. If the parent already exists,
+SkillFS checks its owner and sets its mode to `0700`. This change persists
+after unmount. Startup fails if another user owns the parent or SkillFS
+cannot secure it. The socket has mode `0600`.
 
 An executable peer with no explicit path uses the default endpoint; HMAC mode
 requires an explicit path. An explicit path with no peer mode is a
@@ -979,10 +1285,19 @@ integrations.
 
 `--security --decision-command <COMMAND>` is the legacy compatibility path.
 SkillFS invokes the external command for scan and resolve decisions.
+Pass `--security` when you use `--decision-command` or set `command` in
+the `[decision]` section of the security configuration. Otherwise, the
+mount fails at startup.
 
 Decision-command mode is mutually exclusive with activation file mode,
 `--notify-socket`, `--activation-events-log`, `--ledger-backing-root`, and
 `--control-socket`.
+
+SkillFS rejects `--decision-command` at startup for an in-place mount of
+categorized sources (`SOURCE` and `MOUNTPOINT` refer to the same directory).
+After the over-mount, refresh subprocesses see the flat FUSE view,
+which hides `<source>/<category>/<skill>`. Use a separate mountpoint or use
+`--activation-mode file --ledger-backing-root` for an in-place mount.
 
 ## Install Protocols
 
@@ -1009,7 +1324,15 @@ notify source such as `--notify-socket` or `--activation-events-log`.
 
 `--audit-log <PATH>` writes filesystem audit events as JSONL.
 `--activation-events-log <PATH>` writes activation protocol events as JSONL for
-daemon-driven activation flows.
+daemon-driven activation flows. Give these options the path to the actual log
+file. If the final name is a symbolic link, the writer refuses to open it and
+mount startup fails. The global `--log-file` option applies the same filename
+rule to process logs. If opening that file fails, the CLI reports the error
+and continues logging to stderr.
+
+These three writers keep their files open. After rename-based rotation, restart
+the logging process or remount so it opens the replacement file. For process
+logs, you can also omit `--log-file` and collect stderr.
 
 When the OS adapter is enabled, a successful read-only Open of a virtual flat
 or Hermes `SKILL.md` includes content-free adapter context in `detail`:
@@ -1028,7 +1351,11 @@ SkillFS writes best-effort SLS records to:
 
 The file is owned and pre-created by the deployment/SLS component. SkillFS only
 appends when the file exists; it never creates the file or parent directory, and
-write failures do not change CLI or FUSE behavior.
+write failures do not change CLI or FUSE behavior. Use a direct filename for
+the ops log, including when setting `SKILLFS_SLS_OPS_PATH`. A symlink at that
+name receives no records. For rotation, rename the old file and create a new
+regular file at the configured path. The next ops or runtime metric record
+opens that path again.
 
 The following CLI commands append ops records: `mount`, `list`, `validate`, and
 `classify`. While a mount is alive, runtime metric records use
@@ -1060,7 +1387,7 @@ shares the same file for compatibility.
 | `--trusted-peer-gid <GID>` | Additionally constrain the control socket peer's GID (from `SO_PEERCRED`) |
 | `--trusted-writer-exe <PATH>` | Pin a trusted mount-path writer |
 | `--ledger-backing-root <PATH>` | Provide a daemon-visible source view |
-| `--decision-command <CMD>` | Use legacy external decision mode |
+| `--decision-command <CMD>` | Use legacy external decision mode. Requires `--security`. |
 | `--pid-file <PATH>` | Write a process pid file |
 | `--allow-other` | Allow other users to access the FUSE mount |
 | `--read-only` | Reject mutations through the FUSE mount with `EROFS`; the separate physical source remains writable by its owner |

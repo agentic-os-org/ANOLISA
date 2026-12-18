@@ -130,7 +130,7 @@ class MatrixTests(GateFixture):
     def test_independent_workspaces_preserve_the_complete_matrix(self) -> None:
         names = {target.split("/", 1)[0] for target in self.runnable}
         names.update(target.split("/", 1)[0] for target in self.matrix["opt_in_targets"])
-        providers = {"aw-provider-sec-core", "aw-provider-tokenless"}
+        providers = {"aw-provider-ask", "aw-provider-sec-core", "aw-provider-tokenless"}
 
         def workspace(packages: set[str], root: Path) -> dict:
             return {
@@ -165,8 +165,10 @@ class MatrixTests(GateFixture):
 
             with self.subTest(mode=mode), patch("check_inventory.collect", side_effect=collected) as build:
                 if mode == "valid":
-                    check_inventory(self.root, metadata, object())
-                    self.assertEqual(build.call_count, 3)
+                    targets = check_inventory(self.root, metadata, object())
+                    self.assertEqual(targets, {key for key in self.runnable
+                                               if key.split("/")[0] not in providers})
+                    self.assertEqual(build.call_count, 1 + len(providers))
                 else:
                     with self.assertRaises(ValueError):
                         check_inventory(self.root, metadata, object())
@@ -290,7 +292,7 @@ class MatrixTests(GateFixture):
         self.assertEqual(rows_by_agent["qoder"]["tool.after"], "o rr")
         self.assertEqual(rows_by_agent["qoder"]["permission.request"], "×")
         self.assertEqual(rows_by_agent["deepseek-harness"]["security.violation"], "o b")
-        self.assertEqual(rows_by_agent["openclaw"]["input.submit"], "×")
+        self.assertEqual(rows_by_agent["openclaw"]["input.submit"], "o b")
 
         stdout = io.StringIO()
         with patch("sys.argv", ["check_matrix.py", "--coverage"]), patch("sys.stdout", stdout):

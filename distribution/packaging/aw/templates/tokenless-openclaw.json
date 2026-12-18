@@ -1,5 +1,13 @@
 {
   "format": 1,
+  "capabilities": {
+    "tokenless": {
+      "provider": "tokenless",
+      "select": {
+        "tool_output_compression": "best_effort"
+      }
+    }
+  },
   "packages": [],
   "constraints": [
     {
@@ -9,7 +17,7 @@
   ],
   "providers": {
     "tokenless": {
-      "protocol": "aw-provider/v1alpha1",
+      "protocol": "aw-provider/v1alpha2",
       "transport": {
         "type": "stdio",
         "location": "agent",

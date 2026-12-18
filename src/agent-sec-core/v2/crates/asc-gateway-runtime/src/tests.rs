@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use asc_credential_store::{CredentialId, CredentialStore, PairInput, ScopeId, Se
 use asc_pap::PapRepository;
 use asc_policy_repository::{BindingStateRepository, BindingStateWrite, WriteResult};
 use asc_policy_repository_sqlite::SqlitePolicyRepository;
-use asc_policy_target_contracts::TargetDeploymentClient;
+use asc_policy_target_contracts::{TargetDeploymentClient, TargetDeploymentClientFactory};
 use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::{BindingStatus, PreparedBinding};
 use asc_policy_types::identifiers::{ResourceId, Revision};
@@ -36,6 +36,18 @@ const OTHER_REAL: &str = "ghp_9999999999abcdefghijABCDEFGHIJ012345";
 const FAKE: &str = "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX";
 const UID: u32 = 4001;
 const CA: &str = "-----BEGIN CERTIFICATE-----\ngateway\n-----END CERTIFICATE-----\n";
+
+#[derive(Default)]
+struct TestClock(AtomicU64);
+impl asc_pcp::Clock for TestClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+fn factory(client: Arc<dyn TargetDeploymentClient>) -> Arc<dyn TargetDeploymentClientFactory> {
+    Arc::new(move || Ok(client.clone()))
+}
 
 struct TestProcess {
     parent: u32,
@@ -93,6 +105,8 @@ struct HostLog {
     on_scope_read: Option<(String, ScopeHook)>,
     // Root of the latest process-tree read, i.e. the Binding whose members are being checked.
     last_tree_root: u32,
+    // Suppress one descendant only in tree snapshots. The live parent remains visible.
+    omitted_tree_pid: Option<u32>,
 }
 #[derive(Clone, Default)]
 struct FakeHost(Arc<Mutex<HostLog>>);
@@ -177,8 +191,13 @@ impl Host for FakeHost {
             if matches!(log.failed_operation, Some("unroute" | "all")) {
                 return Err(GatewayError::unavailable("unroute failed"));
             }
-        }
-        if rules != crate::nft::render_delete() && log.failed_operation == Some("publish routes") {
+        } else if matches!(
+            log.failed_operation,
+            Some("next route install" | "publish routes")
+        ) {
+            if log.failed_operation == Some("next route install") {
+                log.failed_operation = None;
+            }
             return Err(GatewayError::unavailable("route installation failed"));
         }
         log.installed_rules = (rules != crate::nft::render_delete()).then(|| rules.into());
@@ -235,7 +254,7 @@ impl Host for FakeHost {
             pids.extend(
                 log.processes
                     .iter()
-                    .filter(|(_, p)| p.parent == parent)
+                    .filter(|(pid, p)| p.parent == parent && log.omitted_tree_pid != Some(**pid))
                     .map(|(pid, _)| *pid),
             );
             if pids.len() > crate::MAX_PROCESS_TREE {
@@ -255,6 +274,20 @@ impl Host for FakeHost {
             })
             .collect()
     }
+    fn has_ancestor(
+        &self,
+        member: &ProcessIdentity,
+        root: &ProcessIdentity,
+    ) -> Result<bool, GatewayError> {
+        self.verify_process(member)?;
+        self.verify_process(root)?;
+        let log = self.log();
+        let mut parent = log.processes[&member.pid].parent;
+        while parent != 0 && parent != root.pid {
+            parent = log.processes[&parent].parent;
+        }
+        Ok(parent == root.pid)
+    }
     fn scope_processes(&self, path: &str) -> Result<Vec<ProcessIdentity>, GatewayError> {
         let expected = format!("/{path}");
         let mut log = self.log();
@@ -269,7 +302,12 @@ impl Host for FakeHost {
         Ok(log
             .processes
             .iter()
-            .filter(|(_, p)| p.cgroup == expected)
+            .filter(|(_, p)| {
+                p.cgroup == expected
+                    || p.cgroup
+                        .strip_prefix(&expected)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
             .map(|(pid, p)| p.pin(*pid))
             .collect())
     }
@@ -438,7 +476,7 @@ impl Fixture {
         PolicySource::Cedar(asc_policy_types::cedar::CedarPolicySource {
             schema: asc_policy_types::cedar::CedarSchemaReference {
                 schema_id: ResourceId::new("seccore.system").unwrap(),
-                revision: Revision::new(2).unwrap(),
+                revision: Revision::new(3).unwrap(),
             },
             text: include_str!("../../asc-gateway-plan/policies/github.cedar")
                 .replace(
@@ -835,6 +873,8 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
     fs::write(&file, serde_json::to_vec(&projection).unwrap()).unwrap();
     let state =
         crate::state::State::load(&fixture.config.state_dir, &fixture.config.ports).unwrap();
+    assert!(projection.get("releasedCgroups").is_none());
+    assert!(state.released_cgroups.is_empty());
     let id = ScopeId::new(scope.scope_id.as_str()).unwrap();
     assert_eq!(
         serde_json::to_value(&state.scopes[&id].bindings[&binding.binding_id]).unwrap(),
@@ -862,6 +902,38 @@ fn version_two_root_only_attachments_load_and_all_shared_paths_are_validated() {
             );
         } else {
             assert!(loaded.is_err(), "path={path}");
+        }
+    }
+}
+
+#[test]
+fn released_projection_rejects_root_uid_and_unsafe_paths() {
+    use crate::state::{STATE_FILE_NAME, State};
+
+    let fixture = Fixture::new();
+    let directory = &fixture.config.state_dir;
+    State::default().save(directory).unwrap();
+    let valid_path = "agent-sec.slice/agent-sec-instance-1-77-1.scope";
+    for (path, uid) in [
+        (valid_path, UID),
+        (valid_path, 0),
+        ("a/../b", UID),
+        ("/absolute", UID),
+    ] {
+        let mut projection = serde_json::to_value(State::default()).unwrap();
+        projection["releasedCgroups"] = serde_json::json!({
+            (path): { "uid": uid, "scopeId": "first", "process": process(77) }
+        });
+        fs::write(
+            directory.join(STATE_FILE_NAME),
+            serde_json::to_vec(&projection).unwrap(),
+        )
+        .unwrap();
+        let state = State::load(directory, &fixture.config.ports);
+        if path == valid_path && uid == UID {
+            assert_eq!(state.unwrap().released_cgroups[path].process, process(77));
+        } else {
+            assert_eq!(state.unwrap_err().kind(), GatewayErrorKind::Internal);
         }
     }
 }
@@ -1700,8 +1772,14 @@ fn overlapping_attachment_faults_preserve_sources_across_restart_and_retry() {
 
 #[test]
 fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_members() {
-    for fault in ["cross-scope", "orphan", "noncanonical", "unpinned"] {
-        let fixture = Fixture::new();
+    for fault in [
+        "cross-scope",
+        "orphan",
+        "deleting",
+        "deleting-during-validation",
+        "unpinned",
+    ] {
+        let fixture = Arc::new(Fixture::new());
         fixture.key(REAL);
         let service = fixture.service();
         let scope = fixture.scope("overlap-rejection", 1);
@@ -1736,7 +1814,17 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
                 fixture.host.log().processes.get_mut(&79).unwrap().cgroup =
                     format!("/{}/agent-sec-instance-orphan.scope", fixture.config.slice);
             }
-            "noncanonical" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting" => fixture.transition(&child, BindingStatus::Deleting),
+            "deleting-during-validation" => {
+                let owner = fixture.clone();
+                fixture.host.log().on_scope_read = Some((
+                    source.clone(),
+                    Box::new(move |_| {
+                        owner.transition(&child, BindingStatus::Deleting);
+                        Ok(())
+                    }),
+                ));
+            }
             "unpinned" => fixture.host.log().processes.get_mut(&78).unwrap().start += 1,
             _ => unreachable!(),
         }
@@ -1744,7 +1832,16 @@ fn overlapping_deployment_rejects_noncanonical_owned_cross_scope_and_orphan_memb
         let prepared = Fixture::prepared(&client, &binding);
         let before = fixture.host.log().moves.clone();
         let responsibilities = service.status(0).scopes;
-        assert!(client.create(&prepared).error.is_some(), "{fault}");
+        let error = client.create(&prepared).error.unwrap();
+        assert_eq!(
+            error.kind,
+            if matches!(fault, "deleting" | "deleting-during-validation") {
+                FailureKind::Retryable
+            } else {
+                FailureKind::Rejected
+            },
+            "{fault}"
+        );
         assert_eq!(fixture.host.log().moves, before, "{fault}");
         assert_eq!(fixture.host.log().processes[&78].cgroup, source, "{fault}");
         assert_eq!(service.status(0).scopes, responsibilities, "{fault}");

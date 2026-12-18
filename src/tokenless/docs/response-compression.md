@@ -2,7 +2,7 @@
 
 ## 一、功能概述
 
-PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token 且 Token 节省率达到 15% 时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 裁剪只删减未修改的上下文行，元信息与改动行原样保留；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。这三个领域都把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
+PostTool 压缩由 Runtime 内部的 `PostToolPipeline` 编排，并按内容类型与内容来源静态派发给七个领域之一：JSON、Build Log、Tabular、Search Results 路径共享、HTML 页面转写与 Browser Snapshot 重编码默认启用；Diff 上下文裁剪也默认启用，可通过 `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭。JSON 压缩器只解析一次输入，先生成保留全部字段、空值和数组元素的 Compact JSON/TOON 候选。HTML 转写开启、来源不是 `file_read` 且 Stash 与恢复路径可用时，再生成把字符串值中的 HTML 就地转写为 Markdown 的嵌入内容候选（见下文“JSON 值中的嵌入内容”），整体更小时取代前者。两者中较优的无损候选同时减少字符与估算 Token 且 Token 节省率达到 15% 时直接采用。否则再生成包含 Record Reduction 或既有截断规则的 Bounded 候选，并选择更小的合法表示。Build Log 压缩器处理成功及带 `exit_code` 的失败 `command_output` 或 `file_read`（失败路径启用 `BuildLogMode::DiagnosticFailure`），沿用 SGR 颜色清理，对已识别 pnpm 日志进行无需恢复的布局压紧，并对构建、测试和包安装日志中的常规进度进行可恢复缩减。Tabular 压缩器生成保留单元格或可恢复选取整行的 CSV/TSV 视图；Search Results 压缩器在连续行之间共享重复路径，不丢弃任何命中；Diff 压缩器（`DiffCompressor` / `vcs::diff`）处理完整 Git Diff（含 `git show`、`git log -p`、内联 `git format-patch` 与 `GIT binary patch`）与裸 unified `diff -u`/`diff -ru`，先按 diff 语法边界无损剥离展示用 ANSI SGR 序列（`terminal_cleanup`，保留代码行内的字面转义字节与合法二进制补丁），在 Stash 与恢复路径可用时再按代价删减非折叠文件的未修改上下文行，并对符合条件的 Tier-1 锁文件/生成代码/压缩资产、`GIT binary patch` base85 流、顶部生成注释头声明文件及超大整文件删除按单文件独立 Stash 折叠（`diff_reduction`），原样保留提交头、元信息、合并段（`diff --cc`/`--combined`，含 `--combined-all-paths`）、子模块与全部非折叠改动行；错误路径若可恢复压缩被 `FactInvariantGuard` 拒绝，则回滚全部 Stage 2 Stash 写入并回退至 Stage 1 无损候选；HTML 转写选取 `<main>`、`role=main` 或唯一的最外层 `<article>` 作为主内容根（都不存在时为 `<body>`），只渲染该根并移除其中可枚举的非内容元素，根外节点计数后省略；Browser Snapshot 重编码把 Playwright MCP 的无障碍快照无损重写为 TSV 记录表，去除交互角色的冗余 cursor 标注并按净收益共享 URL 前缀，解析失败时整体透传；chrome-devtools-mcp 快照仅识别、原文直通（上游裸引号无显式记录边界，无损不可分解）。HTML 与 Browser Snapshot 以及 Diff 的上下文裁剪阶段会把原文写入 Stash，只有恢复路径可用时才会执行，结果可通过 Retrieve 找回。Tool Error 按 `exit_code` 分级处理：未携带 `exit_code` 或属于硬执行失败/短错误（Level E1）时保留原始输出；携带正常退出码且长度达到门槛的失败进入 Level E2 安全压缩并由 `FactInvariantGuard` 守卫事实（环境错误归因已下线，`additional_context` 恒为 `None`）；`file_content` 来源与其他内容类型透传。此外还有一个默认关闭的 Mixed Content 领域：整内容
 候选全部未命中时，按显式定界的 typed region 逐段压缩混合输出（见「三、递归处理顺序」
 之后的「Mixed Content 领域」一节）。
 
@@ -58,7 +58,7 @@ compress_value(value, depth)
 
 ### Build Log 领域
 
-`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、pnpm、Go、Make/C，
+`BuildLogCompressor` 识别 Cargo/rustc、pytest、unittest/Django、npm/Jest、Vitest、pnpm、Go、Make/C，
 以及具有明确 Shell 边界、带编号进度词和稳定重复模板的通用日志。检测只采样首尾各 100 行、
 每端最多 32 KiB，不依赖请求中的 command；证据不足时透传。pnpm 需要完整完成行加配套进度、
 完整通知或依赖区段，或者至少三条完整进度加 `Packages:` 行；孤立关键词、加号或框线不足以识别。
@@ -93,8 +93,15 @@ pnpm 只处理完整 LF 记录。CRLF、裸 CR、TAB、OSC、光标控制或残�
 
 其他方言仍保护 Diagnostic、Summary、Phase、Unknown 以及 Python、JavaScript、Java、Rust、Go
 和 .NET Stack Trace。Cargo 编译及成功测试进度、pytest verbose/quiet 进度、unittest/Django
-以 `... ok` 结束的单行测试记录可缩减；失败、跳过、测试汇总、数据库准备、多行描述、npm Warning
+以 `... ok` 结束的单行测试记录可缩减；除 Vitest 外，失败、跳过、测试汇总、数据库准备、多行描述、npm Warning
 与 Make 目录边界保持可见。不会为了压缩而修改命令参数或宿主成功/失败状态。
+
+- **Vitest 专属规则与契约例外**：
+  - **检测与围栏隔离**：只处理未位于 Markdown 围栏内、首非空行（跳过 `$ ` / `> ` / `exit code:` / xtrace 前置行后）匹配 Vitest 头部的完整 LF 记录，且需在首尾 100 行 / 32 KiB 采样窗内（遵循 `\0` 跨窗围栏守卫）具备 `RUN  v...`/`DEV  v...` 横幅、结构化 `Test Files`/`Tests`/`Duration (transform ...)` 汇总或至少两行计数文件行等强证据；CRLF、孤立横幅、单行记录及围栏片段不路由到 Vitest，围栏内 Vitest 失败树亦不会向 Jest 或 Generic 回退提供证据或被缩减。
+  - **可缩减行（契约例外：`↓` 跳过行可恢复省略）**：与通用方言“跳过保持可见”不同，Vitest 将以 `✓ ` 或 `↓ ` 开头的纯通过/跳过行（包括 `✓`/`↓ <path> (N test[s] [| K skipped/todo]) [<dur>]` 文件行，以及 `✓`/`↓ <path> > <test>` 或已在 Vitest 上下文中的缩进 `✓`/`↓ <test>` 树/verbose 行，支持 `|tag|` / `[tag]` 项目标签）统一归入 `RoutineFamily::VitestPass` 并写入 Stash 可恢复省略；文件行与 verbose 行分属相邻子段，切换时自动断段，超过 `4096` 字节或含控制字符的行保持原样并切断当前段。
+  - **强制原样保留的锚点**：`stderr | ` / `stdout | ` 块、`⎯⎯⎯ Failed/Unhandled/Error` 与 `FAIL  ` 失败报告、`❯` / `×` 失败文件行、显式诊断行（`×`/`✕`/`✗`/`❯`/`→`/`FAIL `/`⎯⎯⎯`/`- Expected`/`+ Received`/`AssertionError`/`Serialized Error:`/`Error:`/`TypeError:`/`ReferenceError:`/`SyntaxError:`/`RangeError:`/`WARN `/`Warning:`/`DEPRECATED`）、`RUN`/`DEV` 横幅与阶段行、`Test Files`/`Tests`/`Snapshots`/`Errors`/`Start at`/`Duration`/`Transform` 与 `exit code:`/`exit status:` 汇总尾注，以及 `BuildLogMode::DiagnosticFailure` 下的失败锚点与含异常名或 `file:line` 风险的通过描述行均原样保留。
+  - **四态分段机与退出边界**：规划器维护 `Normal`、`Stdio`、`FailedFile`、`FailureReport` 四个状态。`FailureReport` 仅在缩进 `≤ 1` 空格的汇总尾注或 `RUN`/`DEV` 横幅处退出，内部空行与缩进 diff 上下文（如 `"  exit code: 1"`）保持为 `Diagnostic`；`Stdio` 保留内部空行与任意看似用例行的控制台输出，仅在失败横幅、`FAIL  ` 头、带 `(N tests)` 计数的 `❯`/`×` 失败文件行、`RUN`/`DEV` 横幅或缩进 `≤ 1` 空格的汇总尾注处退出；`FailedFile` 保留内部空行及失败文件树内嵌项，仅在另一条通过文件行或上述结构边界处退出。
+  - **无无损布局编辑**：Vitest 不产生任何无损布局替换，仅依赖可恢复进度省略；因此 `recovery: none`、无可用 `StashStore` 或 Stash 写入失败时节省率为 0（除已有 SGR 清理外原样透传）。单块输出二次压缩幂等；若单次日志超过共享 `MAX_OMISSION_BLOCKS = 24` 上限，首次压缩仅保留净收益最高的 24 段，其余段保持未压缩（二次压缩可继续处理剩余满 9 行的区段，而已插入标记的区段不会被二次折叠）。
 
 遗漏区间按净节省 Token 与字节排序，单次最多保留净收益最高的 **Top-24** 段（`MAX_OMISSION_BLOCKS = 24`）；单行超过 `64 KiB` 时仅关闭当前活动作用域而不中止整份日志的其余段落。每个保留的遗漏区间在计入真实恢复提示后必须同时减少字符、UTF-8 字节与估算 Token，不用布局收益补贴省略开销。无 Stash 或 `recovery: none` 时仍可返回布局候选且零写入。
 省略不划算或写入失败时，压缩器返回布局候选及全部 tentative writes/错误计数；但 Runtime 入口
@@ -116,9 +123,7 @@ PreTool 按宿主声明的 `post_tool_replacement`（默认 `full_retrievable`�
 `BrowserSnapshotCompressor` 处理 Playwright MCP 的无障碍快照（a11y snapshot），
 重编码为 TSV 记录表（视图保留每个 ref、name 与 URL；完整原文经 Stash 可恢复，管线整体无损）：
 
-- **Playwright MCP（PW）**：`### Page` markdown 包装（Page URL/Title）加 ```yaml 围栏内的
-  aria YAML 快照，记录形如 `- role "name" [ref=eN] [cursor=pointer]:`，含 `- /url:` 子行、
-  `- text:` 文本节点与单引号整行包裹形态；无包装的裸 YAML 树同样识别。
+- **Playwright MCP（PW）**：覆盖三种无障碍结果形态——① `### Page` markdown 包装（Page URL/Title）加 ```yaml 围栏内的 aria YAML 快照（记录形如 `- role "name" [ref=eN] [cursor=pointer]:`，含 `- /url:` 子行、`- text:` 文本节点与单引号整行包裹形态）；② 无包装的裸 YAML 树；③ `browser_find` 的 `### Result` 形态（行首 `### …` 标题开头、`### Result` 段落内可带 Playwright MCP 的 `Found N matches for …:\n\n` 摘要头及无围栏 aria 子树，多组匹配间以列 0 独立行 `----` 分隔，后可跟 `### Ran Playwright code` 等尾注；段内要求 LF 换行且至少含 2 个不重复 `[ref=]`）。
 
 **chrome-devtools-mcp（CDT）仅识别、不压缩**：CDT 快照（`## Latest page snapshot` 头下的扁平
 uid 列表，记录形如 `uid=N_M role "name" url="…"`，容忍 `Successfully clicked…`/`Page navigated to…`
@@ -133,14 +138,15 @@ name/属性加转义提供显式边界，可再引入 CDT 压缩。
 
 检测位于域链最前（二进制门之后、Diff 之前）：ref/uid 锚点是最独特的形状，快照内嵌的
 diff/测试/源码标记会被后续检测器误抢；真 diff 以首非空行的 `diff --git`/`---`/`+++`/`@@`
-头锚定，不被抢占。检测只在 64 KiB / 200 行窗口内判形状，解析权威在压缩器；任何解析失败
-整体透传原文（fail-open）——ref/uid 动作空间不容混合权威。
+头锚定，不被抢占。`browser_find` 以列 0 `### …` 标题与 `### Result` 段落锚定，按块检查 `----`
+外是否存在有效节点并要求 ≥2 个不重复 `[ref=]`。检测只在 64 KiB / 200 行窗口内判形状，解析权威在压缩器；
+任何解析失败整体透传原文（fail-open）——ref/uid 动作空间不容混合权威。
 
 视图变换（v1 不做有损折叠或去 URL）：
 
 | 变换 | 内容 | 约束 |
 |---|---|---|
-| TSV 重编码 | PW 列 `depth role name ref attrs url text`；转义 `\\` `\t` `\n`，单遍还原 | 包装头与尾注逐字保留；PW 多行 name 按 YAML 双引号折叠语义合并为一个空格 |
+| TSV 重编码 | PW 快照及单块 find 用 `depth role name ref attrs url text`；多块 `browser_find` 用 `block depth role name ref attrs url text`（`block` 索引取代 `----` 分隔行，`...` 省略行保留为 `role=...` 结构断点）；转义 `\\` `\t` `\n`，单遍还原 | 包装头、块前后 `### …` 尾注逐字保留；PW 多行 name 按 YAML 双引号折叠语义合并为一个空格；`browser_find` 按匹配块隔离 `/url:` 父节点查找 |
 | 冗余 cursor 去除 | 仅对 17 种交互角色（link/button/textbox 等）去除 `cursor=pointer` | generic 容器上保留（可点击信号） |
 | URL 前缀共享 | 出现 ≥2 次的前缀（取至最后一个 `/`，不短于 scheme://host/ 根）入 `U1=…` legend，表内 URL 编码为 `U1/后缀`，空后缀编码为裸 `U1` | 任一原始 URL 形如 `U<数字>` 或 `U<数字>/…` 时整体禁用（碰撞守卫）；仅当字符与估算 Token 双降且优于不共享候选时启用 |
 
@@ -155,8 +161,11 @@ MCP 工具结果通常为 `api_response` 来源，不要求 shell 输出。
 `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0`（SDK：`browser_snapshot_enabled=False`）关闭整个域；
 关闭时检测结果在标注前重映射为 `plain_text`，直通响应不携带新 wire 值，旧严格解析器完全安全。
 
-离线参考实测（o200k tokenizer，真实公开页面捕获，仅无损变换）：PW 组合变换
-HN 约 32% / GitHub 约 21% / 百度约 13%。CDT 快照一律原文直通、不参与压缩，故无 CDT 收益数字
+离线参考实测（真实公开页面捕获，仅无损变换）：PW 快照组合变换（o200k tokenizer）
+HN 约 32% / GitHub 约 21% / 百度约 13%。`browser_find` 合成样本（内置 `heuristic-v1` 估算）：
+3 块包含官方 `Found 3 matches for …` 摘要头与 `...` 省略断点的 golden 夹具 `browser_find_multi_block`（压缩器自身）
+812 → 601 字节，30 块全流水线夹具（含 Stash 恢复指令前缀）2020 → 1156 估算 Token（约 42.8%）。
+CDT 快照一律原文直通、不参与压缩，故无 CDT 收益数字
 （早期原型曾测得 HN 约 19%，但那是把不可无损分解的格式强行压缩的上界，已废弃）。这些数字
 不是任意页面的保证值；运行时仲裁使用内置 heuristic-v1 估算器，实际节省取决于页面结构与 URL 重复度。
 
@@ -187,6 +196,9 @@ ledger 回滚本次请求的全部暂存写入，包括其他区域成功的写�
 区域识别只覆盖与
 其他领域相同的 64 KiB / 200 行检测窗口，开在窗口之外的区域逐字节保留。区域压缩产生的
 Stash 写入与可恢复性按各区域结果合并，取最弱可恢复性。
+
+检测为 `Diff`、`BuildLog` 或 `SearchResults` 的内容即使不满足各自的压缩条件，也不进入
+混合路由，以免把补丁上下文行等原文当作独立的 JSON 文档改写。
 `protect_search_output` 为真的请求（Grep 工具输出与已识别的 Shell `grep`/`rg` 命令输出）
 不进入该路由，关闭搜索路径共享也不例外；`replace_with_text` 为假的请求同样不进入。
 
@@ -247,7 +259,8 @@ Hook 转换为 `operation: "post_tool"` 的 v2 Request
 Runtime 执行门禁、内容检测和静态派发
    ↓
 JSON → `JsonCompressor`；Build Log → `BuildLogCompressor`；Tabular → `TabularCompressor`；
-Search Results → `SearchResultsCompressor`；Diff → Runtime Diff 裁剪（默认开启）；
+Search Results → `SearchResultsCompressor`；Diff → `DiffCompressor`（默认开启）；
+VCS Status → `VcsStatusCompressor`（默认开启，可关闭）；VCS Log → `VcsLogCompressor`（默认开启，可关闭）；
 HTML → `HtmlExtractor`（默认启用，可关闭）；Browser Snapshot → `BrowserSnapshotCompressor`（默认启用，可关闭）；其他 → Passthrough
    ↓
 Runtime 执行一次字符/Token 仲裁和一次 Stash Commit/Rollback
@@ -271,9 +284,11 @@ Hook 校验版本与 Operation，并按宿主 Capability 应用 v2 Result
 | `build_log` | 来源为 `command_output` 或 `file_read` | `BuildLogCompressor`：SGR Cleanup、pnpm 无需恢复的布局压紧、Stack Trace 保护、可恢复 Progress Reduction | 启用 |
 | `tabular` | 宿主支持文本替换 | `TabularCompressor`：保留全部单元格的 CSV/TSV 压紧，无收益时原样返回，不写 Stash | 启用 |
 | `search_results` | 宿主支持文本替换；已识别 `Grep` 或 Shell 搜索直接交给压缩器；其他来源中，带行号记录要求 `api_response`，纯路径列表也允许 `command_output` | `SearchResultsCompressor`：连续记录共享完整路径，或全部路径共享目录前缀，无损且无需 Stash | 启用，`TOKENLESS_SEARCH_PATH_SHARING_ENABLED=false` 关闭 |
-| `diff` | 来源为 `command_output` 或 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | Runtime `post_tool/diff.rs`：按代价裁剪未修改上下文，元信息与改动行原样保留 | 开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭 |
+| `diff` | 来源为 `command_output` 或 `file_read`，宿主支持文本替换；Stage 1 按生成工具无损剥离无歧义外围 ANSI 帧且无需 Stash、不折叠文件（门槛 1 token；外围帧清理后仍含残余 SGR 的带色 Git Diff 整份原样透传），Stage 2 可恢复地清理外围帧、`commit`/`tag` 彩色 `--stat` 与全 hunk 一致的 Git `+` sign-split、裁剪非折叠段远端上下文并按单文件独立 Stash 折叠高体积低信噪文件段（非折叠段或折叠段头部若仍含残余 SGR 则整份原样透传），需 Stash 与恢复路径可用（单文件折叠门槛 32 token，整体门槛 16 token） | `DiffCompressor`（`vcs::diff`）：兼容普通 `git diff`、`git show`、`git log -p`、内联 `git format-patch`（含 `To:`/`Cc:`/`--base`，MIME `--attach` 与自定义非版本 `--signature` 透传）、`GIT binary patch`（校验 `literal`/`delta` base85 块，截断仍 fail-open）、`diff.suppressBlankEmpty=true` 与裸 `diff -u`/`diff -ru`，安全透传 `diff --cc`/`--combined`（含 `--combined-all-paths`）与子模块；Stage 1 保留正文内所有字面转义序列与合法二进制补丁且不产出半清理补丁，Stage 2 按代价裁剪非折叠段未修改上下文，并对 Tier-1 锁文件/生成代码/压缩资产（`>= 30` 行，排除 `.snap`/`.svg`/普通 `vendor/`）、`GIT binary patch`、顶部生成注释头声明文件（`new file` 或 `+1,` 起前 12 行注释匹配，`>= 80` 行）及超大整文件删除（`deleted file mode` 且 `> 150` 行）按单文件独立写 Stash 折叠（仅当非折叠段发生 Stage 2 变更时才写入仅含非折叠切片的顶部共享 Stash）；若仅最后一个 hunk 内容行缺少末尾换行，Stage 1 严格透传，Stage 2 仍可恢复压缩（连续保留末次改动至 EOF 尾部或折叠末尾符合条件文件，省略 `[End diff]`，带色 EOF 行须闭合 SGR 重置且改动正文非空）；错误路径 `FactInvariantGuard` 拒绝 Stage 2 时原子回滚全部 Stage 2 Stash 写入并优先回退至可用的 Stage 1 无损候选（否则返回原文） | 开启，`TOKENLESS_DIFF_COMPRESSION_ENABLED=0` 关闭 |
+| `vcs_status` | 来源为 `command_output` 且非错误态，宿主支持文本替换；Stage 1 纯无损且无需 Stash 与恢复通路（门槛 1 token） | `VcsStatusCompressor`（`vcs::status`）：1 MiB 上限内按完整标准英文 `git status` 文法做单遍有界流式检测（超过 1 MiB 直接透传，防止复合输出抢占下游域），压缩阶段共用同一完整文法解析器（兼容 LF/CRLF、宿主 `.trimEnd()` 缺尾换行、固定列宽标签、`git add -N` 与 `color.status=always` ANSI 清理），剥离 `  (...)` 用法提示与冗余尾提醒，完整保留分支/detached HEAD/上游/rebase/merge/cherry-pick/revert/bisect/Submodule 注释/Stash 计数/枚举耗时提示及 `Unmerged paths` 英文冲突描述，`Staged:`/`Unstaged:` 压为单字母码（`M`/`A`/`D`/`R`/`C`/`T`）并在严格缩小时对同目录同状态 `>= 3` 个普通路径使用 `dir/{a,b,c}` 无损前缀共享；`--short`/`--porcelain`/非英文/`git status -v`/首尾空白路径/字面 `{...,...}` 路径/与紧凑表头或尾注同形路径/未识别行整体透传；关闭时 wire 标签回退 `plain_text` | 启用，`TOKENLESS_VCS_STATUS_ENABLED=0` 关闭 |
+| `vcs_log` | 来源为 `command_output` 且非错误态、非搜索保护输出，宿主支持文本替换；Stage 1 纯无损且无需 Stash 与恢复通路（门槛 1 token）；Stage 2 需 Stash 与恢复通路可用（满足 `> 10` 条 commit、Stage 1 `>= 1,500` token 且预检相对 Stage 1 净多省 `>= 500` token） | `VcsLogCompressor`（`vcs::log`）：1 MiB 上限内按完整标准 `git log` / `git show --stat` 文法做有界全量检测与解析（兼容 `medium`/`full`/`fuller`/`short` 与可选 `--stat`/`--summary`/`--shortstat`/`--numstat`/`--name-status`、LF/CRLF、宿主 `.trimEnd()` 缺尾换行及 ANSI SGR 清理）；Stage 1 零 Stash 无损保留完整 40/64 位 SHA、装饰、`Merge:`、完整作者与邮箱、完整日期字符串、完整正文与 trailer 及完整 `--stat` 柱状图，仅剥离 ANSI、冗余头标签、4 空格正文缩进与 `--stat` 对齐空白；Stage 2 先预检再单 Key 写 Stash（写入失败时压缩器返回 Stage 1 候选并计 1 次 `stash_errors`，Runtime 入口按统一契约上报 `RuntimeError::StashWrite`），折叠散文正文、样板 trailer（`Signed-off-by`/`Assisted-by`/`Co-Authored-By`）、时间戳秒数及 `medium`/`short` 下的作者邮箱，顶置恢复指令与如实声明折叠/保留项的契约横幅，保留全部 commit、完整 40/64 位 SHA、装饰、独立 `  Merge:` 父提交、`full`/`fuller` 下的完整作者与提交者身份（含邮箱）及 `CommitDate`、保留分钟精度与原始 UTC 偏移的时间戳（`YYYY-MM-DD HH:MM±HHMM` / `Z`）、完整展开主题段落、展开后的关键 trailer（RFC-822 冒号、无冒号 GitHub `#issue`/URL、`cherry picked from` 及评审类 trailer）、单作者提升及 `--stat`/`--numstat`/`--name-status` 全部文件名；`--graph`/`--name-only`/`--raw`/`gpg:`/`Notes:`/`tag`/`git log -p`/截断 `--stat` 及复合尾行整体透传；关闭时 wire 标签回退 `plain_text` | 启用，`TOKENLESS_VCS_LOG_ENABLED=0` 关闭 |
 | `html` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `HtmlExtractor`：只渲染主内容根（`<main>`、`role=main`、唯一的最外层 `<article>` 或 body），移除可枚举非内容元素（含表单控件、媒体嵌入、dialog）后转写为 Markdown，根外节点计数省略，嵌套超过 512 层不解析 | 启用，`TOKENLESS_HTML_EXTRACTION_ENABLED=false` 关闭 |
-| `browser_snapshot` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `BrowserSnapshotCompressor`：PW 快照无损重编码为 TSV 记录表，交互角色去冗余 cursor，URL 前缀按净收益共享；包装与尾注逐字保留，解析失败整体透传。CDT 快照仅识别、原文直通（裸引号无显式边界，无损不可分解） | 启用，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭 |
+| `browser_snapshot` | 来源不是 `file_read`，宿主支持文本替换，Stash 与恢复路径可用 | `BrowserSnapshotCompressor`：PW 快照（含 `browser_find` `### Result` 多块匹配）无损重编码为 TSV 记录表，交互角色去冗余 cursor，URL 前缀按净收益共享；包装与尾注逐字保留，解析失败整体透传。CDT 快照仅识别、原文直通（裸引号无显式边界，无损不可分解） | 启用，`TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭 |
 
 **JSON 值中的嵌入内容**：`json/embedded.rs` 按节点路由字符串值，判断只看值本身，不看字段
 名。目前识别的唯一内容域是 HTML：值至少 256 个字符，以受支持的 HTML5 或 SVG 标签、注释或
@@ -352,6 +367,17 @@ Protocol v2 调用 Core，由 Core
 即使确认输出未变，回退也仅接受无损候选。缺少稳定 Tool Call ID 时保持原命令不变；宿主未发送
 PostTool 事件时遗留的状态会在后续 PreTool 调用中按 24 小时 TTL 和 1024 个文件上限清理。
 
+Adapter 按宿主信封选择交给 Core 的文本。结构化 Shell 包装中的 `stdout` 或 `stderr` 字符串达到长度
+下限（通常 200 字符，Cosh-NG 旧结构化信封为 2000）后才进入文本路由。以下文本槽不受该下限约束，短输出
+同样交给 Core：Claude Code Bash 在 `stderr` 为空字符串且 `stdout` 非空时选择 `stdout`，两者都为空时仍按
+信封路由；Qoder 原生 Bash 只选择字符串 `stdout`，包括空值（见路径 4）；Cosh-NG 的 Shell 文本带宿主框架
+（捕获不完整时的状态行、`[stderr]` 段、输出截断提示，以及截断提示后的保留或未保留输出行）时按框架拆分，
+只把主流交给 Core，并在替换值中原样恢复框架。行尾 `[exit code: N]` 只在 `run_command` 中属于框架；`shell`
+仅在捕获不完整时打印退出状态行。`[stderr]` 段从最后一个 `\n[stderr]\n` 标记开始：stdout 自己打印该标记时，主流在
+最后一个标记处结束，其余原文保留在 stderr 位置。拆出的流是命令自己的输出，即使能解析为带 `stdout`、
+`stderr`、`exit_code` 键的 JSON，也按文本处理，不当宿主信封读取；宿主打印的退出状态行作为 `exit_code`
+透传，宿主没有打印时不上报。
+
 **TOON 效果**：对结构化/表格数据可额外节省 30-60%，整体压缩效果 = 响应压缩节省 + TOON 语法消除。例如：原始 JSON 4480 字节，经响应压缩至 625 字节（~86%），再经 TOON 编码进一步缩减。实测表格数据（`[{"id":...}]`）可达到 44% 的 TOON 单独节省。自 toon-format 0.7.0（TOON spec v4.4）起，嵌套 Record 数组与按 ID 建键的对象映射也进入可节省范围，编码形式与版本兼容性见 §9.4。
 
 ### 路径 3：Hermes Agent 插件（`transform_tool_result` hook）
@@ -403,7 +429,7 @@ stdout/stderr 合并进入 `tool_response.stdout`，`tool_response.stderr` 为�
 
 通过 `run-hook.sh` 调度器定位共享 hook 脚本，调用 `compress_response_hook.py`。Claude Code 复制插件到版本化缓存目录，因此 `run-hook.sh` 通过 FHS 路径查找共享 hook。
 
-与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
+与其他 agent 不同，Claude Code 的 `additionalContext` 是**追加式**的（模型会同时看到原始工具结果和注入内容），因此压缩结果通过 `hookSpecificOutput.updatedToolOutput`（Claude Code >= 2.1.121）**替换**模型可见的工具结果，`additionalContext` 仅保留显式追加信息（环境错误归因已下线）。替换时会回填被压缩剥离的空 schema 字段（如 Bash 的 `stderr`/`interrupted`/`isImage`），保持内置工具输出结构不变；Bash 信封的 `stderr` 为空字符串且 `stdout` 非空时直接选择 `stdout` 文本槽，不限长度，此时信封只有这一个流，`stdout` 也为空时按原信封路由；结构化响应不做 TOON 编码（TOON 为文本格式，会破坏 schema）。Marker 中的 `tokenless retrieve` 命令可以通过 Bash 执行，成功结果原样旁路。旧版本 Claude Code（< 2.1.121）或版本无法探测时 fail-open：直接透传原始结果，不注入重复内容。版本探测结果缓存于 `~/.tokenless/.claude-version`（0600 权限、拒绝符号链接，与其他 hook 状态文件一致），缓存键为 claude 二进制的路径+mtime+大小，升级 Claude Code 后自动失效重探，避免每次 PostToolUse 都启动 node CLI。
 
 ### 路径 6：Codex 插件（`PostToolUse` hook）
 
@@ -417,7 +443,13 @@ TOON；独立脚本 `response-diagnostics` 也已随 `[tokenless:env]` 环境诊
 DSH 默认关闭 `tools/pre-execute` RTK 重试建议（设置 `rtkEnabled: true` 可按需开启）。
 PostTool 阶段，DSH 把可替换的单文本结果——以及非 `isError`、无 `signal`、非 `timedOut` 的
 可替换结构化命令失败结果——连同 `exit_code` 和 `replace_output: true`
-交给 PostTool Core（环境错误归因已下线）。普通成功结果与可替换结构化失败均声明恢复可用；Marker 中的
+交给 PostTool Core（环境错误归因已下线）。成功的前台 Shell 结果若在结构化 `result.value` 中带有
+`stdout` 与非空 `stderr`，且渲染文本以宿主为这两段流生成的框架（stdout，随后是 `[stderr]` 段）
+开头，则只把较长的一段流交给 Core：长度相同时取 `stdout`，`stdout` 为空时即 `stderr`。替换值由压缩后的这段流、
+另一段流和渲染文本其后的宿主内容（如 `[exit code: N]`）重新拼成，并且只在整体变短时采用。被截断的流
+不交给 Core：`stdout` 被截断时整个结果提交渲染文本，较长的 `stderr` 被截断时同样如此；`stderr` 较短且被
+截断时，`stdout` 照常交给 Core，`stderr` 连同它的截断提示原样保留。其余结果仍提交渲染文本。普通成功结果与可替换
+结构化失败均声明恢复可用；Marker 中的
 `tokenless retrieve` 由已有 Shell Tool 执行后，Adapter 从实际的
 `exec.arguments.command` 识别成功的单条恢复命令，并把输出标记为 Retrieve Result，确保
 恢复内容不会再次压缩。只有裸 `tokenless` 能从 Shell `PATH` 解析到 Adapter 为 Core 选中的
@@ -631,7 +663,11 @@ Rust 调用方应移除 `JsonCompressionConfig.drop_nulls`、`drop_empty_fields`
 | HTML 领域转写器（HtmlExtractor） | `crates/tokenless-compressors/src/html.rs` |
 | Browser Snapshot 领域压缩器（BrowserSnapshotCompressor） | `crates/tokenless-compressors/src/browser_snapshot.rs`、`crates/tokenless-compressors/src/browser_snapshot/` |
 | Browser Snapshot 内容检测 | `crates/tokenless-runtime/src/post_tool/content/browser_snapshot.rs` |
-| Diff 上下文裁剪 | `crates/tokenless-runtime/src/post_tool/diff.rs` |
+| Diff 上下文裁剪 | `crates/tokenless-compressors/src/vcs/diff.rs`、`crates/tokenless-compressors/src/vcs/diff/cost.rs` |
+| VCS Status 领域压缩器（VcsStatusCompressor） | `crates/tokenless-compressors/src/vcs/status.rs` |
+| VCS Status 内容检测 | `crates/tokenless-runtime/src/post_tool/content/vcs_status.rs` |
+| VCS Log 领域压缩器（VcsLogCompressor） | `crates/tokenless-compressors/src/vcs/log.rs`、`crates/tokenless-compressors/src/vcs/log/parse.rs` |
+| VCS Log 内容检测 | `crates/tokenless-runtime/src/post_tool/content/vcs_log.rs` |
 | Mixed Content typed-region 识别与重建 | `crates/tokenless-runtime/src/post_tool/mixed.rs` |
 | PostTool Pipeline 与最终仲裁 | `crates/tokenless-runtime/src/post_tool/` |
 | Schema 压缩器（SchemaCompressor） | `crates/tokenless-schema/src/schema_compressor.rs` |
@@ -651,6 +687,8 @@ Rust 调用方应移除 `JsonCompressionConfig.drop_nulls`、`drop_empty_fields`
 | JSON 压缩测试 | `crates/tokenless-compressors/src/json/tests.rs` |
 | Build Log 压缩测试与 Fixture | `crates/tokenless-compressors/src/build_log/tests.rs`、`crates/tokenless-compressors/tests/fixtures/build_logs/` |
 | Browser Snapshot 压缩测试与 Fixture | `crates/tokenless-compressors/src/browser_snapshot/tests.rs`、`crates/tokenless-runtime/src/post_tool/pipeline/tests/browser_snapshot.rs`、`crates/tokenless-compressors/tests/fixtures/content/browser_*` |
+| VCS Status 压缩与管线测试 | `crates/tokenless-compressors/tests/vcs_status.rs`、`crates/tokenless-runtime/src/post_tool/pipeline/tests/vcs_status.rs` |
+| VCS Log 压缩与管线测试 | `crates/tokenless-compressors/tests/vcs_log.rs`、`crates/tokenless-runtime/src/post_tool/pipeline/tests/vcs_log.rs` |
 | PostTool 集成测试 | `crates/tokenless-runtime/src/entry/tests.rs` |
 | TOON spec v4.4 回归测试 | `benchmark/l1-compressor/tests/l1_toon_spec_v44.rs` |
 | TOON E2E 测试 | `tests/test-toon-full.sh` |
@@ -765,7 +803,9 @@ TOON 取代 JSON，但证明方式不同：PostTool JSON 域按 R8 全程携带�
 | 入口 | 保真校验 | 不过校验时 |
 | --- | --- | --- |
 | PostTool JSON 域（`compress-response` / 各 Adapter hook） | R8 的 `ExactValue` 携带源字面量，`toon_candidate()` 要求解码结果在结构、字符串、数值类型与精确十进制值上都与原文档一致 | 保留已压缩的精确 JSON 候选，数字按原拼写输出 |
-| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 先用 `numbers_are_exact()`（由 `tokenless-compressors` 导出）扫描原始文本，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this payload's numbers exactly` |
+| 直接 `compress-toon`（CLI、Python/Node SDK 共用 `tokenless-runtime` 的 `compress_toon()`） | 复用 JSON 域解析器确认每个对象内的成员名唯一、数字能精确保留，再对编码结果跑 `decode(encode(v)) == v` 往返校验 | 以 `passthrough` 逐字节原样输出输入 JSON，stderr 提示 `TOON cannot retain this JSON payload exactly` |
+
+两个入口都会原样返回对象内含同名成员的 JSON，保留每次出现的值。
 
 直接入口的闸门是本次升级补上的：0.5.0 下按 ID 建键与嵌套两种形状编不出比 JSON 更短的文本，
 带这类数值的载荷根本进不了 TOON；0.7.0 让它们跨过尺寸门槛后，缺闸门就等于把 `1e-400` 静默

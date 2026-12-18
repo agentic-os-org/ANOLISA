@@ -11,11 +11,17 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .config import HermesPluginConfig, MSG_TRUNCATE_LEN, load_config
+from .config import (
+    HermesPluginConfig,
+    MSG_TRUNCATE_LEN,
+    emit_diagnostic,
+    load_config,
+)
 
 # Allows the daemon's 180 s bounded reclamation plus RPC overhead.
 DEFAULT_TIMEOUT_S = 240
@@ -41,6 +47,13 @@ class CheckpointResult:
     snapshot: str = ""
     skipped: bool = False
     reason: Optional[str] = None
+
+
+def checkpoint_message_args(message: str) -> List[str]:
+    """Keep a leading dash (e.g. a Markdown bullet) out of CLI option parsing."""
+    if message.startswith("-"):
+        return [f"--message={message}"]
+    return ["--message", message]
 
 
 def map_error_to_message(stderr: str, context: Optional[Dict[str, Any]] = None) -> str:
@@ -156,6 +169,8 @@ class CheckpointManager:
                 [WS_CKPT_BIN, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=DEFAULT_TIMEOUT_S,
                 env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
             )
@@ -187,27 +202,34 @@ class CheckpointManager:
     # High-level operations
     # ------------------------------------------------------------------
 
-    def init_workspace(self) -> CommandOutput:
+    def init_workspace(self, workspace: Optional[str] = None) -> CommandOutput:
         """Initialize a workspace for ws-ckpt management.
 
         Equivalent to: ws-ckpt init --workspace <ws>
         """
-        return self._run(["init", "--workspace", self._config.workspace])
+        target = workspace if workspace is not None else self._config.workspace
+        return self._run(["init", "--workspace", target])
 
     def create_checkpoint(
         self,
         snapshot_id: str,
         message: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        workspace: Optional[str] = None,
     ) -> CheckpointResult:
         """Create a checkpoint (snapshot) of the workspace.
+
+        Hooks pass the selector they checked because another session can
+        change the configured default while a daemon call is in progress.
 
         Equivalent to:
             ws-ckpt checkpoint --workspace <ws> --snapshot <id> [--message <msg>] [--metadata <json>]
         """
+        target = workspace if workspace is not None else self._config.workspace
         args = [
             "checkpoint",
-            "--workspace", self._config.workspace,
+            "--workspace", target,
             "--snapshot", snapshot_id,
         ]
 
@@ -217,7 +239,7 @@ class CheckpointManager:
             # exceeds the limit and leave room for the marker.
             if len(message) > MSG_TRUNCATE_LEN:
                 message = message[:MSG_TRUNCATE_LEN - 3] + "..."
-            args.extend(["--message", message])
+            args.extend(checkpoint_message_args(message))
 
         if metadata:
             args.extend(["--metadata", json.dumps(metadata)])
@@ -251,6 +273,10 @@ class CheckpointManager:
 # Singleton & workspace helpers (shared by __init__ and tools)
 # ---------------------------------------------------------------------------
 
+# Serialize config read/modify/save and cron sync within this process.
+# Take this before the per-user crontab lock. Config updates may themselves
+# call get_manager() before the singleton has been initialized.
+plugin_config_lock = threading.RLock()
 _manager: Optional[CheckpointManager] = None
 
 
@@ -258,14 +284,24 @@ def get_manager() -> CheckpointManager:
     """Return (or create) the singleton CheckpointManager."""
     global _manager
     if _manager is None:
-        config = load_config()
-        _manager = CheckpointManager(config)
-        print("[ws-ckpt] Plugin initialized", flush=True)
+        with plugin_config_lock:
+            if _manager is None:
+                config = load_config()
+                _manager = CheckpointManager(config)
+                emit_diagnostic("[ws-ckpt] Plugin initialized")
     return _manager
 
 
 def resolve_workspace_path(workspace: str) -> str:
     """Resolve bare selectors through the daemon, preserving its registered path."""
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path is empty."
+        )
+    if "\x00" in workspace or any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace):
+        raise ValueError(
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
+        )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace
     try:
@@ -274,16 +310,24 @@ def resolve_workspace_path(workspace: str) -> str:
             raise ValueError(output.stderr or output.stdout)
         report = json.loads(output.stdout)
         entries = report.get("workspaces") if isinstance(report, dict) else None
+        resolved_path = (
+            entries[0].get("path")
+            if isinstance(entries, list)
+            and len(entries) == 1
+            and isinstance(entries[0], dict)
+            else None
+        )
         if (
-            not isinstance(entries, list)
-            or len(entries) != 1
-            or not isinstance(entries[0], dict)
-            or not isinstance(entries[0].get("path"), str)
-            or not Path(entries[0]["path"]).is_absolute()
+            not isinstance(resolved_path, str)
+            or not resolved_path.strip()
+            or "\x00" in resolved_path
+            or "\n" in resolved_path
+            or "\r" in resolved_path
+            or not Path(resolved_path).is_absolute()
         ):
             raise ValueError("expected one registered workspace with an absolute path")
-        return entries[0]["path"]
-    except (ValueError, TypeError) as error:
+        return resolved_path
+    except (OSError, ValueError, TypeError) as error:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: {error}. "
             "Check daemon status or use the registered absolute path."
@@ -312,10 +356,13 @@ def cwd_inside_workspace(workspace: str) -> tuple[bool, str]:
         cwd = Path(os.getcwd()).resolve()
     except (FileNotFoundError, OSError):
         return False, ""
-    try:
-        ws_path = Path(workspace).resolve()
-    except (FileNotFoundError, OSError):
+    if not isinstance(workspace, str) or not workspace.strip():
         return False, str(cwd)
+    if "\x00" in workspace:
+        raise ValueError(
+            f"Cannot check workspace {workspace!r}: path contains NUL character."
+        )
+    ws_path = Path(workspace).resolve()
     return cwd == ws_path or ws_path in cwd.parents, str(cwd)
 
 

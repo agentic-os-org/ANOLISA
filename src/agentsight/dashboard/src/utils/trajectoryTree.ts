@@ -63,6 +63,29 @@ function subagentKey(doc: AtifDocument, index: number): string {
   return doc.trajectory_id || doc.session_id || `#${index}`;
 }
 
+/**
+ * Reserve a unique path segment among siblings under the same parent.
+ *
+ * Embedded subagents from the same run can share a `session_id` (or collide
+ * with `#<index>` fallbacks), and external refs can fall back to the same
+ * `trajectory_id`. Duplicate segments produce identical `node.key` values,
+ * which collapse `layoutTree`'s centre map and make later siblings unreachable
+ * via `findNodeByPath`.
+ */
+function allocateSegment(preferred: string, usedSegments: Set<string>): string {
+  if (!usedSegments.has(preferred)) {
+    usedSegments.add(preferred);
+    return preferred;
+  }
+  let suffix = 2;
+  while (usedSegments.has(`${preferred}#${suffix}`)) {
+    suffix += 1;
+  }
+  const unique = `${preferred}#${suffix}`;
+  usedSegments.add(unique);
+  return unique;
+}
+
 function sumPromptTokens(doc: AtifDocument): number {
   const total = doc.final_metrics?.total_prompt_tokens;
   if (total != null) return total;
@@ -82,8 +105,9 @@ function collectRefs(doc: AtifDocument): SubagentTrajectoryRef[] {
 
 function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
   const embedded = subagentsOf(doc);
+  const usedSegments = new Set<string>();
   const children: TrajNode[] = embedded.map((sub, i) => {
-    const key = subagentKey(sub, i);
+    const key = allocateSegment(subagentKey(sub, i), usedSegments);
     return buildNode(sub, [...path, key], depth + 1);
   });
 
@@ -95,7 +119,6 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
     if (sub.trajectory_id) embeddedIds.add(sub.trajectory_id);
     if (sub.session_id) embeddedIds.add(sub.session_id);
   });
-  const usedSegments = new Set(children.map(c => c.path[c.path.length - 1]));
   const externalBySession = new Map<string, TrajNode>();
   for (const ref of collectRefs(doc)) {
     // Match `subagentKey` and `findNodeByRef`: an empty trajectory_id counts as absent.
@@ -112,8 +135,8 @@ function buildNode(doc: AtifDocument, path: string[], depth: number): TrajNode {
       }
       continue;
     }
-    const segment = usedSegments.has(ref.session_id) ? refId : ref.session_id;
-    usedSegments.add(segment);
+    const preferred = usedSegments.has(ref.session_id) ? refId : ref.session_id;
+    const segment = allocateSegment(preferred, usedSegments);
     const nodePath = [...path, segment];
     const extNode: TrajNode = {
       path: nodePath,

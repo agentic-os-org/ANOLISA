@@ -436,6 +436,55 @@ fn current_generation_schema_migrates_high_water_mark() {
 }
 
 #[test]
+fn reopening_a_full_stash_uses_bounded_generation_query_work() {
+    let (store, dir) = tmp_store(60, DEFAULT_CAPACITY);
+    // Seed live entries that expire before the default one-hour writes.
+    let expires_at = now_unix() + 300;
+    {
+        let mut conn = store.lock_conn();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO stash(hash, payload, expires_at, generation)
+                     VALUES (?, 'payload', ?, ?)",
+                )
+                .unwrap();
+            for generation in 1..=DEFAULT_CAPACITY as i64 {
+                insert
+                    .execute(rusqlite::params![
+                        generation.to_string(),
+                        expires_at,
+                        generation
+                    ])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+    drop(store);
+
+    let reopened = SqliteStore::new(dir.path().join("stash.db")).unwrap();
+    {
+        let conn = reopened.lock_conn();
+        let mut query = conn.prepare(MAX_GENERATION_QUERY).unwrap();
+        let maximum: i64 = query.query_row([], |row| row.get(0)).unwrap();
+        assert_eq!(maximum, DEFAULT_CAPACITY as i64);
+        // Count SQLite work rather than wall time: scanning 10,000 rows
+        // must fail this check even on a fast or lightly loaded host.
+        let steps = query.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 100, "generation lookup took {steps} VM steps");
+    }
+    assert_eq!(reopened.retrieve("1").unwrap(), Some("payload".into()));
+    let write = reopened.stash("next").unwrap();
+    assert_eq!(write.generation, DEFAULT_CAPACITY as u64 + 1);
+    assert!(write.created);
+    assert_eq!(reopened.retrieve(&write.key).unwrap(), Some("next".into()));
+    assert_eq!(reopened.len(), DEFAULT_CAPACITY);
+    assert_eq!(reopened.retrieve("1").unwrap(), None);
+}
+
+#[test]
 fn pre_generation_schema_migrates_and_starts_at_one() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("stash.db");
@@ -467,6 +516,58 @@ fn pre_generation_schema_migrates_and_starts_at_one() {
         )
         .unwrap();
     assert_eq!(generation, 0);
+}
+
+#[test]
+fn concurrent_upgrade_preserves_payloads_and_generation_high_water() {
+    for high_water in [3_u64, 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stash.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE stash (
+                hash TEXT PRIMARY KEY,
+                payload TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                generation INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO stash VALUES ('old', 'retained payload', 9999999999, 7);
+            CREATE TABLE stash_metadata (
+                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                last_generation INTEGER NOT NULL CHECK(last_generation >= 0)
+            );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO stash_metadata VALUES (1, ?)", [high_water])
+            .unwrap();
+        drop(conn);
+
+        let barrier = std::sync::Barrier::new(8);
+        let mut generations = thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let (path, barrier) = (&path, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let store = SqliteStore::new(path).unwrap();
+                        assert_eq!(
+                            store.retrieve("old").unwrap(),
+                            Some("retained payload".into())
+                        );
+                        store.stash(&format!("new payload {i}")).unwrap().generation
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        generations.sort_unstable();
+        let first = high_water.max(7) + 1;
+        assert_eq!(generations, (first..first + 8).collect::<Vec<_>>());
+        assert_eq!(SqliteStore::new(&path).unwrap().len(), 9);
+    }
 }
 
 #[test]
@@ -568,4 +669,142 @@ fn warn_soft_survives_an_unwritable_stderr() {
         libc::close(saved);
     }
     drop(dev_full);
+}
+
+#[test]
+fn batch_expiry_purge_truncates_wal_while_preserving_sidecars_for_readonly_retrieve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stash.db");
+    let wal_path = dir.path().join("stash.db-wal");
+    let shm_path = dir.path().join("stash.db-shm");
+
+    let store = SqliteStore::with_limits(&path, 60, 10_000).unwrap();
+    let live = store.stash("still-live-payload").unwrap();
+    for index in 0..(WAL_CHECKPOINT_PURGE_THRESHOLD + 4) {
+        let payload = format!("expired-{index}-{}", "x".repeat(2048));
+        store.stash(&payload).unwrap();
+    }
+    store
+        .lock_conn()
+        .execute(
+            "UPDATE stash SET expires_at = 0 WHERE hash != ?",
+            [&live.key],
+        )
+        .unwrap();
+    assert!(
+        wal_path.metadata().unwrap().len() > 0,
+        "expired writes should leave frames in WAL before batch purge"
+    );
+
+    // Next stash purges >= WAL_CHECKPOINT_PURGE_THRESHOLD expired rows and
+    // triggers a non-blocking TRUNCATE checkpoint.
+    let live2 = store.stash("second-live-payload").unwrap();
+    assert_eq!(wal_path.metadata().unwrap().len(), 0);
+    drop(store);
+
+    // SQLITE_FCNTL_PERSIST_WAL keeps sidecars on disk so read-only retrieve works.
+    assert!(wal_path.is_file());
+    assert!(shm_path.is_file());
+    let reader = SqliteStore::open_read_only(&path).unwrap();
+    assert_eq!(
+        reader.retrieve(&live.key).unwrap().as_deref(),
+        Some("still-live-payload")
+    );
+    assert_eq!(
+        reader.retrieve(&live2.key).unwrap().as_deref(),
+        Some("second-live-payload")
+    );
+}
+
+#[test]
+fn large_wal_purge_truncates_even_below_row_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stash.db");
+    let wal_path = dir.path().join("stash.db-wal");
+    let store = SqliteStore::with_limits(&path, 60, 10_000).unwrap();
+
+    // Write a small number of large payloads so -wal exceeds 1 MiB.
+    for index in 0..4 {
+        let payload = format!("large-{index}-{}", "Z".repeat(400 * 1024));
+        store.stash(&payload).unwrap();
+    }
+    assert!(wal_path.metadata().unwrap().len() >= WAL_CHECKPOINT_MIN_BYTES);
+    expire_all(&store);
+
+    // Purging those 4 expired rows via retrieve triggers WAL truncation due to WAL size.
+    assert_eq!(store.retrieve("000000000000000000000000").unwrap(), None);
+    assert_eq!(wal_path.metadata().unwrap().len(), 0);
+}
+
+#[test]
+fn evict_expired_and_explicit_checkpoint_wal_truncate_and_handle_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stash.db");
+    let wal_path = dir.path().join("stash.db-wal");
+    let store = SqliteStore::with_limits(&path, 60, 10_000).unwrap();
+
+    let payload = format!("evictable-{}", "W".repeat(8192));
+    store.stash(&payload).unwrap();
+    expire_all(&store);
+    assert_eq!(store.evict_expired().unwrap(), 1);
+    assert_eq!(wal_path.metadata().unwrap().len(), 0);
+
+    let live = store.stash(&format!("live-{}", "L".repeat(8192))).unwrap();
+    assert!(wal_path.metadata().unwrap().len() > 0);
+    let ckpt = store.checkpoint_wal().unwrap();
+    assert!(!ckpt.busy);
+    assert_eq!(wal_path.metadata().unwrap().len(), 0);
+
+    // Read-only handles reject checkpoint_wal cleanly.
+    let reader_handle = SqliteStore::open_read_only(&path).unwrap();
+    assert!(reader_handle.checkpoint_wal().is_err());
+
+    // An active concurrent read snapshot makes checkpoint_wal return busy=true
+    // immediately without waiting for BUSY_TIMEOUT.
+    let raw_reader = Connection::open(&path).unwrap();
+    raw_reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM stash;")
+        .unwrap();
+    store.stash(&format!("newer-{}", "N".repeat(8192))).unwrap();
+    let start = Instant::now();
+    let busy_ckpt = store.checkpoint_wal().unwrap();
+    let elapsed = start.elapsed();
+    assert!(busy_ckpt.busy);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "checkpoint_wal blocked for {elapsed:?}"
+    );
+    drop(raw_reader);
+
+    let final_ckpt = store.checkpoint_wal().unwrap();
+    assert!(!final_ckpt.busy);
+    assert_eq!(wal_path.metadata().unwrap().len(), 0);
+    assert!(store.retrieve(&live.key).unwrap().is_some());
+}
+
+#[test]
+fn zero_ttl_and_capacity_are_rejected_before_database_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let ttl_path = dir.path().join("zero-ttl.db");
+    let capacity_path = dir.path().join("zero-capacity.db");
+    let ttl_error = SqliteStore::with_limits(&ttl_path, 0, 1)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(ttl_error.to_string().contains(ERR_ZERO_TTL));
+    assert!(
+        ttl_error
+            .to_string()
+            .contains(&ttl_path.display().to_string())
+    );
+    let capacity_error = SqliteStore::with_limits(&capacity_path, 1, 0)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(capacity_error.to_string().contains(ERR_ZERO_CAPACITY));
+    assert!(
+        capacity_error
+            .to_string()
+            .contains(&capacity_path.display().to_string())
+    );
+    assert!(!ttl_path.exists());
+    assert!(!capacity_path.exists());
 }

@@ -10,6 +10,27 @@ For AW Preview packages, see [Install AW](../aw/installation.md).
 
 ## Install the CLI
 
+### Windows x64: try standalone Tokenless
+
+With Node.js 16.7 or later and npm, run these commands in PowerShell:
+
+```powershell
+npm install -g anolisa-tokenless
+tokenless --version
+```
+
+A version number confirms that the standalone `tokenless` command is available.
+This package does not install the `anolisa` CLI, which is not supported on native
+Windows. To try output compression in a supported agent, follow
+[QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode)
+to configure the adapter and start a new local session. For source builds, see
+[Windows build instructions](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows).
+
+For this Windows path, continue in the QwenWorkCN guide and skip the remaining CLI
+steps below.
+
+### Linux and macOS: install with Bash
+
 ```bash
 curl -fsSL https://get.agentic-os.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
@@ -20,12 +41,10 @@ can alternatively install the CLI with `sudo yum install anolisa`.
 
 ## Choose your first outcome
 
-### Reduce Agent Token usage
+The examples below are for supported Linux and macOS workflows. Windows x64
+standalone Tokenless users should follow the QwenWorkCN path above.
 
-Windows x64 users can build the native Tokenless npm packages and connect
-[QwenWorkCN local mode](../tokenless/framework-integration.md#qwenwork-windows-x64-local-mode).
-See [Windows build instructions](../../../developer-guide/en/tokenless/windows.md#build-and-test-on-windows); these packages
-are not yet published. The anolisa CLI installation above is for Linux/macOS.
+### Reduce Agent Token usage
 
 Install Tokenless, connect it to Codex, Claude Code, Qoder, OpenClaw, Hermes,
 Qwen Code, or cosh-ng, then verify a before/after Token record.
@@ -64,7 +83,8 @@ installation path. Linux-only components must be installed and run on Linux.
 
 ## Explore the installation
 
-Use the CLI to inspect the current machine and installed components:
+If you installed the `anolisa` CLI on a supported system, use it to inspect the
+current machine and installed components:
 
 ```bash
 anolisa env

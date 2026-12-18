@@ -21,32 +21,27 @@ check_docs.py - ANOLISA 文档时效性检查和选择脚本
 import os
 import sys
 import subprocess
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
 # 配置
 MAX_DAYS = 7  # 最大允许天数
-TIMEOUT = 180  # 爬取超时时间（秒）
+TIMEOUT = 420  # 爬取超时时间（秒）；必须大于 crawl_docs 自身最坏耗时
+# （13 页 × (30 秒请求超时 + 0.5 秒间隔) ≈ 396 秒），否则慢网络下每轮都被杀掉
 
 # 目录常量
 USER_CACHE_DIR = Path.home() / ".cache" / "anolisa"
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
-STATIC_DIR = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
-# 脚本目录
-STATIC_SCRIPT_DIR = Path("/usr/share/anolisa/skills/anolisa-guide/scripts")
-CURRENT_SCRIPT_DIR = Path(__file__).parent.resolve()
-
-if STATIC_SCRIPT_DIR.exists() and (STATIC_SCRIPT_DIR / "setup_env.py").exists():
-    SCRIPT_DIR = STATIC_SCRIPT_DIR
-else:
-    SCRIPT_DIR = CURRENT_SCRIPT_DIR
+# Use the helpers and reference pages shipped with this copy of the skill.
+SCRIPT_DIR = Path(__file__).resolve().parent
+STATIC_DIR = SCRIPT_DIR.parent / "reference"
 
 
 def get_crawl_time(filepath: Path) -> datetime | None:
-    """从文件中提取爬取时间"""
+    """从文件中提取爬取时间，并转换成 UTC。"""
     try:
         content = filepath.read_text(encoding='utf-8')
         for line in content.split('\n')[:10]:
@@ -59,15 +54,26 @@ def get_crawl_time(filepath: Path) -> datetime | None:
                 if len(parts) >= 2:
                     time_str = parts[1].strip().split('|')[0].strip()
                     try:
-                        return datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+                        crawl_time = datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
                     except ValueError:
                         try:
-                            return datetime.fromisoformat(time_str)
-                        except:
-                            pass
+                            crawl_time = datetime.fromisoformat(time_str)
+                        except ValueError:
+                            continue
+                    # Naive legacy timestamps are local; ISO offsets identify exact instants.
+                    return crawl_time.astimezone(timezone.utc)
         return None
     except Exception:
         return None
+
+
+def _format_crawl_time(stamp: datetime, fmt: str) -> str:
+    """Keep cache diagnostics usable outside the local clock's range."""
+    try:
+        return stamp.astimezone().strftime(fmt)
+    except (OSError, OverflowError, ValueError):
+        # get_crawl_time normalizes every parsed timestamp to UTC.
+        return stamp.strftime(fmt) + " UTC"
 
 
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
@@ -79,7 +85,7 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     if len(md_files) < 13:
         return None, f"文档不完整（{len(md_files)}/13）"
     
-    now = datetime.now()
+    now = datetime.now(timezone.utc)
     threshold = now - timedelta(days=MAX_DAYS)
     
     newest_time = None
@@ -87,6 +93,9 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
         crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
             continue
+        # A future date cannot establish when a page was actually refreshed.
+        if crawl_time > now:
+            return False, f"文档时间戳晚于当前时间（{_format_crawl_time(crawl_time, '%Y-%m-%d %H:%M:%S')}）"
         if newest_time is None or crawl_time > newest_time:
             newest_time = crawl_time
     
@@ -95,9 +104,9 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     
     if newest_time < threshold:
         days_old = (now - newest_time).days
-        return False, f"文档过期（{newest_time.strftime('%Y-%m-%d')}，已 {days_old} 天）"
+        return False, f"文档过期（{_format_crawl_time(newest_time, '%Y-%m-%d')}，已 {days_old} 天）"
     
-    return True, f"文档时效性良好（{newest_time.strftime('%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{_format_crawl_time(newest_time, '%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:
@@ -105,8 +114,32 @@ def get_venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
+def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink."""
+    candidates = [cache_dir, cache_dir.parent]
+    try:
+        rel = cache_dir.relative_to(base_dir)
+        current = base_dir
+        candidates.append(current)
+        for part in rel.parts:
+            current = current / part
+            candidates.append(current)
+    except ValueError:
+        pass
+    return any(path.is_symlink() for path in candidates)
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
+    if (
+        VENV_DIR.parent.is_symlink()
+        or not VENV_DIR.parent.is_dir()
+        or VENV_DIR.is_symlink()
+        or not VENV_DIR.is_dir()
+        or (VENV_DIR / "bin").is_symlink()
+        or not (VENV_DIR / "bin").is_dir()
+    ):
+        return False
     venv_python = get_venv_python()
     if not venv_python.exists():
         return False
@@ -182,12 +215,19 @@ def run_crawl(output_dir: Path) -> bool:
             timeout=TIMEOUT
         )
         
-        if result.returncode == 0:
-            print("[成功] 文档已更新")
-            return True
-        else:
+        if result.returncode != 0:
             print(f"[失败] {result.stderr}")
             return False
+
+        # crawl_docs.py 抓取全部失败也返回 0，缓存里可能零页或仍是爬取前的旧页。
+        # 因此以缓存实际是否新鲜为准，而不是子进程退出码。
+        fresh, msg = check_freshness(output_dir)
+        if fresh:
+            print(f"[成功] 文档已更新（{msg}）")
+            return True
+
+        print(f"[失败] 爬取未产出可用文档：{msg}")
+        return False
             
     except subprocess.TimeoutExpired:
         print("[超时] 爬取超时")
@@ -214,7 +254,10 @@ def main():
         print(f"[静态过期] {msg}")
     
     # 2. 检查用户缓存目录
-    if CACHE_DIR.exists():
+    cache_ready = False
+    if _has_symlink_cache_path(CACHE_DIR, USER_CACHE_DIR):
+        print(f"[警告] 缓存路径不能是符号链接: {CACHE_DIR}")
+    elif CACHE_DIR.is_dir():
         fresh, msg = check_freshness(CACHE_DIR)
         
         if fresh:
@@ -225,20 +268,22 @@ def main():
         
         # 缓存过期，更新缓存
         print(f"[缓存过期] {msg}")
-        if run_crawl(CACHE_DIR):
-            print(CACHE_DIR)
-            return 0
-    
-    # 3. 需要创建缓存并更新
-    print("[创建缓存] 正在准备文档...")
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    
-    if run_crawl(CACHE_DIR):
+        cache_ready = True
+    else:
+        # 3. 需要创建缓存并更新
+        print("[创建缓存] 正在准备文档...")
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            cache_ready = True
+        except OSError as e:
+            print(f"[失败] 无法创建缓存目录: {e}")
+
+    if cache_ready and run_crawl(CACHE_DIR):
         print(CACHE_DIR)
         return 0
     
     # 4. 爬取失败，使用静态文档兜底
-    if STATIC_DIR.exists():
+    if STATIC_DIR.is_dir() and any(page.is_file() for page in STATIC_DIR.glob("*.md")):
         print("[兜底] 使用静态文档")
         print(STATIC_DIR)
         return 0

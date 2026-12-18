@@ -3,7 +3,7 @@ anolisa_min_version = "0.1.16"
 
 [component]
 name = "os-skills"
-version = "0.8.1"
+version = "0.9.0"
 layer = "runtime"
 domain = "tools"
 description = "Curated OS Skill library for agent runtimes"
@@ -45,6 +45,10 @@ name = "install-openclaw"
 source = "{datadir}/skills/install-openclaw/"
 
 [[adapters.openclaw.skills]]
+name = "install-tokenless"
+source = "{datadir}/skills/install-tokenless/"
+
+[[adapters.openclaw.skills]]
 name = "setup-mcp"
 source = "{datadir}/skills/setup-mcp/"
 
@@ -52,10 +56,21 @@ source = "{datadir}/skills/setup-mcp/"
 name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
+[[adapters.openclaw.skills]]
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
 
 [[adapters.openclaw.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.openclaw.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
+
+[[adapters.openclaw.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
 
 [[adapters.openclaw.skills]]
 name = "sysom-agentsight"
@@ -97,7 +112,9 @@ source = "{datadir}/skills/alinux-admin/"
 name = "backup-restore"
 source = "{datadir}/skills/backup-restore/"
 
-
+[[adapters.openclaw.skills]]
+name = "ktuner"
+source = "{datadir}/skills/ktuner/"
 
 [[adapters.openclaw.skills]]
 name = "storage-resize"
@@ -134,6 +151,10 @@ name = "install-openclaw"
 source = "{datadir}/skills/install-openclaw/"
 
 [[adapters.hermes.skills]]
+name = "install-tokenless"
+source = "{datadir}/skills/install-tokenless/"
+
+[[adapters.hermes.skills]]
 name = "setup-mcp"
 source = "{datadir}/skills/setup-mcp/"
 
@@ -141,10 +162,21 @@ source = "{datadir}/skills/setup-mcp/"
 name = "aliyun-ecs"
 source = "{datadir}/skills/aliyun-ecs/"
 
+[[adapters.hermes.skills]]
+name = "docker-admin"
+source = "{datadir}/skills/docker-admin/"
 
 [[adapters.hermes.skills]]
 name = "kernel-dev"
 source = "{datadir}/skills/kernel-dev/"
+
+[[adapters.hermes.skills]]
+name = "mysql-admin"
+source = "{datadir}/skills/mysql-admin/"
+
+[[adapters.hermes.skills]]
+name = "redis-admin"
+source = "{datadir}/skills/redis-admin/"
 
 [[adapters.hermes.skills]]
 name = "sysom-agentsight"
@@ -186,7 +218,9 @@ source = "{datadir}/skills/alinux-admin/"
 name = "backup-restore"
 source = "{datadir}/skills/backup-restore/"
 
-
+[[adapters.hermes.skills]]
+name = "ktuner"
+source = "{datadir}/skills/ktuner/"
 
 [[adapters.hermes.skills]]
 name = "storage-resize"

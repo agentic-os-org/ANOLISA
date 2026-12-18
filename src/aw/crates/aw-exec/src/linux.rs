@@ -231,6 +231,7 @@ fn result_fifo(path: &Path) -> Result<File, Error> {
         .map_err(|e| io_error("open result pipe", e))
 }
 
+#[allow(clippy::too_many_arguments)] // Both pipe modes share the same spawn and cleanup boundary.
 pub(super) fn run(
     command: &CommandSpec,
     input: &[u8],
@@ -239,6 +240,7 @@ pub(super) fn run(
     cancelled: &AtomicBool,
     cleanup: CleanupMode,
     result_path: Option<&Path>,
+    started: impl FnOnce(),
 ) -> Result<(Output, Vec<u8>), Error> {
     crate::check_active(deadline, cancelled)?;
     if input.len() > limits.input_bytes {
@@ -249,6 +251,7 @@ pub(super) fn run(
     }
     let result_pipe = result_path.map(result_fifo).transpose()?;
     let mut child = OwnedChild::spawn(command)?;
+    started();
     let result = exchange(
         &mut child,
         input,

@@ -91,7 +91,7 @@
               "$ref": "#/$defs/toolEvent"
             },
             "permission.request": {
-              "$ref": "#/$defs/event"
+              "$ref": "#/$defs/permissionEvent"
             },
             "compact.before": {
               "$ref": "#/$defs/event"
@@ -245,6 +245,9 @@
         "guarantee": {
           "const": "native_hook"
         },
+        "explicit_hooks": {
+          "const": true
+        },
         "default_event_budget_ms": {
           "$ref": "#/$defs/positive"
         }
@@ -291,6 +294,35 @@
         },
         "argv": {
           "$ref": "#/$defs/argv"
+        },
+        "sdk": {
+          "description": "Instrumentation for one SDK application runtime. Custom profiles require application-owned tool boundaries.",
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "profile_files": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/pinnedFile" }
+            },
+            "profiles": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "not": {
+                  "pattern": "[^a-zA-Z0-9._-]"
+                }
+              }
+            }
+          }
         },
         "shutdown_grace_ms": {
           "type": "integer",
@@ -394,21 +426,21 @@
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "runtime_preloads": {
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "runtime_launchers": {
               "type": "array",
               "maxItems": 16,
               "items": {
-                "$ref": "#/$defs/qoderSdkAsset"
+                "$ref": "#/$defs/pinnedFile"
               }
             },
             "declarative_plugins": {
@@ -427,6 +459,13 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "model_transport": {
+              "type": "string",
+              "enum": [
+                "relay",
+                "direct"
+              ]
+            },
             "allow_plaintext_http_hosts": {
               "type": "array",
               "items": {
@@ -452,7 +491,7 @@
       "properties": {
         "protocol": {
           "enum": [
-            "aw-provider/v1alpha1",
+            "aw-provider/v1alpha2",
             "native-hook/v1alpha1",
             "aw-hook/v1alpha1"
           ],
@@ -470,6 +509,7 @@
         "config": {
           "type": "object"
         },
+        "include_compaction_context": { "const": true },
         "view": {
           "type": "object",
           "additionalProperties": false,
@@ -500,7 +540,7 @@
             "properties": {
               "protocol": {
                 "enum": [
-                  "aw-provider/v1alpha1",
+                  "aw-provider/v1alpha2",
                   "native-hook/v1alpha1"
                 ]
               }
@@ -636,6 +676,12 @@
         },
         "guard": {
           "const": "security.violation"
+        },
+        "approval_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 60000
         }
       }
     },
@@ -677,6 +723,8 @@
           "maxItems": 5,
           "uniqueItems": true
         },
+        "assurance": {"enum": ["enforce", "best_effort"]},
+        "optional_tool_input": {"const": true},
         "on_error": {
           "enum": [
             "report",
@@ -806,7 +854,7 @@
         }
       }
     },
-    "qoderSdkAsset": {
+    "pinnedFile": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -878,6 +926,43 @@
         }
       },
       "description": "Ordered native source reference. The Adapter owns interpretation, precedence, path resolution and update semantics. Never put credentials or literal option values in references."
+    },
+    "permissionEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "steps"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "required": {
+          "type": "boolean",
+          "default": false
+        },
+        "budget_ms": {
+          "$ref": "#/$defs/positive"
+        },
+        "steps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 0,
+          "maxItems": 128
+        },
+        "match": {
+          "$ref": "#/$defs/toolMatch"
+        },
+        "approval_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 60000
+        }
+      }
     }
   }
 }

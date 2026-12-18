@@ -142,6 +142,7 @@ mod tests {
             cmd: cmd.to_string(),
             err,
             target: None,
+            extra_targets: Vec::new(),
             command: None,
             result_tokens: None,
         }

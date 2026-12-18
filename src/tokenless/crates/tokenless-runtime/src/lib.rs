@@ -10,23 +10,28 @@ use std::time::Duration;
 
 use thiserror::Error;
 use tokenless_ccr::{SqliteStore, StashStore, extract_hash, is_valid_hash};
-use tokenless_compressors::{JsonCompressionConfig, numbers_are_exact};
+pub use tokenless_compressors::numbers_are_exact;
+use tokenless_compressors::{JsonCompressionConfig, parse_toon_input};
 use tokenless_protocol::{
-    Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse, ContentOrigin,
-    OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse, ResultKind,
-    RetrieveRequest, RetrieveResponse, ToolResultStatus,
+    AppliedOperation, Attribution as ProtocolAttribution, BeforeModelRequest, BeforeModelResponse,
+    ContentOrigin, OutputOptimization, PostToolCapabilities, PostToolRequest, PostToolResponse,
+    ResultKind, RetrieveRequest, RetrieveResponse, ToolResultStatus,
 };
 use tokenless_schema::SchemaCompressor;
 use tokenless_stats::{
-    CompressionMode, OperationType, SlsWriter, StatsRecord, StatsRecorder, ensure_state_dir,
-    estimate_tokens, get_home_dir, resolve_data_dir, validate_data_dir, validate_database_path,
+    CompressionMode, OperationType, SlsWriter, StatsRecord, StatsRecorder, TokenlessConfig,
+    ensure_state_dir, estimate_tokens, get_home_dir, resolve_data_dir, validate_data_dir,
+    validate_database_path,
 };
 
 mod entry;
 mod post_tool;
 mod taxonomy;
 
-pub use entry::{EntryOptions, EntryOutcome, dispatch_with_store, response_operation};
+pub use entry::{
+    EntryOptions, EntryOutcome, dispatch_with_store, post_tool_command_is_excluded,
+    response_operation,
+};
 use entry::{before_model_with_store, post_tool_with_outcomes, retrieve_authorized_with_store};
 use post_tool::{PostToolPipeline, PostToolPipelineConfig};
 
@@ -34,6 +39,8 @@ use post_tool::{PostToolPipeline, PostToolPipelineConfig};
 /// disposition vocabulary, re-exported verbatim so CLI, Runtime, and
 /// language bindings share one set of names and wire strings (roadmap §5.6).
 pub use tokenless_protocol::Disposition;
+/// Per-domain PreTool RTK rollout switches re-exported for runtime callers.
+pub use tokenless_stats::{DomainRolloutMode, RtkRolloutConfig};
 
 /// Maximum accepted response size, matching the standalone CLI input limit.
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
@@ -65,6 +72,10 @@ pub struct RuntimeConfig {
     pub search_path_sharing_enabled: bool,
     /// Whether command-output Git diffs may omit context with original recovery. Enabled by default.
     pub diff_compression_enabled: bool,
+    /// Whether command-output English `git status` listings are compacted losslessly. Enabled by default.
+    pub vcs_status_enabled: bool,
+    /// Whether command-output `git log` listings are compacted. Enabled by default.
+    pub vcs_log_enabled: bool,
     /// Whether complete HTML documents, and HTML inside JSON string values, are rendered as
     /// Markdown with original recovery. Enabled by default.
     pub html_extraction_enabled: bool,
@@ -74,6 +85,9 @@ pub struct RuntimeConfig {
     /// Whether structured regions inside mixed tool outputs may be compressed
     /// individually. Disabled by default.
     pub mixed_content_enabled: bool,
+    /// Command names or word prefixes excluded from PostTool command-output
+    /// compression.
+    pub exclude_commands: Vec<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -85,9 +99,12 @@ impl Default for RuntimeConfig {
             compression_enabled: true,
             search_path_sharing_enabled: true,
             diff_compression_enabled: true,
+            vcs_status_enabled: true,
+            vcs_log_enabled: true,
             html_extraction_enabled: true,
             browser_snapshot_enabled: true,
             mixed_content_enabled: false,
+            exclude_commands: Vec::new(),
         }
     }
 }
@@ -298,7 +315,10 @@ impl TokenlessRuntime {
 
         let (stats_recorder, stats_error) = if config.stats_enabled {
             let stats_path = validate_database_path(&data_dir.join("stats.db"), &[&data_dir])?;
-            match StatsRecorder::new(&stats_path) {
+            match StatsRecorder::with_retention(
+                &stats_path,
+                TokenlessConfig::load().retention_policy(),
+            ) {
                 Ok(recorder) => (Some(recorder), None),
                 Err(error) => (
                     None,
@@ -397,12 +417,16 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
             stash_enabled: true,
             rtk_launcher: None,
             rtk_data_dir: None,
+            rtk_rollout: RtkRolloutConfig::default(),
+            exclude_commands: self.config.exclude_commands.clone(),
         };
         let outcome = before_model_with_store(request, &options, self.stash_store.as_ref())?;
         record_entry_stats(
@@ -432,12 +456,16 @@ impl TokenlessRuntime {
             compression_enabled: self.config.compression_enabled,
             search_path_sharing_enabled: self.config.search_path_sharing_enabled,
             diff_compression_enabled: self.config.diff_compression_enabled,
+            vcs_status_enabled: self.config.vcs_status_enabled,
+            vcs_log_enabled: self.config.vcs_log_enabled,
             html_extraction_enabled: self.config.html_extraction_enabled,
             browser_snapshot_enabled: self.config.browser_snapshot_enabled,
             mixed_content_enabled: self.config.mixed_content_enabled,
             stash_enabled: true,
             rtk_launcher: None,
             rtk_data_dir: Some(self.data_dir.clone()),
+            rtk_rollout: RtkRolloutConfig::default(),
+            exclude_commands: self.config.exclude_commands.clone(),
         };
         let outcome =
             post_tool_with_outcomes(request, &options, self.stash_store.as_ref(), attribution)?;
@@ -582,6 +610,9 @@ impl TokenlessRuntime {
 
 /// Compress a Function Calling schema or top-level `tools` request using an optional stash store.
 ///
+/// Inputs whose numbers cannot survive parsing exactly pass through unchanged,
+/// without writing descriptions to the stash or predicting compression savings.
+///
 /// # Errors
 ///
 /// Returns [`RuntimeError`] for oversized or invalid JSON input, or if the
@@ -593,6 +624,11 @@ pub fn compress_schema_with_store(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let value: serde_json::Value = serde_json::from_str(input)?;
+    // Schema recovery stores descriptions, not numeric constraints. Decline
+    // before any stash writes when parsing would change a constraint's value.
+    if !numbers_are_exact(input) {
+        return Ok(compression_passthrough(input, estimate_tokens(input)));
+    }
     let attached_store = if compression_enabled {
         stash_store
     } else {
@@ -698,27 +734,16 @@ pub fn compress_toon(
 ) -> Result<CompressResult, RuntimeError> {
     validate_input_size(input)?;
     let before_tokens = estimate_tokens(input);
-    // Parse before the minimum-length gate: invalid JSON must fail with
-    // `RuntimeError::InvalidJson` (CLI exit code 2) regardless of payload
-    // size. The gate only skips TOON encoding; it never exempts input from
-    // JSON validation.
-    let value: serde_json::Value = serde_json::from_str(input)?;
     // Character count, not byte length: the adapter hooks measure the same
     // threshold in Unicode code points, so CJK payloads gate identically.
     if input.chars().count() < min_toon_chars {
-        return Ok(toon_passthrough(input, before_tokens));
+        // The minimum-length gate skips encoding but still validates JSON.
+        serde_json::from_str::<serde_json::Value>(input)?;
+        return Ok(compression_passthrough(input, before_tokens));
     }
-    // Numeric fidelity gate, first half: decline the payload before encoding
-    // when a source literal cannot survive a `serde_json` round trip
-    // (`1e-400` underflows, `1.234567890123456789` rounds). This is the very
-    // predicate the PostTool JSON domain applies, shared through
-    // `tokenless_compressors` so the two TOON entries cannot drift apart.
-    // TOON spec v4.4 made keyed object maps and nested record arrays short
-    // enough to win the size comparison, so such payloads now reach this
-    // entry where 0.5.0 left them as JSON.
-    if !numbers_are_exact(input) {
-        return Ok(toon_passthrough(input, before_tokens));
-    }
+    let Some(value) = parse_toon_input(input)? else {
+        return Ok(compression_passthrough(input, before_tokens));
+    };
     let compressed_output = toon_format::encode_default(&value)
         .map_err(|error| RuntimeError::ToonEncode(error.to_string()))?
         .trim_end()
@@ -732,7 +757,7 @@ pub fn compress_toon(
         && !toon_format::decode_default::<serde_json::Value>(&compressed_output)
             .is_ok_and(|decoded| decoded == value)
     {
-        return Ok(toon_passthrough(input, before_tokens));
+        return Ok(compression_passthrough(input, before_tokens));
     }
     let after_tokens = estimate_tokens(&compressed_output);
     let disposition = if compressed_output.is_empty() || after_tokens >= before_tokens {
@@ -760,12 +785,8 @@ pub fn compress_toon(
     })
 }
 
-/// Original-text result for a TOON attempt the policy declined to encode.
-///
-/// Both the minimum-length gate and the numeric fidelity gate report
-/// [`Disposition::Passthrough`]; callers that need to tell them apart
-/// compare the payload length against the same `min_toon_chars`.
-fn toon_passthrough(input: &str, before_tokens: usize) -> CompressResult {
+/// Original-text result for a compression attempt the policy declined.
+fn compression_passthrough(input: &str, before_tokens: usize) -> CompressResult {
     CompressResult {
         output: input.to_string(),
         compressed_output: input.to_string(),
@@ -859,6 +880,8 @@ pub fn compress_response_with_store(
             compression_enabled,
             search_path_sharing_enabled: false,
             diff_compression_enabled: false,
+            vcs_status_enabled: false,
+            vcs_log_enabled: false,
             html_extraction_enabled: false,
             browser_snapshot_enabled: false,
             stash_enabled: options.stash_enabled,
@@ -1081,19 +1104,7 @@ fn record_entry_stats(
         match recorder.record(&record) {
             Ok(stats_id) => {
                 if stats.disposition == Disposition::Applied && !stash_keys.is_empty() {
-                    let artifact_kind = if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::SchemaCompression)
-                    {
-                        "schema_compression"
-                    } else if stats
-                        .applied_operations
-                        .contains(&tokenless_protocol::AppliedOperation::JsonRecordReduction)
-                    {
-                        "json_record_reduction"
-                    } else {
-                        "json_truncation"
-                    };
+                    let artifact_kind = artifact_kind_for_operations(&stats.applied_operations);
                     if let Err(e) = recorder.record_artifacts(stats_id, artifact_kind, stash_keys) {
                         warn_soft(&format!(
                             "[tokenless-stats] WARNING: failed to record stash artifacts: {e}"
@@ -1111,6 +1122,46 @@ fn record_entry_stats(
     if sls_enabled {
         SlsWriter::new().write(&record);
     }
+}
+
+/// Classifies whether an applied operation can emit Stash entries.
+///
+/// Kept exhaustive so introducing a new [`AppliedOperation`] variant requires
+/// an explicit attribution decision at compile time.
+fn is_stash_producing_operation(operation: AppliedOperation) -> bool {
+    match operation {
+        AppliedOperation::SchemaCompression
+        | AppliedOperation::BuildLogReduction
+        | AppliedOperation::TabularRowReduction
+        | AppliedOperation::DiffReduction
+        | AppliedOperation::VcsLogReduction
+        | AppliedOperation::HtmlExtraction
+        | AppliedOperation::BrowserSnapshotReduction
+        | AppliedOperation::JsonRecordReduction
+        | AppliedOperation::JsonTruncation => true,
+        AppliedOperation::TerminalCleanup
+        | AppliedOperation::TabularCompaction
+        | AppliedOperation::SearchPathSharing
+        // Stage 1 vcs::status reduction is purely lossless with zero Stash writes;
+        // Stage 2 directory folding (PR-10c2) will flip this to true.
+        | AppliedOperation::VcsStatusReduction
+        | AppliedOperation::JsonCleanup
+        | AppliedOperation::Toon => false,
+    }
+}
+
+/// Selects the `compression_artifacts.compressor_id` value for an applied run.
+///
+/// Prefers the first operation that can write Stash entries so preceding
+/// lossless steps (such as ANSI cleanup or tabular compaction in mixed output)
+/// do not mask the operation that created the emitted markers.
+fn artifact_kind_for_operations(applied_operations: &[AppliedOperation]) -> &'static str {
+    applied_operations
+        .iter()
+        .copied()
+        .find(|&operation| is_stash_producing_operation(operation))
+        .or_else(|| applied_operations.first().copied())
+        .map_or("unknown", AppliedOperation::wire_str)
 }
 
 fn resolve_runtime_data_dir(explicit: Option<&Path>) -> Result<PathBuf, RuntimeError> {

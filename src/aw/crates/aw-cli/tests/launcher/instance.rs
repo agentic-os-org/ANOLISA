@@ -35,7 +35,7 @@ fn qoder_input_policy(delayed: bool) {
         "tests/fixtures/pi/submission-policy.py"
     });
     document["spec"]["providers"]["input-deny"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":[fixture.python,
             provider,fixture.root]},
         "timeout_ms":if delayed { 6000 } else { 500 },"max_output_bytes":4096,"config":{}

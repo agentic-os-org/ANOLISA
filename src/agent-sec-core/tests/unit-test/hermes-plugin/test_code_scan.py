@@ -308,6 +308,101 @@ class TestCodeScanPreToolCall:
         result = capability._on_pre_tool_call("terminal", {"command": "echo hello"})
         assert result is None
 
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ["echo hello"],
+            "echo hello",
+            {"command": None},
+            {"command": 123},
+            {"command": ["echo", "hello"]},
+        ],
+    )
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_malformed_args_failopen_without_calling_cli(
+        self, mock_cli, capability, bad_args
+    ):
+        """Non-dict args or non-string command values should fail-open."""
+        result = capability._on_pre_tool_call("terminal", bad_args)
+        assert result is None
+        mock_cli.assert_not_called()
+
+    @pytest.mark.parametrize("payload", ["null", "[]", '"ok"', "123", "true"])
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_non_object_json_response_failopen(self, mock_cli, capability, payload):
+        """Valid non-object JSON stdout from CLI should fail-open."""
+        mock_cli.return_value = CliResult(stdout=payload, stderr="", exit_code=0)
+        result = capability._on_pre_tool_call("terminal", {"command": "echo hello"})
+        assert result is None
+
+    @pytest.mark.parametrize(
+        ("scan_payload", "expected_snippet"),
+        [
+            (
+                {"verdict": "deny", "findings": None, "summary": "blocked"},
+                "[agent-sec-core] blocked",
+            ),
+            (
+                {"verdict": "deny", "findings": "not-a-list", "summary": "blocked"},
+                "[agent-sec-core] blocked",
+            ),
+            (
+                {
+                    "verdict": "deny",
+                    "findings": [None, "bad", {"rule_id": "R001", "desc_en": "Danger"}],
+                    "summary": "blocked",
+                },
+                "R001: Danger",
+            ),
+            (
+                {"verdict": "deny", "findings": [None], "summary": 42},
+                "[agent-sec-core] Code scan blocked",
+            ),
+        ],
+    )
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_malformed_findings_shape_does_not_crash(
+        self, mock_cli, capability, scan_payload, expected_snippet
+    ):
+        """Non-list findings or non-dict finding entries should not raise."""
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(scan_payload), stderr="", exit_code=0
+        )
+        result = capability._on_pre_tool_call("terminal", {"command": "rm -rf /tmp/x"})
+        assert result is not None
+        assert result["action"] == "block"
+        assert expected_snippet in result["message"]
+
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_self_protect_blocks_even_with_non_dict_findings_entries(
+        self, mock_cli, capability_observe
+    ):
+        """Malformed finding entries before self-protect must not bypass blocking."""
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": "warn",
+                    "findings": [
+                        None,
+                        "unexpected",
+                        {
+                            "rule_id": "shell-self-protect-hermes",
+                            "desc_en": "disables agent-sec plugin",
+                        },
+                    ],
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+        result = capability_observe._on_pre_tool_call(
+            "terminal",
+            {"command": "hermes plugins disable agent-sec-core-hermes-plugin"},
+        )
+        assert result is not None
+        assert result["action"] == "block"
+        assert "自我保护" in result["message"]
+
 
 class TestCodeScanSelfProtect:
     """Tests for self-protect forced block behavior."""

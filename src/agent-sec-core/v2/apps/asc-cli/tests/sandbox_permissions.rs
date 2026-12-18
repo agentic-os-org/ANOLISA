@@ -3,6 +3,9 @@
 
 use std::process::Command;
 
+#[path = "sandbox_permissions/shell_denial.rs"]
+mod shell_denial;
+
 #[test]
 fn json_and_cedar_reach_the_direct_backend_without_a_daemon() {
     run_script(DIRECT);
@@ -183,6 +186,21 @@ with os.fdopen(int(sys.argv[4]), 'w') as status:
         '--landlock', 'auto', '--image', 'unused:test', '--permissions', str(source),
         '--', '/usr/bin/true'], cwd=root, capture_output=True, text=True, timeout=20)
     assert result.returncode != 0 and '--landlock requires the linux backend' in result.stderr, result
+    for option, value in [('--image', 'alpine'), ('--memory', '512m'), ('--cpus', '2.0'),
+                          ('--pids-limit', '64'), ('--docker-cli', str(root / 'other-docker')),
+                          ('--docker-cli', '/usr/bin/docker'),
+                          ('--docker-host', 'unix:///tmp/other.sock'),
+                          ('--docker-host', 'unix:///var/run/docker.sock')]:
+        result = subprocess.run([str(cli), 'sandbox', 'run', option, value,
+            '--permissions', str(source), '--', '/usr/bin/true'],
+            cwd=root, capture_output=True, text=True, timeout=20)
+        assert result.returncode != 0 and not result.stdout, (result.stdout, result.stderr)
+        assert option + ' requires the docker backend' in result.stderr, result.stderr
+    result = subprocess.run([str(cli), 'sandbox', 'run',
+        '--permissions', str(source), '--', '/usr/bin/true'],
+        cwd=root, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 23, (result.stdout, result.stderr)
+    assert json.loads(result.stdout) == expected, result.stdout
     for text in [cedar, json.dumps({'language':'cedar','content':{'text':cedar}})]:
         source.write_text(text)
         result = subprocess.run([str(cli), 'sandbox', 'run', '--backend', 'docker',
@@ -240,7 +258,8 @@ with tempfile.TemporaryDirectory(prefix='asc-permission-hook-') as root:
     extra_file = root / 'readable'
     extra_file.touch()
     preset.write_text('permit(principal, action == SecCore::Action::"file.read", resource) '
-        'when { resource.path == %s };' % json.dumps(str(extra_file)))
+        'when { resource.path == %s };\n' % json.dumps(str(extra_file)) +
+        'permit(principal, action == SecCore::Action::"network.use", resource);')
     for index, policy in enumerate([read, read + write, json.dumps(original_json), create, '', '']):
         source.write_text(policy)
         thread = threading.Thread(target=receive)
@@ -260,6 +279,11 @@ with tempfile.TemporaryDirectory(prefix='asc-permission-hook-') as root:
     assert all(r in extended['filesystem']['rules'] for r in base['filesystem']['rules'])
     assert not any(r['path'] == str(extra_file) for r in base['filesystem']['rules'])
     assert any(r['path'] == str(extra_file) and r['rights'] == ['read'] for r in extended['filesystem']['rules'])
+    assert base['network']['mode'] == 'off' and extended['network']['mode'] == 'full'
+    resolver = str(pathlib.Path('/etc/resolv.conf').resolve(strict=True))
+    assert not any(r['path'] == resolver for r in base['filesystem']['rules'])
+    assert any(r['path'] == resolver and r['effect'] == 'allow' and r['rights'] == ['read']
+               for r in extended['filesystem']['rules']), extended
     creation = received[3]['params']['context']['requested_permissions']['filesystem']['rules']
     assert any(rule['path'] == str(root) and rule['effect'] == 'allow' and 'write' in rule['rights'] for rule in creation), creation
     assert all(rule['path'] != str(output) for rule in creation) and not output.exists(), creation
@@ -308,7 +332,7 @@ with tempfile.TemporaryDirectory(prefix='asc-cedar-real-') as root:
     def run(policy, command, envelope=False):
         if envelope:
             policy = json.dumps({'language':'cedar','content':{
-                'schema':{'schemaId':'seccore.system','revision':1},'text':policy}})
+                'schema':{'schemaId':'seccore.system','revision':3},'text':policy}})
         source.write_text(policy)
         return subprocess.run([str(cli), '--socket', str(root / 'absent.sock'),
             'sandbox', 'run', '--permissions', str(source), '--'] + command,

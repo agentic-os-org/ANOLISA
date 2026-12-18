@@ -95,7 +95,7 @@ Cosh-NG 为同一次 SkillSec Hook 调用中的初始化和查询共预留 10 �
 
 Rust V2 客户端在发送请求前校验连接对端的内核 peer UID 为 0。
 
-源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供12 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
+源码构建的 Rust `agent-sec-cli` 经 `asc-daemon` 提供 9 条 Policy、Scope、Binding 管理命令。参阅[命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md)
 和 [V2 workspace](v2/README.md)。PAP 状态保存在 SQLite 中，Binding 受理不代表策略已生效。
 默认 Policy 数据目录 `/var/log/agent-sec` 的祖先不安全时，可回退到 `/var/lib/agent-sec/policy`；
 daemon 自己拥有的叶目录权限会先修复为 `0700`。
@@ -109,9 +109,7 @@ Cedar `forbid` 删除/普通写入限制已接入翻译与部署。原生 JSON �
 Scope 保存不可变策略快照，拥有自动 Binding 创建、下发和清理生命周期。
 可通过 daemon 的 `--policy-admin-uid <UID>` 授权非 root Policy CLI 调用者；默认仍只授权 root。
 
-**兼容性变更（Breaking change）**：移除 `scope create --cgroup-id`，此前不支持 cgroup
-assignment。请更新脚本，使用 `--pid`、`--process-name`、`--executable` 或 `--cmdline-arg`
-选择目标进程；最后一种 selector 通过完整命令行参数识别由解释器承载的进程。
+发布含精确 Agent 类别的 Cedar Policy 后，daemon 自动下发进程保护。Scope 和 Binding 命令仅供查询。升级仍有手工分配的 V2 环境前，请先按[升级步骤](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)退役旧记录。
 
 V2 原生 OTel 目前仅用于本地日志关联，不提供公开 OTLP exporter。
 现有 `--trace-context` JSON 传入 Agent 归属；`--otel-context`（version 1）传入上游
@@ -144,6 +142,10 @@ agent-sec-cli intent init --allow-read '/data/**' --allow-write '/data/out/**' -
 
 输出是未批准的预览：forbid 优先于 permit，未被 permit 列出的一切默认拒绝。详见
 [Intent init 命令参考](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#intent-init从显式规则本地生成-cedar)。
+
+未发布的 V2 支持 `intent init --interactive` 在本地问答生成策略，
+`intent propose --interactive` 可用一次模型调用预填需求。
+离线验证和叠加 PAP 快照检查见[交互式需求确认与策略验证](../../docs/user-guide/zh/agent-sec-core/policy-cli.md#交互式需求确认与策略验证未发布-v2)。
 
 ## 安全防护架构
 
@@ -425,14 +427,14 @@ CLI 不会自动启动 daemon。
 
 ```bash
 agent-sec-cli scan-pii --text "contact alice@example.com" --source manual
-echo "my key is AKID1234567890" | agent-sec-cli scan-pii --stdin --format json
+echo "ALIBABA_CLOUD_ACCESS_KEY_ID=LTAI4G4W1RA4JXz2QhogRtPs" | agent-sec-cli scan-pii --stdin --format json
 agent-sec-cli scan-pii --text "card 4111111111111111" --redact-output
 agent-sec-cli scan-pii --input ./sample.log --include-low-confidence
 ```
 
 V2 在 daemon 启动时加载 `/etc/agent-sec/pii-checker/rules.yaml`，也可通过
 `agent-sec-daemon --pii-rules /absolute/path/rules.yaml` 指定其他文件；重启后更新。
-V1 保留 `~/.config/agent-sec/pii-checker/rules.yaml`。V2 报告 coverage、规则标识及 `summary.scanner_version: "2.1.2"`；
+V1 保留 `~/.config/agent-sec/pii-checker/rules.yaml`。V2 报告 coverage、规则标识及 `summary.scanner_version: "2.2.2"`；
 覆盖不完整时的 `pass` 不代表检测完整。本阶段保持 Hook 契约，不切换真实宿主，也不新增 PDP 执行控制。
 公共 CLI `--trace-context` 适配通过顶层 OTel 信封传播关联信息，不支持 `params.traceContext`。
 

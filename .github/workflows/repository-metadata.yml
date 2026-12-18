@@ -2,7 +2,7 @@ name: CI / Repository Governance
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - ".github/components.json"
       - ".github/labels.json"
@@ -30,6 +30,7 @@ on:
       - ".github/scripts/dingtalk_notification.py"
       - ".github/scripts/test_dingtalk_notification.py"
       - ".github/workflows/ci.yaml"
+      - ".github/workflows/ci-*.yaml"
       - ".github/workflows/agentsight-runner-test.yml"
       - ".github/scripts/test_merge_queue_workflows.py"
       - ".github/scripts/retry_agentsight_resource.py"
@@ -41,7 +42,7 @@ on:
       - ".github/workflows/issue-automation.yml"
       - ".github/workflows/issue-claim.yml"
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - ".github/components.json"
       - ".github/labels.json"
@@ -69,6 +70,7 @@ on:
       - ".github/scripts/dingtalk_notification.py"
       - ".github/scripts/test_dingtalk_notification.py"
       - ".github/workflows/ci.yaml"
+      - ".github/workflows/ci-*.yaml"
       - ".github/workflows/agentsight-runner-test.yml"
       - ".github/scripts/test_merge_queue_workflows.py"
       - ".github/scripts/retry_agentsight_resource.py"

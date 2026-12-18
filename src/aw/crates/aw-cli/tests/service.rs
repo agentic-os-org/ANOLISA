@@ -24,7 +24,7 @@ mod sdk_scopes;
 #[path = "service/invocations.rs"]
 mod invocations;
 
-use aw_service::{Client, Operation, Request, Server, VERSION};
+use aw_service::{Client, Operation, Request, VERSION};
 use common::{
     audit, close, event, invoke, open, second_step, Fixture, Running, PRIVATE_MARKER, TIMEOUT,
 };
@@ -103,7 +103,7 @@ fn binding_pins_explicit_context_and_preserves_native_payload() {
     let fixture = Fixture::new();
     let service = Running::start(&fixture, &fixture.document());
     let binding = fixture.bind(&service.client);
-    let value = event(&binding, "tool.after", "observe");
+    let mut value = event(&binding, "tool.after", "observe");
     let handle = open(&service.client, &binding, value.clone());
     service
         .client
@@ -111,6 +111,7 @@ fn binding_pins_explicit_context_and_preserves_native_payload() {
         .unwrap();
     close(&service.client, &handle);
     let calls = fixture.calls("invoke");
+    value["cwd"] = json!(fixture.0);
     assert_eq!(calls[0]["request"]["event"], value);
     assert_eq!(calls[0]["cwd"], fixture.0.to_str().unwrap());
     assert_eq!(
@@ -559,8 +560,8 @@ fn restart_rejects_stale_clients_and_keeps_crashed_event_incomplete() {
     fixture.assert_reaped();
     child.0.kill().unwrap();
     child.0.wait().unwrap();
-    assert!(Server::bind(serde_json::to_vec(&document).unwrap(), &state).is_err());
-    fs::remove_file(&socket).unwrap();
+    assert!(socket.exists());
+    assert!(aw_config::service_paths::semantic_socket(&socket).exists());
     let service = Running::start(&fixture, &document);
     assert_ne!(
         service.client.identity().generation,

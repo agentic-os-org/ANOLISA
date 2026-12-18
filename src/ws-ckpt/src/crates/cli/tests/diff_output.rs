@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -23,7 +23,10 @@ impl SocketDir {
             NEXT_SOCKET.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).expect("create isolated socket directory");
-        Self(path)
+        Self(
+            path.canonicalize()
+                .expect("resolve isolated socket directory"),
+        )
     }
 }
 
@@ -34,6 +37,15 @@ impl Drop for SocketDir {
 }
 
 fn run_diff(response: Response, args: &[&str]) -> (Output, Request) {
+    run_diff_from(Path::new("."), "ws-123456", response, args)
+}
+
+fn run_diff_from(
+    cwd: &Path,
+    workspace: &str,
+    response: Response,
+    args: &[&str],
+) -> (Output, Request) {
     let dir = SocketDir::new();
     let socket = dir.0.join("daemon.sock");
     let listener = UnixListener::bind(&socket).expect("bind test socket");
@@ -69,12 +81,66 @@ fn run_diff(response: Response, args: &[&str]) -> (Output, Request) {
         request
     });
     let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
-        .args(["diff", "-w", "ws-123456", "--from", "snapshot-1"])
+        .current_dir(cwd)
+        .args(["diff", "-w", workspace, "--from", "snapshot-1"])
         .args(args)
         .env("WS_CKPT_SOCKET", &socket)
         .output()
         .expect("run ws-ckpt diff");
     (output, peer.join().expect("test peer completed"))
+}
+
+fn requested_workspace(cwd: &Path, selector: &str) -> String {
+    let (output, request) = run_diff_from(cwd, selector, Response::DiffOk { changes: vec![] }, &[]);
+    assert!(output.status.success(), "{output:?}");
+    let Request::Diff { workspace, .. } = request else {
+        panic!("expected a diff request, got {request:?}");
+    };
+    workspace
+}
+
+#[test]
+fn dot_workspaces_are_relative_to_the_cli() {
+    let dir = SocketDir::new();
+    let child = dir.0.join("project");
+    std::fs::create_dir(&child).unwrap();
+    let selectors = [
+        requested_workspace(&child, "."),
+        requested_workspace(&child, ".."),
+        requested_workspace(Path::new("/"), ".."),
+    ];
+    assert_eq!(
+        selectors,
+        [child.to_str().unwrap(), dir.0.to_str().unwrap(), "/"]
+    );
+}
+
+#[test]
+fn named_workspace_symlink_is_preserved_in_the_request() {
+    let dir = SocketDir::new();
+    let live = dir.0.join("live");
+    let registered = dir.0.join("registered");
+    std::fs::create_dir(&live).unwrap();
+    std::os::unix::fs::symlink(&live, &registered).unwrap();
+    let workspace = requested_workspace(&dir.0, "./registered");
+    assert_eq!(Path::new(&workspace), registered);
+}
+
+#[test]
+fn dot_workspace_with_non_utf8_path_fails_locally() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = SocketDir::new();
+    let child = dir.0.join(std::ffi::OsStr::from_bytes(b"project-\xff"));
+    std::fs::create_dir(&child).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+        .current_dir(child)
+        .args(["diff", "-w", ".", "--from", "snapshot-1"])
+        .env("WS_CKPT_SOCKET", dir.0.join("missing.sock"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace path is not valid UTF-8"));
 }
 
 #[test]

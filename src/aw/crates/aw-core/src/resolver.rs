@@ -7,13 +7,17 @@ mod configuration;
 mod ordering_tests;
 
 pub use configuration::resolve_configuration;
-use configuration::{provider_protocol, validate_boolean_effects};
+use configuration::{
+    gap_reason_to_preflight, provider_protocol, to_selected, valid_identifier, valid_selectors,
+    validate_boolean_effects, validate_candidates,
+};
 
 use crate::admission::{AdapterCapabilities, AdmissionError, AdmittedStep, StepExecution};
 use aw_config::{
     requirements::{step_enabled, HookRequirement, StepRequirement},
     Configuration,
 };
+use aw_contracts::hook_plan::input_handoff;
 pub use aw_contracts::{
     hook_plan::{
         Coverage, CoverageGap, CoverageGapReason, CoverageGapStatus, ResolvedHookPlan,
@@ -41,12 +45,13 @@ const ERR_VER_EP: &str = "Adapter evidence requires a version and entrypoint";
 const ERR_TARGET_MISMATCH: &str = "Adapter evidence does not match the configured target";
 const ERR_SRC_ADAPTER: &str = "candidate source adapter does not match target adapter";
 const ERR_REPLACE_RES: &str = "result replacement must be the last applicable enabled event step";
-const ERR_REPLACE_IN: &str =
-    "input replacement requires a first sole-effect step and fail-closed before steps";
 
 /// Pure Hook Source resolution failures without configuration values in diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
+    /// Explicitly configured instrumentation could not be admitted.
+    #[error(transparent)]
+    Profile(AdmissionError),
     /// Desired configuration or target requirement projection failed.
     #[error(transparent)]
     Configuration(#[from] aw_config::Error),
@@ -124,26 +129,22 @@ pub fn resolve(
     requirements: &[HookRequirement<'_>],
     sources: &[SourceCapability],
 ) -> Result<ResolvedHookPlan, ResolveError> {
+    validate_candidates(adapter, sources, None)?;
+    resolve_candidates(target, adapter, requirements, sources)
+}
+
+fn resolve_candidates(
+    target: &str,
+    adapter: &str,
+    requirements: &[HookRequirement<'_>],
+    sources: &[SourceCapability],
+) -> Result<ResolvedHookPlan, ResolveError> {
     if !valid_identifier(target) {
         return Err(BadTarget("invalid target identifier"));
     }
     if !valid_identifier(adapter) {
         return Err(BadTarget("invalid adapter identifier"));
     }
-    if sources.len() > MAX_CANDIDATE_SOURCES {
-        return Err(BadSrc("candidate source set exceeds maximum capacity"));
-    }
-    let mut seen_sources = BTreeSet::new();
-    for source in sources {
-        source.validate()?;
-        if source.adapter() != adapter {
-            return Err(BadSrc(ERR_SRC_ADAPTER));
-        }
-        if !seen_sources.insert(source.source_id()) {
-            return Err(BadSrc("duplicate candidate source identifier"));
-        }
-    }
-
     let mut seen_events = BTreeSet::new();
     let mut ordered: Vec<&HookRequirement<'_>> = Vec::with_capacity(requirements.len());
     for req in requirements {
@@ -174,7 +175,8 @@ pub fn resolve(
         }
 
         let mut steps = parse_steps(req)?;
-        check_step_ordering(event, &steps, sources)?;
+        let handoff = check_step_ordering(event, &steps, sources)?;
+        configuration::select_optional(req, &mut steps, handoff, sources);
 
         let needs_native = steps.iter().any(|s| s.native);
         let mut req_fx = BTreeSet::new();
@@ -222,6 +224,7 @@ pub fn resolve(
 
         let primary = cands.iter().copied().find(|(s, c)| {
             (steps.is_empty() || s.kind() != SourceKind::Sight)
+                && (!handoff || c.post_permission)
                 && (!needs_native || s.kind() == SourceKind::Native)
                 && (!needs_ctrl || c.mode == HookAuthority::Control)
                 && need_fx.iter().all(|e| c.supports_effect(*e))
@@ -229,7 +232,7 @@ pub fn resolve(
         });
 
         let Some((primary_src, primary_cap)) = primary else {
-            let diag = diagnose_gap(&cands, needs_native, &req_fx, &need_act);
+            let diag = diagnose_gap(&cands, needs_native, handoff, &req_fx, &need_act);
             if req.required {
                 return Err(unsatisfied(event, diag));
             }
@@ -262,6 +265,12 @@ pub fn resolve(
             step.dispatch_owner = primary_src.source_id().to_owned();
         }
         satisfied.push(SatisfiedHookCoverage {
+            unavailable_optional_steps: req
+                .steps
+                .iter()
+                .filter(|step| !steps.iter().any(|active| active.step_id == step.step_id))
+                .map(|step| step.step_id.to_owned())
+                .collect(),
             event: event.to_owned(),
             required: req.required,
             control_owner: control_owner.as_ref().map(|o| o.source_id.clone()),
@@ -298,6 +307,9 @@ pub fn source_from_adapter(caps: &AdapterCapabilities) -> Result<SourceCapabilit
     if caps.version.trim().is_empty() || caps.entrypoint.trim().is_empty() {
         return Err(BadSrc(ERR_VER_EP));
     }
+    if !caps.valid_handoff() {
+        return Err(BadSrc(ERR_SURF));
+    }
     if caps
         .failure_actions
         .keys()
@@ -326,6 +338,7 @@ pub fn source_from_adapter(caps: &AdapterCapabilities) -> Result<SourceCapabilit
         hooks.insert(
             event.clone(),
             HookPointCapability {
+                post_permission: event == "tool.before" && caps.post_permission,
                 mode,
                 effects,
                 failure_actions,
@@ -399,13 +412,17 @@ pub fn resolve_shadow_preflight(
         }
     }
 
-    let source = source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?;
+    let profiles = crate::instrumentation::Profiles::load(config, target)?;
+    let source = match crate::instrumentation::admitted_source(&profiles, caps)? {
+        Some(source) => source,
+        None => source_from_adapter(caps).map_err(|_| Reject(ERR_SURF))?,
+    };
     let requirements = aw_config::requirements::project(config, target)?;
     for req in &requirements {
         if EventGate::for_event(req.event).is_none() {
             return Err(Reject("enabled event is not supported"));
         }
-        if source.hook(req.event).is_none() {
+        if source.hook(req.event).is_none() && !req.best_effort_only() {
             return Err(Reject(ERR_EVT));
         }
     }
@@ -418,8 +435,33 @@ pub fn resolve_shadow_preflight(
 
     let mut steps = Vec::new();
     for req in &requirements {
+        if req.best_effort_only()
+            && resolved.as_ref().is_ok_and(|plan| {
+                plan.coverage()
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.event == req.event)
+            })
+        {
+            continue;
+        }
+        let handoff = crate::admission::admitted_handoff(req, caps)?;
         for s in &req.steps {
-            steps.push(compile_shadow_step(spec, req, s, &source)?);
+            if s.configuration()["assurance"] == "best_effort"
+                && resolved.as_ref().is_ok_and(|plan| {
+                    plan.hooks().get(req.event).is_none_or(|point| {
+                        !point
+                            .steps
+                            .iter()
+                            .any(|candidate| candidate.step_id == s.step_id)
+                    })
+                })
+            {
+                continue;
+            }
+            let mut step = compile_shadow_step(spec, req, s, &source)?;
+            step.post_permission = handoff == Some(s.step_id);
+            steps.push(step);
         }
     }
 
@@ -430,7 +472,11 @@ pub fn resolve_shadow_preflight(
         }
         Err(_) => return Err(Reject("policy admission rejected by Hook resolver")),
     };
-    if let Some(gap) = plan.coverage().gaps.first() {
+    if let Some(gap) = plan.coverage().gaps.iter().find(|gap| {
+        !requirements
+            .iter()
+            .any(|req| req.event == gap.event && req.best_effort_only())
+    }) {
         return Err(Reject(gap_reason_to_preflight(gap.reason)));
     }
     Ok((plan, steps))
@@ -491,7 +537,7 @@ fn check_step_ordering(
     event: &str,
     steps: &[ResolvedStepPlan],
     sources: &[SourceCapability],
-) -> Result<(), ResolveError> {
+) -> Result<bool, ResolveError> {
     let enforcing = steps.iter().filter(|step| !step.shadow);
     if enforcing
         .clone()
@@ -505,24 +551,24 @@ fn check_step_ordering(
         s.hook(event)
             .is_some_and(|c| c.supports_effect(HookEffect::ReplaceInput))
     });
-    for (idx, step) in enforcing.clone().enumerate() {
-        if step.effects.contains(&HookEffect::ReplaceInput)
-            && any_replace_input
-            && !(idx == 0
-                && step.effects == [HookEffect::ReplaceInput]
-                && enforcing
-                    .clone()
-                    .all(|candidate| candidate.on_error == FailureAction::Block))
-        {
-            return Err(BadReq(ERR_REPLACE_IN));
-        }
+    if !any_replace_input {
+        return Ok(false);
     }
-    Ok(())
+    Ok(input_handoff(enforcing.map(|step| {
+        (
+            step.step_id.as_str(),
+            step.effects.iter().map(|effect| effect.as_str()),
+            step.on_error == FailureAction::Block,
+        )
+    }))
+    .map_err(BadReq)?
+    .is_some())
 }
 
 fn diagnose_gap(
     candidates: &[(&SourceCapability, &HookPointCapability)],
     needs_native: bool,
+    handoff: bool,
     requested_effects: &BTreeSet<HookEffect>,
     needed_actions: &BTreeSet<FailureAction>,
 ) -> GapDiagnosis {
@@ -530,7 +576,9 @@ fn diagnose_gap(
     ranked.sort_by_key(|(s, c)| (c.mode, s.kind(), s.source_id()));
     let ctrl = HookAuthority::Control;
     let ok_fx = |c: &HookPointCapability, e: HookEffect| {
-        c.supports_effect(e) && (!e.is_control() || c.mode == ctrl)
+        c.supports_effect(e)
+            && (!e.is_control() || c.mode == ctrl)
+            && (e != HookEffect::ReplaceInput || !handoff || c.post_permission)
     };
     let effects_ok: Vec<_> = ranked
         .iter()
@@ -564,48 +612,6 @@ fn diagnose_gap(
     (r, Vec::new(), missing)
 }
 
-fn to_selected(
-    src: &SourceCapability,
-    cap: &HookPointCapability,
-    dispatches_steps: bool,
-) -> SelectedSource {
-    SelectedSource {
-        source_id: src.source_id().to_owned(),
-        kind: src.kind(),
-        contract: src.contract().to_owned(),
-        entrypoint: src.entrypoint().to_owned(),
-        mode: cap.mode,
-        effects: cap.effects.clone(),
-        failure_actions: cap.failure_actions.clone(),
-        dispatches_steps,
-    }
-}
-
-fn valid_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-}
-
-fn valid_selectors(selectors: &[String]) -> bool {
-    !selectors.is_empty()
-        && selectors.len() <= 128
-        && selectors
-            .iter()
-            .all(|s| !s.is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control))
-}
-
-fn gap_reason_to_preflight(reason: CoverageGapReason) -> &'static str {
-    match reason {
-        CoverageGapReason::UnsupportedEvent => ERR_EVT,
-        CoverageGapReason::UnsupportedEffect => ERR_EFF,
-        CoverageGapReason::UnsupportedFailureAction => ERR_ACT,
-        CoverageGapReason::UnsupportedNativeStep => "native hook step is required",
-    }
-}
-
 fn compile_shadow_step(
     spec: &Value,
     req: &HookRequirement<'_>,
@@ -621,7 +627,7 @@ fn compile_shadow_step(
     let protocol = provider_protocol(provider);
     let ok_proto = matches!(
         protocol,
-        "aw-provider/v1alpha1" | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
+        aw_config::PROVIDER_PROTOCOL | "native-hook/v1alpha1" | aw_config::HOOK_PROTOCOL
     );
     if !ok_proto
         || provider["transport"]["type"] != "stdio"
@@ -674,6 +680,10 @@ fn compile_shadow_step(
         return Err(Reject(ERR_ACT));
     }
     Ok(AdmittedStep {
+        assurance: step_req.configuration()["assurance"]
+            .as_str()
+            .map(str::to_owned),
+        post_permission: false,
         event: event.to_owned(),
         step_id: step_req.step_id.to_owned(),
         provider: step_req.provider.to_owned(),

@@ -40,4 +40,8 @@ cosh-cli svc enable nginx --dry-run
 
 ## 状态和错误
 
+`systemctl` 查询失败时，`cosh-cli svc list` 返回 `ok: false`，退出码为 `1`。
+错误包含后端诊断；没有诊断时则包含退出状态，不会将部分输出作为成功列表返回。
+查询成功但没有匹配服务时，仍返回 `ok: true` 和空列表，退出码为 `0`。
+
 `state` 字段可以是 `Running`、`Stopped`、`Failed`、`Activating`、`Deactivating`，也可能是 systemd 提供的 `Unknown` 值。常见错误包括 `SvcNotFound`、`SvcStartFailed`、`SvcStopFailed`、`UnsupportedDistro` 和 `PermissionDenied`；恢复建议见响应中的 `error.hint`。

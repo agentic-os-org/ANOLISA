@@ -12,15 +12,15 @@
 //! `--count-by` a JSON object, `--summary` the posture text, and the default
 //! table keeps v1's kubectl columns and footer. Large `--limit` values are
 //! satisfied through bounded page requests instead of being rejected by the
-//! page-size cap, and `--count-by --offset` skips the newest rows before
-//! grouping, exactly as v1's repository did.
+//! page-size cap. `--count` and `--count-by` aggregate the full filtered set
+//! and ignore `--offset`, which pages only the list output (#6102).
 
 use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use asc_daemon_protocol::{DaemonRequest, DaemonResponse, SecQueryParams, method};
+use asc_daemon_protocol::{DaemonRequest, DaemonResponse, SecQueryParams, error_code, method};
 use clap::Args;
 use serde_json::{Map, Value, json};
 
@@ -68,6 +68,22 @@ type Window = (Option<u64>, Option<u64>);
 /// into a thousand.
 const NANOS_PER_HOUR: f64 = 3_600_000_000_000.0;
 
+/// Converts `hours` into a nanosecond span no larger than `now_ns`.
+///
+/// The clamp runs in integer space so the span can never exceed `now_ns`. The
+/// previous version compared against `now_ns as f64`, whose rounding could make
+/// the "clamped" span slightly larger than `now_ns`, underflow the following
+/// subtraction, and panic on extreme `--last-hours` values (#11863).
+fn clamped_span_ns(hours: f64, now_ns: u128) -> u128 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let requested_ns = (hours * NANOS_PER_HOUR) as u128;
+    requested_ns.min(now_ns)
+}
+
 /// Queries security events visible to the caller through `asc-daemon`.
 #[derive(Debug, Args)]
 pub struct EventsCommand {
@@ -98,7 +114,7 @@ pub struct EventsCommand {
     /// Max results (default 100).
     #[arg(long, default_value_t = 100, value_parser = |value: &str| parse_integer(value, "--limit"))]
     limit: u64,
-    /// Skip N results (default 0).
+    /// Skip N results in list output (default 0); ignored by --count/--count-by.
     #[arg(long, default_value_t = 0, value_parser = |value: &str| parse_integer(value, "--offset"))]
     offset: u64,
     /// Output only the count of matching events.
@@ -236,8 +252,9 @@ impl EventsCommand {
         self.run_list(&output, transport, stdout, stderr)
     }
 
-    /// v1's `--count`: one probe page carries the pre-pagination total; the
-    /// displayed number is what remains after the offset.
+    /// `--count`: one probe page carries the pre-pagination total, which is
+    /// the full filtered-set count. `--offset` pages only the list output, so
+    /// it is not applied here: an aggregate has no rows to skip (#6102).
     fn run_count(
         &self,
         transport: &mut dyn EventsTransport,
@@ -246,24 +263,23 @@ impl EventsCommand {
     ) -> Result<u8, EventsRunError> {
         let mut params = self.params(None, None);
         params.limit = Some(1);
-        params.offset = Some(self.offset);
         let response = Self::request(transport, method::SEC_EVENTS_LIST, &params)?;
         let Some(result) = response_result(&response, stderr) else {
             return Ok(1);
         };
         let total = result["total"].as_u64().unwrap_or_default();
-        let remaining = total.saturating_sub(self.offset);
-        writeln!(stdout, "{remaining}")?;
+        writeln!(stdout, "{total}")?;
         Ok(0)
     }
 
-    /// v1's `--count-by`: one server-side SQL aggregation.
+    /// `--count-by`: one server-side SQL aggregation over the full filtered
+    /// set.
     ///
-    /// v1 read `SQLite` directly and grouped in a single statement with the
-    /// offset applied in SQL; the daemon method now accepts the offset the
-    /// same way, so the grouped counts come from one consistent snapshot.
-    /// Offset-paginated client-side aggregation — the first cut here —
-    /// double-counts rows that concurrent writers insert between pages.
+    /// The daemon groups in a single statement, so the counts come from one
+    /// consistent snapshot. `--offset` is not forwarded: it pages only the
+    /// list output, and an aggregate has no rows to skip (#6102). Client-side
+    /// offset pagination would also double-count rows that concurrent writers
+    /// insert between pages.
     fn run_count_by(
         &self,
         field: &str,
@@ -273,7 +289,6 @@ impl EventsCommand {
     ) -> Result<u8, EventsRunError> {
         let mut params = self.params(None, None);
         params.group_by = Some(field.to_owned());
-        params.offset = Some(self.offset);
         params.include_details = None;
         let response = Self::request(transport, method::SEC_EVENTS_COUNT_BY, &params)?;
         let Some(result) = response_result(&response, stderr) else {
@@ -381,6 +396,16 @@ impl EventsCommand {
     /// cannot leave a truncated "complete" report behind. The returned code
     /// is `1` when a page failed (the failure wording already went to
     /// stderr), and the collected rows are then unusable by contract.
+    ///
+    /// The daemon bounds each response by the protocol's business frame, not
+    /// by row count, so a page that is legal by `limit` can still be rejected
+    /// once a few large records (audit events store the full scanned payload)
+    /// accumulate. When a page is rejected with `resource_exhausted`, the same
+    /// cursor is retried with half as many rows until the page fits; a single
+    /// row always fits the frame for the record sizes the write path admits.
+    /// These reads are idempotent and each attempt opens a fresh connection, so
+    /// retrying cannot duplicate or lose rows. Once a page size fits it is kept
+    /// for the remaining pages of the same traversal.
     fn fetch_pages(
         transport: &mut dyn EventsTransport,
         template: &SecQueryParams,
@@ -392,19 +417,37 @@ impl EventsCommand {
         let mut collected: Vec<Value> = Vec::new();
         let mut cursor = start_offset;
         let mut total = 0_u64;
+        let mut page_cap = PAGE_LIMIT;
         loop {
             let remaining = max_rows.saturating_sub(collected.len());
             if remaining == 0 {
                 break;
             }
-            let page = u64::try_from(remaining).unwrap_or(u64::MAX).min(PAGE_LIMIT);
+            let page = u64::try_from(remaining).unwrap_or(u64::MAX).min(page_cap);
             let mut params = template.clone();
             params.limit = Some(page);
             params.offset = Some(cursor);
             params.include_details = Some(include_details);
             let response = Self::request(transport, method::SEC_EVENTS_LIST, &params)?;
-            let Some(result) = response_result(&response, stderr) else {
-                return Ok((Vec::new(), 0, 1));
+            let result = match &response {
+                DaemonResponse::Success(success) => &success.result,
+                DaemonResponse::Error(error) => {
+                    // A page above one row can outgrow the response frame while
+                    // a smaller page of the same cursor fits, so shrink and
+                    // reissue instead of failing the whole read.
+                    if error.error.code.as_str() == error_code::RESOURCE_EXHAUSTED && page > 1 {
+                        page_cap = (page / 2).max(1);
+                        continue;
+                    }
+                    writeln!(
+                        stderr,
+                        "agent-sec-cli: events query failed: {} ({})",
+                        error.error.message(),
+                        error.error.code
+                    )
+                    .ok();
+                    return Ok((Vec::new(), 0, 1));
+                }
             };
             total = result["total"].as_u64().unwrap_or_default();
             let items = result["items"].as_array().cloned().unwrap_or_default();
@@ -463,15 +506,7 @@ impl EventsCommand {
                     .duration_since(std::time::UNIX_EPOCH)
                     .expect("the system clock is after the epoch");
                 let now_ns = now.as_nanos();
-                // The span is clamped to the epoch, so the window start never
-                // underflows; the float multiply is bounded by the same
-                // clamp, which keeps the cast exact.
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    clippy::cast_precision_loss
-                )]
-                let span_ns = (hours * NANOS_PER_HOUR).min(now_ns as f64) as u128;
+                let span_ns = clamped_span_ns(hours, now_ns);
                 (
                     Some(u64::try_from(now_ns - span_ns).expect("fits u64")),
                     Some(u64::try_from(now_ns).expect("fits u64")),
@@ -491,12 +526,7 @@ impl EventsCommand {
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("the system clock is after the epoch");
             let now_ns = now.as_nanos();
-            #[allow(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss
-            )]
-            let span_ns = (24.0_f64 * NANOS_PER_HOUR).min(now_ns as f64) as u128;
+            let span_ns = clamped_span_ns(24.0, now_ns);
             return (
                 (
                     Some(u64::try_from(now_ns - span_ns).expect("fits u64")),
@@ -506,7 +536,9 @@ impl EventsCommand {
             );
         }
         let label = match self.last_hours {
-            Some(hours) => format!("last {hours:.0} hours"),
+            // v1 prints the exact hours; formatting with ":0" rounded
+            // fractions such as 0.1 to 0 and 1.5 to 2 (#6056).
+            Some(hours) => format!("last {hours} hours"),
             None => format!(
                 "{} to {}",
                 self.since.as_deref().unwrap_or("..."),
@@ -858,8 +890,51 @@ mod tests {
     }
 
     #[test]
-    fn count_prints_the_rows_remaining_after_the_offset() {
-        let events = command(&["--count", "--offset", "2"]);
+    fn clamp_never_lets_the_span_exceed_now_ns() {
+        // Fixtures on both sides of the f64 rounding boundary: the first two
+        // values round down, `u64::MAX` and the `...129` value round up past
+        // the integer, where the old `now_ns as f64` clamp underflowed.
+        for now_ns in [
+            1_700_000_000_000_000_001_u128,
+            1_700_000_000_000_000_003_u128,
+            1_700_000_000_000_000_129_u128,
+            u128::from(u64::MAX),
+        ] {
+            assert_eq!(clamped_span_ns(f64::MAX, now_ns), now_ns);
+            assert_eq!(clamped_span_ns(1e300, now_ns), now_ns);
+            assert_eq!(clamped_span_ns(1.0, now_ns), 3_600_000_000_000);
+        }
+    }
+
+    #[test]
+    fn extreme_last_hours_clamps_to_epoch_without_panicking() {
+        // Regression for #11863: a huge window used to clamp via a rounded
+        // f64 bound, underflowing `now_ns - span_ns` and panicking on about
+        // half of all calls. Sampling repeatedly varies now_ns' low bits.
+        for arg in ["99999999999999", "1000000", "1e30"] {
+            let events = command(&["--last-hours", arg]);
+            for _ in 0..256 {
+                let (start, end) = events.window();
+                let (start, end) = (start.expect("start"), end.expect("end"));
+                assert!(
+                    start <= end,
+                    "--last-hours {arg}: start {start} > end {end}"
+                );
+            }
+            let (window, _) = events.summary_window();
+            let (start, end) = (window.0.expect("start"), window.1.expect("end"));
+            assert!(start <= end, "--summary --last-hours {arg}");
+            // These windows are far longer than the Unix epoch, so the start
+            // clamps all the way to 0 rather than underflowing.
+            assert_eq!(start, 0, "--last-hours {arg} should clamp to the epoch");
+        }
+    }
+
+    #[test]
+    fn count_ignores_offset_and_reports_the_full_total() {
+        // An aggregate has no rows to skip: --offset must not reach the wire
+        // and must not reduce the reported total (#6102).
+        let events = command(&["--count", "--offset", "3", "--category", "code_scan"]);
         let mut transport = Scripted::new(vec![page(&json!([]), 5, None)]);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -867,22 +942,38 @@ mod tests {
             .run_with(&mut transport, &mut out, &mut err)
             .expect("run");
         assert_eq!(code, 0);
-        assert_eq!(String::from_utf8(out).expect("text"), "3\n");
+        assert_eq!(String::from_utf8(out).expect("text"), "5\n");
+        assert_eq!(transport.requests.len(), 1);
+        let first = &transport.requests[0];
+        assert_eq!(first.method, "sec.events.list");
+        let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
+        assert_eq!(params.offset, None, "offset must not go on the wire");
+        assert_eq!(params.limit, Some(1), "one probe page carries the total");
+        assert_eq!(
+            params.category.as_deref(),
+            Some("code_scan"),
+            "filters stay"
+        );
     }
 
     #[test]
-    fn count_by_is_one_server_side_aggregation_with_the_offset() {
-        // v1 skipped the newest rows in SQL before grouping, in one
-        // statement. The offset rides the single `sec.events.count_by`
-        // request, and the grouped counts come from that one snapshot —
-        // offset-paginated client aggregation double-counts rows that
-        // concurrent writers insert between pages.
-        let events = command(&["--count-by", "category", "--offset", "2"]);
+    fn count_by_ignores_offset_and_counts_every_category() {
+        // With --offset 8 over 5 alpha + 5 beta events, the old behavior
+        // dropped alpha and reported only its 2 surviving rows. The aggregate
+        // must count every category over the full filtered set (#6102).
+        let events = command(&[
+            "--count-by",
+            "category",
+            "--offset",
+            "8",
+            "--event-type",
+            "sandbox_prehook",
+        ]);
         let mut transport = Scripted::new(vec![DaemonResponse::success(
             request_id(),
             json!({
                 "group_by": "category",
-                "items": [{"value": "exec", "count": 3}],
+                "items": [{"value": "alpha", "count": 5}, {"value": "beta", "count": 5}],
             }),
         )]);
         let mut out = Vec::new();
@@ -891,9 +982,9 @@ mod tests {
             .run_with(&mut transport, &mut out, &mut err)
             .expect("run");
         assert_eq!(code, 0);
-        let text = String::from_utf8(out).expect("text");
-        let parsed: Value = serde_json::from_str(&text).expect("json object");
-        assert_eq!(parsed, json!({"exec": 3}));
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(out).expect("text")).expect("json object");
+        assert_eq!(parsed, json!({"alpha": 5, "beta": 5}));
         assert_eq!(
             transport.requests.len(),
             1,
@@ -903,8 +994,40 @@ mod tests {
         assert_eq!(first.method, "sec.events.count_by");
         let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
         assert_eq!(params.group_by.as_deref(), Some("category"));
-        assert_eq!(params.offset, Some(2), "the offset went on the wire");
+        assert_eq!(params.offset, None, "offset must not go on the wire");
         assert_eq!(params.limit, None, "count_by takes no page size");
+        assert_eq!(
+            params.event_type.as_deref(),
+            Some("sandbox_prehook"),
+            "filters stay"
+        );
+    }
+
+    #[test]
+    fn list_mode_still_paginates_with_the_offset() {
+        // --offset keeps paging the ordinary list output.
+        let events = command(&["--offset", "3", "--limit", "2", "-o", "json"]);
+        let mut transport = Scripted::new(vec![page(
+            &json!([event("e1", "exec"), event("e2", "exec")]),
+            10,
+            None,
+        )]);
+        let mut out = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut Vec::new())
+            .expect("run");
+        assert_eq!(code, 0);
+        let parsed: Value =
+            serde_json::from_str(&String::from_utf8(out).expect("text")).expect("json");
+        assert_eq!(parsed.as_array().expect("array").len(), 2);
+        let first = &transport.requests[0];
+        let params: SecQueryParams = serde_json::from_value(first.params.clone()).expect("params");
+        assert_eq!(
+            params.offset,
+            Some(3),
+            "list pages from the requested offset"
+        );
+        assert_eq!(params.limit, Some(2), "list honors the page size");
     }
 
     #[test]
@@ -1020,6 +1143,115 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_page_is_retried_with_fewer_rows() {
+        // The daemon bounds a page by the response frame, not by row count, so
+        // a full page of large records (audit events carry the whole scanned
+        // payload) is rejected even at a legal `--limit`. The CLI must retry
+        // the same cursor with fewer rows rather than fail the whole read.
+        let events = command(&["--output", "json", "--limit", "100"]);
+        let mut transport = Scripted::new(vec![
+            DaemonResponse::error(
+                request_id(),
+                asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+                "response frame exceeds the configured limit",
+            ),
+            page(
+                &json!([
+                    event("e1", "exec"),
+                    event("e2", "exec"),
+                    event("e3", "exec")
+                ]),
+                3,
+                None,
+            ),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut err)
+            .expect("run");
+        assert_eq!(
+            code,
+            0,
+            "the read recovers: {}",
+            String::from_utf8_lossy(&err)
+        );
+        let parsed: Value = serde_json::from_slice(&out).expect("json array");
+        assert_eq!(parsed.as_array().expect("array").len(), 3);
+        assert_eq!(
+            transport.requests.len(),
+            2,
+            "one rejection then one fitting page"
+        );
+        let first: SecQueryParams =
+            serde_json::from_value(transport.requests[0].params.clone()).expect("params");
+        let second: SecQueryParams =
+            serde_json::from_value(transport.requests[1].params.clone()).expect("params");
+        assert_eq!(first.limit, Some(100));
+        assert_eq!(second.limit, Some(50), "the retried page halves the rows");
+        assert_eq!(second.offset, first.offset, "the same cursor is retried");
+    }
+
+    #[test]
+    fn summary_reads_through_an_oversized_first_page() {
+        // `--summary` carries full details to aggregate verdicts, so it hits
+        // the same frame limit as `-o json`; the adaptive page must let it read
+        // through rather than reporting the store as permanently unreadable.
+        let events = command(&["--summary"]);
+        let mut prompt = event("e1", "prompt_scan");
+        prompt["result"] = json!("succeeded");
+        prompt["details"] = json!({"result": {"verdict": "pass"}});
+        let mut transport = Scripted::new(vec![
+            DaemonResponse::error(
+                request_id(),
+                asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+                "response frame exceeds the configured limit",
+            ),
+            page(&json!([prompt]), 1, None),
+        ]);
+        let mut out = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut Vec::new())
+            .expect("run");
+        assert_eq!(code, 0);
+        let text = String::from_utf8(out).expect("text");
+        assert!(text.contains("Security Posture Summary"), "{text}");
+        assert_eq!(transport.requests.len(), 2);
+        let first: SecQueryParams =
+            serde_json::from_value(transport.requests[0].params.clone()).expect("params");
+        let second: SecQueryParams =
+            serde_json::from_value(transport.requests[1].params.clone()).expect("params");
+        assert_eq!(first.limit, Some(PAGE_LIMIT));
+        assert_eq!(second.limit, Some(PAGE_LIMIT / 2));
+    }
+
+    #[test]
+    fn a_single_row_that_still_exceeds_the_frame_fails_cleanly() {
+        // A lone record larger than the frame cannot be shrunk away; the CLI
+        // must surface the daemon error and print no partial report.
+        let events = command(&["--output", "json", "--limit", "1"]);
+        let mut transport = Scripted::new(vec![DaemonResponse::error(
+            request_id(),
+            asc_daemon_protocol::error_code::RESOURCE_EXHAUSTED,
+            "response frame exceeds the configured limit",
+        )]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = events
+            .run_with(&mut transport, &mut out, &mut err)
+            .expect("run");
+        assert_eq!(code, 1);
+        assert!(out.is_empty(), "no partial report on failure");
+        assert_eq!(
+            transport.requests.len(),
+            1,
+            "a single row cannot shrink further"
+        );
+        let stderr = String::from_utf8(err).expect("text");
+        assert!(stderr.contains("resource_exhausted"), "{stderr}");
+    }
+
+    #[test]
     fn the_table_render_matches_the_v1_shape() {
         let events = command(&[]);
         let mut transport = Scripted::new(vec![page(&json!([event("e1", "exec")]), 1, None)]);
@@ -1126,6 +1358,28 @@ mod tests {
         let events = command(&["--summary", "--since", "2026-01-01T00:00:00+00:00"]);
         let (_, label) = events.summary_window();
         assert_eq!(label, "2026-01-01T00:00:00+00:00 to now");
+    }
+
+    #[test]
+    fn summary_label_keeps_exact_hours_without_rounding() {
+        // v1 rendered the exact hours the user asked for: fractions stay
+        // fractional and integers lose the trailing ".0" (#6056).
+        for (arg, expected) in [
+            ("0.1", "last 0.1 hours"),
+            ("0.5", "last 0.5 hours"),
+            ("1.5", "last 1.5 hours"),
+            ("0.12345678", "last 0.12345678 hours"),
+            ("24", "last 24 hours"),
+        ] {
+            let events = command(&["--summary", "--last-hours", arg]);
+            assert_eq!(events.summary_window().1, expected, "--last-hours {arg}");
+        }
+    }
+
+    #[test]
+    fn summary_default_window_label_stays_last_24_hours() {
+        let events = command(&["--summary"]);
+        assert_eq!(events.summary_window().1, "last 24 hours");
     }
 
     #[test]

@@ -531,8 +531,9 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         write_old_index(snap_dir.path(), "ws-a", &make_index("/a"));
 
-        let blocker = state_dir.path().join(format!("{}.tmp", crate::STATE_FILE));
-        fs::create_dir(&blocker).unwrap();
+        let state_path = state_dir.path().join(crate::STATE_FILE);
+        let blocker = state_path.join("non-empty");
+        fs::create_dir_all(&blocker).unwrap();
 
         let backend = MockBackend {
             data_root: snap_dir.path().to_path_buf(),
@@ -542,7 +543,7 @@ mod tests {
             migrate_legacy_indexes_outcome(&backend, state_dir.path()),
             LegacyMigrationOutcome::Deferred
         );
-        assert!(!state_dir.path().join(crate::STATE_FILE).exists());
+        assert!(state_path.is_dir());
         let legacy = snap_dir.path().join("ws-a").join(crate::INDEX_FILE);
         assert!(
             legacy.exists(),
@@ -550,6 +551,7 @@ mod tests {
         );
 
         fs::remove_dir(&blocker).unwrap();
+        fs::remove_dir(&state_path).unwrap();
         assert_eq!(
             migrate_legacy_indexes_outcome(&backend, state_dir.path()),
             LegacyMigrationOutcome::Migrated

@@ -1,6 +1,10 @@
-use std::io::{self, BufRead, Write};
+use std::collections::hash_map::RandomState;
+use std::future::Future;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use clap::builder::{StringValueParser, TypedValueParser};
@@ -20,6 +24,7 @@ use ws_ckpt_common::{
 
 use std::cell::RefCell;
 
+mod checkpoint;
 mod rollback;
 
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
@@ -30,6 +35,9 @@ const ADVISORY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3
 /// it gets more headroom than the post-command advisory poll.
 const WATCHER_HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const DEFAULT_LIST_PAGE_LIMIT: u32 = 1000;
+/// Maximum attempts for a CLI auto-generated checkpoint ID when the daemon
+/// reports `ErrorCode::SnapshotAlreadyExists`.
+const AUTO_ID_MAX_ATTEMPTS: usize = 3;
 
 // JSON output buffer: handlers stage their payload here so main() can wrap
 // it with `elapsed_secs` and emit a single JSON object on stdout.
@@ -170,6 +178,22 @@ enum Commands {
         /// Additional metadata as JSON string
         #[arg(long)]
         metadata: Option<String>,
+
+        /// Use a registered workspace and an exact generation. Read the operation from stdin
+        #[arg(long, requires = "json", conflicts_with_all = ["snapshot", "legacy_id", "message", "metadata"])]
+        guarded: bool,
+
+        /// Return a single versioned JSON result
+        #[arg(long)]
+        json: bool,
+
+        /// Read the live generation for an exact registered path without creating a snapshot
+        #[arg(long, requires = "guarded", conflicts_with = "result")]
+        check: bool,
+
+        /// Look up a guarded operation by workspace ID and the original stdin JSON
+        #[arg(long, requires = "guarded")]
+        result: bool,
     },
 
     /// Rollback workspace to a specific snapshot
@@ -243,6 +267,10 @@ enum Commands {
         /// Opaque continuation token returned by a previous page
         #[arg(long)]
         cursor: Option<String>,
+
+        /// List newest snapshots first. Repeat this option with a reverse cursor.
+        #[arg(long)]
+        reverse: bool,
     },
 
     /// Show diff between two snapshots, or between a snapshot and the current workspace
@@ -354,11 +382,21 @@ enum PluginRuntime {
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let parse_start = std::time::Instant::now();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && checkpoint::ordinary_json_requested() {
+            let mut output = checkpoint::preflight_failure(&error.to_string());
+            output["elapsed_secs"] = serde_json::json!(parse_start.elapsed().as_secs_f64());
+            println!("{output}");
+            process::exit(error.exit_code());
+        }
+        error.exit()
+    });
     let is_daemon = matches!(cli.command, Commands::Daemon { .. });
+    let checkpoint_json = matches!(cli.command, Commands::Checkpoint { json: true, .. });
     let rollback_json = matches!(cli.command, Commands::Rollback { json: true, .. });
-    let start = std::time::Instant::now();
 
+    let start = std::time::Instant::now();
     match run(cli).await {
         Ok(()) => {
             if !is_daemon {
@@ -369,7 +407,9 @@ async fn main() {
                         map.insert("elapsed_secs".to_string(), serde_json::json!(elapsed));
                     }
                     println!("{}", serde_json::to_string_pretty(&data).unwrap());
-                    if rollback_json && !rollback::succeeded(&data) {
+                    if (rollback_json && !rollback::succeeded(&data))
+                        || (checkpoint_json && !checkpoint::succeeded(&data))
+                    {
                         process::exit(1);
                     }
                 } else {
@@ -377,7 +417,7 @@ async fn main() {
                 }
             }
             // Post-command soft advisory: best-effort, silent on failure.
-            if !rollback_json {
+            if !rollback_json && !checkpoint_json {
                 print_health_advisory_if_needed().await;
             }
         }
@@ -470,7 +510,7 @@ async fn run(cli: Cli) -> Result<()> {
             ws_ckpt_daemon::run_daemon(config).await?;
         }
         Commands::Init { workspace } => {
-            let workspace = resolve_workspace_arg(&workspace);
+            let workspace = resolve_workspace_arg(&workspace)?;
             // Catch a plain missing path here so the caller gets that answer
             // instead of the daemon's namespace-scoped one, which has to hedge
             // about shared volumes. symlink_metadata, not exists(): a dangling
@@ -492,28 +532,39 @@ async fn run(cli: Cli) -> Result<()> {
             legacy_id,
             message,
             metadata,
+            guarded,
+            json,
+            check,
+            result,
         } => {
-            let id = match (snapshot, legacy_id) {
+            if guarded {
+                emit_json(checkpoint::run_json(&workspace, check, result).await);
+                return Ok(());
+            }
+            let explicit_id = match (snapshot, legacy_id) {
                 (_, Some(legacy)) => {
                     eprintln!("Warning: --id/-i is deprecated, use --snapshot/-s instead");
-                    legacy
+                    Some(legacy)
                 }
-                (Some(s), _) => s,
-                (None, None) => generate_auto_id(),
+                (Some(s), _) => Some(s),
+                (None, None) => None,
             };
-            // Validate metadata is valid JSON if provided
-            if let Some(ref s) = metadata {
-                serde_json::from_str::<serde_json::Value>(s)
-                    .context("invalid JSON in --metadata")?;
+            let workspace = checkpoint::prepare(&workspace, metadata.as_deref());
+            if json {
+                emit_json(
+                    checkpoint::ordinary_json(workspace, explicit_id, message, metadata).await,
+                );
+                return Ok(());
             }
-            let request = Request::Checkpoint {
-                workspace: resolve_workspace_arg(&workspace),
-                id,
+            let (request, response) = execute_checkpoint_request(
+                workspace?,
+                explicit_id,
                 message,
                 metadata,
-                pin: false,
-            };
-            let response = send_request_to_daemon(&request).await?;
+                generate_auto_id,
+                |request| async move { send_request_to_daemon(&request).await },
+            )
+            .await?;
             handle_response(response, &request).await?;
         }
         Commands::Rollback {
@@ -553,7 +604,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             if preview {
                 let request = Request::RollbackPreview {
-                    workspace: resolve_workspace_arg(&workspace),
+                    workspace: resolve_workspace_arg(&workspace)?,
                     to,
                     num_ancestors,
                 };
@@ -561,7 +612,7 @@ async fn run(cli: Cli) -> Result<()> {
                 handle_rollback_preview_response(response)?;
             } else {
                 let request = Request::Rollback {
-                    workspace: resolve_workspace_arg(&workspace),
+                    workspace: resolve_workspace_arg(&workspace)?,
                     to,
                     num_ancestors,
                 };
@@ -575,7 +626,10 @@ async fn run(cli: Cli) -> Result<()> {
             force,
         } => {
             let request = Request::Delete {
-                workspace: workspace.as_deref().map(resolve_workspace_arg),
+                workspace: workspace
+                    .as_deref()
+                    .map(resolve_workspace_arg)
+                    .transpose()?,
                 snapshot,
                 force,
             };
@@ -588,30 +642,40 @@ async fn run(cli: Cli) -> Result<()> {
             orphans,
             limit,
             cursor,
+            reverse,
         } => {
-            let workspace = workspace.as_deref().map(resolve_workspace_arg);
+            let workspace = workspace
+                .as_deref()
+                .map(resolve_workspace_arg)
+                .transpose()?;
             let explicit_page = limit.is_some() || cursor.is_some();
             let page_limit = limit.unwrap_or(DEFAULT_LIST_PAGE_LIMIT);
+            let request_page = |cursor| {
+                if reverse {
+                    Request::ListPageReverse {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                } else {
+                    Request::ListPage {
+                        orphans_only: orphans,
+                        workspace: workspace.clone(),
+                        limit: page_limit,
+                        cursor,
+                    }
+                }
+            };
             if explicit_page {
-                let request = Request::ListPage {
-                    orphans_only: orphans,
-                    workspace,
-                    limit: page_limit,
-                    cursor,
-                };
-                let response = send_request_to_daemon(&request).await?;
+                let response = send_request_to_daemon(&request_page(cursor)).await?;
                 handle_list_page_response(response, &format, true)?;
             } else {
                 let mut all = Vec::new();
                 let mut next_cursor = None;
                 loop {
-                    let request = Request::ListPage {
-                        orphans_only: orphans,
-                        workspace: workspace.clone(),
-                        limit: page_limit,
-                        cursor: next_cursor.take(),
-                    };
-                    let response = send_request_to_daemon(&request).await?;
+                    let response =
+                        send_request_to_daemon(&request_page(next_cursor.take())).await?;
                     next_cursor = accept_list_page(&mut all, response)?;
                     if next_cursor.is_none() {
                         break;
@@ -627,7 +691,7 @@ async fn run(cli: Cli) -> Result<()> {
             format,
         } => {
             let request = Request::Diff {
-                workspace: resolve_workspace_arg(&workspace),
+                workspace: resolve_workspace_arg(&workspace)?,
                 from,
                 to,
             };
@@ -637,7 +701,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Status { workspace, format } => {
             let request = Request::Status {
-                workspace: workspace.as_deref().map(resolve_workspace_arg),
+                workspace: workspace
+                    .as_deref()
+                    .map(resolve_workspace_arg)
+                    .transpose()?,
             };
             let response = send_request_to_daemon(&request).await?;
             // Watcher health rides a sidecar request so the bincode status
@@ -649,7 +716,7 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Commands::Cleanup { workspace, keep } => {
             let request = Request::Cleanup {
-                workspace: resolve_workspace_arg(&workspace),
+                workspace: resolve_workspace_arg(&workspace)?,
                 keep: Some(keep),
             };
             let response = send_request_to_daemon(&request).await?;
@@ -685,15 +752,24 @@ fn get_socket_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_SOCKET_PATH))
 }
 
-/// Clap value parser that rejects empty and whitespace-only workspace strings.
-/// Stricter than `NonEmptyStringValueParser`, which only rejects `""`.
+/// Reject blank workspace selectors and expand the caller's `.` and `..`.
 fn workspace_value_parser() -> impl TypedValueParser<Value = String> {
     StringValueParser::new().try_map(|s: String| {
         if s.trim().is_empty() {
-            Err("workspace argument must not be empty or whitespace")
-        } else {
-            Ok(s)
+            return Err("workspace argument must not be empty or whitespace".to_owned());
         }
+        if matches!(s.as_str(), "." | "..") {
+            // These refer to the CLI's physical working directory. Only resolve
+            // these two selectors: a named final symlink can be the registration.
+            let path = std::fs::canonicalize(&s).map_err(|error| {
+                format!("cannot resolve workspace {s:?} from current directory: {error}")
+            })?;
+            return path
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "workspace path is not valid UTF-8".to_owned());
+        }
+        Ok(s)
     })
 }
 
@@ -711,10 +787,90 @@ fn snapshot_id_value_parser() -> impl TypedValueParser<Value = String> {
     })
 }
 
+/// Generate a unique auto checkpoint ID with a timestamp prefix and 48-bit
+/// random hex suffix (`ckpt-YYYYMMDDTHHmmss.fff-xxxxxxxxxxxx`).
 fn generate_auto_id() -> String {
-    chrono::Utc::now()
-        .format("ckpt-%Y%m%dT%H%M%S%.3f")
-        .to_string()
+    let now = chrono::Utc::now();
+    format!(
+        "{}-{:012x}",
+        now.format("ckpt-%Y%m%dT%H%M%S%.3f"),
+        auto_id_suffix(now)
+    )
+}
+
+fn auto_id_suffix(now: chrono::DateTime<chrono::Utc>) -> u64 {
+    let mut bytes = [0u8; 8];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes[..6]))
+        .is_ok()
+    {
+        return u64::from_le_bytes(bytes);
+    }
+    auto_id_fallback_suffix(now)
+}
+
+fn auto_id_fallback_suffix(now: chrono::DateTime<chrono::Utc>) -> u64 {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    process::id().hash(&mut hasher);
+    seq.hash(&mut hasher);
+    now.timestamp_subsec_nanos().hash(&mut hasher);
+    hasher.finish() & 0x0000_ffff_ffff_ffff
+}
+
+/// Send a checkpoint request, retrying with a fresh auto-generated ID when the
+/// caller omitted `--snapshot`/`--id` and the daemon reports a collision.
+///
+/// Explicit snapshot IDs are sent once without retry so duplicate caller IDs
+/// keep failing with `ErrorCode::SnapshotAlreadyExists`.
+async fn execute_checkpoint_request<G, S, Fut, E>(
+    workspace: String,
+    explicit_id: Option<String>,
+    message: Option<String>,
+    metadata: Option<String>,
+    mut generate_id: G,
+    mut send: S,
+) -> Result<(Request, Response), E>
+where
+    G: FnMut() -> String,
+    S: FnMut(Request) -> Fut,
+    Fut: Future<Output = Result<Response, E>>,
+{
+    if let Some(id) = explicit_id {
+        let request = Request::Checkpoint {
+            workspace,
+            id,
+            message,
+            metadata,
+            pin: false,
+        };
+        let response = send(request.clone()).await?;
+        return Ok((request, response));
+    }
+
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let request = Request::Checkpoint {
+            workspace: workspace.clone(),
+            id: generate_id(),
+            message: message.clone(),
+            metadata: metadata.clone(),
+            pin: false,
+        };
+        let response = send(request.clone()).await?;
+        let is_collision = matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        );
+        if !is_collision || attempt >= AUTO_ID_MAX_ATTEMPTS {
+            return Ok((request, response));
+        }
+    }
 }
 
 const ADAPTER_RELATIVE_ROOT: &str = "anolisa/adapters/ws-ckpt";
@@ -937,23 +1093,44 @@ fn handle_plugin_with_adapter_roots(action: PluginAction, adapter_roots: &[PathB
 /// the user-facing path is a symlink (e.g. `/tmp/test-ws -> /mnt/btrfs-workspace/ws-xxx`).
 /// The daemon registers the symlink path, so we must preserve it.
 ///
-/// Assumes the input has already been validated non-empty by
-/// `workspace_value_parser`; callers feeding raw strings should validate first.
-fn resolve_workspace_arg(workspace: &str) -> String {
+/// `workspace_value_parser` has already rejected blanks and expanded standalone
+/// `.` and `..` in the caller's directory.
+///
+/// A relative selector must be resolved here or not sent at all: the daemon
+/// canonicalizes a relative selector in its own working directory, so an
+/// unresolved name can select a different workspace than the caller meant.
+fn resolve_workspace_arg(workspace: &str) -> Result<String> {
+    resolve_workspace_arg_from(std::env::current_dir().ok().as_deref(), workspace)
+}
+
+/// [`resolve_workspace_arg`] against an explicit working directory, so the
+/// conversion is testable without depending on the test process's directory.
+fn resolve_workspace_arg_from(cwd: Option<&std::path::Path>, workspace: &str) -> Result<String> {
     let path = std::path::Path::new(workspace);
-    // If it looks like a workspace ID (no path separators), pass through unchanged
-    if !workspace.contains('/') && !workspace.contains('\\') {
-        return workspace.to_string();
+    // Generated workspace IDs are single `ws-...` components. Any other
+    // separator-free argument is a bare relative path, such as `relws`.
+    if !workspace.contains('/') && !workspace.contains('\\') && workspace.starts_with("ws-") {
+        return Ok(workspace.to_string());
     }
     // Convert to absolute path WITHOUT following symlinks
     if path.is_absolute() {
-        workspace.to_string()
-    } else {
-        match std::env::current_dir() {
-            Ok(cwd) => cwd.join(workspace).to_string_lossy().to_string(),
-            Err(_) => workspace.to_string(),
-        }
+        return Ok(workspace.to_string());
     }
+    let cwd = cwd.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot resolve relative workspace {workspace:?}: the current directory is unavailable"
+        )
+    })?;
+    // A lossy conversion would replace unreadable bytes with U+FFFD and name a
+    // different, valid directory, so refuse the selector instead.
+    cwd.join(workspace)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "cannot resolve relative workspace {workspace:?}: the current directory is not valid UTF-8; pass an absolute path or a workspace ID"
+            )
+        })
 }
 
 /// Send a request to the daemon via Unix Socket and receive a response
@@ -1063,10 +1240,11 @@ async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Respons
 async fn try_reload_daemon_for_view(workspace: Option<&str>) {
     silent_reload(&Request::ReloadGlobalConfig).await;
     if let Some(ws) = workspace {
-        silent_reload(&Request::ReloadWorkspacePolicy {
-            workspace: resolve_workspace_arg(ws),
-        })
-        .await;
+        // The view request below reports an unresolvable selector; the
+        // best-effort reload must not send it unresolved.
+        if let Ok(workspace) = resolve_workspace_arg(ws) {
+            silent_reload(&Request::ReloadWorkspacePolicy { workspace }).await;
+        }
     }
 }
 
@@ -1500,9 +1678,7 @@ fn handle_rollback_preview_response(response: Response) -> Result<()> {
             eprintln!("\x1b[31mError [{:?}]: {}\x1b[0m", code, message);
             process::exit(1);
         }
-        _ => {
-            eprintln!("\x1b[33mUnexpected response type\x1b[0m");
-        }
+        _ => anyhow::bail!("unexpected response type while reading rollback preview"),
     }
     Ok(())
 }
@@ -1783,7 +1959,7 @@ async fn handle_workspace_config_view(workspace: &str, format: OutputFormat) -> 
     // Align daemon snapshot with on-disk config.toml + this ws's policy.toml.
     try_reload_daemon_for_view(Some(workspace)).await;
     let req = Request::GetWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
     };
     let resp = send_request_to_daemon(&req).await?;
     print_workspace_policy_response_formatted(resp, format)
@@ -1802,7 +1978,7 @@ async fn handle_workspace_config_update(
     let asked_enable = auto_cleanup == Some(true);
     let supplied_keep = auto_cleanup_keep.is_some();
     let req = Request::PatchWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
         auto_cleanup: match auto_cleanup {
             Some(v) => PolicyFieldOp::Set(v),
             None => PolicyFieldOp::Unchanged,
@@ -1875,7 +2051,7 @@ fn disabled_warning_for(
 /// Per-ws reset: delete `policy.toml` for this workspace.
 async fn handle_workspace_config_reset(workspace: &str, format: OutputFormat) -> Result<()> {
     let req = Request::ResetWorkspacePolicy {
-        workspace: resolve_workspace_arg(workspace),
+        workspace: resolve_workspace_arg(workspace)?,
     };
     let resp = send_request_to_daemon(&req).await?;
     print_workspace_policy_response_formatted(resp, format)
@@ -1977,7 +2153,10 @@ async fn handle_global_config_view(format: OutputFormat) -> Result<()> {
     try_reload_daemon_for_view(None).await;
     let path = std::path::Path::new(CONFIG_FILE_PATH);
     let fc = load_config_file(path).map_err(|e| anyhow::anyhow!("Failed to read config: {}", e))?;
+    render_global_config_file(&fc, format)
+}
 
+fn render_global_config_file(fc: &ws_ckpt_common::FileConfig, format: OutputFormat) -> Result<()> {
     let auto_cleanup = fc.auto_cleanup.unwrap_or(DEFAULT_AUTO_CLEANUP);
     let keep = fc
         .auto_cleanup_keep
@@ -2219,81 +2398,59 @@ async fn handle_global_config_update(
         CONFIG_FILE_PATH
     ));
 
-    // Try to notify running daemon. Only the global cfg changed — no need
-    // to walk every per-ws policy.toml. The reply carries the post-reload
-    // ConfigReport so JSON mode can emit the landed state on stdout
-    // without a follow-up `Config` round-trip.
-    let mut reloaded_config: Option<ws_ckpt_common::ConfigReport> = None;
-    let mut daemon_file: Option<ws_ckpt_common::FileConfig> = None;
-    let mut reload_error: Option<String> = None;
-    match send_request_to_daemon(&Request::ReloadGlobalConfig).await {
-        Ok(Response::ReloadConfigOk { config, file }) => {
-            status_sink(format_args!(
-                "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
-            ));
-            reloaded_config = Some(config);
-            daemon_file = file;
-        }
-        Ok(Response::Error { message, .. }) => {
-            reload_error = Some(format!("daemon reload failed: {}", message));
-        }
-        Err(_) => {
-            status_sink(format_args!(
-                "\x1b[33m\u{26a0} Daemon not running, changes will take effect on next start\x1b[0m"
-            ));
-        }
-        _ => {}
-    }
-
-    // The daemon reloads CONFIG_FILE_PATH as *it* sees it. When CLI and daemon
-    // do not share that path — k8s sidecar puts them in separate container
-    // filesystems — the reload succeeds against an absent file, the daemon
-    // falls back to built-in defaults, and the policy silently never applies.
-    // Compare the file the daemon parsed against the one just written so that
-    // case surfaces as a failure instead of a green checkmark. Comparing files
-    // rather than effective values also covers the bootstrap-only image
-    // settings, which no post-reload runtime view can confirm.
-    if let Some(landed) = &daemon_file {
-        let unlanded = unlanded_global_settings(&fc, landed);
-        if !unlanded.is_empty() {
-            reload_error = Some(format!(
-                "daemon did not load the settings written to {}:\n  {}\n\
-                 The daemon reloads its own view of that path — if it runs in a \
-                 separate container or mount namespace, {} must be on a volume \
-                 shared with this CLI.",
-                CONFIG_FILE_PATH,
-                unlanded.join("\n  "),
-                CONFIG_FILE_PATH
-            ));
-        }
-    }
-
-    // Only advise a restart once the file is known to have reached the daemon;
-    // otherwise the restart would reload the same unseen file.
-    if has_img_settings && reload_error.is_none() && reloaded_config.is_some() {
+    let reply = send_request_to_daemon(&Request::ReloadGlobalConfig).await;
+    confirm_global_reload(&fc, reply, format)?;
+    status_sink(format_args!(
+        "\x1b[32m\u{2713} Daemon reloaded configuration\x1b[0m"
+    ));
+    if has_img_settings {
         status_sink(format_args!(
             "\x1b[33m\u{26a0} Note: btrfs-loop image settings (img-size, img-max-percent) require daemon restart to take effect.\x1b[0m"
         ));
     }
+    Ok(())
+}
 
-    // JSON mode emits the post-update state on stdout so callers don't need
-    // a follow-up read. Prefer the daemon's freshly-reloaded ConfigReport
-    // (single source of truth); fall back to a local view only if the
-    // daemon wasn't reachable.
+fn confirm_global_reload(
+    saved: &ws_ckpt_common::FileConfig,
+    reply: Result<Response>,
+    format: OutputFormat,
+) -> Result<()> {
+    // main sends the staged JSON to stderr on error. Keep the saved settings
+    // available for diagnostics without issuing a second reload to read them.
     if format == OutputFormat::Json {
-        match reloaded_config {
-            Some(cr) => {
-                let json = config_report_to_global_json(&cr);
-                emit_json(serde_json::to_value(&json)?);
+        match &reply {
+            Ok(Response::ReloadConfigOk { config, .. }) => {
+                emit_json(serde_json::to_value(config_report_to_global_json(config))?);
             }
-            None => handle_global_config_view(format).await?,
+            _ => render_global_config_file(saved, format)?,
         }
     }
 
-    if let Some(err) = reload_error {
-        anyhow::bail!("{}", err);
+    let landed = match reply
+        .context("could not confirm the daemon reloaded the saved global configuration")?
+    {
+        Response::ReloadConfigOk {
+            file: Some(file), ..
+        } => file,
+        Response::ReloadConfigOk { file: None, .. } => {
+            anyhow::bail!("daemon did not confirm reading the global configuration file")
+        }
+        Response::Error { message, .. } => anyhow::bail!("daemon reload failed: {message}"),
+        _ => anyhow::bail!("unexpected response to global configuration reload"),
+    };
+    let unlanded = unlanded_global_settings(saved, &landed);
+    if !unlanded.is_empty() {
+        anyhow::bail!(
+            "daemon did not load the settings written to {}:\n  {}\n\
+             The daemon reloads its own view of that path — if it runs in a \
+             separate container or mount namespace, {} must be on a volume \
+             shared with this CLI.",
+            CONFIG_FILE_PATH,
+            unlanded.join("\n  "),
+            CONFIG_FILE_PATH
+        );
     }
-
     Ok(())
 }
 
@@ -2441,9 +2598,9 @@ async fn handle_reload() -> Result<()> {
 }
 
 async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
-    let workspace = resolve_workspace_arg(workspace);
+    let workspace = resolve_workspace_arg(workspace)?;
     if !force {
-        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", workspace);
+        println!("Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.", escape_terminal_text(&workspace));
         eprint!("Proceed? [y/N] ");
         io::stderr().flush()?;
         let mut line = String::new();
@@ -2460,8 +2617,12 @@ async fn handle_unregister(workspace: &str, force: bool) -> Result<()> {
         } => {
             println!(
                 "Registration removed: {}. The live subvolume was missing; no data was restored.",
-                workspace
+                escape_terminal_text(&workspace)
             );
+            let retained_paths = retained_paths
+                .iter()
+                .map(|path| escape_terminal_text(path))
+                .collect::<Vec<_>>();
             println!(
                 "Retained recovery locations (if present): {}",
                 retained_paths.join(", ")
@@ -2529,7 +2690,8 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             for preview in &previews {
                 println!(
                     "  {} ({} snapshots)",
-                    preview.registration_path, preview.snapshot_count
+                    escape_terminal_text(&preview.registration_path),
+                    preview.snapshot_count
                 );
             }
             println!(
@@ -2566,14 +2728,16 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
                 Response::Error { code, message } => {
                     eprintln!(
                         "\x1b[31mError [{:?}] recovering {}: {}\x1b[0m",
-                        code, preview.registration_path, message
+                        code,
+                        escape_terminal_text(&preview.registration_path),
+                        message
                     );
                     failed += 1;
                 }
                 _ => {
                     eprintln!(
                         "\x1b[33mUnexpected response for {}\x1b[0m",
-                        preview.registration_path
+                        escape_terminal_text(&preview.registration_path)
                     );
                     failed += 1;
                 }
@@ -2585,8 +2749,7 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
             // RPM %preun and other automation chain destructive cleanup off
             // this exit code; a partially failed batch must not look successful.
             let summary = format!(
-                "Recover failed for {}/{} workspace(s); failed workspaces \
-                 and their snapshots are preserved for retry.",
+                "Recover failed for {}/{} workspace(s). See the errors above for recovery steps.",
                 failed,
                 workspaces.len(),
             );
@@ -2595,14 +2758,15 @@ async fn handle_recover(workspace: Option<String>, all: bool, force: bool) -> Re
         }
     } else {
         // Single workspace mode
-        let ws_arg = resolve_workspace_arg(workspace.as_deref().unwrap());
+        let ws_arg = resolve_workspace_arg(workspace.as_deref().unwrap())?;
 
         let preview = preview_recovery(ws_arg).await?;
 
         if !force {
             println!(
                 "Workspace: {} ({} snapshots)",
-                preview.registration_path, preview.snapshot_count
+                escape_terminal_text(&preview.registration_path),
+                preview.snapshot_count
             );
             println!(
                 "This restores a registered workspace and deletes its snapshots. For interrupted, unregistered init, it restores the pre-init backup and retains migrated storage for inspection.\n\
@@ -3140,8 +3304,68 @@ mod tests {
 
     #[test]
     fn resolve_workspace_arg_passes_through_non_empty() {
-        assert_eq!(resolve_workspace_arg("ws-abc123"), "ws-abc123");
-        assert_eq!(resolve_workspace_arg("/abs/path"), "/abs/path");
+        assert_eq!(resolve_workspace_arg("ws-abc123").unwrap(), "ws-abc123");
+        assert_eq!(resolve_workspace_arg("/abs/path").unwrap(), "/abs/path");
+    }
+
+    #[test]
+    fn resolve_workspace_arg_resolves_bare_relative_path() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            resolve_workspace_arg("relws").unwrap(),
+            cwd.join("relws").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_workspace_arg("./relws").unwrap(),
+            cwd.join("./relws").to_string_lossy()
+        );
+        assert_eq!(resolve_workspace_arg("ws-abc123").unwrap(), "ws-abc123");
+    }
+
+    /// A working directory that is not valid UTF-8 cannot become a daemon
+    /// selector. A lossy conversion would replace each unreadable byte with
+    /// U+FFFD and name a different, valid directory, so the relative selector
+    /// is refused before any request is sent.
+    #[test]
+    fn resolve_workspace_arg_rejects_unrepresentable_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let cwd = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/b\xffd"));
+        let error = resolve_workspace_arg_from(Some(&cwd), "relws").unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert!(!error.to_string().contains('\u{fffd}'), "{error:#}");
+        let dotted = resolve_workspace_arg_from(Some(&cwd), "./relws")
+            .unwrap_err()
+            .to_string();
+        assert!(dotted.contains("not valid UTF-8"), "{dotted}");
+        // Selectors that never touch the working directory still resolve.
+        assert_eq!(
+            resolve_workspace_arg_from(Some(&cwd), "ws-abc123").unwrap(),
+            "ws-abc123"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(Some(&cwd), "/abs/path").unwrap(),
+            "/abs/path"
+        );
+    }
+
+    #[test]
+    fn resolve_workspace_arg_rejects_relative_selector_without_cwd() {
+        let error = resolve_workspace_arg_from(None, "relws").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the current directory is unavailable"),
+            "{error:#}"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(None, "/abs/path").unwrap(),
+            "/abs/path"
+        );
+        assert_eq!(
+            resolve_workspace_arg_from(None, "ws-abc123").unwrap(),
+            "ws-abc123"
+        );
     }
 
     #[test]
@@ -3624,17 +3848,275 @@ mod tests {
         );
         assert_eq!(
             id.len(),
-            "ckpt-YYYYMMDDTHHmmss.fff".len(),
+            "ckpt-YYYYMMDDTHHmmss.fff-xxxxxxxxxxxx".len(),
             "auto id {:?} has unexpected length",
             id
         );
-        let body = &id[5..];
+        let timestamp = &id[5..24];
         assert!(
-            body.chars()
+            timestamp
+                .chars()
                 .all(|c| c.is_ascii_digit() || c == 'T' || c == '.'),
-            "auto id body {:?} contains unexpected characters",
-            body
+            "auto id timestamp {:?} contains unexpected characters",
+            timestamp
         );
+        assert_eq!(
+            id.as_bytes()[24],
+            b'-',
+            "auto id {:?} missing suffix separator",
+            id
+        );
+        let suffix = &id[25..];
+        assert_eq!(suffix.len(), 12);
+        assert!(
+            suffix
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "auto id suffix {:?} must be lowercase hex",
+            suffix
+        );
+        assert_eq!(
+            ws_ckpt_common::validate_snapshot_id(&id),
+            Ok(()),
+            "auto id {:?} must pass snapshot ID validation",
+            id
+        );
+    }
+
+    #[test]
+    fn generate_auto_id_produces_unique_ids_under_burst() {
+        use std::collections::HashSet;
+        use std::sync::{Arc, Barrier};
+
+        let threads = 16;
+        let per_thread = 8;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                (0..per_thread)
+                    .map(|_| generate_auto_id())
+                    .collect::<Vec<_>>()
+            }));
+        }
+
+        let mut ids = HashSet::with_capacity(threads * per_thread);
+        for handle in handles {
+            for id in handle.join().unwrap() {
+                assert!(ids.insert(id), "duplicate auto-generated checkpoint ID");
+            }
+        }
+        assert_eq!(ids.len(), threads * per_thread);
+    }
+
+    #[test]
+    fn auto_id_fallback_suffix_varies_within_same_timestamp() {
+        use std::collections::HashSet;
+
+        let fixed = chrono::Utc::now();
+        let mut seen = HashSet::new();
+        for _ in 0..64 {
+            let suffix = auto_id_fallback_suffix(fixed);
+            assert!(suffix <= 0x0000_ffff_ffff_ffff);
+            assert!(seen.insert(suffix), "duplicate fallback suffix");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_retries_auto_id_on_collision() {
+        use std::collections::VecDeque;
+
+        let mut candidates = VecDeque::from([
+            "ckpt-dup-1".to_string(),
+            "ckpt-dup-2".to_string(),
+            "ckpt-fresh-3".to_string(),
+        ]);
+        let mut sent = Vec::new();
+        let (request, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            Some("auto msg".to_string()),
+            Some(r#"{"k":1}"#.to_string()),
+            || candidates.pop_front().expect("candidate ID"),
+            |req| {
+                let attempt = sent.len() + 1;
+                let id = match &req {
+                    Request::Checkpoint {
+                        workspace,
+                        id,
+                        message,
+                        metadata,
+                        pin,
+                    } => {
+                        assert_eq!(workspace, "/tmp/ws-demo");
+                        assert_eq!(message.as_deref(), Some("auto msg"));
+                        assert_eq!(metadata.as_deref(), Some(r#"{"k":1}"#));
+                        assert!(!pin);
+                        id.clone()
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                sent.push(id.clone());
+                async move {
+                    if attempt < 3 {
+                        anyhow::Ok(Response::Error {
+                            code: ErrorCode::SnapshotAlreadyExists,
+                            message: format!("snapshot id '{id}' already exists in workspace"),
+                        })
+                    } else {
+                        Ok(Response::CheckpointOk { snapshot_id: id })
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent, vec!["ckpt-dup-1", "ckpt-dup-2", "ckpt-fresh-3"]);
+        assert!(matches!(
+            request,
+            Request::Checkpoint { id, .. } if id == "ckpt-fresh-3"
+        ));
+        assert!(matches!(
+            response,
+            Response::CheckpointOk { snapshot_id } if snapshot_id == "ckpt-fresh-3"
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_bounds_auto_id_retries() {
+        let mut generated = 0usize;
+        let mut attempts = 0usize;
+        let (_, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            None,
+            None,
+            || {
+                generated += 1;
+                format!("ckpt-collide-{generated}")
+            },
+            |_| {
+                attempts += 1;
+                async move {
+                    anyhow::Ok(Response::Error {
+                        code: ErrorCode::SnapshotAlreadyExists,
+                        message: "already exists".to_string(),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(generated, AUTO_ID_MAX_ATTEMPTS);
+        assert_eq!(attempts, AUTO_ID_MAX_ATTEMPTS);
+        assert!(matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_does_not_retry_explicit_id() {
+        let mut generated = 0usize;
+        let mut attempts = 0usize;
+        let (request, response) = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            Some("user-snap".to_string()),
+            None,
+            None,
+            || {
+                generated += 1;
+                "unexpected-auto".to_string()
+            },
+            |_| {
+                attempts += 1;
+                async move {
+                    anyhow::Ok(Response::Error {
+                        code: ErrorCode::SnapshotAlreadyExists,
+                        message: "snapshot id 'user-snap' already exists in workspace".to_string(),
+                    })
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(generated, 0);
+        assert_eq!(attempts, 1);
+        assert!(matches!(
+            request,
+            Request::Checkpoint { id, .. } if id == "user-snap"
+        ));
+        assert!(matches!(
+            response,
+            Response::Error {
+                code: ErrorCode::SnapshotAlreadyExists,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_checkpoint_does_not_retry_other_errors_or_ipc_failures() {
+        for reply in [
+            Response::Error {
+                code: ErrorCode::WriteLockConflict,
+                message: "active write".to_string(),
+            },
+            Response::Error {
+                code: ErrorCode::DiskSpaceInsufficient,
+                message: "no space".to_string(),
+            },
+            Response::Error {
+                code: ErrorCode::WorkspaceNotFound,
+                message: "not found".to_string(),
+            },
+            Response::CheckpointSkipped {
+                reason: "Empty workspace, no snapshot created.".to_string(),
+            },
+        ] {
+            let mut attempts = 0usize;
+            let (_, response) = execute_checkpoint_request(
+                "/tmp/ws-demo".to_string(),
+                None,
+                None,
+                None,
+                || "ckpt-auto-1".to_string(),
+                |_| {
+                    attempts += 1;
+                    let reply = reply.clone();
+                    async move { anyhow::Ok(reply) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(format!("{response:?}"), format!("{reply:?}"));
+        }
+
+        let mut ipc_attempts = 0usize;
+        let err = execute_checkpoint_request(
+            "/tmp/ws-demo".to_string(),
+            None,
+            None,
+            None,
+            || "ckpt-auto-1".to_string(),
+            |_| {
+                ipc_attempts += 1;
+                async move { Err(anyhow::anyhow!("ipc disconnected")) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(ipc_attempts, 1);
+        assert!(err.to_string().contains("ipc disconnected"));
     }
 
     #[test]
@@ -4211,13 +4693,36 @@ mod tests {
         let cli = Cli::try_parse_from(["ws-ckpt", "list"]).unwrap();
         match cli.command {
             Commands::List {
-                workspace, format, ..
+                workspace,
+                format,
+                reverse,
+                ..
             } => {
                 assert!(workspace.is_none());
                 assert_eq!(format, "table");
+                assert!(!reverse);
             }
             _ => panic!("expected List"),
         }
+    }
+
+    #[test]
+    fn list_parses_reverse_with_a_continuation() {
+        let command = Cli::try_parse_from([
+            "ws-ckpt",
+            "list",
+            "--reverse",
+            "--limit",
+            "20",
+            "--cursor",
+            "opaque",
+        ])
+        .unwrap();
+        assert!(matches!(
+            command.command,
+            Commands::List { reverse: true, limit: Some(20), cursor: Some(cursor), .. }
+                if cursor == "opaque"
+        ));
     }
 
     #[test]
@@ -4683,6 +5188,69 @@ mod tests {
                 ..Default::default()
             },
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn global_reload_fails_if_peer_reads_request_then_disconnects() {
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        let frame = encode_frame(&Request::ReloadGlobalConfig).unwrap();
+        let disconnect = async move {
+            let length = peer.read_u32_le().await.unwrap();
+            let mut payload = vec![0; length as usize];
+            peer.read_exact(&mut payload).await.unwrap();
+            assert!(matches!(
+                decode_payload(&payload).unwrap(),
+                Request::ReloadGlobalConfig
+            ));
+        };
+        let (reply, ()) = tokio::join!(exchange_frame(&mut client, &frame), disconnect);
+        let saved = img_config(Some(47), None);
+        let err = confirm_global_reload(&saved, reply, OutputFormat::Json).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to read response length"));
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 47);
+    }
+
+    #[test]
+    fn global_reload_requires_the_daemons_copy_of_the_saved_file() {
+        let saved = img_config(Some(47), None);
+        let ack = |file| {
+            Ok(Response::ReloadConfigOk {
+                config: ws_ckpt_common::ConfigReport {
+                    mount_path: "/mnt/ckpt".into(),
+                    socket_path: "/run/ckpt.sock".into(),
+                    log_level: "info".into(),
+                    auto_cleanup: false,
+                    auto_cleanup_keep: CleanupRetention::Count(20),
+                    auto_cleanup_interval_secs: 600,
+                    health_check_interval_secs: 60,
+                    // The live image size takes effect only at the next bootstrap.
+                    img_size: 30,
+                    img_max_percent: 40.0,
+                },
+                file,
+            })
+        };
+        confirm_global_reload(&saved, ack(Some(saved.clone())), OutputFormat::Json).unwrap();
+        assert_eq!(take_json_output().unwrap()["img_size_gb"], 30);
+
+        for (reply, expected) in [
+            (ack(None), "did not confirm reading"),
+            (ack(Some(img_config(Some(30), None))), "img-size"),
+            (
+                Ok(Response::CleanupOk { removed: vec![] }),
+                "unexpected response",
+            ),
+            (
+                Ok(Response::Error {
+                    code: ErrorCode::InternalError,
+                    message: "cannot read config".into(),
+                }),
+                "cannot read config",
+            ),
+        ] {
+            let err = confirm_global_reload(&saved, reply, OutputFormat::Text).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err:#}");
         }
     }
 

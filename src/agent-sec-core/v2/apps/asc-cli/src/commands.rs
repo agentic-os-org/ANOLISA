@@ -9,6 +9,8 @@ mod gateway;
 mod inject_credential;
 mod intent;
 mod key;
+#[cfg(target_os = "linux")]
+pub(crate) mod landlock;
 mod observability;
 mod policy;
 mod scan_code;
@@ -27,6 +29,7 @@ pub use self::events::{EventsCommand, EventsRunError, EventsTransport};
 pub(crate) use self::gateway::GatewayCommand;
 pub(crate) use self::inject_credential::InjectCredentialCommand;
 pub use self::intent::IntentFailure;
+pub(crate) use self::intent::propose_shell_policy;
 pub use self::key::KeyCommand;
 pub use self::policy::DefaultPolicy;
 use self::policy::PolicyCommand;
@@ -44,6 +47,9 @@ pub(crate) enum Command {
     /// Run a command locally with explicitly supplied sandbox permissions.
     #[command(subcommand)]
     Sandbox(crate::sandbox::SandboxCommand),
+    /// Launch a program locally with a Landlock file access policy.
+    #[cfg(target_os = "linux")]
+    Landlock(landlock::LandlockRun),
     /// Generate unapproved Cedar: daemon proposals from tasks, local init from explicit rules.
     #[command(subcommand)]
     Intent(intent::IntentCommand),
@@ -53,7 +59,7 @@ pub(crate) enum Command {
     /// Manage authored Policy templates.
     #[command(subcommand)]
     Policy(PolicyCommand),
-    /// Manage Scope process selectors and Policy assignments.
+    /// Inspect automatically derived process assignments.
     #[command(subcommand)]
     Scope(ScopeCommand),
     /// Manage Binding desired state; acceptance does not imply enforcement.
@@ -77,8 +83,7 @@ pub(crate) enum Command {
     Gateway(GatewayCommand),
     /// Inject a credential in one step from a packaged template (root only).
     ///
-    /// Generates a fake, registers per-run token paths, creates the Policy and
-    /// Scope; it does not enable the gateway.
+    /// Generates a fake and publishes the credential Policy for the selected Agent.
     InjectCredential(InjectCredentialCommand),
     /// Generate fake credentials locally without sending tokens to a daemon.
     #[command(subcommand)]
@@ -113,6 +118,25 @@ impl LocalCommand<'_> {
 }
 
 impl Command {
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn landlock(&self) -> Option<&landlock::LandlockRun> {
+        match self {
+            Self::Landlock(command) => Some(command),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_landlock(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.landlock().is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     pub(crate) const fn sandbox(&self) -> Option<&crate::sandbox::SandboxCommand> {
         match self {
             Self::Sandbox(command) => Some(command),
@@ -165,6 +189,8 @@ impl Command {
             Self::Capabilities(_) | Self::Sandbox(_) | Self::Key(_) => {
                 Err(InputError::LocalCommand)
             }
+            #[cfg(target_os = "linux")]
+            Self::Landlock(_) => Err(InputError::LocalCommand),
             // Gateway commands own their transport and response rendering.
             Self::Gateway(_) => Err(InputError::Gateway(
                 "gateway commands run through their own transport".into(),

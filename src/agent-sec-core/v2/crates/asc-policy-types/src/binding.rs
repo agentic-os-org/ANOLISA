@@ -234,17 +234,73 @@ fn illegal_status(operation: &str, status: BindingStatus) -> ValidationError {
     ValidationError::new("status", format!("cannot {operation} from {status:?}"))
 }
 
+/// Source statement omitted from a deployable target plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkippedStatement {
+    pub statement_id: String,
+    pub code: String,
+}
+
+/// Observed translation result for a single PEP route.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub enum TranslateStatus {
+    Succeeded,
+    Partial { skipped: Vec<SkippedStatement> },
+    Failed { error: crate::target::Failure },
+}
+
+/// Unknown means a dispatched operation has no confirmed result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "state",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub enum DeployStatus {
+    Succeeded,
+    Failed {
+        error: crate::target::Failure,
+    },
+    Unknown {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<crate::target::Failure>,
+    },
+}
+
+/// Latest Apply attempt on this route for the current Binding revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentStatus {
+    pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<TranslateStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<DeployStatus>,
+}
+
 /// Lifecycle and its current explanation are one repository value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BindingLifecycle {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deployments: Vec<DeploymentStatus>,
     pub phase: BindingStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::target::Failure>,
 }
 impl From<BindingStatus> for BindingLifecycle {
     fn from(phase: BindingStatus) -> Self {
-        Self { phase, error: None }
+        Self {
+            phase,
+            error: None,
+            deployments: Vec::new(),
+        }
     }
 }
 impl std::ops::Deref for BindingLifecycle {

@@ -106,7 +106,7 @@ plugin=QwenPawPlugin(instance)
                 )
                 document = json.loads(config.read_text())
                 document["spec"]["providers"]["policy"] = {
-                    "protocol": "aw-provider/v1alpha1",
+                    "protocol": "aw-provider/v1alpha2",
                     "config": {"deny_file": str(root / "deny")},
                     "transport": {
                         "type": "stdio",
@@ -281,10 +281,11 @@ plugin=QwenPawPlugin(instance)
                         result = turn(
                             self, root, evidence, ports[0], mode, "execute_shell_command", arguments
                         )
-                    self.assertEqual(
-                        result["state"], "denied" if mode == "denied" else "success", result
-                    )
-                    if mode == "denied":
+                    # A live Task keeps its blocking policy across transport loss.
+                    # Explicitly detached replies have no admitted policy.
+                    denied = mode in ("during", "denied")
+                    self.assertEqual(result["state"], "denied" if denied else "success", result)
+                    if denied:
                         self.assertFalse(marker.exists())
                     else:
                         self.assertEqual(marker.read_text(), "x")

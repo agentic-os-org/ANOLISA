@@ -333,7 +333,7 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
     assert_eq!(queue.bytes, bytes);
 
     let session = "00000000-0000-0000-0000-000000000001";
-    mapper.process_filewrite(&FileWriteEvent {
+    let session_write = FileWriteEvent {
         timestamp_ns: 2_000_000_000,
         pid: PID,
         tid: PID,
@@ -343,7 +343,8 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
         filename: format!("{session}.jsonl"),
         cgroup_id: 0,
         buf: br#"{"responseId":"busy-call-0"}"#.to_vec(),
-    });
+    };
+    mapper.process_filewrite(&session_write);
     blocker.execute_batch("ROLLBACK").unwrap();
     for mut expected in expected {
         let (events, fixup) = queue
@@ -376,6 +377,24 @@ fn busy_local_completions_survive_retry_and_deliver_each_external_record_once() 
             .retry_local_completion(&store, &mapper, std::time::Instant::now(), true)
             .is_none()
     );
+    // A SQLite-only retry already has its final session at enqueue time.
+    let (resolved, _) = delivery_fixture("resolved-before-retry", &mapper, false);
+    assert!(resolved.pending_response_id.is_none());
+    let original = serde_json::to_value(&resolved.events[0]).unwrap();
+    assert!(
+        queue
+            .queue_local_completion(resolved, &store, &limits)
+            .is_ok()
+    );
+    mapper.process_filewrite(&FileWriteEvent {
+        filename: "00000000-0000-0000-0000-000000000002.jsonl".into(),
+        ..session_write
+    });
+    let (events, fixup) = queue
+        .retry_local_completion(&store, &mapper, std::time::Instant::now(), true)
+        .unwrap();
+    assert!(fixup.is_none());
+    assert_eq!(serde_json::to_value(&events[0]).unwrap(), original);
     drop(rows);
     drop(blocker);
     drop(store);
@@ -542,6 +561,57 @@ fn prefixes() -> [&'static [u8]; 3] {
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{",
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{",
     ]
+}
+
+#[test]
+fn crash_interruption_is_exported_once_per_inserted_event() {
+    let _guard = crate::genai::logtail::tests::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::genai::logtail::set_dynamic_logtail_path("");
+    let dir = super::tests::unique_tmp_dir("crash-export");
+    let target = dir.join("events.jsonl");
+    crate::genai::logtail::set_dynamic_logtail_path(target.to_str().unwrap());
+    let interruptions = InterruptionStore::new_with_path(&dir.join("interruptions.db")).unwrap();
+    let pending = vec![(
+        "call-crash".to_string(),
+        Some("session-crash".to_string()),
+        None,
+        Some("conversation-crash".to_string()),
+    )];
+
+    record_agent_crash_interruptions(
+        PID,
+        "fixture",
+        ProcessExitStatus::decode(9),
+        &pending,
+        &interruptions,
+        None,
+    );
+
+    let crashes = interruptions
+        .list(0, i64::MAX, None, Some("agent_crash"), None, None, 100)
+        .unwrap();
+    assert_eq!(crashes.len(), 1);
+    let crash_id = crashes[0].interruption_id.clone();
+    let export_count = std::fs::read_to_string(&target)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| {
+            record
+                .get("agentsight.interruption.id")
+                .and_then(serde_json::Value::as_str)
+                == Some(crash_id.as_str())
+        })
+        .count();
+    assert_eq!(
+        export_count, 1,
+        "one inserted crash must produce exactly one logtail record"
+    );
+
+    crate::genai::logtail::set_dynamic_logtail_path("");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -126,6 +126,24 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
     Some(out.iter().collect())
 }
 
+// The kernel follows the returned bytes in the caller's mount namespace.
+// A leading `..` has a known parent inside this view. After a named component,
+// another symlink can change directories, so its parent is no longer known.
+pub(crate) fn target_stays_in_view(link_relative_path: &Path, target: &Path) -> bool {
+    let mut parents_left = link_relative_path
+        .parent()
+        .map_or(0, |p| p.components().count());
+    for component in target.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir if parents_left > 0 => parents_left -= 1,
+            Component::Normal(_) => parents_left = 0,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Lexically resolve a relative symlink target inside its own skill and
 /// return the resulting path **relative to the skill root** when it
 /// stays inside that skill.

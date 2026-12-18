@@ -1,7 +1,7 @@
 //! New-prefix upgrades retain legacy registrations and rollback payloads in a shared database.
 
 use super::{failure, make_private_dir, success, Fixture};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
@@ -67,7 +67,12 @@ fn new_prefix_upgrade_preserves_legacy_payloads_and_empty_registrations() {
         let database = fixture
             .root
             .join("package-state/aw/packages/installed.json");
-        let original: Value = serde_json::from_slice(&fs::read(&database).unwrap()).unwrap();
+        let mut original: Value = serde_json::from_slice(&fs::read(&database).unwrap()).unwrap();
+        if !empty {
+            original["installations"][0]["packages"][0]["provider"]["protocol"] =
+                json!("aw-provider/v1alpha1");
+            fs::write(&database, serde_json::to_vec(&original).unwrap()).unwrap();
+        }
         let fresh = fixture.root.join("new-prefix");
         success(
             fixture

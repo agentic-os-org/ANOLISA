@@ -8,7 +8,10 @@ import pytest
 from agent_sec_cli.skill_score.contracts import ContractError
 from agent_sec_skill_score_runtime import files, resources
 from agent_sec_skill_score_runtime.egress import prepare_egress
-from agent_sec_skill_score_runtime.secrets import scrub_artifacts
+from agent_sec_skill_score_runtime.secrets import (
+    _redact_secret_bytes,
+    scrub_artifacts,
+)
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "directory-link", "fifo"])
@@ -67,12 +70,24 @@ def test_scrub_does_not_follow_links_and_removes_actual_resolved_keys(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "exact-test-secret")
-    (tmp_path / "log").write_text("exact-test-secret\x00binary")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "exact-test-secret-longer")
+    (tmp_path / "log").write_bytes(b"exact-test-secret-longer\x00exact-test-secret")
     scrub_artifacts(tmp_path)
-    assert (tmp_path / "log").read_bytes() == b"[REDACTED]\x00binary"
+    assert (tmp_path / "log").read_bytes() == b"[REDACTED]\x00[REDACTED]"
     (tmp_path / "link").symlink_to(tmp_path / "log")
     with pytest.raises(OSError):
         scrub_artifacts(tmp_path)
+
+
+def test_redact_secret_bytes_removes_overlapping_values_in_full() -> None:
+    short = b"exact-test-secret"
+    long = b"exact-test-secret-longer"
+    keys = (short, b"", long, short)
+    content = long + b"\xff\x00" + short
+    expected = b"[REDACTED]\xff\x00[REDACTED]"
+
+    assert _redact_secret_bytes(content, keys) == expected
+    assert _redact_secret_bytes(content, keys[::-1]) == expected
 
 
 def test_secret_in_artifact_name_cannot_be_published(tmp_path, monkeypatch):

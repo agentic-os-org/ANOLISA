@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { Instance } from "@anolisa/aw-sdk";
+import { LanguageSource } from "@anolisa/aw-sdk/sources";
 const capabilities = {
   adapter: "sdk",
   version: "aw-hook-source/v1",
   entrypoint: "application",
   events: {
+    "model.before_request": ["observe", "block"],
+    "compact.before": ["observe"],
     "session.start": ["observe"],
     "turn.stop": ["observe", "block"],
     "session.end": ["observe"],
@@ -55,6 +58,33 @@ async function main() {
   let task;
   try {
     assert.equal(await instance.connect(), true);
+    const source = new LanguageSource(instance);
+    await source.withSession({ sessionId: "restored" }, async (session) => {
+      for (const sessionEpoch of ["first-open", "resumed"]) {
+        await session.sessionStart({ sessionEpoch });
+        await session.compactBefore("manual", {
+          id: sessionEpoch,
+          context: { scope: "history", messages: [{text: "private-" + sessionEpoch}] },
+        });
+        await session.sessionEnd("owner_closed", { sessionEpoch });
+        await assert.rejects(session.sessionEnd("owner_closed", { sessionEpoch }),
+          error => ["native_event_closed", "step_unknown_or_claimed"].includes(error.code));
+      }
+    });
+    await source.withSession({ sessionId: "model" }, async (session) => {
+      for (const [index, model] of ["allowed", "fault", "denied", "allowed"].entries()) {
+        const body = '{"model": "' + model + '", "input": "测试"}';
+        const result = await session.beforeModelRequest({
+          requestId: "logical", attempt: index + 1, api: "responses", model, body,
+        });
+        assert.equal(result.coverage, "checked");
+        if (result.decision === "continue") {
+          const response = await fetch(process.argv[3], { method: "POST", body });
+          assert.equal(response.status, 204);
+        } else assert.equal(result.decision, "block");
+      }
+    });
+    await source.close();
     task = await instance.task();
     assert.deepEqual(await task.emit("session.start", { session_id: "session" }),
       { decision: "continue", coverage: "checked" });

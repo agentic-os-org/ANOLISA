@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -33,6 +35,34 @@ from .parallel import (reset_services_with_offset,
                        start_mock_services_with_offset)
 from .skill_generator import cleanup_task_skill
 from .tool_injector import ToolInjector
+
+_INITIAL_OPENCLAW_CONFIG = OPENCLAW_CONFIG
+
+
+def _resolve_config_path(
+    config_path: str | Path | None = None,
+    context: Any = None,
+) -> str:
+    """Resolve the target OpenClaw config path.
+
+    Precedence:
+    1. Explicit *config_path* argument
+    2. ``context.config_path`` when present on *context*
+    3. Overridden module-level ``OPENCLAW_CONFIG``
+    4. ``OPENCLAW_CONFIG`` environment variable
+    5. Default ``~/.openclaw/openclaw.json``
+    """
+    if config_path:
+        return os.path.expanduser(os.fspath(config_path))
+    ctx_config = getattr(context, "config_path", None) if context is not None else None
+    if ctx_config:
+        return os.path.expanduser(os.fspath(ctx_config))
+    if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
+        return os.path.expanduser(os.fspath(OPENCLAW_CONFIG))
+    env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
+    if env_config:
+        return os.path.expanduser(env_config)
+    return str(Path.home() / ".openclaw" / "openclaw.json")
 
 
 # ── Gateway ────────────────────────────────────────────────────────────────────
@@ -133,12 +163,18 @@ def restart_gateway(config_path: str, gateway_port: int):
     env = _gateway_env()
     _check_user_bus(env)
 
-    with open(config_path) as f:
+    config_path_str = os.path.expanduser(os.fspath(config_path))
+    if not os.path.dirname(config_path_str):
+        config_path_str = os.path.abspath(config_path_str)
+    with open(config_path_str, encoding="utf-8") as f:
         config = json.load(f)
-    if "gateway" not in config or "mode" not in config.get("gateway", {}):
-        config.setdefault("gateway", {})["mode"] = "local"
-        with open(config_path, "w") as f:
-            json.dump(config, f, indent=2)
+    gateway = config.get("gateway")
+    if not isinstance(gateway, dict) or "mode" not in gateway:
+        if not isinstance(gateway, dict):
+            gateway = {}
+            config["gateway"] = gateway
+        gateway["mode"] = "local"
+        atomic_write_config(config_path_str, config)
 
     # Use 'restart' instead of 'stop' + 'start' — stop removes agent config
     result = subprocess.run(["openclaw", "gateway", "restart"], capture_output=True, timeout=30, env=env)
@@ -174,6 +210,7 @@ def configure_tools(
     task_yaml: str,
     port_offset: int = 0,
     sandbox_url: str = None,
+    config_path: str | None = None,
 ) -> tuple[str, ToolInjector, Any]:
     """Register per-task MCP server and configure agent.
 
@@ -181,93 +218,414 @@ def configure_tools(
 
     Returns (agent_id, injector, context) so the caller can clean up later.
     """
-    injector = ToolInjector(OPENCLAW_CONFIG)
+    injector = ToolInjector(_resolve_config_path(config_path))
     ctx = injector.configure(task_yaml, port_offset=port_offset, sandbox_url=sandbox_url)
     return ctx.agent_id, injector, ctx
 
 
 # ── Mock service lifecycle ─────────────────────────────────────────────────────
 
-def cleanup_mock_services():
-    """Kill all mock service processes."""
-    result = subprocess.run(["ps", "auxww"], capture_output=True, text=True)
+_MCP_BRIDGE_MODULES = (
+    "ce_runner.mcp_mock_services",
+    "ce_runner.mcp_sandbox_tools",
+)
+_NON_MOCK_SERVICE_EXECUTABLES = frozenset({
+    "grep", "egrep", "fgrep", "rg", "ag", "pgrep", "pkill", "pytest",
+    "vim", "nvim", "vi", "nano", "less", "more", "cat", "tail", "head",
+    "git", "sed", "awk",
+})
+_NON_MOCK_SERVICE_PY_MODULES = frozenset({
+    "pytest", "unittest", "ruff", "flake8", "mypy",
+})
+
+
+@dataclass(frozen=True)
+class _ProcessEntry:
+    pid: int
+    ppid: int
+    pgid: int | None
+    args: str
+
+
+def _safe_getpgrp() -> int | None:
+    """Return the caller's process group ID, or None if unavailable."""
+    getpgrp = getattr(os, "getpgrp", None)
+    if getpgrp is None:
+        return None
+    try:
+        return getpgrp()
+    except OSError:
+        return None
+
+
+def _safe_getpgid(pid: int) -> int | None:
+    """Return *pid*'s process group ID, or None if os.getpgid is unavailable."""
+    getpgid = getattr(os, "getpgid", None)
+    if getpgid is None:
+        return None
+    return getpgid(pid)
+
+
+def _tokenize_args(args: str) -> list[str]:
+    """Split a ``ps`` command string into tokens without breaking Windows paths."""
+    if '"' in args or "'" in args:
+        posix = os.name != "nt"
+        try:
+            tokens = shlex.split(args, posix=posix)
+        except ValueError:
+            return args.split()
+        if not posix:
+            cleaned: list[str] = []
+            for tok in tokens:
+                if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                    cleaned.append(tok[1:-1])
+                else:
+                    cleaned.append(tok)
+            return cleaned
+        return tokens
+    return args.split()
+
+
+def _normalize_task_yaml(path: str) -> str:
+    """Normalize a task YAML path for exact cross-platform comparison."""
+    return os.path.normpath(os.path.abspath(path))
+
+
+def _is_mcp_bridge_args(args: str) -> bool:
+    """Return True when *args* invokes a ce_runner MCP stdio bridge."""
+    tokens = _tokenize_args(args)
+    return any(tok in _MCP_BRIDGE_MODULES for tok in tokens)
+
+
+def _args_match_task_yaml(args: str, target_path: str) -> bool:
+    """Return True when *args* passes *target_path* to ``--task-yaml``."""
+    target_norm = _normalize_task_yaml(target_path)
+    tokens = _tokenize_args(args)
+    for idx, tok in enumerate(tokens):
+        if tok.startswith("--task-yaml="):
+            raw_val = tok.split("=", 1)[1]
+            if raw_val and _normalize_task_yaml(raw_val) == target_norm:
+                return True
+        elif tok == "--task-yaml" and idx + 1 < len(tokens):
+            parts: list[str] = []
+            for candidate in tokens[idx + 1:]:
+                if parts and candidate.startswith("-"):
+                    break
+                parts.append(candidate)
+                if _normalize_task_yaml(" ".join(parts)) == target_norm:
+                    return True
+    return False
+
+
+def _is_mock_service_args(args: str) -> bool:
+    """Return True when *args* belongs to a spawned HTTP mock service."""
+    tokens = _tokenize_args(args)
+    if not tokens:
+        return False
+
+    exe = os.path.basename(tokens[0]).lower().removesuffix(".exe")
+    if exe in _NON_MOCK_SERVICE_EXECUTABLES:
+        return False
+
+    for idx, tok in enumerate(tokens[:-1]):
+        if tok == "-m":
+            mod_root = tokens[idx + 1].split(".")[0].lower()
+            if mod_root in _NON_MOCK_SERVICE_PY_MODULES:
+                return False
+
+    if any("mcp_mock_services" in tok for tok in tokens):
+        return False
+
+    for tok in tokens:
+        if tok.startswith("-"):
+            continue
+        path_parts = [p for p in tok.replace("\\", "/").split("/") if p]
+        if "mock_services" in path_parts:
+            return True
+        last_part = path_parts[-1] if path_parts else tok
+        mod_parts = [p for p in last_part.replace(":", ".").split(".") if p]
+        if "mock_services" in mod_parts:
+            return True
+    return False
+
+
+def _parse_ps_output(stdout: str) -> list[_ProcessEntry]:
+    """Parse ``ps -ww -eo pid,ppid[,pgid],args`` output into entries."""
+    lines = stdout.splitlines()
+    if not lines:
+        return []
+
+    header_cols = lines[0].upper().split()
+    has_pgid = "PGID" in header_cols
+
+    entries: list[_ProcessEntry] = []
+    for line in lines[1:]:
+        if has_pgid:
+            parts = line.split(maxsplit=3)
+            if len(parts) < 4:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                pgid: int | None = int(parts[2])
+            except ValueError:
+                continue
+            args = parts[3]
+        else:
+            parts = line.split(maxsplit=2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            pgid = None
+            args = parts[2]
+        entries.append(_ProcessEntry(pid=pid, ppid=ppid, pgid=pgid, args=args))
+    return entries
+
+
+def _snapshot_processes(log_prefix: str) -> list[_ProcessEntry] | None:
+    """Capture a process table snapshot including PID, PPID, PGID, and argv."""
+    try:
+        result = subprocess.run(
+            ["ps", "-ww", "-eo", "pid,ppid,pgid,args"],
+            capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        log(f"[{log_prefix}] ps failed: {e}")
+        return None
+    if isinstance(result.returncode, int) and result.returncode != 0:
+        log(f"[{log_prefix}] ps exited with code {result.returncode}")
+        return None
+    return _parse_ps_output(result.stdout)
+
+
+def _protected_pids(entries: list[_ProcessEntry], my_pid: int) -> set[int]:
+    """Return PIDs that must never be signaled (init, self, and self's ancestors)."""
+    ppid_by_pid = {entry.pid: entry.ppid for entry in entries}
+    protected: set[int] = {1, my_pid}
+    current = ppid_by_pid.get(my_pid)
+    while current is not None and current > 1 and current not in protected:
+        protected.add(current)
+        current = ppid_by_pid.get(current)
+    return protected
+
+
+def _expand_target_tree(
+    entries: list[_ProcessEntry],
+    root_pids: list[int],
+    protected: set[int],
+) -> list[int]:
+    """Expand matched root PIDs to include all non-protected descendants."""
+    children_by_ppid: dict[int, list[int]] = {}
+    for entry in entries:
+        if entry.pid != entry.ppid:
+            children_by_ppid.setdefault(entry.ppid, []).append(entry.pid)
+
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for root in root_pids:
+        if root in protected or root in seen:
+            continue
+        queue = [root]
+        while queue:
+            pid = queue.pop(0)
+            if pid in protected or pid in seen:
+                continue
+            seen.add(pid)
+            ordered.append(pid)
+            queue.extend(children_by_ppid.get(pid, ()))
+    return ordered
+
+
+def _signal_process_or_group(
+    pid: int,
+    pgid: int | None,
+    caller_pgid: int | None,
+    *,
+    sig: int = signal.SIGTERM,
+    allow_pgid: bool = True,
+) -> bool:
+    """Terminate an isolated process group when safe, otherwise signal *pid*.
+
+    Returns True if ``os.killpg`` succeeded, False if ``os.kill`` was used.
+    """
+    killpg = getattr(os, "killpg", None)
+    if (
+        allow_pgid
+        and killpg is not None
+        and pgid is not None
+        and pgid > 1
+        and (caller_pgid is None or pgid != caller_pgid)
+    ):
+        try:
+            killpg(pgid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            raise
+        except OSError:
+            pass
+    os.kill(pid, sig)
+    return False
+
+
+def _terminate_targets(
+    entries: list[_ProcessEntry],
+    root_pids: list[int],
+    *,
+    sig: int = signal.SIGTERM,
+) -> list[int]:
+    """Terminate matched targets and descendants without harming shared-PGID peers.
+
+    ``os.killpg(pgid, sig)`` is only used when *pgid* is distinct from init and
+    the caller's process group AND every live process in the snapshot belonging
+    to *pgid* is inside the target tree.  Otherwise each target PID and its
+    captured descendants are signaled individually via ``os.kill``.
+    """
     my_pid = os.getpid()
-    for line in result.stdout.splitlines():
-        if "mock_services" in line and "grep" not in line:
-            parts = line.split()
-            if len(parts) > 1:
-                pid = int(parts[1])
-                if pid != my_pid:
-                    try:
-                        os.kill(pid, signal.SIGKILL)
-                    except Exception:
-                        pass
+    caller_pgid = _safe_getpgrp()
+    protected = _protected_pids(entries, my_pid)
+    ordered_targets = _expand_target_tree(entries, root_pids, protected)
+    if not ordered_targets:
+        return []
+
+    target_set = set(ordered_targets)
+    pgid_by_pid: dict[int, int | None] = {}
+    pgid_members: dict[int, set[int]] = {}
+    non_target_pids: set[int] = set()
+    skip_targets: set[int] = set()
+    unknown_non_target_pgid = False
+
+    for entry in entries:
+        pgid = entry.pgid
+        if pgid is None:
+            try:
+                pgid = _safe_getpgid(entry.pid)
+            except ProcessLookupError:
+                if entry.pid in target_set:
+                    skip_targets.add(entry.pid)
+                continue
+            except PermissionError:
+                if entry.pid in target_set:
+                    skip_targets.add(entry.pid)
+                else:
+                    non_target_pids.add(entry.pid)
+                    unknown_non_target_pgid = True
+                continue
+            except OSError:
+                pgid = None
+                if entry.pid not in target_set:
+                    unknown_non_target_pgid = True
+
+        pgid_by_pid[entry.pid] = pgid
+        if entry.pid not in target_set:
+            non_target_pids.add(entry.pid)
+        if pgid is not None:
+            pgid_members.setdefault(pgid, set()).add(entry.pid)
+
+    safe_pgids: set[int] = set()
+    if not unknown_non_target_pgid and getattr(os, "killpg", None) is not None:
+        for pgid, members in pgid_members.items():
+            if (
+                pgid > 1
+                and (caller_pgid is None or pgid != caller_pgid)
+                and pgid not in non_target_pids
+                and pgid not in protected
+                and members.issubset(target_set)
+                and members.isdisjoint(protected)
+            ):
+                safe_pgids.add(pgid)
+
+    reaped: list[int] = []
+    signaled_pgids: set[int] = set()
+    failed_pgids: set[int] = set()
+    for pid in ordered_targets:
+        if pid in skip_targets:
+            continue
+        pgid = pgid_by_pid.get(pid)
+        if pgid is not None and pgid in signaled_pgids:
+            reaped.append(pid)
+            continue
+        if pgid is not None and pgid in failed_pgids:
+            continue
+
+        allow_pgid = pgid is not None and pgid in safe_pgids
+        try:
+            used_pgid = _signal_process_or_group(
+                pid, pgid, caller_pgid, sig=sig, allow_pgid=allow_pgid,
+            )
+            if used_pgid and pgid is not None:
+                signaled_pgids.add(pgid)
+            reaped.append(pid)
+        except (ProcessLookupError, PermissionError):
+            if allow_pgid and pgid is not None:
+                failed_pgids.add(pgid)
+    return reaped
+
+
+def cleanup_mock_services() -> int:
+    """Terminate spawned mock service processes and their worker descendants.
+
+    Uses ``ps -ww -eo pid,ppid,pgid,args`` with a bounded timeout and filters
+    out test runners, editors, grep, and ``ce_runner.mcp_mock_services`` MCP
+    stdio bridges so unrelated processes are spared.
+    """
+    entries = _snapshot_processes("mock-service-cleanup")
+    if entries is None:
+        return 0
+
+    root_pids = [
+        entry.pid for entry in entries
+        if _is_mock_service_args(entry.args)
+    ]
+    reaped = _terminate_targets(entries, root_pids, sig=signal.SIGTERM)
+    if reaped:
+        log(f"[mock-service-cleanup] reaped {len(reaped)} pids")
+    return len(reaped)
 
 
 def reap_orphan_agent_processes(markers: list[str] | None = None,
                                 orphans_only: bool = False):
     """Reap stray openclaw agent processes tagged with a claw-eval marker.
 
-    Scans ``ps -eo pid,ppid,args`` and terminates any process whose argv
-    contains both ``"openclaw"`` and one of *markers* (default
+    Scans ``ps -ww -eo pid,ppid,pgid,args`` and terminates any process whose
+    argv contains both ``"openclaw"`` and one of *markers* (default
     ``["claweval-"]``).  Also covers openclaw MCP stdio bridge processes
     (``python -m ce_runner.mcp_mock_services`` /
     ``ce_runner.mcp_sandbox_tools``) which have no ``openclaw``/``claweval-``
-    tokens in their argv.  Termination is by process group (SIGTERM) so that
-    detached grandchildren are swept too, falling back to ``os.kill`` when the
-    pgid cannot be resolved.  Best-effort: per-process failures are swallowed
-    so one stuck pid never blocks the rest.
+    tokens in their argv.  Termination uses process-group SIGTERM only when the
+    group contains no non-target peers (e.g. ``openclaw gateway``), otherwise
+    signaling matched PIDs and their descendant trees individually.
+    Best-effort: per-process failures are swallowed so one stuck pid never
+    blocks the rest.
 
     When *orphans_only* is True only processes that have been reparented to
-    init (PPID == 1) are reaped — used by the conservative background sweep to
-    avoid killing processes belonging to the in-flight chunk.
+    init (PPID == 1) are reaped (along with their descendants) — used by the
+    conservative background sweep to avoid killing processes belonging to the
+    in-flight chunk.
     """
     if markers is None:
         markers = ["claweval-"]
 
-    try:
-        result = subprocess.run(
-            ["ps", "-ww", "-eo", "pid,ppid,args"],
-            capture_output=True, text=True, timeout=10)
-    except Exception as e:
-        log(f"[reap-orphan] ps failed: {e}")
+    entries = _snapshot_processes("reap-orphan")
+    if entries is None:
         return
 
-    my_pid = os.getpid()
-    reaped: list[int] = []
-    for line in result.stdout.splitlines()[1:]:  # skip header
-        parts = line.split(maxsplit=2)
-        if len(parts) < 3:
-            continue
-        try:
-            pid = int(parts[0])
-            ppid = int(parts[1])
-        except ValueError:
-            continue
-        args = parts[2]
-
-        if pid == my_pid:
-            continue
-        is_openclaw_match = ("openclaw" in args
-                             and any(m in args for m in markers))
-        is_bridge_match = ("ce_runner.mcp_mock_services" in args
-                           or "ce_runner.mcp_sandbox_tools" in args)
+    root_pids: list[int] = []
+    for entry in entries:
+        is_openclaw_match = (
+            "openclaw" in entry.args
+            and any(m in entry.args for m in markers)
+        )
+        is_bridge_match = _is_mcp_bridge_args(entry.args)
         if not (is_openclaw_match or is_bridge_match):
             continue
-        if orphans_only and ppid != 1:
+        if orphans_only and entry.ppid != 1:
             continue
+        root_pids.append(entry.pid)
 
-        try:
-            try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                continue
-            except OSError:
-                os.kill(pid, signal.SIGTERM)
-            reaped.append(pid)
-        except (ProcessLookupError, PermissionError):
-            pass
-
+    reaped = _terminate_targets(entries, root_pids, sig=signal.SIGTERM)
     if reaped:
         log(f"[reap-orphan] reaped pids: {reaped} "
             f"(orphans_only={orphans_only})")
@@ -282,56 +640,30 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
     ``cleanupBundleMcpOnRunEnd`` to the gateway).  These bridges accumulate
     across a chunk and consume a lot of memory.
 
-    When *task_yaml* is provided, only bridges whose argv references that
-    exact absolute path are killed — safe to call from a per-task completion
-    callback while other tasks are still in flight.  When None, all matching
-    bridges are killed (used at chunk boundary / emergency cleanup).
+    When *task_yaml* is provided, only bridges whose ``--task-yaml`` argument
+    matches that exact normalized path are killed — safe to call from a
+    per-task completion callback while other tasks are still in flight.  When
+    None, all matching bridges are killed (used at chunk boundary / emergency
+    cleanup).
 
-    Best-effort SIGTERM to the process group; mirrors
-    :func:`reap_orphan_agent_processes` style.  Returns the number of pids
-    terminated.
+    Uses process-group SIGTERM only when the PGID is isolated to the matched
+    bridge(s) and their descendants; when a bridge shares its PGID with
+    ``openclaw gateway`` or sibling tasks, signals only the bridge PID and its
+    descendants.  Returns the number of pids terminated.
     """
-    target_path = os.path.abspath(task_yaml) if task_yaml else None
-    try:
-        result = subprocess.run(
-            ["ps", "-ww", "-eo", "pid,ppid,pgid,args"],
-            capture_output=True, text=True, timeout=10)
-    except Exception as e:
-        log(f"[mcp-bridge-cleanup] ps failed: {e}")
+    entries = _snapshot_processes("mcp-bridge-cleanup")
+    if entries is None:
         return 0
 
-    my_pid = os.getpid()
-    reaped: list[int] = []
-    for line in result.stdout.splitlines()[1:]:  # skip header
-        parts = line.split(maxsplit=3)
-        if len(parts) < 4:
+    root_pids: list[int] = []
+    for entry in entries:
+        if not _is_mcp_bridge_args(entry.args):
             continue
-        try:
-            pid = int(parts[0])
-            pgid = int(parts[2])
-        except ValueError:
+        if task_yaml is not None and not _args_match_task_yaml(entry.args, task_yaml):
             continue
-        args = parts[3]
+        root_pids.append(entry.pid)
 
-        if pid == my_pid or pid == 1:
-            continue
-        if ("ce_runner.mcp_mock_services" not in args
-                and "ce_runner.mcp_sandbox_tools" not in args):
-            continue
-        if target_path is not None and target_path not in args:
-            continue
-
-        try:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                continue
-            except OSError:
-                os.kill(pid, signal.SIGTERM)
-            reaped.append(pid)
-        except (ProcessLookupError, PermissionError):
-            pass
-
+    reaped = _terminate_targets(entries, root_pids, sig=signal.SIGTERM)
     if reaped:
         log(f"[mcp-bridge-cleanup] reaped {len(reaped)} pids "
             f"(task_yaml={task_yaml})")
@@ -384,20 +716,23 @@ def cleanup_session(session_file: str, session_id: str = ""):
         except Exception:
             pass
 
-    # 2. Remove /tmp files keyed by session_id
-    if session_id:
-        for pattern in [
-            f"openclaw_agent_result_{session_id}*.json",
-            f"openclaw_agent_{session_id}*.err",
-        ]:
-            try:
-                for f in Path("/tmp").glob(pattern):
-                    f.unlink(missing_ok=True)
-            except Exception:
-                pass
+    # A run's PID can prefix another PID. Only remove the exact initial
+    # and continuation filenames written by agent.py.
+    if session_id and Path(session_id).name == session_id:
+        temp_dir = Path("/tmp")
+        for suffix in ("", "_cont"):
+            for filename in (
+                f"openclaw_agent_result_{session_id}{suffix}.json",
+                f"openclaw_agent_{session_id}{suffix}.err",
+            ):
+                try:
+                    (temp_dir / filename).unlink(missing_ok=True)
+                except OSError as exc:
+                    log(f"[cleanup] failed to remove {filename}: {exc}")
 
 
-def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = False):
+def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = False,
+                   *, preserve_session_file: str | None = None):
     """Remove task agents and clean up generated files.
 
     If *context* is provided (ToolInjectionContext from configure_tools),
@@ -414,25 +749,31 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
     Set *skip_dirs* to True via config option ``runner.skip_cleanup_agent_dirs``
     to keep session artefacts for debugging.
     """
+    cleanup_path = _resolve_config_path(config_path, context=context)
     if context is not None:
         # Targeted cleanup for a single task
-        injector = ToolInjector(OPENCLAW_CONFIG)
+        injector = ToolInjector(cleanup_path)
         injector.cleanup(context, skip_dirs=skip_dirs)
         return
 
     # Fallback: clean all claweval- agents (batch mode)
-    cleanup_path = config_path or OPENCLAW_CONFIG
     try:
-        with open(cleanup_path) as f:
+        with open(cleanup_path, encoding="utf-8") as f:
             config = json.load(f)
 
         agents_list = config.get("agents", {}).get("list", [])
-        removed_ids = [a["id"] for a in agents_list if a.get("id", "").lower().startswith("claweval-")]
+        removed_ids = [
+            a["id"] for a in agents_list
+            if isinstance(a, dict) and isinstance(a.get("id"), str)
+            and a["id"].lower().startswith("claweval-")
+        ]
 
         # Batch-remove agents from config
+        removed_lower = {aid.lower() for aid in removed_ids}
         config.setdefault("agents", {})["list"] = [
-            a for a in agents_list if a.get("id", "").lower() not in
-            {aid.lower() for aid in removed_ids}
+            a for a in agents_list
+            if not (isinstance(a, dict) and isinstance(a.get("id"), str)
+                    and a["id"].lower() in removed_lower)
         ]
 
         # Remove all ce-runner MCP server entries (ce-mock-*, ce-sb-*, claw-eval-*)
@@ -447,15 +788,27 @@ def cleanup_config(context=None, config_path: str = None, skip_dirs: bool = Fals
 
         for aid in removed_ids:
             task_id = aid[len("claweval-"):]
-            cleanup_task_skill(task_id)
+            try:
+                cleanup_task_skill(task_id, config_path=cleanup_path)
+            except TypeError:
+                try:
+                    cleanup_task_skill(task_id)
+                except OSError:
+                    pass
+            except OSError:
+                pass
 
         if not skip_dirs:
+            # A failed archive may leave the only raw transcript under an agent.
+            retained = Path(preserve_session_file).resolve() if preserve_session_file else None
             agents_root = Path(cleanup_path).parent / "agents"
             workspace_root = Path(cleanup_path).parent
             for aid in removed_ids:
                 agent_dir = agents_root / aid.lower()
                 workspace_dir = workspace_root / f"workspace-{aid.lower()}"
                 for d in (agent_dir, workspace_dir):
+                    if retained is not None and retained.is_relative_to(d.resolve()):
+                        continue
                     if d.is_dir():
                         shutil.rmtree(d, ignore_errors=True)
     except Exception:

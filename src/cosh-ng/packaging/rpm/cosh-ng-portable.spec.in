@@ -1,0 +1,78 @@
+%global debug_package %{nil}
+%global _binary_payload w9.gzdio
+%global _build_id_links none
+%global cosh_libexec %{_libexecdir}/anolisa/cosh-ng
+%global cosh_share %{_datadir}/anolisa
+%global rust_target %{_target_cpu}-unknown-linux-gnu
+# Increment for a new package built from changed inputs at the same Version.
+# Omit the distribution suffix so each architecture shares one release across distributions.
+%global portable_release 6
+
+Name:           cosh-ng-portable
+Version:        @VERSION@
+Release:        %{portable_release}
+Summary:        Interactive Cosh shell and system operations CLI for Linux
+License:        Apache-2.0
+URL:            https://github.com/agentic-os-org/ANOLISA
+Source0:        %{name}-%{version}.tar.gz
+ExclusiveArch:  x86_64 aarch64
+
+BuildRequires:  rust >= 1.88
+BuildRequires:  cargo
+BuildRequires:  gcc
+BuildRequires:  bash
+Requires:       /bin/bash
+Requires:       ca-certificates
+Requires(preun): /usr/bin/getent /usr/bin/awk
+Conflicts:      cosh-ng
+Conflicts:      copilot-shell
+
+%description
+Interactive and headless Cosh, with the standalone system operations CLI.
+
+%prep
+%setup -q
+
+%build
+test "$(uname -m)" = '%{_target_cpu}'
+test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.17'
+# Refresh local source times for Cargo when reusing a target directory.
+find crates -type f -exec touch {} +
+%ifarch aarch64
+# CentOS 7's AArch64 GCC 4.8 omits this macro when preprocessing ring's assembly.
+export CFLAGS_aarch64_unknown_linux_gnu="${CFLAGS_aarch64_unknown_linux_gnu:+$CFLAGS_aarch64_unknown_linux_gnu }-D__ARM_ARCH=8"
+%endif
+cargo build --locked --release --target %{rust_target} --target-dir "${CARGO_TARGET_DIR:-target}" \
+    -p cosh-shell -p cosh-core -p cosh-cli
+
+%install
+binary_dir="${CARGO_TARGET_DIR:-target}/%{rust_target}/release"
+install -d -m 0755 "%{buildroot}%{_bindir}" "%{buildroot}%{cosh_libexec}"
+install -m 0755 "$binary_dir/cosh-cli" "%{buildroot}%{_bindir}/cosh-cli"
+install -m 0755 "$binary_dir/cosh-shell" "$binary_dir/cosh-core" "%{buildroot}%{cosh_libexec}/"
+ln -s "%{cosh_libexec}/cosh-shell" "%{buildroot}%{_bindir}/cosh"
+install -m 0644 packaging/bash/cosh-integration.bash "%{buildroot}%{cosh_libexec}/"
+bash packaging/payload.sh resources "%{buildroot}%{cosh_libexec}/resources.conf" system \
+    "%{cosh_share}/skills" "%{cosh_share}/extensions"
+
+%preun
+if [ "$1" -eq 0 ]; then
+    accounts=$(/usr/bin/getent passwd) || exit 1
+    active_shells=$(printf '%s\n' "$accounts" | /usr/bin/awk -F: \
+        '$7 == "%{_bindir}/cosh" || $7 == "/bin/cosh" || $7 == "%{cosh_libexec}/cosh-shell" { print $1 }') || exit 1
+    if [ -n "$active_shells" ]; then
+        echo 'error: restore the previous login shell for accounts using Cosh before removing this package.' >&2
+        exit 1
+    fi
+fi
+
+%files
+%license LICENSE
+%{_bindir}/cosh
+%{_bindir}/cosh-cli
+%dir %{_libexecdir}/anolisa
+%dir %{cosh_libexec}
+%{cosh_libexec}/cosh-shell
+%{cosh_libexec}/cosh-core
+%{cosh_libexec}/cosh-integration.bash
+%{cosh_libexec}/resources.conf

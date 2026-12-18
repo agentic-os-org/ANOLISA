@@ -220,6 +220,26 @@ def test_read_profiles_usage_fails_when_a_profile_holds_several_stores(tmp_path:
         read_profiles_usage(tmp_path)
 
 
+@pytest.mark.parametrize("requested", ["run%20A", "run#A"])
+def test_build_usage_report_reads_the_literal_profile_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    for root, input_tokens in [(Path(requested), 100), (Path("run A"), 9000)]:
+        usage = {"input": input_tokens, "output": 1, "cacheRead": 0}
+        _write_store(
+            _profile_store(root, "case"),
+            session_id=root.name,
+            turns=[usage],
+            aggregate=usage,
+        )
+
+    report = build_usage_report(arm="a", profiles_root=Path(requested))
+    assert report["instances"]["case"]["session_id"] == requested
+    assert report["totals"]["input_tokens"] == 100
+    assert report["instances"]["case"]["aggregate_agrees"] is True
+
+
 def test_build_usage_report_ships_the_metric_definition_with_the_totals(tmp_path: Path) -> None:
     """Prompt volume alone supports opposite readings; requests must ride along."""
     _write_store(
@@ -287,3 +307,23 @@ def test_required_billing_fields_never_become_fabricated_zeroes(
         connection.execute(f"UPDATE {table} SET event_json = ? WHERE event_json LIKE '%usage%'", (json.dumps(event),))
     with pytest.raises(SqliteUsageError, match="billing field"):
         read_store_usage(store)
+
+
+@pytest.mark.parametrize(("role", "session"), [("user", "session-1"), ("toolResult", "other")])
+def test_non_assistant_usage_is_not_a_billed_turn(tmp_path: Path, role: str, session: str) -> None:
+    store = _write_store(
+        tmp_path / "openclaw-agent.sqlite",
+        turns=[{"input": 10, "output": 2, "cacheRead": 3}],
+        aggregate={"input": 10, "output": 2, "cacheRead": 3, "total": 15},
+    )
+    message = {"role": role, "usage": {"input": 90, "output": 8, "cacheRead": 7}}
+    with sqlite3.connect(store) as connection:
+        connection.execute(
+            "INSERT INTO transcript_events VALUES (?, ?, ?, ?)",
+            (session, 2, json.dumps({"message": message}), "2026-07-28T00:00:02Z"),
+        )
+
+    usage = read_store_usage(store)
+    assert usage.requests == 1
+    assert usage.prompt_tokens == 13
+    assert usage.aggregate_agrees is True

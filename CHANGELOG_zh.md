@@ -6,6 +6,120 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，项目遵循[语义化版本](https://semver.org/lang/zh-CN/spec/v2.0.0.html)。
 
+## [2.0.1] - 2026-12-10
+
+**状态：已发布（Released）**
+
+本次仅更新下列组件。
+
+### 组件版本
+
+| 组件 | 版本 |
+|------|------|
+| cosh-ng | 0.31.0 |
+| agent-sec-core | 1.4.1 |
+| agentsight | 0.18.1 |
+| tokenless | 0.9.9 |
+| anolisa | 0.5.1 |
+| agent-memory | 0.2.17 |
+| skillfs | 0.6.1 |
+| ws-ckpt | 0.7.6 |
+| os-skills | 0.9.0 |
+| aw | 0.2.4 |
+
+### 重点特性
+
+- **cosh-ng**：更新到 v0.31.0，脚本可通过 `cosh --headless` 运行一次 AI 任务，持续读取进度并设置超时，无需打开交互终端（#10664、#11329、#11725）。
+- **agent-sec-core**：更新到 v1.4.1，运维人员可分别查看各后端的策略部署结果；某个后端部署失败不再阻塞其他后端（#11025）。
+- **agentsight**：更新到 v0.18.1，用户可按活动时间查找会话，并在匹配的轮次间跳转，无需逐段翻查完整轨迹（#11125）。
+- **tokenless**：更新到 v0.9.9，精简构建日志、更多 Git 差异格式和 Playwright 查找结果，同时保留编译错误和页面元素引用，降低上下文占用（#10710、#11422、#10553）。
+- **anolisa**：更新到 v0.5.1，即使实际版本或架构与保存的记录不符，已安装 RPM 也不会从列表中消失；通过其他方式安装的 RPM 可被正确诊断，不再收到重复安装提示（#11952、#11923）。
+- **agent-memory**：更新到 v0.2.17，OpenClaw 自动召回可匹配包含 `𠮷` 等较少见汉字的名称，搜索无匹配记忆时也会明确提示（#10515、#10464）。
+- **skillfs**：更新到 v0.6.1，Linux 用户可检查运行中的托管只读多源挂载，确认选中了哪一份 Skill，以及它是否在默认视图中显示（#10659）。
+- **ws-ckpt**：更新到 v0.7.6，回滚预览会列出通过写时复制覆盖的文件；若这类写入在预览后改变了差异，受保护回滚要求重新预览（#11838）。
+- **os-skills**：更新到 v0.9.0，默认新增三项运维 Skill，可排查容器、MySQL 慢查询和 Redis 内存问题；先检查，再确认需要执行的变更（#7657、#7981、#7987）。
+- **aw**：更新到 v0.2.4，受支持的 Agent 可先按原生方式启动，再在运行中接入 AW。运维人员可以仅对当次工具调用批准或拒绝，无需放宽常驻权限（#10728、#10729、#11158、#11184）。
+
+### 组件更新
+
+- **cosh-ng**：更新到 v0.31.0，非交互任务可返回文本或 JSON，也可通过 `--output jsonl` 持续输出进度。调用方可选用已安装的 Skill 和 MCP 服务，并限制运行时间和工具调用次数。符合条件的 ECS 实例可用实例身份接入模型，非 ECS 用户可选择通过浏览器登录阿里云账号。交互模式下，读取常见凭据文件或运行可能写文件的命令不再按只读操作自动放行（#11310、#11344、#11308、#10637、#4972、#6769）。
+- **agent-sec-core**：更新到 v1.4.1，可按需启用任务偏离检查，在拟执行操作偏离已确认任务时给出提醒，但不替代 Cedar 授权。`scan-code` 支持用 `--code-file FILE` 或 `--stdin` 读取较大的输入。在受支持的 Linux 主机上，可通过 Landlock 预演哪些 Cedar 文件限制能生效（#11791、#11908、#11262、#11375、#11760）。
+- **agentsight**：更新到 v0.18.1，子 Agent 按已知的父会话分组，找不到父会话的记录仍可查看。读取已保存的对话不再计入新推理请求。重启时保留能安全恢复的原进程身份和工作目录（#11601）。
+- **tokenless**：更新到 v0.9.9，精简可识别的 CMake、Ninja 和 GNU Make 详细日志；在支持替换输出且提供退出码的宿主中，也可压缩符合条件的失败输出。受支持的宿主可压缩并恢复 Playwright `browser_find` 结果。独立压缩命令若无法保存原文供恢复，会保留完整输出；用户可用 `tokenless stats prune` 和 `tokenless stats compact` 执行保留规则并回收空间（#10710、#10711、#10775、#10553、#11317、#10780）。
+- **anolisa**：更新到 v0.5.1，刷新内置组件目录，旧版安装记录仍可读取。`anolisa telemetry upload` 跳过并统计格式错误的日志记录，继续上传后续记录，并重试暂时未能读取的轮转日志（#11667、#10677、#10992）。
+- **agent-memory**：更新到 v0.2.17，自动采集和整合的授权变更在下一次检查时生效。已有授权文件为空、不可读或内容无效时会停止自动写入；全量重建索引会保留暂时不可读文件的已有条目（#9557、#9409）。
+- **skillfs**：更新到 v0.6.1，`skillfs explain --mountpoint MOUNT --skill NAME` 可显示所选来源和默认视图中的可见性。复用托管挂载前会核对归属和运行参数，解析失败的 Skill 会归入 `other` 并提示；重新加载期间的激活变更会在下次检查时生效（#10659、#11619）。
+- **ws-ckpt**：更新到 v0.7.6，回滚预览收到异常回复时会报错，恢复中断后工作区链接仍可用于重试。复制稀疏快照存储时不再填充空白区域；存储调整大小失败时，守护进程拒绝启动。OpenClaw 切换工作区时会清除旧快照状态，新工作区未就绪时跳过自动快照；OpenClaw 和 Hermes 更新计划时保留用户自建任务（#10915、#10748、#11071、#10840、#11888、#11323）。
+- **os-skills**：更新到 v0.9.0，默认新增用于单机 Docker 和 Podman 的 `docker-admin`、用于 MySQL 和 MariaDB 的 `mysql-admin`、用于 Redis 和 Valkey 的 `redis-admin`。`install-openclaw` 遇到无效的已有配置会拒绝继续，不覆盖原文件（#7657、#7981、#7987、#11622、#7774）。
+- **aw**：更新到 v0.2.4，受支持的 DeepSeek Harness 和由应用管理的 Codex Gateway worker 可按 PID 接入，并在空闲时更新策略。Python 和 TypeScript MCP 客户端可改写工具输入、对文本结果脱敏，并避免与原生适配器重复检查。受支持的 SDK 工具可将并发操作归到对应会话（#10728、#10729、#11158、#10593、#10597、#11210、#11294）。
+
+### 兼容性
+
+- **cosh-ng**：非交互模式默认关闭文件工具。`--exec=host` 以调用方的操作系统权限执行命令，不受 Cosh 沙箱和工作区范围限制。非交互任务遇到人工审批会结束；需要人工审批时请使用交互模式（#10664）。
+- **agent-sec-core**：
+  - 先停止旧守护进程并备份 Policy 数据库。新版启动时会将已保存的 Cedar 策略及部署快照迁移到 `seccore.system` revision 3；显式引用旧 schema 的导出文件和脚本仍须手动调整后再导入。Scope 改为只读，请通过源 Policy 管理部署。降级时恢复升级前的数据库。参见[策略升级指南](docs/user-guide/zh/agent-sec-core/policy-cli.md)（#10814、#11295）。
+  - 内置选择器现在匹配 RPM 的交互入口 `cosh`。如果 Linux raw 交互会话或 headless 任务依赖自动策略下发，请在升级守护进程前，将 `/etc/agent-sec/agent-types.json` 中 `cosh` 条目的 `processName` 按实际入口设为 `cosh-shell` 或 `cosh-core`。重启后，用 `binding list` 和 `binding get` 核对预期根 PID 和 `READY` 状态。参见 [Cosh-NG 升级说明](https://github.com/agentic-os-org/ANOLISA/blob/sec-core/v1.4.1/docs/user-guide/zh/agent-sec-core/policy-cli.md#L595-L610)（#11040）。
+  - 升级守护进程时，请同步升级使用旧版 `BindingView` 严格解码的客户端。这类客户端无法解码包含部署明细的 `binding get` 响应；`binding list` 的一页中只要有一条记录包含部署明细，整页就会解码失败（#11025）。
+- **agentsight**：无法核实 Agent 的原用户身份时会拒绝重启，不再退回到服务的 root 身份。配置格式不变（#11601）。
+- **tokenless**：本地统计默认保留 30 天，压缩前后正文默认保留 7 天。如需无限期保留两者，请在升级前将 `stats_retention_days` 和 `stats_text_retention_days` 均设为 `0`。从源码安装完整独立适配器时，应只选择 Tokenless，不同时选择 AW（#10780、#9736）。
+- **anolisa**：更新调用 `anolisa osbase` 或 `anolisa system` 的脚本。曾运行 `anolisa system setup` 的 Linux 主机升级后仍会保留旧辅助服务，请按[辅助服务清理指南](docs/user-guide/zh/getting-started/installation.md#清理旧版-anolisa-system-helper)处理（#10677）。
+- **skillfs**：替换 0.5.9 前，先用旧版 `skillfs stop MOUNT` 逐个停止托管挂载。使用文件激活时，`.skill-meta` 须为真实目录，`activation.json` 须为普通文件，两者不能是符号链接。
+- **ws-ckpt**：安装插件需 OpenClaw 2026.4.24 或以上。恢复时工作区的父路径不能含符号链接。旧定时任务的工作区路径如果含未转义的 `%`，请手动清理。查不到受保护回滚的回执不能证明回滚未执行：已被取代的成功回执可能被清理（#11982、#11599、#11837、#11839）。
+
+## [2.0] - 2026-11-30
+
+### 组件版本
+
+| 组件 | 版本 |
+|------|------|
+| cosh-ng | 0.30.4 |
+| agent-sec-core | 1.3.1 |
+| agentsight | 0.17.1 |
+| tokenless | 0.9.7 |
+| anolisa | 0.4.3 |
+| agent-memory | 0.2.16 |
+| skillfs | 0.5.9 |
+| ws-ckpt | 0.7.4 |
+| os-skills | 0.8.1 |
+| aw | 0.2.2 |
+
+### 重点特性
+
+- **aw**：更新到 v0.2.2，可用一套配置为受支持的 Agent 接入 sec-core 安全检查和 Tokenless 输出压缩。运维人员可以先在选定的 Agent 上观察规则的判定结果，再启用实际执行（#9736、#10520）。
+- **cosh-ng**：更新到 v0.30.4，在符合条件的 ECS 实例上，用户完成操作系统控制台授权后可继续原来的提问，无需重新输入。审批卡可展示完整命令，并提示输出可能暴露哪些敏感信息（#10532、#10718）。
+- **agent-sec-core**：更新到 v1.3.1，Cedar 目录树禁读规则可覆盖生效后新增的文件；沙箱内的命令可以写入工作区，同时指定的子目录仍保持只读（#10523、#10306）。
+- **agentsight**：更新到 v0.17.1，运维人员可排查提示词缓存命中率偏低的原因，从 Agent 运行轨迹对比工作区快照，并查询已导入的 AW 执行记录（#10197、#9795、#10402）。
+- **tokenless**：更新到 v0.9.7，精简构建和测试日志，同时保留失败原因。Playwright 快照压缩后仍保留元素引用，Agent 可继续操作页面（#10342、#10383、#10439）。
+- **anolisa**：更新到 v0.4.3，状态命令提示在哪里查看 AW Provider 的状态和最近执行记录；内置 RPM 仓库改用 HTTPS（#10377、#10312）。
+- **skillfs**：更新到 v0.5.9，用户可在挂载前确认同名 Skill 中哪个副本会显示；后台挂载失败时也能及时看到错误（#10100、#9913）。
+- **ws-ckpt**：更新到 v0.7.4，脚本无需解析终端文本，即可对比文件变化、预览受保护回滚、确认执行并查询结果（#9368、#10233）。
+- **os-skills**：更新到 v0.8.1，源码安装和软件包交付同一组已发布的 Skill；MCP 设置工具遇到无法安全合并的配置时会保留原文件（#10023、#9769、#10668）。
+
+### 组件更新
+
+- **aw**：更新到 v0.2.2，应用可通过 Python 或 TypeScript SDK 接入，Codex 和 DeepSeek Harness 新增原生接入方式。受支持的接入方式可以替换已检查的工具输入或文本结果，sec-core Provider 可只遮盖敏感片段。审计记录标明实例退出和观测缺口；若 Codex Shell 结果缺少退出状态，不会将其记为成功（#10211、#10533、#10402、#10610）。
+- **cosh-ng**：更新到 v0.30.4，从 `cosh guide` 的设置页返回时会回到原位置，放弃未保存的 AI 设置前会请求确认。审批时按 `d` 可翻页查看完整命令；终端实时输出不会脱敏。健康报告会标明未完成的检查，内存紧张时执行普通命令的额外开销也有所降低（#10719、#10718、#10518、#9998、#10786）。
+- **agent-sec-core**：更新到 v1.3.1，启动时按当前 Cedar 策略授权，策略无法读取或编译时拒绝放行。沙箱可选用 Landlock 限制写入，或使用 Docker 后端；Docker 后端遇到无法落实的权限要求时会拒绝执行。单独安装评估运行环境后，可用 Skill Score 为指定 Skill 生成评估计划并评分（#9902、#10391、#9906、#9430）。
+- **agentsight**：更新到 v0.17.1，`agentsight cache` 和 Dashboard 可对比缓存命中率与基线，并显示有多少次调用报告了缓存用量。从轨迹步骤可查看关联快照的文件差异。在 Linux 上，AW 状态目录的所有者可配置审计导入，再用 `agentsight aw-audit` 查询记录（#10197、#9795、#10402）。
+- **tokenless**：更新到 v0.9.7，精简可识别的 Maven、Gradle、CTest、Ninja 和 CMake 日志，同时保留构建错误与测试结果。宿主支持替换和恢复时，`tokenless retrieve <hash>` 可取回完整的 Playwright 快照原文。按需启用内嵌 JSON、CSV 和 TSV 压缩时，周围文本保持不变（#9975、#10249、#10342、#10383、#10439、#9370）。
+- **anolisa**：更新到 v0.4.3，sec-core 或 Tokenless 通过 AW 运行时，`anolisa adapter status` 会提示使用 `aw inspect` 查看 Provider 状态和最近执行记录。仓库地址未通过校验时会说明原因，但不会回显凭据；Linux x86_64 用户可单独安装 `sec-core-skill-score`（#10377、#10587、#9430）。
+- **skillfs**：更新到 v0.5.9，`skillfs explain --config PATH` 显示所选 Skill 来源及其是否出现在默认视图中；脚本可用 `--format json` 读取结果。同名 Skill 不再重复占用名额，后台挂载也只在 FUSE 就绪后报告成功（#10100、#10560、#9913）。
+- **ws-ckpt**：更新到 v0.7.4，`ws-ckpt diff --format json` 列出文件变化，`ws-ckpt rollback --guarded --json` 给出身份校验被拒绝的原因。若无法保存迁移后的快照索引，守护进程会停止启动并保留旧索引（#9368、#10563、#10643）。
+- **os-skills**：更新到 v0.8.1，源码安装、软件包和 Cosh 展示的 Skill 均由同一份发布清单决定。`setup-mcp` 遇到无法按 UTF-8 读取的文件或根节点不是对象的有效 JSON 时保留原文件；对可解码但语法错误的 JSON 仍沿用原有备份流程（#10023、#9769、#10668）。
+
+### 兼容性
+
+- **aw**：AW、Provider 和 SDK 须配套升级；启用 AW 前先移除重复的原生 Hook。建立连接时，将 `aw agent connect` 改为 `aw connect`。若脚本原先使用 `--pid PID --remove` 解除 Hook 绑定，请改用 `aw disconnect --config FILE --agent TARGET --pid PID`，不再传入 `--remove`。将 `aw instance update` 改为 `aw update`，`aw status` 改为 `aw service status`。校验配置后重启受影响的实例（#10279、#9736）。
+- **cosh-ng**：移除脚本中的 `cosh-switch` 调用。在支持的系统上，使用 `cosh login status`、`cosh login set` 或 `cosh login restore` 管理登录 Shell。每位用户须对已有的每个 stdio MCP 服务执行一次 `/mcp trust <server>`，才能恢复自动启动（#9968、#10359）。
+- **agent-sec-core**：
+  - 重启前，从启动命令和 systemd drop-in 配置中移除 `--authorization-config` 及其文件路径。即使未启用网关，保留该参数也会导致守护进程启动失败。旧文件不会自动转换：请将仍需保留的环境约束迁移为 PAP 管理的 Cedar 策略，并同步升级授权客户端和守护进程（#10053）。
+  - 策略文件默认按 Cedar 读取，传入 JSON 策略时须加 `--language json`。凭据网关默认不启动。如需使用网关，请将其与守护进程同步升级，更新凭据策略，重新登记凭据，并在守护进程启动时加 `--enable-gateway`（#9858、#9836、#10258、#10220）。
+  - 通过 RPM 安装且使用 Cosh Hook 沙箱的部署，须将 `AGENT_SEC_COSH_SANDBOX_PERMISSIONS` 指定的权限迁移至 `/etc/agent-sec/sandbox/permissions.json.template`（#9954）。
+- **agentsight**：客户端与 enforcer 须同步升级，即使两者分开打包。0.17.0 变更了激活记录的布局和配置标记，需允许重新安装不兼容的已固定引擎。升级或回滚时请一并保留 `.secret_salt` 和加密配置。访问快照需通过 Dashboard 认证，且本机须有兼容的 ws-ckpt CLI 和守护进程。恢复默认关闭，显式启用后仍需确认（#9795）。
+- **tokenless**：Playwright 快照压缩默认开启。严格校验响应的客户端须同步升级 Core 和 Python SDK；暂不能同步升级时，可设置 `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` 关闭该功能（#10439）。
+- **anolisa**：若升级后 `/etc/anolisa/repo.toml` 仍指向旧 HTTP RPM 仓库，请手动改为 `mirrors-ssl.aliyuncs.com` 上的 HTTPS 仓库（#10312）。
+- **os-skills**：从源码安装 Skill 现需 Python 3.6 或以上版本。若 `setup-mcp` 因文件编码或 JSON 根节点类型而拒绝合并，请修复原配置后再试（#10023、#9769、#10668）。
+
 ## [1.7] - 2026-11-16
 
 ### 组件版本

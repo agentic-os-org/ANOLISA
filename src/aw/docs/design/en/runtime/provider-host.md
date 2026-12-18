@@ -4,7 +4,7 @@
 
 [Design index](../README.md) · [Architecture](../architecture.md)
 
-`aw-host` connects validated configuration and the `aw-provider/v1alpha1`
+`aw-host` connects validated configuration and the `aw-provider/v1alpha2`
 protocol to Linux command execution. It executes real Provider processes and
 returns checked candidate effects and correlated call reports. Agent startup,
 native Hook installation, effect adoption and persistent audit remain with the

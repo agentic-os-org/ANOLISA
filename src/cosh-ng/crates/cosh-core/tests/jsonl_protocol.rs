@@ -3,9 +3,88 @@ use std::process::Stdio;
 
 use serde_json::Value;
 
+#[path = "jsonl_protocol/cancellation.rs"]
+mod cancellation;
 mod common;
 #[path = "jsonl_protocol/trial_access.rs"]
 mod trial_access;
+
+#[test]
+#[cfg(not(feature = "oauth-pre"))]
+fn private_oauth_task_stays_closed_without_pre_profile() {
+    let home = tempfile::tempdir().unwrap();
+    let invalid_workspace = tempfile::NamedTempFile::new().unwrap();
+    {
+        let output = common::cosh_core_command(home.path())
+            .args(["--oauth-login-task", "browser", "--workspace"])
+            .arg(invalid_workspace.path())
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env("COSH_TEST_PRIVATE_TASK_ROOT", home.path())
+            .env("COSH_TEST_PRIVATE_TASK_MODE", "confirm")
+            .env("COSH_SYSOM_ENDPOINT", "http://127.0.0.1:1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let code = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            "Cosh.OAuth.Unavailable"
+        } else {
+            "Cosh.OAuth.BrowserUnavailable"
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            serde_json::json!({"phase":"failed","code":code})
+        );
+    }
+    assert!(!home.path().join(".copilot-shell/oauth-state.json").exists());
+    assert!(!home
+        .path()
+        .join(".copilot-shell/oauth-state.pre.json")
+        .exists());
+}
+
+#[test]
+fn remote_oauth_login_exits_before_challenge_or_browser() {
+    let home = tempfile::tempdir().unwrap();
+    let mut command = common::cosh_core_command(home.path());
+    let output = command
+        .args(["--oauth-login-task", "browser", "--bare"])
+        .env("SSH_CONNECTION", "synthetic-remote")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [serde_json::json!({"phase":"failed","code":"Cosh.OAuth.BrowserUnavailable"})]
+    );
+    assert!(!home.path().join(".copilot-shell/oauth-state.json").exists());
+    assert!(!home
+        .path()
+        .join(".copilot-shell/oauth-state.pre.json")
+        .exists());
+}
+
+#[test]
+fn removed_login_entry_does_not_initialize_workspace() {
+    let workspace_file = tempfile::NamedTempFile::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let output = common::cosh_core_command(home.path())
+        .args(["--oauth-login", "--bare", "--workspace"])
+        .arg(workspace_file.path())
+        .env("SSH_CONNECTION", "synthetic-remote")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--oauth-login'"));
+}
 
 fn private_wire_corpus() -> Value {
     serde_json::from_str(include_str!("fixtures/cosh-private-wire-dual-version.json"))
@@ -805,4 +884,198 @@ fn headless_extension_info_reports_current_runtime_projection() {
     assert_eq!(info["data"]["runtime"]["healthy"], true);
     assert!(info["data"]["runtime"]["mcp_servers"].is_array());
     assert!(info["data"]["runtime"]["agents"].is_array());
+}
+
+fn names_of(value: &Value, key: &str) -> Vec<String> {
+    value[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing {key} array: {value}"))
+        .iter()
+        .map(|item| {
+            item.get("name")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{key} entry without identity: {item}"))
+                .to_string()
+        })
+        .collect()
+}
+
+#[test]
+fn headless_extension_doctor_scopes_report_to_named_extension() {
+    let home = tempfile::tempdir().expect("temp home");
+    let manifest = |name: &str| {
+        format!(
+            r#"{{
+                "schemaVersion": 1,
+                "name": "{name}",
+                "version": "1.0.0",
+                "compatibility": {{"cosh": ">=0.12.0"}},
+                "mcpServers": {{
+                    "first": {{"transport": "stdio", "command": "/nonexistent/doctor-mcp-first"}},
+                    "second": {{"transport": "stdio", "command": "/nonexistent/doctor-mcp-second"}}
+                }},
+                "agents": ["agents"]
+            }}"#
+        )
+    };
+    let agent = "---\nname: reviewer\ndescription: Reviews changes\n---\nReview.\n";
+    // Package directory names deliberately share a prefix so a scoped report
+    // that filtered on "example.alpha" without the trailing "/" would leak.
+    for name in ["example.alpha", "example.alpha2"] {
+        let extension = home.path().join(".copilot-shell/extensions").join(name);
+        std::fs::create_dir_all(extension.join("agents")).unwrap();
+        std::fs::write(extension.join("cosh-extension.json"), manifest(name)).unwrap();
+        std::fs::write(extension.join("agents/reviewer.md"), agent).unwrap();
+    }
+    let plain = home.path().join(".copilot-shell/extensions/example.beta");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(
+        plain.join("cosh-extension.json"),
+        r#"{
+            "schemaVersion": 1,
+            "name": "example.beta",
+            "version": "1.0.0",
+            "compatibility": {"cosh": ">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+    // Unparsable agent frontmatter makes the whole package fail to load, so
+    // it is absent from the extension list and only exists as a diagnostic.
+    let broken = home.path().join(".copilot-shell/extensions/example.broken");
+    std::fs::create_dir_all(broken.join("agents")).unwrap();
+    std::fs::write(
+        broken.join("cosh-extension.json"),
+        r#"{
+            "schemaVersion": 1,
+            "name": "example.broken",
+            "version": "1.0.0",
+            "compatibility": {"cosh": ">=0.12.0"},
+            "agents": ["agents"]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        broken.join("agents/reviewer.md"),
+        "---\nname: \"reviewer\n---\nReview.\n",
+    )
+    .unwrap();
+
+    let doctor = |request_id: &str, params: &str| {
+        let msgs = run_with_input_at_home(
+            home.path(),
+            &[
+                r#"{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}"#,
+                &format!(
+                    r#"{{"type":"registry_request","request_id":"{request_id}","domain":"extensions","action":"doctor","params":{params}}}"#
+                ),
+                r#"{"type":"control_request","request_id":"shut-1","request":{"subtype":"shutdown"}}"#,
+            ],
+        );
+        msgs.into_iter()
+            .find(|message| message["request_id"] == request_id)
+            .unwrap_or_else(|| panic!("missing {request_id} response"))
+    };
+
+    let all = doctor("reg-all", "null");
+    assert_eq!(all["success"], true, "{all}");
+    let mut names = names_of(&all["data"], "extensions");
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["example.alpha", "example.alpha2", "example.beta"],
+        "{all}"
+    );
+    assert!(
+        all["data"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("example.broken")),
+        "unscoped doctor still reports the broken package: {all}"
+    );
+
+    let scoped = doctor("reg-alpha", r#"{"name":"example.alpha"}"#);
+    assert_eq!(scoped["success"], true, "{scoped}");
+    assert_eq!(scoped["data"]["name"], "example.alpha");
+    assert_eq!(names_of(&scoped["data"], "extensions"), ["example.alpha"]);
+    let servers = names_of(&scoped["data"], "mcp_servers");
+    assert_eq!(servers.len(), 2, "{scoped}");
+    assert!(
+        servers.iter().all(|id| id.starts_with("example.alpha/")),
+        "{scoped}"
+    );
+    let mcp_diagnostics = scoped["data"]["mcp_diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(!mcp_diagnostics.is_empty(), "{scoped}");
+    assert!(
+        mcp_diagnostics
+            .iter()
+            .all(|message| message.starts_with("example.alpha/")),
+        "{scoped}"
+    );
+    assert_eq!(
+        names_of(&scoped["data"], "agents"),
+        ["example.alpha/agent/reviewer"],
+        "{scoped}"
+    );
+    assert!(
+        scoped["data"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diagnostic| !diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .contains("example.broken")),
+        "scoped report must not carry other packages' load failures: {scoped}"
+    );
+
+    let sibling = doctor("reg-alpha2", r#"{"name":"example.alpha2"}"#);
+    assert_eq!(sibling["success"], true, "{sibling}");
+    assert_eq!(
+        names_of(&sibling["data"], "agents"),
+        ["example.alpha2/agent/reviewer"],
+        "{sibling}"
+    );
+    assert!(
+        names_of(&sibling["data"], "mcp_servers")
+            .iter()
+            .all(|id| id.starts_with("example.alpha2/")),
+        "{sibling}"
+    );
+
+    let broken = doctor("reg-broken", r#"{"name":"example.broken"}"#);
+    assert_eq!(broken["success"], true, "{broken}");
+    assert_eq!(broken["data"]["name"], "example.broken");
+    assert!(broken["data"]["extensions"].as_array().unwrap().is_empty());
+    let broken_diagnostics = broken["data"]["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| diagnostic["message"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        broken_diagnostics
+            .iter()
+            .any(|message| message.contains("example.broken")),
+        "broken package report carries its own load failure: {broken}"
+    );
+
+    let unknown = doctor("reg-unknown", r#"{"name":"no-such-extension-w1"}"#);
+    assert_eq!(unknown["success"], false, "{unknown}");
+    assert!(
+        unknown["error"]
+            .as_str()
+            .expect("unknown extension error")
+            .contains("extension not found: no-such-extension-w1"),
+        "{unknown}"
+    );
 }

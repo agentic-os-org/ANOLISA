@@ -13,7 +13,7 @@ use crate::CEDAR_SCHEMA;
 /// Upper bound for one model call; an earlier caller deadline takes precedence.
 pub const INTENT_BUDGET: Duration = Duration::from_secs(30);
 /// Version of the current Cedar generation prompt.
-pub const PROMPT_VERSION: &str = "cedar-policy@1";
+pub const PROMPT_VERSION: &str = "cedar-policy@3";
 /// Version of the direct Cedar draft format.
 pub const DRAFT_VERSION: &str = "asc.intent.draft.v1";
 
@@ -204,13 +204,21 @@ pub(crate) fn generate_policy_draft_after(
         return Err(IntentError::InvalidInput);
     }
     validate_model(model)?;
+    let numbered_text = task
+        .text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| format!("[L{}] {line}", index + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut input = json!({
-        "task": {"source_id": task.source_id, "text": task.text},
+        "task": {"source_id": task.source_id, "text": numbered_text},
     })
     .to_string();
     if let Some(rejection) = rejection {
         input = format!(
-            "{input}\nThe previous response failed local validation: {rejection}. Return only the corrected JSON."
+            "{input}\nThe previous response failed local validation: {rejection}. Rewrite the complete policy using the task requirements. Preserve every grant, restriction and requested confirmation. Return only the corrected JSON."
         );
     }
     let system =

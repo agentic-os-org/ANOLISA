@@ -180,7 +180,9 @@ async function renderReuseReview(label = '', state = '') {
   assert.deepEqual(driver.slots[0].value, []);
   driver.slots[1].setter(label);
   driver.slots[2].setter(state);
-  driver.render(page).effects[0]();
+  const initialEffects = driver.render(page).effects;
+  const unmount = initialEffects[0]();
+  initialEffects[1]();
   const row = (id) => ({ session_id: id, effective_label: label || 'unknown',
     confirm_state: state || 'unconfirmed', human_backed: false, auto_rules: [] });
   const original = row('target');
@@ -193,7 +195,7 @@ async function renderReuseReview(label = '', state = '') {
     assert.ok(result, `visible action ${text}`);
     return result;
   }
-  return { driver, page, calls, original, button };
+  return { driver, page, calls, original, button, unmount };
 }
 
 for (const scenario of [
@@ -242,7 +244,7 @@ test('reuse confirm supersedes a pending pre-commit list read under the active f
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
   assert.equal(driver.slots[4].value, true);
 
@@ -282,7 +284,7 @@ test('reuse confirm suppresses an error from a superseded pre-commit list read',
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('good');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   const confirmed = { ...original, confirm_state: 'confirmed', human_backed: true };
@@ -307,7 +309,7 @@ test('reuse rejudge retires an in-flight pre-rejudge list read and honours curre
   const rejudgePromise = button('reuse.rejudge').props.onClick();
 
   driver.slots[1].setter('good');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
@@ -338,7 +340,7 @@ test('reuse rejudge suppresses an error from a superseded pre-rejudge list read'
   const rejudgePromise = button('reuse.rejudge').props.onClick();
 
   driver.slots[1].setter('');
-  const staleLoadPromise = driver.render(page).effects[0]();
+  const staleLoadPromise = driver.render(page).effects[1]();
   const staleRead = calls.fetchReuseSessions[1];
 
   calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
@@ -362,7 +364,7 @@ test('failed reuse decision leaves an in-flight list read intact without issuing
   const decidePromise = button('reuse.confirm').props.onClick();
 
   driver.slots[1].setter('');
-  const activeLoadPromise = driver.render(page).effects[0]();
+  const activeLoadPromise = driver.render(page).effects[1]();
   const activeRead = calls.fetchReuseSessions[1];
 
   calls.decideReuseLabel[0].reject(new Error('decision failed'));
@@ -383,6 +385,161 @@ test('failed reuse decision leaves an in-flight list read intact without issuing
   assert.deepEqual(driver.slots[0].value, [fresh]);
   assert.equal(driver.slots[4].value, false);
   assert.equal(driver.slots[7].value, 'decision failed');
+});
+
+test('reuse page survives React 18 StrictMode mount-unmount-remount without load deadlock', async () => {
+  const driver = createHooksDriver();
+  const { calls, stubs } = deferredFetchStubs([
+    'fetchReuseSessions', 'decideReuseLabel', 'runReuseJudgements',
+  ]);
+  const page = loadPageModule('src/pages/ReuseLabelsPage.tsx', {
+    '../i18n': { useI18n: () => ({ t: (key) => key }) },
+    '../utils/apiClient': stubs,
+    '../utils/setSelection': loadPageModule('src/utils/setSelection.ts', {}, driver),
+    '../types/reuse': { ASSIGNABLE_LABELS: ['good', 'bad', 'useless'] },
+  }, driver).ReuseLabelsPage;
+
+  // Mount 1: run both effects in declaration order.
+  const mount1 = driver.render(page).effects;
+  const cleanup1 = mount1[0]();
+  const load1 = mount1[1]();
+  assert.equal(calls.fetchReuseSessions.length, 1);
+  assert.equal(driver.slots[4].value, true);
+
+  // StrictMode simulated unmount: run cleanup.
+  cleanup1();
+  assert.equal(calls.fetchReuseSessions[0].args[1]?.signal?.aborted, true);
+
+  // StrictMode simulated remount: run both effects in declaration order.
+  const mount2 = driver.render(page).effects;
+  const cleanup2 = mount2[0]();
+  const load2 = mount2[1]();
+  assert.equal(calls.fetchReuseSessions.length, 2, 'remount must issue a fresh load');
+
+  // Aborted mount-1 fetch rejects; mount-2 fetch resolves.
+  calls.fetchReuseSessions[0].reject(new DOMException('Aborted', 'AbortError'));
+  await load1;
+  const remountRow = {
+    session_id: 'remounted',
+    effective_label: 'unknown',
+    confirm_state: 'unconfirmed',
+    human_backed: false,
+    auto_rules: [],
+  };
+  calls.fetchReuseSessions[1].resolve({ sessions: [remountRow] });
+  await load2;
+  await settle();
+
+  assert.deepEqual(driver.slots[0].value, [remountRow]);
+  assert.equal(driver.slots[4].value, false, 'loading must clear after StrictMode remount');
+  assert.equal(driver.slots[7].value, null);
+  cleanup2();
+});
+
+test('reuse batch judge aborts in-flight loop on unmount and stops firing paid requests', async () => {
+  const { driver, page, calls, unmount } = await renderReuseReview('unknown', 'unconfirmed');
+  driver.slots[3].setter(new Set(['target', 'other', 'third']));
+  const tree = driver.render(page).element;
+  const judgeBtn = findElement(
+    tree,
+    (node) => node.type === 'button' && elementText(node).join('').includes('reuse.runJudgeSelected'),
+  );
+  assert.ok(judgeBtn, 'judge button must be visible');
+
+  const judgePromise = judgeBtn.props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 1);
+  const firstSignal = calls.runReuseJudgements[0].args[1]?.signal;
+  assert.ok(firstSignal instanceof AbortSignal, 'onJudge must pass AbortSignal');
+  assert.equal(firstSignal.aborted, false);
+
+  // Unmount mid-loop while the first paid LLM call is still in-flight.
+  unmount();
+  assert.equal(firstSignal.aborted, true, 'unmount must abort the active judge request');
+
+  calls.runReuseJudgements[0].reject(new DOMException('Aborted', 'AbortError'));
+  await judgePromise;
+  await settle();
+
+  assert.equal(calls.runReuseJudgements.length, 1, 'unmounted loop must not fire extra paid judge calls');
+  assert.equal(calls.fetchReuseSessions.length, 1, 'unmounted loop must not trigger post-judge load');
+  assert.equal(driver.slots[9].value, null, 'judge report must not be written after unmount');
+  assert.equal(driver.slots[11].value, null, 'panel must not be switched after unmount');
+  assert.equal(driver.slots[7].value, null, 'abort must not surface an error banner');
+});
+
+test('reuse runAction blocks rapid double-click duplicate mutations synchronously', async () => {
+  const { calls, original, button } = await renderReuseReview('unknown');
+  const confirmBtn = button('reuse.confirm');
+
+  // Fire two clicks synchronously before React re-renders disabled={busy !== null}.
+  const first = confirmBtn.props.onClick();
+  const second = confirmBtn.props.onClick();
+  assert.equal(calls.decideReuseLabel.length, 1, 'second synchronous click must be ignored');
+
+  calls.decideReuseLabel[0].resolve({ ...original, confirm_state: 'confirmed', human_backed: true });
+  await Promise.all([first, second]);
+
+  // Once settled, a subsequent click is allowed again.
+  const third = button('reuse.confirm', 'other').props.onClick();
+  assert.equal(calls.decideReuseLabel.length, 2, 'action must unlock after previous settles');
+  calls.decideReuseLabel[1].resolve({ ...original, session_id: 'other', confirm_state: 'confirmed', human_backed: true });
+  await third;
+});
+
+test('reuse onRejudge preserves active label and state filters and prunes filtered-out rows', async () => {
+  const { driver, calls, button } = await renderReuseReview('unknown', 'unconfirmed');
+  driver.slots[3].setter(new Set(['target', 'other']));
+
+  const pending = button('reuse.rejudge').props.onClick();
+  assert.equal(calls.runReuseJudgements.length, 1);
+  assert.ok(calls.runReuseJudgements[0].args[1]?.signal instanceof AbortSignal);
+
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  assert.equal(calls.fetchReuseSessions.length, 2);
+  assert.deepEqual(calls.fetchReuseSessions[1].args[0], {
+    label: 'unknown',
+    confirmState: 'unconfirmed',
+    limit: 200,
+  });
+  assert.ok(calls.fetchReuseSessions[1].args[1]?.signal instanceof AbortSignal);
+
+  // Backend filtered out 'target' because rejudging changed its effective_label.
+  const remainingOther = driver.slots[0].value.find((row) => row.session_id === 'other');
+  calls.fetchReuseSessions[1].resolve({ sessions: [remainingOther] });
+  await pending;
+
+  assert.deepEqual(driver.slots[0].value.map((row) => row.session_id), ['other']);
+  assert.deepEqual([...driver.slots[3].value], ['other']);
+});
+
+test('reuse onRejudge drops stale refresh if filter changed and new load already finished', async () => {
+  const { driver, page, calls, original, button } = await renderReuseReview('unknown', 'unconfirmed');
+  const pending = button('reuse.rejudge').props.onClick();
+  calls.runReuseJudgements[0].resolve({ examined: 1, judged: 1 });
+  await settle();
+
+  // onRejudge issued its filtered refresh under label='unknown'.
+  assert.equal(calls.fetchReuseSessions.length, 2);
+  const staleRejudgeRefresh = calls.fetchReuseSessions[1];
+
+  // Meanwhile the user switches to label='good' and that new load completes
+  // with the rejudged target row already present in the new list.
+  driver.slots[1].setter('good');
+  const filterLoadPromise = driver.render(page).effects[1]();
+  assert.equal(calls.fetchReuseSessions.length, 3);
+  const rejudgedGood = { ...original, effective_label: 'good', llm_label: 'good' };
+  calls.fetchReuseSessions[2].resolve({ sessions: [rejudgedGood] });
+  await filterLoadPromise;
+  await settle();
+
+  // The older onRejudge refresh (for label='unknown') resolves LAST without
+  // 'target' — it must NOT delete 'target' from the newer 'good' list.
+  staleRejudgeRefresh.resolve({ sessions: [] });
+  await pending;
+
+  assert.deepEqual(driver.slots[0].value, [rejudgedGood]);
 });
 
 // Mirrors the shared helper's contract: the evidence link may only name a case
@@ -845,6 +1002,188 @@ test('security events query: the Query button re-issues the request with unchang
   );
 });
 
+test('security observability: clearing selectedSessionId clears stale runs, runId, timeline, and errors', async () => {
+  const { calls, driver, page } = renderSecurityPage();
+
+  driver.slots[2].setter('timeline');
+  driver.slots[26].setter('session-a');
+  let rendered = driver.render(page);
+  rendered.effects[5]();
+  rendered.effects[6]();
+  calls.fetchSecurityEvents[0].resolve({ state: 'ok', data: { items: [] } });
+  calls.fetchSecurityRuns[0].resolve({
+    state: 'ok',
+    data: { items: [{ run_id: 'run-a1' }] },
+  });
+  await settle();
+
+  rendered = driver.render(page);
+  rendered.effects[7]();
+  calls.fetchSecurityTimeline[0].reject(new Error('timeline failed'));
+  await settle();
+  assert.equal(driver.slots[33].value, 'timeline failed');
+
+  // Resolve a second timeline load so both timeline data and a prior error case are covered.
+  rendered = driver.render(page);
+  rendered.effects[7]();
+  calls.fetchSecurityTimeline[1].resolve({
+    state: 'ok',
+    data: { items: [{ kind: 'event', id: 'tl-a1' }] },
+  });
+  await settle();
+  assert.deepEqual(driver.slots[30].value, { sessionId: 'session-a', runId: 'run-a1' });
+  assert.equal(driver.slots[31].value?.data?.items?.length, 1);
+
+  // Now simulate a time-range change leaving 0 sessions (selectedSessionId -> null).
+  driver.slots[26].setter(null);
+  rendered = driver.render(page);
+  rendered.effects[5]();
+  rendered.effects[6]();
+  rendered.effects[7]();
+  await settle();
+
+  assert.equal(driver.slots[27].value, null, 'securityRuns must clear when selectedSessionId is null');
+  assert.equal(driver.slots[28].value, false, 'runsLoading must clear on early return');
+  assert.equal(driver.slots[29].value, null, 'runsError must clear on early return');
+  assert.equal(driver.slots[30].value, null, 'selectedRunSelection must clear when selectedSessionId is null');
+  assert.equal(driver.slots[31].value, null, 'timeline must clear when selectedSessionId is null');
+  assert.equal(driver.slots[32].value, false, 'timelineLoading must clear on early return');
+  assert.equal(driver.slots[33].value, null, 'timelineError must clear on early return');
+  assert.equal(driver.slots[35].value, null, 'sessionEvents must clear on early return');
+  assert.equal(driver.slots[36].value, false, 'sessionEventsLoading must clear on early return');
+  assert.equal(driver.slots[37].value, null, 'sessionEventsError must clear on early return');
+  assert.equal(calls.fetchSecurityTimeline.length, 2, 'must not fetch timeline without a session');
+});
+
+test('security observability: switching sessions does not fetch timeline with old runId and clears on empty runs', async () => {
+  const { calls, driver, page } = renderSecurityPage();
+
+  driver.slots[2].setter('timeline');
+  driver.slots[26].setter('session-a');
+  let rendered = driver.render(page);
+  rendered.effects[6]();
+  calls.fetchSecurityRuns[0].resolve({
+    state: 'ok',
+    data: { items: [{ run_id: 'run-a1' }] },
+  });
+  await settle();
+
+  rendered = driver.render(page);
+  rendered.effects[7]();
+  assert.equal(calls.fetchSecurityTimeline.length, 1);
+  calls.fetchSecurityTimeline[0].resolve({
+    state: 'ok',
+    data: { items: [{ kind: 'event', id: 'tl-a1' }] },
+  });
+  await settle();
+
+  // Switch from session-a to session-b without manually clearing selectedRunSelection.
+  driver.slots[26].setter('session-b');
+  rendered = driver.render(page);
+  const timelineTabOnSwitch = findElement(rendered.element, (node) => (
+    node.props && typeof node.props.setSelectedRunId === 'function'
+  ));
+  assert.ok(timelineTabOnSwitch, 'TimelineTab must be rendered');
+  assert.equal(
+    timelineTabOnSwitch.props.selectedRunId,
+    null,
+    'derived selectedRunId must be null on the first render of a session switch',
+  );
+  const runsDepsOnSwitch = rendered.effects[6].__deps;
+  rendered.effects[6]();
+  rendered.effects[7]();
+
+  assert.equal(calls.fetchSecurityRuns.length, 2, 'switching sessions must issue fetchSecurityRuns once for session-b');
+  const postSwitchDeps = driver.render(page).effects[6].__deps;
+  assert.equal(postSwitchDeps.length, runsDepsOnSwitch.length);
+  assert.ok(
+    postSwitchDeps.slice(0, -1).every((dep, i) => Object.is(dep, runsDepsOnSwitch[i])),
+    'securityRuns effect deps must remain stable across the post-switch re-render',
+  );
+  assert.equal(
+    calls.fetchSecurityTimeline.length,
+    1,
+    'must not fire fetchSecurityTimeline({ session_id: session-b, run_id: run-a1 })',
+  );
+  assert.equal(driver.slots[30].value, null, 'stale selectedRunSelection must clear on session switch');
+  assert.equal(driver.slots[31].value, null, 'stale timeline must clear on session switch');
+  assert.equal(driver.slots[33].value, null, 'stale timelineError must clear on session switch');
+
+  // Session B has 0 runs.
+  calls.fetchSecurityRuns[1].resolve({ state: 'ok', data: { items: [] } });
+  await settle();
+  rendered = driver.render(page);
+  rendered.effects[7]();
+
+  assert.equal(driver.slots[30].value, null, 'selectedRunSelection must be null when session B has 0 runs');
+  assert.equal(driver.slots[31].value, null, 'timeline must remain null when session B has 0 runs');
+  assert.equal(driver.slots[33].value, null, 'timelineError must remain null when session B has 0 runs');
+  assert.equal(calls.fetchSecurityTimeline.length, 1, 'no timeline request when session B has 0 runs');
+});
+
+test('security observability: viewing timeline from events tab preserves the explicit session and run', async () => {
+  const { calls, driver, page } = renderSecurityPage();
+
+  driver.slots[2].setter('timeline');
+  driver.slots[26].setter('session-a');
+  let rendered = driver.render(page);
+  rendered.effects[6]();
+  calls.fetchSecurityRuns[0].resolve({
+    state: 'ok',
+    data: { items: [{ run_id: 'run-a1' }] },
+  });
+  await settle();
+
+  // Switch to events tab and click View Timeline for (session-b, run-b2).
+  driver.slots[2].setter('events');
+  rendered = driver.render(page);
+  rendered.effects[6]();
+  rendered.effects[7]();
+  const eventsTab = findElement(rendered.element, (node) => (
+    node.props && typeof node.props.onViewTimeline === 'function'
+  ));
+  assert.ok(eventsTab, 'EventsTab must be rendered');
+  eventsTab.props.onViewTimeline('session-b', 'run-b2');
+
+  rendered = driver.render(page);
+  assert.equal(driver.slots[2].value, 'timeline');
+  assert.equal(driver.slots[26].value, 'session-b');
+  assert.deepEqual(driver.slots[30].value, { sessionId: 'session-b', runId: 'run-b2' });
+  const timelineTab = findElement(rendered.element, (node) => (
+    node.props && typeof node.props.setSelectedRunId === 'function'
+  ));
+  assert.equal(timelineTab?.props.selectedRunId, 'run-b2');
+
+  // Running the runs effect twice (StrictMode mount -> cleanup -> remount) must
+  // still preserve the explicit (session-b, run-b2) selection.
+  const firstCleanup = rendered.effects[6]();
+  if (typeof firstCleanup === 'function') firstCleanup();
+  rendered.effects[6]();
+  rendered.effects[7]();
+  assert.equal(calls.fetchSecurityTimeline.length, 1, 'must fetch timeline for explicit (session-b, run-b2)');
+  assert.equal(calls.fetchSecurityTimeline[0].args[0].session_id, 'session-b');
+  assert.equal(calls.fetchSecurityTimeline[0].args[0].run_id, 'run-b2');
+
+  calls.fetchSecurityRuns[2].resolve({
+    state: 'ok',
+    data: { items: [{ run_id: 'run-b1' }, { run_id: 'run-b2' }] },
+  });
+  await settle();
+  assert.deepEqual(
+    driver.slots[30].value,
+    { sessionId: 'session-b', runId: 'run-b2' },
+    'explicit run-b2 must not be overwritten by run-b1',
+  );
+
+  // Selecting another run via TimelineTab binds it to the active session.
+  timelineTab.props.setSelectedRunId('run-b1');
+  rendered = driver.render(page);
+  assert.deepEqual(driver.slots[30].value, { sessionId: 'session-b', runId: 'run-b1' });
+  rendered.effects[7]();
+  assert.equal(calls.fetchSecurityTimeline.length, 2);
+  assert.equal(calls.fetchSecurityTimeline[1].args[0].run_id, 'run-b1');
+});
+
 // ─── SkillMetricsPage ─────────────────────────────────────────────────────────
 //
 // Hook-slot map: 0 startMs · 1 endMs · 2 agentName · 3 agents · 4 granularity
@@ -1242,7 +1581,7 @@ test('available causal storage still persists the completed result under its rou
     calls.runCausalAttribution[0].resolve({ case: result, cached: false });
     await pending;
     assert.equal(storage.size, 1);
-    const history = JSON.parse(storage.get('agentsight.causal.history.v2:session:sess-1:r0'));
+    const history = JSON.parse(storage.get('agentsight.causal.history.v3:session:sess-1:r0'));
     assert.equal(history[0].complaint, 'Check this round');
     assert.deepEqual(history[0].caseData, result);
     assert.equal(driver.slots[2].value, null);
@@ -1524,6 +1863,101 @@ test('causal attribution: an unrecognized error hides raw API details behind a d
 
 const sameDeps = (a, b) =>
   a.length === b.length && a.every((dep, i) => Object.is(dep, b[i]));
+
+for (const [ebpfFails, logsFail] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`agent sessions: independent sources survive ebpf failure=${ebpfFails}, log failure=${logsFail}`, async () => {
+    const driver = createHooksDriver();
+    const { calls, stubs } = deferredFetchStubs(['fetchSessions', 'fetchTrajectories']);
+    const t = (key) => key;
+    const page = loadPageModule('src/pages/AgentSessionsPage.tsx', {
+      'react-router-dom': { useNavigate: () => () => {} },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US' },
+      '../utils/apiClient': stubs,
+      '../utils/semanticSearchFilter': loadPageModule('src/utils/semanticSearchFilter.ts', {}),
+      '../utils/sessionModel': loadPageModule('src/utils/sessionModel.ts', {}),
+      '../components/CopyButton': componentStub('CopyButton'),
+    }, driver).AgentSessionsPage;
+    const ebpf = [{
+      session_id: 'ebpf-session', agent_name: 'fixture', model: 'fixture-model',
+      conversation_count: 1, total_input_tokens: 2, total_output_tokens: 3,
+      last_seen_ns: Date.now() * 1_000_000,
+    }];
+    const logs = [{
+      session_id: 'collected-session', agent_name: 'fixture', project: '/fixture',
+      model_name: 'fixture-model', num_steps: 1, total_prompt_tokens: 2,
+      total_completion_tokens: 3, collected_at_ns: Date.now() * 1_000_000,
+      start_time: null, end_time: null, is_subagent: false,
+      first_user_message: 'retained log prompt',
+    }];
+    const load = () => driver.render(page).callbacks[0]();
+    const initialLoad = load();
+    const initialSessionCall = calls.fetchSessions.at(-1);
+    const initialLogCall = calls.fetchTrajectories.at(-1);
+    assert.equal(initialLogCall.args[0], 1000);
+    assert.equal(initialLogCall.args[1], initialSessionCall.args[0]);
+    assert.equal(initialLogCall.args[2], initialSessionCall.args[1]);
+    assert.ok(initialLogCall.args[1] < initialLogCall.args[2]);
+    initialSessionCall.resolve([]);
+    initialLogCall.resolve([]);
+    await initialLoad;
+
+    const respond = (failEbpf, failLogs) => {
+      const sessionCall = calls.fetchSessions.at(-1);
+      const logCall = calls.fetchTrajectories.at(-1);
+      if (failEbpf) sessionCall.reject(new Error('GenAI store unavailable'));
+      else sessionCall.resolve(ebpf);
+      if (failLogs) logCall.reject(new Error('collector unavailable'));
+      else logCall.resolve(logs);
+    };
+
+    const expectedIds = [!ebpfFails && 'ebpf-session', !logsFail && 'collected-session'].filter(Boolean).sort();
+    let loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds,
+      'the initial query displays every source that succeeded');
+
+    // Populate the previous query first, then change source availability.
+    loading = load();
+    respond(false, false);
+    await loading;
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+
+    const tree = driver.render(page).element;
+    const rows = driver.slots[0].value;
+    assert.deepEqual(rows.map((row) => row.session_id).sort(), expectedIds.sort());
+    for (const id of expectedIds) {
+      assert.ok(findElement(tree, (node) => node.type === 'tr' && node.props.key === id),
+        `${id} remains in the visible table`);
+    }
+    assert.equal(driver.slots[1].value, false);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+    if (ebpfFails) {
+      assert.ok(elementText(tree).join('').includes('GenAI store unavailable'));
+    }
+
+    // An older healthy response must not replace a newer degraded result.
+    const older = load();
+    const oldEbpf = calls.fetchSessions.at(-1);
+    const oldLogs = calls.fetchTrajectories.at(-1);
+    loading = load();
+    respond(ebpfFails, logsFail);
+    await loading;
+    oldEbpf.resolve(ebpf);
+    oldLogs.resolve(logs);
+    await older;
+    assert.deepEqual(driver.slots[0].value.map((row) => row.session_id).sort(), expectedIds);
+    assert.equal(driver.slots[2].value, ebpfFails ? 'GenAI store unavailable' : null);
+
+    loading = load();
+    respond(false, false);
+    await loading;
+    assert.equal(driver.slots[0].value.length, 2);
+    assert.equal(driver.slots[2].value, null);
+  });
+}
 
 for (const [initialCount, refreshedCount, direction, expectedPage] of [
   [75, 20, '‹', 1],
@@ -2734,7 +3168,7 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   render();
   calls.fetchSessions[0].resolve(sessions());
   calls.fetchTrajectories[0].resolve(logs());
-  calls.fetchOptimizeConfig[0].resolve({ configured: true });
+  calls.fetchOptimizeConfig[0].resolve({ configured: outcome !== 'unconfigured' });
   await settle();
   let r = render();
   const input = findElement(
@@ -2744,11 +3178,11 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
   input.props.onChange({ target: { value: 'find the widget' } });
   render();
   fire();
-  assert.equal(calls.semanticSearchSessions.length, 1);
+  assert.equal(calls.semanticSearchSessions.length, outcome === 'unconfigured' ? 0 : 1);
   const original = { results: [{ session_id: 'session-0', relevance: 'high', reason: 'fixture' }] };
   if (outcome === 'failure')
     calls.semanticSearchSessions[0].reject(new Error('fixture unavailable'));
-  else if (outcome !== 'pending')
+  else if (outcome !== 'pending' && outcome !== 'unconfigured')
     calls.semanticSearchSessions[0].resolve(outcome === 'empty' ? { results: [] } : original);
   await settle();
   r = render();
@@ -2804,6 +3238,8 @@ async function semanticFilterScenario(mutation, outcome = 'success') {
     spinner_visible: text.includes('AI ...'),
     displayed_session_ids: text.filter((v) => /^session-\d$/.test(v)),
     semantic_error: driver.slots[10].value,
+    failure_visible: text.includes('as.semanticSearchFailed'),
+    unavailable_visible: text.includes('as.semanticSearchUnavailable'),
   };
 }
 
@@ -2812,12 +3248,12 @@ for (const mutation of [
   'source_same_candidates',
   'range_same_candidates',
 ]) {
-  for (const outcome of ['success', 'empty', 'failure', 'pending']) {
+  for (const outcome of ['success', 'empty', 'failure', 'pending', 'unconfigured']) {
     test(`agent sessions: ${mutation} preserves ${outcome} ranking ownership`, async () => {
       const result = await semanticFilterScenario(mutation, outcome);
       assert.equal(
         result.requests,
-        1,
+        outcome === 'unconfigured' ? 0 : 1,
         'equivalent candidates must not incur another ranking request',
       );
       assert.equal(result.pending_timers, 0, 'no replacement search should be scheduled');
@@ -2830,8 +3266,12 @@ for (const mutation of [
       );
       assert.deepEqual(
         result.displayed_session_ids,
-        ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
+        ['failure', 'unconfigured'].includes(outcome)
+          ? Array.from({ length: 6 }, (_, i) => `session-${i}`)
+          : ['success', 'pending'].includes(outcome) ? ['session-0'] : [],
       );
+      assert.equal(result.failure_visible, outcome === 'failure');
+      assert.equal(result.unavailable_visible, outcome === 'unconfigured');
     });
   }
 }
@@ -2987,7 +3427,7 @@ for (const navigation of ['clear', 'select']) {
   for (const outcome of ['success', 'failure']) {
     test(`causal history ${navigation} retires a pending run's ${outcome}`, async () => {
       const previousWindow = global.window;
-      const key = 'agentsight.causal.history.v2:session:sess-1:r0';
+      const key = 'agentsight.causal.history.v3:session:sess-1:r0';
       const saved = { complaint: 'saved complaint', ranAt: '2026-01-01T00:00:00Z',
         caseData: { id: 'saved', title: 'Saved verdict', nodes: [], edges: [], outcome: 'pass' } };
       const storage = new Map([[key, JSON.stringify([saved])]]);
@@ -3073,3 +3513,528 @@ for (const outcome of ['success', 'failure']) {
     }
   });
 }
+
+// A resolve acknowledgement also retires reads started before that mutation.
+for (const { unresolvedOnly, readOutcome = 'success', actionOutcome = 'success', refresh = 'poll', toggleResolved = false, replacementFirst = false } of [
+  { unresolvedOnly: true },
+  { unresolvedOnly: false },
+  { unresolvedOnly: true, readOutcome: 'error' },
+  { unresolvedOnly: true, actionOutcome: 'failure' },
+  { unresolvedOnly: true, refresh: 'filter' },
+  { unresolvedOnly: true, refresh: 'filter', readOutcome: 'error' },
+  { unresolvedOnly: true, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: false, refresh: 'filter', toggleResolved: true },
+  { unresolvedOnly: true, replacementFirst: true },
+]) {
+  test(`health resolve and older ${refresh}: unresolved=${unresolvedOnly}, read=${readOutcome}, action=${actionOutcome}, toggle=${toggleResolved}, replacementFirst=${replacementFirst}`, async () => {
+    const t = (key) => key;
+    const { calls, stubs } = deferredFetchStubs(['fetchInterruptions', 'resolveInterruption']);
+    const driver = createHooksDriver();
+    const module = loadPageModule('src/pages/AgentHealthPage.tsx', {
+      '../utils/apiClient': {
+        ...stubs,
+        fetchAgentHealth: async () => [],
+        fetchAgentProcessHealth: async () => ({ roots: [], agents: [] }),
+        deleteAgentHealth: async () => {}, restartAgentHealth: async () => {},
+        createCredentialBinding: async () => ({}),
+        fetchAgentProtectionPreview: async () => ({ paths: [] }),
+        fetchEnforcementBindings: async () => ({ bindings: [] }),
+        detachEnforcementBinding: async () => {},
+        fetchSecurityCases: async () => ({ data: { items: [], total: 0 } }),
+        fetchLatencyMetrics: async () => ({}),
+      },
+      '../i18n': { useI18n: () => ({ t }), useLocaleTag: () => 'en-US',
+        INTERRUPTION_TYPES: [], interruptionTypeKey: () => null },
+      '../utils/datetime': { formatNs: String },
+      '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+      '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+    }, driver);
+    const page = driver.render(module.AgentHealthPage).element;
+    const section = findElement(page, (el) => el.type?.name === 'InterruptionSection');
+    assert.ok(section);
+    driver.slots.length = driver._memos.length = driver._callbackCache.length = 0;
+    const intervals = [];
+    const mounted = [];
+    const realSetInterval = global.setInterval;
+    const realClearInterval = global.clearInterval;
+    const render = () => {
+      const result = driver.render(section.type, section.props);
+      result.effects.forEach((effect, index) => {
+        const prev = mounted[index];
+        const deps = effect.__deps;
+        if (prev && deps.length === prev.deps.length
+            && deps.every((v, i) => Object.is(v, prev.deps[i]))) return;
+        prev?.cleanup?.();
+        global.setInterval = (cb) => { intervals.push(cb); return intervals.length; };
+        global.clearInterval = () => {};
+        try { mounted[index] = { deps, cleanup: effect() }; }
+        finally { global.setInterval = realSetInterval; global.clearInterval = realClearInterval; }
+      });
+      return result.element;
+    };
+    const rows = () => {
+      const found = [];
+      const visit = (node) => {
+        if (Array.isArray(node)) return node.forEach(visit);
+        if (!node || typeof node !== 'object') return;
+        if (node.type?.name === 'InterruptionEventRow') found.push(node);
+        visit(node.children);
+      };
+      visit(render());
+      return found;
+    };
+    const event = (id, resolved = false) => ({ interruption_id: id, resolved,
+      severity: 'high', interruption_type: 'loop', occurred_at_ns: 1,
+      call_id: null, detail: null });
+    render();
+    if (!unresolvedOnly) {
+      const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+      checkbox.props.onChange({ target: { checked: false } });
+      render();
+    }
+    calls.fetchInterruptions.at(-1).resolve([event('resolved-locally'), event('unrelated')]);
+    await settle();
+    const row = rows().find((el) => el.props.event.interruption_id === 'resolved-locally');
+    assert.ok(row);
+    // Render the real row with independent hook slots, then restore the parent.
+    const parentSlots = driver.slots.slice();
+    driver.slots.length = 0;
+    const rowTree = driver.render(row.type, row.props).element;
+    driver.slots.splice(0, driver.slots.length, ...parentSlots);
+    const resolveButton = findElement(rowTree, (el) => el.type === 'button'
+      && elementText(el).join('') === 'common.resolve');
+    assert.ok(resolveButton);
+    const oldWindow = global.window;
+    global.window = { confirm: () => true };
+    let action;
+    try { action = resolveButton.props.onClick(); }
+    finally { global.window = oldWindow; }
+    assert.deepEqual(calls.resolveInterruption.at(-1).args, ['resolved-locally']);
+    if (refresh === 'filter') {
+      const hours = findElement(render(), (el) => el.type === 'select' && el.props.value === 24);
+      assert.ok(hours);
+      hours.props.onChange({ target: { value: '1' } });
+      if (toggleResolved) {
+        const checkbox = findElement(render(), (el) => el.type === 'input' && el.props.type === 'checkbox');
+        checkbox.props.onChange({ target: { checked: !unresolvedOnly } });
+      }
+      render();
+    } else {
+      intervals.at(-1)();
+    }
+    const oldPoll = calls.fetchInterruptions.at(-1);
+    if (actionOutcome === 'failure') calls.resolveInterruption.at(-1).reject(new Error('fixture action failure'));
+    else calls.resolveInterruption.at(-1).resolve();
+    await action;
+    const replacement = calls.fetchInterruptions.at(-1);
+    const activeUnresolvedOnly = toggleResolved ? !unresolvedOnly : unresolvedOnly;
+    const freshEvents = [event('unrelated'), event('from-fresh-read')];
+    if (!activeUnresolvedOnly) freshEvents.unshift(event('resolved-locally', true));
+    if (actionOutcome === 'success') {
+      assert.notEqual(replacement, oldPoll, 'successful resolve must replace the invalidated read');
+      const params = replacement.args[0];
+      assert.equal(params.resolved, activeUnresolvedOnly ? false : undefined);
+      assert.equal(params.endNs - params.startNs, (refresh === 'filter' ? 1 : 24) * 3600 * 1_000_000_000,
+        'replacement must use the current time filter, even from an older row callback');
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'filter loading must wait for replacement data');
+      } else {
+        const immediate = rows().map((el) => el.props.event);
+        assert.ok(!immediate.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+        assert.equal(immediate.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+          !activeUnresolvedOnly, 'all-events view must retain the resolved row immediately');
+      }
+      if (replacementFirst) {
+        replacement.resolve(freshEvents);
+        await settle();
+      }
+    } else {
+      assert.equal(replacement, oldPoll, 'failed resolve must not replace a valid read');
+    }
+    if (readOutcome === 'error') oldPoll.reject(new Error('fixture stale read error'));
+    else oldPoll.resolve([event('resolved-locally'), event('unrelated'), event('from-old-poll')]);
+    await settle();
+    if (actionOutcome === 'success' && !replacementFirst) {
+      if (refresh === 'filter') {
+        assert.ok(elementText(render()).join('').includes('common.loading'),
+          'a retired read must not finish replacement loading');
+      } else {
+        assert.ok(!rows().some((el) => el.props.event.interruption_id === 'from-old-poll'));
+      }
+      replacement.resolve(freshEvents);
+      await settle();
+    }
+    const after = rows().map((el) => el.props.event);
+    if (actionOutcome === 'failure') {
+      assert.ok(after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved));
+      assert.ok(after.some((e) => e.interruption_id === 'from-old-poll'), 'a failed action must not retire a valid read');
+    } else {
+      assert.ok(!after.some((e) => e.interruption_id === 'resolved-locally' && !e.resolved),
+        'an acknowledged resolve must survive an older read');
+      assert.ok(!after.some((e) => e.interruption_id === 'from-old-poll'));
+      assert.ok(after.some((e) => e.interruption_id === 'from-fresh-read'));
+      assert.equal(after.some((e) => e.interruption_id === 'resolved-locally' && e.resolved),
+        !activeUnresolvedOnly, 'all-events view must retain the resolved row');
+    }
+    assert.ok(!elementText(render()).join('').includes('fixture stale read error'));
+    if (refresh === 'filter') {
+      assert.ok(!elementText(render()).join('').includes('common.loading'), 'replacement filter load must settle');
+    }
+    assert.ok(after.some((e) => e.interruption_id === 'unrelated'));
+    intervals.at(-1)();
+    calls.fetchInterruptions.at(-1).resolve([event('new-arrival')]);
+    await settle();
+    assert.deepEqual(rows().map((el) => el.props.event.interruption_id), ['new-arrival']);
+  });
+}
+
+function mountAgentHealthSection(sectionName, deferredApiNames) {
+  const t = (key, args) => (args ? `${key}:${JSON.stringify(args)}` : key);
+  const { calls, stubs } = deferredFetchStubs(deferredApiNames);
+  const driver = createHooksDriver();
+  const apiStubs = {
+    fetchAgentHealth: async () => ({ agents: [], warnings: [] }),
+    fetchAgentProcessHealth: async () => ({ agents: [], last_scan_time: 0 }),
+    deleteAgentHealth: async () => {},
+    restartAgentHealth: async () => ({ ok: true, new_pid: 0, cmd: [] }),
+    fetchInterruptions: async () => [],
+    resolveInterruption: async () => {},
+    createCredentialBinding: async () => ({}),
+    fetchAgentProtectionPreview: async () => ({ workspace_path: '', source_paths: [] }),
+    fetchEnforcementBindings: async () => ({ bindings: [] }),
+    detachEnforcementBinding: async () => {},
+    fetchSecurityCases: async () => ({ data: { items: [], total: 0 } }),
+    fetchLatencyMetrics: async () => [],
+    ...stubs,
+  };
+  const module = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': apiStubs,
+    '../i18n': {
+      useI18n: () => ({ t }),
+      useLocaleTag: () => 'en-US',
+      INTERRUPTION_TYPES: ['loop', 'timeout'],
+      interruptionTypeKey: () => null,
+    },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+    '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+  }, driver);
+
+  const page = driver.render(module.AgentHealthPage).element;
+  const section = findElement(page, (el) => el.type?.name === sectionName);
+  assert.ok(section, `AgentHealthPage must render ${sectionName}`);
+  driver.slots.length = 0;
+  driver._memos.length = 0;
+  driver._callbackCache.length = 0;
+
+  const intervals = [];
+  const mounted = [];
+  const realSetInterval = global.setInterval;
+  const realClearInterval = global.clearInterval;
+  const sameDeps = (a, b) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
+
+  const runEffects = (effects) => {
+    effects.forEach((effect, index) => {
+      const prev = mounted[index];
+      const deps = effect.__deps;
+      if (prev && sameDeps(prev.deps, deps)) return;
+      prev?.cleanup?.();
+      global.setInterval = (cb) => {
+        intervals.push(cb);
+        return intervals.length;
+      };
+      global.clearInterval = () => {};
+      try {
+        mounted[index] = { deps, cleanup: effect() };
+      } finally {
+        global.setInterval = realSetInterval;
+        global.clearInterval = realClearInterval;
+      }
+    });
+  };
+
+  const render = () => {
+    const result = driver.render(section.type, section.props);
+    runEffects(result.effects);
+    return result.element;
+  };
+
+  const peek = () => driver.render(section.type, section.props).element;
+
+  const unmount = () => {
+    global.clearInterval = () => {};
+    try {
+      for (let i = 0; i < mounted.length; i += 1) {
+        mounted[i]?.cleanup?.();
+        mounted[i] = undefined;
+      }
+    } finally {
+      global.clearInterval = realClearInterval;
+    }
+  };
+
+  return { calls, driver, intervals, render, peek, unmount };
+}
+
+test('health interruptions: filter-change error clears stale rows while background poll error preserves them', async () => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  const event = (id) => ({
+    interruption_id: id,
+    resolved: false,
+    severity: 'high',
+    interruption_type: 'loop',
+    occurred_at_ns: 1,
+    call_id: null,
+    detail: null,
+  });
+  const rowIds = (tree) => collectElements(tree)
+    .filter((el) => el.type?.name === 'InterruptionEventRow')
+    .map((el) => el.props.event.interruption_id);
+
+  ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 1);
+  ctx.calls.fetchInterruptions[0].resolve([event('initial-24h')]);
+  await settle();
+  let tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['initial-24h']);
+  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":1}'));
+
+  // Transient 30 s background poll failure must keep the valid current-filter rows.
+  ctx.intervals.at(-1)();
+  assert.equal(ctx.calls.fetchInterruptions.length, 2);
+  ctx.calls.fetchInterruptions[1].reject(new Error('transient poll blip'));
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['initial-24h'], 'background poll error must preserve existing rows');
+  assert.ok(!elementText(tree).includes('transient poll blip'));
+
+  // Filter change failure must drop previous-filter rows and display the error.
+  const hoursSelect = findElement(tree, (el) => el.type === 'select' && el.props.value === 24);
+  assert.ok(hoursSelect);
+  hoursSelect.props.onChange({ target: { value: '1' } });
+  ctx.render();
+  tree = ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 3);
+  assert.ok(elementText(tree).includes('common.loading'));
+  ctx.calls.fetchInterruptions[2].reject(new Error('1h query failed'));
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), [], 'failed filter change must clear stale rows from the previous filter');
+  assert.ok(elementText(tree).includes('1h query failed'), 'failed filter change must surface the error');
+  assert.ok(elementText(tree).includes('ah.unresolvedCount:{"n":0}'), 'header count must clear alongside stale rows');
+
+  // Switching to another filter clears the old error and recovers cleanly on success.
+  const severitySelect = findElement(
+    tree,
+    (el) => el.type === 'select' && elementText(el).includes('common.allSeverities'),
+  );
+  assert.ok(severitySelect);
+  severitySelect.props.onChange({ target: { value: 'critical' } });
+  ctx.render();
+  tree = ctx.render();
+  assert.equal(ctx.calls.fetchInterruptions.length, 4);
+  assert.ok(!elementText(tree).includes('1h query failed'), 'filter change must clear the prior error');
+  ctx.calls.fetchInterruptions[3].resolve([event('critical-1h')]);
+  await settle();
+  tree = ctx.render();
+  assert.deepEqual(rowIds(tree), ['critical-1h']);
+  assert.ok(!elementText(tree).includes('1h query failed'));
+  ctx.unmount();
+});
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`health interruptions: filter change and unmount abort in-flight loads and drop late ${outcome}`, async () => {
+    const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+    const tree = ctx.render();
+    const firstSignal = ctx.calls.fetchInterruptions[0].args[0].signal;
+    assert.ok(firstSignal instanceof AbortSignal && !firstSignal.aborted);
+
+    const hoursSelect = findElement(tree, (el) => el.type === 'select' && el.props.value === 24);
+    assert.ok(hoursSelect);
+    hoursSelect.props.onChange({ target: { value: '1' } });
+    ctx.render();
+    assert.equal(firstSignal.aborted, true, 'changing filters must abort the superseded fetch');
+    assert.equal(ctx.calls.fetchInterruptions.length, 2);
+
+    const secondSignal = ctx.calls.fetchInterruptions[1].args[0].signal;
+    assert.ok(secondSignal instanceof AbortSignal && !secondSignal.aborted);
+
+    ctx.unmount();
+    assert.equal(secondSignal.aborted, true, 'unmount must abort the in-flight interruption fetch');
+    const snapshot = JSON.stringify(ctx.peek());
+
+    if (outcome === 'resolve') {
+      ctx.calls.fetchInterruptions[1].resolve([{
+        interruption_id: 'late-after-unmount',
+        resolved: false,
+        severity: 'high',
+        interruption_type: 'loop',
+        occurred_at_ns: 1,
+        call_id: null,
+        detail: null,
+      }]);
+    } else {
+      ctx.calls.fetchInterruptions[1].reject(new Error('late interruption failure'));
+    }
+    await settle();
+    assert.equal(
+      JSON.stringify(ctx.peek()),
+      snapshot,
+      `late interruption ${outcome} after unmount must not mutate state`,
+    );
+  });
+}
+
+for (const outcome of ['resolve', 'reject']) {
+  test(`agent status: unmount aborts process health fetch and suppresses post-unmount follow-up fetches (${outcome})`, async () => {
+    const ctx = mountAgentHealthSection('AgentStatusSection', [
+      'fetchAgentProcessHealth',
+      'fetchEnforcementBindings',
+      'fetchSecurityCases',
+      'fetchLatencyMetrics',
+    ]);
+    ctx.render();
+    assert.equal(ctx.calls.fetchAgentProcessHealth.length, 1);
+    assert.equal(ctx.calls.fetchEnforcementBindings.length, 0);
+    assert.equal(ctx.calls.fetchSecurityCases.length, 0);
+
+    const healthOpts = ctx.calls.fetchAgentProcessHealth[0].args[0];
+    assert.equal(healthOpts.includeClients, true);
+    assert.ok(healthOpts.signal instanceof AbortSignal && !healthOpts.signal.aborted);
+    const latencySignal = ctx.calls.fetchLatencyMetrics[0].args[3];
+    assert.ok(latencySignal instanceof AbortSignal && !latencySignal.aborted);
+
+    ctx.unmount();
+    assert.equal(healthOpts.signal.aborted, true, 'unmount must abort in-flight fetchAgentProcessHealth');
+    assert.equal(latencySignal.aborted, true, 'unmount must abort in-flight fetchLatencyMetrics');
+    const snapshot = JSON.stringify(ctx.peek());
+
+    if (outcome === 'resolve') {
+      ctx.calls.fetchAgentProcessHealth[0].resolve({
+        agents: [{ pid: 99, agent_name: 'ghost', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 5, last_check_time: 0 }],
+        last_scan_time: 0,
+      });
+    } else {
+      ctx.calls.fetchAgentProcessHealth[0].reject(new Error('post-unmount health error'));
+    }
+    await settle();
+    await settle();
+
+    assert.equal(ctx.calls.fetchEnforcementBindings.length, 0, 'unmounted refresh must never call fetchEnforcementBindings');
+    assert.equal(ctx.calls.fetchSecurityCases.length, 0, 'unmounted refresh must never call fetchSecurityCases');
+    assert.equal(JSON.stringify(ctx.peek()), snapshot, 'unmounted refresh must not mutate state');
+  });
+}
+
+test('agent status: StrictMode remount works cleanly and unmount drops pending follow-up responses', async () => {
+  const ctx = mountAgentHealthSection('AgentStatusSection', [
+    'fetchAgentProcessHealth',
+    'fetchEnforcementBindings',
+    'fetchSecurityCases',
+    'fetchLatencyMetrics',
+  ]);
+  ctx.render();
+  const firstSignal = ctx.calls.fetchAgentProcessHealth[0].args[0].signal;
+
+  // StrictMode cleanup followed by remount before the first poll settles.
+  ctx.unmount();
+  assert.equal(firstSignal.aborted, true);
+  ctx.render();
+  assert.equal(ctx.calls.fetchAgentProcessHealth.length, 2);
+  const secondSignal = ctx.calls.fetchAgentProcessHealth[1].args[0].signal;
+  assert.ok(secondSignal instanceof AbortSignal && !secondSignal.aborted);
+
+  ctx.calls.fetchAgentProcessHealth[0].reject(new Error('StrictMode cleanup abort'));
+  ctx.calls.fetchAgentProcessHealth[1].resolve({
+    agents: [{ pid: 42, agent_name: 'claude', role: 'gateway', status: 'healthy', ports: [8080], latency_ms: 5, last_check_time: 0 }],
+    last_scan_time: 0,
+  });
+  ctx.calls.fetchLatencyMetrics[1].resolve([]);
+  await settle();
+  await settle();
+
+  assert.equal(ctx.calls.fetchEnforcementBindings.length, 1);
+  assert.equal(ctx.calls.fetchSecurityCases.length, 1);
+
+  // Unmount while the follow-up fetches are still pending; their late results must be dropped.
+  ctx.unmount();
+  const snapshot = JSON.stringify(ctx.peek());
+  ctx.calls.fetchEnforcementBindings[0].resolve({
+    bindings: [{ state: 'enforced', request: { policy_id: 'policy', root_pid: 42, binding_id: 'late-binding' } }],
+  });
+  ctx.calls.fetchSecurityCases[0].resolve({
+    data: { items: [{ agent_id: 'claude', status: 'open' }] },
+  });
+  await settle();
+  assert.equal(
+    JSON.stringify(ctx.peek()),
+    snapshot,
+    'late follow-up binding/case responses after unmount must not mutate state',
+  );
+});
+
+test('agent health page: unmount clears pending toast timers without leaking settled ones', (t) => {
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  const scheduled = new Map();
+  const cleared = [];
+  let nextTimerId = 0;
+
+  global.setTimeout = (fn, ms) => {
+    const id = ++nextTimerId;
+    scheduled.set(id, { fn, ms });
+    return id;
+  };
+  global.clearTimeout = (id) => {
+    cleared.push(id);
+    scheduled.delete(id);
+  };
+  t.after(() => {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+  });
+
+  const driver = createHooksDriver();
+  const { AgentHealthPage } = loadPageModule('src/pages/AgentHealthPage.tsx', {
+    '../utils/apiClient': {},
+    '../i18n': {
+      useI18n: () => ({ t: (key) => key }),
+      useLocaleTag: () => 'en-US',
+      INTERRUPTION_TYPES: [],
+      interruptionTypeKey: () => null,
+    },
+    '../utils/datetime': { formatNs: String },
+    '../constants/policyIds': { CREDENTIAL_POLICY_ID: 'policy' },
+    '../components/CacheDiagnosisPanel': { CacheDiagnosisPanel: () => null },
+  }, driver);
+
+  let rendered = driver.render(AgentHealthPage);
+  const cleanup1 = rendered.effects[0]();
+  const statusEl = findElement(rendered.element, (el) => el.type?.name === 'AgentStatusSection');
+  assert.ok(statusEl && typeof statusEl.props.addToast === 'function');
+
+  statusEl.props.addToast('toast-1');
+  statusEl.props.addToast('toast-2');
+  assert.equal(scheduled.size, 2);
+
+  const first = scheduled.get(1);
+  assert.equal(first.ms, 5000);
+  scheduled.delete(1);
+  first.fn();
+  rendered = driver.render(AgentHealthPage);
+  const textAfterFirst = elementText(rendered.element);
+  assert.ok(!textAfterFirst.includes('toast-1'));
+  assert.ok(textAfterFirst.includes('toast-2'));
+
+  cleanup1();
+  assert.deepEqual(cleared, [2]);
+  assert.equal(scheduled.size, 0);
+
+  const cleanup2 = driver.render(AgentHealthPage).effects[0]();
+  statusEl.props.addToast('toast-3');
+  assert.equal(scheduled.size, 1);
+  cleanup2();
+  assert.deepEqual(cleared, [2, 3]);
+  assert.equal(scheduled.size, 0);
+});

@@ -20,6 +20,7 @@ import datetime
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
@@ -28,6 +29,7 @@ from swe_runner.evaluation import run_evaluation as run_patch_evaluation
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
+from swe_runner.trace_extraction.analysis import validate_trim_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -95,8 +97,11 @@ def run_instances_command(
     seed: int | None = None,
     redo: bool,
     verbose: bool,
+    retry_failed: bool = False,
 ) -> RunReport:
     """Build run settings, execute a run session, and return its report."""
+    if redo and retry_failed:
+        raise CommandUsageError("--redo and --retry-failed are mutually exclusive")
     settings = build_run_settings(
         agent=agent,
         subset=subset,
@@ -121,7 +126,7 @@ def run_instances_command(
         seed=seed,
     )
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
-    return RunSession(settings, redo=redo).execute()
+    return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
 
 def build_run_settings(
@@ -210,7 +215,7 @@ def evaluate_patches_command(
         raise CommandUsageError(f"Predictions file not found: {predictions}")
 
     resolved_predictions = predictions.resolve()
-    actual_run_id = run_id or f"eval-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    actual_run_id = run_id or f"eval-{datetime.datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex}"
     evaluate_output = command_output_dir(output, EVALUATE_OUTPUT_SUBDIR)
     setup_logging(evaluate_output, verbose=verbose, suffix=EVALUATE_OUTPUT_SUBDIR)
 
@@ -249,6 +254,8 @@ def analyze_traces_command(
     dry_run: bool = False,
 ) -> TraceAnalysisCommandResult | dict[str, object]:
     """Collect available traces and export analysis CSV files."""
+    # Collection publishes numbered traces that a retry would count again.
+    validate_trim_ratio(trim_ratio)
     analyze_output = command_output_dir(output, ANALYZE_TRACES_OUTPUT_SUBDIR)
     effective_trace_root = trace_root or analyze_output / "traces"
     if not dry_run:
@@ -268,6 +275,7 @@ def analyze_traces_command(
         trace_root=effective_trace_root,
         output_dir=analyze_output,
         trim_ratio=trim_ratio,
+        trace_files=trace_files,
     )
     return TraceAnalysisCommandResult(
         recorded_trace_count=len(trace_files) if trace_files is not None else None,

@@ -230,7 +230,10 @@ fn invalid_documents_fail_before_capability_rules() {
             "/spec/events/tool.before/steps/0/provider",
             json!("missing"),
         ),
-        ("/spec/events/tool.before/steps/0/effects", json!(["ask"])),
+        (
+            "/spec/events/tool.before/steps/0/effects",
+            json!(["replace_result"]),
+        ),
         ("/spec/execution/guarantee", json!("protected")),
         ("/spec/providers/policy/protocol", json!("unknown/v1")),
         ("/spec/providers/policy/transport/type", json!("http")),

@@ -80,12 +80,14 @@ pub enum ToolKind {
     Other,
 }
 
+#[derive(Clone)]
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub session_id: String,
     pub project_root: PathBuf,
     workspace: SessionWorkspace,
     runtime: ToolRuntimeContext,
+    approved_skill: Option<SkillConfig>,
 }
 
 /// Runtime-owned metadata exposed to tools without placing dynamic values in
@@ -100,6 +102,7 @@ pub(crate) struct ToolRuntimeContext {
     pub(crate) tools: Vec<String>,
     pub(crate) active_extensions: Vec<String>,
     pub(crate) cleanup_failure: Option<Arc<AtomicBool>>,
+    pub(crate) retain_mcp_result: bool,
 }
 
 const WORKSPACE_FILE_TOOLS: &[&str] = &[
@@ -215,6 +218,10 @@ impl SessionWorkspace {
 }
 
 impl ToolContext {
+    pub(crate) fn retain_mcp_result(&self) -> bool {
+        self.runtime.retain_mcp_result
+    }
+
     pub(crate) fn cleanup_failure(&self) -> Option<Arc<AtomicBool>> {
         self.runtime.cleanup_failure.clone()
     }
@@ -227,6 +234,7 @@ impl ToolContext {
             project_root,
             workspace,
             runtime: ToolRuntimeContext::default(),
+            approved_skill: None,
         }
     }
 
@@ -243,7 +251,20 @@ impl ToolContext {
             project_root,
             workspace,
             runtime,
+            approved_skill: None,
         }
+    }
+
+    pub(crate) fn with_approved_skill(&self, skill: SkillConfig) -> Self {
+        let mut context = self.clone();
+        context.approved_skill = Some(skill);
+        context
+    }
+
+    pub(crate) fn approved_skill(&self, name: &str) -> Option<&SkillConfig> {
+        self.approved_skill
+            .as_ref()
+            .filter(|skill| skill.name == name)
     }
 
     fn workspace(&self) -> Result<Arc<workspace_fs::WorkspaceFs>, String> {
@@ -255,6 +276,8 @@ impl ToolContext {
 pub struct ToolResult {
     pub output: String,
     pub is_error: bool,
+    /// Numeric process status, independent of capture and other tool errors.
+    pub exit_code: Option<i32>,
 }
 
 impl ToolResult {
@@ -262,6 +285,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: false,
+            exit_code: None,
         }
     }
 
@@ -269,6 +293,7 @@ impl ToolResult {
         Self {
             output: output.into(),
             is_error: true,
+            exit_code: None,
         }
     }
 }
@@ -279,6 +304,9 @@ pub trait Tool: Send + Sync {
     fn description(&self) -> &str;
     fn parameters_schema(&self) -> Value;
     fn kind(&self) -> ToolKind;
+    fn mcp_server_name(&self) -> Option<&str> {
+        None
+    }
     async fn invoke(&self, params: Value, ctx: &ToolContext) -> Result<ToolResult, String>;
 }
 
@@ -328,6 +356,7 @@ impl ToolRegistry {
         if selection == "default" {
             return Ok(());
         }
+        let selection = if selection == "empty" { "" } else { selection };
 
         let selected: std::collections::HashSet<_> = selection
             .split(',')
@@ -555,6 +584,18 @@ mod tests {
         registry
             .retain_selected_tools("")
             .expect("empty selection is valid");
+
+        assert!(registry.names().is_empty());
+        assert!(registry.declarations().is_empty());
+    }
+
+    #[test]
+    fn empty_keyword_tool_selection_removes_builtin_and_pseudo_tools() {
+        let mut registry = ToolRegistry::with_defaults_for_test();
+
+        registry
+            .retain_selected_tools("empty")
+            .expect("empty keyword is valid");
 
         assert!(registry.names().is_empty());
         assert!(registry.declarations().is_empty());

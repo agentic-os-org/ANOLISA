@@ -1,4 +1,32 @@
 {
+  "approval-request-v1alpha1": {
+    "version": "aw-approval/v1alpha1",
+    "requestId": "request-1",
+    "event": "tool.before",
+    "instanceId": "instance-1",
+    "sessionId": "session-1",
+    "toolCall": {
+      "toolCallId": "call-1",
+      "name": "bash",
+      "rawInputJson": "{\"command\":\"pwd\",\"timeoutMs\":1000.5,\"追跡\":18446744073709551615}",
+      "cwd": "/work",
+      "requestedPermissions": {
+        "directory": [
+          "read"
+        ]
+      },
+      "nativeName": "Bash"
+    },
+    "reason": "Read the current directory",
+    "expiresAtMs": 2000,
+    "configRevision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "reasonCode": "sandbox.read"
+  },
+  "approval-response-v1alpha1": {
+    "version": "aw-approval/v1alpha1",
+    "requestId": "request-1",
+    "decision": "allow_once"
+  },
   "boundary-descriptor-v1": {
     "adapter_id": "fixture-adapter",
     "adapter_version": "1",

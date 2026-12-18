@@ -123,8 +123,24 @@ def test_unicode_separators_inside_content_keep_one_record(
     assert getattr(MODULE, reader)(path)["assistants"] == 1
 
 
+@pytest.mark.parametrize(
+    ("end_counts", "status"),
+    [
+        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 5}, "ok"),
+        ({"model_input_tokens": 3}, "ok"),
+        ({"model_output_tokens": 2}, "ok"),
+        ({"total_tokens": 5}, "ok"),
+        ({"model_output_tokens": 9}, "trace_end"),
+        ({"model_input_tokens": 3, "model_output_tokens": 2, "total_tokens": 900}, "trace_end"),
+        ({"model_input_tokens": 9, "model_output_tokens": 8, "total_tokens": 17}, "trace_end"),
+    ],
+)
 def test_offline_comparison_csv_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    end_counts: dict[str, int],
+    status: str,
 ) -> None:
     run = tmp_path / "run-one"
     sessions = run / "sessions"
@@ -141,14 +157,7 @@ def test_offline_comparison_csv_contract(
     (run / "case-1.jsonl").write_text(
         json.dumps(_record("trace_totals"))
         + "\n"
-        + json.dumps(
-            {
-                "type": "trace_end",
-                "model_input_tokens": 3,
-                "model_output_tokens": 2,
-                "total_tokens": 5,
-            }
-        ),
+        + json.dumps({"type": "trace_end", **end_counts}),
         encoding="utf-8",
     )
     output = tmp_path / "comparison.csv"
@@ -164,11 +173,13 @@ def test_offline_comparison_csv_contract(
         ],
     )
     MODULE.main()
-    assert "matched: 1" in capsys.readouterr().out
+    summary = capsys.readouterr().out.splitlines()
+    assert f"  matched: {int(status == 'ok')}" in summary
+    assert f"  trace_end_mismatch: {int(status == 'trace_end')}" in summary
     with output.open(encoding="utf-8", newline="") as source:
         rows = list(csv.DictReader(source))
     assert len(rows) == 1
-    assert rows[0]["status"] == "ok"
+    assert rows[0]["status"] == status
     assert rows[0]["session_input"] == rows[0]["trace_input"] == "3"
 
 
@@ -213,7 +224,16 @@ def test_cli_compares_only_measured_usage(tmp_path: Path, case: str, status: str
     elif case == "trace-end-only":
         trace_rows = [trace_end]
     elif case == "numeric-string-zero":
-        session["message"]["usage"] = {"input": "0", "output": "0"}
+        session["message"]["usage"] = {
+            "input": "0",
+            "output": "0",
+            "totalTokens": "0",
+            "cacheRead": "0",
+            "cacheWrite": "0",
+        }
+        trace_end.update(
+            model_input_tokens="0", model_output_tokens="0", total_tokens="0"
+        )
     elif case == "mismatch":
         session["message"]["usage"]["input"] = 1
 
@@ -243,3 +263,114 @@ def test_cli_compares_only_measured_usage(tmp_path: Path, case: str, status: str
     if status == "ok":
         fields = ("session_input", "session_output", "trace_input", "trace_output")
         assert [row[field] for field in fields] == ["0"] * 4
+
+
+OPTIONAL_COUNTERS = [
+    ("session_totals", "totalTokens", "total"),
+    ("session_totals", "cacheRead", "cache_read"),
+    ("session_totals", "cacheWrite", "cache_write"),
+    ("trace_totals", "model_input_tokens", "end_input"),
+    ("trace_totals", "model_output_tokens", "end_output"),
+    ("trace_totals", "total_tokens", "end_total"),
+]
+
+
+@pytest.mark.parametrize(("reader", "field", "result_field"), OPTIONAL_COUNTERS)
+@pytest.mark.parametrize("value", [0, "0", 7, "7"])
+def test_optional_counts_preserve_integer_values(
+    tmp_path: Path, reader: str, field: str, result_field: str, value: Any
+) -> None:
+    record = _record(reader)
+    records = [record]
+    if reader == "session_totals":
+        record["message"]["usage"][field] = value
+    else:
+        records.append({"type": "trace_end", field: value})
+    path = tmp_path / "counts.jsonl"
+    path.write_text(
+        "".join(json.dumps(row) + "\n" for row in records), encoding="utf-8"
+    )
+    result = getattr(MODULE, reader)(path)
+    assert result["has_usage_evidence"] is True
+    assert result[result_field] == int(value)
+
+
+@pytest.mark.parametrize(("reader", "field", "_result_field"), OPTIONAL_COUNTERS)
+@pytest.mark.parametrize(
+    "value",
+    [None, True, -1, 1.5, "unavailable", float("inf"), float("nan")],
+)
+def test_cli_keeps_healthy_trials_after_invalid_optional_count(
+    tmp_path: Path, reader: str, field: str, _result_field: str, value: Any
+) -> None:
+    run = tmp_path / "run-one"
+    sessions = run / "sessions"
+    sessions.mkdir(parents=True)
+    for stem in ("a-invalid", "b-healthy"):
+        session = _record("session_totals")
+        session["message"]["usage"].update(cacheRead=0, cacheWrite=0)
+        trace = _record("trace_totals")
+        trace_end = {
+            "type": "trace_end",
+            "model_input_tokens": 3,
+            "model_output_tokens": 2,
+            "total_tokens": 5,
+        }
+        if stem == "a-invalid":
+            counters = (
+                session["message"]["usage"] if reader == "session_totals" else trace_end
+            )
+            counters[field] = value
+        (sessions / f"{stem}.session.jsonl").write_text(
+            json.dumps(session) + "\n", encoding="utf-8"
+        )
+        (run / f"{stem}.jsonl").write_text(
+            json.dumps(trace) + "\n" + json.dumps(trace_end) + "\n", encoding="utf-8"
+        )
+
+    output = tmp_path / "audit.csv"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--root",
+            str(tmp_path),
+            "--detail",
+            "--csv",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "  total_pairs: 2\n" in result.stdout
+    assert "  matched: 1\n" in result.stdout
+    assert "  insufficient_evidence: 1\n" in result.stdout
+    assert "[ok] run-one/b-healthy" in result.stdout
+    with output.open(encoding="utf-8", newline="") as source:
+        rows = list(csv.DictReader(source))
+    assert [(row["trial"], row["status"]) for row in rows] == [
+        ("a-invalid", "insufficient_evidence"),
+        ("b-healthy", "ok"),
+    ]
+
+
+@pytest.mark.parametrize("reader", ["session_totals", "trace_totals"])
+def test_bom_and_invalid_bytes(
+    tmp_path: Path, reader: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "audit.jsonl"
+    row = json.dumps(_record(reader)).encode() + b"\n"
+    path.write_bytes(b"\xef\xbb\xbf" + row + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert result["has_usage_evidence"]
+
+    path.write_bytes(row + b"\xff\n" + row)
+    result = getattr(MODULE, reader)(path)
+    assert (result["input"], result["output"]) == (6, 4)
+    assert not result["has_usage_evidence"]
+    assert f"{path}:2" in capsys.readouterr().err

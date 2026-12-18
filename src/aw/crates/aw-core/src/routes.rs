@@ -13,14 +13,20 @@
 //! };
 //! ```
 
+mod selection;
+use selection::eval_skill_check;
+pub use selection::shadow_tools;
+pub use selection::{callback_steps, is_shadow, matches_skill_tool, optional_tool_input};
+
 use crate::admission::{matches_tool_selectors, AdapterCapabilities, AdmittedStep, StepExecution};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 
-/// Synthetic observation step ID emitted when an observed event has no configured steps.
-///
-/// Uses a `$aw.` prefix so it cannot collide with any schema-validated step ID.
+/// Reserved ID for default observation when an event has no admitted steps.
 pub const OBSERVE_STEP: &str = "$aw.observe";
+
+/// Synthetic native permission prompt following the configured checks.
+pub const PERMISSION_STEP: &str = "$aw.permission";
 
 /// Default inclusive upper bound in milliseconds for per-event budgets.
 pub const DEFAULT_MAX_BUDGET_MS: u64 = 55_000;
@@ -157,12 +163,18 @@ impl<'a> RouteOptions<'a> {
 /// Immutable compiled route for a single semantic Hook event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventRoute {
+    approval_timeout_ms: Option<u64>,
     budget_ms: u64,
     replacement_step: Option<String>,
     steps: HashMap<String, String>,
 }
 
 impl EventRoute {
+    /// Human decision budget for an admitted interactive route.
+    pub fn approval_timeout_ms(&self) -> Option<u64> {
+        self.approval_timeout_ms
+    }
+
     /// Whole-event budget in milliseconds.
     pub fn budget_ms(&self) -> u64 {
         self.budget_ms
@@ -188,17 +200,15 @@ impl EventRoute {
 
     /// Encodes this event route in the canonical `scope_policy` JSON shape.
     pub fn to_value(&self) -> Value {
-        let steps: Map<String, Value> = self
-            .steps
-            .iter()
-            .map(|(id, on_error)| (id.clone(), Value::String(on_error.clone())))
-            .collect();
         let mut object = Map::new();
+        if let Some(ms) = self.approval_timeout_ms {
+            object.insert("approval_timeout_ms".into(), json!(ms));
+        }
         object.insert("budget_ms".into(), json!(self.budget_ms));
         if let Some(replacement) = &self.replacement_step {
             object.insert("replacement_step".into(), json!(replacement));
         }
-        object.insert("steps".into(), Value::Object(steps));
+        object.insert("steps".into(), json!(self.steps));
         Value::Object(object)
     }
 }
@@ -206,13 +216,19 @@ impl EventRoute {
 /// Immutable per-step registration descriptor emitted in `hooks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookRoute {
+    include_compaction_context: bool,
+    optional_tool_input: bool,
+    assurance: Option<String>,
     event: String,
     step: String,
     on_error: String,
     budget_ms: u64,
     replace_result: Option<bool>,
     replace_input: bool,
+    post_permission: bool,
     skill_check: bool,
+    ask: bool,
+    shadow: Option<Value>,
     tool_selectors: Option<(Vec<String>, Vec<String>)>,
 }
 
@@ -245,15 +261,33 @@ impl HookRoute {
             "on_error": self.on_error,
             "budget_ms": self.budget_ms,
         });
+        if self.include_compaction_context {
+            hook["include_compaction_context"] = json!(true);
+        }
+        if self.optional_tool_input {
+            hook["optional_tool_input"] = json!(true);
+        }
+        if let Some(assurance) = &self.assurance {
+            hook["assurance"] = json!(assurance);
+        }
         if let Some(replace_result) = self.replace_result {
             hook["replace_result"] = json!(replace_result);
         }
         if self.replace_input {
             hook["replace_input"] = json!(true);
         }
+        if self.post_permission {
+            hook["post_permission"] = json!(true);
+        }
         if let Some((event_tools, step_tools)) = &self.tool_selectors {
             hook["event_tools"] = json!(event_tools);
             hook["step_tools"] = json!(step_tools);
+        }
+        if let Some(shadow) = &self.shadow {
+            hook["shadow"] = shadow.clone();
+        }
+        if self.ask {
+            hook["ask"] = json!(true);
         }
         if self.skill_check {
             hook["skill_check"] = json!(true);
@@ -265,11 +299,111 @@ impl HookRoute {
 /// Immutable route snapshot compiled once per Scope/Instance policy revision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedRoutes {
+    explicit_hooks: bool,
+    native_argv: Option<Vec<String>>,
+    require_final_input: bool,
     events: HashMap<String, EventRoute>,
     hooks: Vec<HookRoute>,
 }
 
 impl PreparedRoutes {
+    /// Whether this snapshot subscribes only to explicitly configured Hooks.
+    pub fn explicit_hooks(&self) -> bool {
+        self.explicit_hooks
+    }
+
+    /// Bind human decision budgets to the applicable requirements of this target.
+    ///
+    /// # Errors
+    /// Returns an error when the configuration or provider budget is invalid.
+    pub fn bind_approvals(
+        &mut self,
+        document: &Value,
+        target: &str,
+        caps: &AdapterCapabilities,
+    ) -> Result<(), RouteError> {
+        if !caps
+            .events
+            .values()
+            .any(|effects| effects.iter().any(|effect| effect == "ask"))
+        {
+            return Ok(());
+        }
+        let requirements = aw_config::requirements::project_document(document, target)
+            .map_err(|_| RouteError::InvalidBudget)?;
+        for req in requirements {
+            let event = req.event;
+            if !caps
+                .events
+                .get(event)
+                .is_some_and(|effects| effects.iter().any(|effect| effect == "ask"))
+            {
+                continue;
+            }
+            if event == "tool.before" && !req.steps.iter().any(|step| step.effects.contains(&"ask"))
+            {
+                continue;
+            }
+            let budget_ms = event_budget_ms(document, event, DEFAULT_MAX_BUDGET_MS)?;
+            let timeout = req.configuration()["approval_timeout_ms"]
+                .as_f64()
+                .unwrap_or(60_000.0) as u64;
+            let route = self
+                .events
+                .entry(event.into())
+                .or_insert_with(|| EventRoute {
+                    approval_timeout_ms: None,
+                    budget_ms,
+                    replacement_step: None,
+                    steps: HashMap::new(),
+                });
+            route.approval_timeout_ms = Some(timeout);
+            if event == "permission.request" {
+                route.steps.insert(PERMISSION_STEP.into(), "block".into());
+                self.hooks.push(HookRoute {
+                    include_compaction_context: false,
+                    optional_tool_input: false,
+                    assurance: None,
+                    event: event.into(),
+                    step: PERMISSION_STEP.into(),
+                    on_error: "block".into(),
+                    budget_ms,
+                    replace_result: None,
+                    replace_input: false,
+                    post_permission: false,
+                    skill_check: false,
+                    ask: false,
+                    shadow: None,
+                    tool_selectors: Some((req.event_tools, vec!["*".into()])),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the native permission route covers this normalized tool call.
+    pub fn matches_permission_prompt(&self, event: &Value) -> bool {
+        self.hooks
+            .iter()
+            .find(|hook| hook.step == PERMISSION_STEP)
+            .and_then(|hook| hook.tool_selectors.as_ref())
+            .is_some_and(|(event_tools, step_tools)| {
+                matches_tool_selectors(
+                    event_tools,
+                    step_tools,
+                    event["agent"]["adapter"].as_str(),
+                    event["tool"]["name"].as_str(),
+                    event["tool"]["native_name"].as_str(),
+                )
+            })
+    }
+
+    /// Bind a reviewed launch prefix and its subsequent input-integrity requirement.
+    pub fn bind_native_launch(&mut self, argv: Vec<String>, require_final_input: bool) {
+        self.native_argv = Some(argv);
+        self.require_final_input = require_final_input;
+    }
+
     /// Looks up a compiled [`EventRoute`] by event name in O(1) time.
     pub fn event(&self, name: &str) -> Option<&EventRoute> {
         self.events.get(name)
@@ -287,18 +421,24 @@ impl PreparedRoutes {
         &self.hooks
     }
 
-    /// Encodes the sanitized `{"events": ..., "hooks": ...}` Scope policy snapshot.
+    /// Encodes the sanitized Scope policy snapshot, including its subscription mode.
     pub fn to_policy_value(&self) -> Value {
         let events: Map<String, Value> = self
-            .events
-            .iter()
-            .map(|(name, route)| (name.clone(), route.to_value()))
+            .events()
+            .map(|(name, route)| (name.to_owned(), route.to_value()))
             .collect();
         let hooks: Vec<Value> = self.hooks.iter().map(HookRoute::to_value).collect();
-        json!({
-            "events": Value::Object(events),
-            "hooks": hooks,
-        })
+        let mut value = json!({"events": Value::Object(events), "hooks": hooks});
+        if self.explicit_hooks {
+            value["explicit_hooks"] = true.into();
+        }
+        if let Some(argv) = &self.native_argv {
+            value["native_argv"] = json!(argv);
+        }
+        if self.require_final_input {
+            value["require_final_input"] = true.into();
+        }
+        value
     }
 }
 
@@ -333,19 +473,6 @@ pub struct EventSchedule {
     pub replacement: bool,
     /// Aggregated `on_error` action for matching Skill checks (`block` overrides `report`).
     pub skill_check: Option<String>,
-}
-
-/// Checks whether a `tool.before` step inspects a specific native Skill tool.
-pub fn matches_skill_tool(step: &AdmittedStep, source_id: &str, tool_name: &str) -> bool {
-    step.event == "tool.before"
-        && matches!(&step.execution, StepExecution::Provider { operation, .. } if operation == "check_skill")
-        && matches_tool_selectors(
-            &step.event_tools,
-            &step.step_tools,
-            Some(source_id),
-            Some(tool_name),
-            Some(tool_name),
-        )
 }
 
 /// Resolves and validates one event's millisecond budget within `1..=max_ms`.
@@ -385,30 +512,6 @@ pub fn event_budget_ms(document: &Value, event: &str, max_ms: u64) -> Result<u64
         .ok_or(RouteError::BudgetOutOfRange { max_ms })
 }
 
-/// Whether this admitted step is an observation deferred by the event runtime.
-pub fn is_shadow(document: &Value, step: &AdmittedStep) -> bool {
-    aw_config::requirements::configured_step(document, &step.event, &step.step_id)
-        .is_some_and(|configured| configured["mode"] == "shadow")
-}
-
-/// Select the native callbacks for an event.
-///
-/// Enforcing steps own the callback path. A shadow-only event retains one
-/// neutral trigger so the Service can open the event and evaluate its shadows.
-pub fn callback_steps<'a>(
-    document: &Value,
-    steps: &'a [AdmittedStep],
-    event: &str,
-) -> Vec<&'a AdmittedStep> {
-    let mut selected: Vec<_> = steps.iter().filter(|step| step.event == event).collect();
-    if selected.iter().any(|step| !is_shadow(document, step)) {
-        selected.retain(|step| !is_shadow(document, step));
-    } else {
-        selected.truncate(1);
-    }
-    selected
-}
-
 /// Compiles [`AdmittedStep`]s and event budgets into an immutable [`PreparedRoutes`].
 ///
 /// # Errors
@@ -420,13 +523,14 @@ pub fn compile(
 ) -> Result<PreparedRoutes, RouteError> {
     let mut events = HashMap::new();
     let mut hooks = Vec::new();
+    let explicit_hooks = aw_config::requirements::explicit_hooks(document);
     for &event in options.events {
         if matches!(options.event_filter, EventFilter::Subscribed(allowed) if !allowed.contains_key(event))
         {
             continue;
         }
         let selected = callback_steps(document, steps, event);
-        let observe = options.observe_events.contains(&event);
+        let observe = !explicit_hooks && options.observe_events.contains(&event);
         if selected.is_empty() && !observe {
             continue;
         }
@@ -438,13 +542,19 @@ pub fn compile(
         if selected.is_empty() {
             if retained {
                 hooks.push(HookRoute {
+                    include_compaction_context: false,
+                    optional_tool_input: false,
+                    assurance: None,
                     event: event.into(),
                     step: OBSERVE_STEP.into(),
                     on_error: "report".into(),
                     budget_ms: budget,
                     replace_result: options.include_replace_result.then_some(false),
                     replace_input: false,
+                    post_permission: false,
                     skill_check: false,
+                    ask: false,
+                    shadow: None,
                     tool_selectors: options
                         .include_tool_selectors
                         .then(|| (vec!["*".into()], vec!["*".into()])),
@@ -452,6 +562,7 @@ pub fn compile(
                 events.insert(
                     event.into(),
                     EventRoute {
+                        approval_timeout_ms: None,
                         budget_ms: budget,
                         replacement_step: None,
                         steps: HashMap::from([(OBSERVE_STEP.into(), "report".into())]),
@@ -465,18 +576,22 @@ pub fn compile(
         if options.reverse_on_result_replacement && any_replacement {
             registration.reverse();
         }
+        let mut shadow = options
+            .include_tool_selectors
+            .then(|| selection::shadow_tools(document, steps, selected[0]))
+            .flatten();
+        let optional_tool_input = optional_tool_input(document, steps, event);
         for step in registration {
             let skill_check = eval_skill_check(step, options.skill_check)?;
             if !retained {
                 continue;
             }
-            let replace_input = options.include_replace_input
-                && matches!(
-                    &step.execution,
-                    StepExecution::Provider { effects, .. }
-                        if effects.iter().any(|effect| effect == "replace_input")
-                );
+            let replace_input = options.include_replace_input && step.execution.replaces_input();
             hooks.push(HookRoute {
+                include_compaction_context: event == "compact.before"
+                    && aw_config::requirements::includes_compaction_context(document, &step.provider),
+                optional_tool_input,
+                assurance: step.assurance.clone(),
                 event: event.into(),
                 step: step.step_id.clone(),
                 on_error: step.on_error.clone(),
@@ -485,7 +600,10 @@ pub fn compile(
                     .include_replace_result
                     .then(|| step.execution.replaces_result()),
                 replace_input,
+                post_permission: replace_input && step.post_permission,
                 skill_check,
+                ask: !is_shadow(document, step) && matches!(&step.execution, StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "ask")),
+                shadow: shadow.take(),
                 tool_selectors: options.include_tool_selectors.then(|| {
                     if is_shadow(document, step) {
                         (vec!["*".into()], vec!["*".into()])
@@ -499,6 +617,7 @@ pub fn compile(
             events.insert(
                 event.into(),
                 EventRoute {
+                    approval_timeout_ms: None,
                     budget_ms: budget,
                     replacement_step: selected
                         .iter()
@@ -512,7 +631,13 @@ pub fn compile(
             );
         }
     }
-    Ok(PreparedRoutes { events, hooks })
+    Ok(PreparedRoutes {
+        explicit_hooks,
+        events,
+        hooks,
+        native_argv: None,
+        require_final_input: false,
+    })
 }
 
 /// Compiles step groups and budget metadata for one dynamic native reload event.
@@ -562,21 +687,4 @@ pub fn schedule_event(
         replacement,
         skill_check: resolved_skill,
     })
-}
-
-fn eval_skill_check(step: &AdmittedStep, rule: SkillCheck<'_>) -> Result<bool, RouteError> {
-    let checks_skill_op = matches!(
-        &step.execution,
-        StepExecution::Provider { operation, .. } if operation == "check_skill"
-    );
-    match rule {
-        SkillCheck::None => Ok(false),
-        SkillCheck::Tool {
-            source_id,
-            tool_name,
-        } => Ok(matches_skill_tool(step, source_id, tool_name)),
-        SkillCheck::InputSubmit => Ok(step.event == "input.submit" && checks_skill_op),
-        SkillCheck::Unsupported if checks_skill_op => Err(RouteError::UnsupportedSkillCheck),
-        SkillCheck::Unsupported => Ok(false),
-    }
 }

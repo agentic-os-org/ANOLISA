@@ -39,6 +39,7 @@ fn service_with_defaults(
     Arc::new(
         SkillSecService::new(
             SkillSecConfig {
+                ownership_isolation: false,
                 default_skill_dirs: defaults
                     .iter()
                     .map(|p| ManagedSkillDir::new(p).unwrap())
@@ -70,6 +71,7 @@ fn run_as(
         &SkillSecRequest {
             command: serde_json::from_value(command).unwrap(),
             caller_uid,
+            caller_gid: 0,
         },
     )
 }
@@ -264,6 +266,7 @@ fn removed_configuration_does_not_authorize_requests_or_recovery_after_restart()
                 skill_dir: identity(&old),
             },
             caller_uid: 0,
+            caller_gid: 0,
         },
     );
     assert_eq!(recovered.error_type, "PermissionDenied");
@@ -391,6 +394,7 @@ fn partial_discovery_keeps_results_reports_failure_and_never_audits_pass() {
                 &SkillSecRequest {
                     command: serde_json::from_value(command.clone()).unwrap(),
                     caller_uid: 1001,
+                    caller_gid: 0,
                 },
                 &outcome,
             )
@@ -425,6 +429,7 @@ fn partial_discovery_keeps_results_reports_failure_and_never_audits_pass() {
             )
             .unwrap(),
             caller_uid: 0,
+            caller_gid: 0,
         },
     );
     assert!(!outcome.success);
@@ -615,6 +620,7 @@ fn startup_scan_is_internal_and_preserves_deny_verdict() {
             skill_dir: identity(&root),
         },
         caller_uid: 0,
+        caller_gid: 0,
     };
     let outcome = executor.execute(
         &ExecutionControl {

@@ -206,6 +206,13 @@ pub struct SlsRecord {
     pub chars_saved_percent: f64,
     #[serde(rename = "tokenless.compression.tokens_saved_percent")]
     pub tokens_saved_percent: f64,
+    /// `active` when the compressed text was emitted, `dry-run` when the
+    /// original was emitted and the saving is only predicted
+    /// (`compression_enabled = false`). Local `stats summary` and AgentSight
+    /// leave dry-run rows out of savings totals; without this key an SLS
+    /// consumer cannot, and counts a dry-run baseline as a real saving.
+    #[serde(rename = "tokenless.compression.mode")]
+    pub mode: String,
     #[serde(rename = "tokenless.compression.content_type")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
@@ -248,6 +255,7 @@ impl From<&StatsRecord> for SlsRecord {
             tokens_saved: r.tokens_saved(),
             chars_saved_percent: r.chars_percent(),
             tokens_saved_percent: r.tokens_percent(),
+            mode: r.mode.as_str().to_string(),
             content_type: r.content_type.clone(),
             content_origin: r.content_origin.clone(),
             applied_operations: r.applied_operations.clone(),
@@ -344,9 +352,20 @@ impl SlsWriter {
             // creates one, so a legit target is never a symlink here;
             // O_NOFOLLOW blocks a swap-to-symlink between the existence
             // check and the open (narrowing the TOCTOU window on /tmp/).
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if let Err(e) = opts.open(&self.path).and_then(|mut f| {
+            // Check the opened descriptor so a concurrent path replacement
+            // cannot redirect records to a device or pipe. O_NONBLOCK above
+            // prevents a FIFO with no reader from stalling before this check;
+            // POSIX ignores it for regular files, which is all we allow past
+            // the gate below, so leaving it set is harmless.
+            if !f.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SLS output must be a regular file",
+                ));
+            }
             f.write_all(line.as_bytes())?;
             f.write_all(b"\n")
         }) {

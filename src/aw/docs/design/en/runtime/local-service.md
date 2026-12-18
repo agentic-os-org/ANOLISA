@@ -29,7 +29,7 @@ Core execution/adoption receipts. Provider-private settings remain in
 service.
 
 
-The accept loop polls owner pidfds alongside its socket. Its wait is bounded by
+The accept loop polls owner pidfds alongside the two sockets. Its wait is bounded by
 pending confirmation and bridge-validity deadlines and the existing 5 ms
 external-cancellation interval. Owner checks retain a procfs directory descriptor
 and verify live UID and PID namespace; the pidfd pins process lifetime without
@@ -41,15 +41,46 @@ Registration replay records retain only process identity. Active preparation,
 owners and in-flight polls hold watch descriptors; cleanup closes them after
 the last holder finishes, while replay fences remain for the daemon generation.
 
+## Endpoints
+
+One daemon publishes two Unix sockets under its private state directory.
+`aw.sock` accepts administrative operations such as binding, policy updates,
+service stop, audit inspection and CLI attachment intents. `io.sock` accepts
+protocol discovery, owner-verified SDK registration and acknowledgement,
+task scopes and semantic callbacks. It rejects administrative requests with
+`management_endpoint_required` at the listener boundary. Status on `io.sock`
+advertises protocol versions. Runtime inventories and audit stay on `aw.sock`.
+
+Keep `aw.sock` and the service state directory in the management environment.
+`aw.sock` is a fully trusted management capability; same-UID processes with
+access to the state directory share that trust. The sockets enforce different
+trust levels only when deployment exposes `io.sock` without `aw.sock`, for
+example through a separate application filesystem namespace. The service checks
+same-UID Unix peer credentials and pins the peer's process generation. SDK
+callbacks and task RPCs use the exact owner process. Native Hook transports and
+native factory readiness/release use the recorded process ancestry. SDK
+registration selects an admitted configuration snapshot. On `io.sock`, any
+supplied configuration bytes must match the daemon's startup snapshot.
+`aw-service/v1alpha7` framing and SDK operation shapes are preserved.
+After an unclean shutdown, restart in the same private state directory to retain the journal.
+
 ## Local protocol
 
 [wire.rs](../../../../crates/aw-service/src/wire.rs) defines the experimental
 `aw-service/v1alpha7` protocol. Version 6 daemons lack producer registration and
 retirement, so discovery rejects them before binding. Version 5 task-scope daemons lack the native-request
 idle check for `unbind` and are rejected during discovery. It is separate from the Provider stdio protocol
-`aw-provider/v1alpha1`. Each connection carries one length-framed JSON request
-and one response; a frame is limited to 8 MiB. Native stdin and normalized event data each retain
-a separate 1 MiB limit; the frame accounts for JSON byte-array expansion.
+`aw-provider/v1alpha2`. Each connection carries one length-framed JSON request
+and one response. Each frame can contain up to 9 MiB. The decoder accepts up to
+40 levels of nesting and 1,638,402 JSON values per frame. Each scalar, array and
+object counts once, including the root. The frame budget covers three parts.
+
+- A 1 MiB native input uses 1,048,577 values, one per byte plus the array itself.
+- The normalized event has a separate 1 MiB limit. Each additional value needs
+  at least two bytes on average, including JSON syntax. The budget allows
+  1,048,576 / 2 + 1 = 524,289 values for the event.
+- The budget includes 65,536 more values for the RPC envelope, environment and
+  diagnostics.
 
 A request contains `api_version`, `identity`, `deadline_ns` and `operation`.
 `Client::connect_with_status` returns the authenticated discovery status with
@@ -79,7 +110,7 @@ available to existing callers.
 
 | `operation.method` | Input beyond the envelope | Result |
 | --- | --- | --- |
-| `status` | None | PID, resource counts, audit health and unverified adoption status |
+| `status` | None | PID, `semantic_endpoint`, resource counts, audit health and unverified adoption status |
 | `bind` | `target`, trusted `capabilities`, absolute `cwd`, complete `environment` | Service-issued `instance_id`, identity and preparation `audit_key` |
 | `own_instance` | `instance_id`, launcher `pid` | Immutable process ownership and an audit key |
 | `open_scope` | root `parent_id`, launcher or descendant worker `pid`, absolute `cwd`, complete `environment` | Independently prepared task binding under the root policy |
@@ -373,7 +404,12 @@ Event is stored beside its owning Host in a self-referential registry.
 Concurrent limits are configurable through `spec.daemon.limits`; defaults and
 usage are documented above. Each binding permits at most 64 configured steps across its events.
 All live connections, including control RPCs, consume the shared connection limit.
-Sixteen additional connection workers admit only control/cleanup operations above that limit.
+The service allows 16 extra workers for control and cleanup. The `io.sock`
+listener can use up to 8 of them, including workers that are still reading the
+first frame. This lets semantic clients check status and close events when
+ordinary requests reach the limit. Even if slow semantic clients use all these
+slots, at least 8 workers remain exclusive to `aw.sock`. After decoding, the
+service admits only control and cleanup operations above the shared limit.
 Overload fails visibly without retries or new execution budgets.
 
 ## Audit and uncertain outcomes
@@ -429,10 +465,20 @@ validation and public audit projection share the same process-wide compiled
 contract registry. New bindings and policy updates retain their own document
 validation and Provider admission; no readiness or policy result is cached.
 
+When creating or refreshing a connection record, the CLI waits for the
+configuration path lock within the caller's deadline. It holds the lock from
+reading the record through startup and publication of the new identity.
+A direct restart or a detached child can temporarily remove `aw.sock` while
+holding `service.lock`. Before switching to another endpoint, the CLI takes
+the previous service's existing lock, checks that the socket is still absent
+and keeps the lock until the switch completes. SDK discovery and Agent
+execution run outside both locks.
+
 Startup holds a private per-state lock and writes an immutable configuration
 snapshot. A new service runs in a separate session with null stdin/stdout and a
 private stderr log. Existing services are reused only after identity and audit
-health checks. Unknown or stale endpoints are not silently replaced, and failed
+health checks. The launcher may start a replacement after a refused connection
+and a successful probe of the existing service lock. The child owns recovery. Failed
 startup cleans up only its own child. No supervisor is installed. `status` and
 `stop` accept either `--config FILE` for the same resolver or an explicit socket.
 
@@ -448,12 +494,13 @@ and event workers. A successful `stop` reply acknowledges the request; wait for
 the foreground process to exit before treating shutdown as complete. Executor
 cleanup and filesystem synchronization are not hard real-time guarantees.
 
-Normal shutdown removes only the socket inode created by that service. It retains
-`service.lock` and `journal/`. After a forced kill, an existing socket causes a
-visible startup error. Confirm that the previous service process has exited
-before explicitly removing that owned `aw.sock`; do not remove a live service's
-socket or its lock file. Restarting with the same directory preserves audit
-history and allocates a new generation.
+Normal shutdown removes the service's socket inodes and retains `service.lock`
+and `journal/`. After a forced exit, direct and on-demand starts can recover
+`aw.sock` and `io.sock` under an exclusive flock on the pre-existing, same-user,
+singly linked mode-0600 regular lock file. Each existing endpoint must be a
+same-user mode-0600 Unix socket that refuses a connection. The new service
+publishes private endpoints and uses a new generation. Audit history survives
+and interrupted events remain incomplete.
 
 ## Source entry points
 
@@ -483,7 +530,7 @@ in the core payload. Its command reads a normalized event and returns one JSON
 boolean. Private configuration declares the matched `observe`/`block` effect;
 no security engine or rule is compiled into the service. The bridge supplies
 all three existing Provider methods and echoes the correlated invoke digest.
-These fields remain on `aw-provider/v1alpha1`; they are not exposed to the user
+These fields remain on `aw-provider/v1alpha2`; they are not exposed to the user
 command. The digest binds content but does not authenticate Provider identity.
 
 The command reuses `aw-exec` for literal argv, a pinned working directory and

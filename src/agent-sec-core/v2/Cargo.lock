@@ -117,7 +117,7 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "asc-action-runtime"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-types",
  "asc-observability",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "asc-action-types"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "asc-agentsight-client"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-protocol",
  "asc-policy-target-contracts",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "asc-agentsight-protocol"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-file-policy",
  "serde",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-code-scan"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-pii-scan"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-prompt-scan"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -212,6 +212,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2",
  "thiserror",
  "unicode-normalization",
  "unicode-properties",
@@ -219,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "asc-capability-skill-sec"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -241,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "asc-cli"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -257,6 +258,7 @@ dependencies = [
  "asc-daemon-service",
  "asc-foundation-types",
  "asc-intent",
+ "asc-landlock",
  "asc-model-client",
  "asc-observability",
  "asc-os-permission-types",
@@ -274,8 +276,10 @@ dependencies = [
  "clap",
  "crossterm",
  "dirs",
+ "libc",
  "nix",
  "rustix",
+ "seccompiler",
  "serde",
  "serde_json",
  "sha2",
@@ -291,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "asc-credential-store"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "ring",
  "rustix",
@@ -303,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -359,7 +363,7 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-client"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-protocol",
  "asc-observability",
@@ -378,18 +382,20 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-core"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
  "asc-daemon-protocol",
  "asc-foundation-types",
+ "asc-guardian",
  "asc-intent",
  "asc-model-client",
  "asc-observability",
  "asc-pap",
  "asc-policy-types",
  "asc-security-events",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -399,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-handler"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-action-runtime",
  "asc-action-types",
@@ -417,6 +423,7 @@ dependencies = [
  "asc-persistence-sqlite",
  "asc-policy-repository-sqlite",
  "asc-security-events",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
@@ -426,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-protocol"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-policy-types",
@@ -438,8 +445,9 @@ dependencies = [
 
 [[package]]
 name = "asc-daemon-service"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
  "thiserror",
@@ -448,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "asc-event-log"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-observability",
  "asc-security-events",
@@ -463,7 +471,7 @@ dependencies = [
 
 [[package]]
 name = "asc-event-sink"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-event-log",
  "asc-observability",
@@ -484,14 +492,14 @@ dependencies = [
 
 [[package]]
 name = "asc-file-policy"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "asc-foundation-types"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -500,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "asc-gateway-plan"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-credential-store",
  "asc-policy-cedar",
@@ -513,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "asc-gateway-runtime"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-client",
  "asc-credential-store",
@@ -538,23 +546,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "asc-guardian"
+version = "1.4.1"
+dependencies = [
+ "asc-daemon-protocol",
+ "serde",
+ "serde_json",
+ "url",
+]
+
+[[package]]
 name = "asc-intent"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-model-client",
  "asc-pdp-runtime",
  "asc-policy-cedar",
  "asc-policy-translator-agentsight",
+ "asc-policy-types",
  "cedar-policy",
+ "cedar-policy-core",
+ "cedar-policy-formatter",
+ "cedar-policy-symcc",
  "serde",
  "serde_json",
  "sha2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "asc-landlock"
+version = "1.4.1"
+dependencies = [
+ "asc-os-permission-types",
+ "asc-policy-cedar",
+ "asc-policy-types",
+ "cedar-policy",
+ "close_fds",
+ "landlock",
+ "nix",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
 [[package]]
 name = "asc-lua-lsm"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-lua-lsm-client",
  "asc-lua-lsm-protocol",
@@ -569,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "asc-lua-lsm-client"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-file-policy",
  "asc-lua-lsm-protocol",
@@ -585,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "asc-lua-lsm-protocol"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-file-policy",
  "asc-policy-types",
@@ -594,7 +635,7 @@ dependencies = [
 
 [[package]]
 name = "asc-model-client"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "log",
  "reqwest",
@@ -609,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "asc-observability"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-security-events",
  "chrono",
@@ -627,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "asc-os-permission-types"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "serde",
@@ -636,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "asc-pap"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-gateway-plan",
@@ -655,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "asc-pcp"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-client",
  "asc-foundation-types",
@@ -672,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "asc-pdp-runtime"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-protocol",
  "asc-policy-cedar",
@@ -687,7 +728,7 @@ dependencies = [
 
 [[package]]
 name = "asc-pep-runtime"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-client",
  "asc-daemon-protocol",
@@ -707,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "asc-persistence-sqlite"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-daemon-core",
  "asc-observability",
@@ -724,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-cedar"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-file-policy",
  "asc-policy-types",
@@ -733,11 +774,12 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
 name = "asc-policy-repository"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-policy-types",
@@ -750,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-repository-sqlite"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-client",
  "asc-foundation-types",
@@ -775,7 +817,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-runtime"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "asc-pap",
@@ -789,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-target-contracts"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-policy-types",
  "serde_json",
@@ -797,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-translator-agentsight"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-agentsight-protocol",
  "asc-policy-cedar",
@@ -809,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-translator-lua-lsm"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-file-policy",
  "asc-lua-lsm-protocol",
@@ -821,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "asc-policy-types"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-foundation-types",
  "serde",
@@ -831,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "asc-sandbox-docker"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-pep-runtime",
  "asc-sandbox-types",
@@ -845,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "asc-sandbox-types"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-os-permission-types",
  "serde",
@@ -853,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "asc-security-events"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "chrono",
  "rustix",
@@ -866,7 +908,7 @@ dependencies = [
 
 [[package]]
 name = "asc-security-summary"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-security-events",
  "chrono",
@@ -875,7 +917,7 @@ dependencies = [
 
 [[package]]
 name = "asc-skill-score"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "asc-capability-code-scan",
  "asc-capability-pii-scan",
@@ -901,7 +943,7 @@ dependencies = [
 
 [[package]]
 name = "asc-sqlite-kernel"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "rusqlite",
  "rustix",
@@ -912,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "asc-telemetry"
-version = "1.3.1"
+version = "1.4.1"
 dependencies = [
  "nix",
  "serde",
@@ -926,6 +968,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ef1e3e699d84ab1b0911a1010c5c106aa34ae89aeac103be5ce0c3859db1e891"
 dependencies = [
  "term",
+]
+
+[[package]]
+name = "async-recursion"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f8abc12baad266b1c8cec146854c195b5864b4221d4b2ca7296a7ae82d9e451"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.4",
 ]
 
 [[package]]
@@ -1119,6 +1172,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "cedar-policy-symcc"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa117294e094e884929f36e87ccb9496fed223b1096277458f0dfeed0800aa71"
+dependencies = [
+ "async-recursion",
+ "cedar-policy",
+ "cedar-policy-core",
+ "chrono",
+ "itertools 0.15.0",
+ "miette",
+ "nonempty",
+ "num-bigint",
+ "num-traits",
+ "ref-cast",
+ "smol_str",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1148,8 +1222,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -1192,6 +1268,16 @@ name = "clap_lex"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
+
+[[package]]
+name = "close_fds"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bc416f33de9d59e79e57560f450d21ff8393adcf1cdfc3e6d8fb93d5f88a2ed"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "colorchoice"
@@ -2486,10 +2572,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93e7820bc0a80a0238e650327316f929ba18d5be054b647490a3a6a339f3e7c0"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "num-integer"
+version = "0.1.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+dependencies = [
+ "num-traits",
+]
 
 [[package]]
 name = "num-traits"
@@ -3659,6 +3764,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.2+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.17+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
+dependencies = [
+ "indexmap 2.14.2",
+ "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.5+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3702,36 +3837,6 @@ name = "tower-service"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
-
-[[package]]
-name = "toml_datetime"
-version = "1.1.2+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.25.17+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
-dependencies = [
- "indexmap 2.14.2",
- "toml_datetime",
- "toml_parser",
- "winnow",
-]
-
-[[package]]
-name = "toml_parser"
-version = "1.1.5+spec-1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
-dependencies = [
- "winnow",
-]
 
 [[package]]
 name = "tracing"

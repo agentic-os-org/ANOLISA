@@ -39,7 +39,7 @@ timeout = 60000
 | 事件 | 运行时机 | 能否拦截 |
 |---|---|---|
 | `PreToolUse` | 工具调用前 | 可以 |
-| `PostToolUse` | 工具调用成功后 | 可以 |
+| `PostToolUse` | 工具返回结果后，包括执行失败的情况 | 可以 |
 | `PostToolUseFailure` | 工具调用失败后 | 不可以 |
 | `UserPromptSubmit` | 提交 prompt 时 | 可以 |
 | `SessionStart` | 会话初始化后 | 不可以 |
@@ -47,6 +47,9 @@ timeout = 60000
 | `BeforeModel` / `AfterModel` | 模型请求前后 | 不可以 |
 
 使用 `matcher` 限制工具事件。Hook 命令从 stdin 接收一个 JSON 对象，其中包含 `hook_event_name`、`session_id`、`cwd`，以及 `tool_name`、`tool_input` 等事件数据。
+执行前因参数格式错误被拒绝的调用仍会触发 `PostToolUse` 与 `PostToolUseFailure`，错误文本为拒绝原因。`tool_input` 在参数可解析时为其 JSON 值，否则为原始参数字符串。
+
+处理 `PostToolUse` 时，读取顶层布尔字段 `is_error` 判断工具是否报错。Shell 命令有数字退出码时，顶层 `exit_code` 会保留该值，包括 0。超时、因信号退出或工具没有进程状态时，事件会省略该字段。即使退出码为 0，输出采集不完整等情况仍可能导致工具报错。原有文本仍在 `tool_response.llmContent` 和 `tool_response.returnDisplay` 中。
 
 ## 返回决策
 
@@ -74,9 +77,25 @@ Cosh 将 `COSH_HOOK_EMPTY_OUTPUT_POLICY` 设置为当次调用实际使用的 `b
 默认超时为 60 秒；需要快速完成的检查可以设置更短的 `timeout`。
 同一事件的多个 Hook 需要按顺序运行时，设置 `sequential = true`。
 
+Hook 返回 `ask` 时，可以附带可选的 `approvalReason`：
+
+```json
+{
+  "decision": "ask",
+  "approvalReason": "network access",
+  "systemMessage": "Review the full command before approving"
+}
+```
+
+`approvalReason` 是用户拒绝请求后返回给模型的工具错误中的安全说明。Core 会针对该次
+工具调用去除首尾空白、脱敏、限制长度并去重。不要在其中填写命令、权限预览或密钥；
+`reason` 和 `systemMessage` 仍只用于 UI，不会复制到面向模型的拒绝信息中。
+
 ## 添加上下文或子进程变量
 
-`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文。`env` 只注入 Hook 子进程：
+`hookSpecificOutput.additional_context` 会把文本加入 Agent 上下文：`PreToolUse` 和
+`PostToolUse` 追加到工具结果，`PostToolUseFailure` 追加到失败的工具结果，
+`UserPromptSubmit` / `SessionStart` 以上下文消息加入。`env` 只注入 Hook 子进程：
 
 ```toml
 [[hooks.SessionStart]]

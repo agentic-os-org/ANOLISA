@@ -87,7 +87,11 @@ async def check(binary: Path, timeout: float) -> None:
                     require(response.get("jsonrpc") == "2.0", "invalid JSON-RPC version")
                     if "id" not in response and "method" in response:
                         continue
-                    require(response.get("id") == request_id, "response ID mismatch")
+                    response_id = response.get("id")
+                    require(
+                        not isinstance(response_id, bool) and response_id == request_id,
+                        "response ID mismatch",
+                    )
                     require("error" not in response, f"{method}: {response.get('error')}")
                     result = response.get("result")
                     require(isinstance(result, dict), f"{method}: missing result")
@@ -96,7 +100,7 @@ async def check(binary: Path, timeout: float) -> None:
             async def tool(name: str, arguments: dict, expected_error: bool = False) -> str:
                 result = await request("tools/call", {"name": name, "arguments": arguments})
                 require(
-                    bool(result.get("isError", False)) == expected_error,
+                    result.get("isError", False) is expected_error,
                     f"{name}: unexpected tool error status: {result}",
                 )
                 return "".join(

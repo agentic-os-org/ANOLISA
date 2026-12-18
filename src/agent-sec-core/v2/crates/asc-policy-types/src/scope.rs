@@ -154,6 +154,16 @@ impl PreparedScope {
             .map(|selection| selection.backend)
     }
 
+    /// Whether any pinned Policy has been deleted or replaced in the current source set.
+    #[must_use]
+    pub fn has_superseded_policy(&self, sources: &[(ResourceId, Revision)]) -> bool {
+        self.policy_snapshots.iter().any(|policy| {
+            !sources
+                .iter()
+                .any(|(id, revision)| id == &policy.policy_id && *revision == policy.revision)
+        })
+    }
+
     /// Whether pinned policies require credential execution and durable release.
     pub fn uses_credentials(&self) -> bool {
         self.policy_snapshots

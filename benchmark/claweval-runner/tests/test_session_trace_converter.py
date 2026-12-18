@@ -107,6 +107,28 @@ class TestMessageConversion:
         assert tool_use_blocks[0]["name"] == "test_tool"
 
 
+@pytest.mark.parametrize("role", ["user", "assistant", "toolResult"])
+def test_string_content_matches_text_block(tmp_path, role):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    text = "你好\nsecond line"
+
+    def convert(content):
+        message = {"role": role, "content": content, "toolCallId": "call-1"}
+        session.write_text(json.dumps({"type": "message", "message": message}))
+        convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+        events = [json.loads(line) for line in output.read_text().splitlines()]
+        body = next(e["message"] for e in events if e["type"] == "message")
+        return body, events[-1]["final_text"]
+
+    expected = convert([{"type": "text", "text": text}])
+    assert convert(text) == expected
+    if role == "assistant":
+        assert expected[1] == text
+
+
 class TestToolCallParsing:
     """Test toolCall argument parsing."""
 
@@ -550,3 +572,243 @@ class TestMcporterDispatchStatus:
         events = self._convert(tmp_path, "Error: unknown tool: nope")
 
         assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_error_text_in_json_field_stays_200(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, '{\n  "subject": "Error: nightly build"\n}')
+
+        assert self._virtual_dispatch(events)["response_status"] == 200
+
+    @pytest.mark.parametrize("sep", ["\u0085", "\u2028", "\u2029"])
+    def test_unicode_separator_in_json_stays_200(
+        self, tmp_path: Path, sep: str
+    ) -> None:
+        payload = {"subject": "Job" + sep + "Error: nightly build"}
+        body = json.dumps(payload, ensure_ascii=False)
+        assert sep in body
+        assert json.loads(body) == payload
+        events = self._convert(tmp_path, body)
+        statuses = {
+            e["tool_name"]: e["response_status"]
+            for e in events
+            if e["type"] == "tool_dispatch"
+        }
+        assert statuses == {"exec": 200, "search": 200}
+
+    @pytest.mark.parametrize("sep", ["\n", "\r\n", "\r"])
+    def test_indented_diagnostic_reports_500(self, tmp_path: Path, sep: str) -> None:
+        events = self._convert(tmp_path, "progress" + sep + "  Error: unknown tool")
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_explicit_tool_error_still_reports_500(self, tmp_path: Path) -> None:
+        events = self._convert(tmp_path, "Request failed", is_error=True)
+
+        assert self._virtual_dispatch(events)["response_status"] == 500
+
+    def test_validation_error_stays_422(self, tmp_path: Path) -> None:
+        body = '{"detail":[{"type":"missing","loc":["body"],"msg":"Field required"}]}'
+        events = self._convert(tmp_path, body)
+
+        assert self._virtual_dispatch(events)["response_status"] == 422
+
+
+class TestAuditSnapshotUrls:
+    """Verify audit_snapshot URLs stay isolated per service and honor port offsets."""
+
+    @staticmethod
+    def _write_minimal_session(tmp_path):
+        session_file = tmp_path / "session.jsonl"
+        session_file.write_text(
+            '{"type": "message", "timestamp": "2024-01-15T10:00:00.000Z", '
+            '"message": {"role": "user", "content": [{"type": "text", "text": "go"}]}}\n',
+            encoding="utf-8",
+        )
+        return session_file
+
+    def test_service_without_reset_endpoint_does_not_inherit_other_audit_url(self, tmp_path):
+        """Services lacking reset_endpoint or absent from task.yaml get an empty audit_url."""
+        from ce_runner.session_trace_converter import convert_session_to_trace
+
+        session_file = self._write_minimal_session(tmp_path)
+        task = {
+            "task_id": "T010",
+            "services": [
+                {"name": "gmail", "reset_endpoint": "http://localhost:9101/gmail/reset"},
+                {"name": "notes"},
+                {"name": "calendar", "reset_endpoint": "http://localhost:9102/calendar/reset"},
+            ],
+            "tools": [],
+        }
+        preloaded = {
+            "gmail": {"sent": 1},
+            "notes": {"items": []},
+            "unlisted": {"ok": True},
+            "calendar": {"events": 2},
+        }
+        output_file = tmp_path / "output.jsonl"
+        convert_session_to_trace(
+            str(session_file),
+            task,
+            str(output_file),
+            preloaded_audit_data=preloaded,
+        )
+        events = [
+            json.loads(line)
+            for line in output_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        snapshots = {
+            ev["service_name"]: ev["audit_url"]
+            for ev in events
+            if ev.get("type") == "audit_snapshot"
+        }
+        assert snapshots == {
+            "gmail": "http://localhost:9101/gmail/audit",
+            "notes": "",
+            "unlisted": "",
+            "calendar": "http://localhost:9102/calendar/audit",
+        }
+
+    @pytest.mark.parametrize("preloaded", [False, True], ids=["live", "saved"])
+    @pytest.mark.parametrize(
+        ("service_url", "worker_url"),
+        [
+            ("http://localhost:9101", "http://localhost:9151"),
+            ("http://127.0.0.1:9101", "http://127.0.0.1:9151"),
+            ("http://[::1]:9101", "http://[::1]:9151"),
+            ("http://LOCALHOST:9101", "http://LOCALHOST:9151"),
+            ("http://example.org/localhost:9101", "http://example.org/localhost:9101"),
+        ],
+    )
+    def test_audit_snapshot_applies_mock_port_offset(
+        self, tmp_path, service_url, worker_url, preloaded
+    ):
+        """Fetch and record the same worker's audit URL without refetching saved data."""
+        from ce_runner.session_trace_converter import convert_session_to_trace
+
+        session_file = self._write_minimal_session(tmp_path)
+        task = {
+            "task_id": "T011",
+            "services": [
+                {"name": "gmail", "reset_endpoint": f"{service_url}/gmail/reset"},
+            ],
+            "tools": [],
+        }
+        audit_url = f"{worker_url}/gmail/audit"
+        output = tmp_path / "trace.jsonl"
+        saved = {"gmail": {"messages": ["saved"]}}
+        live = {"messages": ["live"]}
+        with patch("ce_runner.session_trace_converter.httpx.get") as mock_get:
+            mock_get.return_value.json.return_value = live
+            convert_session_to_trace(
+                str(session_file),
+                task,
+                str(output),
+                mock_port_offset=50,
+                preloaded_audit_data=saved if preloaded else None,
+            )
+        if preloaded:
+            mock_get.assert_not_called()
+        else:
+            mock_get.assert_called_once_with(audit_url, timeout=10)
+
+        events = map(json.loads, output.read_text(encoding="utf-8").splitlines())
+        (snapshot,) = [event for event in events if event["type"] == "audit_snapshot"]
+        assert snapshot["audit_url"] == audit_url
+        assert snapshot["audit_data"] == (saved["gmail"] if preloaded else live)
+
+    def test_nameless_service_entry_does_not_crash_audit_resolution(self, tmp_path):
+        """Service entries missing 'name' are skipped without raising KeyError."""
+        from ce_runner.session_trace_converter import convert_session_to_trace
+
+        session_file = self._write_minimal_session(tmp_path)
+        task = {
+            "task_id": "T012",
+            "services": [
+                {"reset_endpoint": "http://localhost:9199/unnamed/reset"},
+                {"name": "gmail", "reset_endpoint": "http://localhost:9101/gmail/reset"},
+            ],
+            "tools": [],
+        }
+        output_file = tmp_path / "output.jsonl"
+        resp = MagicMock()
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = {"ok": True}
+        with patch("ce_runner.session_trace_converter.httpx.get", return_value=resp) as mock_get:
+            convert_session_to_trace(str(session_file), task, str(output_file))
+
+        mock_get.assert_called_once_with("http://localhost:9101/gmail/audit", timeout=10)
+        snapshots = [
+            json.loads(line)
+            for line in output_file.read_text(encoding="utf-8").splitlines()
+            if line.strip() and json.loads(line).get("type") == "audit_snapshot"
+        ]
+        assert len(snapshots) == 1
+        assert snapshots[0]["service_name"] == "gmail"
+        assert snapshots[0]["audit_url"] == "http://localhost:9101/gmail/audit"
+
+
+def test_trace_orders_instants_across_offsets_and_preserves_ties(tmp_path):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    stamps = [
+        "1970-01-01T00:00:01",
+        "1970-01-01T08:00:00+08:00",
+        "1970-01-01T00:00:00Z",
+        "bad-time",
+        "1969-12-31T19:00:00.500-05:00",
+    ]
+    session.write_text("\n".join(
+        json.dumps({
+            "type": "message",
+            "timestamp": stamp,
+            "message": {"role": "user", "content": [{"type": "text", "text": str(i)}]},
+        })
+        for i, stamp in enumerate(stamps)
+    ))
+    result = convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+    events = [json.loads(line) for line in output.read_text().splitlines()]
+    texts = [e["message"]["content"][0]["text"] for e in events if e["type"] == "message"]
+    assert events[0]["timestamp"] == stamps[1]
+    assert texts == ["1", "2", "4", "0", "3"]
+    assert result["wall_time_s"] == 1.0
+
+
+def test_nested_timestamp_sets_both_trace_start_and_message_time(tmp_path):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    message = {"role": "user", "timestamp": "2024-02-03T01:02:03Z",
+               "content": [{"type": "text", "text": "hello"}]}
+    session.write_text(json.dumps({"type": "message", "message": message}))
+    convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+    start, body, *_ = [json.loads(line) for line in output.read_text().splitlines()]
+    assert start["timestamp"] == body["timestamp"] == "2024-02-03T01:02:03+00:00"
+
+
+def test_trace_retains_sub_microsecond_ordering_precision_and_true_ties(tmp_path):
+    from ce_runner.session_trace_converter import convert_session_to_trace
+
+    session = tmp_path / "session.jsonl"
+    output = tmp_path / "trace.jsonl"
+    rows = [
+        ("2026-01-01T00:00:00.1234569Z", "later"),
+        ("2026-01-01T00:00:00.1234561Z", "earlier"),
+        ("2026-01-01T08:00:00.12345650+08:00", "tie-first"),
+        ("2026-01-01T00:00:00.1234565Z", "tie-second"),
+    ]
+    session.write_text("\n".join(
+        json.dumps({
+            "type": "message",
+            "timestamp": stamp,
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        })
+        for stamp, text in rows
+    ))
+    convert_session_to_trace(str(session), {"task_id": "T001"}, str(output))
+    events = [json.loads(line) for line in output.read_text().splitlines()]
+    texts = [e["message"]["content"][0]["text"] for e in events if e["type"] == "message"]
+    assert events[0]["timestamp"] == "2026-01-01T00:00:00.1234561+00:00"
+    assert texts == ["earlier", "tie-first", "tie-second", "later"]

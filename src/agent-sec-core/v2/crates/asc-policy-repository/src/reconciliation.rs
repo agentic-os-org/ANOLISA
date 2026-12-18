@@ -89,13 +89,15 @@ pub fn apply_binding_write(
         if status.phase == BindingStatus::Deleted {
             return Err(StoreError::Invalid);
         }
-        if *status != current.binding.status {
+        if status.phase != current.binding.status.phase
+            || status.error != current.binding.status.error
+        {
             next.status_version = current
                 .status_version
                 .checked_add(1)
                 .ok_or(StoreError::Invalid)?;
-            next.binding.status = status.clone();
         }
+        next.binding.status = status.clone();
     }
     let receipt = WriteReceipt {
         status_version: Some(next.status_version),

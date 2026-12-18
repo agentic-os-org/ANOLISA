@@ -8,7 +8,7 @@ use crate::approval::handoff::{
     trusted_command_from_request, ApprovedBashExecutionPath,
 };
 use crate::approval::journal::{approval_audit_input, approval_journal_entry};
-use crate::approval::provider::provider_approval_status;
+use crate::approval::provider::{provider_approval_response, provider_approval_status};
 use crate::approval::requests::reconcile_staged_unresolved_entry;
 use crate::runtime::prelude::*;
 
@@ -16,6 +16,13 @@ pub(crate) struct AppliedApprovalDecision {
     pub(crate) request: RuntimeApprovalRequest,
     pub(crate) title: MessageId,
     pub(crate) run_approved_tool: bool,
+    pub(crate) persist_skill_trust: bool,
+}
+
+impl AppliedApprovalDecision {
+    pub(crate) fn provider_approval_response(&self, ctrl_request_id: &str) -> ApprovalResponse {
+        provider_approval_response(&self.request, ctrl_request_id, self.persist_skill_trust)
+    }
 }
 
 pub(crate) fn apply_approval_decision(
@@ -94,7 +101,14 @@ pub(crate) fn apply_approval_decision(
         "user"
     };
 
-    finalize_approval_decision(
+    let persist_skill_trust = kind == ApprovalCommandKind::AlwaysTrust
+        && state.approvals.requests[request_index].risk != "high"
+        && state.approvals.requests[request_index]
+            .tool_input
+            .as_ref()
+            .and_then(|input| input.get("_skill_approval"))
+            .is_some();
+    let mut decision = finalize_approval_decision(
         state,
         request_index,
         status,
@@ -102,7 +116,10 @@ pub(crate) fn apply_approval_decision(
         trust_key,
         grant_turn_consent,
         actor,
-    )
+    )?;
+    decision.persist_skill_trust =
+        persist_skill_trust && decision.request.status == ApprovalRequestStatus::Approved;
+    Some(decision)
 }
 
 /// Batch-consent sweep resolution: same pipeline as a user decision, but
@@ -230,6 +247,7 @@ pub(super) fn finalize_approval_decision(
         request,
         title,
         run_approved_tool,
+        persist_skill_trust: false,
     })
 }
 

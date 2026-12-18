@@ -155,14 +155,11 @@ fn negative_context_scoring_preserves_type_validation_and_exemptions() {
             &PiiScanOptions::default(),
         )
         .unwrap();
-    assert_eq!(report.findings.len(), 2);
-    for (finding, (kind, confidence)) in report.findings.iter().zip([
-        ("aliyun_access_key_secret", 0.94),
-        ("aliyun_access_key_id", 1.0),
-    ]) {
-        assert_eq!(finding.pii_type, kind);
-        assert!((finding.confidence - confidence).abs() < 1e-9);
-    }
+    assert_eq!(report.findings.len(), 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.pii_type, "generic_secret_field");
+    assert!((finding.confidence - 0.94).abs() < 1e-9);
+    assert_eq!(finding.evidence_redacted, "[REDACTED_SECRET]");
     assert_eq!(report.verdict, Verdict::Deny);
 }
 
@@ -171,7 +168,12 @@ fn credit_card_structure_and_complete_spans() {
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/credit_cards.json")).unwrap();
     let scanner = PiiScanner::new().unwrap();
-    for case in corpus["cases"].as_array().unwrap() {
+    for case in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(corpus["v2_cases"].as_array().unwrap())
+    {
         let text = case["text"].as_str().unwrap();
         let report = scanner
             .scan(
@@ -215,6 +217,31 @@ fn credit_card_structure_and_complete_spans() {
             case["id"]
         );
         assert_eq!(report.summary.coverage.status, CoverageStatus::Complete);
+    }
+}
+
+#[test]
+fn repeated_grouped_cards_and_phones_are_redacted_throughout_the_input() {
+    let scanner = PiiScanner::new().unwrap();
+    let sample = "card 4111 1111 1111 1111 13800138000 ";
+    let masked = "card [REDACTED_CARD:1111] 138****8000 ";
+    for size in [8192, 32768] {
+        let count = size / sample.len();
+        let padding = ".".repeat(size % sample.len());
+        let text = sample.repeat(count) + &padding;
+        let report = scanner
+            .scan(
+                &text,
+                &PiiScanOptions {
+                    redact_output: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            report.redacted_text.unwrap(),
+            masked.repeat(count) + &padding
+        );
     }
 }
 
@@ -305,6 +332,58 @@ fn email_sentence_boundaries_preserve_spans_and_punctuation() {
         assert_eq!(
             report.redacted_text.as_deref(),
             Some(format!("{prefix}a***@company.co.uk{suffix}").as_str())
+        );
+    }
+}
+
+#[test]
+fn remote_identity_requires_a_uri_prefix_ending_at_the_address() {
+    // The remote-identity URI prefix must end immediately before the address.
+    // Python's `$` also matches before one trailing newline, so the V1 oracle
+    // classified `scheme://\nuser@host` as a remote identity while a space or
+    // a blank line in the same position did not — an anchor artifact that this
+    // port's strict `$` never reproduced, silently diverging from V1. The V1
+    // anchor is now `\Z`, and this matrix pins the unified adjacency on both
+    // engines in both directions.
+    let scanner = PiiScanner::new().unwrap();
+    for (input, remote) in [
+        ("ssh://alice@company.cn.", true),
+        ("ssh://\nalice@company.cn.", false),
+        ("rsync://\nbob@securecorp.cn.", false),
+        ("sftp://\n\nalice@company.cn.", false),
+        ("scp:// alice@company.cn.", false),
+    ] {
+        let report = scanner
+            .scan(
+                input,
+                &PiiScanOptions {
+                    include_low_confidence: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.pii_type == "email")
+            .unwrap_or_else(|| panic!("{input}: email finding missing"));
+        assert_eq!(
+            finding.metadata.get("context").and_then(|v| v.as_str()),
+            remote.then_some("remote_identity"),
+            "{input}"
+        );
+        if remote {
+            assert!((finding.confidence - 0.35).abs() < f64::EPSILON, "{input}");
+        } else {
+            assert!(finding.confidence >= 0.82, "{input}");
+        }
+        // The default threshold keeps the classification difference observable:
+        // an adjacent URI hides the address, any separator keeps it reported.
+        let default = scanner.scan(input, &PiiScanOptions::default()).unwrap();
+        assert_eq!(
+            default.findings.iter().any(|f| f.pii_type == "email"),
+            !remote,
+            "{input}"
         );
     }
 }
@@ -429,11 +508,15 @@ fn all_eleven_types_have_positive_and_negative_examples() {
             "Bearer abcdefghijklmnopqrstuvwxyz",
             "Bearer short",
         ),
-        ("aliyun_access_key_id", "LTAIAbCdEfGhIjKlMnOp", "LTAIshort"),
+        (
+            "aliyun_access_key_id",
+            "ALIBABA_CLOUD_ACCESS_KEY_ID=AbCdEfGhIjKlMnOp",
+            "LTAIAbCdEfGhIjKlMnOp",
+        ),
         (
             "aliyun_access_key_secret",
+            "ALIBABA_CLOUD_ACCESS_KEY_SECRET=AbCdEfGhIjKlMnOp",
             "access_key_secret=AbCdEfGhIjKlMnOp",
-            "access_key_secret=short",
         ),
         (
             "generic_secret_field",

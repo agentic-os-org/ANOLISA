@@ -157,6 +157,25 @@ file_digest() {
   return 0
 }
 
+# An incomplete npm removal can leave no payload. Keep shell access only while
+# the receipt's recorded Tokenless command is still a regular executable.
+recorded_npm_cli_is_kept() {
+  if [ "$NPM_LEFT_BEHIND" != "1" ] && [ "$NPM_REMOVAL_FAILED" != "1" ] \
+     && [ "$NPM_BLOCKED_BY_TAKEOVER" != "1" ]; then
+    return 1
+  fi
+  local launcher="${INSTALL_DIR}/tokenless" file
+  if [ ! -f "$launcher" ] || [ ! -x "$launcher" ] || [ "${#FILES[@]}" -eq 0 ]; then
+    return 1
+  fi
+  for file in "${FILES[@]}"; do
+    if [ "$file" = "$launcher" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # There is deliberately no cleanup for an @anolisa platform package here. Real
 # npm nests that dependency under the root package's own node_modules, so the
 # `npm uninstall -g` below already removes it (it reports "removed 2 packages"),
@@ -578,7 +597,9 @@ fi
 #    when it references the recorded install directory.
 if [ -n "$PATH_RC" ] && [ -f "$PATH_RC" ] && [ -n "$INSTALL_DIR" ]; then
   if grep -Fq "$MARKER" "$PATH_RC"; then
-    if [ "$DRY_RUN" = "1" ]; then
+    if recorded_npm_cli_is_kept; then
+      warn "Keeping the tokenless PATH entry in ${PATH_RC}: the recorded CLI is still available."
+    elif [ "$DRY_RUN" = "1" ]; then
       info "[dry-run] would strip the tokenless PATH entry from ${PATH_RC}"
     else
       tmp_rc="${PATH_RC}.tokenless-uninstall.$$"

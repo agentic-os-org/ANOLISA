@@ -192,8 +192,14 @@ Credential policy application rejects partial coverage and removes the partial b
 persisted as `Detaching` for a detach retry; rejected credential intent is not automatically reapplied.
 Cleanup starts only after this intent is stored. If SQLite cannot store it, partial backend protection may
 remain; restore database availability so reconciliation can retry. A storage error is not a cleanup acknowledgement.
-A live child reparented to a subreaper retains its adopted protection. Adoption requires verified initial-namespace procfs PIDs;
-container-local root binding remains supported, but descendant adoption is reported as incomplete.
+A live child reparented to a subreaper retains its adopted protection. Builds containing the namespace-adoption
+fix also adopt existing descendants from a verified container procfs view, translating each process to its
+validated kernel identity for policy checks and updates. The native host path keeps direct PID keys.
+Unverifiable live descendants still produce a coverage gap. When a process identity changes after an update,
+the enforcer reports the gap rather than deleting a PID key that may now belong to another process.
+Earlier builds, including 0.17.1, support container-local root binding but report existing-descendant coverage
+as incomplete. A child that establishes a different filesystem mount after binding is not automatically
+protected at the new objects: bind that inner process after its mounts are established.
 Keep the tree quiescent during Apply: this is not atomic isolation. Treat `Degraded` as incomplete protection.
 Quiesce or restart the tree before detaching and applying again; detach temporarily removes protection.
 
@@ -341,6 +347,12 @@ change legacy DSL handling.
 - `truncate`, `ftruncate`, `O_TRUNC`, shared writable `mmap`/`mprotect`, and `fallocate` hole punching
   are outside this protection contract, even for protected files. io_uring/AIO and chmod/chown are
   also outside the phase-one coverage guarantee; `complete_content_protection` remains false.
+- With builds containing the target-mount preflight fix, exact-file write preflight and activation
+  reuse the same target identity; the enforcer does not need a second workload-volume mount.
+  Existing writable descriptors and shared mappings for trees are checked by file identities
+  in the target view, including bind aliases, while excluded subtrees remain writable.
+  The preflight visits at most 100,000 entries and rejects Apply on unreadable or oversized trees;
+  narrow the target or exclude large subtrees.
 - Mount topology is fixed at apply time. Existing supported bind aliases/submounts are resolved,
   but later mount/bind/unmount changes and dynamic overlay changes are not supported.
 - Preparation and pre-activation checks re-resolve path identities, but do not atomically lock

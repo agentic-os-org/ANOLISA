@@ -34,6 +34,9 @@ pub struct Cli {
 /// How a parsed invocation reaches its result.
 #[derive(Debug)]
 pub enum Plan<'a> {
+    /// Run a program locally with Landlock.
+    #[cfg(target_os = "linux")]
+    Landlock(&'a commands::landlock::LandlockRun),
     /// Run a direct sandbox or the internal host authorization handoff.
     Sandbox(&'a sandbox::SandboxCommand),
     /// Approved local operation without any daemon involvement.
@@ -150,6 +153,7 @@ impl Cli {
             None if arguments.command.is_observability_schema()
                 || arguments.command.policy_default().is_some()
                 || arguments.command.skill_score().is_some()
+                || arguments.command.is_landlock()
                 || arguments
                     .command
                     .sandbox()
@@ -193,6 +197,10 @@ impl Cli {
 
     /// Reports whether this invocation runs locally or against the daemon.
     pub fn plan(&self) -> Plan<'_> {
+        #[cfg(target_os = "linux")]
+        if let Some(command) = self.command.landlock() {
+            return Plan::Landlock(command);
+        }
         if let Some(command) = self.command.sandbox() {
             return Plan::Sandbox(command);
         }
@@ -404,8 +412,25 @@ pub enum InputError {
     #[error("Error: {0}")]
     Observability(String),
     /// The V1-compatible scan-code command received no non-whitespace source.
-    #[error("Error: --code is required (use --code '<source>')")]
+    #[error(
+        "Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)"
+    )]
     EmptyCode,
+    /// The scan-code source file or stdin could not be read.
+    #[error("cannot read scan-code input: {0}")]
+    CodeRead(#[source] std::io::Error),
+    /// The scan-code source file or stdin is not valid UTF-8.
+    #[error("scan-code input must be valid UTF-8")]
+    CodeUtf8,
+    /// The scan-code source file or stdin exceeds the daemon business frame.
+    #[error("scan-code input exceeds the 4 MiB business frame limit")]
+    CodeTooLarge,
+    /// `--code` was combined with a second source channel.
+    #[error("Error: --code cannot be combined with --code-file or --stdin")]
+    CodeSourceConflict,
+    /// The scan-code engine mode is neither `regex` nor `llm`.
+    #[error("Error: Invalid mode '{0}'. Choose from: regex, llm")]
+    InvalidCodeMode(String),
     /// Policy template file access failed.
     #[error("cannot read Policy template: {0}")]
     Read(#[from] std::io::Error),
@@ -418,6 +443,9 @@ pub enum InputError {
     /// A JSON source names its own schema, so the flags would be silently ignored.
     #[error("--schema-id and --schema-revision require --language cedar")]
     SchemaWithJson,
+    /// A Cedar policy specified a schema this CLI does not support.
+    #[error(transparent)]
+    CedarSchema(#[from] asc_policy_cedar::CedarError),
     /// Invalid authoring JSON or request serialization.
     #[error("invalid Policy request input: {0}")]
     Json(#[from] serde_json::Error),
@@ -452,18 +480,25 @@ impl InputError {
     #[must_use]
     pub const fn is_usage_hint(&self) -> bool {
         match self {
-            Self::EmptyCode | Self::Events(_) => true,
+            Self::EmptyCode
+            | Self::Events(_)
+            | Self::CodeSourceConflict
+            | Self::InvalidCodeMode(_) => true,
             Self::ScanPrompt(error) => error.is_usage_hint(),
             Self::PiiRead(_)
             | Self::Observability(_)
             | Self::PiiUtf8
             | Self::PiiTooLarge
+            | Self::CodeRead(_)
+            | Self::CodeUtf8
+            | Self::CodeTooLarge
             | Self::SkillSec(_)
             | Self::AnalyzeInput { .. }
             | Self::Read(_)
             | Self::TooLarge
             | Self::PolicyUtf8
             | Self::SchemaWithJson
+            | Self::CedarSchema(_)
             | Self::Json(_)
             | Self::LocalCommand
             | Self::PromptScanBatch

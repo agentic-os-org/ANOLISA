@@ -14,9 +14,12 @@
 
 """Top-level orchestration for recording OpenClaw local session traces."""
 
+import errno
 import json
 import logging
+import os
 import re
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -50,23 +53,50 @@ def _next_trace_file(issue_dir: Path) -> Path:
     return issue_dir / f"trace{max_index + 1}.json"
 
 
+def _publish_trace(staged: Path, target: Path) -> None:
+    try:
+        # A hard link is a single no-replace operation, including when an
+        # older recorder writing directly to the destination is still running.
+        os.link(staged, target)
+        return
+    except OSError as exc:
+        if exc.errno not in {errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS}:
+            raise
+
+    # Filesystems without hard links can still coordinate writers with an
+    # exclusive directory reservation. A stranded reservation costs one number.
+    reservation = target.with_name(f".{target.name}.pending")
+    reservation.mkdir()
+    try:
+        if os.path.lexists(target):
+            raise FileExistsError(target)
+        staged.rename(target)
+    finally:
+        reservation.rmdir()
+
+
 def _write_trace_file(instance_id: str, trace_root: str | Path, session_data: dict[str, Any]) -> Path:
     """Write one session trace under the instance trace directory."""
     from swe_runner.trace_extraction.helpers import sanitize_path_component
 
     issue_dir = Path(trace_root) / sanitize_path_component(instance_id)
     issue_dir.mkdir(parents=True, exist_ok=True)
-    while True:
+    # An analyzer may enumerate trace*.json while serialization is in flight.
+    # Close the complete document before it acquires a numbered name.
+    with tempfile.TemporaryDirectory(dir=issue_dir, prefix=".recording-") as scratch:
+        staged = Path(scratch) / "session"
+        with open(staged, "x", encoding="utf-8") as handle:
+            json.dump(session_data, handle, indent=2, ensure_ascii=False)
         trace_file = _next_trace_file(issue_dir)
-        try:
-            f = open(trace_file, "x", encoding="utf-8")
-        except FileExistsError:
-            # Exclusive creation also coordinates independent recorder processes.
-            continue
-        break
-    with f:
-        json.dump(session_data, f, indent=2, ensure_ascii=False)
-    return trace_file
+        index = int(trace_file.stem.removeprefix("trace"))
+        while True:
+            try:
+                _publish_trace(staged, trace_file)
+            except FileExistsError:
+                index += 1
+                trace_file = issue_dir / f"trace{index}.json"
+                continue
+            return trace_file
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +124,7 @@ class OpenClawJsonlTraceRecorder:
         trace_root: str | Path,
         instance_ids: set[str] | None = None,
         session_ids: set[str] | None = None,
+        session_instances: dict[str, str] | None = None,
     ) -> list[Path]:
         """Record OpenClaw JSONL traces by explicit session id or time window."""
         recorded: list[Path] = []
@@ -105,6 +136,11 @@ class OpenClawJsonlTraceRecorder:
             instance_ids=instance_ids,
             session_ids=session_ids,
         ):
+            # Local agent IDs can lose punctuation or be truncated. Prefer the
+            # original task name when the runner recorded a session binding.
+            session_id = trace_data.get("session_id")
+            if session_instances and isinstance(session_id, str) and session_id in session_instances:
+                trace_data["issue_id"] = session_instances[session_id]
             instance_id = trace_data.get("issue_id")
             if not isinstance(instance_id, str) or not instance_id:
                 continue
@@ -120,6 +156,7 @@ def record_openclaw_jsonl_traces_in_window(
     trace_root: str | Path = DEFAULT_TRACE_OUTPUT_DIR,
     instance_ids: set[str] | None = None,
     session_ids: set[str] | None = None,
+    session_instances: dict[str, str] | None = None,
 ) -> list[Path]:
     """Record OpenClaw session JSONL traces into runner trace JSON files."""
     if end_ns < start_ns:
@@ -131,4 +168,5 @@ def record_openclaw_jsonl_traces_in_window(
         trace_root=trace_root,
         instance_ids=instance_ids,
         session_ids=session_ids,
+        session_instances=session_instances,
     )

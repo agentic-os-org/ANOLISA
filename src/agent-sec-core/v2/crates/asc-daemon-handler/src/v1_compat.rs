@@ -70,9 +70,10 @@ fn handle(dispatcher: &DaemonDispatcher, request: &DispatchRequest) -> DaemonRes
         return DaemonResponse::error(id, error_code::DEADLINE_EXCEEDED, "query deadline expired");
     }
     let method = decoded.method.clone();
-    let result = dispatcher.handle_with_control(
+    let result = dispatcher.handle_with_control_and_peer_pidfd(
         id,
         PeerCredentials::new(request.peer.uid(), request.peer.gid(), request.peer.pid()),
+        &request.peer_pidfd,
         &request.control,
         DaemonRequest {
             method: decoded.method,

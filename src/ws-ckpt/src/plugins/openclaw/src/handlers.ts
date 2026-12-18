@@ -8,10 +8,13 @@
 import { CommandExecutor, extractTiming } from "./commands.js";
 import { mapErrorToLLMMessage } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
-import { pluginState, UNAVAILABLE_MSG, cwdInsideWorkspace, cwdInsideWorkspaceReason, workspaceRegistrationPath, rememberRollback } from "./state.js";
+import {
+  pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
+  cwdInsideWorkspaceReason, workspaceRegistrationPath, rememberRollback, beginWorkspaceSetup,
+} from "./state.js";
 import { parseWorkspaceCleanupJson } from "./config.js";
 import { persistConfig } from "./persist.js";
-import { CrontabManager, parseSchedulesUpdate } from "./cron.js";
+import { CrontabManager, parseSchedulesUpdate, type CronSyncDiagnostics } from "./cron.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -26,6 +29,20 @@ export function textToolResult(
     details: isError ? { status: "failed" } : undefined,
   };
 }
+
+async function workspaceCwdError(selector: string): Promise<string | undefined> {
+  try {
+    const workspace = await new CommandExecutor().resolveWorkspacePath(selector);
+    const check = cwdInsideWorkspace(workspace);
+    return check.inside ? cwdInsideWorkspaceReason(check.cwd, workspace) : undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+const WORKSPACE_UPDATE_BUSY = "Workspace setup is in progress. Retry the workspace update after it finishes.";
+// Reserve config writes during validation without gating operations on the current binding.
+let workspaceUpdateInProgress = false;
 
 // ---------------------------------------------------------------------------
 // Handler functions
@@ -49,10 +66,8 @@ export async function handleCheckpoint(
   // Explicit workspace bypasses the manager (and its workspace-bound cache),
   // mirroring the handleDelete pattern.
   if (explicitWs) {
-    const cwdCheck = cwdInsideWorkspace(explicitWs);
-    if (cwdCheck.inside) {
-      return { text: cwdInsideWorkspaceReason(cwdCheck.cwd, explicitWs), isError: true };
-    }
+    const cwdError = await workspaceCwdError(explicitWs);
+    if (cwdError) return { text: cwdError, isError: true };
     try {
       const executor = new CommandExecutor();
       const output = await executor.checkpoint(explicitWs, id, { message });
@@ -71,11 +86,15 @@ export async function handleCheckpoint(
   }
 
   const ws = pluginState.resolvedConfig?.workspace;
-  if (ws) {
-    const cwdCheck = cwdInsideWorkspace(ws);
-    if (cwdCheck.inside) {
-      return { text: cwdInsideWorkspaceReason(cwdCheck.cwd, ws), isError: true };
-    }
+  const readinessError = defaultWorkspaceError();
+  if (readinessError || !ws) return { text: readinessError ?? "No workspace configured", isError: true };
+
+  const cwdError = await workspaceCwdError(ws);
+  if (cwdError) return { text: cwdError, isError: true };
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) return { text: workspaceError, isError: true };
+  if (pluginState.resolvedConfig?.workspace !== ws) {
+    return { text: "Workspace changed while checking the working directory. Retry the checkpoint.", isError: true };
   }
 
   const result = await pluginState.manager.createCheckpoint({
@@ -116,26 +135,31 @@ export async function handleRollback(
     return { text: "'numAncestors' must be an integer >= 1", isError: true };
   }
 
-  const resolvedWs = workspace?.trim() || pluginState.resolvedConfig?.workspace;
+  const explicitWs = workspace?.trim();
+  const resolvedWs = explicitWs || pluginState.resolvedConfig?.workspace;
   if (!resolvedWs) {
     return { text: "No workspace configured", isError: true };
   }
+  if (!explicitWs) {
+    const workspaceError = defaultWorkspaceError();
+    if (workspaceError) return { text: workspaceError, isError: true };
+  }
 
   const rollbackManager = pluginState.manager;
-  const managerWorkspace = rollbackManager.getWorkspacePath();
   let registration: string | undefined;
   if (!preview) {
     let registrationPath: string;
     try {
-      registrationPath = await new CommandExecutor().resolveWorkspacePath(
-        workspace?.trim() ? resolvedWs : managerWorkspace ?? resolvedWs,
-      );
+      registrationPath = await new CommandExecutor().resolveWorkspacePath(resolvedWs);
     } catch (error) {
       return { text: error instanceof Error ? error.message : String(error), isError: true };
     }
-    if (!workspace?.trim() && (pluginState.manager !== rollbackManager
-        || rollbackManager.getWorkspacePath() !== managerWorkspace)) {
-      return { text: "Workspace changed while resolving rollback. Retry with the intended workspace.", isError: true };
+    if (!explicitWs) {
+      const workspaceError = defaultWorkspaceError();
+      if (workspaceError) return { text: workspaceError, isError: true };
+      if (pluginState.manager !== rollbackManager || rollbackManager.getWorkspacePath() !== resolvedWs) {
+        return { text: "Workspace changed while resolving rollback. Retry with the intended workspace.", isError: true };
+      }
     }
     const cwdCheck = cwdInsideWorkspace(registrationPath);
     if (cwdCheck.inside) {
@@ -143,7 +167,7 @@ export async function handleRollback(
     }
     registration = workspaceRegistrationPath(registrationPath);
   }
-  if (workspace?.trim()) {
+  if (explicitWs) {
     const execResult = await runRollbackViaExecutor(resolvedWs, trimmed || undefined, numAncestors, preview);
     if (!execResult.isError && registration !== undefined) {
       rememberRollback(registration, context);
@@ -151,7 +175,7 @@ export async function handleRollback(
     return execResult;
   }
 
-  const result = await pluginState.manager.rollback(trimmed || undefined, numAncestors, preview);
+  const result = await rollbackManager.rollback(trimmed || undefined, numAncestors, preview);
   if (result.success && registration !== undefined) {
     rememberRollback(registration, context);
   }
@@ -190,11 +214,18 @@ export async function handleListCheckpoints(): Promise<{
   text: string;
   isError: boolean;
 }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
-    return { text: UNAVAILABLE_MSG, isError: true };
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager.listCheckpoints();
+    const manager = pluginState.manager!;
+    const store = manager.getStore();
+    const deletions = store.deletionCount;
+    const checkpoints = await manager.listCheckpoints();
+    if (deletions !== store.deletionCount) {
+      return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
+    }
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
@@ -211,9 +242,16 @@ export async function handleListCheckpoints(): Promise<{
         ? `summary (omitted: ${(cp.omittedFields ?? []).join(", ") || "details"})`
         : "full",
     ]);
-    const widths = header.map((h, i) =>
-      Math.max(h.length, ...rows.map((r) => r[i].length)),
-    );
+    // The CLI aggregates pages. Spreading every row into Math.max can
+    // exceed the runtime's argument limit. Bound only alignment padding:
+    // padEnd preserves longer values without expanding every other row.
+    const maxAlignmentWidth = 96;
+    const widths = header.map((h) => h.length);
+    for (const row of rows) {
+      for (let i = 0; i < row.length; i++) {
+        widths[i] = Math.max(widths[i], Math.min(row[i].length, maxAlignmentWidth));
+      }
+    }
     const fmt = (cols: string[]) =>
       cols.map((c, i) => c.padEnd(widths[i])).join("  ");
     const lines: string[] = [
@@ -221,8 +259,8 @@ export async function handleListCheckpoints(): Promise<{
       "",
       fmt(header),
       widths.map((w) => "-".repeat(w)).join("  "),
-      ...rows.map(fmt),
     ];
+    for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -234,7 +272,8 @@ export async function handleDelete(
   snapshot?: string,
   workspace?: string,
 ): Promise<{ text: string; isError: boolean }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
+  const manager = pluginState.manager;
+  if (!manager || !pluginState.environmentReady) {
     return { text: UNAVAILABLE_MSG, isError: true };
   }
   if (!snapshot) {
@@ -247,18 +286,55 @@ export async function handleDelete(
   if (!ws) {
     return { text: "No workspace path available", isError: true };
   }
+  if (!workspace) {
+    const workspaceError = defaultWorkspaceError();
+    if (workspaceError) return { text: workspaceError, isError: true };
+  }
   try {
     const executor = new CommandExecutor();
+    const activeWorkspace = manager.getWorkspacePath();
     const output = await executor.delete(snapshot, { workspace: ws, force: true });
     if (output.exitCode !== 0) {
       return { text: mapErrorToLLMMessage(output.stderr, { id: snapshot }), isError: true };
     }
-    pluginState.manager.getStore().remove(snapshot);
+    if (activeWorkspace && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()) {
+      try {
+        // The daemon resolves both IDs and aliases of registered workspace paths.
+        let matches = ws === activeWorkspace;
+        if (!matches) {
+          const [deletedId, activeId] = await Promise.all([
+            getWorkspaceRegistrationId(executor, ws),
+            getWorkspaceRegistrationId(executor, activeWorkspace),
+          ]);
+          matches = deletedId === activeId;
+        }
+        if (
+          matches && manager === pluginState.manager && activeWorkspace === manager.getWorkspacePath()
+        ) {
+          manager.getStore().remove(snapshot);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        console.warn(`[ws-ckpt] Snapshot deleted but cache update failed: ${msg}`);
+      }
+    }
     return { text: `Snapshot ${snapshot} deleted${extractTiming(output.stdout)}`, isError: false };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     return { text: `Delete error: ${msg}`, isError: true };
   }
+}
+
+async function getWorkspaceRegistrationId(executor: CommandExecutor, workspace: string): Promise<string> {
+  const output = await executor.status(workspace, "json");
+  if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
+  const report = JSON.parse(output.stdout) as { workspaces?: { ws_id?: unknown }[] } | null;
+  const entries = report?.workspaces;
+  const id = Array.isArray(entries) && entries.length === 1 ? entries[0]?.ws_id : undefined;
+  if (typeof id !== "string" || !id) {
+    throw new Error(`Expected one registered workspace ID for ${JSON.stringify(workspace)}`);
+  }
+  return id;
 }
 
 export async function handleDiff(
@@ -274,15 +350,20 @@ export async function handleDiff(
       isError: true,
     };
   }
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
+  }
   const result = await pluginState.manager.execDiffRaw(fromArg, toArg);
   return { text: result.text, isError: !result.success };
 }
 
 export async function handleStatus(): Promise<{ text: string; isError: boolean }> {
-  if (!pluginState.manager || !pluginState.environmentReady) {
-    return { text: UNAVAILABLE_MSG, isError: true };
+  const workspaceError = defaultWorkspaceError();
+  if (workspaceError) {
+    return { text: workspaceError, isError: true };
   }
-  const result = await pluginState.manager.getStatus();
+  const result = await pluginState.manager!.getStatus();
   const statusText = result.success
     ? `${result.message}\n(This is the complete daemon status report.)`
     : result.message;
@@ -369,12 +450,12 @@ export async function handleConfig(
     // neither is set, and reports the chosen ws via `usedWorkspace`.
 
     if (key === "maxSnapshotsNum") {
-      if (value === undefined) {
+      if (value === undefined || value.trim() === "") {
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (value.trim() === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -400,12 +481,14 @@ export async function handleConfig(
     }
 
     if (key === "maxSnapshotsDuration") {
-      if (value === undefined) {
+      if (value === undefined || String(value).trim() === "") {
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 
+      const duration = String(value).trim();
+
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (duration === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -414,13 +497,20 @@ export async function handleConfig(
         return { text: `Cleared: maxSnapshotsDuration unset — workspace ${result.usedWorkspace} now inherits global auto-cleanup.`, isError: false };
       }
 
-      // --- set path ---
+      // The CLI interprets a unitless integer as a snapshot count.
+      if (/^\+?[0-9]+$/.test(duration)) {
+        return {
+          text: "maxSnapshotsDuration requires a duration unit (s/m/h/d/w), e.g. 7d. Use maxSnapshotsNum for a snapshot count.",
+          isError: true,
+        };
+      }
+
       const cmd = new CommandExecutor();
-      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: value });
+      const result = await cmd.config(undefined, { enableAutoCleanup: true, autoCleanupKeep: duration });
       if (result.exitCode !== 0) {
         return { text: `Failed to configure workspace: ${result.stderr}`, isError: true };
       }
-      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${value} (auto-cleanup enabled, keep ${value})`, isError: false };
+      return { text: `Updated workspace policy for ${result.usedWorkspace}: maxSnapshotsDuration = ${duration} (auto-cleanup enabled, keep ${duration})`, isError: false };
     }
 
     if (key === "autoCheckpoint") {
@@ -440,14 +530,20 @@ export async function handleConfig(
         return { text: `autoCheckpoint must be "true" or "false" (got "${value}")`, isError: true };
       }
       if (coerced) {
+        const revision = pluginState.autoCheckpointConfigRevision;
         const ws = pluginState.resolvedConfig.workspace;
         if (ws) {
-          const cwdCheck = cwdInsideWorkspace(ws);
-          if (cwdCheck.inside) {
-            return { text: cwdInsideWorkspaceReason(cwdCheck.cwd, ws), isError: true };
+          const cwdError = await workspaceCwdError(ws);
+          if (cwdError) return { text: cwdError, isError: true };
+          if (pluginState.autoCheckpointConfigRevision !== revision) {
+            return { text: "autoCheckpoint changed during validation. Retry the config update.", isError: true };
+          }
+          if (pluginState.resolvedConfig.workspace !== ws) {
+            return { text: "Workspace changed while checking the working directory. Retry the config update.", isError: true };
           }
         }
       }
+      pluginState.autoCheckpointConfigRevision++;
       pluginState.resolvedConfig.autoCheckpoint = coerced;
       const persistErr = persistConfig({ autoCheckpoint: coerced });
       const persistNote = persistErr
@@ -461,43 +557,58 @@ export async function handleConfig(
 
     if (key === "workspace") {
       if (!value) {
-        return { text: "workspace requires a path value", isError: true };
+        return { text: "workspace requires a path or registered workspace ID", isError: true };
       }
       if (/[\n\r]/.test(value)) {
         // The workspace path is interpolated into crontab lines; a line
         // break would install everything after it as an independent cron
         // entry (see cron.ts buildCronLine).
-        return { text: "workspace must be a single-line path without line breaks", isError: true };
+        return { text: "workspace must be a single-line path or registered workspace ID", isError: true };
       }
-      // The new workspace is initialized immediately below (symlink swap /
-      // inode replacement); refuse first when this session's cwd sits inside
-      // it, mirroring the autoCheckpoint branch above and every other entry
-      // point that can init or checkpoint.
-      const cwdCheckNew = cwdInsideWorkspace(value);
-      if (cwdCheckNew.inside) {
-        return { text: cwdInsideWorkspaceReason(cwdCheckNew.cwd, value), isError: true };
+      if (workspaceUpdateInProgress || pluginState.workspaceSetup) {
+        return { text: WORKSPACE_UPDATE_BUSY, isError: true };
       }
-      const oldWs = pluginState.resolvedConfig.workspace;
-      pluginState.resolvedConfig.workspace = value;
-      const schedules = pluginState.resolvedConfig.cronSchedules ?? [];
-      const warnings = await CrontabManager.migrate(oldWs, value, schedules);
-      const persistErr = persistConfig({ workspace: value });
-      // Re-initialize manager with new workspace so subsequent commands use it.
-      // A failed setup must be surfaced: reporting bare success here would
-      // leave the plugin pointed at a workspace it cannot operate on.
-      let setupFailed = false;
-      if (pluginState.manager) {
-        setupFailed = !(await pluginState.manager.ensureWorkspace(value));
+      workspaceUpdateInProgress = true;
+      let finishSetup: (() => void) | undefined;
+      try {
+        // Validate the target before taking ownership of the manager binding.
+        const cwdError = await workspaceCwdError(value);
+        if (cwdError) return { text: cwdError, isError: true };
+        if (pluginState.workspaceSetup) return { text: WORKSPACE_UPDATE_BUSY, isError: true };
+
+        finishSetup = beginWorkspaceSetup("config");
+        const oldWs = pluginState.resolvedConfig.workspace;
+        pluginState.resolvedConfig.workspace = value;
+        // Registration may still have an in-flight status or init for oldWs.
+        // Let it finish before changing the manager binding.
+        if (pluginState.registrationSetup) await pluginState.registrationSetup.done;
+        const schedules = pluginState.resolvedConfig.cronSchedules ?? [];
+        const warnings = await CrontabManager.migrate(oldWs, value, schedules);
+        const persistErr = persistConfig({ workspace: value });
+        let setupFailed = false;
+        let setupDetail = "";
+        if (pluginState.manager) {
+          try {
+            setupFailed = !(await pluginState.manager.ensureWorkspace(value));
+            if (!setupFailed) pluginState.environmentReady = true;
+          } catch (error) {
+            setupFailed = true;
+            setupDetail = `: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        }
+        let msg = `Config updated: workspace = ${value}`;
+        if (persistErr) msg += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
+        if (setupFailed) {
+          msg += `\n\nWARNING: workspace setup failed for ${value}${setupDetail}. ` +
+            "Default checkpoint and rollback (including preview) and automatic session checkpoints are paused. " +
+            "Check the daemon and workspace, then retry the same configuration from a session outside that directory.";
+        }
+        if (warnings.length > 0) msg += "\n\n" + warnings.join("\n");
+        return { text: msg, isError: false };
+      } finally {
+        finishSetup?.();
+        workspaceUpdateInProgress = false;
       }
-      let msg = `Config updated: workspace = ${value}`;
-      if (persistErr) msg += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
-      if (setupFailed) {
-        msg += `\n\nWARNING: workspace setup failed for ${value} — the config now points at it, ` +
-          `but ws-ckpt commands will fail until it initializes. Check the daemon and ` +
-          `\`ws-ckpt init --workspace ${value}\`, then retry from a session outside that directory.`;
-      }
-      if (warnings.length > 0) msg += "\n\n" + warnings.join("\n");
-      return { text: msg, isError: false };
     }
 
     if (key === "cronSchedules") {
@@ -522,9 +633,15 @@ export async function handleConfig(
       if (persistErr) {
         warnings += `\n\nWARNING: Failed to persist config: ${persistErr}. Change is in-memory only.`;
       }
-      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules))) {
-        warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
-          "Config saved but cron snapshots will not run until next session start or manual retry.";
+      const diagnostics: CronSyncDiagnostics = {};
+      if (!(await CrontabManager.syncWithRetry(ws, parsed.schedules, undefined, { diagnostics }))) {
+        if (diagnostics.lockError) {
+          warnings += `\n\nWARNING: Failed to sync crontab due to cron lock failure: ${diagnostics.lockError.message} ` +
+            "Config saved, but cron snapshots will not run until the lock issue is resolved.";
+        } else {
+          warnings += "\n\nWARNING: Failed to sync crontab after 3 attempts. " +
+            "Config saved but cron snapshots will not run until next session start or manual retry.";
+        }
       }
       return {
         text: `cronSchedules updated: ${parsed.schedules.length > 0 ? JSON.stringify(parsed.schedules) : "(disabled)"}` + warnings,

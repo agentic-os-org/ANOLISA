@@ -257,9 +257,9 @@ result = await sdk.post_tool(
         attribution=attribution,
         command=None,  # shell 工具填实际执行的命令行
         exit_code=None,  # 进程退出码；传值时对 ERROR 状态启用 Level E1/E2 错误压缩流水线
-        stderr=None,  # 宿主分离捕获的 stderr 文本（可选）
-        original_command=None,  # 宿主记录的改写前原始命令（可选）
-        cwd=None,  # 命令执行工作目录（可选）
+        stderr=None,  # Protocol v2 保留字段；当前 Core 尚未消费
+        original_command=None,  # 宿主记录的改写前原始命令；与 command 一同参与 exclude_commands 匹配
+        cwd=None,  # Protocol v2 保留字段；当前 Core 尚未消费
     )
 )
 ```
@@ -267,9 +267,9 @@ result = await sdk.post_tool(
 `content_origin` 必须来自工具注册契约，不得从结果文本推断。Shell 工具应把实际执行的命令行
 （RTK 改写时为 PreTool 返回的那条）作为 `command` 传入：Core 会把只打印本地文件的结果报告为
 `file_read`，打印出的 HTML 页面以及打印出的 JSON 值中的 HTML 保持原样，输出中的数据仍照常
-压缩；其他工具不要设置 `command`。`exit_code`、`stderr`、`original_command`、`cwd` 在为 `None` 时不会写入 Wire 载荷；在 `ToolResultStatus.ERROR` 时显式传入 `exit_code` 即启用 Level E1/E2 错误分级压缩（含事实现象守卫校验），否则保持原有 `tool_error` 直通。由于 Protocol v2 拒绝未知字段，请确保 Core 已先行或同步升级至支持这些字段的版本。Core 统一路由 Retrieve 输出、
+压缩；其他工具不要设置 `command`。`exit_code`、`stderr`、`original_command`、`cwd` 在为 `None` 时不会写入 Wire 载荷；在 `ToolResultStatus.ERROR` 时显式传入 `exit_code` 即启用 Level E1/E2 错误分级压缩（含事实现象守卫校验），否则保持原有 `tool_error` 直通；`original_command` 会与 `command` 一同参与 `exclude_commands` 匹配，确保改写后的命令仍遵循免压规则。`stderr` 和 `cwd` 为 Protocol v2 保留字段，当前仅由 Core 接收以保持前向 Wire 兼容，尚未参与压缩或路由，调用方保持为 `None` 即可避免序列化无效字段。由于 Protocol v2 拒绝未知字段，请确保 Core 已先行或同步升级至支持这些字段的版本。Core 统一路由 Retrieve 输出、
 错误、中断或拒绝、RTK 已优化输出和普通成功输出，并返回最终内容、Disposition、操作轨迹、
-可恢复性、Token 数量、Stash Key 与可选诊断上下文。Adapter 应透传中间 Streaming Chunk，
+可恢复性、Token 数量、Stash Key 与保留的 `additional_context` 字段（当前恒为 `None`）。Adapter 应透传中间 Streaming Chunk，
 只对最终模型可见文本调用 PostTool。
 
 #### 受 marker 约束的恢复
@@ -312,14 +312,23 @@ config = TokenlessConfig(
 | `search_path_sharing_enabled` | `TOKENLESS_SEARCH_PATH_SHARING_ENABLED` | `True` |
 | `html_extraction_enabled` | `TOKENLESS_HTML_EXTRACTION_ENABLED` | `True` |
 | `diff_compression_enabled` | `TOKENLESS_DIFF_COMPRESSION_ENABLED` | `True` |
+| `vcs_status_enabled` | `TOKENLESS_VCS_STATUS_ENABLED` | `True` |
+| `vcs_log_enabled` | `TOKENLESS_VCS_LOG_ENABLED` | `True` |
 | `mixed_content_enabled` | `TOKENLESS_MIXED_CONTENT_ENABLED` | `False` |
 | `browser_snapshot_enabled` | `TOKENLESS_BROWSER_SNAPSHOT_ENABLED` | `True` |
+| `rtk_rollout` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_RTK_ROLLOUT` | `RtkRolloutConfig()`（`search`/`build_test`：`posttool_native`；`vcs`/`lint`/`cloud_net`：`pretool_rtk`） |
+| `exclude_commands` *（自 `0.9.8` 起）* | `~/.tokenless/config.json` / `TOKENLESS_EXCLUDE_COMMANDS` | `()` |
 
-显式构造参数优先于环境变量。未设置或空值采用默认值；`1`、`true`、`yes` 忽略大小写后
-启用，其他值关闭。`compression_enabled=False` 保留原始输出并记录符合条件的压缩候选
-（dry-run），不会关闭 RTK。`mixed_content_enabled` 启用可选的混合区域路由；设为 false
-时，该路由不生成候选，dry-run 模式下也一样。AgentScope 和 QwenPaw 继承相同默认值。
-直接调用 `TokenlessRuntime` 时仍使用其显式构造配置。
+显式构造参数优先于文件与环境变量默认值。SDK 会去掉布尔环境变量两端的空白。变量未设置或去除空白后为空时，采用默认值。
+`1`、`true` 和 `yes` 忽略大小写后启用，其他非空值关闭。`rtk_rollout`（`RtkRolloutConfig` / `DomainRolloutMode`）
+与 `exclude_commands`（同时跳过 `pre_tool` RTK 改写与 `post_tool` 命令输出压缩的命令名或词前缀）
+需要 Tokenless `0.9.8` 或更高版本。
+`TokenlessSdk` 将两者透传至 `pre_tool` 子进程，并将 `exclude_commands` 传入进程内 `TokenlessRuntime`。
+`compression_enabled=False` 保留原始输出并记录符合条件的压缩候选（dry-run），不会关闭 RTK。
+`mixed_content_enabled` 启用可选的混合区域路由；设为 false 时，该路由不生成候选，dry-run 模式下也一样。
+AgentScope 和 QwenPaw 继承相同默认值。直接调用 `TokenlessRuntime` 时仍使用其显式构造配置
+（接受用于 `post_tool` 的 `exclude_commands` 关键字参数；`rtk_rollout` 仅作用于 `TokenlessSdk` 与
+CLI `PreTool` 路径）。
 
 ### Runtime 直接调用示例
 
@@ -420,10 +429,27 @@ summary = stats.summary()
 recent = stats.list(limit=20)
 
 print(status.database_path, summary.total.tokens_saved)
+scope = summary.summary_scope
+if scope is not None:
+    print(scope.records_selected, scope.records_total, scope.complete)
 if recent:
     record = stats.show(recent[0].id)
     change = stats.diff(record_id=record.id)
 ```
+
+`stats.summary()` 默认最多读取最新的 10,000 条记录。传入 `limit` 可调整统计窗口。
+`summary_scope` 报告扣除 dry-run 行之前的覆盖范围。
+
+- `records_selected` 是窗口内成功解码的记录数。
+- `records_total` 是同一快照中保存的全部压缩记录数。
+- 窗口覆盖全部保留的压缩记录时，`complete` 为真。
+
+覆盖字段描述数据库仍保留的压缩记录。自动清理积压时，压缩记录与取回事件的删除进度可能不同。
+
+覆盖不完整时，`summary.attribution.retrieved_tokens` 和
+`summary.attribution.net_savings_tokens` 返回 `None`。毛节省量仍按窗口内选中的
+active 记录统计。检索查询失败时也可能没有检索计数。旧版原生后端可能返回
+`summary_scope=None`。
 
 Session 总览使用 `stats.diff(session_id="...")`；单次工具生命周期使用
 `stats.diff(session_id="...", tool_use_id="...")`；dry-run 与 active Session 对比使用

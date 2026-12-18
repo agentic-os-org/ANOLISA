@@ -11,6 +11,7 @@ mod pnpm;
 mod scope;
 mod template;
 mod trace;
+mod vitest;
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -180,7 +181,7 @@ impl BuildLogCompressor {
         }
 
         // Stage 1: lossless structural layout planning (independent of Stash availability).
-        let stage1 = plan_stage1(route, &lines, &diagnostic_mask);
+        let stage1 = plan_stage1(route, &lines, &diagnostic_mask, mode);
         let mut layouts = stage1.layouts;
 
         // Stage 2: residual line-role classification for optional Stash omission.
@@ -418,6 +419,7 @@ enum Stage1Selection {
     Gradle,
     Ctest,
     BuildSteps,
+    Vitest,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -467,7 +469,12 @@ fn overlaps_diagnostic(diagnostic_mask: &[bool], range: Range<usize>) -> bool {
     diagnostic_mask[range].iter().any(|&is_diag| is_diag)
 }
 
-fn plan_stage1(route: DetectedRoute, lines: &[&str], diagnostic_mask: &[bool]) -> Stage1Plan {
+fn plan_stage1(
+    route: DetectedRoute,
+    lines: &[&str],
+    diagnostic_mask: &[bool],
+    mode: BuildLogMode,
+) -> Stage1Plan {
     match route {
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
@@ -535,6 +542,16 @@ fn plan_stage1(route: DetectedRoute, lines: &[&str], diagnostic_mask: &[bool]) -
             };
             Stage1Plan { layouts, residual }
         }
+        DetectedRoute::Stage1(Stage1Selection::Vitest) => {
+            let plan = vitest::plan(lines, mode);
+            Stage1Plan {
+                layouts: Vec::new(),
+                residual: ResidualPolicy::Provided {
+                    roles: plan.roles,
+                    run_starts: plan.run_starts,
+                },
+            }
+        }
         DetectedRoute::Scored(format) => Stage1Plan {
             layouts: Vec::new(),
             residual: ResidualPolicy::Scored(format),
@@ -549,10 +566,14 @@ fn classify_scored_lines(
     mode: BuildLogMode,
 ) -> Vec<LineRole> {
     let templates = dominant_generic_templates(format, stripped);
+    let mut open_fence = None;
     stripped
         .iter()
         .enumerate()
         .map(|(index, line)| {
+            if scope::step_fence(&mut open_fence, line) {
+                return LineRole::Summary;
+            }
             let role = classify(line, format, &templates, mode);
             if role == LineRole::Unknown && maven_transfers.get(index).copied().unwrap_or(false) {
                 LineRole::Routine(RoutineFamily::Generic)
@@ -684,7 +705,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let gradle = gradle::detect(&sample);
     let ctest = ctest::detect(&sample);
     let build_steps = build_steps::detect(&sample);
-    // Keep CR visible to Maven, Gradle, CTest, and BuildSteps, whose layout grammars only handle LF records.
+    let vitest = vitest::detect(&sample);
+    // Keep CR visible to Maven, Gradle, CTest, BuildSteps, and Vitest, whose grammars only handle LF records.
     // Existing detectors retain the CRLF normalization previously done by lines().
     for line in &mut sample {
         if line.ends_with('\r') {
@@ -701,6 +723,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
         Some(DetectedRoute::Stage1(Stage1Selection::Ctest))
     } else if build_steps {
         Some(DetectedRoute::Stage1(Stage1Selection::BuildSteps))
+    } else if vitest {
+        Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
     } else {
         detect_scored_format(&sample)
             .or_else(|| {
@@ -723,15 +747,17 @@ fn detect_scored_format(sample: &[String]) -> Option<BuildLogFormat> {
         BuildLogFormat::Go,
         BuildLogFormat::Make,
     ];
+    let unfenced = scope::unfenced_sample_lines(sample);
     let mut winner = None;
     let mut winner_score = 0;
     for format in formats {
-        let Evidence { strong, weak } = sample.iter().fold(Evidence::default(), |mut sum, line| {
-            let evidence = format_evidence(format, line);
-            sum.strong += evidence.strong;
-            sum.weak += evidence.weak;
-            sum
-        });
+        let Evidence { strong, weak } =
+            unfenced.iter().fold(Evidence::default(), |mut sum, line| {
+                let evidence = format_evidence(format, line);
+                sum.strong += evidence.strong;
+                sum.weak += evidence.weak;
+                sum
+            });
         if strong == 0 && weak < 3 {
             continue;
         }
@@ -745,12 +771,14 @@ fn detect_scored_format(sample: &[String]) -> Option<BuildLogFormat> {
 }
 
 fn is_anchored(sample: &[String]) -> bool {
-    sample.iter().any(|line| {
-        let trimmed = line.trim();
-        trimmed.starts_with("$ ")
-            || trimmed.to_ascii_lowercase().starts_with("exit code:")
-            || trimmed.to_ascii_lowercase().starts_with("exit status:")
-    })
+    scope::unfenced_sample_lines(sample)
+        .into_iter()
+        .any(|line| {
+            let trimmed = line.trim();
+            trimmed.starts_with("$ ")
+                || trimmed.to_ascii_lowercase().starts_with("exit code:")
+                || trimmed.to_ascii_lowercase().starts_with("exit status:")
+        })
 }
 
 fn detect_generic(sample: &[String]) -> Option<BuildLogFormat> {
@@ -758,7 +786,7 @@ fn detect_generic(sample: &[String]) -> Option<BuildLogFormat> {
         return None;
     }
     let mut counts = HashMap::new();
-    for line in sample {
+    for line in scope::unfenced_sample_lines(sample) {
         if let Some(template) = generic_progress_template(line) {
             *counts.entry(template).or_insert(0usize) += 1;
         }
@@ -774,7 +802,11 @@ fn dominant_generic_templates(format: BuildLogFormat, lines: &[String]) -> HashS
         return HashSet::new();
     }
     let mut counts = HashMap::new();
+    let mut open_fence = None;
     for line in lines {
+        if scope::step_fence(&mut open_fence, line) {
+            continue;
+        }
         if let Some(template) = generic_progress_template(line) {
             *counts.entry(template).or_insert(0usize) += 1;
         }

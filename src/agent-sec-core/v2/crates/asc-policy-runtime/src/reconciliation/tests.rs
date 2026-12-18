@@ -357,6 +357,79 @@ fn status(repo: &SqlitePolicyRepository, n: u32) -> Option<BindingStatus> {
 }
 
 #[test]
+fn restart_retries_automatic_cleanup_after_the_source_is_gone() {
+    for error in [
+        Failure::new(FailureKind::Retryable, "TARGET_UNAVAILABLE"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_AUTHENTICATION_FAILED"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_ENDPOINT_MISMATCH"),
+        Failure::new(FailureKind::Rejected, "AGENTSIGHT_INVALID_BASE_URL"),
+        Failure::new(
+            FailureKind::Rejected,
+            "LUA_LSM_UNREGISTER_PERMISSION_DENIED",
+        ),
+    ] {
+        assert_automatic_cleanup_retries(error);
+    }
+}
+
+fn assert_automatic_cleanup_retries(error: Failure) {
+    let failed = |n, error| {
+        let mut row = record(n);
+        row.binding.spec.policy.template = serde_json::from_value(serde_json::json!({
+            "language": "cedar",
+            "content": {
+                "schema": {"schemaId": "seccore.system", "revision": 3},
+                "text": r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File)
+                    when {principal has agentType && principal.agentType == "cosh" && resource.path == "/work/data"};"#
+            }
+        })).unwrap();
+        row.binding.spec.policy.deployment = Some(
+            serde_json::from_value(serde_json::json!({
+                "backend": "actPlane", "statementIds": ["policy0"]
+            }))
+            .unwrap(),
+        );
+        row.binding.status.phase = BindingStatus::DeleteFailed;
+        row.binding.status.error = Some(error);
+        row.deployments.push(asc_policy_repository::Deployment {
+            target: TargetRef {
+                route: "test".into(),
+                id: format!("target-{n}"),
+                cleanup: vec![1],
+            },
+            revision: row.binding.spec.binding_revision,
+            presence: Presence::Unknown,
+            last_confirmed: Some(Presence::Present),
+        });
+        row
+    };
+    let transient = failed(1, error);
+    let permanent = failed(2, Failure::new(FailureKind::Rejected, "INVALID_TARGET"));
+    let scope = transient.binding.spec.scope.scope_id.clone();
+    let repo = Arc::new(
+        SqlitePolicyRepository::with_binding_states(vec![transient, permanent, record(3)]).unwrap(),
+    );
+    assert_eq!(repo.list_policies(10, 0).unwrap().total, 0);
+    repo.begin_scope_delete(&scope).unwrap();
+    repo.finish_scope_discovery(&scope).unwrap();
+
+    let clock = Arc::new(TestClock::default());
+    let client = Arc::new(Client::default());
+    let runtime = start(repo.clone(), client.clone(), clock.clone(), 4);
+    wait_until(|| status(&repo, 3) == Some(BindingStatus::Ready));
+    assert_eq!(status(&repo, 1), Some(BindingStatus::DeleteFailed));
+    clock.0.store(30_000, Ordering::SeqCst);
+    wait_until(|| status(&repo, 1).is_none());
+    assert!(repo.get_scope(&scope).is_err());
+    assert_eq!(status(&repo, 2), Some(BindingStatus::DeleteFailed));
+    assert_eq!(
+        *client.calls.lock().unwrap(),
+        [format!("apply:{}", id(3)), "delete:target-1".into()]
+    );
+    runtime.shutdown().unwrap();
+}
+
+#[test]
 fn one_worker_serves_other_bindings_during_retry_and_reprepares_on_deadline() {
     let repo =
         Arc::new(SqlitePolicyRepository::with_binding_states(vec![record(1), record(2)]).unwrap());

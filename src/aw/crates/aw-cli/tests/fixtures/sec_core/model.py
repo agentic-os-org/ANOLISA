@@ -23,6 +23,12 @@ def model_server(case):
             call_id = identity.read_text() if identity.exists() else "call_aw_acceptance"
             seen = any(item["role"] == "tool" and item.get("tool_call_id") == call_id
                        for item in body["messages"])
+            request_path = case / "tool-call.json"
+            if seen and (case / "followup-tool.json").exists():
+                request_path = case / "followup-tool.json"
+                call_id += "-next"
+                seen = any(item["role"] == "tool" and item.get("tool_call_id") == call_id
+                           for item in body["messages"])
             with (case / "model-requests.jsonl").open("a") as output:
                 output.write(
                     json.dumps(
@@ -42,7 +48,6 @@ def model_server(case):
                 delta = {"role": "assistant", "content": (case / "plain-reply.txt").read_text()}
                 finish = "stop"
             elif not seen:
-                request_path = case / "tool-call.json"
                 tool = json.loads(request_path.read_text()) if request_path.exists() else {
                     "name": "execute_shell_command",
                     "arguments": {"command": (case / "tool-command.txt").read_text(), "timeout": 5},

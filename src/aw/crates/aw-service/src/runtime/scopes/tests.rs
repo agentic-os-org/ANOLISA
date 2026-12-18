@@ -71,6 +71,7 @@ impl Fixture {
             .call(Operation::Bind {
                 target: "qoder".into(),
                 capabilities: Capabilities {
+                    post_permission: false,
                     failure_actions: Default::default(),
                     adapter: "qoder".into(),
                     version: "fixture".into(),
@@ -278,9 +279,11 @@ fn owner_death_before_dispatch(during_audit: bool) {
                     (&key, instance, &json!({"name":"tool.after"})),
                     &event,
                     (&cancelled, &context, None),
-                    receiver,
+                    (sender.clone(), receiver),
                     false,
                     true,
+                    None,
+                    false,
                 )
             });
             let result = if during_audit {
@@ -326,11 +329,14 @@ fn owner_death_before_dispatch(during_audit: bool) {
         assert!(records["records"].as_array().unwrap().iter().any(|record| {
             record["record"]["phase"] == "started" && record["record"]["step_id"] == "first"
         }));
-        runtime.maintain(false).unwrap();
-        assert_eq!(
-            fixture.call(Operation::Status).unwrap()["bindings"],
-            if root_dies { 0 } else { 1 }
-        );
+        // One maintenance pass can exhaust its budget after releasing the child.
+        // Drive the same bounded passes as the server until the expected owners remain.
+        let expected = if root_dies { 0 } else { 1 };
+        wait_for(|| {
+            runtime.maintain(false).unwrap();
+            fixture.call(Operation::Status).unwrap()["bindings"] == expected
+        });
+        assert!(!runtime.instances.lock().unwrap().contains_key(instance));
     }
 }
 

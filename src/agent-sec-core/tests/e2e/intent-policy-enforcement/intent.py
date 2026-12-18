@@ -166,6 +166,8 @@ def generate_policy(row: Path, report: Path) -> Path:
                     "propose",
                     "--task",
                     task,
+                    "--agent-type",
+                    "cosh",
                     "--format",
                     "cedar",
                 ],

@@ -198,6 +198,7 @@ impl TrajectoryRecorder {
                         extra: None,
                         llm_call_count: None,
                         is_copied_context: None,
+                        message_is_content_parts: false,
                     });
                 }
             }
@@ -360,6 +361,7 @@ impl TrajectoryRecorder {
                 }),
                 llm_call_count: None,
                 is_copied_context: None,
+                message_is_content_parts: false,
             });
         }
 
@@ -408,6 +410,7 @@ impl TrajectoryRecorder {
                 llm_call_count: None,
                 is_copied_context: (msg.role == "assistant" || Some(index) != input_end)
                     .then_some(true),
+                message_is_content_parts: false,
             });
         }
 
@@ -457,6 +460,7 @@ impl TrajectoryRecorder {
             extra: Some(extra),
             llm_call_count: None,
             is_copied_context: None,
+            message_is_content_parts: false,
         });
     }
 

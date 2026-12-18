@@ -15,6 +15,29 @@ pub(crate) struct Word {
     redirect: bool,
 }
 
+/// Required literal output paths in a simple shell invocation. This is only
+/// a preflight diagnostic, never a reason to grant additional permissions.
+pub fn required_outputs(command: &str, cwd: &str) -> Vec<String> {
+    let Some(words) = words(command) else {
+        return Vec::new();
+    };
+    words
+        .windows(2)
+        .filter_map(|pair| {
+            let (operator, value) = (&pair[0], &pair[1]);
+            if !operator.redirect
+                || !operator.text.ends_with('>')
+                || value.redirect
+                || value.glob
+                || value.parameter
+            {
+                return None;
+            }
+            path(cwd, &value.text, true)
+        })
+        .collect()
+}
+
 /// Names common external utilities without consulting the daemon's PATH or shell environment.
 /// Other programs and shell constructs stay on the model path.
 pub(crate) fn path_program(words: &[Word]) -> Option<&'static str> {
@@ -41,7 +64,18 @@ pub(crate) fn has_parameter_file_target(words: &[Word]) -> bool {
     }
     if !matches!(
         program.text.as_str(),
-        "cat" | "/bin/cat" | "/usr/bin/cat" | "rm" | "/bin/rm" | "/usr/bin/rm"
+        "cat"
+            | "/bin/cat"
+            | "/usr/bin/cat"
+            | "rm"
+            | "/bin/rm"
+            | "/usr/bin/rm"
+            | "rmdir"
+            | "/bin/rmdir"
+            | "/usr/bin/rmdir"
+            | "unlink"
+            | "/bin/unlink"
+            | "/usr/bin/unlink"
     ) {
         return false;
     }
@@ -74,7 +108,7 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
                 return None;
             }
             for input_word in inputs {
-                let source = path(cwd, &input_word.text)?;
+                let source = path(cwd, &input_word.text, false)?;
                 if input_word.glob {
                     let (dir, name) = source.rsplit_once('/')?;
                     if dir.is_empty() || dir.contains(['*', '?']) || !name.contains(['*', '?']) {
@@ -89,13 +123,18 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
                 if output.glob {
                     return None;
                 }
-                spec.allow_write.push(path(cwd, &output.text)?);
+                spec.allow_write.push(path(cwd, &output.text, false)?);
             }
             "Bash expands the pattern at execution. The requested read scope covers its containing directory."
         }
         "tar" | "/bin/tar" | "/usr/bin/tar" => {
             archive(args, cwd, &mut spec)?;
             "Archive input trees are read-only. Creation requests the output directory where specified; PDP must authorize the requested scope."
+        }
+        "rm" | "/bin/rm" | "/usr/bin/rm" | "rmdir" | "/bin/rmdir" | "/usr/bin/rmdir" | "unlink"
+        | "/bin/unlink" | "/usr/bin/unlink" => {
+            deletion(&program.text, args, cwd, &mut spec)?;
+            "Removing a literal entry requests write access to its parent directory. PDP authorizes that scope and deployed file guards can restrict deletion."
         }
         _ => return None,
     };
@@ -115,6 +154,35 @@ pub(crate) fn file_request(words: &[Word], cwd: &str) -> Option<(String, Vec<Str
         )
     };
     Some((policy, caveats))
+}
+
+/// Handles literal entry removal. Options that change which entries are affected
+/// and shell expansions stay on the model path.
+fn deletion(program: &str, args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
+    let (args, options_terminated) = match args {
+        [first, rest @ ..] if first.text == "--" => (rest, true),
+        _ => (args, false),
+    };
+    let unlink = program.rsplit('/').next()? == "unlink";
+    if args.is_empty() || (unlink && args.len() != 1) {
+        return None;
+    }
+    for arg in args {
+        if arg.glob
+            || arg.redirect
+            || arg.text.ends_with('/')
+            || matches!(arg.text.rsplit('/').next(), Some("." | ".."))
+        {
+            return None;
+        }
+        let target = path(cwd, &arg.text, options_terminated)?;
+        let parent = Path::new(&target).parent()?.to_str()?;
+        if parent == "/" {
+            return None;
+        }
+        spec.allow_write.push(format!("{parent}/*"));
+    }
+    Some(())
 }
 
 /// GNU tar resolves the archive path against the invocation cwd. Positional -C applies only to
@@ -141,7 +209,7 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
                 }
                 "--gzip" | "-z" => continue,
                 "-C" | "--directory" => {
-                    base = Some(path(base.as_deref().unwrap_or(cwd), args.next()?)?);
+                    base = Some(path(base.as_deref().unwrap_or(cwd), args.next()?, false)?);
                     continue;
                 }
                 "-cf" | "-czf" | "-zcf" => {
@@ -158,7 +226,7 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
             {
                 return None;
             }
-            output = Some(path(cwd, file)?);
+            output = Some(path(cwd, file, false)?);
         } else if arg == "." {
             let directory = base.as_deref()?;
             spec.allow_read
@@ -186,8 +254,8 @@ fn archive(args: &[Word], cwd: &str, spec: &mut IntentSpec) -> Option<()> {
     Some(())
 }
 
-fn path(cwd: &str, value: &str) -> Option<String> {
-    if value.is_empty() || value.starts_with('-') || value == ">" {
+fn path(cwd: &str, value: &str, options_terminated: bool) -> Option<String> {
+    if value.is_empty() || (!options_terminated && value.starts_with('-')) || value == ">" {
         return None;
     }
     let full = Path::new(cwd).join(value);
@@ -320,4 +388,20 @@ fn parameter(chars: &mut Peekable<Chars<'_>>, text: &mut String) -> Option<bool>
         return None;
     }
     Some(false)
+}
+
+#[test]
+fn required_redirects_exclude_ambiguous_shell_expressions() {
+    assert_eq!(
+        required_outputs("echo ok >> 'report log'", "/repo"),
+        ["/repo/report log"]
+    );
+    for command in [
+        "cat src",
+        "echo ok > $OUT",
+        "pwd && echo ok > result",
+        "echo '>' out",
+    ] {
+        assert!(required_outputs(command, "/repo").is_empty());
+    }
 }

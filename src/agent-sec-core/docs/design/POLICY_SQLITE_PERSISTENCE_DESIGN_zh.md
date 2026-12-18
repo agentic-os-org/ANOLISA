@@ -84,7 +84,7 @@ Policy 数据库候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
 先只读检查 A/B 是否已有数据库，再逐级验证祖先，将 daemon 自己拥有的已有叶目录修复为 `0700`。
 优先选择 A；仅 A 的祖先不安全时检查 B，叶目录属主错误或权限修复失败均直接报错。
 两处都有数据库，或选址会绕过另一处已有数据库时拒绝启动，不静默换库；A 权限恢复后也不绕过 B。
-仅在没有冲突时打开所选库或初始化新库。检查不可读取不能当成不存在，仅有 WAL/SHM 残留也报错。
+仅在没有冲突时打开所选库或初始化新库。检查不可读取不能当成不存在，仅有 WAL/SHM/journal 残留也报错，主库存在时的 journal 由 SQLite 回滚恢复。
 目录检查与最终打开复用同一套逐级验证，预检查不创建文件、不修改祖先权限；数据库损坏、锁占用、
 schema 或 I/O 失败不会回退。不引入 HOME 或临时目录 fallback。沿用 system daemon 身份和授权，
 CLI 通过 PAP 访问，不能直接打开数据库。数据库及其辅助文件包含完整策略和 cleanup 数据，
@@ -131,12 +131,14 @@ checkpoint 负责回收 WAL，成功 checkpoint 不是每次业务提交的额�
 
 ### 3.3 schema 版本与错误
 
-当前 `PRAGMA user_version=2`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
+当前 `PRAGMA user_version=3`。仅全新、空且无业务 schema 的 version 0 数据库可以初始化。
 表定义位于 [table.rs](../../v2/crates/asc-policy-repository-sqlite/src/table.rs)，
 使用与事件存储一致的声明方式，由共享生成器生成建表和索引 SQL。
 迁移入口为 [migration.rs](../../v2/crates/asc-policy-repository-sqlite/src/migration.rs)，
 `Migration` 函数接收当前事务，有序 `MIGRATIONS` 列表中的第 N 项负责 N→N+1。
 0→1 初始化三个业务表。1→2 创建单行 `policy_generation` 表并从 0 开始计数，保留已有策略、Scope 和 Binding。每次提交策略新增、变更或删除都在同一事务递增计数。PEP 可以单独读取此值检查缓存，重建时在一个读事务中取得计数和源策略。
+
+2→3 迁移旧 Cedar 策略及固定的策略快照，并建立 Cedar 源码历史表。v3 在 `deployments_json` 的 `results` 和 `targets` 中保存路由 Apply 结果和远端清理记录。已有的目标数组可直接读取，其历史路由结果为空。
 
 runner 在同一个 `BEGIN IMMEDIATE` 事务中读取版本、顺序执行缺失步骤并更新 `user_version`；
 DDL、数据转换及版本号一并提交，失败回滚。步骤可以执行 SQL 或转换持久 JSON，但不得自行

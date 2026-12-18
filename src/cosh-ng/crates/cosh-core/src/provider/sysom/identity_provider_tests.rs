@@ -203,10 +203,10 @@ async fn expired_ticket_stops_current_http_or_sse_attempt_and_refreshes_only_nex
             matches!(events.as_slice(),[GenerateEvent::ProviderFailure(failure)] if failure.kind==ProviderFailureKind::CredentialsExpired && failure.dispatch==DispatchState::Unknown)
         );
         assert_eq!(fixture.requests.lock().await.len(), 6);
-        fixture.model(200, "text/event-stream", "").await;
+        fixture.model(200, "text/event-stream", "event: OK\ndata: {\"choices\":[{\"message\":{\"content\":\"answer\"}}]}\n\n").await;
         assert!(matches!(
             generate(&provider).await.as_slice(),
-            [GenerateEvent::MessageEnd]
+            [GenerateEvent::TextDelta(text), GenerateEvent::MessageEnd] if text == "answer"
         ));
         assert_eq!(fixture.requests.lock().await.len(), 12);
     }
@@ -315,7 +315,7 @@ async fn admission_closed_before_initial_or_cached_request_submits_nothing_new()
     allowed.store(true, Ordering::SeqCst);
     assert!(matches!(
         generate(&provider).await.as_slice(),
-        [GenerateEvent::MessageEnd]
+        [GenerateEvent::TextDelta(text), GenerateEvent::MessageEnd] if text == "answer"
     ));
     assert_eq!(fixture.requests.lock().await.len(), 6);
     allowed.store(false, Ordering::SeqCst);
@@ -407,7 +407,7 @@ async fn admission_check_runs_off_the_async_runtime_thread() {
     let provider = fixture.provider_with_admission(check).await;
     assert!(matches!(
         generate(&provider).await.as_slice(),
-        [GenerateEvent::MessageEnd]
+        [GenerateEvent::TextDelta(text), GenerateEvent::MessageEnd] if text == "answer"
     ));
     assert!(observed.load(Ordering::SeqCst));
 }
@@ -489,6 +489,7 @@ async fn legacy_streaming_client_keeps_its_default_redirect_behavior() {
 async fn old_sources_do_not_emit_the_new_admission_marker() {
     for role in [false, true] {
         let fixture = Fixture::start("Success", false).await;
+        fixture.model(200, "text/event-stream", "").await;
         let mut provider = SysomProvider::new(
             "legacy-ak",
             "legacy-secret",
@@ -666,7 +667,7 @@ async fn lease_expiring_during_final_manager_guard_refreshes_before_one_model_su
     }
     assert!(matches!(
         pending.await.unwrap().as_slice(),
-        [GenerateEvent::MessageEnd]
+        [GenerateEvent::TextDelta(text), GenerateEvent::MessageEnd] if text == "answer"
     ));
     let requests = fixture.requests.lock().await;
     assert_eq!(requests.len(), 11);

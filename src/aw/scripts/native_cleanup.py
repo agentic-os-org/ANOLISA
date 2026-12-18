@@ -54,14 +54,19 @@ def reap_children() -> list[int]:
     raise TimeoutError("native descendants did not exit within cleanup deadline")
 
 
-def wait_child(child: subprocess.Popen, seconds: float) -> int:
-    """Observe exit without reaping the leader before its final group signal."""
+def wait_child(child: subprocess.Popen, seconds: float, descendants: list[int]) -> int:
+    """Reap adopted zombies while reserving the leader for its final group signal."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        result = os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-        if result is not None:
+        result = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if result is None:
+            time.sleep(0.01)
+        elif result.si_pid == child.pid:
             return result.si_status if result.si_code == os.CLD_EXITED else -result.si_status
-        time.sleep(0.01)
+        else:
+            # An adopted zombie keeps its process group visible to the running suite.
+            os.waitpid(result.si_pid, 0)
+            descendants.append(result.si_pid)
     raise subprocess.TimeoutExpired(child.args, seconds)
 
 

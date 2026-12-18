@@ -77,6 +77,13 @@ class ManagedTransport(Transport):
         # Let the CLI resolve inline/file, filesystem and managed source precedence.
         response = await query._send_control_request({"subtype": "get_settings"})
         settings = response.get("effective") if isinstance(response, dict) else None
+        if getattr(self.bridge, "approvals", None) and (
+            not isinstance(settings, dict) or settings.get("disableAllHooks") or settings.get("hooks")
+            or settings.get("allowManagedHooksOnly")
+        ):
+            raise CallbackFailure("Claude approvals require the installed SDK hooks")
+        if isinstance(settings, dict) and hasattr(self.bridge, "bind_settings"):
+            self.bridge.bind_settings(response, query)
         environment = settings.get("env", {}) if isinstance(settings, dict) else None
         if not isinstance(environment, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)
@@ -125,6 +132,7 @@ class ManagedTransport(Transport):
         await self.delegate.connect()
 
     async def write(self, data: str) -> None:
+        self.bridge.invocations.settle_mcp_validation_error(dispatch.get(), data)
         await self.delegate.write(data)
 
     async def close(self) -> None:
@@ -198,6 +206,9 @@ class ManagedTransport(Transport):
                                     raise CallbackFailure(
                                         "AW managed MCP requires native tool-use identity"
                                     )
+                        ledger = self.bridge.invocations
+                        if tracked and call_id is not None and ledger.direct:
+                            call_id = await ledger.native_dispatch_id(call_id, request)
                         if tracked and stop_fingerprint is not None:
                             ticket = self.bridge.invocations.reserve(
                                 message["request_id"], call_id, callback,
@@ -207,6 +218,8 @@ class ManagedTransport(Transport):
                                 continue
                         elif tracked:
                             ticket = self.bridge.invocations.reserve(message["request_id"], call_id, callback)
+                    elif message.get("type") == "user" and self.bridge.invocations.direct:
+                        await self.bridge.invocations.native_results(message.get("message", {}).get("content"))
                     elif message.get("type") == "control_cancel_request":
                         self.bridge.invocations.cancel(message.get("request_id"))
                 except Exception:

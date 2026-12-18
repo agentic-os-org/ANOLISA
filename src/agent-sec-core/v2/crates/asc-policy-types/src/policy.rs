@@ -74,6 +74,9 @@ pub struct DeploymentSelection {
     /// An absent entry consumes the whole statement from this pinned revision.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fragments: BTreeMap<String, String>,
+    /// Non-executable source statements reported by the selector for this process assignment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<crate::binding::SkippedStatement>,
 }
 
 /// Backends that install rules on discovered processes.

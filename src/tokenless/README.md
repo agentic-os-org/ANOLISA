@@ -74,9 +74,9 @@ for scope boundaries, output reconstruction, and validation limits.
 |---|---|---|
 | Schema compression | 47.3% on reference fixture | Compresses OpenAI Function Calling tool schemas |
 | Content-aware response compression | workload-dependent | Routes successful JSON through `JsonCompressor`; complete candidates retain all fields and empty values; those saving at least 15% take priority, while recoverable record arrays can be reduced to a 32-record base budget |
-| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
+| Build-log compression | workload-dependent | Cleans SGR colors and reduces retrievable routine progress in recognized Cargo, pytest, unittest/Django, npm/Jest, Vitest, pnpm, Go, Make/C, and generic command logs; pnpm also compacts recognized notification, dependency-list and decorative-bar layouts without recovery, retaining all task-relevant facts |
 | Search path sharing | workload-dependent | Enabled by default: API search records and recognized native shell searches share consecutive paths; pure path lists from commands or APIs share a directory prefix, retaining every received path and byte. File reads skip the path-list strategy. Disable with `TOKENLESS_SEARCH_PATH_SHARING_ENABLED=0` or SDK `search_path_sharing_enabled=False` |
-| Git Diff context cropping | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; preserves all changed lines, reduces context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
+| Git Diff compression | workload-dependent | Enabled by default; disable with `TOKENLESS_DIFF_COMPRESSION_ENABLED=0` or SDK `diff_compression_enabled=False`; handles Git diffs (`git diff`, `git show`, `git log -p`, inline `git format-patch`) and bare unified `diff -u` / `diff -ru`. Stage 1 losslessly strips unambiguous outer framing ANSI without Stash (colored Git diffs with residual SGR after outer framing cleanup pass through intact); Stage 2 preserves all changed lines, reduces distant context per hunk, and provides original recovery. Stable whole-Agent token savings have not been established |
 | Mixed-content region compression | workload-dependent | Opt in with `TOKENLESS_MIXED_CONTENT_ENABLED=1`; recognizes explicitly bounded typed regions — fenced `json`/`csv`/`tsv` code blocks and bracket-balanced bare JSON documents — in tool outputs that are neither a whole structured document nor handled by another domain, and compresses each region with the same compressor and policy as the standalone route. Surrounding text stays byte-for-byte, a region the compressor rejects stays verbatim, and a JSON region that selects TOON has its fence label updated. Disabled by default |
 | HTML page rendering | workload-dependent | Enabled by default: renders complete HTML documents from commands or APIs as Markdown, removes only enumerated non-content elements (scripts, styles, navigation, banners, footers, asides, form controls, media embeds) with counts in the view header, and provides original recovery; HTML inside JSON string values from the same sources renders supported rich-text subtrees in place as hybrid Markdown while preserving inline `<svg>`, JSON data `<script>` payloads, `data-*`/`aria-*` attributes, form state, and other local HTML semantics in place, keeping the JSON structure and rejecting values with hidden or illegible text or executable/external hazards; disable with `TOKENLESS_HTML_EXTRACTION_ENABLED=0` or SDK `html_extraction_enabled=False`; file reads pass through |
 | Browser snapshot re-encoding | workload-dependent | Enabled by default: losslessly re-encodes Playwright MCP accessibility snapshots from commands or APIs as TSV record tables, prunes redundant `cursor=pointer` on interactive roles, and shares repeated URL prefixes behind a legend only when characters and estimated tokens both decrease; wrappers, trailers, and every ref stay intact, unparseable input passes through whole, and the complete original stays retrievable through Stash. chrome-devtools-mcp uid snapshots are recognized but passed through unchanged, because their raw-quote serialization has no explicit record boundaries and cannot be decomposed losslessly; disable with `TOKENLESS_BROWSER_SNAPSHOT_ENABLED=0` or SDK `browser_snapshot_enabled=False`; file reads pass through |
@@ -389,6 +389,13 @@ still requires its separate authorized recovery capability. See the
 [CLI reference](../../docs/user-guide/en/tokenless/cli-reference.md#compress)
 for the request/response contract and an executable example.
 
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
+
 ### compress-schema
 
 Compress a single tool schema:
@@ -491,6 +498,15 @@ tokenless stats diff --session <session-id>
 tokenless stats diff --session <session-id> --tool-use-id <tool-use-id>
 tokenless stats diff 42 --json
 ```
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+
 
 `stats summary --limit` must be a positive integer; `--limit 0` is rejected at
 parse time. `--compare` fails if either session has no records instead of
@@ -678,6 +694,14 @@ Options in `openclaw.plugin.json`:
 
 The previous response, TOON, skip-tool, and shell-tool configuration keys are removed; Core now
 owns those decisions.
+
+The separate optional `selective-claw` context engine persists the recall IDs of its latest
+successfully assembled context window. Its `expand_turn` tool can recover complete turns with
+matching archived roles and content after cache eviction or restart. The saved boundary keeps
+later appends out of the published turn. Turns without a usable anchor are missing after
+cache loss. Old window labels can silently resolve to different turns in
+the latest window, including across concurrent runs in one session. See the
+[context engine configuration and recall boundaries](../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
 
 ## Hermes Agent Plugin
 
@@ -948,7 +972,7 @@ AgentScope middleware through `api.register_middleware` and a
 |---|---|---|---|
 | Schema compression | `on_model_call` | Compresses tool schemas and appends the retrieve tool | ✅ Active |
 | Command rewriting | `on_acting` | Rewrites `execute_shell_command` input via RTK after QwenPaw's approval step | ✅ Active |
-| Response + TOON compression | `on_acting` | Replaces text blocks of the tool result for QwenPaw's built-in tools; file readers and tools outside the built-in table pass through untouched | ✅ Active |
+| Response + TOON compression | `on_acting` | Replaces text blocks of tool results as `api_response` by default (including built-ins, MCP tools, skills, and custom plugins); explicit file-reading, media-viewing, and recall built-ins pass through untouched | ✅ Active |
 | Recovery | `tokenless_retrieve` tool | Restores omitted content from the hash in a visible recovery instruction | ✅ Active |
 
 ```bash

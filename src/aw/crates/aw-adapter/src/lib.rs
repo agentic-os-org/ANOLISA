@@ -18,7 +18,7 @@ pub mod startup;
 mod version;
 
 pub use adapter::{
-    block_reason, coverage_cells, select, Adapter, HookEvent, HookOutput, InstallOptions,
+    block_reason, coverage_cells, policies, select, Adapter, HookEvent, HookOutput, InstallOptions,
     LaunchContext, LaunchFiles, LaunchInput, LaunchPlan, NativeContext, NativeOptions,
     PreparedLaunch, Readiness, OBSERVE_STEP,
 };
@@ -44,6 +44,9 @@ pub enum Error {
     /// Native input or configuration violates the selected integration contract.
     #[error("{0}")]
     Invalid(String),
+    /// An audited Provider execution failed under a blocking pre-tool policy.
+    #[error("step execution failed; query the instance audit for metadata")]
+    ProviderCheckFailed,
     /// Reading or writing native files failed.
     #[error(transparent)]
     Io(#[from] std::io::Error),

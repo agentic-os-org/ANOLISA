@@ -13,7 +13,7 @@ Reconciler 提交边界；启用可选 `fault-injection` feature 后，还覆盖
 | 目标 | 设计原因 | 对应证据 |
 | --- | --- | --- |
 | 已接受的 assignment 无需用户再次请求即可恢复 | 内存通知和 discovery worker 随崩溃消失，已提交的 Scope 必须继续作为事实来源。 | discovery 恢复及 `scope_saved`/`binding_saved` 窗口 |
-| 保留 assignment 身份和策略快照 | 更新当前 PolicyTemplate 不应改变已有 Scope 选择的 revision。 | Scope 两次崩溃黑盒场景、Repository 重开契约 |
+| 保留分配标识和策略快照 | 新策略修订通过准入后，自动 Scope 切换到该修订并保留原 ID。每个修订的快照不可变。重启后保留已在该修订上达到 Ready 的 Binding。 | Scope 两次崩溃黑盒场景、Repository 重开契约 |
 | 远端 I/O 前持久化清理责任 | Apply 可能远端成功，但响应或本地结果丢失；`UNKNOWN` 表示仍可能需要清理。 | `unknown_saved`、`applied_before_result` 及 Apply/delete 复合窗口 |
 | 旧 Apply 结果不能撤销删除意图 | 旧结果版本失效后整笔拒绝，status 与 Deployment 都不更新；保留已有 UNKNOWN。 | 三个复合窗口及 CAS 契约 |
 | discovery 停止且最后一个 Binding 删除后才删除 Scope | 提前删除父对象会丢失清理责任；没有匹配实例的 Active Scope 仍需保留以继续发现。 | 两次崩溃间的部分清理、Repository 生命周期契约 |
@@ -37,12 +37,12 @@ Apply 后恢复旧的 Apply。
 
 | 测试 | 已确认的前置状态与崩溃窗口 | 预期恢复行为 | 当前结果 |
 | --- | --- | --- | --- |
-| [`test_scope_recovers_discovery_and_preserves_binding_across_two_crashes`](test_scope_recovery.py) | Scope 引用策略 revision 1；没有匹配进程；当前策略更新到 revision 2。杀进程，启动匹配进程，恢复到 `Ready` 后再次杀进程。 | discovery 使用原策略快照创建一个 Binding；第二次重启保留同一 Binding view，不额外 POST；最后显式删除 Scope，清理本地和远端状态。 | 通过 |
-| [`test_process_exit_during_crash_cleans_binding_without_repinning_scope`](test_scope_recovery.py) | PID pin 和 `Applying` Binding 已提交；在 Apply POST 前阻塞 mock health 响应。杀 daemon，在停机期间终止目标进程。 | 不发送 POST，移除消失实例的 Binding；保留 Active Scope 和原 PID pin；最后显式删除 Scope 成功。 | 通过 |
-| [`test_delete_then_crash_cleans_apply_committed_before_its_reply`](test_binding_recovery.py) | 远端 Apply 已提交，阻塞 HTTP 响应；Scope 删除已提交 `Deleting`/`PendingDelete`，Deployment 仍为 `UNKNOWN`；杀 daemon。 | 恢复删除，清理已登记目标，删除 Binding 和 Scope，不额外 POST。 | 通过 |
-| [`test_delete_during_apply_then_crash_cleans_committed_target`](test_binding_recovery.py) | 在协调器执行前阻塞 Apply。接受 Scope 删除，再放行 Apply 到 `after_apply` gate，确认远端已提交后杀 daemon，HTTP 响应仍被阻塞。 | 恢复以 HTTP 204 删除已提交目标，移除 Binding 和 Scope，不额外 POST；禁止崩溃前 DELETE 或恢复时 404。 | 通过 |
+| [`test_scope_recovers_discovery_and_preserves_binding_across_two_crashes`](test_scope_recovery.py) | 没有匹配进程时，将目标策略更新到 revision 2。在首次发现前和进入 Ready 后分别重启。 | 发现的实例绑定 revision 2，第二次重启保留 Binding，撤销 Policy 后清理本地和远端。 | 自动路径待 Linux 验证 |
+| [`test_process_exit_during_crash_cleans_binding_and_rematches_only_new_instances`](test_scope_recovery.py) | 在 Apply 前阻塞 health 响应，杀 daemon，并在停机期间结束匹配进程。 | 不向已退出实例发 POST，保留自动分配，发现新实例并在撤销 Policy 后清理。 | 自动路径待 Linux 验证 |
+| [`test_delete_then_crash_cleans_apply_committed_before_its_reply`](test_binding_recovery.py) | 远端 Apply 已提交，阻塞 HTTP 响应；撤销来源 Policy 后，Scope 与 Binding 已进入 `Deleting`/`PendingDelete`，Deployment 仍为 `UNKNOWN`；杀 daemon。 | 恢复删除，清理已登记目标，删除 Binding 和 Scope，不额外 POST。 | 自动路径待 Linux 验证 |
+| [`test_delete_during_apply_then_crash_cleans_committed_target`](test_binding_recovery.py) | 在协调器执行前阻塞 Apply。撤销来源 Policy，再放行 Apply 到 `after_apply` gate，确认远端已提交后杀 daemon，HTTP 响应仍被阻塞。 | 恢复以 HTTP 204 删除已提交目标，移除 Binding 和 Scope，不额外 POST；禁止崩溃前 DELETE 或恢复时 404。 | 自动路径待 Linux 验证 |
 | [`test_late_apply_cannot_outlive_confirmed_scope_cleanup`](test_binding_recovery.py) | 已收到的 Apply 在进入协调器执行前被阻塞。接受删除，杀 daemon 并重启；恢复 DELETE 得到 `binding_not_found`，本地清理完成，再放行旧 Apply。 | 本地确认清理后，旧 Apply 不得留下远端目标。 | **需显式启用的已知失败：延期处理的 AgentSecCore/AgentSight 协议缺口** |
-| [`test_partial_scope_cleanup_survives_two_crashes_without_reapplying`](test_binding_recovery.py) | 两个 Binding 已 `Ready`；阻塞两个已提交 DELETE 的响应，杀 daemon；重启后放行一个目标的响应，确认剩余一个 Binding 且 Scope 为 `Deleting`，再次杀进程。 | 第二次恢复清理剩余目标并删除 Scope；POST 仅为最初两次，清理恢复不执行 Apply。 | 通过 |
+| [`test_partial_scope_cleanup_survives_two_crashes_without_reapplying`](test_binding_recovery.py) | 两个 Binding 已 `Ready`；阻塞两个已提交 DELETE 的响应，杀 daemon；重启后放行一个目标的响应，确认剩余一个 Binding 且 Scope 为 `Deleting`，再次杀进程。 | 第二次恢复清理剩余目标并删除 Scope；POST 仅为最初两次，清理恢复不执行 Apply。 | 自动路径待 Linux 验证 |
 
 ### 存储准入与重试恢复
 
@@ -53,7 +53,8 @@ Apply 后恢复旧的 Apply。
 | `test_unusable_policy_database_rejects_startup_without_losing_responsibility` | 未知 schema、坏 Binding JSON、不安全权限及真实 SQLite 写锁使启动在 UDS/远端 I/O 前失败。保留完整 SQL 数据、schema 版本和文件身份；正常 WAL checkpoint 可改变主文件字节。 |
 | `test_shared_sqlite_write_lock_retains_both_results_and_recovers_without_http_replay` | 两个远端 Apply 已提交后，外部 BEGIN IMMEDIATE 阻止结果写入。新 PAP 写入失败、两个 UNKNOWN 结果保留；释放锁后 Ready，不重复 HTTP。读取返回已提交数据或明确 unavailable，不伪报空列表。 |
 | `test_pending_retry_budget_resets_in_a_new_daemon_process` | 两次失败后 SIGKILL；同 DB/Binding 新进程获得五次预算，还能经历四次失败后成功。 |
-| `test_failed_binding_survives_restart_until_explicit_scope_retry` | 重启后独立任务可完成，原 Failed Binding 保持终态；显式 Scope retry 后继续。 |
+| `test_exhausted_transient_apply_recovers_from_discovery` | 连续五次 HTTP 临时失败后，发现循环把相同进程和版本的 Binding 自动恢复至 Ready。 |
+| `test_rejected_binding_survives_restart_and_recovers_with_new_policy_revision` | 重启后保留永久拒绝，另一个实例达到 Ready，更新来源 Policy 后两个实例都绑定新 revision。 |
 
 BUSY 使用真实 SQLite 写锁；真实 READONLY/FULL 分类与 Runtime 错误注入仍分别属于组件验证，
 不是实际文件系统故障实验。普通 UID 授权见
@@ -71,7 +72,7 @@ BUSY 使用真实 SQLite 写锁；真实 READONLY/FULL 分类与 Runtime 错误�
 | `after_apply` | 远端 Apply 已提交，协调器锁已释放；延迟 HTTP 响应。 |
 | `after_delete` | 远端删除已提交，协调器锁已释放；延迟 HTTP 响应。 |
 
-Apply 中接受删除的用例在创建 Scope 前设置两个 Apply gate。先接受删除，再确认远端
+Apply 中撤销的用例在创建来源 Policy 前设置两个 Apply gate。先撤销该 Policy，再确认远端
 Apply 提交，随后杀 daemon；通过屏障而非 sleep 控制顺序，不声称覆盖恢复清理后才执行
 的晚到 Apply。
 

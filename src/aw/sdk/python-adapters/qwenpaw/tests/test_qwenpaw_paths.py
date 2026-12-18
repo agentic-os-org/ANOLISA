@@ -62,8 +62,8 @@ class RuntimePaths(unittest.TestCase):
     def test_plugin_entry_installs_acceleration_before_importing_middleware(self) -> None:
         from aw_sdk import qwenpaw
 
-        for public, module in (("AfterOnlyPlugin", "after_only"), ("QwenPawPlugin", "sdk")):
-            native = ModuleType("aw_sdk_qwenpaw._native." + module)
+        for public, module in (("AfterOnlyPlugin", "_after"), ("QwenPawPlugin", "_sdk")):
+            native = ModuleType("aw_sdk_qwenpaw." + module)
             sentinel = object()
             setattr(native, public, sentinel)
             self.isolation._norm = self.original

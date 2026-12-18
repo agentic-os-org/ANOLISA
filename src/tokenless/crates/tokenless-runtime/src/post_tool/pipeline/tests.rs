@@ -11,6 +11,8 @@ mod html;
 mod mixed_content;
 mod path_list;
 mod tabular;
+mod vcs_log;
+mod vcs_status;
 
 use path_list::path_list_input;
 use tabular::tabular_input;
@@ -40,6 +42,201 @@ fn search_path_sharing_is_lossless_without_stash_or_recovery() {
     assert!(run.response.output.contains("29:  value  \r\n"));
     assert!(run.response.stash_keys.is_empty());
     assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn windows_drive_path_search_results_compress_losslessly() {
+    let backslash_rows = (10..15)
+        .map(|line| format!(r"C:\repo\long_directory_name\src\main.rs:{line}:    let x = {line};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let slash_rows = (20..25)
+        .map(|line| {
+            format!("D:/repo/long_directory_name/src/lib.rs:{line}:pub fn run_{line}() {{}}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let input = format!("{backslash_rows}\n{slash_rows}\n");
+    let mut req = request(&input);
+    req.tool_name = "SearchFiles".into();
+    req.content_origin = ContentOrigin::ApiResponse;
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::SearchPathSharing]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.output.len() < input.len());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn error_prefixed_search_matches_keep_path_sharing_route() {
+    let three_rows = (1..=3)
+        .map(|line| {
+            format!(
+                "src/configuration/production_services/long_directory_name/nested/errors.yaml:{line}:error: disabled\n"
+            )
+        })
+        .collect::<String>();
+    let thirty_rows = (1..=30)
+        .map(|line| {
+            format!(
+                "config/services/internationalization/production/messages.yaml:{line}:  error: Unable to start service 0\n"
+            )
+        })
+        .collect::<String>();
+
+    for input in [three_rows, thirty_rows] {
+        let mut req = request(&input);
+        req.tool_name = "SearchFiles".into();
+        req.content_origin = ContentOrigin::ApiResponse;
+        req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::SearchPathSharing]
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.output.len() < input.len());
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn windows_go_diagnostics_keep_build_log_route_on_error() {
+    let mut input = String::new();
+    for line in 1..=50 {
+        input.push_str(&format!(
+            r"C:\repo\long_directory_name\pkg\main.go:{line}:2: undefined: value"
+        ));
+        input.push('\n');
+    }
+    for idx in 0..50 {
+        input.push_str(&format!("ok  \tgithub.com/acme/pkg{idx:02}\t0.010s\n"));
+    }
+    input.push_str("FAIL\tgithub.com/acme/pkg\t0.100s\n");
+
+    let mut req = request(&input);
+    req.command = Some("go test ./...".into());
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::BuildLogReduction]
+    );
+    assert!(run.response.output.len() < input.len());
+}
+
+fn restore_search_path_sharing(view: &str) -> String {
+    let mut lines = view.split_inclusive('\n');
+    assert_eq!(
+        lines.next(),
+        Some("[Search results grouped by file; all received lines retained]\n")
+    );
+    let mut path = String::new();
+    let mut original = String::new();
+    for line in lines {
+        if let Some(quoted) = line.strip_prefix("File=") {
+            path = serde_json::from_str(quoted).unwrap();
+        } else {
+            assert!(!path.is_empty());
+            original.push_str(&path);
+            original.push(':');
+            original.push_str(line);
+        }
+    }
+    original
+}
+
+fn assert_api_search_path_sharing(input: &str) {
+    let mut req = request(input);
+    req.tool_name = "SearchFiles".into();
+    req.content_origin = ContentOrigin::ApiResponse;
+    req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::SearchResults));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::SearchPathSharing]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.output.len() < input.len());
+    assert_eq!(restore_search_path_sharing(&run.response.output), input);
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn windows_go_column_search_results_keep_path_sharing_route() {
+    let with_col = (3..=14)
+        .map(|line| {
+            format!(
+                "C:\\repo\\long_directory_name\\pkg\\main.go:{line}:5:var needle{line:02} = 1\n"
+            )
+        })
+        .collect::<String>();
+    let without_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\pkg\\main.go:{line}:var needle{line:02} = 1\n")
+        })
+        .collect::<String>();
+    assert_api_search_path_sharing(&with_col);
+    assert_api_search_path_sharing(&without_col);
+}
+
+#[test]
+fn windows_c_column_search_results_keep_path_sharing_route() {
+    let with_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\src\\app.c:{line}:5:int needle{line:02} = 1;\n")
+        })
+        .collect::<String>();
+    let without_col = (3..=14)
+        .map(|line| {
+            format!("C:\\repo\\long_directory_name\\src\\app.c:{line}:int needle{line:02} = 1;\n")
+        })
+        .collect::<String>();
+    assert_api_search_path_sharing(&with_col);
+    assert_api_search_path_sharing(&without_col);
+}
+
+#[test]
+fn windows_clang_remarks_keep_build_log_route() {
+    let input = concat!(
+        "C:/repo/long_directory_name/src/remarks.c:2:25: remark: 'add1' inlined into 'foo' with cost=0 [-Rpass=inline]\n",
+        "C:/repo/long_directory_name/src/remarks.c:3:25: remark: 'add1' inlined into 'bar' with cost=0 [-Rpass=inline]\n",
+        "C:/repo/long_directory_name/src/remarks.c:4:25: remark: 'add1' inlined into 'baz' with cost=0 [-Rpass=inline]\n",
+    );
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&request(input), &build_log_config(), Some(&store));
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_ne!(run.response.disposition, Disposition::Passthrough);
+    assert!(
+        !run.response
+            .applied_operations
+            .contains(&AppliedOperation::SearchPathSharing)
+    );
 }
 
 #[test]
@@ -381,6 +578,8 @@ fn config(timeout: Duration, truncate_arrays_at: usize) -> PostToolPipelineConfi
         compression_enabled: true,
         search_path_sharing_enabled: true,
         diff_compression_enabled: false,
+        vcs_status_enabled: false,
+        vcs_log_enabled: false,
         html_extraction_enabled: false,
         browser_snapshot_enabled: false,
         stash_enabled: true,
@@ -784,6 +983,391 @@ fn diff_stash_failure_degrades_to_unchanged_and_counts_one_error() {
     assert!(run.response.stash_keys.is_empty());
     assert_eq!(run.stash_errors, Some(1));
     assert_eq!(run.stash_writes, Some(0));
+}
+
+#[test]
+fn colored_diff_runs_stage1_lossless_without_recovery_and_uses_one_token_threshold() {
+    // Only ANSI cleanup runs (no excess context to crop), saving fewer than 16
+    // tokens so this also pins the 1-token threshold for Stage 1 lossless diffs.
+    let input = "\x1b[1mdiff --git a/f b/f\x1b[m\n\
+        \x1b[1mindex 123..456 100644\x1b[m\n\
+        \x1b[1m--- a/f\x1b[m\n\
+        \x1b[1m+++ b/f\x1b[m\n\
+        \x1b[36m@@ -1,2 +1,2 @@\x1b[m\n \
+        context\n\
+        \x1b[31m-old\x1b[m\n\
+        \x1b[32m+new\x1b[m\n";
+    for mode in 0..3 {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut config = build_log_config();
+        config.diff_compression_enabled = true;
+        config.min_input_chars = 0;
+        let mut req = request(input);
+        match mode {
+            0 => req.capabilities.recovery = tokenless_protocol::RecoveryMethod::None,
+            1 => config.stash_enabled = false,
+            2 => {}
+            _ => unreachable!(),
+        }
+        let run = PostToolPipeline::run(&req, &config, if mode == 2 { None } else { Some(&store) });
+        assert_eq!(
+            run.response.disposition,
+            Disposition::Applied,
+            "mode {mode}"
+        );
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::TerminalCleanup],
+            "mode {mode}"
+        );
+        assert_eq!(run.response.recoverability, Recoverability::Lossless);
+        assert!(run.response.stash_keys.is_empty());
+        assert!(!run.response.output.contains('\x1b'));
+        assert!(run.response.before_tokens > run.response.after_tokens);
+        assert!(run.response.before_tokens - run.response.after_tokens < 16);
+        assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn diff_error_fact_guard_falls_back_to_stage1_lossless_and_rolls_back_stage2_stash() {
+    // Diagnostic line sits in far-away unchanged context so Stage 2 cropping
+    // omits it and triggers `fact_guard::verify`. With ANSI codes present, the
+    // pipeline must roll back the Stage 2 Stash write and apply Stage 1 cleanup.
+    let mut colored = String::from(
+        "\x1b[1m--- old/lib.rs\x1b[0m\n\
+         \x1b[1m+++ new/lib.rs\x1b[0m\n\
+         \x1b[36m@@ -1,12 +1,12 @@\x1b[0m\n \
+         error[E0308]: mismatched types in context line\n",
+    );
+    for _ in 0..9 {
+        colored.push_str(&format!(" {}\n", "x".repeat(80)));
+    }
+    colored.push_str("\x1b[31m-old_val\x1b[0m\n\x1b[32m+new_val\x1b[0m\n tail\n");
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    let mut req = request(&colored);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+
+    let run = PostToolPipeline::run(&req, &config, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Lossless);
+    assert!(run.response.stash_keys.is_empty());
+    assert!(run.fact_guard_violation.is_none());
+    assert!(!run.response.output.contains('\x1b'));
+    assert!(
+        run.response
+            .output
+            .contains("error[E0308]: mismatched types in context line")
+    );
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.delete_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.len(), 0);
+    assert_eq!(run.stash_writes, Some(0));
+
+    // Without ANSI (no Stage 1 lossless change), the same fact_guard violation
+    // rolls back Stage 2 Stash and falls back to raw input with violation recorded.
+    let uncolored = tokenless_compressors::clean_terminal(&colored);
+    let concrete_plain = Arc::new(CountingStore::default());
+    let store_plain: Arc<dyn StashStore> = concrete_plain.clone();
+    let mut req_plain = request(&uncolored);
+    req_plain.status = ToolResultStatus::Error;
+    req_plain.exit_code = Some(1);
+
+    let run_plain = PostToolPipeline::run(&req_plain, &config, Some(&store_plain));
+    assert_eq!(run_plain.response.disposition, Disposition::NoSavings);
+    assert_eq!(run_plain.response.output, uncolored);
+    assert!(run_plain.response.applied_operations.is_empty());
+    assert!(run_plain.response.stash_keys.is_empty());
+    assert_eq!(
+        run_plain.fact_guard_violation,
+        Some(super::super::FactViolation::DiagnosticCode)
+    );
+    assert_eq!(concrete_plain.stash_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete_plain.delete_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete_plain.len(), 0);
+}
+
+#[test]
+fn bare_diff_u_exit_code_1_and_git_show_compress_through_pipeline() {
+    let bare = format!(
+        "--- old/app.rs\t2026-12-03 10:00:00\n\
+         +++ new/app.rs\t2026-12-03 10:01:00\n\
+         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "y".repeat(80)).repeat(10)
+    );
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    let mut req = request(&bare);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+
+    let run = PostToolPipeline::run(&req, &config, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert!(run.fact_guard_violation.is_none());
+    assert_eq!(run.response.stash_keys.len(), 1);
+    assert_eq!(concrete.len(), 1);
+
+    let git_show = format!(
+        "commit 585fbdb91234567890abcdef1234567890abcdef\n\
+         Author: Alice <alice@example.com>\n\
+         Date:   Thu Dec 3 14:00:00 2026 +0800\n\n\
+             feat: update app\n\n\
+         diff --git a/app.rs b/app.rs\n\
+         index 123..456 100644\n\
+         --- a/app.rs\n\
+         +++ b/app.rs\n\
+         @@ -1,12 +1,12 @@\n{}-old\n+new\n tail\n",
+        format!(" {}\n", "z".repeat(80)).repeat(10)
+    );
+    let req_show = request(&git_show);
+    let run_show = PostToolPipeline::run(&req_show, &config, Some(&store));
+    assert_eq!(run_show.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_show.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert!(run_show.response.output.contains("feat: update app"));
+    assert!(run_show.response.output.contains("@@ -9,4 +9,4 @@"));
+}
+
+#[test]
+fn diff_stage1_preserves_literal_sgr_bytes_in_changed_lines_without_recovery() {
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    config.min_input_chars = 0;
+
+    // Uncolored Git `--color=never` with literal SGR stays untouched, while
+    // unambiguous colored Git (`--ws-error-highlight=none` with zero residual
+    // SGR) cleans losslessly to `--color=never` in Stage 1.
+    let git_never_literal = concat!(
+        "diff --git a/dev/null b/-\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/-\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+red: \x1b[31mhello\x1b[0m\n",
+        "+plain\n",
+    );
+    let mut req_never = request(git_never_literal);
+    req_never.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_never = PostToolPipeline::run(&req_never, &config, None);
+    assert_eq!(run_never.response.output, git_never_literal);
+    assert!(run_never.response.applied_operations.is_empty());
+
+    let git_plain_never = concat!(
+        "diff --git a/dev/null b/-\n",
+        "new file mode 100644\n",
+        "index 0000000..1234567\n",
+        "--- /dev/null\n",
+        "+++ b/-\n",
+        "@@ -0,0 +1,2 @@\n",
+        "+first\n",
+        "+plain\n",
+    );
+    let git_plain_always = concat!(
+        "\x1b[1mdiff --git a/dev/null b/-\x1b[m\n",
+        "\x1b[1mnew file mode 100644\x1b[m\n",
+        "\x1b[1mindex 0000000..1234567\x1b[m\n",
+        "\x1b[1m--- /dev/null\x1b[m\n",
+        "\x1b[1m+++ b/-\x1b[m\n",
+        "\x1b[36m@@ -0,0 +1,2 @@\x1b[m\n",
+        "\x1b[32m+first\x1b[m\n",
+        "\x1b[32m+plain\x1b[m\n",
+    );
+    let mut req_always = request(git_plain_always);
+    req_always.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_always = PostToolPipeline::run(&req_always, &config, None);
+    assert_eq!(run_always.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_always.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run_always.response.recoverability, Recoverability::Lossless);
+    assert_eq!(run_always.response.output, git_plain_never);
+
+    // Colored Git diffs that retain residual SGR after outer framing cleanup
+    // (sign-split, trailing-whitespace highlight, custom `color.diff.*`, or
+    // literal escapes inside payload) pass through intact without recovery.
+    let git_ambiguous = concat!(
+        "\x1b[1mdiff --git a/dev/null b/-\x1b[m\n",
+        "\x1b[1mnew file mode 100644\x1b[m\n",
+        "\x1b[1mindex 0000000..1234567\x1b[m\n",
+        "\x1b[1m--- /dev/null\x1b[m\n",
+        "\x1b[1m+++ b/-\x1b[m\n",
+        "\x1b[36m@@ -0,0 +1,2 @@\x1b[m\n",
+        "+\x1b[mnormal_color_add\x1b[m\n",
+        "\x1b[32m+new \x1b[m\x1b[41m \x1b[m\n",
+    );
+    let mut req_ambiguous = request(git_ambiguous);
+    req_ambiguous.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_ambiguous = PostToolPipeline::run(&req_ambiguous, &config, None);
+    assert_eq!(run_ambiguous.response.disposition, Disposition::NoSavings);
+    assert!(run_ambiguous.response.applied_operations.is_empty());
+    assert_eq!(run_ambiguous.response.output, git_ambiguous);
+
+    // GNU `diff -u --color=always` vs `--color=never`: trailing `\x1b[m` on
+    // context lines and col-0 `\x1b[0m\x1b[32m` on `+` lines stay intact.
+    let gnu_never = concat!(
+        "--- a.txt\t2026-12-04 03:00:00 +0000\n",
+        "+++ b.txt\t2026-12-04 03:01:00 +0000\n",
+        "@@ -1,2 +1,2 @@\n",
+        " ctx\x1b[m\n",
+        "-old\n",
+        "+\x1b[0m\x1b[32mnew\n",
+    );
+    let gnu_always = concat!(
+        "\x1b[1m--- a.txt\t2026-12-04 03:00:00 +0000\x1b[0m\n",
+        "\x1b[1m+++ b.txt\t2026-12-04 03:01:00 +0000\x1b[0m\n",
+        "\x1b[36m@@ -1,2 +1,2 @@\x1b[0m\n",
+        " ctx\x1b[m\n",
+        "\x1b[31m-old\x1b[0m\n",
+        "\x1b[32m+\x1b[0m\x1b[32mnew\x1b[0m\n",
+    );
+    let mut req_gnu = request(gnu_always);
+    req_gnu.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_gnu = PostToolPipeline::run(&req_gnu, &config, None);
+    assert_eq!(run_gnu.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_gnu.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(run_gnu.response.recoverability, Recoverability::Lossless);
+    assert_eq!(run_gnu.response.output, gnu_never);
+
+    // Stage 2 with Shell recovery also fails open unchanged when residual SGR
+    // remains after uniform `+` sign-split cleanup (custom `color.diff.new=normal`,
+    // CRLF trailing-whitespace highlights, or `--ws-error-highlight=all`).
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut base_u40 = String::from(
+        "\x1b[1mdiff --git a/f.txt b/f.txt\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/f.txt\x1b[m\n\
+         \x1b[1m+++ b/f.txt\x1b[m\n\
+         \x1b[36m@@ -1,40 +1,40 @@\x1b[m\n",
+    );
+    for i in 1..=19 {
+        base_u40.push_str(&format!(" line_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    let mut normal_u40 = base_u40.clone();
+    normal_u40.push_str("\x1b[31m-old\x1b[m\n+\x1b[mnew payload\x1b[m\n");
+    let mut crlf_u40 = base_u40.clone();
+    crlf_u40
+        .push_str("\x1b[31m-old\r\x1b[m\n\x1b[32m+\x1b[m\x1b[32mnew\x1b[m\x1b[41m   \r\x1b[m\n");
+    for i in 21..=40 {
+        let ctx = format!(" line_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n");
+        normal_u40.push_str(&ctx);
+        crlf_u40.push_str(&ctx);
+    }
+    let mut ws_all = String::from(
+        "\x1b[1mdiff --git a/w.txt b/w.txt\x1b[m\n\
+         \x1b[1mindex 1111111..2222222 100644\x1b[m\n\
+         \x1b[1m--- a/w.txt\x1b[m\n\
+         \x1b[1m+++ b/w.txt\x1b[m\n\
+         \x1b[36m@@ -1,40 +1,40 @@\x1b[m\n",
+    );
+    for i in 1..=19 {
+        ws_all.push_str(&format!(" \x1b[mline_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    ws_all.push_str("\x1b[31m-\x1b[m\x1b[31mold\x1b[m\n\x1b[32m+\x1b[m\x1b[32mnew\x1b[m\n");
+    for i in 21..=40 {
+        ws_all.push_str(&format!(" \x1b[mline_{i:02}_xxxxxxxxxxxxxxxxxxxx\x1b[m\n"));
+    }
+    for case in [&normal_u40, &crlf_u40, &ws_all] {
+        let req_s2 = request(case);
+        let run_s2 = PostToolPipeline::run(&req_s2, &config, Some(&store));
+        assert_eq!(run_s2.response.disposition, Disposition::NoSavings);
+        assert!(run_s2.response.applied_operations.is_empty());
+        assert!(run_s2.response.stash_keys.is_empty());
+        assert_eq!(run_s2.response.output, *case);
+    }
+    assert_eq!(concrete.len(), 0);
+}
+
+#[test]
+fn host_trimmed_bash_diffs_compress_retrievably_and_stay_strict_without_recovery() {
+    let mut config = build_log_config();
+    config.diff_compression_enabled = true;
+    config.min_input_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+
+    // Plain uncolored `git diff -U10` missing its trailing `\n` compresses via
+    // Stage 2 with Stash, while `recovery = None` fails open unchanged.
+    let mut plain = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         index 1111111..2222222 100644\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,13 +1,13 @@\n",
+    );
+    for i in 1..=10 {
+        plain.push_str(&format!(" line_{i:02}_{}\n", "x".repeat(60)));
+    }
+    plain.push_str("-old_value\n+new_value\n tail_line_01\n tail_line_02");
+
+    let mut req_no_recovery = request(&plain);
+    req_no_recovery.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let run_no_rec = PostToolPipeline::run(&req_no_recovery, &config, Some(&store));
+    assert_eq!(run_no_rec.response.disposition, Disposition::NoSavings);
+    assert_eq!(run_no_rec.response.output, plain);
+    assert_eq!(concrete.len(), 0);
+
+    let run_plain = PostToolPipeline::run(&request(&plain), &config, Some(&store));
+    assert_eq!(run_plain.response.disposition, Disposition::Applied);
+    assert_eq!(
+        run_plain.response.recoverability,
+        Recoverability::Retrievable
+    );
+    assert_eq!(
+        run_plain.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run_plain.response.stash_keys.len(), 1);
+    assert!(!run_plain.response.output.contains("[End diff]"));
+    assert!(run_plain.response.output.ends_with(" tail_line_02"));
+
+    // Host-trimmed bare `diff -u` with exit_code=1 (`ToolResultStatus::Error`)
+    // also compresses retrievably through the error-path FactInvariantGuard.
+    let mut bare = String::from(
+        "--- a.txt\t2026-12-07 10:00:00\n\
+         +++ b.txt\t2026-12-07 10:01:00\n\
+         @@ -1,13 +1,13 @@\n",
+    );
+    for i in 1..=10 {
+        bare.push_str(&format!(" ctx_{i:02}_{}\n", "y".repeat(60)));
+    }
+    bare.push_str("-before\n+after\n end_01\n end_02");
+    let mut req_err = request(&bare);
+    req_err.status = ToolResultStatus::Error;
+    req_err.exit_code = Some(1);
+    let run_err = PostToolPipeline::run(&req_err, &config, Some(&store));
+    assert_eq!(run_err.response.disposition, Disposition::Applied);
+    assert_eq!(run_err.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(
+        run_err.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert!(!run_err.response.output.contains("[End diff]"));
+    assert!(run_err.response.output.ends_with(" end_02"));
 }
 
 const MAVEN_LOG: &str = include_str!(
@@ -1806,4 +2390,610 @@ fn triple_arbitration_rejects_utf8_byte_expansion_even_when_chars_and_tokens_dro
         verdict,
         super::super::arbitration::Verdict::Reject(Disposition::NoSavings)
     );
+}
+
+fn vitest_passing_fixture() -> String {
+    let mut out = String::from(" RUN  v3.2.4 /workspace/app\n\n");
+    for idx in 1..=45 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts ({} tests) {}ms\n",
+            4 + (idx % 10),
+            12 + (idx % 75)
+        ));
+    }
+    out.push_str(
+        "\n Test Files  45 passed (45)\n\
+              Tests  360 passed (360)\n\
+           Start at  10:14:22\n\
+           Duration  2.14s (transform 280ms, setup 0ms, collect 980ms, tests 760ms, environment 0ms, prepare 340ms)\n",
+    );
+    out
+}
+
+fn vitest_mixed_failure_fixture() -> String {
+    let mut out = String::from(concat!(
+        "$ pnpm test\n",
+        "> app@1.0.0 test /workspace/app\n",
+        "> vitest run\n",
+        "\n",
+        " RUN  v3.2.4 /workspace/app\n\n",
+    ));
+    for idx in 1..=20 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts (8 tests) {}ms\n",
+            10 + idx
+        ));
+    }
+    out.push_str(concat!(
+        "stderr | src/auth/session.test.ts > session > rejects expired token\n",
+        "Warning: token clock skew exceeded tolerance (42ms)\n",
+        "\n",
+        " ❯ src/auth/session.test.ts (5 tests | 1 failed) 34ms\n",
+        "   ✓ session > accepts valid token 4ms\n",
+        "   × session > rejects expired token 18ms\n",
+        "     → expected 200 to be 401 // Object.is equality\n",
+    ));
+    for idx in 21..=40 {
+        out.push_str(&format!(
+            " ✓ packages/app/src/feature_{idx:02}.test.ts (8 tests) {}ms\n",
+            10 + idx
+        ));
+    }
+    out.push_str(concat!(
+        "\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n",
+        "\n",
+        " FAIL  src/auth/session.test.ts > session > rejects expired token\n",
+        "AssertionError: expected 200 to be 401 // Object.is equality\n",
+        "\n",
+        "- Expected\n",
+        "+ Received\n",
+        "\n",
+        "- 401\n",
+        "+ 200\n",
+        "\n",
+        " ❯ src/auth/session.test.ts:42:21\n",
+        "     41|   expect(res.status).toBe(401)\n",
+        "     42|                     ^\n",
+        "    at verifyToken (src/auth/verify.ts:18:11)\n",
+        "\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n",
+        "\n",
+        " Test Files  1 failed | 40 passed (41)\n",
+        "      Tests  1 failed | 324 passed (325)\n",
+        "   Start at  10:14:22\n",
+        "   Duration  2.41s (transform 310ms, setup 0ms, collect 1.12s, tests 845ms, environment 0ms, prepare 420ms)\n",
+    ));
+    out
+}
+
+#[test]
+fn vitest_post_tool_compacts_passing_run_and_recovers_from_stash() {
+    let input = vitest_passing_fixture();
+    for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&input);
+        req.content_origin = origin;
+        req.command = Some("pnpm test".to_owned());
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Applied);
+        assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+        assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+        assert_eq!(
+            run.response.applied_operations,
+            [AppliedOperation::BuildLogReduction]
+        );
+        assert!(run.response.after_tokens * 2 < run.response.before_tokens);
+        assert_eq!(run.response.stash_keys.len(), 1);
+        assert!(
+            run.response
+                .output
+                .contains("41 passing test lines omitted.")
+        );
+        assert!(run.response.output.contains("Test Files  45 passed (45)"));
+        let stashed = concrete
+            .retrieve(&run.response.stash_keys[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(stashed.lines().count(), 41);
+        assert_eq!(concrete.len(), 1);
+    }
+}
+
+#[test]
+fn vitest_post_tool_failure_passes_fact_guard_and_retains_all_diagnostics() {
+    let input = vitest_mixed_failure_fixture();
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&input);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("pnpm test".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::BuildLog));
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(run.fact_guard_violation, None);
+    assert!(run.response.after_tokens < run.response.before_tokens);
+    assert_eq!(run.response.stash_keys.len(), 2);
+    for required in [
+        "stderr | src/auth/session.test.ts > session > rejects expired token",
+        "Warning: token clock skew exceeded tolerance (42ms)",
+        "❯ src/auth/session.test.ts (5 tests | 1 failed) 34ms",
+        "× session > rejects expired token 18ms",
+        "FAIL  src/auth/session.test.ts > session > rejects expired token",
+        "AssertionError: expected 200 to be 401 // Object.is equality",
+        "- Expected",
+        "+ Received",
+        "❯ src/auth/session.test.ts:42:21",
+        "at verifyToken (src/auth/verify.ts:18:11)",
+        "Test Files  1 failed | 40 passed (41)",
+        "Duration  2.41s",
+    ] {
+        assert!(
+            run.response.output.contains(required),
+            "PostTool Vitest error output dropped diagnostic: {required}"
+        );
+    }
+
+    // Without recovery or on hard execution exit (127), PostTool passes through unchanged.
+    let mut no_rec = request(&input);
+    no_rec.capabilities.recovery = tokenless_protocol::RecoveryMethod::None;
+    let no_rec_run = PostToolPipeline::run(&no_rec, &build_log_config(), Some(&store));
+    assert_eq!(no_rec_run.response.output, input);
+    assert!(no_rec_run.response.stash_keys.is_empty());
+
+    let mut hard_err = request(&input);
+    hard_err.status = ToolResultStatus::Error;
+    hard_err.exit_code = Some(127);
+    let hard_run = PostToolPipeline::run(&hard_err, &build_log_config(), Some(&store));
+    assert_eq!(hard_run.response.output, input);
+    assert!(hard_run.response.stash_keys.is_empty());
+}
+
+#[test]
+fn vitest_post_tool_preserves_multiline_stderr_with_blank_lines() {
+    let mut stderr_block = String::from(concat!(
+        "stderr | multiline.test.js > prints a test report before a failing assertion\n",
+        "Nested test report:\n",
+        "\n",
+    ));
+    for idx in 0..12 {
+        stderr_block.push_str(&format!(
+            " ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms\n"
+        ));
+    }
+    let failure_tail = concat!(
+        "\n",
+        " ❯ multiline.test.js (1 test | 1 failed) 18ms\n",
+        "   × prints a test report before a failing assertion 14ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n",
+        "\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+        " FAIL  multiline.test.js > prints a test report before a failing assertion\n",
+        "AssertionError: expected 1 to be 2 // Object.is equality\n",
+        "- Expected\n",
+        "+ Received\n",
+        "- 2\n",
+        "+ 1\n",
+        " ❯ multiline.test.js:6:13\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+        " Test Files  1 failed (1)\n",
+        "      Tests  1 failed (1)\n",
+        "   Start at  10:14:22\n",
+        "   Duration  210ms\n",
+    );
+    let standalone = format!(" RUN  v3.2.7 /workspace/repro\n\n{stderr_block}{failure_tail}");
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&standalone);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("vitest run".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.output, standalone);
+    assert!(run.response.stash_keys.is_empty());
+    for idx in 0..12 {
+        assert!(
+            run.response
+                .output
+                .contains(&format!(" ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms"))
+        );
+    }
+    assert!(!run.response.output.contains("passing test lines omitted."));
+
+    // Even when surrounding passing files DO compact under DiagnosticFailure,
+    // all 12 multiline stderr rows after the internal blank line stay verbatim.
+    let mut mixed = String::from(" RUN  v3.2.7 /workspace/repro\n\n");
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ packages/app/src/pre_{idx:02}.test.ts (8 tests) 12ms\n"
+        ));
+    }
+    mixed.push_str(&stderr_block);
+    mixed.push_str(
+        "\n ❯ multiline.test.js (1 test | 1 failed) 18ms\n\
+           × prints a test report before a failing assertion 14ms\n\
+             → expected 1 to be 2 // Object.is equality\n",
+    );
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ packages/app/src/post_{idx:02}.test.ts (8 tests) 12ms\n"
+        ));
+    }
+    mixed.push_str(
+        "\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n\
+         FAIL  multiline.test.js > prints a test report before a failing assertion\n\
+         AssertionError: expected 1 to be 2 // Object.is equality\n\
+         ⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n\
+         Test Files  1 failed | 24 passed (25)\n\
+              Tests  1 failed | 192 passed (193)\n",
+    );
+
+    let concrete2 = Arc::new(CountingStore::default());
+    let store2: Arc<dyn StashStore> = concrete2.clone();
+    let mut req2 = request(&mixed);
+    req2.status = ToolResultStatus::Error;
+    req2.exit_code = Some(1);
+    req2.command = Some("vitest run".to_owned());
+
+    let run2 = PostToolPipeline::run(&req2, &build_log_config(), Some(&store2));
+    assert_eq!(run2.response.disposition, Disposition::Applied);
+    assert_eq!(run2.fact_guard_violation, None);
+    let stderr_start = run2
+        .response
+        .output
+        .find("stderr | multiline.test.js")
+        .unwrap();
+    let failed_row = run2.response.output.find(" ❯ multiline.test.js").unwrap();
+    assert!(
+        !run2.response.output[stderr_start..failed_row].contains("passing test lines omitted.")
+    );
+    for idx in 0..12 {
+        assert!(
+            run2.response
+                .output
+                .contains(&format!(" ✓ reports/child_{idx:02}.test.ts (4 tests) 12ms"))
+        );
+    }
+}
+
+#[test]
+fn vitest_post_tool_passes_through_fenced_failing_vitest_tree() {
+    let mut input = String::from(concat!(
+        "# Captured Vitest example\n",
+        "```text\n",
+        " RUN  v3.2.7 /workspace/repro\n\n",
+        " ❯ tree.test.js (13 tests | 1 failed) 18ms\n",
+    ));
+    for idx in 0..12 {
+        input.push_str(&format!(
+            "   ✓ ordinary passing test case {idx} with descriptive title 1ms\n"
+        ));
+    }
+    input.push_str(concat!(
+        "   × failing case 4ms\n",
+        "     → expected true to be false\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+        " FAIL  tree.test.js > failing case\n",
+        "AssertionError: expected true to be false\n",
+        " ❯ tree.test.js:5:37\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+        " Test Files  1 failed (1)\n",
+        "      Tests  1 failed | 12 passed (13)\n",
+        "   Duration  140ms\n",
+        "```\n",
+    ));
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&input);
+    req.content_origin = ContentOrigin::FileRead;
+    req.status = ToolResultStatus::Success;
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Passthrough);
+    assert_eq!(run.response.output, input);
+    assert!(run.response.stash_keys.is_empty());
+}
+
+#[test]
+fn vitest_post_tool_preserves_spaced_path_and_spaced_project_failing_trees() {
+    let build_capture = |header: &str| {
+        let mut out = format!(" RUN  v3.2.7 /workspace/repro\n\n{header}\n");
+        for idx in 1..=14 {
+            out.push_str(&format!("   ✓ suite > passing case {idx} 1ms\n"));
+        }
+        out.push_str(concat!(
+            "   × suite > the failing case 5ms\n",
+            "     → expected 1 to be 2 // Object.is equality\n\n",
+            "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n",
+            " FAIL  failing case\n",
+            "AssertionError: expected 1 to be 2 // Object.is equality\n",
+            "- Expected\n",
+            "+ Received\n",
+            "- 2\n",
+            "+ 1\n",
+            "⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯\n\n",
+            " Test Files  1 failed (1)\n",
+            "      Tests  1 failed | 14 passed (15)\n",
+            "   Start at  10:14:22\n",
+            "   Duration  140ms\n",
+        ));
+        out
+    };
+
+    let spaced_path =
+        build_capture(" ❯ space dir/nested/spaced.test.js (15 tests | 1 failed) 12ms");
+    let spaced_project =
+        build_capture(" ❯ |unit tests| proj/tagged.test.js (15 tests | 1 failed) 14ms");
+
+    for capture in [&spaced_path, &spaced_project] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(capture);
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(1);
+        req.command = Some("vitest run".to_owned());
+
+        let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+        assert_eq!(run.response.disposition, Disposition::NoSavings);
+        assert_eq!(run.response.output, *capture);
+        assert!(run.response.stash_keys.is_empty());
+        assert_eq!(run.fact_guard_violation, None);
+    }
+
+    // With surrounding passing runs that DO compact, every nested row of both
+    // spaced failing file trees remains verbatim and passes FactInvariantGuard.
+    let mut mixed = String::from(" RUN  v3.2.7 /workspace/repro\n\n");
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ space dir/nested/pre_{idx:02}.test.js (4 tests) 8ms\n"
+        ));
+    }
+    mixed.push_str(" ❯ space dir/nested/spaced.test.js (15 tests | 1 failed) 12ms\n");
+    for idx in 1..=14 {
+        mixed.push_str(&format!("   ✓ spaced suite > passing case {idx} 1ms\n"));
+    }
+    mixed.push_str(concat!(
+        "   × spaced suite > the failing case 5ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n",
+    ));
+    for idx in 1..=12 {
+        mixed.push_str(&format!(
+            " ✓ |unit tests| proj/post_{idx:02}.test.js (4 tests) 9ms\n"
+        ));
+    }
+    mixed.push_str(" ❯ |unit tests| proj/tagged.test.js (15 tests | 1 failed) 14ms\n");
+    for idx in 1..=14 {
+        mixed.push_str(&format!("   ✓ tagged suite > passing case {idx} 1ms\n"));
+    }
+    mixed.push_str(concat!(
+        "   × tagged suite > the failing case 5ms\n",
+        "     → expected 1 to be 2 // Object.is equality\n\n",
+        "⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯\n",
+        " Test Files  2 failed | 24 passed (26)\n",
+        "      Tests  2 failed | 124 passed (126)\n",
+    ));
+
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let mut req = request(&mixed);
+    req.status = ToolResultStatus::Error;
+    req.exit_code = Some(1);
+    req.command = Some("vitest run".to_owned());
+
+    let run = PostToolPipeline::run(&req, &build_log_config(), Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.fact_guard_violation, None);
+    assert_eq!(run.response.stash_keys.len(), 2);
+    for idx in 1..=14 {
+        assert!(
+            run.response
+                .output
+                .contains(&format!("   ✓ spaced suite > passing case {idx} 1ms"))
+        );
+        assert!(
+            run.response
+                .output
+                .contains(&format!("   ✓ tagged suite > passing case {idx} 1ms"))
+        );
+    }
+    assert!(
+        run.response
+            .output
+            .contains("   × spaced suite > the failing case 5ms")
+    );
+    assert!(
+        run.response
+            .output
+            .contains("   × tagged suite > the failing case 5ms")
+    );
+}
+
+fn diff_folding_fixtures() -> (String, String, String) {
+    let mut code = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\n\
+         index 1234567..89abcde 100644\n\
+         --- a/src/lib.rs\n\
+         +++ b/src/lib.rs\n\
+         @@ -1,14 +1,14 @@ fn run()\n",
+    );
+    for i in 1..=12 {
+        code.push_str(&format!(" let ctx_{i:02} = \"{}\";\n", "c".repeat(48)));
+    }
+    code.push_str("-let mode = old_mode();\n+let mode = new_mode();\n let tail = true;\n");
+
+    let mut lock = String::from(
+        "diff --git a/Cargo.lock b/Cargo.lock\n\
+         index 1111111..2222222 100644\n\
+         --- a/Cargo.lock\n\
+         +++ b/Cargo.lock\n\
+         @@ -1,20 +1,20 @@\n",
+    );
+    for i in 1..=20 {
+        lock.push_str(&format!("-checksum_{i:02} = \"{}\"\n", "a".repeat(48)));
+        lock.push_str(&format!("+checksum_{i:02} = \"{}\"\n", "b".repeat(48)));
+    }
+
+    let base85_line = format!("z{}\n", "01234".repeat(13));
+    let mut binary = String::from(
+        "diff --git a/assets/logo.png b/assets/logo.png\n\
+         index 3333333..4444444 100644\n\
+         GIT binary patch\n\
+         literal 8192\n",
+    );
+    for _ in 0..10 {
+        binary.push_str(&base85_line);
+    }
+    binary.push_str("\ndelta 22\nWcmX@WbAV?;3eSHy$jRSuffWFw9uDsS\n\n");
+
+    (code, lock, binary)
+}
+
+fn diff_folding_config() -> PostToolPipelineConfig {
+    let mut cfg = build_log_config();
+    cfg.diff_compression_enabled = true;
+    cfg
+}
+
+#[test]
+fn post_tool_diff_folding_commits_multi_key_stashes_and_detects_binary_patch() {
+    let (code, lock, binary) = diff_folding_fixtures();
+    let cfg = diff_folding_config();
+
+    // Standalone GIT binary patch is detected as ContentType::Diff and folded.
+    let bin_store_concrete = Arc::new(CountingStore::default());
+    let bin_store: Arc<dyn StashStore> = bin_store_concrete.clone();
+    let bin_run = PostToolPipeline::run(&request(&binary), &cfg, Some(&bin_store));
+    assert_eq!(bin_run.response.disposition, Disposition::Applied);
+    assert_eq!(bin_run.response.content_type, Some(ContentType::Diff));
+    assert_eq!(
+        bin_run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(bin_run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(bin_run.response.stash_keys.len(), 1);
+    assert_eq!(
+        bin_store_concrete
+            .retrieve(&bin_run.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(binary.as_str())
+    );
+
+    // Mixed diff commits 3 independent keys: top non-folded code, lockfile, and binary.
+    let mixed = format!("{code}{lock}{binary}");
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&request(&mixed), &cfg, Some(&store));
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_eq!(run.response.content_type, Some(ContentType::Diff));
+    assert_eq!(
+        run.response.applied_operations,
+        [AppliedOperation::DiffReduction]
+    );
+    assert_eq!(run.response.recoverability, Recoverability::Retrievable);
+    assert_eq!(run.response.stash_keys.len(), 3);
+    assert_eq!(concrete.len(), 3);
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[0])
+            .unwrap()
+            .as_deref(),
+        Some(code.as_str())
+    );
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[1])
+            .unwrap()
+            .as_deref(),
+        Some(lock.as_str())
+    );
+    assert_eq!(
+        concrete
+            .retrieve(&run.response.stash_keys[2])
+            .unwrap()
+            .as_deref(),
+        Some(binary.as_str())
+    );
+
+    // Dry-run rolls back all tentative multi-key writes cleanly with zero leak.
+    let dry_concrete = Arc::new(CountingStore::default());
+    let dry_store: Arc<dyn StashStore> = dry_concrete.clone();
+    let dry_cfg = PostToolPipelineConfig {
+        compression_enabled: false,
+        ..diff_folding_config()
+    };
+    let dry_run = PostToolPipeline::run(&request(&mixed), &dry_cfg, Some(&dry_store));
+    assert_eq!(dry_run.response.disposition, Disposition::DryRun);
+    assert_eq!(dry_run.response.output, mixed);
+    assert!(dry_run.response.stash_keys.is_empty());
+    assert!(dry_run.response.after_tokens < dry_run.response.before_tokens);
+    assert_eq!(dry_concrete.len(), 0);
+}
+
+#[test]
+fn post_tool_diff_folding_error_fact_guard_rolls_back_all_keys_and_falls_back_to_stage1() {
+    let (code, lock, binary) = diff_folding_fixtures();
+    let cfg = diff_folding_config();
+    // Place an explicit diagnostic anchor inside the folded Cargo.lock so
+    // error-path `fact_guard` rejects the Stage 2 folded output.
+    let lock_with_error = lock.replacen(
+        "+checksum_10 = \"",
+        "+error[E0308]: checksum_10 mismatch = \"",
+        1,
+    );
+    let plain_mixed = format!("{code}{lock_with_error}{binary}");
+
+    let plain_concrete = Arc::new(CountingStore::default());
+    let plain_store: Arc<dyn StashStore> = plain_concrete.clone();
+    let mut plain_req = request(&plain_mixed);
+    plain_req.status = ToolResultStatus::Error;
+    plain_req.exit_code = Some(1);
+    let plain_run = PostToolPipeline::run(&plain_req, &cfg, Some(&plain_store));
+    assert_eq!(plain_run.response.disposition, Disposition::NoSavings);
+    assert!(plain_run.fact_guard_violation.is_some());
+    assert_eq!(plain_run.response.output, plain_mixed);
+    assert!(plain_run.response.stash_keys.is_empty());
+    assert_eq!(plain_concrete.len(), 0);
+    assert_eq!(plain_concrete.stash_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(plain_concrete.delete_calls.load(Ordering::Relaxed), 3);
+
+    // Unambiguous colored variant: Stage 2 multi-key writes roll back and
+    // pipeline falls back cleanly to Stage 1 lossless ANSI cleanup.
+    let colored_mixed = plain_mixed
+        .replace(
+            "diff --git a/src/lib.rs b/src/lib.rs\n",
+            "\x1b[1mdiff --git a/src/lib.rs b/src/lib.rs\x1b[m\n",
+        )
+        .replace(
+            "diff --git a/Cargo.lock b/Cargo.lock\n",
+            "\x1b[1mdiff --git a/Cargo.lock b/Cargo.lock\x1b[m\n",
+        )
+        .replace(
+            "diff --git a/assets/logo.png b/assets/logo.png\n",
+            "\x1b[1mdiff --git a/assets/logo.png b/assets/logo.png\x1b[m\n",
+        );
+    let col_concrete = Arc::new(CountingStore::default());
+    let col_store: Arc<dyn StashStore> = col_concrete.clone();
+    let mut col_req = request(&colored_mixed);
+    col_req.status = ToolResultStatus::Error;
+    col_req.exit_code = Some(1);
+    let col_run = PostToolPipeline::run(&col_req, &cfg, Some(&col_store));
+    assert_eq!(col_run.response.disposition, Disposition::Applied);
+    assert_eq!(
+        col_run.response.applied_operations,
+        [AppliedOperation::TerminalCleanup]
+    );
+    assert_eq!(col_run.response.recoverability, Recoverability::Lossless);
+    assert!(col_run.response.stash_keys.is_empty());
+    assert_eq!(col_run.response.output, plain_mixed);
+    assert!(!col_run.response.output.contains('\x1b'));
+    assert_eq!(col_concrete.len(), 0);
+    assert_eq!(col_concrete.stash_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(col_concrete.delete_calls.load(Ordering::Relaxed), 3);
 }

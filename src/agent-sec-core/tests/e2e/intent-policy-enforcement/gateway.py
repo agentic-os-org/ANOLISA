@@ -141,7 +141,7 @@ def exercise(account, source: str, report: Path, cleanup: ExitStack) -> gateway.
         gateway.client_files(row, ca, control.surrogate, account.pw_uid, account.pw_gid)
     section("Gateway 策略发布")
     path = report / "gateway.cedar"
-    path.write_text(gateway.policy_text(secrets))
+    path.write_text(gateway.policy_text(secrets, account.pw_uid))
     lease = gateway.CredentialLease(cli, cleanup)
     name = report.name + "-gateway"
     lease.prepare_publication(path, name)
@@ -172,7 +172,7 @@ def exercise(account, source: str, report: Path, cleanup: ExitStack) -> gateway.
     row.chmod(0o755)
     with start_client(row, account) as process:
         try:
-            # 凭据 Scope 要求非 root owner 和持续 selector；不选择共用 Python 解释器。
+            # Match the authorized probe and owner before releasing its first request.
             scope = lease.scope_for(row / "gateway-probe.py", account.pw_uid)
             binding = sight.ready(scope, policy, process.pid)
             before = gateway.packets(scope)

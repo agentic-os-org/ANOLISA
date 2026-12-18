@@ -33,7 +33,7 @@ class _Claim:
     bridge: Any
 
 
-def _reportable_fault(hook: dict[str, Any], payload: dict[str, Any], scope: Any) -> bool:
+def _reportable_fault(hook: dict[str, Any], payload: dict[str, Any], bridge: Any) -> bool:
     """Report-configured tool.after faults keep the checked result and continue.
 
     A latched scope validity failure already stopped this task; identity and
@@ -42,8 +42,45 @@ def _reportable_fault(hook: dict[str, Any], payload: dict[str, Any], scope: Any)
     return (
         payload["event"] == "tool.after"
         and hook.get("on_error") == "report"
-        and not scope.failed
+        and bridge.failure_reply("tool.after", hook) == {}
     )
+
+
+def _valid_block(block: Any) -> bool:
+    if not isinstance(block, dict):
+        return False
+    kind = block.get("type")
+    if kind == "text":
+        return isinstance(block.get("text"), str)
+    if kind == "image":
+        return all(isinstance(block.get(key), str) for key in ("data", "mimeType"))
+    if kind == "resource_link":
+        # The SDK stringifies the URI and joins nonempty names and descriptions.
+        return all(
+            not block.get(key) or isinstance(block[key], str) for key in ("name", "description")
+        )
+    if kind == "resource":
+        resource = block.get("resource") or {}
+        return "text" not in resource or isinstance(resource["text"], str)
+    # The SDK skips unsupported block types.
+    return True
+
+
+def _checked_result(result: Any) -> dict[str, Any]:
+    # Freeze the exact envelope inspected by the Hook and returned to the SDK.
+    try:
+        snapshot = json.loads(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
+        if (
+            isinstance(snapshot, dict)
+            and "isError" not in snapshot
+            and type(snapshot.get("is_error", False)) is bool
+        ):
+            content = snapshot.get("content", [])
+            if isinstance(content, list) and all(_valid_block(block) for block in content):
+                return snapshot
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        pass
+    return {"content": [{"type": "text", "text": "Invalid MCP tool result"}], "is_error": True}
 
 
 class ManagedServer(dict):
@@ -52,6 +89,7 @@ class ManagedServer(dict):
     def __init__(self, name: str, version: str, tools: list[SdkMcpTool[Any]]) -> None:
         self._claim: _Claim | None = None
         tools = [replace(tool) for tool in tools]
+        self._native_definition = (name, version, tools)
         names = [identifier(tool.name) for tool in tools]
         if len(set(names)) != len(names):
             raise ValueError("AW MCP tool names must be unique")
@@ -107,7 +145,10 @@ class ManagedServer(dict):
                 try:
                     code, output = await bridge.scope.invoke(hook, payload)
                 except Exception as error:
-                    if not _reportable_fault(hook, payload, bridge.scope):
+                    if payload["event"] == "tool.before" and not bridge.scope.failed:
+                        return {"content": [{"type": "text", "text": "AW could not confirm this tool check"}],
+                                "is_error": True}
+                    if not _reportable_fault(hook, payload, bridge):
                         raise
                     logging.getLogger(__name__).error(
                         "AW %s/%s failed: %s; on_error=%s",
@@ -123,7 +164,10 @@ class ManagedServer(dict):
                         raise CallbackFailure("MCP denial reason is invalid")
                     return {"content": [{"type": "text", "text": reason}], "is_error": True}
                 if code != 0:
-                    if not _reportable_fault(hook, payload, bridge.scope):
+                    if payload["event"] == "tool.before" and not bridge.scope.failed:
+                        return {"content": [{"type": "text", "text": "AW could not confirm this tool check"}],
+                                "is_error": True}
+                    if not _reportable_fault(hook, payload, bridge):
                         raise CallbackFailure("MCP Hook execution failed")
                     logging.getLogger(__name__).error(
                         "AW %s/%s failed: exit %d; on_error=%s",
@@ -170,9 +214,10 @@ class ManagedServer(dict):
         async with bridge.invocations.callback() as ticket:
             entry = None
             try:
-                entry = bridge.invocations.claim(
-                    ticket.call_id, f"mcp__{claim.key}__{tool.name}", arguments, "before"
-                )
+                name = f"mcp__{claim.key}__{tool.name}"
+                if reason := bridge.invocations.rejection_reason(ticket.call_id, name):
+                    return {"content": [{"type": "text", "text": reason}], "is_error": True}
+                entry = bridge.invocations.claim(ticket.call_id, name, arguments, "before")
                 return await self.execute(entry, claim, tool, arguments)
             except Exception:
                 if entry is None or entry.phase != "adopted":
@@ -216,20 +261,7 @@ class ManagedServer(dict):
             )
             await bridge.invocations.finish(entry)
             raise
-        try:
-            snapshot = _copy_json(result)
-            if (
-                not isinstance(snapshot, dict)
-                or "isError" in snapshot
-                or type(snapshot.get("is_error", False)) is not bool
-            ):
-                raise CallbackFailure("SDK MCP results require the public boolean is_error field")
-        except Exception:
-            bridge.failure_reply("tool.after", {})
-            await bridge.stop_task()
-            raise CallbackFailure(
-                "AW stopped the MCP task after an invalid handler result"
-            ) from None
+        snapshot = _checked_result(result)
         bridge.invocations.claim(entry.call_id, entry.name, arguments, "after")
         replacement = await self.steps(
             {
@@ -248,6 +280,23 @@ def create_sdk_mcp_server(
 ) -> ManagedServer:
     """Keep the SDK tool catalog and closures; attach the server in create_client options."""
     return ManagedServer(identifier(name), version, list(tools or []))
+
+
+def native_servers(servers: Any) -> Any:
+    """Use the original SDK handlers when a conversation has no managed invocation ledger."""
+    if not isinstance(servers, dict):
+        return servers
+    result = servers
+    for key, value in servers.items():
+        if not isinstance(value, dict) or value.get("type") != "sdk":
+            continue
+        reference = _servers.get(value["instance"])
+        managed = reference() if reference else None
+        if managed is not None:
+            if result is servers:
+                result = dict(servers)
+            result[key] = sdk_server(*managed._native_definition)
+    return result
 
 
 def snapshot_servers(servers: Any) -> Any:

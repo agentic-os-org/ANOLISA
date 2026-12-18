@@ -8,7 +8,7 @@ import re
 import secrets
 import ssl
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 from urllib.request import proxy_bypass_environment
 
 import httpx
@@ -17,13 +17,15 @@ if __package__:
     from aw_sdk.aw_http_hosts import allows_http
     from .aw_claude import CallbackFailure
     from .aw_model_stream import (
-        MAX_FRAME, MessageStream, event_name, relay_log, rewrite_message, sse_fields, sse_frames,
+        MAX_FRAME, MessageStream, decode_json, event_name, json_error_label, relay_log, rewrite_message,
+        sse_fields, sse_frames,
     )
 else:
     from aw_http_hosts import allows_http
     from aw_claude import CallbackFailure
     from aw_model_stream import (
-        MAX_FRAME, MessageStream, event_name, relay_log, rewrite_message, sse_fields, sse_frames,
+        MAX_FRAME, MessageStream, decode_json, event_name, json_error_label, relay_log, rewrite_message,
+        sse_fields, sse_frames,
     )
 
 MAX_REQUEST = 32 * 1024 * 1024
@@ -43,15 +45,6 @@ HOP_HEADERS = {
     "te",
     "trailer",
     "upgrade",
-}
-
-# Some Python decoders include the offending character in escape errors.
-_JSON_ERRORS = {
-    "Expecting value", "Extra data", "Expecting property name enclosed in double quotes",
-    "Expecting ':' delimiter", "Expecting ',' delimiter", "Unterminated string starting at",
-    r"Invalid \escape", r"Invalid \uXXXX escape", "Invalid control character at",
-    "Illegal trailing comma before end of object", "Illegal trailing comma before end of array",
-    "Unexpected UTF-8 BOM (decode using utf-8-sig)",
 }
 
 
@@ -88,6 +81,40 @@ def _normalize_no_proxy_port(rule: str) -> str:
     return rule
 
 
+def model_endpoint(environment: dict[str, str], allow_plaintext_http_hosts: list[str] | None) -> SplitResult:
+    """Validate the effective native endpoint before either transport sends a prompt."""
+    upstream = environment.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip(
+        "/"
+    )
+    parsed = urlsplit(upstream)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "?" in upstream
+        or "#" in upstream
+    ):
+        raise ValueError(
+            "AW requires an HTTP(S) Anthropic base URL without embedded credentials"
+        )
+    granted_http = parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
+    if granted_http and not allows_http(parsed.netloc, allow_plaintext_http_hosts or []):
+        raise ValueError("AW requires TLS for non-loopback model endpoints")
+    if any(
+        environment.get(key) not in {None, "", "0"}
+        for key in (
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        )
+    ):
+        raise ValueError(
+            "AW managed identities currently require the Anthropic Messages transport"
+        )
+    return parsed
+
+
 class ModelRelay:
     """One bounded relay per client; no upstream redirects or direct fallback path."""
 
@@ -96,35 +123,8 @@ class ModelRelay:
         allow_plaintext_http_hosts: list[str] | None = None,
     ) -> None:
         self.bridge = bridge
-        self.upstream = environment.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip(
-            "/"
-        )
-        parsed = urlsplit(self.upstream)
-        if (
-            parsed.scheme not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-            or "?" in self.upstream
-            or "#" in self.upstream
-        ):
-            raise ValueError(
-                "AW requires an HTTP(S) Anthropic base URL without embedded credentials"
-            )
-        granted_http = parsed.scheme == "http" and parsed.hostname not in {"localhost", "127.0.0.1", "::1"}
-        if granted_http and not allows_http(parsed.netloc, allow_plaintext_http_hosts or []):
-            raise ValueError("AW requires TLS for non-loopback model endpoints")
-        if any(
-            environment.get(key) not in {None, "", "0"}
-            for key in (
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            )
-        ):
-            raise ValueError(
-                "AW managed identities currently require the Anthropic Messages transport"
-            )
+        parsed = model_endpoint(environment, allow_plaintext_http_hosts)
+        self.upstream = parsed.geturl()
         self.secret = secrets.token_urlsafe(32)
         proxies = {
             key[:-6].lower(): value
@@ -188,8 +188,7 @@ class ModelRelay:
             if isinstance(error, json.JSONDecodeError) and details["stage"] in {
                 "request_json", "response_json", "sse_frame", "tool_input_json"
             }:
-                details.update(json_err=error.msg if error.msg in _JSON_ERRORS else "Invalid JSON",
-                               json_pos=error.pos)
+                details.update(json_err=json_error_label(error), json_pos=error.pos)
             relay_log(f"failed: {type(error).__name__}", details)
             # Partial responses cannot be turned into an error response. Close
             # the stream and latch the client before any later model request.
@@ -355,7 +354,7 @@ class ModelRelay:
                            data_bytes=len(data), data_lines=count, blocks_open=len(stream.blocks),
                            stream_started=int(stream.started), stream_stopped=int(stream.stopped))
             try:
-                value = json.loads(data.decode("utf-8"))
+                value = decode_json(data.decode("utf-8"))
             except ValueError:
                 details["payload_kind"] = "done" if data == b"[DONE]" else "non_json"
                 raise
@@ -364,8 +363,8 @@ class ModelRelay:
             details.update(stage="stream_event",
                            sse_event=event_name(value.get("type") if isinstance(value, dict) else None))
             for outgoing in await stream.event(value):
-                await send(writer, b"event: " + outgoing["type"].encode() + b"\ndata: "
-                           + json.dumps(outgoing, ensure_ascii=False).encode() + b"\n\n")
+                payload = json.dumps(outgoing, ensure_ascii=False).encode("utf-8", "backslashreplace")
+                await send(writer, b"event: " + outgoing["type"].encode() + b"\ndata: " + payload + b"\n\n")
             details.clear()
             details.update(http_details)
         if not stream.stopped:

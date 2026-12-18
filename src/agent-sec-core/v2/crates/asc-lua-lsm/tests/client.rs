@@ -5,7 +5,7 @@ use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use asc_lua_lsm::{LuaLsmClient, LuaLsmPlan, LuaLsmTranslator, SecurityFs};
+use asc_lua_lsm::{DrainCapability, LuaLsmClient, LuaLsmPlan, LuaLsmTranslator, SecurityFs};
 use asc_policy_target_contracts::TargetDeploymentClient;
 use asc_policy_types::{
     binding::PreparedBinding,
@@ -204,7 +204,7 @@ fn binding_for_pid(path: &Path, pid: u32) -> PreparedBinding {
     let text = format!(
         "forbid(principal, action == SecCore::Action::\"file.read\", resource is SecCore::File) when {{ {condition} }};"
     );
-    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":1},"text":text}})).unwrap();
+    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
     binding.scope.process.pid = pid;
     binding.scope.process.start_time = stat[stat.rfind(')').unwrap() + 1..]
@@ -255,7 +255,7 @@ fn permission_binding(path: &Path, pid: u32, operations: &[&str], tree: bool) ->
             ).unwrap();
         }
     }
-    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":1},"text":text}})).unwrap();
+    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     binding
 }
 
@@ -269,6 +269,12 @@ fn prepared(
         panic!("translation rejected: {outcome:?}");
     };
     client.prepare_apply(&plan).unwrap()
+}
+
+fn rewrite(path: &Path, update: impl FnOnce(&mut serde_json::Value)) {
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    update(&mut value);
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
 #[test]
@@ -360,6 +366,95 @@ fn pure_preparation_and_native_create_update_delete_keep_the_contract() {
     );
     assert_eq!(client.delete(&[next.target]).error, None);
     assert!(kernel.names.lock().unwrap().is_empty());
+}
+
+#[test]
+fn drain_capability_reads_saved_template_evidence_only() {
+    let subject = Probe::start();
+    let directory = supported_test_tempdir();
+    let protected = directory.path().join("config");
+    fs::write(&protected, b"secret").unwrap();
+    let state = directory.path().join("state");
+    let kernel = Arc::new(Kernel::default());
+    let client = LuaLsmClient::new(kernel.clone(), &state);
+    let binding = binding_for_pid(&protected, subject.child.id());
+    let prepared = prepared(&client, &state, &binding);
+    let calls = kernel.calls.lock().unwrap().len();
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
+    assert_eq!(kernel.calls.lock().unwrap().len(), calls);
+    assert_eq!(client.create(&prepared).error, None);
+    let receipt = state.join(format!("{}.json", prepared.target.id));
+    let recorded: serde_json::Value = serde_json::from_slice(&fs::read(&receipt).unwrap()).unwrap();
+    assert_eq!(
+        recorded["template"],
+        json!(asc_lua_lsm_protocol::LUA_LSM_TEMPLATE_REVISION)
+    );
+    let calls = kernel.calls.lock().unwrap().len();
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Supported
+    );
+    assert_eq!(kernel.calls.lock().unwrap().len(), calls);
+
+    // Receipts written before template revisions were recorded are older.
+    rewrite(&receipt, |value| {
+        value.as_object_mut().unwrap().remove("template");
+    });
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unsupported
+    );
+    rewrite(&receipt, |value| value["template"] = json!(1));
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unsupported
+    );
+    // A newer template than this Client understands is not a revision verdict.
+    rewrite(&receipt, |value| {
+        value["template"] = json!(asc_lua_lsm_protocol::LUA_LSM_TEMPLATE_REVISION + 1);
+    });
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
+    rewrite(&receipt, |value| {
+        value["template"] = json!(asc_lua_lsm_protocol::LUA_LSM_TEMPLATE_REVISION);
+    });
+    // Interrupted registration and stale instance evidence are not verdicts.
+    rewrite(&receipt, |value| value["active"] = json!(false));
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
+    rewrite(&receipt, |value| value["active"] = json!(true));
+    rewrite(&receipt, |value| value["instance"] = json!("unknown"));
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
+    rewrite(&receipt, |value| {
+        value["instance"] = json!("0123456789abcdef0123456789abcdef");
+    });
+    rewrite(&receipt, |value| value["boot"] = json!("another-boot"));
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
+    rewrite(&receipt, |value| {
+        value["boot"] = json!(recorded["boot"].as_str().unwrap());
+    });
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Supported
+    );
+    fs::remove_file(&receipt).unwrap();
+    assert_eq!(
+        client.drain_capability(&prepared.target),
+        DrainCapability::Unavailable
+    );
 }
 
 #[test]
@@ -956,7 +1051,7 @@ fn live_kernel_exact_file_alias_existing_fd_update_and_orphan() {
             && resource.path == {} }};"#,
         serde_json::to_string(protected.to_str().unwrap()).unwrap()
     );
-    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":1},"text":text}})).unwrap();
+    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     let TranslationOutcome::Translated(plan) = translator.translate(&binding).unwrap() else {
         panic!("translate");
     };
@@ -1036,7 +1131,7 @@ fn live_kernel_tree_creation_exclusions_and_aliases() {
         when {{ [SecCore::WriteOperation::"write", SecCore::WriteOperation::"delete"].contains(context.input.operation)
             && ({selector}) }} unless {{ {exclusion} }};"#
     );
-    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":1},"text":text}})).unwrap();
+    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     let state = directory.path().join("state");
     let client = LuaLsmClient::new(Arc::new(asc_lua_lsm::NativeSecurityFs::default()), &state);
     let mut installed = Installed {
@@ -1564,7 +1659,7 @@ fn preexisting_descendant_mapping_and_exclusions_follow_policy_scope() {
         serde_json::to_string(root.join("*").to_str().unwrap()).unwrap(),
         serde_json::to_string(path.to_str().unwrap()).unwrap(),
     );
-    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":1},"text":text}})).unwrap();
+    binding.policy.template = serde_json::from_value(json!({"language":"cedar", "content":{"schema":{"schemaId":"seccore.system","revision":3},"text":text}})).unwrap();
     let excluded = prepared(&client, &state, &binding);
     assert_eq!(
         client.create(&excluded).error,

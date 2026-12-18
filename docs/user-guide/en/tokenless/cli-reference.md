@@ -51,6 +51,11 @@ cat response.json | tokenless compress-response
   `after_text`. A dry-run record's `after_chars` and `after_tokens` therefore describe a predicted
   saving, not the bytes emitted (see [Minimum useful payload](#minimum-useful-payload)).
 
+If Stash cannot open or save a removed payload, `compress-schema` and
+`compress-response` report the error on stderr and keep the complete JSON data.
+They emit lossless compaction when it saves tokens and otherwise return the
+original input. Pass `--no-stash` to allow truncation without retrieval.
+
 ### Minimum useful payload
 
 `compress-schema` and `compress-response` have no fixed minimum input size. For
@@ -119,6 +124,13 @@ Operations:
 | `post_tool` | Result kind, tool name, content, status, explicit content origin, carried output optimization, and output capabilities | Output, disposition, detected type, applied operations, recoverability, token counts, and Stash keys |
 | `retrieve` | Hash or Marker plus the Marker set currently visible to the model | Normalized hash and byte-identical payload after authorization |
 
+When an accepted `before_model` compression reuses an existing schema recovery
+payload, its statistics still record the emitted artifact and classify it as
+`retrievable`. Refreshing a payload does not make truncation lossless or transfer
+rollback ownership. Rejected candidates do not acquire emitted-artifact records;
+existing payloads remain available to earlier callers. Historical statistics are
+not rewritten by this correction.
+
 `post_tool` is the only operation that enters `PostToolPipeline`. Current production routing is:
 
 - Retrieve results and interrupted or denied calls bypass compression.
@@ -150,7 +162,7 @@ transformations instead of a configured compressor list.
 `{"kind":"shell"}`, or `{"kind":"tool","name":"tokenless_retrieve"}`. Tool names contain
 1–64 ASCII letters, digits, underscores, or hyphens. Unknown fields, missing recovery, and the former
 `retrieval_available` boolean are rejected. The wire version remains 2; BuildLog uses
-existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send them. Only a static Tool enables recoverable
+existing operation labels and adds no SDK enum. Optional v2 fields (`PreToolCapabilities.post_tool_replacement` and `PostToolRequest.exit_code`, `stderr`, `original_command`, `cwd`) default to backward-compatible behavior when omitted; Core actively consumes `post_tool_replacement`, `exit_code`, and `original_command` (checked alongside `command` against `exclude_commands`), while `stderr` and `cwd` are currently reserved fields accepted for wire compatibility and not yet read by Core (callers can omit them). Because Protocol v2 request payloads enforce `#[serde(deny_unknown_fields)]`, Core must be upgraded before or alongside callers that send any of these fields. Only a static Tool enables recoverable
 BeforeModel schema truncation; shell recovery applies to PostTool and does not add
 or change Agent tools.
 
@@ -294,6 +306,16 @@ Function Calling entries may be OpenAI `{"function": {...}}` wrappers, Gemini
 `{name, description, parameters}` declarations. Do not pass `--batch` for this
 shape; non-function tools and fields outside `tools` are preserved.
 
+If any number cannot retain its exact value during schema parsing (for example,
+`18446744073709551617`, `1.234567890123456789`, or `1e-400`), the CLI only removes
+formatting whitespace when that saves tokens. Every number and string literal,
+description, and batch item is retained. This also applies with `--no-stash` and
+in dry-run mode: no descriptions are stashed, and actual or predicted savings
+reflect only lossless compaction. Numeric text inside strings does not trigger
+this check. The Rust/Python `compress_schema` raw-string API returns the complete
+original bytes as `passthrough` without predicting savings. Neither entry can
+recover precision already lost before the caller supplies JSON.
+
 ```bash
 tokenless compress-schema -f request.json
 ```
@@ -336,7 +358,7 @@ Compress a JSON response:
 tokenless compress-response -f response.json
 ```
 
-JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
+JSON compaction preserves every field, including `debug`/`trace`/`logs`, and retains `null` and empty strings/arrays/objects at every level. Empty array elements keep their positions. A JSON response with repeated member names in any object passes through byte for byte. Record reduction and explicit string, array, and depth limits can still omit content under the existing recovery policy. Common options:
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -404,7 +426,7 @@ tokenless decompress-toon --file payload.toon
 `-f` is the short form of `--file`. Without it, the input is read from standard
 input, which is what the examples above use.
 
-`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
+`compress-toon` supports `--agent-id`, `--session-id`, `--tool-use-id`, and `--min-toon-chars`. When a payload is below the minimum length, has repeated member names in an object, holds a number TOON cannot carry exactly (`1e-400`, `-0.0`, `1e3`, or a decimal longer than an `f64`), or encoding provides no savings, it returns the original JSON and does not record that operation. The exit code is still `0` in these passthrough cases, and the note on stderr is informational only: when scripting, detect whether encoding happened by comparing stdout with the input payload instead of relying on stderr. Passthrough and no-savings runs reproduce the input byte-for-byte on stdout (no trailing newline is added or stripped), so any byte difference means the payload was encoded; checking whether stdout is still valid JSON works as a fallback.
 
 ## `retrieve`
 
@@ -554,10 +576,25 @@ tokenless stats diff --session <session-id>
 tokenless stats status
 tokenless stats enable
 tokenless stats disable
+tokenless stats prune --older-than 30
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats compact
 tokenless stats clear --yes
 ```
 
 Without `--yes`, `stats clear` requires terminal input and output for the confirmation. Automation must pass `--yes` explicitly.
+
+Summary gross savings cover the newest selected records (10,000 by default),
+excluding dry runs. If that window omits stored rows, retrieval costs and net
+savings are omitted because whole-history costs cannot be assigned to the
+window reliably. Text output explains the omission; JSON adds `summary_scope`
+with `records_selected`, `records_total` and `complete`, counted before dry-run
+exclusion. Complete windows retain retrieval and net totals. Counts, records
+and costs are read from one SQLite snapshot; no stored data is migrated.
+The coverage fields describe the compression rows retained in the database.
+During automatic pruning, compression rows and retrieval events can be
+removed at different rates.
+
 
 Dual-run comparison:
 
@@ -566,6 +603,8 @@ tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
 A missing session ID fails with a non-zero exit instead of a 0% comparison, matching `stats diff --session`. `stats summary --limit` must be a positive integer; `--limit 0` is rejected at parse time, matching `stats diff --limit`.
+
+If either session contains an unreadable record within the selected window, the command exits with a query error and prints no comparison. `--limit` selects the newest records in each session before decoding. Older records outside that window do not affect the comparison.
 
 The percentage fields in `stats summary --json` (`chars_saved_percent`, `tokens_saved_percent`) and in `--compare --json` (`saved_percent`) are all computed as a saved amount divided by the original, uncompressed amount; the summary and compare fields clamp the saved amount to zero while `stats diff --json` keeps negative values. See [Measuring savings → Saving-rate field definitions](measuring-savings.md#saving-rate-field-definitions).
 
@@ -588,17 +627,40 @@ tokenless stats diff --session <session-id> \
 | `--sort saved\|time` | Session overview | Largest saving first by default, or newest first |
 | `-U, --context <n>` | Content diff | Unchanged lines around changes, default `3` |
 | `--no-color` | Text output | Disables ANSI colors |
-| `--json` | Any scope | Emits schema `1.0` JSON with structured diff hunks |
+| `--json` | Any scope | Emits schema `1.0` JSON. Session overviews contain only metrics. Record and tool-use reports can include structured diff hunks. |
 
 Content diffing is omitted when either endpoint is unavailable or exceeds 1 MiB, and rendered hunks stop after 500 lines. Take care when using a shared terminal or collecting output because record and tool-use diffs can contain stored source text. See [Measuring savings](measuring-savings.md) and [Configuration and data privacy](configuration-and-privacy.md).
 
-`stats status` reports the local-statistics and SLS switches and their source. The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+`stats status` reports the local-statistics and SLS switches plus the configured `stats.db` row and text retention policies and their source (`env override`, `config file`, or `default`). The current status path does not read the compression switch, so it does not display `compression_enabled`; inspect `TOKENLESS_COMPRESSION_ENABLED` and `~/.tokenless/config.json` for that setting.
+
+Prune old records or stored text payloads, and reclaim SQLite disk space:
+
+```bash
+tokenless stats prune --older-than 30 --json
+tokenless stats prune --older-than 7 --trim-text --compact
+tokenless stats prune
+tokenless stats compact --json
+```
+
+`stats prune` options:
+
+| Option | Behavior |
+|--------|----------|
+| `--older-than <days>` | Positive integer cutoff in days; omitting it applies the effective policy (default `30` days for rows, `7` days for text; exits `2` if both windows are disabled via `0`/`null`) |
+| `--trim-text` | Clear stored before/after text payloads and orphaned `compression_artifacts` while preserving numeric counts and `retrieve_events` |
+| `--compact` | Run best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` after pruning |
+| `--json` | Output schema `1.0` JSON counts (and optional `reclaim` details when `--compact` is set) |
+
+`stats compact` runs best-effort `VACUUM` and non-blocking `PRAGMA wal_checkpoint(TRUNCATE)` while keeping `0600` permissions on `stats.db`. `stats clear --yes` also runs best-effort WAL truncation and `VACUUM` after clearing all tables.
 
 ## Errors and degradation
 
 - CLI errors are written to stderr and return a non-zero exit status.
 - Hooks and plugins normally catch errors and pass through the original response.
 - No compression savings is not an error; the CLI returns the original.
-- Compression may continue after a Stash write failure, but the related truncated content cannot be retrieved.
+- If the Stash database cannot open or save a removed payload, `compress-schema`
+  and `compress-response` report the error and keep the complete JSON data.
+- With `--no-stash`, either command may truncate without retrieval. See
+  [Common input rules](#common-input-rules).
 
 See [Troubleshooting](troubleshooting.md) for input, database, and adapter errors.

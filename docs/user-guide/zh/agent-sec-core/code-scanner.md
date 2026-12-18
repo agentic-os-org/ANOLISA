@@ -34,8 +34,41 @@ agent-sec-cli --socket /run/agent-sec-core/daemon.sock \
 ```
 
 V2 默认引擎使用内嵌 regex 规则。`--mode llm` 会将扫描发送到 daemon 的本地
-Ollama 兼容模型服务。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
+Ollama 兼容模型服务。`--mode` 只接受 `regex` 或 `llm`；其它值会在联系 daemon 前
+由 CLI 本地以用法错误拒绝。V2 尚未支持 `--trace-context` 或写入 code-scan telemetry；依赖
 这些能力的 Agent hook 会在完成迁移前保持延期状态。
+
+### 输入来源通道
+
+`scan-code` 只接受一个来源。`--code` 通过命令行参数传入源码，行为与 V1 相同；由于
+单个参数受 `MAX_ARG_STRLEN` 限制（Linux 上为 128 KiB），较大的源码应使用文件或
+stdin：
+
+```bash
+# 从 UTF-8 文件读取源码。CLI 只在本地解析路径，绝不会把路径发给 daemon。
+agent-sec-cli scan-code --code-file ./large.py --language python
+
+# 从 stdin 读取到 EOF；--code-stdin 是等价别名。
+cat ./large.py | agent-sec-cli scan-code --stdin --language python
+```
+
+`--code`、`--code-file` 和 `--stdin` 互斥。非空的 `--code` 与 `--code-file` 或
+`--stdin` 同时出现，或 `--code-file` 与 `--stdin` 同时出现，都会在访问 daemon 前
+报错。省略或为空的 `--code` 视为未提供，因此 `--code "" --code-file <path>` 会读取
+文件。解析出的源码仍写入 `CodeScanParams.code`，daemon 请求契约保持不变。
+
+文件和 stdin 输入必须是合法 UTF-8，并受 daemon 4 MiB 业务帧上限
+（4194304 字节）约束。该上限约束的是原始读取字节：JSON 转义和请求 envelope 还会
+增加开销，因此未超过 4 MiB 的源码在序列化后仍可能无法投递。CLI 会在连接前于本地
+拒绝这些情况并以非零状态退出：
+
+| 情况 | 消息 |
+|---|---|
+| 所有渠道都没有来源 | `Error: a code source is required (use --code '<source>', --code-file <path>, or --stdin)` |
+| 提供了多个来源渠道 | `Error: --code cannot be combined with --code-file or --stdin` |
+| 文件或 stdin 无法读取 | `agent-sec-cli: cannot read scan-code input: <reason>` |
+| 输入不是合法 UTF-8 | `agent-sec-cli: scan-code input must be valid UTF-8` |
+| 原始输入超过 4 MiB | `agent-sec-cli: scan-code input exceeds the 4 MiB business frame limit` |
 
 ## LLM 模式
 
@@ -47,7 +80,15 @@ Daemon 读取 `AGENT_SEC_OLLAMA_MODEL`（默认 `warden`）及共享的
 `--timeout-ms` 可以主动缩短 client deadline。
 
 模型缺失、推理失败或输出不可解析时，会返回可解析的 `error` 结果并使 CLI 以非零状态退出。
+200 响应解析后的 JSON body 不是 chat 回复（数组、标量或缺少 `message.content` 的对象）时
+同样返回 `error` 结果，summary 会指明 body 形态，例如 `non-object chat response body: array`。
 模型返回 `DENY` 时，扫描成功并返回带有 `llm-judge` finding 的 `warn` 结果。
+
+当模型回复为自由文本而非 JSON 时，回退解析只把 `PASS` 或 `DENY` 作为独立 ASCII 词元采纳，
+词字符为 `[A-Za-z0-9_]`。仅出现在 `PASS_`、`DENY_FLAG` 这类下划线连接片段中的词元不可解析，
+会返回 `error` 结果并使 CLI 以非零状态退出。与词元相邻的中文属于边界中性，行为与 Python CLI
+一致，`PASS中文` 仍按 `PASS` 处理。`error` 结果表示扫描器无法判定；Agent hook 仍可能放行
+扫描器故障，因此不保证所有 hook 都会阻断执行。
 
 ## 环境变量
 
@@ -101,7 +142,9 @@ CODE_SCANNER_MODE=block codex
 CODE_SCANNER_HOOK_ENABLED=false codex
 ```
 
-对于托管服务，将这些变量注入 Agent 进程环境并重启服务。不要为 Cosh、Hermes 或 OpenClaw 配置 `CODE_SCANNER_TIMEOUT`，这些 adapter 不消费该变量。
+托管部署时，请在负责运行 hook 的服务中配置环境变量，修改后重启该服务。如果 Codex TUI 连接到已运行的 app-server，参见 [Codex 配置](index.md#codex)。
+
+不要为 Cosh、Hermes 或 OpenClaw 配置 `CODE_SCANNER_TIMEOUT`，这些 adapter 不消费该变量。
 
 ## 故障与安全语义
 

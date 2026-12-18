@@ -6,10 +6,16 @@ use aw_host::{Event, Invocation, StepOutput};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
+#[derive(Clone)]
+pub(super) struct Replacement {
+    pub input: Value,
+    pub raw: String,
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    input: Option<Value>,
-    denied: bool,
+    pub(super) replacement: Option<Replacement>,
+    pub(super) denied: bool,
 }
 
 impl Runtime {
@@ -21,10 +27,13 @@ impl Runtime {
         invocation: &mut Invocation,
         state: &Mutex<State>,
         last: bool,
-    ) -> Result<Option<Value>> {
-        if original["name"] != "tool.before" || !event.callback_steps().first().is_some_and(|step| {
-            matches!(&step.execution, aw_core::admission::StepExecution::Provider { effects, .. } if effects.iter().any(|effect| effect == "replace_input"))
-        }) {
+    ) -> Result<Option<Replacement>> {
+        if original["name"] != "tool.before"
+            || !event
+                .callback_steps()
+                .iter()
+                .any(|step| step.execution.replaces_input())
+        {
             return Ok(None);
         }
         let mut state = state
@@ -43,14 +52,21 @@ impl Runtime {
                             .iter()
                             .find(|effect| effect["type"] == "replace_input")
                     })
+                    .filter(|_| !state.denied)
                 {
                     let input = effect["input"].clone();
                     let native = aw_adapter::input::native(adapter, &original["native"], &input)
                         .map_err(|_| rejected("input_replacement_native"))?;
+                    let raw = outcome
+                        .replacement_json()
+                        .ok_or_else(|| rejected("input_replacement_missing"))?;
                     event
-                        .input_view(input.clone(), native)
+                        .input_view_json(input.clone(), native, Some(raw))
                         .map_err(|_| rejected("input_replacement_invalid"))?;
-                    state.input = Some(input);
+                    state.replacement = Some(Replacement {
+                        input,
+                        raw: raw.into(),
+                    });
                 }
             }
             Ok(StepOutput::Native(output)) => {
@@ -97,17 +113,30 @@ impl Runtime {
             }
             _ => {}
         }
-        if !last || state.denied {
+        let asks = matches!(&invocation.result, Ok(StepOutput::Provider(outcome))
+            if outcome.as_value()["effects"].as_array().is_some_and(|es| es.iter().any(|e| e["type"] == "ask")));
+        if !last || state.denied || asks {
             return Ok(None);
         }
-        let input = state.input.clone();
-        if let Some(input) = &input {
+        self.publish_input(instance, original, &state)
+    }
+
+    pub(super) fn publish_input(
+        &self,
+        instance: &str,
+        original: &Value,
+        state: &State,
+    ) -> Result<Option<Replacement>> {
+        if state.denied {
+            return Err(rejected("input_replacement_denied"));
+        }
+        if let Some(replacement) = &state.replacement {
             let ledger = self.invocation_ledger(instance)?;
             let mut state = ledger.lock().map_err(|_| rejected("state_poisoned"))?;
             if let Some(ledger) = state.ledger.as_mut() {
-                ledger.rewrite(original, input)?;
+                ledger.rewrite(original, &replacement.input)?;
             }
         }
-        Ok(input)
+        Ok(state.replacement.clone())
     }
 }

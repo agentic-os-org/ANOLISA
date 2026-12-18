@@ -1,11 +1,22 @@
 """Configuration for the ws-ckpt Hermes plugin."""
 
 import os
+import sys
 from dataclasses import dataclass, field
-from typing import List
+from typing import Any, List
 
 # Message truncation length, hardcoded at 80 characters.
 MSG_TRUNCATE_LEN = 80
+
+
+def emit_diagnostic(message: str) -> None:
+    """Print a hook diagnostic even when stdout cannot encode the text."""
+    try:
+        print(message, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe = message.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(safe, flush=True)
 
 
 @dataclass
@@ -35,6 +46,32 @@ def _read_yaml_config() -> dict:
         return {}
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if value contains NUL or any ASCII control character."""
+    return "\x00" in value or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _parse_workspace(raw: Any) -> str:
+    """Return a stripped workspace path from YAML, preserving control chars for rejection."""
+    if isinstance(raw, str):
+        return raw if _has_control_chars(raw) else raw.strip()
+    if isinstance(raw, os.PathLike):
+        path = os.fspath(raw)
+        if not isinstance(path, str):
+            return ""
+        return path if _has_control_chars(path) else path.strip()
+    return ""
+
+
+def _parse_auto_checkpoint(raw: Any) -> bool:
+    """Parse an autoCheckpoint value without coercing composite containers."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (str, int)):
+        return str(raw).strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
 def load_config() -> HermesPluginConfig:
     """Load plugin config. Priority: env vars > config.yaml > defaults.
 
@@ -51,26 +88,47 @@ def load_config() -> HermesPluginConfig:
     yaml_cfg = _read_yaml_config()
 
     # workspace: env > yaml > empty (no fallback — caller must handle absence)
-    env_ws = os.environ.get("WS_CKPT_WORKSPACE", "").strip()
-    yaml_ws = str(yaml_cfg.get("workspace", "")).strip() if yaml_cfg.get("workspace") else ""
-    workspace = env_ws or yaml_ws
+    env_ws_raw = os.environ.get("WS_CKPT_WORKSPACE", "")
+    if isinstance(env_ws_raw, str) and _has_control_chars(env_ws_raw):
+        emit_diagnostic(
+            "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters"
+        )
+        workspace = ""
+    else:
+        env_ws = env_ws_raw.strip() if isinstance(env_ws_raw, str) else ""
+        yaml_ws = _parse_workspace(yaml_cfg.get("workspace"))
+        workspace = env_ws or yaml_ws
+        if _has_control_chars(workspace):
+            emit_diagnostic(
+                "[ws-ckpt] Ignoring invalid workspace configuration containing NUL or control characters"
+            )
+            workspace = ""
 
     # autoCheckpoint: env > yaml > False
-    env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip().lower()
-    if env_auto:
-        auto_checkpoint = env_auto in ("true", "1", "yes", "on")
-    else:
-        auto_checkpoint = bool(yaml_cfg.get("autoCheckpoint", False))
+    env_auto = os.environ.get("WS_CKPT_AUTO_CHECKPOINT", "").strip()
+    raw_auto = env_auto or yaml_cfg.get("autoCheckpoint", False)
+    auto_checkpoint = _parse_auto_checkpoint(raw_auto)
 
     # cronSchedules: yaml only (no env override)
     from .cron import validate_cron_expr
     raw_cron = yaml_cfg.get("cronSchedules")
     cron_schedules: List[str] = []
     if isinstance(raw_cron, list):
-        valid = [str(e) for e in raw_cron if e and validate_cron_expr(str(e))]
-        skipped = [str(e) for e in raw_cron if e and not validate_cron_expr(str(e))]
+        valid: List[str] = []
+        skipped: List[Any] = []
+        for entry in raw_cron:
+            if isinstance(entry, str):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                if validate_cron_expr(entry):
+                    valid.append(entry)
+                else:
+                    skipped.append(entry)
+            elif entry is not None:
+                skipped.append(entry)
         if skipped:
-            print(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}", flush=True)
+            emit_diagnostic(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}")
         cron_schedules = valid
 
     return HermesPluginConfig(

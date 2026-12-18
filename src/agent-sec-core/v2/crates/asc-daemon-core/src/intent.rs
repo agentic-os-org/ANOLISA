@@ -1,14 +1,15 @@
-//! Unapproved proposals from authenticated peers within bounded input budgets.
-//! Execution permits remain held after connection timeouts until execution ends.
+//! Unapproved proposals and advisory reviews from authenticated peers within bounded input budgets.
 
-use std::collections::BTreeSet;
+mod drift;
+mod observations;
+mod trajectory;
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use asc_intent::{CommandInput, CommandPolicyOutcome};
 use asc_intent::{
     IntentError, PolicyError, ProposalContext, ProposalError, ProposalOutcome, TaskInput,
-    propose_task,
 };
 use asc_model_client::provider::{ModelProvider, ProviderError};
 use sha2::{Digest as _, Sha256};
@@ -21,7 +22,7 @@ pub enum IntentServiceError {
     /// Invalid task, lifetime or materials.
     #[error("invalid intent input")]
     InvalidArgument,
-    /// Input budget or actual execution capacity is exhausted.
+    /// An input, output or background queue limit was exceeded.
     #[error("intent capacity exhausted")]
     ResourceExhausted,
     /// Configuration is unavailable or the model returned no valid intent.
@@ -41,6 +42,8 @@ pub struct IntentInput {
     pub task: String,
     /// Requested lifetime in seconds.
     pub ttl: u32,
+    /// Optional agent category to embed in the generated policy.
+    pub agent_type: Option<String>,
 }
 
 /// Initial proposal use case shared by the daemon composition root.
@@ -49,7 +52,8 @@ pub struct IntentService {
     provider: Arc<dyn ModelProvider>,
     model: String,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
-    executing: Mutex<BTreeSet<u32>>,
+    observer: Mutex<Option<observations::Observer>>,
+    trajectory: Arc<Mutex<trajectory::Journal>>,
 }
 
 impl IntentService {
@@ -63,14 +67,15 @@ impl IntentService {
             provider,
             model,
             clock: Arc::new(clock),
-            executing: Mutex::new(BTreeSet::new()),
+            observer: Mutex::new(None),
+            trajectory: Arc::default(),
         }
     }
 
     /// Generates a candidate without approval or authorization.
     ///
     /// `request_id` must be server-generated and `peer` must come from authenticated transport.
-    /// The cancellation callback reads live control state; a blocked provider retains its permit.
+    /// The cancellation callback reads live control state even after model dispatch.
     ///
     /// # Errors
     /// Returns no candidate on invalid input, exhausted limits, cancellation, expiry,
@@ -91,13 +96,16 @@ impl IntentService {
             }
         };
         check()?;
-        let _permit = self.acquire(peer.uid())?;
         let created_at = (self.clock)();
         if input.task.len() > 64 * 1024 {
             return Err(IntentServiceError::ResourceExhausted);
         }
         if input.task.trim().is_empty() || !(1..=1800).contains(&input.ttl) {
             return Err(IntentServiceError::InvalidArgument);
+        }
+        if let Some(name) = input.agent_type.as_deref() {
+            asc_intent::validate_task_agent_type(name)
+                .map_err(|_| IntentServiceError::InvalidArgument)?;
         }
         if self.model.trim().is_empty()
             || self.model.len() > 256
@@ -130,12 +138,13 @@ impl IntentService {
                     u64::try_from(remaining).map_err(|_| IntentServiceError::DeadlineExceeded)?,
                 ),
         );
-        let result = propose_task(
+        let result = asc_intent::propose_task_for_agent(
             self.provider.as_ref(),
             &self.model,
             &task,
             &context,
             model_deadline,
+            input.agent_type.as_deref(),
         );
         check()?;
         if (self.clock)() >= expires_at {
@@ -162,18 +171,17 @@ impl IntentService {
         Ok(outcome)
     }
 
-    /// Proposes Cedar for one command, sharing the per-UID and global limits of task proposals.
+    /// Proposes Cedar for one command.
     ///
     /// The peer must come from an authenticated transport; no PAP read, PDP call, execution or
-    /// persisted policy. A blocked model call keeps its slot; results are dropped on cancellation
-    /// or timeout.
+    /// persisted policy. Results are dropped on cancellation or timeout.
     ///
     /// # Errors
     /// Invalid input, exhausted limits, service failures, cancellation and timeouts all return no
     /// candidate.
     pub fn propose_command(
         &self,
-        peer: PeerCredentials,
+        _peer: PeerCredentials,
         input: &CommandInput,
         deadline: Instant,
         cancelled: impl Fn() -> bool,
@@ -200,7 +208,6 @@ impl IntentService {
         {
             return Err(IntentServiceError::Unavailable);
         }
-        let _permit = self.acquire(peer.uid())?;
         check()?;
         let result =
             asc_intent::propose_command(self.provider.as_ref(), &self.model, input, deadline);
@@ -208,31 +215,41 @@ impl IntentService {
         result.map_err(|error| proposal_error(&error))
     }
 
-    fn acquire(&self, uid: u32) -> Result<ExecutionPermit<'_>, IntentServiceError> {
-        let mut executing = self
-            .executing
-            .lock()
-            .map_err(|_| IntentServiceError::Unavailable)?;
-        if executing.len() >= 4 || !executing.insert(uid) {
+    /// Independent review uses the same provider as proposals.
+    pub(crate) fn review(&self, system: &str, input: &str, deadline: Instant) -> Option<String> {
+        self.provider
+            .complete(&self.model, system, input, deadline)
+            .ok()
+    }
+
+    /// Extract untrusted task fields under the authenticated request's deadline.
+    ///
+    /// # Errors
+    /// Rejects invalid input, model failures, cancellation and late results.
+    pub fn extract(
+        &self,
+        _peer: PeerCredentials,
+        task: &str,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<asc_intent::requirements::Suggestions, IntentServiceError> {
+        use asc_daemon_protocol::intent::INTENT_TASK_BYTES;
+        if task.len() > INTENT_TASK_BYTES {
             return Err(IntentServiceError::ResourceExhausted);
         }
-        Ok(ExecutionPermit {
-            executing: &self.executing,
-            uid,
-        })
-    }
-}
-
-struct ExecutionPermit<'a> {
-    executing: &'a Mutex<BTreeSet<u32>>,
-    uid: u32,
-}
-
-impl Drop for ExecutionPermit<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut executing) = self.executing.lock() {
-            executing.remove(&self.uid);
+        if task.trim().is_empty() || task.contains('\0') {
+            return Err(IntentServiceError::InvalidArgument);
         }
+        let deadline = deadline.min(Instant::now() + asc_intent::INTENT_BUDGET);
+        if cancelled() || Instant::now() >= deadline {
+            return Err(IntentServiceError::DeadlineExceeded);
+        }
+        let response =
+            asc_intent::requirements::extract(self.provider.as_ref(), &self.model, task, deadline);
+        if cancelled() || Instant::now() >= deadline {
+            return Err(IntentServiceError::DeadlineExceeded);
+        }
+        response.map_err(|e| proposal_error(&ProposalError::Intent(e)))
     }
 }
 
@@ -258,7 +275,6 @@ fn proposal_error(error: &ProposalError) -> IntentServiceError {
 mod tests {
     use super::*;
     use asc_model_client::provider::FakeProvider;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn service() -> IntentService {
         IntentService::new(
@@ -270,6 +286,7 @@ mod tests {
 
     fn input(ttl: u32) -> IntentInput {
         IntentInput {
+            agent_type: None,
             task: "Read /work/report.csv".into(),
             ttl,
         }
@@ -294,7 +311,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_executions_keep_per_uid_and_global_capacity_until_provider_returns() {
+    fn same_uid_overlaps_beyond_four_calls_and_discards_cancelled_results() {
         let (entered, started) = std::sync::mpsc::channel();
         let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         let cancelled = std::sync::atomic::AtomicBool::new(false);
@@ -307,39 +324,40 @@ mod tests {
             || 2_000_000_000,
         );
         std::thread::scope(|threads| {
-            let jobs: Vec<_> = (0..4)
-                .map(|uid| {
+            let jobs: Vec<_> = (1..=12)
+                .map(|pid| {
                     let service = &service;
                     let cancelled = &cancelled;
                     threads.spawn(move || {
-                        service.propose(
-                            PeerCredentials::new(uid, uid, 1),
-                            "blocked",
-                            input(1),
-                            Instant::now() + Duration::from_secs(5),
-                            || cancelled.load(std::sync::atomic::Ordering::Relaxed),
-                        )
+                        let peer = PeerCredentials::new(0, 0, pid);
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let stopped = || cancelled.load(std::sync::atomic::Ordering::Relaxed);
+                        if pid % 2 == 0 {
+                            service
+                                .extract(peer, "Read logs", deadline, stopped)
+                                .map(|_| ())
+                        } else {
+                            service
+                                .propose(
+                                    peer,
+                                    &format!("blocked-{pid}"),
+                                    input(60),
+                                    deadline,
+                                    stopped,
+                                )
+                                .map(|_| ())
+                        }
                     })
                 })
                 .collect();
-            for _ in 0..4 {
-                started.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
+            // Every call must reach the provider before any call can return.
+            let all_started = jobs
+                .iter()
+                .all(|_| started.recv_timeout(Duration::from_secs(2)).is_ok());
             cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-            for uid in [0, 1, 8] {
-                assert!(matches!(
-                    service.propose(
-                        PeerCredentials::new(uid, uid, 2),
-                        "next",
-                        input(1),
-                        Instant::now() + Duration::from_secs(5),
-                        || false
-                    ),
-                    Err(IntentServiceError::ResourceExhausted)
-                ));
-            }
             *release.0.lock().unwrap() = true;
             release.1.notify_all();
+            assert!(all_started, "a concurrent request never reached the model");
             for job in jobs {
                 assert!(matches!(
                     job.join().unwrap(),
@@ -347,12 +365,10 @@ mod tests {
                 ));
             }
         });
-        assert!(service.executing.lock().unwrap().is_empty());
-        assert!(service.acquire(0).is_ok());
     }
 
     #[test]
-    fn invalid_input_expiry_and_provider_errors_leave_no_capacity_or_candidate() {
+    fn invalid_input_expiry_and_provider_errors_return_no_candidate() {
         let service = service();
         for ttl in [0, 1801] {
             assert!(matches!(
@@ -386,7 +402,6 @@ mod tests {
             ),
             Err(IntentServiceError::Unavailable)
         ));
-        assert!(service.executing.lock().unwrap().is_empty());
         assert_eq!(
             proposal_error(&ProposalError::Policy(PolicyError::TooLarge)),
             IntentServiceError::ResourceExhausted
@@ -415,23 +430,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn execution_limits_include_root_and_release_only_on_drop() {
-        let service = service();
-        let permits: Vec<_> = (0..4).map(|uid| service.acquire(uid).unwrap()).collect();
-        assert!(matches!(
-            service.acquire(0),
-            Err(IntentServiceError::ResourceExhausted)
-        ));
-        assert!(matches!(
-            service.acquire(5),
-            Err(IntentServiceError::ResourceExhausted)
-        ));
-        drop(permits);
-        assert!(service.acquire(0).is_ok());
-        assert!(service.executing.lock().unwrap().is_empty());
-    }
-
     #[derive(Default)]
     struct ReadReply(std::sync::atomic::AtomicUsize);
     impl ModelProvider for ReadReply {
@@ -445,7 +443,7 @@ mod tests {
             use serde_json::json;
             self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let input: serde_json::Value = serde_json::from_str(input).unwrap();
-            assert_eq!(input["task"]["text"], "Read /work/report.csv");
+            assert_eq!(input["task"]["text"], "[L1] Read /work/report.csv");
             assert!(input.get("paths").is_none());
             let policy = "permit(principal, action == SecCore::Action::\"file.read\", resource is SecCore::File) when { resource.path == \"/work/report.csv\" };";
             Ok(json!({"policy":policy,"unresolved":[]}).to_string())
@@ -476,40 +474,6 @@ mod tests {
                 assert!(matches!(result, Err(IntentServiceError::DeadlineExceeded)));
             }
             assert_eq!(provider.0.load(Ordering::Relaxed), 1);
-            assert!(service.executing.lock().unwrap().is_empty());
         }
-    }
-
-    struct Panicking;
-    impl ModelProvider for Panicking {
-        fn complete(&self, _: &str, _: &str, _: &str, _: Instant) -> Result<String, ProviderError> {
-            panic!("fixture provider unwind");
-        }
-    }
-
-    #[test]
-    fn unwind_releases_execution_but_poisoned_accounting_stays_closed() {
-        let service = IntentService::new(Arc::new(Panicking), "fixture".into(), || 2_000_000_000);
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| {
-                let _ = service.propose(
-                    PeerCredentials::new(0, 0, 1),
-                    "panic",
-                    input(1800),
-                    Instant::now() + Duration::from_secs(5),
-                    || false,
-                );
-            }))
-            .is_err()
-        );
-        assert!(service.acquire(0).is_ok());
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _lock = service.executing.lock().unwrap();
-            panic!("fixture poison");
-        }));
-        assert!(matches!(
-            service.acquire(0),
-            Err(IntentServiceError::Unavailable)
-        ));
     }
 }

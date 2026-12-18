@@ -5,7 +5,7 @@ use asc_policy_types::authoring::PolicySource;
 use asc_policy_types::binding::BindingView;
 use asc_policy_types::error::ValidationError;
 use asc_policy_types::policy::{PolicyDetails, PreparedPolicy};
-use asc_policy_types::scope::{PolicyReference, PreparedScope, ScopeDeletion, ScopeSelector};
+use asc_policy_types::scope::PreparedScope;
 
 use crate::{Principal, PrincipalRole};
 
@@ -188,6 +188,17 @@ impl<T> From<Page<T>> for ResourcePage<T> {
 /// apply server-owned authorization. Implementations must delegate domain
 /// semantics to PAP rather than reimplementing them.
 pub trait PolicyAdministration: Send + Sync {
+    /// Read one complete request-policy generation under the policy read authority.
+    ///
+    /// # Errors
+    /// Denies unauthorized access and unavailable stores without returning partial data.
+    fn authorization_snapshot(
+        &self,
+        _principal: &Principal,
+    ) -> Result<asc_policy_types::cedar::AuthorizationPolicySet, PolicyAdministrationError> {
+        Err(PolicyAdministrationError::Forbidden)
+    }
+
     /// Creates one Policy with a server-generated identity.
     ///
     /// # Errors
@@ -244,17 +255,6 @@ pub trait PolicyAdministration: Send + Sync {
         revision: Revision,
     ) -> Result<PreparedPolicy, PolicyAdministrationError>;
 
-    /// Creates an assignment with exact policy references and optional process owner attribution.
-    /// # Errors
-    /// Returns validation, admission, authorization or reference errors.
-    fn create_scope_assignment(
-        &self,
-        principal: &Principal,
-        selector: &ScopeSelector,
-        policies: &[PolicyReference],
-        owner_uid: Option<u32>,
-    ) -> Result<PreparedScope, PolicyAdministrationError>;
-
     /// Reads an immutable assignment and its lifecycle status.
     ///
     /// # Errors
@@ -276,16 +276,6 @@ pub trait PolicyAdministration: Send + Sync {
         offset: u32,
     ) -> Result<ResourcePage<PreparedScope>, PolicyAdministrationError>;
 
-    /// Requests discovery termination and cleanup of owned Bindings.
-    ///
-    /// # Errors
-    /// Returns authorization, conflict, not-found, or internal failures.
-    fn delete_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<ScopeDeletion, PolicyAdministrationError>;
-
     /// Reads one current Binding spec and lifecycle status.
     ///
     /// # Errors
@@ -306,15 +296,6 @@ pub trait PolicyAdministration: Send + Sync {
         limit: u32,
         offset: u32,
     ) -> Result<ResourcePage<BindingView>, PolicyAdministrationError>;
-
-    /// Explicitly retries failed work owned by a Scope.
-    /// # Errors
-    /// Returns authorization, not-found, admission, or internal failures.
-    fn retry_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<PreparedScope, PolicyAdministrationError>;
 }
 
 impl<R> PolicyAdministration for PapService<R>
@@ -370,6 +351,14 @@ where
             .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))
     }
 
+    fn authorization_snapshot(
+        &self,
+        principal: &Principal,
+    ) -> Result<asc_policy_types::cedar::AuthorizationPolicySet, PolicyAdministrationError> {
+        require_policy_administrator(principal)?;
+        PapService::authorization_policies(self).map_err(|error| project_pap_error(error, None))
+    }
+
     fn list_policies(
         &self,
         principal: &Principal,
@@ -396,26 +385,6 @@ where
             .map_err(|error| project_pap_error(error, Some(NotFoundResource::PolicyRevision)))
     }
 
-    fn create_scope_assignment(
-        &self,
-        principal: &Principal,
-        selector: &ScopeSelector,
-        policies: &[PolicyReference],
-        owner_uid: Option<u32>,
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        for reference in policies {
-            let policy =
-                PapService::get_policy(self, &reference.policy_id, reference.policy_revision)
-                    .map_err(|error| {
-                        project_pap_error(error, Some(NotFoundResource::ReferencedPolicyRevision))
-                    })?;
-            require_credential_authority(principal, policy.uses_credentials())?;
-        }
-        PapService::create_scope_assignment(self, selector, policies, owner_uid)
-            .map_err(|error| project_pap_error(error, None))
-    }
-
     fn get_scope(
         &self,
         principal: &Principal,
@@ -438,27 +407,6 @@ where
             .map_err(|error| project_pap_error(error, None))
     }
 
-    fn delete_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<ScopeDeletion, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        let scope = match PapService::get_scope(self, id) {
-            Ok(scope) => scope,
-            Err(PapError::NotFound) => {
-                return Ok(ScopeDeletion {
-                    scope_id: id.clone(),
-                    completed: true,
-                });
-            }
-            Err(error) => return Err(project_pap_error(error, Some(NotFoundResource::Scope))),
-        };
-        require_credential_authority(principal, scope.uses_credentials())?;
-        PapService::delete_scope_snapshot(self, &scope)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Scope)))
-    }
-
     fn get_binding(
         &self,
         principal: &Principal,
@@ -479,19 +427,6 @@ where
         PapService::list_bindings(self, limit, offset)
             .map(Into::into)
             .map_err(|error| project_pap_error(error, None))
-    }
-
-    fn retry_scope(
-        &self,
-        principal: &Principal,
-        id: &ResourceId,
-    ) -> Result<PreparedScope, PolicyAdministrationError> {
-        require_policy_administrator(principal)?;
-        let scope = PapService::scope_for_retry(self, id)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Scope)))?;
-        require_credential_authority(principal, scope.uses_credentials())?;
-        PapService::retry_scope_snapshot(self, &scope)
-            .map_err(|error| project_pap_error(error, Some(NotFoundResource::Scope)))
     }
 }
 

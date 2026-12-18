@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn gateway_input_binds_the_checked_prompt_to_its_native_run() {
+    let binding = NativeContext {
+        target: "gateway".into(),
+        instance_id: "instance".into(),
+        cwd: "/tmp".into(),
+    };
+    let mut native = json!({"hook":"before_agent_run","trigger":"user","session_id":"s","run_id":"r","prompt":"hello"});
+    let event = OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .unwrap();
+    assert_eq!(event["turn_id"], "r");
+    assert_eq!(event["session_id"], "s");
+    assert_eq!(event["input"], json!({"text":"hello"}));
+    native["hook"] = json!("llm_input");
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+    native["hook"] = json!("before_agent_run");
+    native["trigger"] = json!("cron");
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+    native["trigger"] = json!("user");
+    native["run_id"] = Value::Null;
+    assert!(OpenClaw
+        .normalize(&binding, "input.submit", &native)
+        .is_err());
+}
+
+#[test]
 fn final_gate_admission_requires_an_explicit_verified_model_api() {
     let mut settings = json!({"agents":{"defaults":{"model":{"primary":"fixture/model"}}},
         "models":{"providers":{"fixture":{"api":"openai-completions"}}}});
@@ -84,6 +114,8 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
     let steps: Vec<_> = ["observe", "compress"]
         .into_iter()
         .map(|id| AdmittedStep {
+            assurance: None,
+            post_permission: false,
             event: "tool.after".into(),
             step_id: id.into(),
             provider: "fixture".into(),
@@ -125,6 +157,11 @@ fn generated_profile_marks_only_the_admitted_replacement_step() {
         .contains_key("security.violation"));
     prepared.version = "2026.9.6".into();
     prepared.bundle_verified = true;
+    assert!(prepared.capabilities().events.contains_key("input.submit"));
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
     prepared.settings["agents"]["defaults"]["model"]["primary"] = json!("fixture/model");
     prepared.settings["models"]["providers"]["fixture"]["api"] = json!("openai-completions");
     assert!(prepared
@@ -227,7 +264,7 @@ fn normalized_events_obey_provider_contract_and_scope_call_ids_to_runs() {
     let protocol = aw_provider::Protocol::new().unwrap();
     protocol
         .bind_invocation(
-            json!({"api_version":"aw-provider/v1alpha1","method":"invoke",
+            json!({"api_version":"aw-provider/v1alpha2","method":"invoke",
         "request_id":"request","operation":"check","config_revision":"a".repeat(64),
         "budget_ms":1000,"allowed_effects":["observe","block"],"config":{},"event":first}),
         )
@@ -258,6 +295,17 @@ fn lifecycle_callbacks_keep_session_and_end_reason() {
         instance_id: "instance".into(),
         cwd: "/work".into(),
     };
+    let mut compact = json!({"hook":"session_before_compact","session_id":"session",
+        "compaction":{"id":"operation","trigger":"unknown"}});
+    let event = OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .unwrap();
+    assert_eq!(event["compaction"], compact["compaction"]);
+    assert_eq!(event["native"], json!({}));
+    compact["hook"] = json!("after_compaction");
+    assert!(OpenClaw
+        .normalize(&binding, "compact.before", &compact)
+        .is_err());
     for (event, hook, reason) in [
         ("session.start", "session_start", Value::Null),
         (
@@ -272,5 +320,35 @@ fn lifecycle_callbacks_keep_session_and_end_reason() {
         assert_eq!(value["session_id"], "session");
         assert_eq!(value["native"]["reason"], reason);
         assert!(value.get("tool").is_none());
+    }
+}
+
+#[test]
+fn approval_snapshot_binds_native_identity_exact_input_and_directory() {
+    let binding = NativeContext {
+        target: "agent".into(),
+        instance_id: "instance".into(),
+        cwd: "/workspace".into(),
+    };
+    let mut event = json!({"hook":"aw_exec_approval","session_id":"session","run_id":"run",
+        "call_id":"native-call","name":"exec","input":{"command":"pwd"},
+        "raw_input_json":r#"{ "command" : "pwd" }"#,"cwd":"/workspace"});
+    let out = OpenClaw.normalize(&binding, "tool.before", &event).unwrap();
+    assert_eq!(out["session_id"], "session");
+    assert_eq!(out["tool"]["call_id"], "native-call");
+    assert_eq!(out["tool"]["raw_input_json"], event["raw_input_json"]);
+    assert_eq!(out["tool"]["cwd"], "/workspace");
+    for (key, value) in [
+        ("cwd", json!("relative")),
+        ("cwd", json!("/other")),
+        ("call_id", Value::Null),
+        ("run_id", json!("")),
+        ("raw_input_json", json!("{}")),
+        ("name", json!("other")),
+    ] {
+        let original = event[key].take();
+        event[key] = value;
+        assert!(OpenClaw.normalize(&binding, "tool.before", &event).is_err());
+        event[key] = original;
     }
 }

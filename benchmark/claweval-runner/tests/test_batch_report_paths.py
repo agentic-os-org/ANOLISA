@@ -1,0 +1,249 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import importlib.util
+import os
+import sys
+from argparse import Namespace
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _script(name: str, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(
+        f"batch_report_{name}", SCRIPTS / f"{name}.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _batch(root: Path, name: str, modified: int) -> Path:
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "batch_results.json").write_text("[]", encoding="utf-8")
+    os.utime(directory, (modified, modified))
+    return directory
+
+
+def _newer_single(root: Path) -> None:
+    directory = root / "single-task"
+    directory.mkdir(parents=True)
+    (directory / "trial.jsonl").write_text("{}", encoding="utf-8")
+    os.utime(directory, (300, 300))
+
+
+def test_default_summary_ignores_newer_single_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    root = tmp_path / "claw-eval" / "traces"
+    _batch(root, "old-batch", 100)
+    expected = _batch(root, "new-batch", 200)
+    _newer_single(root)
+    assert module.find_latest_trace_dir(tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "configured", ["traces", "custom-traces", "absolute", "direct-batch"]
+)
+def test_config_summary_resolves_usable_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: str
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    config_dir = tmp_path / "claw-eval"
+    config_dir.mkdir()
+    root = config_dir / (configured if configured != "absolute" else "absolute-root")
+    expected = _batch(root, "batch", 100)
+    _newer_single(root)
+    trace_value = str(root) if configured == "absolute" else configured
+    if configured == "direct-batch":
+        trace_value = str(expected)
+    config = config_dir / "config.yaml"
+    config.write_text(f"defaults:\n  trace_dir: {trace_value}\n", encoding="utf-8")
+    args = Namespace(input=None, config=str(config))
+    assert module.resolve_input(args) == expected / "batch_results.json"
+
+
+def test_explicit_input_remains_authoritative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    path = tmp_path / "custom.json"
+    assert (
+        module.resolve_input(Namespace(input=str(path), config="missing.yaml")) == path
+    )
+
+
+def test_no_completed_batch_reports_no_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    _newer_single(tmp_path / "claw-eval" / "traces")
+    monkeypatch.setattr(module, "DEFAULT_BASE_DIR", tmp_path)
+    with pytest.raises(SystemExit) as error:
+        module.resolve_input(Namespace(input=None, config=None))
+    assert error.value.code == 1
+    assert "Use --input" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_analysis_chooses_batch_before_judge_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    direct: bool,
+) -> None:
+    module = _script("analyze", monkeypatch)
+    root = tmp_path / "traces"
+    expected = _batch(root, "batch", 100)
+    (expected / "trace-1.jsonl").write_text("{}", encoding="utf-8")
+    _newer_single(root)
+    if direct:
+        root = expected
+        (root / "sessions").mkdir()
+    output_base = tmp_path / "results"
+    settings = {
+        "trace_dir": str(root),
+        "tasks_dir": str(tmp_path),
+        "judge_api_key": "",
+        "judge_model_id": "",
+    }
+    monkeypatch.setattr(module, "load_config", lambda *args: settings)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "--output-dir", str(output_base)]
+    )
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 1
+    output = capsys.readouterr().err
+    assert f"Using latest trace dir: {expected}" in output.splitlines()
+    assert "judge api_key not configured" in output
+    assert not (output_base / "batch").exists()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_archived_batch_renders_summary_without_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    direct: bool,
+) -> None:
+    module = _script("analyze", monkeypatch)
+    root = tmp_path / "traces"
+    expected = _batch(root, "batch", 100)
+    _newer_single(root)
+    if direct:
+        root = expected
+    output_base = tmp_path / "results"
+    settings = {
+        "trace_dir": str(root),
+        "tasks_dir": str(tmp_path),
+        "judge_api_key": "",
+        "judge_model_id": "",
+    }
+    monkeypatch.setattr(module, "load_config", lambda *args: settings)
+    monkeypatch.setattr(
+        sys, "argv", ["analyze.py", "--output-dir", str(output_base)]
+    )
+
+    module.main()
+
+    output_dir = output_base / "batch"
+    assert (output_dir / "summary.txt").is_file()
+    assert (output_dir / "summary.csv").is_file()
+    assert (output_dir / "report.json").is_file()
+    assert "Summary: 0 tasks, 0 passed (0.0%)" in (output_dir / "summary.txt").read_text(
+        encoding="utf-8"
+    )
+    output = capsys.readouterr().err
+    assert f"Using latest trace dir: {expected}" in output.splitlines()
+    assert "Step 2: Reading" in output
+    assert "Step 3: Building summary table" in output
+
+
+def test_analysis_without_batch_stops_before_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _script("analyze", monkeypatch)
+    _newer_single(tmp_path)
+    monkeypatch.setattr(
+        module, "load_config", lambda *args: {"trace_dir": str(tmp_path)}
+    )
+    monkeypatch.setattr(sys, "argv", ["analyze.py"])
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 1
+    assert "no batch results found" in capsys.readouterr().err
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["single-task"]
+
+
+@pytest.mark.parametrize(
+    "target", ["batch", "config", "selected-batch", "report", "hardlink", "symlink"]
+)
+def test_summary_refuses_to_overwrite_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    config = tmp_path / "config.yaml"
+    config.write_text("defaults:\n  trace_dir: run\n", encoding="utf-8")
+    report = tmp_path / "trial.json"
+    report.write_text('{"trace_file":"T001.jsonl","status":"succ"}', encoding="utf-8")
+    original = {path: path.read_bytes() for path in (batch, config, report)}
+    args = ["--input", str(batch), "--format", "csv"]
+    if target in ("config", "selected-batch"):
+        args = ["--config", str(config)]
+    output = {"config": config, "report": report}.get(target, batch)
+    if target in ("hardlink", "symlink"):
+        output = tmp_path / "summary.csv"
+        try:
+            if target == "hardlink":
+                output.hardlink_to(batch)
+            else:
+                output.symlink_to(batch)
+        except OSError as error:
+            pytest.skip(f"{target} unavailable: {error}")
+    argv = ["summarize_results.py", *args, "-r", str(tmp_path), "-o", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "--output would overwrite" in captured.err
+    assert not captured.out
+    for path, content in original.items():
+        assert path.read_bytes() == content
+
+
+def test_summary_replaces_unrelated_output_beside_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    batch = _batch(tmp_path, "run", 100) / "batch_results.json"
+    output = tmp_path / "summary.csv"
+    output.write_text("previous summary", encoding="utf-8")
+    argv = ["summarize_results.py", "-i", str(batch), "-f", "csv", "-o", str(output)]
+    monkeypatch.setattr(sys, "argv", [*argv, "-r", str(tmp_path), "-c", "unused.yaml"])
+    module.main()
+    assert output.read_bytes().startswith(b"Task ID,Task Name,")
+    assert batch.read_bytes() == b"[]"

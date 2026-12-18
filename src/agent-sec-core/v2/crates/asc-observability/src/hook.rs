@@ -70,6 +70,7 @@ const BEFORE_AGENT_RUN_METRICS: &[&str] = &[
     "system_prompt",
     "user_input",
     "pii_scan_input_sha256",
+    "prompt_scan_input_sha256",
     "history_messages_count",
     "images_count",
     "context_window_utilization",
@@ -211,7 +212,7 @@ mod tests {
     /// Counts asserted against a live v1 `observability_hook_metric_allowlist()`.
     #[test]
     fn metric_counts_match_v1() {
-        assert_eq!(ObservabilityHook::BeforeAgentRun.metric_names().len(), 9);
+        assert_eq!(ObservabilityHook::BeforeAgentRun.metric_names().len(), 10);
         assert_eq!(ObservabilityHook::BeforeLlmCall.metric_names().len(), 10);
         assert_eq!(ObservabilityHook::AfterLlmCall.metric_names().len(), 14);
         assert_eq!(ObservabilityHook::BeforeToolCall.metric_names().len(), 3);

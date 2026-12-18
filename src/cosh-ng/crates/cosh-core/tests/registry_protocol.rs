@@ -692,6 +692,378 @@ fn registry_extensions_path_copy_requires_preflight_commit() {
     assert_eq!(relisted["data"].as_array().unwrap().len(), 0);
 }
 
+fn copy_tree(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let target = destination.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[test]
+fn registry_commit_noop_update_interrupted_switch_keeps_installation() {
+    let home = tempfile::tempdir().expect("temp home");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.upd",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+
+    let install = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(install["success"], true, "{install}");
+    let install_operation = install["data"]["operation_id"].as_str().unwrap();
+    let fingerprint = install["data"]["capability_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": install_operation,
+            "fingerprint": fingerprint,
+        }),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+
+    let store = home.path().join(".copilot-shell/extensions");
+    let managed = store.join(".managed/example.upd");
+    let metadata: Value =
+        serde_json::from_str(&std::fs::read_to_string(managed.join("installation.json")).unwrap())
+            .unwrap();
+
+    // Crash-window fixture: the atomic update switch moved the only
+    // installation copy into the rollback slot and left a staging duplicate,
+    // with a prepared no-op (changed=false) update operation on record.
+    let operation_id = "6f9619ff-8b86-d011-b42d-00cf4fc964ff";
+    let rollback = store.join(".rollback").join(operation_id);
+    let staging = store.join(".staging").join(operation_id);
+    std::fs::rename(&managed, &rollback).unwrap();
+    copy_tree(&rollback, &staging);
+    let revision = "a".repeat(40);
+    for (root, consent_reference) in [
+        (&rollback, install_operation.to_string()),
+        (&staging, operation_id.to_string()),
+    ] {
+        let mut interrupted = metadata.clone();
+        interrupted["sourceKind"] = serde_json::json!("git-https");
+        interrupted["sourceIdentity"] = serde_json::json!("https://example.com/upd.git");
+        interrupted["requestedRef"] = Value::Null;
+        interrupted["resolvedRevision"] = serde_json::json!(revision);
+        interrupted["consentReference"] = serde_json::json!(consent_reference);
+        std::fs::write(
+            root.join("installation.json"),
+            serde_json::to_vec_pretty(&interrupted).unwrap(),
+        )
+        .unwrap();
+    }
+    let operation = serde_json::json!({
+        "schemaVersion": 1,
+        "preflight": {
+            "operation_id": operation_id,
+            "action": "update",
+            "name": "example.upd",
+            "version": "1.0.0",
+            "source_kind": "git-https",
+            "source_identity": "https://example.com/upd.git",
+            "requested_ref": Value::Null,
+            "resolved_revision": revision,
+            "previous_version": "1.0.0",
+            "previous_revision": revision,
+            "previous_content_digest": metadata["contentDigest"].clone(),
+            "previous_capability_fingerprint": metadata["capabilityFingerprint"].clone(),
+            "content_digest": metadata["contentDigest"].clone(),
+            "capability_fingerprint": fingerprint,
+            "capabilities": [],
+            "capabilities_added": [],
+            "capabilities_removed": [],
+            "capability_fingerprint_changed": false,
+            "consent_required": false,
+            "changed": false,
+            "diagnostics": [],
+            "risk_summary": {
+                "execution": [],
+                "instruction": [],
+                "authorization": [],
+                "credential": [],
+                "filesystem": []
+            },
+            "expected_desired_state": "enabled",
+            "expected_effective_state": "unchanged",
+            "expected_activation": "immediate",
+            "reused_consent_reference": install_operation
+        },
+        "preparedAt": chrono::Utc::now().to_rfc3339()
+    });
+    std::fs::create_dir_all(store.join(".operations")).unwrap();
+    std::fs::write(
+        store.join(format!(".operations/{operation_id}.json")),
+        serde_json::to_vec_pretty(&operation).unwrap(),
+    )
+    .unwrap();
+
+    let commit = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": operation_id,
+            "fingerprint": fingerprint,
+        }),
+        home.path(),
+        None,
+    );
+
+    assert_eq!(commit["success"], true, "{commit}");
+    assert_eq!(commit["data"]["action"], "update", "{commit}");
+    assert_eq!(commit["data"]["changed"], false, "{commit}");
+    assert_eq!(
+        commit["data"]["reused_consent_reference"],
+        install_operation
+    );
+    // Resuming the interrupted no-op update must keep the only installation
+    // copy instead of deleting it while reporting success.
+    assert!(managed.join("payload").is_dir());
+    assert!(managed.join("installation.json").is_file());
+    assert!(!rollback.exists());
+    assert!(!staging.exists());
+    assert!(!store
+        .join(format!(".operations/{operation_id}.json"))
+        .exists());
+    let receipt = run_registry_request_with_context(
+        "extensions",
+        "result",
+        serde_json::json!({"operation_id": operation_id}),
+        home.path(),
+        None,
+    );
+    assert_eq!(receipt["success"], true, "{receipt}");
+    assert_eq!(receipt["data"]["changed"], false, "{receipt}");
+    // The state reference stays consistent: the extension still lists.
+    let listed =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert_eq!(listed["success"], true, "{listed}");
+    let names: Vec<_> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|extension| extension["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"example.upd"), "{listed}");
+}
+
+#[test]
+fn registry_link_commit_installs_consent_matching_extension_in_untrusted_workspace() {
+    let home = tempfile::tempdir().expect("temp home");
+    let project = tempfile::tempdir().expect("temp project");
+    let source = project.path().join("lk");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(
+        source.join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.dev",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"},
+            "contextFiles":[{"id":"runbook","path":"context.md","required":true}]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(source.join("context.md"), "LINKED CONTEXT").unwrap();
+
+    let preflight = run_registry_request_with_context(
+        "extensions",
+        "link-preflight",
+        serde_json::json!({"source": source}),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    assert_eq!(preflight["data"]["consent_required"], true, "{preflight}");
+    let operation_id = preflight["data"]["operation_id"].as_str().unwrap();
+
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": operation_id,
+            "fingerprint": preflight["data"]["capability_fingerprint"],
+        }),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+    assert_eq!(committed["data"]["action"], "link", "{committed}");
+
+    let listed = run_registry_request_with_context(
+        "extensions",
+        "list",
+        Value::Null,
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(listed["success"], true, "{listed}");
+    let items = listed["data"].as_array().unwrap().clone();
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["name"], "example.dev", "{listed}");
+    assert_eq!(items[0]["source"], "link", "{listed}");
+    assert_eq!(items[0]["desired_state"], "enabled", "{listed}");
+
+    let store = home.path().join(".copilot-shell/extensions");
+    let installation = store.join(".managed/example.dev");
+    assert!(installation.join("payload").is_dir());
+    assert!(std::fs::symlink_metadata(installation.join("payload"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let staging_entries = std::fs::read_dir(store.join(".staging"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(staging_entries, 0);
+    assert!(!store
+        .join(format!(".operations/{operation_id}.json"))
+        .exists());
+    assert!(store
+        .join(format!(".operations/{operation_id}.result.json"))
+        .exists());
+
+    let result = run_registry_request_with_context(
+        "extensions",
+        "result",
+        serde_json::json!({"operation_id": operation_id}),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["data"]["name"], "example.dev", "{result}");
+}
+
+#[test]
+fn registry_extensions_cancel_rejects_committed_and_unknown_operations() {
+    let home = tempfile::tempdir().expect("temp home");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.managed",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+
+    let preflight = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    let pending_id = preflight["data"]["operation_id"].as_str().unwrap();
+
+    let pending_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": pending_id}),
+        home.path(),
+        None,
+    );
+    assert_eq!(pending_cancel["success"], true, "{pending_cancel}");
+    assert_eq!(pending_cancel["data"]["cancelled"], true);
+    assert!(!home
+        .path()
+        .join(".copilot-shell/extensions/.managed/example.managed")
+        .exists());
+
+    let committed_preflight = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(
+        committed_preflight["success"], true,
+        "{committed_preflight}"
+    );
+    let committed_id = committed_preflight["data"]["operation_id"]
+        .as_str()
+        .unwrap();
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": committed_id,
+            "fingerprint": committed_preflight["data"]["capability_fingerprint"],
+        }),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+
+    let committed_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": committed_id}),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed_cancel["success"], false, "{committed_cancel}");
+    assert!(
+        committed_cancel["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("extension_operation_already_committed:"),
+        "{committed_cancel}"
+    );
+    let listed =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert!(
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|extension| extension["name"] == "example.managed"),
+        "committed installation must survive a rejected cancel: {listed}"
+    );
+
+    let unknown_cancel = run_registry_request_with_context(
+        "extensions",
+        "cancel",
+        serde_json::json!({"operation_id": "deadbeef-0000-4000-8000-000000000000"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(unknown_cancel["success"], false, "{unknown_cancel}");
+    assert!(
+        unknown_cancel["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("extension_operation_not_found:"),
+        "{unknown_cancel}"
+    );
+}
+
 #[test]
 fn registry_commit_rolls_back_when_required_runtime_health_fails() {
     let home = tempfile::tempdir().expect("temp home");
@@ -737,10 +1109,13 @@ fn registry_commit_rolls_back_when_required_runtime_health_fails() {
         .as_str()
         .unwrap()
         .starts_with("extension_candidate_validation_failed:"));
-    assert!(!home
-        .path()
-        .join(".copilot-shell/extensions/.managed/example.unhealthy")
-        .exists());
+    let root = home.path().join(".copilot-shell/extensions");
+    let id = preflight["data"]["operation_id"].as_str().unwrap();
+    assert!(!root.join(".managed/example.unhealthy").exists());
+    assert!(!root.join(format!(".operations/{id}.json")).exists());
+    assert!(!root.join(".staging").join(id).exists());
+    assert!(!root.join(format!(".rollback/{id}.commit.json")).exists());
+    assert!(source_root.path().join("cosh-extension.json").is_file());
     let listed =
         run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
     assert!(listed["data"].as_array().unwrap().is_empty(), "{listed}");

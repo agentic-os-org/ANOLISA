@@ -1,6 +1,6 @@
 {
   "name": "anolisa-os-skills",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "skills": [
     "ai/install-claude-code",
     "ai/install-hermes",
@@ -10,7 +10,10 @@
     "ai/qwenpaw-usage",
     "ai/setup-mcp",
     "aliyun/aliyun-ecs",
+    "devops/docker-admin",
     "devops/kernel-dev",
+    "devops/mysql-admin",
+    "devops/redis-admin",
     "devops/sysom-agentsight",
     "devops/sysom-diagnosis",
     "others/anolisa-guide",

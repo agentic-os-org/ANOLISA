@@ -51,6 +51,7 @@ fn matrix_capabilities() -> BTreeMap<String, AdapterCapabilities> {
                 .map(|(e, fx)| (e.clone(), fx.as_object().unwrap().keys().cloned().collect()))
                 .collect();
             let caps = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.clone(),
                 version: "catalog/v1".into(),
                 entrypoint: "native".into(),
@@ -108,7 +109,7 @@ fn base_document() -> Value {
     }
     let stdio = |argv: &str| json!({"type": "stdio", "argv": [argv], "location": "agent"});
     doc["spec"]["providers"]["policy"] = json!({
-        "protocol": "aw-provider/v1alpha1", "transport": stdio("/does-not-exist/policy"),
+        "protocol": "aw-provider/v1alpha2", "transport": stdio("/does-not-exist/policy"),
         "timeout_ms": 250, "max_output_bytes": 4096, "config": {"threshold": 0.75}
     });
     doc["spec"]["providers"]["boolean"] = json!({
@@ -154,6 +155,7 @@ fn hook_cap(
     failure_actions: &[FailureAction],
 ) -> HookPointCapability {
     HookPointCapability {
+        post_permission: false,
         mode,
         effects: effects.to_vec(),
         failure_actions: failure_actions.to_vec(),

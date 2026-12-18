@@ -24,26 +24,37 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
 
 
-def selected_task_ids(run_dir):
+def selected_tasks(run_dir):
+    finished = None
     for path in (
         os.path.join(os.path.dirname(run_dir), "selection.json"),
         os.path.join(run_dir, "run_metadata.json"),
     ):
         if os.path.isfile(path):
             with open(path, encoding="utf-8") as selection_file:
-                ids = json.load(selection_file).get("instance_ids")
+                evidence = json.load(selection_file)
+            if finished is None:
+                # The sweep's selection describes its current attempt. Only fall
+                # back to the runner's end time in a metadata-only collection.
+                finished = (
+                    evidence.get("attempt_complete") is True
+                    if os.path.basename(path) == "selection.json"
+                    else bool(evidence.get("ended_at"))
+                )
+            ids = evidence.get("instance_ids")
             if (
                 isinstance(ids, list)
                 and ids
                 and all(isinstance(iid, str) and iid for iid in ids)
             ):
-                return set(ids)
-    return None
+                return set(ids), finished
+    return None, False
 
 
 def unscored_cells(evals, runs, seen_runs):
@@ -51,15 +62,22 @@ def unscored_cells(evals, runs, seen_runs):
     roots = {runs or evals}
     if runs is None and os.path.basename(os.path.normpath(evals)) == "eval":
         roots.add(os.path.dirname(os.path.normpath(evals)))
-    manifests = set()
+    arms = set()
     for root in roots:
-        manifests.update(
-            glob.glob(f"{root}/**/out/repeat-*/arm-*/selection.json", recursive=True)
+        arms.update(
+            glob.glob(
+                f"{glob.escape(root)}/**/out/repeat-*/arm-*",
+                recursive=True,
+            )
         )
-    for path in sorted(manifests):
-        arm_dir = os.path.dirname(path)
+    for arm_dir in sorted(arms):
         run_dir = os.path.join(arm_dir, "run")
         if os.path.abspath(run_dir) in seen_runs:
+            continue
+        if not (
+            os.path.isfile(os.path.join(arm_dir, "selection.json"))
+            or os.path.isfile(os.path.join(run_dir, "run_metadata.json"))
+        ):
             continue
         match = re.fullmatch(
             r"repeat-(\d+)", os.path.basename(os.path.dirname(arm_dir))
@@ -67,16 +85,17 @@ def unscored_cells(evals, runs, seen_runs):
         arm_match = re.fullmatch(r"arm-([a-z])", os.path.basename(arm_dir))
         if not match or not arm_match:
             continue
-        selected = selected_task_ids(run_dir)
+        selected, finished = selected_tasks(run_dir)
         if selected is None:
-            raise SystemExit(f"selected task denominator is missing: {path}")
-        with open(path, encoding="utf-8") as manifest:
-            finished = json.load(manifest).get("attempt_complete") is True
+            raise SystemExit(f"selected task denominator is missing: {arm_dir}")
         preds_path = os.path.join(run_dir, "preds.json")
         submitted = 0
         if os.path.isfile(preds_path):
             with open(preds_path, encoding="utf-8") as predictions:
-                preds = json.load(predictions)
+                try:
+                    preds = json.load(predictions)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    raise SystemExit(f"invalid predictions document: {preds_path}") from None
             if not isinstance(preds, (dict, list)):
                 raise SystemExit(f"invalid predictions document: {preds_path}")
             submitted = len(preds)
@@ -105,19 +124,25 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     """Read every per-arm SWE-bench report under a collected eval tree.
 
     Layout: ``<evals>/<host>/repeat-<n>-arm-<x>/evaluate/<model>.<run-id>.json``.
+    Only exact cell names count. Warn and skip suffixed copies such as
+    repeat-1-arm-a.backup so they cannot complete a pending evaluation.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
     """
     out = []
     seen_runs = set()
     for path in sorted(
-        glob.glob(f"{evals}/**/repeat-*-arm-*/evaluate/*.json", recursive=True)
+        glob.glob(
+            f"{glob.escape(evals)}/**/repeat-*-arm-*/evaluate/*.json",
+            recursive=True,
+        )
     ):
         if f"{os.sep}logs{os.sep}" in path:
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
-        m = re.search(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
+        m = re.fullmatch(r"repeat-(\d+)-arm-([a-z])", os.path.basename(cell_root))
         if not m:
+            print(f"skipping noncanonical evaluation: {cell_root}", file=sys.stderr)
             continue
         marker = ""
         if os.path.exists(marker_path):
@@ -153,15 +178,14 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 f"cannot bind evaluation to current predictions: {path}; supply --runs, "
                 "or --allow-legacy for explicitly unverified historical reports"
             )
-        host = "unknown"
-        hm = re.search(r"(host\d)", path)
-        if hm:
-            host = hm.group(1)
+        host_dir = os.path.dirname(cell_root)
+        if os.path.basename(host_dir) == "eval":
+            host_dir = os.path.dirname(host_dir)
         try:
             doc = json.load(open(path))
         except (OSError, json.JSONDecodeError):
             continue
-        selected = selected_task_ids(run_dir)
+        selected, _ = selected_tasks(run_dir)
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
@@ -182,7 +206,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         seen_runs.add(run_key)
         out.append(
             {
-                "host": host,
+                "host": os.path.basename(host_dir),
                 "evaluation_status": "scored",
                 "unscored": [],
                 "selected": len(selected) if selected is not None else None,
@@ -200,6 +224,24 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
+    # Keep machine names until both scored reports and pending selections have
+    # contributed. Only then is it safe to pool by fleet slot.
+    machines = collections.defaultdict(set)
+    for cell in out:
+        name = cell["host"]
+        slot = name.split("-", 1)[0]
+        # Keep numbered slots in sync with analyze_runs and analyze_reproducibility.
+        if re.fullmatch(r"host[0-9]+", slot):
+            machines[slot].add(name)
+            cell["host"] = slot
+        elif cell["evaluation_status"] == "scored":
+            cell["host"] = "unknown"
+    for slot, names in sorted(machines.items()):
+        if len(names) > 1:
+            raise SystemExit(
+                f"ambiguous fleet slot {slot}: {', '.join(sorted(names))}; "
+                "select a single fleet collection"
+            )
     return out
 
 
@@ -326,7 +368,7 @@ def main():
             for iid, n in fail_counter.most_common(20)
         ],
     }
-    os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
     with open(args.out, "w") as fh:
         fh.write(json.dumps(doc, indent=2) + "\n")
     print(f"wrote {args.out}")

@@ -9,7 +9,8 @@ let manager: BtrfsManager;
 let executor: { init: ReturnType<typeof vi.fn>; list: ReturnType<typeof vi.fn>; rollback: ReturnType<typeof vi.fn> };
 
 beforeEach(async () => {
-  manager = new BtrfsManager({ workspace: "/ws", autoCheckpoint: false });
+  const config = { workspace: "/ws", autoCheckpoint: false };
+  manager = new BtrfsManager(config);
   executor = {
     init: vi.fn().mockResolvedValue(ok("")),
     list: vi.fn().mockResolvedValue(ok(JSON.stringify(good))),
@@ -19,11 +20,27 @@ beforeEach(async () => {
   await manager.initialize("/ws");
   pluginState.manager = manager;
   pluginState.environmentReady = true;
+  pluginState.resolvedConfig = config;
 });
 
 afterEach(() => {
   pluginState.manager = null;
   pluginState.environmentReady = false;
+  pluginState.resolvedConfig = null;
+});
+
+it.each(["snapshot-a", "uncached"])("does not display %s after deletion during list", async (snapshot) => {
+  let finish!: (result: ReturnType<typeof ok>) => void;
+  executor.list.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+  const pending = handleListCheckpoints();
+  manager.getStore().remove(snapshot);
+  finish(ok(JSON.stringify([{ snapshot }])));
+  const response = await pending;
+  expect(response.isError).toBe(true);
+  expect(response.text).toMatch(/retry/i);
+  expect(response.text).not.toContain(snapshot);
+  executor.list.mockResolvedValueOnce(ok("[]"));
+  expect((await handleListCheckpoints()).isError).toBe(false);
 });
 
 it.each(["{truncated", "", "null", "{}", '"not a list"', "[null]", "[{}]"])(

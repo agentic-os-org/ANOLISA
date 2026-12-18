@@ -28,6 +28,11 @@ class _FakeReader:
         self.calls.append(kwargs)
         return self.candidates
 
+    def query_correlation_candidates_page(
+        self, **kwargs: object
+    ) -> tuple[list[_Candidate], bool]:
+        return self.query_correlation_candidates(**kwargs), False
+
 
 def _record(
     *,
@@ -660,15 +665,16 @@ def test_fallback_mode_does_not_match_pii_scan_by_raw_text_prefix_or_suffix() ->
     assert result == []
 
 
-def test_fallback_mode_matches_pii_scan_by_request_text_hash() -> None:
+@pytest.mark.parametrize("category", ["pii_scan", "prompt_scan"])
+def test_fallback_mode_matches_by_request_text_hash(category: str) -> None:
     prompt = "联系我 alice@example.com"
     text_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     reader = _FakeReader(
         [
             _Candidate(
                 _event(
-                    event_id="pii-hash",
-                    category="pii_scan",
+                    event_id="matching-hash",
+                    category=category,
                     run_id=None,
                     tool_call_id=None,
                     details={"request": {"text_sha256": text_sha256}},
@@ -699,8 +705,48 @@ def test_fallback_mode_matches_pii_scan_by_request_text_hash() -> None:
         )
     )
 
-    assert [item.event.event_id for item in result] == ["pii-hash"]
+    assert [item.event.event_id for item in result] == ["matching-hash"]
     assert result[0].match_reason == "field+time"
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+def test_zero_run_prompt_and_pii_use_distinct_scan_inputs(redacted: bool) -> None:
+    prompt = " \t联系  alice@example.com\r\n"
+    trimmed = hashlib.sha256(prompt.strip().encode()).hexdigest()
+    original = hashlib.sha256(prompt.encode()).hexdigest()
+    metrics = {"prompt": prompt, "pii_scan_input_sha256": original}
+    if redacted:
+        metrics.update(prompt="[REDACTED]", prompt_scan_input_sha256=trimmed)
+    record = _record(
+        hook="before_agent_run",
+        run_id=ZERO_RUN_ID,
+        tool_call_id=None,
+        observed_at_epoch=100.0,
+        metrics=metrics,
+    )
+    # The closer candidates have the other scanner's digest.
+    candidates = [
+        _Candidate(
+            _event(
+                event_id=name,
+                category=category,
+                run_id=None,
+                tool_call_id=None,
+                details={"request": {"text_sha256": digest}},
+            ),
+            timestamp_epoch=timestamp,
+        )
+        for name, category, digest, timestamp in (
+            ("wrong-prompt", "prompt_scan", original, 100.0),
+            ("wrong-pii", "pii_scan", trimmed, 100.0),
+            ("prompt", "prompt_scan", trimmed, 99.5),
+            ("pii", "pii_scan", original, 99.5),
+        )
+    ]
+    service = SecurityCorrelationService(_FakeReader(candidates))
+    expected = [[("prompt", "field+time"), ("pii", "field+time")]]
+    assert _result_signatures([service.find_correlated(record)]) == expected
+    assert _result_signatures(service.find_correlated_many([record])) == expected
 
 
 def test_before_agent_run_fallback_matches_pii_scan_by_input_hash() -> None:
@@ -998,3 +1044,218 @@ def test_fallback_mode_skips_skill_ledger_even_when_basename_would_match() -> No
     )
 
     assert result == []
+
+
+# Mirrors SecurityEventRepository's candidate page cap. Hardcoded so this
+# regression test runs (and fails) against an unmodified main, where the
+# constant is not importable.
+_REPOSITORY_PAGE_CAP = 1000
+
+
+class _CappedReader:
+    """Models SecurityEventRepository.query_correlation_candidates.
+
+    Applies the same filters, timestamp ordering and page cap as the SQLite
+    repository so a test can exercise the truncation boundary deterministically.
+    """
+
+    def __init__(self, candidates: list[_Candidate]) -> None:
+        self._candidates = candidates
+
+    def query_correlation_candidates(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: "list[str] | tuple[str, ...] | None" = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> list[_Candidate]:
+        return self._select(
+            session_id,
+            categories,
+            run_id,
+            tool_call_id,
+            tool_call_ids,
+            since_epoch,
+            until_epoch,
+        )[:_REPOSITORY_PAGE_CAP]
+
+    def query_correlation_candidates_page(
+        self,
+        *,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None = None,
+        tool_call_id: str | None = None,
+        tool_call_ids: "list[str] | tuple[str, ...] | None" = None,
+        since_epoch: float | None = None,
+        until_epoch: float | None = None,
+    ) -> tuple[list[_Candidate], bool]:
+        selected = self._select(
+            session_id,
+            categories,
+            run_id,
+            tool_call_id,
+            tool_call_ids,
+            since_epoch,
+            until_epoch,
+        )
+        return (
+            selected[:_REPOSITORY_PAGE_CAP],
+            len(selected) >= _REPOSITORY_PAGE_CAP,
+        )
+
+    def _select(
+        self,
+        session_id: str,
+        categories: tuple[str, ...],
+        run_id: str | None,
+        tool_call_id: str | None,
+        tool_call_ids: "list[str] | tuple[str, ...] | None",
+        since_epoch: float | None,
+        until_epoch: float | None,
+    ) -> list[_Candidate]:
+        selected = [
+            candidate
+            for candidate in self._candidates
+            if candidate.event.session_id == session_id
+            and candidate.event.category in categories
+            and (run_id is None or candidate.event.run_id == run_id)
+            and (tool_call_id is None or candidate.event.tool_call_id == tool_call_id)
+            and (
+                tool_call_ids is None
+                or candidate.event.tool_call_id in tuple(tool_call_ids)
+            )
+            and (since_epoch is None or candidate.timestamp_epoch >= since_epoch)
+            and (until_epoch is None or candidate.timestamp_epoch <= until_epoch)
+        ]
+        selected.sort(
+            key=lambda candidate: (candidate.timestamp_epoch, candidate.event.event_id)
+        )
+        return selected
+
+
+def _truncation_fixture() -> tuple[list[_Candidate], list[ObservabilityRecordFields]]:
+    early = [
+        _Candidate(
+            _event(
+                event_id=f"early-{index}",
+                category="code_scan",
+                tool_call_id="tool-early",
+            ),
+            timestamp_epoch=float(index),
+        )
+        for index in range(_REPOSITORY_PAGE_CAP)
+    ]
+    late = _Candidate(
+        _event(event_id="late", category="skill_ledger", tool_call_id="tool-late"),
+        timestamp_epoch=5000.0,
+    )
+    records = [
+        _record(tool_call_id="tool-early", observed_at_epoch=100.0),
+        _record(tool_call_id="tool-late", observed_at_epoch=5000.0),
+    ]
+    return early + [late], records
+
+
+def test_batch_exact_mode_matches_single_record_results_when_page_truncates() -> None:
+    candidates, records = _truncation_fixture()
+    single = [
+        SecurityCorrelationService(_CappedReader(candidates)).find_correlated(record)
+        for record in records
+    ]
+    batch = SecurityCorrelationService(_CappedReader(candidates)).find_correlated_many(
+        records
+    )
+
+    assert _result_signatures(batch) == _result_signatures(single)
+    assert [item.event.event_id for item in batch[1]] == ["late"]
+
+
+def _fallback_truncation_fixture() -> (
+    tuple[list[_Candidate], list[ObservabilityRecordFields]]
+):
+    session = "session-1"
+
+    def _filler(event_id: str, timestamp_epoch: float) -> _Candidate:
+        return _Candidate(
+            _event(
+                event_id=event_id,
+                category="code_scan",
+                session_id=session,
+                run_id=None,
+                tool_call_id=None,
+                details={"request": {"code": f"filler-{event_id}"}},
+            ),
+            timestamp_epoch=timestamp_epoch,
+        )
+
+    # Filler events sit in the batch-only parts of the merged window: below the
+    # early record's lower bound and above the late record's match. Each single
+    # record window stays under the page cap, but the merged window does not.
+    early_fillers = [
+        _filler(f"early-fill-{index}", 90.0 + index / 1000.0) for index in range(600)
+    ]
+    late_fillers = [
+        _filler(f"late-fill-{index}", 114.0 + index / 1000.0) for index in range(600)
+    ]
+    match_early = _Candidate(
+        _event(
+            event_id="match-early",
+            category="code_scan",
+            session_id=session,
+            run_id=None,
+            tool_call_id=None,
+            details={"request": {"code": "cmd-a"}},
+        ),
+        timestamp_epoch=100.0,
+    )
+    match_late = _Candidate(
+        _event(
+            event_id="match-late",
+            category="code_scan",
+            session_id=session,
+            run_id=None,
+            tool_call_id=None,
+            details={"request": {"code": "cmd-b"}},
+        ),
+        timestamp_epoch=114.9,
+    )
+    records = [
+        _record(
+            hook="before_tool_call",
+            session_id=session,
+            run_id=None,
+            tool_call_id=None,
+            observed_at_epoch=100.0,
+            metrics={"parameters": {"command": "cmd-a"}},
+        ),
+        _record(
+            hook="before_tool_call",
+            session_id=session,
+            run_id=None,
+            tool_call_id=None,
+            observed_at_epoch=105.0,
+            metrics={"parameters": {"command": "cmd-b"}},
+        ),
+    ]
+    return early_fillers + [match_early] + late_fillers + [match_late], records
+
+
+def test_batch_fallback_mode_matches_single_record_results_when_page_truncates() -> (
+    None
+):
+    candidates, records = _fallback_truncation_fixture()
+    single = [
+        SecurityCorrelationService(_CappedReader(candidates)).find_correlated(record)
+        for record in records
+    ]
+    batch = SecurityCorrelationService(_CappedReader(candidates)).find_correlated_many(
+        records
+    )
+
+    assert _result_signatures(batch) == _result_signatures(single)
+    assert [item.event.event_id for item in batch[1]] == ["match-late"]

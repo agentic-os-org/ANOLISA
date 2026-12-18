@@ -25,6 +25,8 @@ fn prepared(profile: &Profile, mode: &str) -> Prepared {
 
 fn action(event: &str) -> AdmittedStep {
     AdmittedStep {
+        assurance: None,
+        post_permission: false,
         event: event.into(),
         step_id: "record".into(),
         provider: "fixture".into(),
@@ -36,6 +38,32 @@ fn action(event: &str) -> AdmittedStep {
             effects: vec!["observe".into()],
         },
     }
+}
+
+#[test]
+fn compact_requires_managed_chat_with_the_pinned_internal_gateway() {
+    let profile = Profile::new("plugins: {}\n");
+    let mut prepared = prepared(&profile, "auto");
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
+    prepared.revision = VERIFIED_GATEWAY.into();
+    assert_eq!(
+        prepared.capabilities().events["compact.before"],
+        ["observe"]
+    );
+    prepared.gateway = true;
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
+    prepared.gateway = false;
+    prepared.input.options.reloadable = true;
+    assert!(!prepared
+        .capabilities()
+        .events
+        .contains_key("compact.before"));
 }
 
 #[test]
@@ -202,7 +230,7 @@ fn hermes_gateway_refuses_skill_check_for_each_failure_action() {
         .clone();
     config["spec"]["agents"]["hermes"] = json!({"adapter":"hermes","argv":["hermes","chat"]});
     config["spec"]["providers"]["security"] = json!({
-        "protocol":"aw-provider/v1alpha1",
+        "protocol":"aw-provider/v1alpha2",
         "transport":{"type":"stdio","location":"agent","argv":["/bin/true"]},
         "timeout_ms":1000,"max_output_bytes":4096,"config":{}
     });

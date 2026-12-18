@@ -29,16 +29,20 @@ fail closed；没有 device/inode fallback。
 该 token 标识 writable-subvolume generation，不标识 subvolume 内每一次普通内容写入。
 
 登记路径可由 workspace owner 替换，因此它只是 daemon 保存的 user-facing representation。
-V2 在 identity 与 create 前执行 point-in-time symlink mapping check。空 workspace 判断与实际
-snapshot 一律使用内部 `data_root/ws_id`，不会通过可替换的登记路径读取另一个对象。
-generation check 与 backend create 在同一组 daemon lock 下作用于内部 live subvolume。
+V2 在 identity 与 create 前执行 point-in-time symlink mapping check。daemon 持有同一组锁，
+在内部 `data_root/ws_id` 指向的当前可写子卷上检查代次并创建快照。
 
 ## Guarded create 与 evidence
 
 Guarded create 在 backend 前完成格式、登记、generation、ID 冲突、peer credential、
 quiescence 与 metadata 检查。成功创建 snapshot 后，daemon 把 snapshot metadata 和 evidence
 克隆到下一版 `SnapshotIndex`，对文件内容、rename 和父目录分别执行严格持久化，再发布到
-内存。空 workspace 的 `Skipped` evidence 采用相同的 save-before-publish 顺序。
+内存。
+
+即使工作区为空，Guarded 创建请求也会生成快照。这样，托管任务写入第一批文件后，
+仍可回滚到最初的空目录。普通 `checkpoint` 会跳过空工作区。旧版 daemon 处理 Guarded
+请求时也可能返回 `Skipped`。需要恢复点的调用方必须确认 `evidence.outcome` 中包含
+`Created`。收到 `Skipped` 凭据表示本次操作没有创建快照。
 
 evidence 中的 `caller_uid` 来自 listener 读取的 `SO_PEERCRED`。它用于 receipt 归属，不是
 daemon UID allowlist；socket 保持既有 `0o666` authority model。
@@ -50,19 +54,40 @@ evidence，不会再次调用 backend。legacy `Checkpoint` 也拒绝复用被�
 
 ## 保留与持久化
 
-每个 workspace 最多保留 256 条 guarded evidence。达到上限时，daemon 可以淘汰 `Skipped`
+每个工作区最多保留 1000 条 Guarded 快照凭据。达到上限时，daemon 可以淘汰 `Skipped`
 记录或 index metadata 已明确为 `missing` 的 `Created` 记录。被淘汰的记录之后查询为 Unknown，
 且 ID 可以重新使用。cleanup 或 delete 成功时，只有 backend 确认对应 snapshot 已删除后才会
 移除 evidence。临时从 index detach、但 backend 尚未确认删除的记录不可淘汰。
 
-如果 256 条记录全部对应仍可能存在的 `Created` snapshot，新请求在 backend 前以
+如果 1000 条记录全部对应仍可能存在的 `Created` snapshot，新请求在 backend 前以
 `EvidenceCapacityReached` 拒绝。该上限避免 world-writable socket 被用于无限放大
 root-owned index；可见 snapshot 本身仍受既有 cleanup 与 pin policy 管理。
 
-`GuardedCheckpointV2Rejected` 表示 backend 未运行，因此 checkpoint 确定没有副作用。
-backend 开始执行后发生的错误使用 legacy `Response::Error`，调用方必须视为 uncertain 并查询
-evidence。只有精确 evidence 存在，且 Created snapshot metadata 存在并满足
-`missing == false` 时，Created 才是确定结论；其他结果均为 Unknown。
+每个工作区单独保留最多 256 条 Guarded 回滚凭据。凭据让重试同一
+operation ID 时返回已记录的结果。达到上限时，新的 guarded rollback 在 generation
+检查通过后，daemon 按 operation ID 从小到大淘汰 `resulting_generation` 已不是当前
+workspace generation 的 `Succeeded` receipt。`Started`、`Unknown` receipt 以及产生
+当前 generation 的 receipt 不会被淘汰；只剩这些时，请求在 backend 运行前以
+`EvidenceCapacityReached` 拒绝。
+已准入的回滚如果在 backend 真正回滚之前被拒绝（例如 `DiffMismatch`、复核时的
+`GenerationMismatch` 或 `InsufficientSpace`），被淘汰的 receipt 会在撤销预留的同一次
+持久化写入中写回，失败的尝试不会消耗 receipt。
+
+被淘汰后，该操作的 `--result` 查询返回 `evidence: null`。这只表示 daemon 不再持有
+receipt：它与从未记录无法区分，也不能证明回滚没有执行。重放原始请求会以
+`GenerationMismatch` 拒绝，因为请求携带的是该次回滚之前的 generation，所以不会
+二次回滚；这一拒绝同样不能说明原结果。淘汰会从 index 删除 receipt，换回旧版本
+daemon 也不会恢复。
+
+`GuardedCheckpointV2Rejected` 表示后端未执行，本次检查点操作没有副作用。
+如果后端开始执行后 daemon 返回旧版 `Response::Error`，调用方必须先查询原操作的凭据，
+再判断操作结果。
+
+- 查到与原操作匹配的 `Skipped` 凭据，即可确认本次操作没有创建快照。
+- 查到与原操作匹配的 `Created` 凭据，还需确认对应快照的元数据存在且
+  `missing == false`，才能确定快照已创建。
+- 如果查询无法确认上述任一结果，包括返回 `evidence: null` 的情况，应将结果视为
+  `Unknown`（结果不明）。
 
 C0 没有 prepared journal 或永久 receipt ledger，所以 backend 成功与 evidence 持久化之间
 的进程崩溃可能永久留下 Unknown。严格 parent-directory fsync 也可能在 rename 成功后报错，
@@ -120,6 +145,22 @@ Cosh 将 `InsufficientSpace` 映射为 `CheckpointCreateFailed` 或
 `InsufficientSpace` 在 ws-ckpt 和 cosh 的 bincode 枚举末尾追加，checkpoint 拒绝码
 编号为 12，rollback 拒绝码编号为 17。旧版 cosh 无法解码新拒绝码，会以不可重试的
 protocol error 安全拒绝。
+
+## Guarded checkpoint CLI JSON 契约
+
+`checkpoint --guarded --json` 输出的 `schema` 为 `ws-ckpt.checkpoint.v1`。
+传入 `--check -w <registered_path>` 时，成功响应中 `status` 为 `compatible`，
+同时返回 `registered_path`、`ws_id` 和 `generation`。每次新提交先获取代次，再核对
+当前登记链接与已保存的登记身份是否一致。
+
+创建和 `--result` 回查都传入 `-w <ws_id>`，从标准输入读取同一份 JSON 对象，
+最多 4096 字节。必填字段为查询返回的 `ws_id`、`generation`、唯一的 `checkpoint_id`
+和调用方生成的 `operation_digest`。代次和摘要都是 32 字节数组。可选字段为字符串
+`message` 和 JSON 值 `metadata`。摘要应覆盖操作及其内容，回查时须保持原值。
+
+创建成功返回 `succeeded` 和匹配的 `evidence`。执行前拒绝返回 `known_no_effect`。
+返回 `unknown` 或响应丢失时，使用 `--result` 回查。回查成功返回 `result` 和匹配的凭据，
+无法确认时凭据为 `null`。身份查询或回查失败返回 `error`。失败时退出码非零。
 
 ## Guarded rollback CLI JSON 契约
 

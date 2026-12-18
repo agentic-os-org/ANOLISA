@@ -301,7 +301,9 @@ impl SkillMetricsCommand {
         let end_ns = hours_ago_ns(0) as i64;
 
         // Query events
-        let events = store.get_events_in_time_range(start_ns, end_ns, agent)?;
+        let events = agentsight::skill_metrics::query::get_events_in_time_range(
+            &store, start_ns, end_ns, agent,
+        )?;
 
         // `--json` answers with the report on every range, including one with
         // no events: a machine caller reads `event_count`, and it cannot be

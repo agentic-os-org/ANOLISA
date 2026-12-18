@@ -46,6 +46,59 @@ fn classify(call: &ToolCall, content: &str) -> CallVerdict {
     classify_call(call, Some(&result(content)))
 }
 
+#[test]
+fn completed_command_output_can_quote_an_interception() {
+    for marker in ["User denied permission", "you haven't granted it yet"] {
+        let text = format!("Archived event: {marker}\nExit code: 0");
+        for flag in [None, Some(false)] {
+            let mut observation = result(&text);
+            observation.extra = flag.map(|value| {
+                HashMap::from([(EXTRA_IS_ERROR.into(), serde_json::Value::Bool(value))])
+            });
+            let verdict = classify_call(
+                &bash_call("cat archived-permissions.log"),
+                Some(&observation),
+            );
+            assert_eq!(verdict.status, CallStatus::Ok, "{marker}, flag={flag:?}");
+        }
+    }
+}
+
+#[test]
+fn genuine_interceptions_retain_precedence_without_a_successful_receipt() {
+    for (flag, text) in [
+        (None, "User denied permission"),
+        (Some(false), "User denied permission"),
+        (Some(true), "User denied permission\nExit code: 0"),
+        (None, "User denied permission\nExit code: 1"),
+    ] {
+        let mut observation = result(text);
+        observation.extra = flag
+            .map(|value| HashMap::from([(EXTRA_IS_ERROR.into(), serde_json::Value::Bool(value))]));
+        assert_eq!(
+            classify_call(
+                &bash_call("cat archived-permissions.log"),
+                Some(&observation)
+            )
+            .status,
+            CallStatus::Blocked
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn real_successful_command_quoting_user_denial_is_not_blocked() {
+    let command = "printf '%s\\n' 'User denied permission'";
+    let output = std::process::Command::new("bash")
+        .args(["-c", command])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let text = format!("{}\nExit code: 0", String::from_utf8_lossy(&output.stdout));
+    assert_eq!(classify(&bash_call(command), &text).status, CallStatus::Ok);
+}
+
 // ---------------------------------------------------------------------------
 // attribution_decision_spec.md §8 — T1..T7 (call-level fixtures)
 // ---------------------------------------------------------------------------
@@ -292,6 +345,82 @@ fn probe_chain_of_only_probes_is_expected() {
 }
 
 #[test]
+fn single_probes_distinguish_absence_from_invocation_errors() {
+    for (absent, invalid, code, stderr) in [
+        (
+            "test 1 -eq 2",
+            "test 1 -eq notanumber",
+            2,
+            "bash: line 1: test: notanumber: integer expression expected",
+        ),
+        (
+            "[ 1 -eq 2 ]",
+            "[ 1 -eq notanumber ]",
+            2,
+            "bash: line 1: [: notanumber: integer expression expected",
+        ),
+        (
+            "[[ 1 -eq 2 ]]",
+            "[[ 1 -eq ]]",
+            2,
+            "bash: -c: line 1: unexpected argument `]]' to conditional binary operator",
+        ),
+        (
+            "/usr/bin/test 1 -eq 2",
+            "/usr/bin/test 1 -eq notanumber",
+            2,
+            "/usr/bin/test: invalid integer 'notanumber'",
+        ),
+        (
+            "/bin/[ 1 -eq 2 ]",
+            "/bin/[ 1 -eq 2",
+            2,
+            "/bin/[: missing ‘]’",
+        ),
+        (
+            "pgrep -f 'agent|worker' &>/dev/null",
+            "pgrep -f 'agent|worker' --invalid-option",
+            2,
+            "pgrep: unrecognized option '--invalid-option'",
+        ),
+        (
+            "/usr/bin/pgrep missing-process",
+            "/usr/bin/pgrep missing-process",
+            3,
+            "pgrep: cannot open /proc",
+        ),
+        (
+            "which missing-command",
+            "which --invalid-option",
+            2,
+            "Illegal option --",
+        ),
+    ] {
+        let v = classify(&bash_call(absent), "Exit code 1");
+        assert_eq!(v.status, CallStatus::OkProbe, "{absent}");
+        assert_eq!(v.matched_rule, "B3", "{absent}");
+
+        let v = classify(&bash_call(invalid), &format!("{stderr}\nExit code {code}"));
+        assert_eq!(v.status, CallStatus::Failed, "{invalid}");
+        assert_eq!(v.matched_rule, "R3", "{invalid}");
+    }
+}
+
+#[test]
+fn unrestricted_probes_still_accept_higher_exit_codes() {
+    for command in [
+        "ls /missing",
+        "stat /missing",
+        "ping -c 1 missing.invalid",
+        "pgrep some-process && test 1 -eq 2",
+    ] {
+        let v = classify(&bash_call(command), "Exit code 2");
+        assert_eq!(v.status, CallStatus::OkProbe, "{command}");
+        assert_eq!(v.matched_rule, "B3", "{command}");
+    }
+}
+
+#[test]
 fn bracket_probe_is_expected() {
     // `[` and `[[` are the POSIX and bash spellings of `test`: a single
     // bracket probe that exits non-zero is the answer, not a fault (spec B3).
@@ -306,15 +435,10 @@ fn bracket_probe_is_expected() {
 
 #[test]
 fn redirected_probe_is_still_expected() {
-    // `2>&1`, `>&2` and `&>` are redirections, not chains. Splitting on the raw
+    // `2>&1` and `>&2` are redirections, not chains. Splitting on the raw
     // `&` left a stray segment ("1") whose head is not a probe command, so a
     // probe whose non-zero exit is the answer was graded as a real failure.
-    for command in [
-        "ls /nope 2>&1",
-        "ls /nope >/dev/null 2>&1",
-        "pgrep -f agent &>/dev/null",
-        "ls /nope 1>&2",
-    ] {
+    for command in ["ls /nope 2>&1", "ls /nope >/dev/null 2>&1", "ls /nope 1>&2"] {
         let v = classify(
             &bash_call(command),
             "ls: cannot access '/nope': No such file or directory\nExit code 2",
@@ -830,4 +954,76 @@ fn the_eperm_prose_spelling_is_a_failure() {
     let v = classify_call(&plain_call(), Some(&successful));
     assert_eq!(v.status, CallStatus::Ok);
     assert_eq!(v.matched_rule, "R1(success)");
+}
+
+#[test]
+fn a_quoted_separator_is_not_a_command_chain() {
+    for command in [
+        "pgrep -f \"agent|worker\"",
+        "pgrep -f 'a;b&&c'",
+        "pgrep -f \"a\\\"|b\"",
+        r"pgrep -f agent\;worker",
+        r"pgrep -f agent\|worker",
+        "test -f /missing <&0",
+        "pgrep -f \"中文|日志\"",
+    ] {
+        let v = classify(
+            &bash_call(command),
+            "No such file or directory\nExit code 1",
+        );
+        assert_eq!(
+            v.status,
+            CallStatus::OkProbe,
+            "{command} graded as {} ({:?})",
+            v.matched_rule,
+            v.status
+        );
+        assert_eq!(v.matched_rule, "B3", "{command}");
+    }
+}
+
+#[test]
+fn a_chain_after_a_quoted_separator_is_still_a_chain() {
+    for command in [
+        "pgrep -f \"agent|worker\" && rm -rf /tmp/x",
+        "pgrep -f \"foo\\\\\"|rm -rf /tmp/x",
+        "pgrep -f 'foo\\'||rm -rf /tmp/x",
+    ] {
+        let v = classify(&bash_call(command), "Exit code 1");
+        assert_eq!(
+            v.status,
+            CallStatus::Failed,
+            "real chain after quoted separator must stay Failed: {command}"
+        );
+        assert_eq!(v.matched_rule, "R3", "{command}");
+    }
+}
+
+#[test]
+fn an_escaped_quote_does_not_hide_a_chain() {
+    let command = r#"test -d \"$d\" || mkdir -p \"$d\""#;
+    let v = classify(&bash_call(command), "Exit code 1");
+    assert_eq!(
+        v.status,
+        CallStatus::Failed,
+        "escaped quotes before `|| mkdir` must not be parsed as one quoted probe"
+    );
+    assert_eq!(v.matched_rule, "R3");
+}
+
+#[test]
+fn an_unclosed_quote_does_not_hide_a_chain() {
+    for command in [
+        "pgrep -f \"unclosed && rm -rf /tmp/x",
+        "ls 'unclosed; rm -rf /tmp/x",
+        "ls 'ok' \"unclosed || rm -rf /tmp/x",
+    ] {
+        let v = classify(&bash_call(command), "Exit code 1");
+        assert_eq!(
+            v.status,
+            CallStatus::Failed,
+            "unclosed quote must not swallow trailing command chain: {command}"
+        );
+        assert_eq!(v.matched_rule, "R3", "{command}");
+    }
 }

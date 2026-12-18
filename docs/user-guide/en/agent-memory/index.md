@@ -336,8 +336,10 @@ exclusive-create behavior and their destination parent's default ACL and group.
 
 Replacement requires readable/writable destination and metadata directories on
 the same filesystem, Linux procfs, and enough free space for the complete new
-content. Temporary files stay under `.anolisa/`, outside ordinary listings,
-searches, Git history and snapshots. File mode, POSIX access ACLs and `user.*`
+content. Temporary files staged under `.anolisa/` stay outside ordinary
+listings, searches, Git history and snapshots. See the mount-open sweep in
+[Configuration](#configuration) for cleanup after an interruption.
+File mode, POSIX access ACLs and `user.*`
 attributes must be preserved; failures abort before replacement. Owner and group
 are preserved when permitted; otherwise a warning records that writer ownership
 or the staging group is retained. Changed ownership can change owner/group-based
@@ -418,12 +420,17 @@ you need the restored tree to remain unchanged.
 | `mem_export` | — | `category`, `source` | export the store as an AMA JSON string (does not write a file) |
 | `mem_import` | `json_data` | `strategy` (skip-existing/overwrite, default skip-existing), `dry_run` (default false) | import memory from an AMA JSON string |
 | `memory_task_save` | `title` | `status`, `progress`, `next_steps`, `blockers`, `files_modified`, `decisions`, `context`, `id` | save/update a task; returns the task id (pass `id` to update an existing task) |
-| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries |
+| `memory_task_list` | — | `status` (in-progress/blocked/done/cancelled) | JSON array of task summaries, newest update first across time zones, with missing or invalid timestamps last |
 | `memory_task_resume` | `id` | — | resume task context (formatted for continuing in a new session) |
 | `memory_task_close` | `id` | `reason` | close a task (mark done) |
 | `memory_summary` | — | `recent_limit` (default 10) | memory store statistics overview JSON |
 | `memory_session_context` | — | `limit` | session-start context injection |
 | `mem_dream` | — | — | user profile synthesis JSON |
+
+If you edit `tasks/<id>.md` outside Agent Memory, keep each `---` frontmatter
+fence on its own line. The task tools and `mem_export` recognize task headers
+with LF or CRLF line endings, with or without a UTF-8 BOM. Both preserve line
+endings in the task body when reading it.
 
 `memory_consent` with `{"action":"deny","scope":"capture"}` (or scope `all`)
 stops automatic OpenClaw observations. The hook uses `memory_capture`, which reads
@@ -474,13 +481,35 @@ For example, `concepts: ["parser, writer", "rust"]` contains two concepts, and
 `files: ["src/a,b.rs"]` contains one file reference. Commas, quotes and backslashes
 inside each single-line JSON string remain part of that entry.
 
+`recent_memories`, `memory_auto_created` and `memory_sessions` sort entries
+by the time represented by `created_at`, newest first. Date-times without an
+offset are interpreted as UTC and can use `T` or a space between the date
+and time. A date without a time means midnight UTC. Entries without a usable
+timestamp come last.
+
+For tied entries, all three tools sort the original timestamp text in
+descending order. If the text also matches, `recent_memories` and
+`memory_auto_created` sort by source path in ascending order.
+`memory_sessions` sorts by session ID in ascending order, then by source
+path in ascending order. It applies `limit` after sorting. All three tools
+return the original `created_at` text.
+
 Import replaces ASCII control characters, including newlines, with spaces
 before storing frontmatter. Summary rankings reflect those normalized entries;
 control characters are not preserved by an AMA import round trip.
 
+Two leading Markdown `---` rules can enclose prose rather than metadata. If
+the section contains text or repeated fields that the AMA metadata map would
+discard, `mem_export` saves the whole note in `content` with an empty
+`frontmatter` map. Recognized fields still participate in export filters.
+This also applies to backups made by `overwrite`. If an older archive is
+already missing text, export again from the original note or another intact copy.
+
 A missing store root is an export error, not an empty archive. Scan and read failures include the affected mount-relative path and are audited best-effort; an unavailable store can also prevent audit persistence.
 
 `mem_export` stops with an error naming the affected path if it cannot scan a directory or read a Markdown file as UTF-8. It does not return a partial AMA archive as a successful export. Check file permissions or encoding and retry. Category and source filters require reading metadata, so a read failure can also block a filtered export. Metadata directories and non-Markdown files remain excluded.
+
+The `category` filter matches an explicit `category` in frontmatter or the category directory in `facts/<category>/...`. A folder such as `notes/lesson/` does not by itself tag its notes as `lesson`.
 
 Rust API callers using `ExportFilter.include_tasks = false` exclude the `tasks/` subtree before traversal or reading, so unreadable task directories or files do not block the requested export. The MCP `mem_export` tool includes tasks and retains error reporting for them.
 
@@ -600,14 +629,14 @@ BM25 + dense vector hybrid retrieval, fused via RRF (Reciprocal Rank Fusion, k=6
 
 | Provider | Configuration | Notes |
 |----------|---------|------|
-| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `OPENAI_API_KEY` | calls OpenAI Embeddings API |
+| OpenAI | `MEMORY_EMBEDDING_BACKEND=openai` + `MEMORY_OPENAI_API_KEY` | calls OpenAI Embeddings API |
 | Ollama | `MEMORY_EMBEDDING_BACKEND=ollama` + `MEMORY_OLLAMA_BASE_URL` | local Ollama instance |
 
 `memory_search` supports `mode`: `bm25` (default) / `vector` (cosine similarity) / `hybrid` (RRF fusion). Without embedding config, `vector`/`hybrid` auto-degrade to BM25 — no error.
 
 ### Auto consolidation
 
-On shutdown, automatically extracts atomic facts from the session audit log (`mem_consolidate`) using 6 heuristic rules (zero LLM calls) — identifies high-frequency paths, search patterns, etc., and persists them as structured memory. Also manually triggerable via the `mem_consolidate` tool. Includes episodic memory extraction and conflict detection (BM25 threshold).
+On shutdown, automatically extracts atomic facts from the session audit log (`mem_consolidate`) using 6 heuristic rules (zero LLM calls) — identifies high-frequency paths, search patterns, etc., and persists them as structured memory. Also manually triggerable via the `mem_consolidate` tool. Includes episodic memory extraction and conflict detection (BM25 threshold). An edit-verify episode is successful only when the search, initial read, edit, and verification read all succeed; a failed step keeps the episode partial even if the final read succeeds.
 
 ### Audit & observability
 
@@ -620,7 +649,8 @@ Every successful tool call appends a JSONL line to `<mount>/.anolisa/audit.log`;
 ### Config file
 
 Default location: `~/.anolisa/memory.toml`. The file is optional; Agent Memory
-uses built-in defaults when it is absent. All structs enable
+uses built-in defaults when it is absent. A file named with `--config` must
+exist: a missing explicit path fails at startup instead of using the defaults. All structs enable
 `serde(deny_unknown_fields)` — typos hard-fail at load, and so do
 out-of-range ranking parameters: `[memory.index].time_decay_lambda` must be
 a finite number ≥ 0 and `[memory.index].time_decay_alpha` a finite number
@@ -691,6 +721,16 @@ archives, archives without a sidecar, sidecars without an archive, and hidden
 staging directory contains a full copy of the mount tree, so reclaim is also
 what keeps that failure mode from consuming disk.
 
+The same sweep removes stranded regular `.memory-write-*.tmp` files directly
+under `.anolisa/`, even when `.anolisa/snapshots/` does not exist. A file is
+eligible once its modification time is at least `min_artifact_age_secs` old
+(24 hours by default). This also protects in-flight foreground writes. If a
+write stalls after its last modification for longer than the configured age,
+another process opening the same mount can remove its staging file. Publishing then
+fails and the previous file stays in place. Set `enabled = false` in
+`[memory.snapshot_reclaim]` to disable the mount-open sweep, including this
+temporary-file cleanup.
+
 The sweep also repairs a truncated or unparseable sidecar when its archive is
 structurally valid — a full gzip stream whose entries all pass the same
 pre-extraction checks `restore` applies (only regular files and directories;
@@ -756,7 +796,7 @@ Every config key has a matching `MEMORY_*` env var. Priority: **env > config.tom
 | `MEMORY_MAX_EPISODES` | max episodes per session | 10 |
 | `MEMORY_CONFLICT_DETECTION` | conflict detection | true |
 | `MEMORY_CONFLICT_THRESHOLD` | BM25 conflict threshold | -2.0 |
-| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | reclaim orphaned snapshot artefacts at mount open | true |
+| `MEMORY_SNAPSHOT_RECLAIM_ENABLED` | enable mount-open cleanup of snapshot artefacts and stranded atomic-write temporary files | true |
 | `MEMORY_SNAPSHOT_RECLAIM_MIN_AGE` | minimum artefact age (seconds) before removal; values below the 60 s floor are ignored with a warning (a TOML value below 60 fails startup instead) | 86400 |
 
 Data storage: `~/.anolisa/memory/<namespace>/`.

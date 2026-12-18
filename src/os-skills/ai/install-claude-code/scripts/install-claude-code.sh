@@ -210,23 +210,51 @@ try_nvm_install() {
 
   # Install nvm
   export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-  if [[ ! -d "$NVM_DIR" ]]; then
+  local nvm_install_url="https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh"
+  if [[ ! -s "$NVM_DIR/nvm.sh" ]]; then
     info "Installing nvm..."
-    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    if command_exists curl; then
+      if ! curl -fsSL "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    else
+      if ! wget -qO- "$nvm_install_url" | bash; then
+        warn "nvm installer download or execution failed."
+        return 1
+      fi
+    fi
   fi
 
-  # Load nvm
-  # shellcheck disable=SC1091
-  [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+  # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
+  # references unset variables internally and aborts under `set -u`.
+  local nounset_was_on=false
+  if [[ "$-" == *u* ]]; then
+    nounset_was_on=true
+    set +u
+  fi
 
-  if ! command_exists nvm; then
+  local nvm_rc=0
+  if [[ -s "$NVM_DIR/nvm.sh" ]]; then
+    # shellcheck disable=SC1091
+    . "$NVM_DIR/nvm.sh" || nvm_rc=$?
+  else
+    nvm_rc=1
+  fi
+
+  if [[ "$nvm_rc" -ne 0 ]] || ! command_exists nvm; then
+    [[ "$nounset_was_on" == true ]] && set -u
     warn "nvm installation did not load correctly."
     return 1
   fi
 
   info "Installing Node.js LTS via nvm..."
-  nvm install --lts
-  nvm use --lts
+  if ! nvm install --lts || ! nvm use --lts; then
+    [[ "$nounset_was_on" == true ]] && set -u
+    warn "nvm failed to install or activate Node.js LTS."
+    return 1
+  fi
+  [[ "$nounset_was_on" == true ]] && set -u
 
   if npm install -g @anthropic-ai/claude-code; then
     ok "Claude Code installed via nvm + npm."
@@ -245,12 +273,18 @@ write_config() {
 
   if [[ -z "$api_key" ]]; then
     echo ""
-    read -rp "Enter your DashScope API Key: " api_key
+    # A closed stdin (non-interactive run) makes read return non-zero on EOF;
+    # under `set -e` that used to abort the whole install. Keep whatever was
+    # read and fall through to the skip path below.
+    read -rp "Enter your DashScope API Key: " api_key || true
   fi
 
   if [[ -z "$api_key" ]]; then
+    # Skipping the configuration is a supported outcome, not a failure: the
+    # caller runs under `set -e`, so returning non-zero here would abort the
+    # remaining install steps (tokenless plugin, final banner).
     warn "No API key provided — skipping configuration."
-    return 1
+    return 0
   fi
 
   mkdir -p "$HOME/.claude"
@@ -277,7 +311,18 @@ write_config() {
     fi
     local escaped_key
     escaped_key="$(printf '%s' "$api_key" | sed 's/[\"]/\\&/g')"
-    cat > "$settings_file" <<JSONEOF
+    # Stage privately (umask 077 + mktemp) and rename into place so the
+    # cleartext token is never created world-readable, never written through a
+    # dangling symlink at settings.json, and never left half-written.
+    local tmp_settings=""
+    if ! tmp_settings="$(umask 077 && mktemp "$HOME/.claude/.settings.json.XXXXXX")"; then
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
+    if ! (
+      umask 077
+      cat > "$tmp_settings" <<JSONEOF
 {
   "env": {
     "ANTHROPIC_BASE_URL": "https://dashscope.aliyuncs.com/apps/anthropic",
@@ -287,6 +332,12 @@ write_config() {
   }
 }
 JSONEOF
+    ) || ! mv -f "$tmp_settings" "$settings_file"; then
+      rm -f "$tmp_settings"
+      CONFIG_WRITE_FAILED=true
+      err "Failed to update $settings_file"
+      return 0
+    fi
     ok "Configuration written to $settings_file"
     return 0
   fi
@@ -302,9 +353,9 @@ JSONEOF
   CLAUDE_SETTINGS_API_KEY="$api_key" python3 - "$settings_file" "$backup" <<'PYEOF' || merge_rc=$?
 import json
 import os
-import shutil
 import stat
 import sys
+import tempfile
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -313,10 +364,70 @@ backup = sys.argv[2] if len(sys.argv) > 2 else ""
 api_key = os.environ["CLAUDE_SETTINGS_API_KEY"]
 
 
-def merge():
+def publish_backup(staging, target):
+    # A second run can share the timestamp. Publish complete bytes without
+    # replacing another run's backup, even when both writers start together.
+    candidate = target
+    suffix = 0
+    while True:
+        try:
+            os.link(staging, candidate)
+            return candidate
+        except FileExistsError:
+            suffix += 1
+            candidate = f"{target}.{suffix}"
+
+
+def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
+    target_dir = os.path.dirname(target) or "."
+    fd = None
+    staging = None
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            document = json.load(handle)
+        fd, staging = tempfile.mkstemp(
+            dir=target_dir,
+            prefix=f".{os.path.basename(target)}.",
+            suffix=".tmp",
+        )
+        open_kwargs = {"encoding": "utf-8"} if "b" not in mode else {}
+        with os.fdopen(fd, mode, **open_kwargs) as handle:
+            fd = None
+            writer(handle)
+            handle.flush()
+            if final_mode != 0o600 and hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(handle.fileno(), final_mode)
+                except OSError:
+                    pass
+            os.fsync(handle.fileno())
+        if final_mode != 0o600 and not hasattr(os, "fchmod"):
+            try:
+                os.chmod(staging, final_mode)
+            except OSError:
+                pass
+        if is_backup and not os.path.islink(target):
+            return publish_backup(staging, target)
+        os.replace(staging, target)
+        staging = None
+        return target
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if staging is not None:
+            try:
+                os.unlink(staging)
+            except OSError:
+                pass
+
+
+def merge():
+    raw_existing = None
+    try:
+        with open(path, "rb") as handle:
+            raw_existing = handle.read()
+        document = json.loads(raw_existing.decode("utf-8-sig"))
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -337,28 +448,35 @@ def merge():
     env["ANTHROPIC_SMALL_FAST_MODEL"] = "qwen3-coder-plus"
 
     # Same file, atomically: a half-written settings.json is a broken Claude Code
-    # on the next start.
-    tmp = f"{path}.tmp"
+    # on the next start. Preserve valid dotfile symlinks by staging beside the
+    # resolved target, while keeping dangling symlinks at `path` so os.replace
+    # replaces the broken link instead of creating its missing target. The token
+    # lives in this file, so keep the mode the user chose for it (0600 is
+    # common); a fresh file starts private (0600 from creation via mkstemp)
+    # instead of umask-default.
+    target = (
+        os.path.realpath(path)
+        if os.path.islink(path) and os.path.exists(path)
+        else path
+    )
     try:
-        # The token lives in this file, so keep the mode the user chose for it
-        # (0600 is common); a fresh file starts private instead of umask-default.
-        try:
-            keep_mode = stat.S_IMODE(os.stat(path).st_mode)
-        except FileNotFoundError:
-            keep_mode = 0o600
-        if backup:
-            shutil.copy2(path, backup)
-            print(f"Existing settings backed up to {backup}")
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(document, handle, indent=2, ensure_ascii=False)
-            handle.write("\n")
-        os.chmod(tmp, keep_mode)
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+        keep_mode = stat.S_IMODE(os.stat(target).st_mode)
+    except FileNotFoundError:
+        keep_mode = 0o600
+    if backup and raw_existing is not None:
+        # This backup is our artifact holding the rotated key in cleartext:
+        # stage privately (0600 from creation) and swap atomically so it never
+        # exposes a pre-chmod window or follows a pre-existing symlink.
+        backup_path = write_staged(
+            backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
+        )
+        print(f"Existing settings backed up to {backup_path}")
+
+    def dump_settings(handle):
+        json.dump(document, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+
+    write_staged(target, "w", dump_settings, final_mode=keep_mode)
     print(f"merged the DashScope env block into {path}")
 
 
@@ -466,9 +584,18 @@ main() {
   # Step 3: Verify
   echo ""
   info "Verifying installation..."
-  if command_exists claude || [[ -x "$HOME/.local/bin/claude" ]]; then
-    ok "claude found at: $(which claude 2>/dev/null || echo "$HOME/.local/bin/claude")"
-    claude --version 2>/dev/null && ok "Version check passed." || true
+  local claude_path
+  claude_path=$(command -v claude || true)
+  if [[ -z "$claude_path" && -x "$HOME/.local/bin/claude" ]]; then
+    claude_path="$HOME/.local/bin/claude"
+  fi
+  if [[ -n "$claude_path" ]]; then
+    ok "claude found at: $claude_path"
+    if "$claude_path" --version 2>/dev/null; then
+      ok "Version check passed."
+    else
+      warn "Version check failed (exit $?); recheck after restarting your shell."
+    fi
   else
     warn "claude binary not found in PATH. You may need to restart your shell."
     warn "Try: source ~/.bashrc && claude --version"

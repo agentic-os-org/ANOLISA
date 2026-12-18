@@ -5,6 +5,10 @@ import type { PluginConfig } from "./types.js";
 
 type PersistableKeys = Pick<PluginConfig, "autoCheckpoint" | "workspace" | "cronSchedules">;
 
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function resolveConfigPath(): string {
   const stateDir =
     process.env.OPENCLAW_STATE_DIR?.trim() ||
@@ -34,16 +38,22 @@ export function loadPersistedConfig(): Partial<PluginConfig> {
 export function persistConfig(partial: Partial<PersistableKeys>): string {
   try {
     const configPath = resolveConfigPath();
+    let raw = "{}";
+    try {
+      raw = fs.readFileSync(configPath, "utf-8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") throw err;
+    }
+
     let existing: Record<string, unknown> = {};
     try {
-      if (fs.existsSync(configPath)) {
-        const raw = fs.readFileSync(configPath, "utf-8");
-        const parsed = JSON.parse(raw);
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          existing = parsed;
-        }
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        existing = parsed;
       }
-    } catch { /* start fresh */ }
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+    }
     Object.assign(existing, partial);
     const dir = path.dirname(configPath);
     fs.mkdirSync(dir, { recursive: true });
@@ -54,15 +64,17 @@ export function persistConfig(partial: Partial<PersistableKeys>): string {
         mode: 0o600,
       });
       fs.renameSync(tmpPath, configPath);
-    } finally {
-      // A partial write or a failed rename must not strand the temp file in
-      // the state directory; repeated failures would otherwise accumulate
-      // one .tmp.<pid> residue per attempt. After a successful rename the
-      // temp path is gone, and force tolerates that ENOENT natively.
-      fs.rmSync(tmpPath, { force: true });
+    } catch (writeError) {
+      // A failed write or rename may leave a partial file behind.
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch (cleanupError) {
+        return `${errorMessage(writeError)} (temporary file cleanup failed: ${errorMessage(cleanupError)})`;
+      }
+      throw writeError;
     }
     return "";
   } catch (err) {
-    return err instanceof Error ? err.message : String(err);
+    return errorMessage(err);
   }
 }

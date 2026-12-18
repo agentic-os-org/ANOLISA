@@ -30,7 +30,12 @@ ReadWritePaths=/sys/kernel/security/lua
 Client 私有状态位于 `/var/lib/agent-sec/lua-lsm`，恢复时应与 Policy 数据库一起保留。
 停止 SecCore 时 Lua 模块继续运行。发现根进程退出或管理员删除 Scope 时，daemon 会调度
 Binding 清理。模块卸载后，仍存活的后代失去这条 Binding 的保护。
-删除 Policy Template 仍保留已有 Scope 的冻结快照。
+删除 Policy Template 仍保留已有 Scope 的冻结快照。以上为 `[CURRENT]`。`[TARGET]`：
+自动发现路径按既有 Binding 分别保留模块，直到后端在同一实例上给出原子排空证明
+（双端 `ever` 栅栏且 `ever == exited`，随后拒绝新增成员）；显式删除 Scope 仍立即
+撤回。不支持该证明的模板/Client 维持 `[CURRENT]` 自动清理，不声称满足该目标。尚未
+实现，见
+[文件 Binding 受管成员生命周期](../../../docs/design/FILE_BINDING_MEMBER_LIFECYCLE_zh.md)。
 
 ## 实现
 
@@ -80,8 +85,8 @@ Client 在注册时解析目标或其祖先路径上已有的符号链接。悬�
 树中新建的符号链接不会将外部引用目标纳入范围。Cedar `like` 按顺序比较字面片段。
 每个模式最多 4,096 字节、64 个未转义的通配符。
 
-混合 Cedar Binding 共用一份已校验的 PST：选定的文件 Translator 消费文件投影，
-Gateway 消费网络投影。所有计划完成 prepare 后才修改目标，清理 Binding 时会清理两端部署。
+混合 Cedar Binding 共用一份已校验的 PST。选定的文件 Translator 消费文件投影，
+Gateway 消费网络投影。两个后端各自准备并执行计划，清理 Binding 时会清理两端部署。
 
 `prepare_apply` 只做内部校验；`create` 一次写完整源码；`update` 先确认新版，
 再卸载旧版。初始化失败时旧模块保持注册。`delete` 按保存的 name 卸载。
@@ -121,7 +126,8 @@ Client 才扫描全部可见任务，包括已被重新托管到树外的后代�
 每次注册持久化独立 instance 标识，避免重新注册后误用旧迁移标记。迁移未完成时
 保留旧防护，沿用现有重试策略。
 
-Client 持久化 boot ID、完整部署输入摘要（含源码和进程身份）和初始化完成状态。
+Client 持久化 boot ID、完整部署输入摘要（含源码和进程身份）、初始化完成状态和生成
+控制命令的模板 revision。
 同一 boot 内重启 daemon 会保留 Ready 和混合 Binding 的两端回执。等待中的工作继续执行，
 中断的 apply/delete 按原重试预算恢复。重试 apply 时，Client 通过内核模块列表和保存的记录复核，
 记录匹配且已完成时跳过初始化。记录匹配但未完成时，Client 卸载未完成的模块，

@@ -1,4 +1,5 @@
 /** Exercise the packaged Bridge contract against a real Service with a Cordis event fixture. */
+import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { resolve } from "node:path";
@@ -57,6 +58,11 @@ try {
     }
     handlers.get("tools/result")(exec, result);
   })));
+  await bridge.runTask("a", () => {});
+  const starts = (await readFile("policy.jsonl", "utf8")).trim().split("\n").map(line => JSON.parse(line))
+    .filter(event => event.name === "session.start");
+  assert.deepEqual(starts.map(event => event.session_id).sort(), ["a", "b", "waiting"]);
+  assert.ok(starts.every(event => event.native.seam === "bridge/runTask"));
 } finally { await cleanup(); }
 assert.equal(handlers.size, 0);
 assert.equal(slot.current, null);

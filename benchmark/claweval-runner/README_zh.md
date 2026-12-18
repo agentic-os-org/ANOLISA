@@ -8,7 +8,7 @@
 
 ```bash
 # 1. 克隆 anolisa 单仓并进入本 runner
-git clone <anolisa-repo-url>
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/benchmark/claweval-runner
 
 # 2. 一键环境搭建(下文说明它做了什么)。
@@ -56,6 +56,16 @@ uv run ce-runner batch --prefix T --range 1-5 --parallel 4 --config claw-eval/co
 
 搭建完成后,给每条命令都加上 `uv run` 前缀(如 `uv run ce-runner --help`、`uv run pytest`、`uv run python scripts/list_tasks.py`)。`ce-runner` 与 `claw-eval` 作为 console script 暴露在 venv 内,由 `uv run` 自动解析。
 
+### 不启动网关，单独运行单元测试
+
+在 `benchmark/claweval-runner` 目录中，下面的任务清单测试只读取临时任务文件，不需要 Docker、模型或 OpenClaw 网关：
+
+```bash
+uv run pytest --noconftest -q tests/test_task_metadata_comments.py
+```
+
+如果只指定测试文件而不加 `--noconftest`，pytest 仍会加载 runner 的会话级 fixture。测试结束时，它会清理 ClawEval 服务和配置，并尝试重启网关。此选项仅适用于不依赖这些 fixture 的测试；集成测试请在专用评测环境中保留 fixture，不要指向共享网关。
+
 ## 模型配置
 
 ```bash
@@ -74,6 +84,9 @@ export MODEL_API_KEY=sk-xxx MODEL_BASE_URL=https://api.example.com/v1 MODEL_ID=g
 Runner 当前使用 MCP SDK 1.x 的 FastMCP 接口。迁移服务端接口前，依赖范围
 排除 SDK 2.x，因此全新安装及 lock 更新会保持在支持的 1.x 版本线。
 
+任务定义及非空 config YAML 的根节点必须是映射。列表或标量会被拒绝，并
+报告对应文件名。空的可选配置仍可使用环境变量设置；空任务定义则无效。
+
 > **除非已 export model/judge 环境变量，否则必须传 `--config`。** `run`/`batch` **不会**自动加载 `claw-eval/config.yaml`；请传 `--config claw-eval/config.yaml`（由 `scripts/configure_model.py` 写入），或 export `MODEL_API_KEY`/`MODEL_BASE_URL`/`MODEL_ID` 与 `JUDGE_API_KEY`/`JUDGE_BASE_URL`/`JUDGE_MODEL_ID`。
 
 ```bash
@@ -87,7 +100,14 @@ uv run ce-runner batch --tag general --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-file tasks.txt --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --tasks-string T001zh_email_triage,T002zh_calendar --parallel 4 --config claw-eval/config.yaml
 uv run ce-runner batch --prefix M --range 1-10:2 --parallel 3 --config claw-eval/config.yaml   # 每隔一个 M 任务
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --config claw-eval/config.yaml
+uv run ce-runner batch --prefix T --range 1-10 --resume-from traces/openclaw_20261215_120000 --retry-failed --config claw-eval/config.yaml
 ```
+
+运行 `ce-runner batch --dry-run --prefix T --range 1-10 --trials 3` 可在评测前
+预览批量任务选择。它沿用正常 batch 的选择规则，输出任务目录名和请求的
+运行次数。该模式不需要模型/judge 凭据或运行中的 gateway，也不创建 trace
+输出。选择错误仍会报错；运行环境及 fixture 检查在实际评测时执行。
 
 ### 任务类型
 
@@ -98,6 +118,9 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 | T | 通用 | Mock 服务 + sandbox 容器;标准工具调用评测 |
 | M | 多模态 | 首轮 HTTP API(图片/视频附件)+ sandbox 容器 |
 | C | 用户 Agent | 多轮 agent ↔ UserAgent 对话循环 |
+
+后续轮次沿用上一轮实际返回的 OpenClaw 会话。图片提示通过 HTTP 打开由网关分配
+ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，运行器会报告失败。
 
 ### 关键选项
 
@@ -115,12 +138,25 @@ ce-runner 支持三种任务前缀,对应不同执行模式:
 | `--chunk-size` | 4 | 每 chunk 的任务数(控制峰值内存;会自动提升到 --parallel) |
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
+| `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
+| `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
+
+执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
+是正整数。`--grade-parallel` 可设为零以自动选择 worker 数，或设为正整数。
+无效限制会在评测环境初始化前报错。
+`ce-runner run <task_dir>` 和旧版写法 `ce-runner <task_dir>` 的
+`--timeout` 取值范围和默认值相同。
 
 ## 输出
 
 批量输入只能选择同一任务 YAML 一次，各 YAML 必须声明唯一、非空的字符串 `task_id`。
 重复选择（包括目录别名）、冲突的 ID，以及不可读取或无效的任务 YAML，都会在
 gateway 或 worker 配置前报错。重复执行同一任务请使用 `--trials`。
+
+批量评测每轮开始前，任务声明的所有 `reset_endpoint` 都须返回 HTTP 2xx。
+如果重置失败，运行器会在 `batch_results.json` 中记录该轮错误，跳过该轮的
+智能体执行和评分，避免把上一轮的操作重复计分。后续轮次仍会各自尝试重置。
 
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
@@ -129,10 +165,49 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
+每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
+可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
+
+对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
+包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
+
+使用 `python -m ce_runner.grader_runner --trace TRACE --task-yaml TASK` 重新评分时，
+任务 YAML 的 `task_id` 必须与 trace 头部一致。两者不一致时会报告两个 ID 并保留原 trace。
+重新评分失败且 trace 文件未被替换时，运行器会将本次评分记录为失败，原分数仍保存在文件中。
+
 评分时先在目标文件旁完整写入 UTF-8 trace，再替换原文件。序列化、写入或
 替换失败时保留原 trace 并返回错误，便于重试评分，同时保留既有权限和符号
 链接目标。这保证本地文件系统上读者看到完整的旧文件或新文件，不保证断电
 持久性，也不协调多个评分进程同时写入。
+
+### 对比已记录的批量结果
+
+```bash
+python scripts/compare_batch_results.py \
+  --baseline claw-eval/traces/baseline/batch_results.json \
+  --candidate claw-eval/traces/candidate/batch_results.json \
+  --output batch-comparison.csv
+```
+
+该命令不需要外部依赖，按完整 `task_id` 的并集排序对齐。CSV 列为 `task_id`、
+`outcome_change`、`baseline_status`、`candidate_status`、`baseline_score`、
+`candidate_score`、`score_delta`、`baseline_trials`、`candidate_trials`、
+`baseline_error_trials`、`candidate_error_trials`。评分按 12 位有效数字显示；
+整数差值保留其精度，缺失评分或试验数量时留空。
+
+记录中的 `avg_passed` 为判定依据，非空的任务 `error` 优先；不会用评分重新判断
+是否通过。状态为 `pass`、`fail`、`error`、`unknown`、`missing`。转入或转出 pass
+分别标记 `improved`、`regressed`；其他已知状态变化为 `changed`，此外还有
+`unchanged`、`unknown`、`added`、`removed`。试验错误数按记录中为真的 trial
+error 统计；单个试验错误不会覆盖已经完成的任务判定。
+
+两个输入会在输出前完整读取并验证：重复或空 ID、无效容器/类型以及非有限、负值
+或超范围评分会明确报错。不传 `--output` 时向 stdout 输出 UTF-8 CSV。文件输出
+通过独占临时文件原子发布，发布失败保留旧输出，且不能通过路径或文件链接与任一
+输入指向同一文件；输入证据保持不变。空批次输出表头，Unicode/多行 ID 保留 CSV
+转义。不执行 agent、数据集下载或 judge 调用；对比不保证任务定义相同，也不重新
+计算已记录的评分。
 
 ## 架构:MCP 工具注入与防作弊隔离
 
@@ -174,6 +249,8 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `tools.deny` | 屏蔽所有内置 gateway 工具(宿主 exec/read/write/browser 等)、agent-memory 插件的持久记忆工具以及其他 MCP 服务器的工具。防止访问宿主文件系统,并阻止**模型**调用任何宿主记忆工具。它管不到插件自己的宿主侧 hook —— 见[宿主记忆隔离](#宿主记忆隔离)。 |
 | `tools.exec` | 设置 MCP 工具执行的安全策略(工具调用成功所必需)。 |
 
+在 POSIX 系统上，服务的 `command` 字符串支持引号和转义空格。两个启动器都将命令直接拆分为参数，不执行 shell 展开或管道。引号未闭合时，启动器会在创建进程前报错。若需逐字保留参数，也可以使用 YAML 列表。
+
 ### 每个任务两个 MCP 服务器
 
 | 服务器 | 用途 | 工具示例 |
@@ -181,7 +258,16 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `claw-eval-mock-<task_id>` | 运行在宿主机上的 Mock 服务(邮件、日历等) | `gmail_list_messages`、`calendar_create_event` |
 | `claw-eval-sandbox-<task_id>` | 路由到 Docker 容器的 sandbox 桥接 | `Bash`、`Read`、`Write`、`Edit`、`Glob`、`Grep` |
 
+任务声明的服务即使省略或留空 `health_check` 也会启动。没有健康检查 URL
+时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
+的服务仍按健康状态复用。
+
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
+
+并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
+工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
+远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
+不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
 
 ### 批量模式的跨任务隔离
 
@@ -221,6 +307,17 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 
 ## 脚本
 
+离线任务清单可用于检查按标签选择的批量任务：
+
+```bash
+python scripts/list_tasks.py --prefix T --difficulty hard --tag general
+```
+
+`--tag` 按任务 YAML `tags` 列表中的字符串做区分大小写的完整匹配，支持行内及
+块列表，并可与前缀、难度筛选组合。它不会匹配子字符串或标量 tags 字段。
+空选择值会产生用法错误；没有匹配项时使用既有的空清单提示。标签筛选使用组件
+已有的 PyYAML 依赖；默认列举仍不需要外部依赖，元数据、分组和顺序保持不变。
+
 | 脚本 | 描述 |
 |---|---|
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
@@ -230,17 +327,69 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 | `scripts/run_task_compare.py` | 以原生 + ce-runner 两种模式运行任务做对比 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
-| `scripts/analyze.py` | 分析批量 trace 产物 |
-| `scripts/summarize_results.py` | 汇总多次运行的批量结果 |
+| `scripts/analyze.py` | 分析批量 trace 产物。归档目录没有原始 JSONL trace 时，可用 `batch_results.json` 和已保存的逐试次报告重新生成汇总，无需配置评判模型凭据。 |
+| `scripts/summarize_results.py` | 汇总批次结果。使用 `--config` 时，`defaults.trace_dir`（默认 `traces`）的相对路径以 YAML 文件所在目录为准。也可用 `--input` 直接指定结果文件。 |
 | `scripts/compare_session_trace_tokens.py` | 对比 session/trace 的 Token 总数，流式读取大型 JSONL 日志而不缓冲整个文件 |
+| `scripts/compare_batch_results.py` | 以 CSV 对比已记录的任务结果 |
 | `scripts/generate_trial_reports.py` | 生成每次试验的详细报告 |
-| `scripts/prompt_task.py` | 显示指定任务的 system prompt |
+| `scripts/prompt_task.py` | 向任务 Agent 发送提示词并打印回复 |
 | `scripts/check_api_key.py` | 测试 API key 连通性 |
 | `scripts/check_openclaw_env.py` | 检查 openclaw 环境(`--fix` 可清理) |
+
+例如，在 `benchmark/claweval-runner` 下运行以下命令，会向配置的模型实际发送一次请求。
+请使用评测专用网关：脚本要求 OpenClaw 网关已启动，会启动 Docker 沙箱、配置任务工具和
+模拟服务，并在发送提示词前重启网关。
+
+```bash
+uv run python scripts/prompt_task.py T001zh_email_triage --prompt "查看邮件列表"
+```
+
+`prompt_task.py` 在提示请求成功后，只返回新增或变化的常规会话 JSONL 文件，
+依据选中 agent 目录内请求前后的文件标识、大小和时间戳快照判断。未变化的历史
+文件及 trajectory 文件不会被当作响应；没有可读的新证据时会明确输出诊断。
+无法观察文件时仍会执行 HTTP 请求。这只验证文件新鲜度；共享同一 agent 目录的
+并发写入无法仅通过这些快照与某个请求唯一关联。
+
+如果只想查看任务定义，不希望启动服务或调用模型，请直接阅读
+`claw-eval/tasks/T001zh_email_triage/task.yaml`。
+
+转换会话时，助手消息的 `usage.input` 和 `usage.output` 以整数写入轨迹。
+例如，`"8"` 和 `8.0` 都会写为 `8`。缺失的计数仍默认为零。
+遇到 `true`、`-1` 或 `1.5` 等无效计数时，转换会在写入轨迹前停止。
+
+离线 Token 对比会将包含无效计数的 trial 标为 `insufficient_evidence`，其余
+trial 仍会写入汇总和 CSV。提供的计数须为非负整数，支持整数字符串和显式零值。
+省略的 session 总数与缓存计数默认为零；trace-end 记录及其聚合计数仍为可选项。
+
+使用 `scripts/compare_session_trace_tokens.py --csv` 时，请指定单独的输出文件。
+如果目标是选中的会话或轨迹文件，即使通过硬链接或符号链接指向该文件，
+命令也会报错退出并保留原始内容。
 
 固定端口的逐 trial 沙箱会在启动就绪检查失败或中断时尝试停止并强制移除容器，
 无需等待调用方取得句柄。关闭时，即使停止操作失败，也会尝试移除。
 清理警告会指出未释放的资源，原始启动错误仍保持可见。
+
+### 选择任务生成试验报告
+
+重复使用 `--task-id`，只为指定任务生成详细报告，并保留每个任务的全部试验：
+
+```bash
+python scripts/generate_trial_reports.py \
+  --config claw-eval/config_general.yaml \
+  --trace-dir /path/to/traces --output-dir /path/to/selected-reports \
+  --task-id C01zh_mortgage_prepay --task-id C01en_mortgage_prepay
+```
+
+ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后一个下划线分隔的
+后缀后得到 `TASK_ID`。匹配采用完整 ID，按文件名排序处理，重复的 ID 不会导致试验重复。
+选择值两端的空白会被忽略。空 ID 或没有对应 trace 的 ID 会产生用法错误，在创建输出或
+分类试验前停止。不传 `--task-id` 时仍处理全部 trace。只有选中的试验可能调用 judge，
+其他任务已有的报告文件会保留。
+
+如需在不发起第二次模型请求的情况下审阅已有试验，可运行
+`python scripts/generate_trial_reports.py --no-llm --trace-dir /path/to/traces --tasks-dir /path/to/tasks --output-dir /path/to/reports`。
+此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
+省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
 ## 故障排查
 
@@ -254,6 +403,14 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --prefix T --format json
 python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --format names > selected-tasks.txt
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
+
+`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择最新的含有 `batch_results.json`
+的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
+配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
+为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
+
+使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
+用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 
 | 问题 | 修复 |
 |---|---|

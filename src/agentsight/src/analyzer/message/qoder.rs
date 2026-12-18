@@ -52,24 +52,11 @@ impl QoderCliParser {
 
     /// Preserve the gateway's separate system prompt and generation parameters.
     pub(crate) fn parse_request(body: &Value) -> Option<OpenAIRequest> {
-        let mut body = body.clone();
-        let object = body.as_object_mut()?;
-        let model = object
-            .get("model_config")
-            .and_then(|config| {
-                config
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        config
-                            .get("key")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                    })
-            })
+        let model = crate::parser::llm::extract_request_model_from_json(body)
             .unwrap_or("qodercli")
             .to_owned();
+        let mut body = body.clone();
+        let object = body.as_object_mut()?;
         object.insert("model".into(), json!(model));
         for field in ["max_tokens", "temperature", "top_p"] {
             if let Some(value) = object

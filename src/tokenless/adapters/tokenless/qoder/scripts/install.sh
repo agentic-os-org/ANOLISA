@@ -9,14 +9,37 @@ ADAPTER_DIR="${ANOLISA_ADAPTER_DIR:-$(cd "$(dirname "$0")/../.." && pwd)}"
 PLUGIN_DIR="$ADAPTER_DIR/qoder"
 PLUGIN_JSON="$PLUGIN_DIR/.qoder-plugin/plugin.json"
 
+# Treat an unset, empty or relative HOME as unknown, as codex/scripts/_common.sh
+# does; only qodercli on PATH is searched then.
+USER_HOME="${HOME:-}"
+case "$USER_HOME" in
+    /*) ;;
+    *) USER_HOME="" ;;
+esac
+
 find_qodercli() {
-    local versioned_glob latest_versioned candidate
-    versioned_glob="$HOME/.qoder/bin/qodercli/qodercli-${ANOLISA_QODER_VERSION:-*}"
-    # shellcheck disable=SC2086 # Intentional version glob expansion.
-    latest_versioned="$(ls -d $versioned_glob 2>/dev/null | sort -V | tail -1 || true)"
+    local qoder_bin_dir latest_versioned candidate
+    local -a versioned=()
+    qoder_bin_dir="${USER_HOME:+$USER_HOME/.qoder/bin/qodercli}"
+    # Glob only the version suffix: an unquoted "$HOME/..." is split at spaces
+    # in the home path. This script is executed, never sourced, so switching
+    # nullglob off afterwards cannot affect a caller's shell.
+    if [ -n "$qoder_bin_dir" ]; then
+        shopt -s nullglob
+        # shellcheck disable=SC2206 # Intentional version glob expansion.
+        versioned=("$qoder_bin_dir"/qodercli-${ANOLISA_QODER_VERSION:-*})
+        shopt -u nullglob
+    fi
+    latest_versioned=""
+    # The length check keeps the pipeline away from an empty list, which is
+    # why it needs no `|| true` under pipefail.
+    if [ "${#versioned[@]}" -gt 0 ]; then
+        latest_versioned="$(printf '%s\n' "${versioned[@]}" |
+            sort -V | tail -1)"
+    fi
 
     for candidate in "$latest_versioned" \
-                     "$HOME/.qoder/bin/qodercli/qodercli" \
+                     "${qoder_bin_dir:+$qoder_bin_dir/qodercli}" \
                      "qodercli"; do
         [ -n "$candidate" ] || continue
         if [ -x "$candidate" ] || command -v "$candidate" >/dev/null 2>&1; then
@@ -113,19 +136,18 @@ if not isinstance(inventory, list):
 matches = [
     item
     for item in inventory
-    if isinstance(item, dict) and item.get("id") == expected_id
+    if isinstance(item, dict)
+    and item.get("id") == expected_id
+    and item.get("scope") == "user"
 ]
 if len(matches) != 1:
     print(
-        f"expected exactly one {expected_id} inventory entry, found {len(matches)}",
+        f"expected exactly one user-scoped {expected_id} inventory entry, found {len(matches)}",
         file=sys.stderr,
     )
     sys.exit(1)
 
 plugin = matches[0]
-if plugin.get("scope") != "user":
-    print(f"{expected_id} has unexpected scope: {plugin.get('scope')!r}", file=sys.stderr)
-    sys.exit(1)
 if plugin.get("enabled") is not True:
     print(f"{expected_id} is not enabled", file=sys.stderr)
     sys.exit(1)

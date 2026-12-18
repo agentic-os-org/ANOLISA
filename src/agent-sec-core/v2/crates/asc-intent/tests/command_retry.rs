@@ -106,6 +106,28 @@ fn command_prompt_includes_schema_and_a_valid_example() {
 }
 
 #[test]
+fn descendants_only_requests_retry_without_silently_broadening_the_grant() {
+    let command = CommandInput {
+        command: "find src -type f".into(),
+        cwd: "/tmp".into(),
+    };
+    let tree = VALID.replace(r#"== "/tmp/a.csv""#, r#"like "/tmp/src/*""#);
+    let paired = tree.replace(
+        "resource.path like",
+        r#"resource.path == "/tmp/src" || resource.path like"#,
+    );
+    let model = Scripted::new(&[body(&tree), body(&paired)]);
+    let result = propose_command(&model, "fixture", &command, deadline()).unwrap();
+    assert!(matches!(result, CommandPolicyOutcome::Candidate { policy, .. } if policy == paired));
+    assert_eq!(model.calls(), 2);
+    let model = Scripted::new(&[body(&tree), body(&tree)]);
+    assert!(matches!(
+        propose_command(&model, "fixture", &command, deadline()).unwrap(),
+        CommandPolicyOutcome::NeedsClarification { .. }
+    ));
+}
+
+#[test]
 fn syntax_failures_are_repaired_by_one_retry() {
     let provider = Scripted::new(&[body(INVALID), body(VALID)]);
     let outcome = propose_command(&provider, "fixture", &input(), deadline()).unwrap();
@@ -139,6 +161,71 @@ fn caveats_accompany_the_candidate() {
     assert_eq!(policy, VALID);
     assert_eq!(caveats.len(), 1);
     assert_eq!(provider.calls(), 1);
+}
+
+#[test]
+fn literal_entry_removal_requests_its_parent_without_the_model() {
+    for command in [
+        "rm releases/previous.zip",
+        "rmdir releases/rollback",
+        "/usr/bin/unlink releases/previous.zip",
+    ] {
+        let provider = Scripted::new(&[]);
+        let input = CommandInput {
+            command: command.into(),
+            cwd: "/work".into(),
+        };
+        let outcome = propose_command(&provider, "fixture", &input, deadline()).unwrap();
+        let CommandPolicyOutcome::Candidate { policy, .. } = outcome else {
+            panic!("literal deletion should have a candidate");
+        };
+        assert!(policy.contains(r#"resource.path == "/work/releases""#));
+        assert!(policy.contains(r#"resource.path like "/work/releases/*""#));
+        assert!(!policy.contains("/work/releases/previous.zip"));
+        assert_eq!(provider.calls(), 0);
+    }
+    for command in [
+        "rm -r releases/rollback",
+        "rm /*",
+        "rm /top-level",
+        "rm -- -*",
+        "rm -- -dir/../file",
+    ] {
+        let provider = Scripted::new(&[body(VALID)]);
+        let input = CommandInput {
+            command: command.into(),
+            cwd: "/work".into(),
+        };
+        propose_command(&provider, "fixture", &input, deadline()).unwrap();
+        assert_eq!(provider.calls(), 1, "{command}");
+    }
+}
+
+#[test]
+fn deletion_treats_dash_prefixed_targets_after_double_dash_as_literal() {
+    for commands in [
+        ["rm ./-weird", "rm -- -weird"],
+        ["rmdir ./-dir", "rmdir -- -dir"],
+        ["unlink ./-f", "unlink -- -f"],
+    ] {
+        let provider = Scripted::new(&[]);
+        let [explicit_path, after_double_dash] = commands.map(|command| {
+            let input = CommandInput {
+                command: command.into(),
+                cwd: "/work".into(),
+            };
+            let outcome = propose_command(&provider, "fixture", &input, deadline())
+                .unwrap_or_else(|error| panic!("{command}: {error}"));
+            let CommandPolicyOutcome::Candidate { policy, .. } = outcome else {
+                panic!("{command} should produce a local candidate");
+            };
+            policy
+        });
+        assert_eq!(explicit_path, after_double_dash, "{}", commands[1]);
+        assert!(after_double_dash.contains(r#"resource.path == "/work""#));
+        assert!(after_double_dash.contains(r#"resource.path like "/work/*""#));
+        assert_eq!(provider.calls(), 0);
+    }
 }
 
 #[test]

@@ -410,3 +410,45 @@ def test_activation_job_keeps_running_after_per_skill_error(
 
 def test_default_job_name_is_stable():
     assert SkillLedgerActivationJob().name == SKILL_LEDGER_ACTIVATION_JOB
+
+
+def test_activation_job_processes_change_enqueued_from_worker_thread(
+    monkeypatch,
+    tmp_path: Path,
+):
+    """Dispatch offloads the sync notify handler, so enqueue can run off-loop."""
+    skill_dir = make_skill(tmp_path, "weather")
+    processed: list[SkillFsChange] = []
+
+    monkeypatch.setattr(
+        "agent_sec_cli.daemon.jobs.skill_ledger.activation._resolve_managed_skill_dirs",
+        lambda: [],
+    )
+
+    def fake_process(change: SkillFsChange) -> dict[str, Any]:
+        processed.append(change)
+        return {"status": "processed"}
+
+    async def scenario():
+        job = SkillLedgerActivationJob(
+            debounce_seconds=0.05,
+            worker_client=FakeWorkerClient(fake_process),
+        )
+        await job.start()
+        try:
+            change = SkillFsChange(
+                canonical_skill_dir=skill_dir.resolve(),
+                event_kinds={"write"},
+                paths={"SKILL.md"},
+            )
+            await asyncio.to_thread(job.enqueue, change)
+            deadline = asyncio.get_running_loop().time() + 1.0
+            while not processed and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+        finally:
+            await job.stop()
+
+    asyncio.run(scenario())
+
+    assert len(processed) == 1
+    assert processed[0].event_kinds == {"write"}

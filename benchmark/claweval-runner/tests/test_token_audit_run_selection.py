@@ -87,9 +87,97 @@ def test_unselected_empty_root_still_reports_zero(tmp_path: Path) -> None:
     assert "total_pairs: 0" in result.stdout
 
 
+@pytest.mark.parametrize("name", ["trial.jsonl", "sessions/trial.session.jsonl"])
+def test_csv_preserves_selected_inputs(tmp_path: Path, name: str) -> None:
+    write_pair(tmp_path, "daily")
+    source = tmp_path / "daily" / name
+    original = source.read_bytes()
+    result = invoke(tmp_path, "--run", "daily", "--csv", str(source))
+    assert source.read_bytes() == original
+    assert result.returncode != 0
+    assert "--csv" in result.stderr and source.name in result.stderr
+    assert "CSV written" not in result.stdout
+
+
+@pytest.mark.parametrize("link_type", ["hard", "symbolic"])
+def test_csv_preserves_linked_input_from_earlier_run(
+    tmp_path: Path, link_type: str
+) -> None:
+    write_pair(tmp_path, "first")
+    write_pair(tmp_path, "second")
+    source = tmp_path / "first/sessions/trial.session.jsonl"
+    (tmp_path / "first/trial.jsonl").unlink()
+    original = source.read_bytes()
+    output = tmp_path / "audit.csv"
+    try:
+        if link_type == "hard":
+            output.hardlink_to(source)
+        else:
+            output.symlink_to(source)
+    except OSError as error:
+        pytest.skip(f"link fixture unavailable: {error}")
+    result = invoke(tmp_path, "--csv", str(output))
+    assert source.read_bytes() == output.read_bytes() == original
+    assert result.returncode != 0
+    assert "--csv" in result.stderr and source.name in result.stderr
+
+
+def test_csv_replaces_unrelated_existing_output(tmp_path: Path) -> None:
+    write_pair(tmp_path, "daily")
+    output = tmp_path / "audit.csv"
+    output.write_bytes(b"old report" * 100)
+    result = invoke(tmp_path, "--csv", str(output))
+    assert result.returncode == 0, result.stderr
+    lines = output.read_bytes().splitlines()
+    assert len(lines) == 2
+    assert lines[0].startswith(b"run,trial,status,")
+    assert lines[1].startswith(b"daily,trial,ok,")
+    assert b"old report" not in lines[1]
+
+
 def test_missing_trace_remains_a_discrepancy(tmp_path: Path) -> None:
     write_pair(tmp_path, "run")
     (tmp_path / "run/trial.jsonl").unlink()
     result = invoke(tmp_path, "--run", "run")
     assert result.returncode == 0, result.stderr
     assert "missing_trace: 1" in result.stdout
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_run_includes_graded_trace_when_archive_is_missing(tmp_path, paired):
+    import csv
+
+    run = tmp_path / "daily"
+    if paired:
+        write_pair(tmp_path, "daily")
+    else:
+        run.mkdir()
+    records = [
+        {"type": "trace_start", "task_id": "calendar"},
+        {
+            "type": "message",
+            "message": {"role": "assistant"},
+            "usage": {"input_tokens": 11, "output_tokens": 4},
+        },
+        {"type": "trace_end", "model_input_tokens": 11, "model_output_tokens": 4},
+    ]
+    (run / "calendar_ab12.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+    )
+    (run / "events.jsonl").write_text('{"type":"log"}\n', encoding="utf-8")
+    csv_path = tmp_path / "audit.csv"
+    result = invoke(tmp_path, "--run", "daily", "--detail", "--csv", str(csv_path))
+    assert result.returncode == 0, result.stderr
+    assert f"total_pairs: {1 + int(paired)}" in result.stdout
+    assert f"matched: {int(paired)}" in result.stdout
+    assert "missing_session: 1" in result.stdout
+
+    with csv_path.open(newline="") as stream:
+        rows = {row["trial"]: row for row in csv.DictReader(stream)}
+    orphan = rows["calendar_ab12"]
+    assert orphan["status"] == "missing_session"
+    assert orphan["session_input"] == ""
+    assert (orphan["trace_input"], orphan["trace_output"]) == ("11", "4")
+    assert "events" not in rows
+    if paired:
+        assert rows["trial"]["status"] == "ok"

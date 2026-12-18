@@ -130,6 +130,10 @@ async fn wait_for_auth_response<R: AsyncBufReadExt + Unpin>(
                     if matches!(request, ShellControlRequest::Interrupt) {
                         return None;
                     }
+                    if matches!(request, ShellControlRequest::Shutdown) {
+                        buffered_lines.push(line);
+                        return None;
+                    }
                     buffered_lines.push(line);
                 }
                 _ => buffered_lines.push(line),
@@ -225,6 +229,55 @@ mod tests {
 
         assert_eq!(result.buffered_lines, vec!["token=must-not-echo"]);
         assert!(result.response.is_some(), "expected auth response");
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_auth_wait_before_late_credentials() {
+        let shutdown =
+            r#"{"type":"control_request","request_id":"stop","request":{"subtype":"shutdown"}}"#;
+        let credentials = r#"{"type":"control_response","response":{"subtype":"auth","request_id":"auth-init","response":{"provider_id":"dashscope","values":{"api_key":"synthetic-key"},"persist":false}}}"#;
+        let input = format!("{shutdown}\n{credentials}\n");
+        let mut lines = tokio::io::BufReader::new(input.as_bytes()).lines();
+
+        let result = wait_for_auth_response("auth-init", &mut lines).await;
+
+        assert!(result.response.is_none());
+        assert_eq!(result.buffered_lines, vec![shutdown]);
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some(credentials)
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_credentials_never_validates_or_updates_configuration() {
+        let shutdown =
+            r#"{"type":"control_request","request_id":"stop","request":{"subtype":"shutdown"}}"#;
+        let credentials = r#"{"type":"control_response","response":{"subtype":"auth","request_id":"auth-test","response":{"provider_id":"new-model","provider_type":"openai_compat","values":{"base_url":"http://127.0.0.1:1/v1","api_key":"synthetic-key","model":"fixture"},"persist":true}}}"#;
+        let input = format!("{shutdown}\n{credentials}\n");
+        let mut lines = tokio::io::BufReader::new(input.as_bytes()).lines();
+        let mut config = CoreConfig::default();
+        let before = config.ai.active_provider.clone();
+        let providers_before = config.ai.providers.len();
+        let mut buffered = Vec::new();
+        let response = request_validated_auth(
+            &mut config,
+            &mut lines,
+            &mut Vec::new(),
+            "auth-test",
+            AuthReason::NotConfigured,
+            None,
+            &mut buffered,
+        )
+        .await;
+        assert!(response.is_none());
+        assert_eq!(config.ai.active_provider, before);
+        assert_eq!(config.ai.providers.len(), providers_before);
+        assert_eq!(buffered, [shutdown]);
+        assert_eq!(
+            lines.next_line().await.unwrap().as_deref(),
+            Some(credentials)
+        );
     }
 
     #[tokio::test]

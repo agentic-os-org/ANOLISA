@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -7,8 +8,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use ws_ckpt_common::{
-    decode_payload, encode_frame, ErrorCode, GuardedRollbackRejectionCodeV2, RecoveryPreview,
-    Request, Response, StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
+    decode_payload, encode_frame, escape_terminal_text, ErrorCode, GuardedRollbackEvidenceV2,
+    GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo,
     GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -45,6 +47,18 @@ fn run_cli_with_input(
     responses: Vec<Response>,
     input: Option<&Value>,
 ) -> Output {
+    let encoded = input.map(|value| serde_json::to_vec(value).unwrap());
+    run_cli_with_stdin(socket_dir, args, responses, encoded.as_deref())
+}
+
+/// Drive the CLI against a mock daemon that answers each request with the
+/// next entry of `responses`, feeding `stdin_bytes` to the child's stdin.
+fn run_cli_with_stdin(
+    socket_dir: &SocketDir,
+    args: &[&str],
+    responses: Vec<Response>,
+    stdin_bytes: Option<&[u8]>,
+) -> Output {
     let socket = socket_dir.0.join("ckpt.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -56,12 +70,11 @@ fn run_cli_with_input(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let stdin = child.stdin.take().unwrap();
-    if let Some(input) = input {
-        serde_json::to_writer(stdin, input).unwrap();
-    } else {
-        drop(stdin);
+    let mut stdin = child.stdin.take().unwrap();
+    if let Some(bytes) = stdin_bytes {
+        stdin.write_all(bytes).unwrap();
     }
+    drop(stdin);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     for response in responses {
@@ -122,6 +135,146 @@ fn run_cli_with_input(
     child.wait_with_output().unwrap()
 }
 
+fn checkpoint_output(output: Output, exit: i32, status: &str, created: Value) -> Value {
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt.checkpoint.v1");
+    assert_eq!(body["status"], status);
+    assert_eq!(body.get("created"), Some(&created));
+    assert!(body["elapsed_secs"].is_number());
+    body
+}
+
+#[test]
+fn checkpoint_json_distinguishes_creation_skip_and_daemon_failures() {
+    let dir = SocketDir::new();
+    let args = ["checkpoint", "-w", "ws-demo", "-s", "snap", "--json"];
+    let run = |response| run_cli_with_input(&dir, &args, vec![response], None);
+    let ok = run(Response::CheckpointOk {
+        snapshot_id: "snap".into(),
+    });
+    let body = checkpoint_output(ok, 0, "succeeded", json!(true));
+    assert_eq!(body["snapshot_id"], "snap");
+
+    let skip = run(Response::CheckpointSkipped {
+        reason: "Empty workspace".into(),
+    });
+    let body = checkpoint_output(skip, 0, "skipped", json!(false));
+    assert_eq!(body["reason"], "Empty workspace");
+    assert!(body.get("snapshot_id").is_none());
+
+    for (code, status, created) in [
+        (
+            ErrorCode::SnapshotAlreadyExists,
+            "known_no_effect",
+            json!(false),
+        ),
+        (
+            ErrorCode::WriteLockConflict,
+            "known_no_effect",
+            json!(false),
+        ),
+        (ErrorCode::InternalError, "unknown", Value::Null),
+    ] {
+        let expected = format!("{code:?}");
+        let output = run(Response::Error {
+            code,
+            message: "failed".into(),
+        });
+        let body = checkpoint_output(output, 1, status, created);
+        assert_eq!(body["code"], expected);
+        assert_eq!(body["message"], "failed");
+    }
+    let wrong = run(Response::CheckpointOk {
+        snapshot_id: "other".into(),
+    });
+    assert_eq!(
+        checkpoint_output(wrong, 1, "unknown", Value::Null)["code"],
+        "UnexpectedResponse"
+    );
+}
+
+#[test]
+fn checkpoint_json_rejects_invalid_input_before_connecting() {
+    let dir = SocketDir::new();
+    for (args, exit, code) in [
+        (
+            vec!["-w", "ws-demo", "--metadata", "{"],
+            1,
+            "PreflightFailed",
+        ),
+        (vec!["-w", "ws-demo", "-s", "../bad"], 2, "PreflightFailed"),
+        (vec!["-w", ""], 2, "PreflightFailed"),
+        (vec!["-w", "ws-demo"], 1, "IpcError"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .env("WS_CKPT_SOCKET", dir.0.join("missing.sock"))
+            .args(["checkpoint", "--json"])
+            .args(args)
+            .output()
+            .unwrap();
+        let body = checkpoint_output(output, exit, "known_no_effect", json!(false));
+        assert_eq!(body["code"], code);
+        assert!(!body["message"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn guarded_checkpoint_still_reads_stdin_and_returns_evidence() {
+    use ws_ckpt_common::{GuardedCheckpointEvidenceV2, GuardedCheckpointOutcomeV2};
+    let dir = SocketDir::new();
+    let op = json!({"ws_id":"ws-demo", "generation":vec![7;32], "checkpoint_id":"snap",
+        "operation_digest":vec![3;32]});
+    let evidence = GuardedCheckpointEvidenceV2 {
+        ws_id: "ws-demo".into(),
+        registered_path: "/workspace".into(),
+        generation: WorkspaceGenerationTokenV2::from_bytes([7; 32]),
+        checkpoint_id: "snap".into(),
+        operation_digest: [3; 32],
+        caller_uid: std::fs::metadata(&dir.0).unwrap().uid(),
+        outcome: GuardedCheckpointOutcomeV2::Created {
+            snapshot_id: "snap".into(),
+        },
+    };
+    let output = run_cli_with_input(
+        &dir,
+        &["checkpoint", "--guarded", "--json", "-w", "ws-demo"],
+        vec![Response::GuardedCheckpointV2Ok {
+            evidence: evidence.clone(),
+        }],
+        Some(&op),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["schema"], "ws-ckpt.checkpoint.v1");
+    assert_eq!(body["status"], "succeeded");
+    assert_eq!(
+        body["evidence"]["outcome"]["Created"]["snapshot_id"],
+        "snap"
+    );
+    assert!(body.get("created").is_none());
+
+    let result = run_cli_with_input(
+        &dir,
+        &[
+            "checkpoint",
+            "--guarded",
+            "--json",
+            "--result",
+            "-w",
+            "ws-demo",
+        ],
+        vec![Response::CheckpointEvidenceV2Ok {
+            evidence: Some(evidence),
+        }],
+        Some(&op),
+    );
+    assert!(result.status.success(), "{result:?}");
+    let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(receipt["status"], "result");
+    assert_eq!(receipt["evidence"], body["evidence"]);
+}
+
 #[test]
 fn rollback_json_reports_plain_success_preview_and_rejection() {
     let socket_dir = SocketDir::new();
@@ -163,6 +316,7 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
     for (code, expected) in [
         (ErrorCode::CwdOccupied, "known_no_effect"),
         (ErrorCode::DiskSpaceInsufficient, "known_no_effect"),
+        (ErrorCode::InvalidPath, "known_no_effect"),
         (ErrorCode::InternalError, "unknown"),
     ] {
         let code_name = format!("{code:?}");
@@ -180,6 +334,32 @@ fn rollback_json_reports_plain_success_preview_and_rejection() {
         assert_eq!(body["status"], expected);
         assert_eq!(body["code"], code_name);
     }
+}
+
+#[test]
+fn rollback_preview_requires_a_preview_reply() {
+    let socket_dir = SocketDir::new();
+    let args = ["rollback", "--preview", "-w", "ws-abc123", "-s", "s1"];
+    let preview = run_cli(
+        &socket_dir,
+        &args,
+        vec![Response::RollbackPreviewOk {
+            to: "s1".into(),
+            changes: vec![],
+        }],
+    );
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("No differences found."));
+
+    let output = run_cli_with_input(
+        &socket_dir,
+        &args,
+        vec![Response::DiffOk { changes: vec![] }],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("unexpected response type while reading rollback preview"));
 }
 
 #[test]
@@ -249,6 +429,95 @@ fn rollback_guarded_checks_protocol_and_uses_operation_evidence() {
     assert!(!output.status.success());
     assert_eq!(body["status"], "known_no_effect");
     assert_eq!(body["code"], "DiffMismatch");
+
+    let uid = std::fs::metadata(&socket_dir.0).unwrap().uid();
+    let sample_evidence = |outcome: GuardedRollbackOutcomeV2| GuardedRollbackEvidenceV2 {
+        ws_id: "ws-abc123".into(),
+        registered_path: "/workspace".into(),
+        expected_generation: WorkspaceGenerationTokenV2::from_bytes([7; 32]),
+        target_snapshot_id: "s1".into(),
+        expected_diff_digest: [8; 32],
+        operation_id: "op-123".into(),
+        operation_digest: [9; 32],
+        caller_uid: uid,
+        outcome,
+    };
+
+    let mut wrong_op = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "unverified peer diagnostic".into(),
+    });
+    wrong_op.operation_id = "op-other".into();
+
+    let mut wrong_path = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong path diagnostic".into(),
+    });
+    wrong_path.registered_path = "/other-workspace".into();
+
+    let mut wrong_snapshot = sample_evidence(GuardedRollbackOutcomeV2::Unknown {
+        reason: "wrong snapshot diagnostic".into(),
+    });
+    wrong_snapshot.target_snapshot_id = "s2".into();
+
+    let contradictory_outcome = sample_evidence(GuardedRollbackOutcomeV2::Succeeded {
+        resulting_generation: WorkspaceGenerationTokenV2::from_bytes([10; 32]),
+    });
+
+    let guarded_exec = [
+        "rollback",
+        "--guarded",
+        "--json",
+        "-w",
+        "/workspace",
+        "-s",
+        "s1",
+    ];
+    for invalid_uncertain in [wrong_op, wrong_path, wrong_snapshot, contradictory_outcome] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: invalid_uncertain,
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UnexpectedResponse");
+    }
+
+    for (outcome, expected_msg) in [
+        (
+            GuardedRollbackOutcomeV2::Started,
+            "daemon could not confirm the rollback outcome",
+        ),
+        (
+            GuardedRollbackOutcomeV2::Unknown {
+                reason: "durable index save failed after switch".into(),
+            },
+            "durable index save failed after switch",
+        ),
+    ] {
+        let output = run_cli_with_input(
+            &socket_dir,
+            &guarded_exec,
+            vec![
+                identity(GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2),
+                Response::GuardedRollbackV2Uncertain {
+                    evidence: sample_evidence(outcome),
+                },
+            ],
+            Some(&confirmation),
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(body["status"], "unknown");
+        assert_eq!(body["code"], "UncertainOutcome");
+        assert_eq!(body["message"], expected_msg);
+    }
 
     let output = run_cli_with_input(
         &socket_dir,
@@ -368,4 +637,276 @@ fn status_and_snapshot_receipts_escape_controls() {
         vec![preview, legacy_warning],
     );
     assert_eq!(output.stderr, b"WARNING: Leftover path: first\\npath\n");
+}
+
+#[test]
+fn partial_recovery_returns_failure_for_a_workspace_and_a_batch() {
+    let socket_dir = SocketDir::new();
+    let preview = Response::RecoverPreviewOk {
+        preview: RecoveryPreview {
+            ws_id: Some("ws-test".into()),
+            registration_path: "/workspace".into(),
+            snapshot_count: 1,
+            confirmation_digest: [0; 32],
+        },
+    };
+    let failure = Response::Error {
+        code: ErrorCode::InternalError,
+        message: "Workspace files were restored. Run `ws-ckpt unregister -w ws-test` to finish."
+            .into(),
+    };
+    let status = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![
+                WorkspaceInfo {
+                    ws_id: "ws-test".into(),
+                    path: "/workspace".into(),
+                    snapshot_count: 1,
+                },
+                WorkspaceInfo {
+                    ws_id: "ws-ok".into(),
+                    path: "/other".into(),
+                    snapshot_count: 0,
+                },
+            ],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    for (args, responses) in [
+        (
+            ["recover", "--force", "-w", "ws-test"].as_slice(),
+            vec![preview.clone(), failure.clone()],
+        ),
+        (
+            ["recover", "--force", "--all"].as_slice(),
+            vec![
+                status,
+                preview,
+                Response::RecoverPreviewOk {
+                    preview: RecoveryPreview {
+                        ws_id: Some("ws-ok".into()),
+                        registration_path: "/other".into(),
+                        snapshot_count: 0,
+                        confirmation_digest: [0; 32],
+                    },
+                },
+                failure,
+                Response::RecoverOk {
+                    workspace: "/other".into(),
+                },
+            ],
+        ),
+    ] {
+        let output = run_cli_with_input(&socket_dir, args, responses, None);
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("ws-ckpt unregister -w ws-test"), "{stderr}");
+        if args.contains(&"--all") {
+            assert!(stderr.contains("Recover failed for 1/2"), "{stderr}");
+            assert_eq!(stdout, "Workspace recovered: /other\n");
+        } else {
+            assert!(stdout.is_empty(), "{stdout}");
+        }
+    }
+}
+
+/// The workspace and retained recovery paths reach the `unregister`
+/// confirmation prompt and receipt escaped, so a newline, ESC or BEL in a
+/// name cannot add or rewrite terminal lines (#13180).
+#[test]
+fn unregister_prompt_and_receipt_escape_paths() {
+    let socket_dir = SocketDir::new();
+    let workspace = "ws\ntitle\u{1b}]0;w2pwn\u{7}\\tail";
+    let retained = "/var/tmp/retained\\path\n\u{1b}[31m".to_string();
+    let ok = Response::UnregisterOk {
+        workspace: workspace.into(),
+        retained_paths: vec![retained.clone()],
+    };
+
+    // Without --force the path is first shown in the confirmation prompt.
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["unregister", "-w", workspace],
+        vec![ok.clone()],
+        Some(b"y\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // The prompt shows the selector the CLI resolved, not the bare argument:
+    // a relative path is anchored to the CLI's directory before it is shown.
+    let resolved = std::env::current_dir()
+        .unwrap()
+        .join(workspace)
+        .to_string_lossy()
+        .to_string();
+    assert_eq!(
+        stdout.lines().next(),
+        Some(
+            format!(
+                "Remove the registration for {} only if its live subvolume is missing. No data will be restored; snapshots, backups, and snapshot metadata are retained.",
+                escape_terminal_text(&resolved)
+            )
+            .as_str()
+        ),
+        "{stdout:?}"
+    );
+    // The prompt, three receipt lines and the timing line.
+    assert_eq!(stdout.lines().count(), 5, "{stdout:?}");
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("Proceed? [y/N] "));
+
+    let output = run_cli(
+        &socket_dir,
+        &["unregister", "-w", workspace, "--force"],
+        vec![ok],
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Registration removed: {}. The live subvolume was missing; no data was restored.",
+            escape_terminal_text(workspace)
+        )
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        format!(
+            "Retained recovery locations (if present): {}",
+            escape_terminal_text(&retained)
+        )
+    );
+    assert_eq!(
+        lines.next().unwrap(),
+        "Restore or create the workspace directory before running init again."
+    );
+    let timing = lines.next().unwrap();
+    assert!(
+        timing.starts_with("Completed in ") && timing.ends_with('s'),
+        "{timing}"
+    );
+    assert_eq!(lines.next(), None);
+    assert!(!stdout.chars().any(|c| c.is_control() && c != '\n'));
+}
+
+fn recovery_preview(ws_id: &str, registration_path: &str, snapshot_count: u32) -> Response {
+    Response::RecoverPreviewOk {
+        preview: RecoveryPreview {
+            ws_id: Some(ws_id.into()),
+            registration_path: registration_path.into(),
+            snapshot_count,
+            confirmation_digest: [0; 32],
+        },
+    }
+}
+
+/// A registered path reaches every `recover` line through
+/// `escape_terminal_text`: the confirmation record, the batch listing and the
+/// per-workspace failure diagnostics each stay on one line (#13320).
+#[test]
+fn recover_confirmation_escapes_registration_paths() {
+    let socket_dir = SocketDir::new();
+    let path = "/tmp/base/p4\n\tws";
+    let escaped = escape_terminal_text(path);
+    assert_eq!(escaped, r"/tmp/base/p4\n\tws");
+
+    // Single workspace: the record is printed before the confirmation prompt.
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["recover", "-w", "ws"],
+        vec![
+            recovery_preview("ws", path, 1),
+            Response::RecoverOk {
+                workspace: "ws".into(),
+            },
+        ],
+        Some(b"y\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert_eq!(
+        lines.next(),
+        Some(format!("Workspace: {escaped} (1 snapshots)").as_str()),
+        "{stdout:?}"
+    );
+    // One record line, four warning lines, the receipt and the timing line.
+    assert_eq!(stdout.lines().count(), 7, "{stdout:?}");
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("Proceed? [y/N] "));
+
+    // Batch: the listing and both failure kinds name the path escaped. Two
+    // registered workspaces share the hostile path so that each failure kind
+    // is reported for it, and a healthy one sits between them.
+    let info = |ws_id: &str, path: &str, snapshot_count: u32| WorkspaceInfo {
+        ws_id: ws_id.into(),
+        path: path.into(),
+        snapshot_count,
+    };
+    let status = Response::StatusOk {
+        report: StatusReport {
+            uptime_secs: 1,
+            workspaces: vec![
+                info("ws", path, 1),
+                info("ws-ok", "/other", 0),
+                info("ws-again", path, 1),
+            ],
+            fs_total_bytes: 0,
+            fs_used_bytes: 0,
+        },
+    };
+    let output = run_cli_with_stdin(
+        &socket_dir,
+        &["recover", "--all"],
+        vec![
+            status,
+            recovery_preview("ws", path, 1),
+            recovery_preview("ws-ok", "/other", 0),
+            recovery_preview("ws-again", path, 1),
+            Response::Error {
+                code: ErrorCode::InternalError,
+                message: "unregister to finish".into(),
+            },
+            Response::RecoverOk {
+                workspace: "/other".into(),
+            },
+            Response::WatcherHealthOk {
+                workspaces_without_watcher: vec![],
+                watcher_queue_overflows: 0,
+            },
+        ],
+        Some(b"y\n"),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let listing = [
+        "Recovering 3 workspace(s):".to_string(),
+        format!("  {escaped} (1 snapshots)"),
+        "  /other (0 snapshots)".to_string(),
+        format!("  {escaped} (1 snapshots)"),
+        "This will delete all snapshots and restore all workspaces to normal directories."
+            .to_string(),
+    ];
+    for (line, expected) in stdout.lines().take(5).zip(listing) {
+        assert_eq!(line, expected, "{stdout:?}");
+    }
+    // Four listing lines, four warning lines and the one success receipt.
+    assert_eq!(stdout.lines().count(), 9, "{stdout:?}");
+    assert!(
+        stderr.contains(&format!(
+            "\x1b[31mError [{:?}] recovering {escaped}: unregister to finish\x1b[0m",
+            ErrorCode::InternalError
+        )),
+        "{stderr:?}"
+    );
+    assert!(
+        stderr.contains(&format!("\x1b[33mUnexpected response for {escaped}\x1b[0m")),
+        "{stderr:?}"
+    );
 }

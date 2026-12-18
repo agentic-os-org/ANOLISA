@@ -43,6 +43,16 @@ class TaskScopeTests(unittest.IsolatedAsyncioTestCase):
         code, _, _ = await scope.invoke_native(hook, native)
         self.assertEqual(code, 0)
         await scope.finish(1, native["tool_use_id"])
+
+        await scope.register(2, "mismatch", native["tool_name"], {})
+        with self.assertRaisesRegex(AwError, "^invocation_input_mismatch$"):
+            await scope.invoke_native(hook, {**native, "tool_use_id": "mismatch"})
+        await scope.finish(2, "mismatch")
+        await scope.register(3, "next", native["tool_name"], native["tool_input"])
+        code, _, _ = await scope.invoke_native(hook, {**native, "tool_use_id": "next"})
+        self.assertEqual(code, 0)
+        await scope.finish(3, "next")
+
         await scope.close()
         with self.assertRaisesRegex(RuntimeError, "closed"):
             scope.check()

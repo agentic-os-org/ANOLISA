@@ -32,8 +32,10 @@ sudo yum install ./scripts/rpmbuild/RPMS/x86_64/agent-sec-cli-*.rpm
 Use the matching architecture directory on aarch64. Install the core CLI package for this phase;
 the metapackage also pulls Agent integrations. Use plugin packages from the same revision
 as this Hook migration; updating the CLI alone does not update already loaded plugins. V1 and V2 CLI
-packages use the same package name and executable paths, so installing V2 replaces V1. Stop V1
-writers and retain a matching backup first, as described under deployment rollback below.
+packages use the same package name and executable paths, so installing V2 replaces V1. Retain a
+matching backup for rollback; an RPM upgrade stops and migrates the V1 user service as part of the
+package transaction (see upgrading from V1 below), while a source replacement installation requires
+stopping V1 writers first, as described under deployment rollback below.
 
 For a core-only source installation, use Linux and Rust 1.93 or later. From the repository root:
 
@@ -78,6 +80,23 @@ directories and shared mounts accessible for scanning, metadata publication and 
 not grant `CAP_SYS_ADMIN` to the daemon. Custom SkillFS mounts must be visible to the service. In-place SkillFS backing setup requires kernel support for `open_tree` and `move_mount`,
 and access to `/proc/self/fd`. Unsupported or denied mount operations fail closed. The daemon
 does not need an additional mount capability.
+
+### Upgrading from V1
+
+The RPM upgrade path is verified on Alibaba Cloud Linux 4 (x86_64) with a running systemd manager,
+starting from the V1 0.13.2 user service. After the package transaction, the V1 user unit and each
+user's enablement links under `default.target.wants` are removed and the V1 user daemons stop.
+`agent-sec-core.service` is enabled and started as root, the daemon listens on
+`/run/agent-sec-core/daemon.sock`, and ordinary users reach the CLI through that socket. You do not
+need to stop or disable the V1 unit per user before an RPM upgrade; still back up Skill metadata and
+signing keys for rollback as described under deployment rollback.
+
+User-scope drop-ins and user-owned copies of the unit are preserved as files but do not apply to the
+V2 system unit. If you need that configuration, add an equivalent system-unit drop-in under
+`/etc/systemd/system/agent-sec-core.service.d/` and run `sudo systemctl daemon-reload`. When the V1
+user unit is present but no systemd manager is available, such as when building an offline image, the
+package refuses to infer the service state and aborts the transaction; install the system unit through
+your explicit deployment process instead.
 
 Use an isolated deployment for evaluation: V1 and V2 must never write the same Skill metadata
 concurrently. Implementation and actual Linux delivery acceptance are tracked separately in the
@@ -150,6 +169,7 @@ the following defaults; a malformed or unsafe file fails startup.
 {
   "stateDir": "/var/lib/agent-sec/skillsec",
   "enableDefaultSkillDirs": true,
+  "ownershipIsolation": false,
   "managedSkillDirs": []
 }
 ```
@@ -186,7 +206,11 @@ and apply changes with `sudo systemctl restart agent-sec-core.service`. Setting
 and authenticated SkillFS mounts retain their scope. An empty explicit list does not disable
 enabled defaults. Disabling scope does not remove existing Skill metadata or reset trust.
 General glob syntax and `~` are unsupported. Discovery skips hidden descendants and never follows
-symlinks. All local users retain access to all managed Skills; this does not introduce a user ACL.
+symlinks. All local users retain access to all managed Skills by default. Setting
+`ownershipIsolation` to `true` limits private details and state changes to each Skill's filesystem
+owner or root; other callers receive only a minimal `check`/`status` verdict when their own Linux
+permissions allow reading the Skill. See
+[opt-in ownership isolation](../../../../src/agent-sec-core/docs/design/SKILL_SEC_PHASE_ONE.md#opt-in-ownership-isolation).
 
 `init`, `scan --all`, `check --all` and `status` discover through the daemon, combining defaults
 and `managedSkillDirs`. Explicit caller roots are checked before Skill I/O; one out-of-range root
@@ -224,8 +248,12 @@ This is not a safety verdict or certification. A root-writable mode-0555 directo
 Explicit scans, user-directory write failures, SkillFS failures and other storage errors remain
 errors. Skipped Skills need a writable managed copy to establish trust.
 
-The state directory is root-owned 0700; `signing-key.pk8` is 0600. All local users may operate all
-managed Skills in phase one. Ownership is not an authorization ACL. Key rotation is unsupported
+The state directory is root-owned 0700; `signing-key.pk8` is 0600. By default all local users may
+operate all managed Skills, and filesystem ownership is not an authorization ACL. With
+`ownershipIsolation` enabled in the daemon configuration, an explicit request requires the caller's
+UID to own the verified Skill directory, discovery filters out other owners' Skills, and a non-owner
+with read/search access receives only a minimal check/status verdict. That authority is re-evaluated
+on the verified directory after the per-Skill lock wait. Key rotation is unsupported
 for all users. The key signs daemon-computed records, not arbitrary caller-provided bytes.
 
 V1 history, encrypted keys and keyrings are not imported. New manifests bind the canonical

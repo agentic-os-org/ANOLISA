@@ -116,33 +116,66 @@ export const ReuseLabelsPage: React.FC = () => {
   // Tracks an uncompleted list read so row actions that land after it started
   // replace that pre-commit snapshot instead of letting it clobber the settled row.
   const pendingLoadIdRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  // Synchronous re-entrancy guard: React's `disabled={busy !== null}` only
+  // takes effect after re-render, so rapid double-clicks could otherwise start
+  // duplicate mutations or paid LLM judge loops.
+  const busyRef = useRef(false);
+  const activeActionControllerRef = useRef<AbortController | null>(null);
+  const loadControllerRef = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
+    if (!mountedRef.current) return;
     const requestId = ++loadRequestIdRef.current;
     pendingLoadIdRef.current = requestId;
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
     setLoading(true);
     setError(null);
     try {
-      const response = await fetchReuseSessions({
-        label: labelFilterRef.current || undefined,
-        confirmState: stateFilterRef.current || undefined,
-        limit: PAGE_LIMIT,
-      });
-      if (requestId !== loadRequestIdRef.current) return;
+      const response = await fetchReuseSessions(
+        {
+          label: labelFilterRef.current || undefined,
+          confirmState: stateFilterRef.current || undefined,
+          limit: PAGE_LIMIT,
+        },
+        { signal: controller.signal },
+      );
+      if (requestId !== loadRequestIdRef.current || controller.signal.aborted) return;
       setRows(response.sessions);
       // Selections that are no longer on screen would be confirmed invisibly.
       setSelected(new Set());
       setSelectMode('');
     } catch (e) {
-      if (requestId === loadRequestIdRef.current) {
+      if (requestId === loadRequestIdRef.current && !controller.signal.aborted) {
         setError(e instanceof Error ? e.message : String(e));
       }
     } finally {
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
       if (requestId === loadRequestIdRef.current) {
         pendingLoadIdRef.current = null;
-        setLoading(false);
+        if (mountedRef.current) {
+          setLoading(false);
+        }
       }
     }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      ++loadRequestIdRef.current;
+      pendingLoadIdRef.current = null;
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+      activeActionControllerRef.current?.abort();
+      activeActionControllerRef.current = null;
+      busyRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -181,24 +214,40 @@ export const ReuseLabelsPage: React.FC = () => {
     }
   };
 
-  const runAction = async (key: string, action: () => Promise<void>) => {
+  const runAction = async (
+    key: string,
+    action: (signal: AbortSignal) => Promise<void>,
+  ) => {
+    if (busyRef.current || !mountedRef.current) return;
+    busyRef.current = true;
+    const controller = new AbortController();
+    activeActionControllerRef.current = controller;
     setBusy(key);
     setError(null);
     try {
-      await action();
+      await action(controller.signal);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (mountedRef.current && !controller.signal.aborted) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setBusy(null);
+      if (activeActionControllerRef.current === controller) {
+        activeActionControllerRef.current = null;
+        busyRef.current = false;
+        if (mountedRef.current) {
+          setBusy(null);
+        }
+      }
     }
   };
 
   const onDecide = (row: SessionLabelView, label?: TrajectoryLabel) =>
-    runAction(`decide:${row.session_id}`, async () => {
+    runAction(`decide:${row.session_id}`, async (signal) => {
       const updated = await decideReuseLabel(row.session_id, {
         action: label ? 'override' : 'confirm',
         label,
       });
+      if (signal.aborted || !mountedRef.current) return;
       if (pendingLoadIdRef.current !== null) {
         await load();
         return;
@@ -207,7 +256,7 @@ export const ReuseLabelsPage: React.FC = () => {
     });
 
   const onConfirmSelected = () =>
-    runAction('batch', async () => {
+    runAction('batch', async (signal) => {
       // The selection may now include rows a person already settled (the
       // checkboxes were freed so the model judge could aim at them); batch
       // confirm only applies to rows still awaiting a decision.
@@ -218,18 +267,21 @@ export const ReuseLabelsPage: React.FC = () => {
         return;
       }
       await confirmReuseLabels(undecided);
+      if (signal.aborted || !mountedRef.current) return;
       await load();
     });
 
   const onTriage = () =>
-    runAction('triage', async () => {
-      setTriage(await runReuseTriage(1000));
+    runAction('triage', async (signal) => {
+      const report = await runReuseTriage(1000);
+      if (signal.aborted || !mountedRef.current) return;
+      setTriage(report);
       setPanel('triage');
       await load();
     });
 
   const onJudge = () =>
-    runAction('judge', async () => {
+    runAction('judge', async (signal) => {
       // An explicit selection means the reviewer chose exactly what to judge —
       // including rows the automatic candidate filter would skip (already
       // judged, or not `unknown`). No selection keeps the automatic pick:
@@ -261,25 +313,34 @@ export const ReuseLabelsPage: React.FC = () => {
         judged_bad: 0,
         judged_unclear: 0,
       };
-      for (const [i, id] of ids.entries()) {
-        setJudgeProgress(`${i + 1}/${ids.length}`);
-        try {
-          const one = await runReuseJudgements({ sessionIds: [id] });
-          report.judged += one.judged;
-          report.skipped += one.skipped;
-          report.failed += one.failed;
-          report.downgraded += one.downgraded;
-          report.judged_good += one.judged_good;
-          report.judged_bad += one.judged_bad;
-          report.judged_unclear += one.judged_unclear;
-        } catch {
-          report.failed += 1;
+      try {
+        for (const [i, id] of ids.entries()) {
+          if (signal.aborted || !mountedRef.current) return;
+          setJudgeProgress(`${i + 1}/${ids.length}`);
+          try {
+            const one = await runReuseJudgements({ sessionIds: [id] }, { signal });
+            if (signal.aborted || !mountedRef.current) return;
+            report.judged += one.judged;
+            report.skipped += one.skipped;
+            report.failed += one.failed;
+            report.downgraded += one.downgraded;
+            report.judged_good += one.judged_good;
+            report.judged_bad += one.judged_bad;
+            report.judged_unclear += one.judged_unclear;
+          } catch {
+            if (signal.aborted || !mountedRef.current) return;
+            report.failed += 1;
+          }
+        }
+        if (signal.aborted || !mountedRef.current) return;
+        setJudge(report);
+        setPanel('judge');
+        await load();
+      } finally {
+        if (mountedRef.current) {
+          setJudgeProgress(null);
         }
       }
-      setJudgeProgress(null);
-      setJudge(report);
-      setPanel('judge');
-      await load();
     });
 
   /** Re-judges one row by name. Each press is a paid request, which is the
@@ -287,8 +348,10 @@ export const ReuseLabelsPage: React.FC = () => {
    * its own. A human decision still wins: the verdict lands in the model
    * column, and the row keeps the settled label until a person changes it. */
   const onRejudge = (row: SessionLabelView) =>
-    runAction(`rejudge:${row.session_id}`, async () => {
-      setJudge(await runReuseJudgements({ sessionIds: [row.session_id] }));
+    runAction(`rejudge:${row.session_id}`, async (signal) => {
+      const report = await runReuseJudgements({ sessionIds: [row.session_id] }, { signal });
+      if (signal.aborted || !mountedRef.current) return;
+      setJudge(report);
       setPanel('judge');
       if (pendingLoadIdRef.current !== null) {
         await load();
@@ -297,9 +360,27 @@ export const ReuseLabelsPage: React.FC = () => {
       // Refetch and swap the row in place, so the list does not reorder
       // under the reader's cursor — the row itself may well have moved in
       // sort order, since judging bumps `updated_at`.
-      const refreshed = await fetchReuseSessions({ limit: PAGE_LIMIT });
+      const requestedLabel = labelFilterRef.current;
+      const requestedState = stateFilterRef.current;
+      const loadIdBeforeRefresh = loadRequestIdRef.current;
+      const refreshed = await fetchReuseSessions(
+        {
+          label: requestedLabel || undefined,
+          confirmState: requestedState || undefined,
+          limit: PAGE_LIMIT,
+        },
+        { signal },
+      );
+      if (signal.aborted || !mountedRef.current) return;
       if (pendingLoadIdRef.current !== null) {
         await load();
+        return;
+      }
+      if (
+        loadRequestIdRef.current !== loadIdBeforeRefresh ||
+        labelFilterRef.current !== requestedLabel ||
+        stateFilterRef.current !== requestedState
+      ) {
         return;
       }
       const updated = refreshed.sessions.find(
@@ -307,12 +388,23 @@ export const ReuseLabelsPage: React.FC = () => {
       );
       if (updated) {
         replaceRow(updated);
+      } else if (requestedLabel || requestedState) {
+        setRows((current) => current.filter((item) => item.session_id !== row.session_id));
+        setSelected((current) => {
+          if (!current.has(row.session_id)) return current;
+          const next = new Set(current);
+          next.delete(row.session_id);
+          return next;
+        });
+        setSelectMode('');
       }
     });
 
   const onStats = () =>
-    runAction('stats', async () => {
-      setStats(await fetchReuseLabelStats());
+    runAction('stats', async (signal) => {
+      const nextStats = await fetchReuseLabelStats();
+      if (signal.aborted || !mountedRef.current) return;
+      setStats(nextStats);
       setPanel('stats');
     });
 

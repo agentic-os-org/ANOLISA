@@ -29,5 +29,5 @@ def _encoding() -> tiktoken.Encoding:
 
 
 def count_tokens(text: str) -> int:
-    """Return the cl100k_base token count for *text*."""
-    return len(_encoding().encode(text))
+    """Count *text* as plain text with cl100k_base, including special-token literals."""
+    return len(_encoding().encode(text, disallowed_special=()))

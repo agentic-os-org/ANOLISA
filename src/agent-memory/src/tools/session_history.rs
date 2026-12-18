@@ -4,8 +4,13 @@
 //! - `memory_sessions`: list historical session summaries from facts/summary/
 //! - `memory_timeline`: show tool call log from a specific session
 
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+
 use serde::Serialize;
 
+use super::memory_timestamp::{compare_created_at_descending, parse_created_at};
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
 use crate::service::MemoryService;
@@ -43,7 +48,7 @@ pub struct TimelineEntry {
 /// List historical session summaries from `facts/summary/` directory.
 pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
     let summary_dir = svc.mount.root.join("facts").join("summary");
-    let mut sessions: Vec<SessionSummary> = Vec::new();
+    let mut sessions = Vec::new();
 
     if !summary_dir.exists() {
         return Ok("(no historical sessions found)".to_string());
@@ -79,19 +84,34 @@ pub fn memory_sessions(svc: &MemoryService, limit: usize) -> Result<String> {
         let tools_used = parse_list_from_body(&body, "tools:");
         let files_modified = parse_list_from_body(&body, "files:");
 
-        sessions.push(SessionSummary {
-            session_id,
-            created_at,
-            tool_calls,
-            tools_used,
-            files_modified,
-            description: body.chars().take(200).collect(),
-        });
+        sessions.push((
+            parse_created_at(&created_at),
+            path,
+            SessionSummary {
+                session_id,
+                created_at,
+                tool_calls,
+                tools_used,
+                files_modified,
+                description: body.chars().take(200).collect(),
+            },
+        ));
     }
 
-    // Sort by created_at descending
-    sessions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    sessions.truncate(limit);
+    sessions.sort_by(
+        |(left_time, left_path, left), (right_time, right_path, right)| {
+            compare_created_at_descending(
+                (left_time, &left.created_at, &left.session_id),
+                (right_time, &right.created_at, &right.session_id),
+            )
+            .then_with(|| left_path.cmp(right_path))
+        },
+    );
+    let sessions: Vec<_> = sessions
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, summary)| summary)
+        .collect();
 
     if sessions.is_empty() {
         return Ok("(no historical sessions found)".to_string());
@@ -134,26 +154,30 @@ pub fn memory_timeline(svc: &MemoryService, session_id: &str, limit: usize) -> R
         )));
     }
 
-    let content = std::fs::read_to_string(&log_path)?;
-    let mut entries: Vec<TimelineEntry> = Vec::new();
+    let mut reader = BufReader::new(File::open(&log_path)?);
+    let mut line = String::new();
+    let mut entries = VecDeque::new();
+    let mut total: u64 = 0;
 
-    for line in content.lines() {
-        if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) {
-            entries.push(TimelineEntry {
-                timestamp: entry["ts"].as_str().unwrap_or("").to_string(),
-                tool: entry["tool"].as_str().unwrap_or("").to_string(),
-                path: entry["path"].as_str().unwrap_or("").to_string(),
-                ok: entry["ok"].as_bool().unwrap_or(false),
-                bytes: entry["bytes"].as_u64(),
-                error: entry["error"].as_str().map(|s| s.to_string()),
-            });
+    // Count every valid line, but retain only the tail in file order.
+    while reader.read_line(&mut line)? != 0 {
+        if let Ok(entry) = serde_json::from_str::<serde_json::Value>(&line) {
+            total += 1;
+            if limit != 0 {
+                if entries.len() == limit {
+                    entries.pop_front();
+                }
+                entries.push_back(TimelineEntry {
+                    timestamp: entry["ts"].as_str().unwrap_or("").to_string(),
+                    tool: entry["tool"].as_str().unwrap_or("").to_string(),
+                    path: entry["path"].as_str().unwrap_or("").to_string(),
+                    ok: entry["ok"].as_bool().unwrap_or(false),
+                    bytes: entry["bytes"].as_u64(),
+                    error: entry["error"].as_str().map(|s| s.to_string()),
+                });
+            }
         }
-    }
-
-    // Take the most recent entries
-    let total = entries.len();
-    if entries.len() > limit {
-        entries = entries[entries.len() - limit..].to_vec();
+        line.clear();
     }
 
     svc.audit_log(
@@ -242,12 +266,25 @@ fn delim_cuts(s: &str, i: usize) -> bool {
     true
 }
 
-/// Value and end offset of the ASCII number starting at byte `i` of `s`:
-/// a digit run with ',' + three-digit groups folded in as thousands
-/// separators, so "1,234" reads 1234 instead of the "234" fragment a
-/// bare run scan reports. `None` when `s[i]` is not a digit or the run
-/// does not parse.
-fn number_at(s: &str, i: usize) -> Option<(usize, usize)> {
+/// One ASCII number token. `count` is absent when the digits do not parse
+/// or the token is an identifier fragment rather than a call count.
+struct NumberToken {
+    count: Option<usize>,
+    /// Exclusive end, including a fractional part so those digits cannot
+    /// be scanned again as their own count.
+    end: usize,
+}
+
+/// Value and end offset of the ASCII number starting at byte `i` of `s`.
+///
+/// ',' + three-digit groups fold in as thousands separators, so "1,234"
+/// reads 1234 instead of the "234" fragment a bare run scan reports. A
+/// '.' with digits on both sides is the same token: the integer part is
+/// the count ("12.50" is 12, "1,234.5" is 1234) and the fraction is not
+/// a second count. A decimal glued to an identifier ("gpt-4.1",
+/// "claude-3.5", "v1.2.3") is not a call count. `None` when `s[i]` is
+/// not a digit.
+fn number_at(s: &str, i: usize) -> Option<NumberToken> {
     let b = s.as_bytes();
     if i >= b.len() || !b[i].is_ascii_digit() {
         return None;
@@ -266,12 +303,40 @@ fn number_at(s: &str, i: usize) -> Option<(usize, usize)> {
             end += 1;
         }
     }
-    let digits: String = s[i..end]
+    let int_end = end;
+    let mut fractional = false;
+    if b.get(end).copied() == Some(b'.') && b.get(end + 1).is_some_and(|c| c.is_ascii_digit()) {
+        fractional = true;
+        end += 1;
+        while end < b.len() && b[end].is_ascii_digit() {
+            end += 1;
+        }
+    }
+    if identifier_number(b, i, fractional) {
+        return Some(NumberToken { count: None, end });
+    }
+    let digits: String = s[i..int_end]
         .bytes()
         .filter(|c| c.is_ascii_digit())
         .map(|c| c as char)
         .collect();
-    digits.parse::<usize>().ok().map(|v| (v, end))
+    Some(NumberToken {
+        count: digits.parse().ok(),
+        end,
+    })
+}
+
+/// An identifier's numeric fragment, not a free-standing quantity.
+///
+/// "gpt-4.1" and "claude-3.5" are glued by a letter, '-' or '_'. The
+/// last component of "v1.2.3" is glued by the dot the previous component
+/// already consumed. " 12.50" and "12.0次" are quantities.
+fn identifier_number(bytes: &[u8], i: usize, fractional: bool) -> bool {
+    if i == 0 {
+        return false;
+    }
+    let prev = bytes[i - 1];
+    prev == b'.' || (fractional && (prev.is_ascii_alphabetic() || prev == b'-' || prev == b'_'))
 }
 
 /// Text after the last clause delimiter in `head`.
@@ -318,15 +383,22 @@ fn quantified_forward(tail: &str) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             match number_at(clause, i) {
-                Some((count, end)) => {
+                Some(NumberToken {
+                    count: Some(count),
+                    end,
+                }) => {
                     if clause[end..].trim_start().starts_with('次') {
                         return Some(count);
                     }
                     i = end;
                 }
+                Some(NumberToken { end, .. }) => {
+                    // Overflow, or an identifier fragment such as
+                    // "gpt-4.1". Skip the whole token, including a
+                    // fraction, so those digits are not a later count.
+                    i = end;
+                }
                 None => {
-                    // An unparseable run (an overflowed number) is
-                    // skipped, not fatal.
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
@@ -352,8 +424,7 @@ fn quantified_after(tail: &str) -> Option<usize> {
         }
     }
     let t = t.trim_start_matches([':', '：']).trim_start();
-    let (count, _) = number_at(t, 0)?;
-    Some(count)
+    number_at(t, 0)?.count
 }
 
 /// A "total N times" pattern ("共 42 次") anywhere in `text`.
@@ -373,7 +444,11 @@ fn total_scan(text: &str) -> Option<usize> {
     while let Some(rel) = rest.find('共') {
         let after = &rest[rel + '共'.len_utf8()..];
         let t = after.trim_start();
-        if let Some((count, end)) = number_at(t, 0) {
+        if let Some(NumberToken {
+            count: Some(count),
+            end,
+        }) = number_at(t, 0)
+        {
             let closes_clause = t[end..]
                 .trim_start()
                 .strip_prefix('次')
@@ -609,15 +684,23 @@ fn quantified_back(head: &str) -> Option<usize> {
     while i < bytes.len() {
         if bytes[i].is_ascii_digit() {
             match number_at(clause, i) {
-                Some((count, end)) => {
+                Some(NumberToken {
+                    count: Some(count),
+                    end,
+                }) => {
                     if end >= gap_suffix {
                         found = Some(count);
                     }
                     i = end;
                 }
+                Some(NumberToken { end, .. }) => {
+                    // An unparseable run, or an identifier fragment, is
+                    // skipped instead of discarding the neighbour. The
+                    // end includes a fractional part so "12.50" cannot
+                    // be reported as 50.
+                    i = end;
+                }
                 None => {
-                    // An unparseable run (an overflowed number) is skipped
-                    // instead of discarding the already-parsed neighbour.
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
@@ -630,16 +713,46 @@ fn quantified_back(head: &str) -> Option<usize> {
     found
 }
 
+/// Recognize a closed parenthetical ASCII count in hand-edited or external
+/// tool lists. A closing quote after the annotation marks it as part of
+/// a tool name.
+fn parenthetical_tool_count_start(rest: &str) -> Option<usize> {
+    for (start, open) in rest.match_indices(['(', '（']) {
+        let Some(after_label) = rest[start + open.len()..].strip_prefix('共') else {
+            continue;
+        };
+        let close = if open == "(" { ')' } else { '）' };
+        let Some((count, continuation)) = after_label.split_once(close) else {
+            continue;
+        };
+        let count = count.trim_start();
+        let digit_len = count.bytes().take_while(u8::is_ascii_digit).count();
+        if digit_len > 0
+            && count[digit_len..].trim_start().starts_with('次')
+            && !continuation.trim_start().starts_with(['`', '\''])
+        {
+            return Some(start);
+        }
+    }
+    None
+}
+
 fn parse_list_from_body(body: &str, prefix: &str) -> Vec<String> {
     for line in body.lines() {
         // ASCII folding preserves byte offsets used to slice the original line;
         // Unicode lowercasing can change lengths and invalidate those offsets.
         let lower = line.to_ascii_lowercase();
         let rest = if prefix == "tools:" && line.contains("使用工具类型:") {
-            // The generated Chinese summary ends the tool list before its
-            // byte statistics; ASCII commas still separate individual tools.
-            line.split_once("使用工具类型:")
-                .map(|(_, rest)| rest.split('，').next().unwrap_or(rest))
+            // The built-in generator separates the list from byte statistics
+            // with a full-width comma.
+            line.split_once("使用工具类型:").map(|(_, rest)| {
+                let end = rest
+                    .find('，')
+                    .into_iter()
+                    .chain(parenthetical_tool_count_start(rest))
+                    .min();
+                &rest[..end.unwrap_or(rest.len())]
+            })
         } else {
             // Match the list label, not prose such as "across 5 tools".
             lower.find(prefix).map(|pos| &line[pos + prefix.len()..])
@@ -660,6 +773,62 @@ mod tests {
     use super::*;
     use crate::config::ConsolidationConfig;
     use crate::consolidation::{FactCategory, OwnedAuditEntry, run_consolidation_owned};
+
+    fn timeline_service(log: &[u8]) -> (tempfile::TempDir, MemoryService) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = tmp.path().to_string_lossy().into_owned();
+        config.memory.session.base_dir = tmp.path().join("sessions").to_string_lossy().into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+        let logs = svc.mount.meta_dir.join("session-logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(logs.join("timeline-test.jsonl"), log).unwrap();
+        (tmp, svc)
+    }
+
+    #[test]
+    fn timeline_retains_last_valid_entries_in_file_order() {
+        let (_tmp, svc) = timeline_service(
+            concat!(
+                r#"{"ts":"newest","tool":"mem_write","path":"first.md","ok":true}"#,
+                "\r\nnot JSON\n\n",
+                "null\n",
+                r#"{"ts":"older","tool":"mem_read","path":"\u793a\u4f8b.md","ok":true}"#,
+                "\n",
+                r#"{"ts":"oldest","tool":"mem_read","path":"last.md","error":"missing"}"#,
+            )
+            .as_bytes(),
+        );
+        let tail =
+            "[older] ✓ mem_read 示例.md\n[oldest] ✗ mem_read last.md\n       error: missing\n";
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", 2).unwrap(),
+            format!("Timeline for session timeline-test (4 total entries, showing 2):\n\n{tail}")
+        );
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", 0).unwrap(),
+            "Timeline for session timeline-test (4 total entries, showing 0):\n\n"
+        );
+        assert_eq!(
+            memory_timeline(&svc, "timeline-test", u32::MAX as usize).unwrap(),
+            format!(
+                "Timeline for session timeline-test (4 total entries, showing 4):\n\n[newest] ✓ mem_write first.md\n[] ✗  \n{tail}"
+            )
+        );
+    }
+
+    #[test]
+    fn timeline_rejects_invalid_utf8_even_after_a_valid_entry() {
+        let (_tmp, svc) = timeline_service(b"{\"tool\":\"mem_read\"}\n\xff\n");
+        let error = memory_timeline(&svc, "timeline-test", 0).unwrap_err();
+        assert!(
+            matches!(error, MemoryError::Io(err) if err.kind() == std::io::ErrorKind::InvalidData)
+        );
+    }
 
     fn generated_summary(last_timestamp: &str) -> String {
         let entries: Vec<_> = ["mem_write", "mem_read", "mem_edit"]
@@ -706,6 +875,39 @@ mod tests {
             ["mem_edit", "mem_read", "mem_write"],
             "{body}"
         );
+    }
+
+    #[test]
+    fn hand_edited_chinese_summary_keeps_tool_names_without_counts() {
+        for body in [
+            "使用工具类型: mem_write, mem_read（共 42 次，其中成功 40 次）",
+            "使用工具类型: `mem_write`, `mem_read` (共 42 次, 其中成功 40 次)",
+        ] {
+            assert_eq!(
+                parse_list_from_body(body, "tools:"),
+                ["mem_write", "mem_read"],
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_list_from_body("使用工具类型: mem_read(shared), mem_write", "tools:"),
+            ["mem_read(shared)", "mem_write"],
+        );
+        assert_eq!(
+            parse_list_from_body("使用工具类型: `mem_read（共 3 次）`, mem_write", "tools:"),
+            ["mem_read（共 3 次）", "mem_write"],
+        );
+    }
+
+    #[test]
+    fn parenthetical_tool_count_requires_ascii_digits_and_a_closing_delimiter() {
+        for list in [
+            "mem_read（共 1 次",
+            "mem_read（共４２次）",
+            "mem_read（共 1 次)",
+        ] {
+            assert_eq!(parenthetical_tool_count_start(list), None, "{list}");
+        }
     }
 
     #[test]
@@ -972,6 +1174,45 @@ mod tests {
             parse_count_from_body("42 99999999999999999999999999 次工具调用"),
             42
         );
+    }
+
+    /// A decimal is one number. The integer part is the count; the
+    /// fractional digits are not a second count, and a version token is
+    /// not a count at all.
+    #[test]
+    fn decimal_tool_call_counts_are_one_number() {
+        let rows = [
+            ("工具调用 12.0 次", 12),
+            ("工具调用 12.00 次", 12),
+            ("工具调用 12.5 次", 12),
+            ("工具调用 12.50 次", 12),
+            ("Session had 12.0 tool calls", 12),
+            ("Session had 12.5 tool calls", 12),
+            ("Session had 12.50 tool calls", 12),
+            ("42.0 tool calls", 42),
+            ("12.0次工具调用", 12),
+            ("共 1,234.0 次工具调用", 1234),
+            ("共 1,234.5 次工具调用", 1234),
+            ("共 12.5 次，工具调用全部成功", 12),
+            ("tool calls: 12.0", 12),
+            ("total tool calls: 12.0", 12),
+            ("工具调用次数: 12.0", 12),
+            ("工具调用总数 12.0", 12),
+            ("调用 gpt-4.1 次", 0),
+            ("used claude-3.5 tool calls", 0),
+            ("used v1.2.3 tool calls", 0),
+            ("调用 gpt-4.1 15 次", 15),
+            ("使用 claude-3.5，调用 mem_read 15 次", 15),
+            ("使用 gpt-4.1: 调用工具 42 次", 42),
+            ("Session used claude-3.5 with 12 tool calls", 12),
+            ("共 1,234 次工具调用", 1234),
+            // A sentence period still splits the clause, so the digits
+            // before it are not the keyword's count.
+            ("Session had 42. tool calls", 0),
+        ];
+        for (body, expected) in rows {
+            assert_eq!(parse_count_from_body(body), expected, "{body}");
+        }
     }
 
     /// The 100-row differential corpus: every committed expectation,

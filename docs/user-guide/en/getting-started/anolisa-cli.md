@@ -60,6 +60,13 @@ An installation in the other scope does not make the selected scope
 "already installed." Reinstalling or changing an existing record is handled
 by lifecycle planning rather than silently overwriting it.
 
+For raw installs, `--version <version>` requires an exact published version.
+An unavailable pin fails with `INVALID_ARGUMENT` (exit 2), listing installable
+versions for the requested target when available. The list is highest-first:
+SemVer order when all matching versions are valid SemVer, otherwise
+lexicographic order for the whole list. `--json` retains the standard error
+envelope.
+
 RPM installs support Yum 3 and DNF 4. ANOLISA prefers yum and uses dnf when
 yum is absent. Use `sudo` to check dependencies and conflicts before installing:
 
@@ -145,9 +152,18 @@ anolisa status
 anolisa status <component>
 ```
 
+RPM components marked `drifted` remain in `anolisa list --installed`: the
+package is still installed, but its version or architecture differs from
+ANOLISA's saved record, for example after an update with `dnf`. They keep the
+`drifted` label; components marked `missing` are excluded.
+
 In a user view with records in both scopes, the user record is active and the
 system record remains visible as shadowed state. A system-mode view reads only
 the system root; it does not enumerate other users' state.
+
+If the selected scope's installed state cannot be read, the command reports an
+error. An unreadable visible system state in a user view produces a warning;
+the visible results may be incomplete. A missing state file is treated as empty.
 
 Untracked RPM observations use the same package resolver as installation.
 An index mapping takes precedence over historical package aliases and
@@ -155,6 +171,15 @@ capabilities: an old cosh-ng RPM providing `anolisa-component(cosh)` is shown
 under cosh-ng. `action=install`
 identifies a lifecycle action; it is not a native dependency check. Use the
 RPM install dry-run to check whether the packages can coexist.
+
+### env
+
+`anolisa env` reports detected host facts. On Linux and macOS, each external
+`uname` and Linux `ldd` probe has a three-second timeout and a 64 KiB limit
+per output stream.
+If a probe times out or exceeds the limit, the kernel is reported as unknown
+or the existing Linux libc fallback is used. Commands may perform more than
+one detection, so their total duration can exceed one probe timeout.
 
 ### doctor
 
@@ -172,6 +197,13 @@ system root. It qualifies system repair suggestions with
 `sudo anolisa --install-mode system` when the current invocation cannot mutate
 that root. `--fix` is reserved in this release; follow the reported `fix_plan`
 explicitly.
+
+In system mode, `doctor <component>` reports an RPM installed outside ANOLISA
+as `observed`, from the same rpmdb fact and package resolver `status` uses.
+Such a component is installed, so it is not reported as missing and `install`
+is not suggested; run `adopt` to record it. A quarantined state record for the
+same name is still reported as a finding with `repair`/`forget` guidance, and
+the `adopt` hint only appears when the observation has no findings.
 
 For raw installations, `status` and `doctor` allow content edits to files
 declared as `type = "config"`. Missing files, unsafe paths, unexpected symlinks,
@@ -359,6 +391,34 @@ script installations must be removed with their original uninstaller before CLI
 enable. Modified and unrelated files are preserved. See [QwenWork integration](../tokenless/framework-integration.md#qwenwork-macos)
 for dependencies, migration, and the 1.2.5 native Bash / 1.3.2 workspace Shell baselines.
 
+### telemetry
+
+Manage telemetry collection and reporting:
+
+```bash
+sudo anolisa telemetry enable
+sudo anolisa telemetry disable
+anolisa telemetry status [--json]
+sudo anolisa telemetry link
+sudo anolisa telemetry unlink
+```
+
+`enable` requires root: it removes any opt-out marker, prepares the ops
+channel, rewrites the `anolisa-telemetry.service` unit, enables it, and
+restarts the service (starting it if stopped) so an upgrade takes effect
+immediately. `disable` writes the opt-out marker, then stops and disables the
+unit. `status` reports the collection state and the named-reporting link id.
+`link` and `unlink` attach or remove the named-reporting link and its cached
+identity. When the systemd manager is unavailable, `enable` falls back to
+starting the uploader directly and reports it as a warning.
+
+#### Resident worker
+
+Installations ship a resident worker, `bin/anolisa-telemetry`, next to the
+CLI. The service unit prefers it when present; installations without the
+worker run the same unit through the CLI instead, so both layouts behave
+identically from the user side.
+
 ### logs and bug reports
 
 Inspect component logs or generate a diagnostic bundle:
@@ -373,6 +433,12 @@ anolisa bug
 
 `--level` is an alias for `--severity`.
 
+A missing central log produces an empty result. `anolisa logs` reports log-access
+errors; `--limit 0` returns no records without reading the file. `anolisa bug`
+reports an error when its own scope's log cannot be read. For a component in
+another scope, it marks the recent logs unavailable and continues the report.
+Log reads preserve the source file and its permissions.
+
 `--since` accepts an inclusive RFC3339 lower bound. Time-zone offsets and
 fractional seconds are compared as instants: `2026-10-01T08:30:00+08:00` and
 `2026-10-01T00:30:00Z` select the same time window. `--limit` keeps the most recent
@@ -381,6 +447,13 @@ matching entries in append order.
 An invalid `--since` value returns `INVALID_ARGUMENT`. Records whose `started_at`
 cannot be parsed as RFC3339 do not match a time filter; omit `--since` to inspect
 them. Malformed JSON remains a query error. These queries do not modify the log.
+
+`anolisa bug --limit N` selects the most recent warn/error records by RFC3339
+timestamp and lists the selected window oldest first. Fractional seconds and
+time-zone offsets compare as instants; equal instants keep their file order.
+Records with invalid timestamps remain available but sort before valid ones,
+so they do not displace dated records from a small report. The source log is
+unchanged.
 
 With `--component cosh-ng`, `anolisa bug` also asks the installed
 `cosh-shell` binary to export its sanitized diagnostic bundle to a fresh
@@ -399,6 +472,15 @@ produced, the report says so explicitly and prints the manual
 ---
 
 ## Recovery Behavior
+
+The first write of legacy installed state (schema 4 or earlier) preserves its
+original bytes in an `installed.toml.v4.bak` sibling before migration. ANOLISA
+finishes and syncs this backup before publishing its name. A failed backup
+write leaves the legacy state available for retry. ANOLISA keeps an existing
+regular backup file, including one created by an earlier version. If a
+directory, symbolic link or other non-regular entry occupies the backup path,
+migration stops without changing the legacy state. Move the conflicting entry
+aside and retry.
 
 Install, uninstall, update, adopt, and repair write recovery intent in the
 selected state root before their lifecycle side effects. Native package
@@ -435,6 +517,9 @@ inspection.
 | `--version` | Show the CLI version |
 | `--help` | Show command help |
 
+For `anolisa env`, `--quiet` suppresses human output. When combined with
+`--json`, the command still emits its JSON envelope.
+
 ---
 
 ## Example Workflow
@@ -466,6 +551,12 @@ default_backend = "raw"
 [backends.raw]
 base_url = "https://repo.example.com/anolisa/v1/"
 ```
+
+If that file and the installed templates are missing, the release CLI
+downloads the published `repo.toml` when a command such as `anolisa list`
+first needs it and tries to save it at the path above. It does not look
+for `repo.toml` in the build machine's source tree. If access is denied,
+check its permissions before retrying.
 
 If loading `repo.toml` fails with `invalid base_url`, use the backend name
 and the reason given to locate and correct the entry. The CLI shows the

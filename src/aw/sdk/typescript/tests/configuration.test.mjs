@@ -6,7 +6,7 @@ import { loadConfiguration } from "../src/configuration.mjs";
 const profile = { adapter: "fixture", version: "v1", entrypoint: "worker" };
 const projection = {
   target: "app",
-  daemon: { endpoint: "auto", state_dir: "/service" },
+  endpoint: "/service/io.sock",
   input_enabled: false,
   target_requires_service: false,
 };
@@ -56,7 +56,7 @@ test("parser receives adapter/target and preserves explicit service constraints"
         ];
         assert.deepEqual((await readFile(f.argv, "utf8")).split("\0").slice(0, -1), expected);
         assert.equal(wiring.target, target ?? "app");
-        assert.equal(wiring.endpoint, "/service/aw.sock");
+        assert.equal(wiring.endpoint, "/service/io.sock");
         assert.equal(wiring.inputEnabled, false);
         assert.equal(
           wiring.availability,
@@ -64,6 +64,16 @@ test("parser receives adapter/target and preserves explicit service constraints"
         );
       }
     }
+  }
+});
+
+test("the projection requires an absolute endpoint", async (t) => {
+  const f = await parser(t);
+  for (const endpoint of [undefined, null, "auto", "service/io.sock", 1]) {
+    await assert.rejects(
+      () => f.load({ ...projection, endpoint }),
+      { code: "sdk_explicit_service_path_required" },
+    );
   }
 });
 

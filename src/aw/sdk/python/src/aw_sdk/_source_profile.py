@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from aw_sdk.transport import AwError
 
 SOURCE_PROTOCOL = "aw-hook-source/v1"
 DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
 SUPPORTED_EVENTS: dict[str, tuple[str, ...]] = {
+    "compact.before": ("observe",),
     "session.start": ("observe",),
     "turn.stop": ("observe", "block"),
     "session.end": ("observe",),
+    "model.before_request": ("observe", "block"),
     "input.submit": ("observe", "block"),
+    "permission.request": ("observe", "block"),
     "tool.before": ("observe", "block"),
     "tool.after": ("observe",),
 }
+# Method calls alone cannot prove a model send or compaction selection.
+PROFILE_EVENTS = SUPPORTED_EVENTS.keys() - {"model.before_request", "compact.before"}
 DEFAULT_EVENTS: tuple[str, ...] = ("input.submit", "tool.before", "tool.after")
 
 
@@ -61,6 +66,7 @@ class SourceResultWithheld(AwError):
 def source_capabilities(
     events: Iterable[str] = DEFAULT_EVENTS,
     *,
+    on_approval_requested: Callable | None = None,
     replace_input: bool = False,
     replace_result: bool = False,
     withhold_result: bool = False,
@@ -71,11 +77,17 @@ def source_capabilities(
         not isinstance(event, str) or event not in SUPPORTED_EVENTS for event in selected
     ):
         raise AwError("semantic_event_unavailable")
+    if on_approval_requested and set(selected) == set(DEFAULT_EVENTS):
+        selected.append("permission.request")
     if replace_input and "tool.before" not in selected:
         raise AwError("semantic_event_unavailable")
     if (replace_result or withhold_result) and "tool.after" not in selected:
         raise AwError("semantic_event_unavailable")
     declared: dict[str, list[str]] = {event: list(SUPPORTED_EVENTS[event]) for event in selected}
+    if on_approval_requested:
+        for event in ("tool.before", "permission.request"):
+            if event in declared:
+                declared[event].append("ask")
     if replace_input:
         declared["tool.before"].append("replace_input")
     if replace_result:
@@ -109,11 +121,19 @@ def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, 
         if event not in events:
             return False
         allowed_effects = events.get(event) or ()
-        if hook.get("replace_input") and "replace_input" not in allowed_effects:
+        on_error = hook.get("on_error", "report")
+        if not isinstance(on_error, str) or on_error not in (
+            "report",
+            "block",
+            "withhold_result",
+        ):
             return False
-        if hook.get("replace_result") and "replace_result" not in allowed_effects:
+        for effect in ("ask", "block", "replace_input", "replace_result"):
+            if hook.get(effect) and effect not in allowed_effects:
+                return False
+        if on_error == "block" and "block" not in allowed_effects:
             return False
-        if hook.get("on_error") == "withhold_result" and "withhold_result" not in (
+        if on_error == "withhold_result" and "withhold_result" not in (
             failure_actions.get(event) or ()
         ):
             return False
@@ -128,6 +148,60 @@ def route_has_strict_after(routes: Mapping[str, Any] | None) -> bool:
     return any(
         isinstance(hook, Mapping)
         and hook.get("event") == "tool.after"
-        and (bool(hook.get("replace_result")) or hook.get("on_error") == "withhold_result")
+        and (
+            hook.get("on_error") == "withhold_result"
+            or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+        )
         for hook in hooks
     )
+
+
+def profile_capabilities(hooks: dict, on_approval_requested: Callable | None) -> dict:
+    """Project verified profile effects onto the installed presentation surface."""
+    capabilities: dict[str, Any] = {
+        "adapter": "sdk",
+        "version": SOURCE_PROTOCOL,
+        "entrypoint": "application",
+        "events": {
+            event: [
+                effect
+                for effect in cap["effects"]
+                if effect != "ask" or on_approval_requested
+            ]
+            for event, cap in hooks.items()
+        },
+    }
+    if (
+        "permission.request" in hooks
+        and "ask" not in capabilities["events"]["permission.request"]
+    ):
+        raise AwError("approval_presenter_required")
+    if "withhold_result" in hooks.get("tool.after", {}).get(
+        "failure_actions", ()
+    ):
+        capabilities["failure_actions"] = {"tool.after": ["withhold_result"]}
+    return capabilities
+
+
+def check_source_capabilities(capabilities: dict, declared: dict) -> None:
+    # A route describes mutation and failure handling, but may omit a
+    # provider's block effect. Verify the registration ceiling as well.
+    for key in ("events", "failure_actions"):
+        expected = capabilities.get(key, {})
+        offered = declared.get(key, {})
+        if key == "events" and offered.keys() != expected.keys():
+            raise AwError("source_capabilities_mismatch")
+        if any(
+            not set(effects) <= set(expected.get(event, ()))
+            for event, effects in offered.items()
+        ):
+            raise AwError("source_capabilities_mismatch")
+
+
+def check_profile_binding(binding: dict, capabilities: dict) -> None:
+    """Require the exact deployment ceiling before installing any wrappers."""
+    for key in ("events", "failure_actions"):
+        if {event: set(effects) for event, effects in binding[key].items()} != {
+            event: set(effects) for event, effects in capabilities.get(key, {}).items()
+        }:
+            raise AwError("source_profile_binding_mismatch")

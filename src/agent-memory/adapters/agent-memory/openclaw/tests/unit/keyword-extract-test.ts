@@ -209,6 +209,29 @@ describe("extractCjkTrigrams", () => {
     assert.ok(trigrams.includes("吉野家"), "BMP names keep working");
     assert.equal(trigrams.length, 8, "10 BMP code points -> 8 trigrams");
   });
+
+
+  it("never forms trigrams across separators or non-CJK text", () => {
+    for (const separator of [" ", ",", "\n", "\uFF0C", " routing "]) {
+      assert.deepEqual(
+        extractCjkTrigrams(`\u8BB0\u5FC6\u5E93${separator}\u6570\u636E\u5E93`),
+        ["\u8BB0\u5FC6\u5E93", "\u6570\u636E\u5E93"],
+        `separator ${JSON.stringify(separator)} must break a CJK run`,
+      );
+    }
+  });
+
+  it("does not join separate short CJK runs to reach three characters", () => {
+    assert.deepEqual(extractCjkTrigrams("\u8BB0\u5FC6 \u6570\u636E"), []);
+    assert.deepEqual(extractCjkTrigrams("\u8BB0,\u5FC6,\u5E93"), []);
+  });
+
+  it("deduplicates separate runs while preserving their first occurrence", () => {
+    assert.deepEqual(
+      extractCjkTrigrams("\u8BB0\u5FC6\u5E93 \u6570\u636E\u5E93 \u8BB0\u5FC6\u5E93"),
+      ["\u8BB0\u5FC6\u5E93", "\u6570\u636E\u5E93"],
+    );
+  });
 });
 
 describe("buildRecallQueries", () => {
@@ -234,6 +257,17 @@ describe("buildRecallQueries", () => {
   it("retains a complete emoji when all its bytes fit", () => {
     const prefix = "a".repeat(MAX_QUERY_BYTES - 4);
     assert.ok(buildRecallQueries(prefix + "🙂 suffix").includes(prefix + "🙂"));
+  });
+
+
+  it("uses real CJK segments while preserving the raw mixed prompt fallback", () => {
+    const prompt = "\u8BB0\u5FC6\u5E93\uFF0C\u6570\u636E\u5E93";
+    const queries = buildRecallQueries(prompt);
+    assert.equal(queries[0], "\u8BB0\u5FC6\u5E93 \u6570\u636E\u5E93");
+    assert.equal(queries.at(-1), prompt);
+    for (const token of queries[0].split(" ")) {
+      assert.ok(prompt.includes(token), "each extracted token exists in the prompt");
+    }
   });
 
   it("returns deduplicated candidates", () => {
@@ -370,6 +404,35 @@ describe("buildRecallQueries", () => {
       keywordCandidate.split(" ").includes("uk"),
       "keyword candidate should include 'uk'",
     );
+  });
+
+  it("preserves salient keywords when prompt begins with an oversized >1KB token", () => {
+    const oversizedBlob = "x".repeat(MAX_QUERY_BYTES + 128);
+    const prompt = `${oversizedBlob} how do we fix postgres failover codeword`;
+    const queries = buildRecallQueries(prompt);
+    const encoder = new TextEncoder();
+
+    assert.ok(queries.length >= 2, "should keep keyword and raw fallback candidates");
+    assert.ok(
+      queries[0].includes("postgres") && queries[0].includes("failover") && queries[0].includes("codeword"),
+      `expected salient trailing keywords in first candidate, got: ${queries[0]}`,
+    );
+    for (const q of queries) {
+      assert.ok(
+        encoder.encode(q).byteLength <= MAX_QUERY_BYTES,
+        "every candidate must stay within MAX_QUERY_BYTES",
+      );
+    }
+  });
+
+  it("truncates a prompt consisting solely of a single oversized token to byte limit", () => {
+    const singleOversized = "z".repeat(MAX_QUERY_BYTES + 200);
+    const queries = buildRecallQueries(singleOversized);
+    const encoder = new TextEncoder();
+    assert.ok(queries.length >= 1);
+    for (const q of queries) {
+      assert.ok(encoder.encode(q).byteLength <= MAX_QUERY_BYTES);
+    }
   });
 
   it("exports MAX_RESULTS and RRF_K constants", () => {

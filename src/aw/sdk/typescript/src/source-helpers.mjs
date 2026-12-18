@@ -2,8 +2,49 @@
 import { addAbortListener } from "node:events";
 import { types } from "node:util";
 import { AwError } from "./transport.mjs";
+import { matchesTool as matchesSelector } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
+export { enforcesTool, eventHooks, opensToolEvent, protectsResult, requiresBefore, selectsTool } from "../../../crates/aw-adapter/native/shared/tool-hooks.mjs";
 
 const MAX_DEPTH = 32;
+
+export function matchesTool(selectors, name, nativeName, adapter = "sdk") {
+  return selectors === undefined || matchesSelector(selectors, nativeName ?? name, adapter, name);
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value))
+    return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function parseSdkDirective(event, directive) {
+  if (directive === undefined || directive === null) return ["none", undefined];
+  if (!isPlainRecord(directive)) throw new AwError("invalid_callback_response");
+  const keys = Object.keys(directive);
+  const kind = directive.type;
+  if (
+    event === "tool.before" &&
+    kind === "replace_input" &&
+    keys.length === 2 &&
+    Object.hasOwn(directive, "input")
+  ) {
+    if (!isPlainRecord(directive.input))
+      throw new AwError("invalid_callback_response");
+    return ["replace_input", directive.input];
+  }
+  if (event === "tool.after") {
+    if (kind === "withhold_result" && keys.length === 1)
+      return ["withhold", undefined];
+    if (
+      kind === "replace_result" &&
+      keys.length === 2 &&
+      Object.hasOwn(directive, "result")
+    )
+      return ["replace_result", directive.result];
+  }
+  throw new AwError("invalid_callback_response");
+}
 
 export function validateIdentity(value) {
   if (
@@ -22,6 +63,55 @@ export function setDataProperty(target, key, value) {
     writable: true,
     configurable: true,
   });
+}
+
+// Compare decimal coefficients and exponents so trailing zeroes and exponent
+// notation remain usable in a plain number binding when their value survives.
+function decimalValue(text) {
+  const [mantissa, exponent = "0"] = text.toLowerCase().split("e");
+  const fraction = mantissa.split(".")[1]?.length ?? 0;
+  const digits = mantissa.replace(".", "").replace(/^(-?)0+/, "$1");
+  if (digits === "" || digits === "-") return "0";
+  const coefficient = digits.replace(/0+$/, "");
+  const scale = BigInt(exponent) - BigInt(fraction) + BigInt(digits.length - coefficient.length);
+  return coefficient + "e" + scale;
+}
+
+// JSON.parse validates the grammar but discards earlier members with the same
+// decoded name. Walk the original strings and object boundaries to find them.
+export function checkUniqueMembers(raw) {
+  const objects = [];
+  const tokens = /[{}]|("(?:[^"\\]|\\.)*")(?:[ \t\r\n]*(:))?/g;
+  for (const [token, name, colon] of raw.matchAll(tokens)) {
+    if (token === "{") objects.push(new Set());
+    else if (token === "}") objects.pop();
+    else if (colon) {
+      const keys = objects.at(-1);
+      const key = JSON.parse(name);
+      if (keys.has(key)) throw new AwError("source_input_duplicate_key");
+      keys.add(key);
+    }
+  }
+}
+
+export function checkedReplacement(raw, projection, stringBinding, nativeNumbers = false) {
+  const decoded = JSON.parse(raw, (_key, value, context) => {
+    if (!stringBinding && typeof value === "number") {
+      const large = Number.isInteger(value) && !Number.isSafeInteger(value);
+      if (!Number.isFinite(value) || Object.is(value, -0) || (large && !nativeNumbers))
+        throw new AwError("source_input_not_lossless");
+      // Service compares the full binary64 fraction against the source token.
+      // Its shortest round-trip spelling can differ from the exact value.
+      if (nativeNumbers && !Number.isInteger(value)) return value;
+      // Large integers may have a shortest spelling different from the held value.
+      const text = large ? String(BigInt(value)) : String(value);
+      if (text !== context.source && decimalValue(text) !== decimalValue(context.source))
+        throw new AwError("source_input_not_lossless");
+    }
+    return value;
+  });
+  checkUniqueMembers(raw);
+  if (!jsonEqual(decoded, projection)) throw new AwError("source_input_replace_mismatch");
 }
 
 export function normalizeJson(value, depth = 0, seen = new Set()) {
@@ -116,8 +206,8 @@ export function cloneStrictPlainJson(value) {
   return cloneJsonValue(value, false);
 }
 
-export function jsonEqual(a, b) {
-  if (Object.is(a, b)) return true;
+export function jsonEqual(a, b, same = Object.is) {
+  if (same(a, b)) return true;
   if (
     a === null ||
     b === null ||
@@ -127,12 +217,12 @@ export function jsonEqual(a, b) {
     return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a))
-    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i]));
+    return a.length === b.length && a.every((item, i) => jsonEqual(item, b[i], same));
   const keysA = Object.keys(a);
   const keysB = Object.keys(b);
   if (keysA.length !== keysB.length) return false;
   return keysA.every(
-    (key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key]),
+    (key) => Object.hasOwn(b, key) && jsonEqual(a[key], b[key], same),
   );
 }
 
@@ -193,7 +283,7 @@ export function findPrototypeDescriptor(target, name) {
   return undefined;
 }
 
-function withSignal(pending, signal, onSettled) {
+export function withSignal(pending, signal, onSettled) {
   return new Promise((resolve, reject) => {
     let detached = false;
     const listener = addAbortListener(signal, () => {
@@ -213,7 +303,7 @@ function withSignal(pending, signal, onSettled) {
   });
 }
 
-function isAbortReason(reason, signals) {
+export function isAbortReason(reason, signals) {
   return signals.some(
     (stop) =>
       stop?.aborted &&
@@ -222,7 +312,22 @@ function isAbortReason(reason, signals) {
   );
 }
 
-export async function* readStream(open, sessionSignal, callerSignal, active, onComplete) {
+// Preserve synchronous exits. Adopt a custom thenable inside the native
+// context, using the original receiver and reading its then method once.
+export function nativeAwaitable(value) {
+  if (types.isPromise(value)) return Promise.resolve(value);
+  const then = value?.then;
+  if (typeof then !== "function") return value;
+  return Promise.resolve({
+    then(resolve, reject) {
+      Reflect.apply(then, value, [resolve, reject]);
+    },
+  });
+}
+
+export async function* readStream(
+  open, sessionSignal, callerSignal, active, onComplete, runNative = (action) => action(),
+) {
   const signal = callerSignal
     ? AbortSignal.any([callerSignal, sessionSignal])
     : sessionSignal;
@@ -231,7 +336,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
   const opening = Promise.resolve().then(async () => {
     signal.throwIfAborted();
     const iterable = await open(signal);
-    const iterator = iterable?.[Symbol.asyncIterator]?.();
+    const iterator = runNative(() => iterable?.[Symbol.asyncIterator]?.());
     if (typeof iterator?.next !== "function")
       throw new AwError("source_stream_required");
     return iterator;
@@ -250,7 +355,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
       const iterator = opened.value;
       // return() can queue behind next(). Keep the Task until both settle.
       const results = await Promise.allSettled([
-        Promise.resolve().then(() => iterator.return?.()),
+        Promise.resolve().then(() => runNative(() => nativeAwaitable(iterator.return?.()))),
         pending,
       ]);
       for (const result of results) {
@@ -272,7 +377,7 @@ export async function* readStream(open, sessionSignal, callerSignal, active, onC
     });
     while (true) {
       signal.throwIfAborted();
-      pending = Promise.resolve(iterator.next());
+      pending = Promise.resolve(runNative(() => nativeAwaitable(iterator.next())));
       const step = await withSignal(pending, signal, () => {
         pending = undefined;
       });

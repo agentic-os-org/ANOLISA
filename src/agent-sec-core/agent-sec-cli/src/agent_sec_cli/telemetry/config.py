@@ -2,6 +2,7 @@
 
 import errno
 import os
+import stat
 from os import lstat as _lstat
 from os import stat as _stat
 from pathlib import Path
@@ -25,8 +26,12 @@ def get_telemetry_log_path() -> Path:
 
 
 def telemetry_log_path_exists() -> bool:
-    """Return whether the configured telemetry JSONL file exists."""
-    return get_telemetry_log_path().is_file()
+    """Return whether the configured telemetry JSONL regular file exists."""
+    try:
+        metadata = get_telemetry_log_path().lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(metadata.st_mode)
 
 
 def is_l1_telemetry_allowed() -> bool:

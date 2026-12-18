@@ -253,7 +253,14 @@ pub(super) fn assess_simple_command(
         }
         return finalize_simple(policy, command, parsed.shape, stage, Some(evidence));
     }
-    if let Some(readonly) = direct_readonly_evidence(command) {
+    // The broker allowlist only proves the argv shape; it cannot see
+    // payload-sensitive stage rules such as the grep-family secret
+    // search. Mirror the stderr-suppressed gate above so a bare
+    // command never gets a weaker verdict than its `2>/dev/null` or
+    // RTK-wrapped form.
+    let stage_allows_auto =
+        stage.impact != RiskImpact::High && stage.interaction == InteractionRequirement::None;
+    if let Some(readonly) = direct_readonly_evidence(command).filter(|_| stage_allows_auto) {
         stage.impact = RiskImpact::Low;
         stage.confidence = AssessmentConfidence::High;
         stage.reasons.insert(0, readonly.reason_code());

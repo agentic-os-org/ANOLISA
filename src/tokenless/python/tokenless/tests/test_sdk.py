@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import gc
 import io
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -24,6 +26,7 @@ from anolisa_tokenless import (
     BeforeModelRequest,
     ContentOrigin,
     ContentType,
+    DomainRolloutMode,
     OutputOptimization,
     PostToolCapabilities,
     PostToolReplacementCapability,
@@ -34,6 +37,7 @@ from anolisa_tokenless import (
     RecoveryMethod,
     ResultKind,
     RetrieveRequest,
+    RtkRolloutConfig,
     TokenlessConfig,
     TokenlessError,
     TokenlessSdk,
@@ -136,7 +140,12 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             AppliedOperation("browser_snapshot_reduction"),
             AppliedOperation.BROWSER_SNAPSHOT_REDUCTION,
         )
+        self.assertEqual(
+            AppliedOperation("vcs_status_reduction"),
+            AppliedOperation.VCS_STATUS_REDUCTION,
+        )
         self.assertEqual(ContentType("browser_snapshot"), ContentType.BROWSER_SNAPSHOT)
+        self.assertEqual(ContentType("vcs_status"), ContentType.VCS_STATUS)
         with self.assertRaises(ValueError):
             AppliedOperation("unknown_operation")
 
@@ -252,6 +261,10 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "html_extraction_enabled",
                 "compression_enabled",
                 "browser_snapshot_enabled",
+                "vcs_status_enabled",
+                "vcs_log_enabled",
+                "rtk_rollout",
+                "exclude_commands",
             },
         )
 
@@ -273,6 +286,20 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(config.diff_compression_enabled)
                 self.assertEqual(config.mixed_content_enabled, mixed_enabled)
 
+    def test_boolean_environment_values_trim_whitespace(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_COMPRESSION_ENABLED": " \t\n",
+                "TOKENLESS_DIFF_COMPRESSION_ENABLED": "  FaLsE  ",
+                "TOKENLESS_MIXED_CONTENT_ENABLED": "\tYeS ",
+            },
+        ):
+            config = self.sdk(rtk_enabled=False).config
+        self.assertTrue(config.compression_enabled)
+        self.assertFalse(config.diff_compression_enabled)
+        self.assertTrue(config.mixed_content_enabled)
+
     async def test_environment_controls_sdk_candidates_and_explicit_overrides(self) -> None:
         with patch.dict(
             os.environ,
@@ -281,13 +308,24 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 "TOKENLESS_SEARCH_PATH_SHARING_ENABLED": "false",
                 "TOKENLESS_DIFF_COMPRESSION_ENABLED": "yes",
                 "TOKENLESS_HTML_EXTRACTION_ENABLED": "0",
+                "TOKENLESS_VCS_STATUS_ENABLED": "0",
+                "TOKENLESS_VCS_LOG_ENABLED": "0",
             },
         ):
             sdk = self.sdk(rtk_enabled=False)
-            active = self.sdk(rtk_enabled=False, compression_enabled=True)
+            active = self.sdk(
+                rtk_enabled=False,
+                compression_enabled=True,
+                vcs_status_enabled=True,
+                vcs_log_enabled=True,
+            )
         self.assertFalse(sdk.config.search_path_sharing_enabled)
         self.assertTrue(sdk.config.diff_compression_enabled)
         self.assertFalse(sdk.config.html_extraction_enabled)
+        self.assertFalse(sdk.config.vcs_status_enabled)
+        self.assertTrue(active.config.vcs_status_enabled)
+        self.assertFalse(sdk.config.vcs_log_enabled)
+        self.assertTrue(active.config.vcs_log_enabled)
         content = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
         request = PostToolRequest(
             result_kind=ResultKind.TOOL,
@@ -320,6 +358,122 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             TokenlessConfig(retrieve_tool_name="tenant-retrieve_2").retrieve_tool_name,
             "tenant-retrieve_2",
         )
+
+    async def test_vcs_status_is_lossless_and_kill_switch_gates_wire_values(self) -> None:
+        status_output = (
+            "On branch main\n"
+            "Your branch is ahead of 'origin/main' by 1 commit.\n"
+            '  (use "git push" to publish your local commits)\n\n'
+            "Changes not staged for commit:\n"
+            '  (use "git add <file>..." to update what will be committed)\n'
+            '  (use "git restore <file>..." to discard changes in working directory)\n'
+            "\tmodified:   crates/tokenless-runtime/src/entry.rs\n"
+            "\tmodified:   crates/tokenless-runtime/src/lib.rs\n"
+            "\tmodified:   crates/tokenless-runtime/src/tests.rs\n\n"
+            'no changes added to commit (use "git add" and/or "git commit -a")\n'
+        )
+        request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=status_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod(),
+            ),
+            attribution=Attribution("test-agent", "vcs-status-session", "vcs-status-call"),
+            command="git status",
+        )
+        enabled_sdk = self.sdk(rtk_enabled=False)
+        disabled_sdk = self.sdk(rtk_enabled=False, vcs_status_enabled=False)
+
+        applied = await enabled_sdk.post_tool(request)
+        self.assertEqual(applied.disposition.value, "applied")
+        self.assertEqual(applied.content_type, ContentType.VCS_STATUS)
+        self.assertEqual(applied.applied_operations, (AppliedOperation.VCS_STATUS_REDUCTION,))
+        self.assertEqual(applied.recoverability.value, "lossless")
+        self.assertEqual(applied.stash_keys, ())
+        self.assertIn("M crates/tokenless-runtime/src/{entry.rs,lib.rs,tests.rs}", applied.output)
+
+        gated = await disabled_sdk.post_tool(request)
+        self.assertEqual(gated.disposition.value, "passthrough")
+        self.assertEqual(gated.content_type, ContentType.PLAIN_TEXT)
+        self.assertEqual(gated.applied_operations, ())
+        self.assertEqual(gated.output, status_output)
+
+    async def test_vcs_log_stages_and_kill_switch_gate_wire_values(self) -> None:
+        log_output = "\n".join(
+            f"commit {i:040x}\n"
+            "Author: Alice Developer <alice@example.com>\n"
+            f"Date:   Tue Dec {1 + (i % 20)} 14:51:40 2026 +0800\n\n"
+            f"    feat(tokenless): commit summary {i}\n"
+            "    \n"
+            "    Detailed body paragraph that explains the commit invariants and\n"
+            "    verifies that lossless fallback preserves full commit metadata.\n"
+            "    Additional context ensures the fixture exceeds the Stage 2 token floor\n"
+            "    and yields net savings well above the Stage 2 minimum threshold.\n"
+            "    Signed-off-by: Alice Developer <alice@example.com>\n\n"
+            " crates/tokenless-compressors/src/vcs/log.rs | 40 +++++++++---\n"
+            " 1 file changed, 30 insertions(+), 10 deletions(-)\n"
+            for i in range(16)
+        )
+        lossless_request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=log_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod(),
+            ),
+            attribution=Attribution("test-agent", "vcs-log-session", "vcs-log-call-s1"),
+            command="git log -n 16 --stat",
+        )
+        request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="Bash",
+            content=log_output,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.COMMAND_OUTPUT,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                replace_with_text=True,
+                recovery=RecoveryMethod.shell(),
+            ),
+            attribution=Attribution("test-agent", "vcs-log-session", "vcs-log-call"),
+            command="git log -n 16 --stat",
+        )
+        enabled_sdk = self.sdk(rtk_enabled=False)
+        disabled_sdk = self.sdk(rtk_enabled=False, vcs_log_enabled=False)
+
+        stage1 = await enabled_sdk.post_tool(lossless_request)
+        self.assertEqual(stage1.disposition.value, "applied")
+        self.assertEqual(stage1.content_type, ContentType.VCS_LOG)
+        self.assertEqual(stage1.applied_operations, (AppliedOperation.VCS_LOG_REDUCTION,))
+        self.assertEqual(stage1.recoverability.value, "lossless")
+        self.assertEqual(stage1.stash_keys, ())
+
+        applied = await enabled_sdk.post_tool(request)
+        self.assertEqual(applied.disposition.value, "applied")
+        self.assertEqual(applied.content_type, ContentType.VCS_LOG)
+        self.assertEqual(applied.applied_operations, (AppliedOperation.VCS_LOG_REDUCTION,))
+        self.assertEqual(applied.recoverability.value, "retrievable")
+        self.assertEqual(len(applied.stash_keys), 1)
+        self.assertIn("0000000000000000000000000000000000000000", applied.output)
+        self.assertIn("crates/tokenless-compressors/src/vcs/log.rs (40)", applied.output)
+
+        gated = await disabled_sdk.post_tool(request)
+        self.assertEqual(gated.disposition.value, "passthrough")
+        self.assertEqual(gated.content_type, ContentType.PLAIN_TEXT)
+        self.assertEqual(gated.applied_operations, ())
+        self.assertEqual(gated.output, log_output)
 
     async def test_mixed_content_environment_default_and_explicit_override(self) -> None:
         body = json.dumps([{"id": i, "name": "record " * 20} for i in range(10)], indent=4)
@@ -573,9 +727,10 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             '{"arguments":{"command":"x"},"action":"passthrough",'
             '"output_optimization":"none"}}'
         )
+        child_diagnostic = "pre-tool fixture child diagnostic"
         sdk = self.sdk()
         sdk._rtk_launcher = self.stub_launcher(
-            f"cat >/dev/null\necho '[rtk] noise' >&2\necho '{response}'"
+            f"cat >/dev/null\necho '{child_diagnostic}' >&2\necho '{response}'"
         )
         with tempfile.TemporaryFile() as captured:
             host_stderr = os.dup(2)
@@ -586,7 +741,8 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
                 os.dup2(host_stderr, 2)
                 os.close(host_stderr)
             captured.seek(0)
-            self.assertEqual(captured.read(), b"")
+            # Host logs such as asyncio slow-task warnings can also reach fd 2.
+            self.assertNotIn(child_diagnostic.encode(), captured.read())
         self.assertEqual(result.arguments, {"command": "x"})
 
     def test_timeout_kills_the_windows_tree_with_taskkill(self) -> None:
@@ -1062,6 +1218,195 @@ class TokenlessSdkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(populated_payload["stderr"], "error: linker command not found")
             self.assertEqual(populated_payload["original_command"], "timeout 30 cargo test")
             self.assertEqual(populated_payload["cwd"], "/work/repo")
+
+    async def test_post_tool_honors_disabled_stats_retention_env_overrides(self) -> None:
+        records = [
+            {"name": "same", "value": index, "message": "x" * 80}
+            for index in range(300)
+        ]
+        original = json.dumps({"items": records}, separators=(",", ":"))
+        request = PostToolRequest(
+            result_kind=ResultKind.TOOL,
+            tool_name="api",
+            content=original,
+            status=ToolResultStatus.SUCCESS,
+            content_origin=ContentOrigin.API_RESPONSE,
+            output_optimization=OutputOptimization.NONE,
+            capabilities=PostToolCapabilities(
+                replace_output=True,
+                recovery=RecoveryMethod.tool("tokenless_retrieve"),
+                replace_with_text=False,
+            ),
+            attribution=Attribution("sdk-agent", "sdk-retention", "call-ret"),
+        )
+        stats_db = Path(self.temporary_directory.name) / "stats.db"
+        nanos_per_day = 86_400 * 1_000_000_000
+
+        with patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_STATS_RETENTION_DAYS": "0",
+                "TOKENLESS_STATS_TEXT_RETENTION_DAYS": "0",
+            },
+        ):
+            seed_sdk = self.sdk(rtk_enabled=False)
+            await seed_sdk.post_tool(request)
+            await seed_sdk.post_tool(request)
+            # Release the bundled-SQLite runtime before opening stdlib sqlite3 on
+            # the same WAL database in this process; closing a second libsqlite3
+            # instance on POSIX unlinks -wal/-shm out from under an open handle.
+            del seed_sdk
+            gc.collect()
+
+            conn = sqlite3.connect(stats_db)
+            try:
+                row_ids = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT id FROM stats ORDER BY id ASC"
+                    ).fetchall()
+                ]
+                self.assertEqual(len(row_ids), 2)
+                expired_id, mid_id = row_ids
+                conn.execute(
+                    "UPDATE stats SET timestamp_ns = timestamp_ns - ? WHERE id = ?",
+                    (45 * nanos_per_day, expired_id),
+                )
+                conn.execute(
+                    "UPDATE stats SET timestamp_ns = timestamp_ns - ? WHERE id = ?",
+                    (15 * nanos_per_day, mid_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            sdk = self.sdk(rtk_enabled=False)
+            for _ in range(62):
+                await sdk.post_tool(request)
+
+            self.assertEqual(sdk.stats.status.records, 64)
+            expired_record = sdk.stats.show(expired_id)
+            mid_record = sdk.stats.show(mid_id)
+            self.assertIsNotNone(expired_record.before_text)
+            self.assertIsNotNone(expired_record.after_text)
+            self.assertIsNotNone(mid_record.before_text)
+            self.assertIsNotNone(mid_record.after_text)
+
+    async def test_rollout_and_exclude_commands_consistent_across_pre_and_post_tool(
+        self,
+    ) -> None:
+        with self.assertRaises(TypeError):
+            TokenlessConfig(exclude_commands="pytest")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            RtkRolloutConfig(vcs="shadow_bypass")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            TokenlessConfig(rtk_rollout={"unknown": "pretool_rtk"})  # type: ignore[arg-type]
+
+        rollout = RtkRolloutConfig(
+            vcs=DomainRolloutMode.POSTTOOL_NATIVE,
+            cloud_net=DomainRolloutMode.POSTTOOL_NATIVE,
+        )
+        sdk = self.sdk(
+            rtk_enabled=False,
+            rtk_rollout=rollout,
+            exclude_commands=("custom-cli", "cargo xtask"),
+        )
+        sdk._rtk_launcher = Path("/tmp/stub-tokenless")
+        response_bytes = json.dumps(
+            {
+                "protocol_version": 2,
+                "operation": "pre_tool",
+                "result": {
+                    "arguments": {"command": "git status"},
+                    "action": "passthrough",
+                    "output_optimization": "none",
+                },
+            }
+        ).encode("utf-8")
+        with patch(
+            "anolisa_tokenless.sdk._run_compress", return_value=response_bytes
+        ) as run_compress:
+            await sdk.pre_tool(self.pre_tool_request("git status"))
+        self.assertEqual(
+            json.loads(run_compress.call_args.kwargs["rtk_rollout_json"]),
+            rollout.as_dict(),
+        )
+        self.assertEqual(
+            json.loads(run_compress.call_args.kwargs["exclude_commands_json"]),
+            ["custom-cli", "cargo xtask"],
+        )
+
+        payload = json.dumps(
+            [{"index": i, "payload": "x" * 40} for i in range(30)],
+            indent=2,
+        )
+        capabilities = PostToolCapabilities(
+            replace_output=True,
+            recovery=RecoveryMethod.tool("tokenless_retrieve"),
+            replace_with_text=True,
+        )
+        excluded = await sdk.post_tool(
+            PostToolRequest(
+                result_kind=ResultKind.TOOL,
+                tool_name="Bash",
+                content=payload,
+                status=ToolResultStatus.SUCCESS,
+                content_origin=ContentOrigin.COMMAND_OUTPUT,
+                output_optimization=OutputOptimization.NONE,
+                capabilities=capabilities,
+                attribution=Attribution("sdk-agent", "exclude-session", "call-1"),
+                command="timeout 30 custom-cli --json",
+            )
+        )
+        self.assertEqual(excluded.disposition.value, "passthrough")
+        self.assertEqual(excluded.output, payload)
+        self.assertEqual(excluded.applied_operations, ())
+
+        allowed = await sdk.post_tool(
+            PostToolRequest(
+                result_kind=ResultKind.TOOL,
+                tool_name="Bash",
+                content=payload,
+                status=ToolResultStatus.SUCCESS,
+                content_origin=ContentOrigin.COMMAND_OUTPUT,
+                output_optimization=OutputOptimization.NONE,
+                capabilities=capabilities,
+                attribution=Attribution("sdk-agent", "exclude-session", "call-2"),
+                command="other-cli --json",
+            )
+        )
+        self.assertEqual(allowed.disposition.value, "applied")
+        self.assertLess(len(allowed.output), len(payload))
+
+        with patch.dict(
+            os.environ,
+            {
+                "TOKENLESS_RTK_ROLLOUT": json.dumps({"lint": "posttool_native"}),
+                "TOKENLESS_EXCLUDE_COMMANDS": json.dumps(["env-only-cli"]),
+            },
+        ):
+            env_config = TokenlessConfig(data_dir=Path(self.temporary_directory.name))
+        self.assertEqual(env_config.rtk_rollout.lint, DomainRolloutMode.POSTTOOL_NATIVE)
+        self.assertEqual(env_config.exclude_commands, ("env-only-cli",))
+
+        with patch(
+            "anolisa_tokenless.sdk._load_policy_config",
+            return_value=json.dumps(
+                {
+                    "rtk_rollout": {"lint": "posttool_native"},
+                    "exclude_commands": ["cached-cli"],
+                }
+            ),
+        ) as load_policy:
+            single_load = TokenlessConfig(data_dir=Path(self.temporary_directory.name))
+            explicit_config = TokenlessConfig(
+                data_dir=Path(self.temporary_directory.name),
+                rtk_rollout=rollout,
+                exclude_commands=(),
+            )
+        self.assertEqual(load_policy.call_count, 1)
+        self.assertEqual(single_load.exclude_commands, ("cached-cli",))
+        self.assertEqual(explicit_config.exclude_commands, ())
 
 
 if __name__ == "__main__":

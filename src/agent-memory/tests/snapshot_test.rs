@@ -1106,6 +1106,9 @@ fn reclaim_sweep_at_mount_open_does_not_block_or_delete_live_data() {
     age_file(&dir.join("snap_ORPH.tar.gz.partial"), 2 * 24 * 3600);
     std::fs::write(dir.join("snap_GONE.json"), b"{}").unwrap();
     age_file(&dir.join("snap_GONE.json"), 2 * 24 * 3600);
+    let stale_write = dir.with_file_name(".memory-write-crashed.tmp");
+    std::fs::write(&stale_write, b"unpublished write").unwrap();
+    age_file(&stale_write, 2 * 24 * 3600);
     write_valid_archive(&dir, "snap_KEEP", b"archive contents");
     std::fs::write(
         dir.join("snap_KEEP.json"),
@@ -1126,6 +1129,7 @@ fn reclaim_sweep_at_mount_open_does_not_block_or_delete_live_data() {
     let svc = MemoryService::new(cfg).unwrap();
     svc.write("note.md", "survives", false).unwrap();
     assert_eq!(svc.read("note.md").unwrap(), "survives");
+    assert!(!stale_write.exists());
     assert!(!dir.join("snap_ORPH.tar.gz.partial").exists());
     assert!(!dir.join("snap_GONE.json").exists());
     assert!(dir.join("snap_KEEP.tar.gz").exists());
@@ -1628,6 +1632,41 @@ fn reclaim_removes_orphaned_atomic_write_tempfiles_only() {
     assert_eq!(report.partials_removed, 1, "only our own staging names");
     assert!(dir.join("unrelated.tmp").exists(), "foreign names stay");
     assert!(!dir.join(".memory-write-abc123.tmp").exists());
+}
+
+#[test]
+fn reclaim_removes_stale_meta_write_tempfiles_without_snapshots() {
+    let (_tmp, svc) = setup();
+    let dir = &svc.mount.meta_dir;
+    assert!(!dir.join("snapshots").exists());
+
+    let stale = dir.join(".memory-write-stale.tmp");
+    let recent = dir.join(".memory-write-recent.tmp");
+    let unrelated = dir.join("unrelated.tmp");
+    for path in [&stale, &recent, &unrelated] {
+        std::fs::write(path, b"contents").unwrap();
+    }
+    age_file(&stale, 2 * 24 * 3600);
+    age_file(&unrelated, 2 * 24 * 3600);
+
+    let matching_dir = dir.join(".memory-write-directory.tmp");
+    std::fs::create_dir(&matching_dir).unwrap();
+    age_file(&matching_dir, 2 * 24 * 3600);
+    let matching_link = dir.join(".memory-write-link.tmp");
+    std::os::unix::fs::symlink(&unrelated, &matching_link).unwrap();
+
+    let report = agent_memory::snapshot::reclaim::reclaim_artifacts(
+        &svc.mount,
+        Duration::from_secs(24 * 3600),
+    );
+    assert_eq!(report.partials_removed, 1);
+    assert_eq!(report.kept_young, 1);
+    assert_eq!(report.removal_failures, 0);
+    assert!(!stale.exists());
+    assert!(recent.is_file());
+    assert!(unrelated.is_file());
+    assert!(matching_dir.is_dir());
+    assert!(matching_link.is_symlink());
 }
 
 /// A gzip+tar archive with arbitrary entries (type + path per entry), for

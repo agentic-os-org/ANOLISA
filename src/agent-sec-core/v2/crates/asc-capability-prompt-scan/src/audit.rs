@@ -2,7 +2,52 @@
 
 use asc_action_runtime::AuditProjector;
 use asc_action_types::{ActionOutcome, AuditProjection, Failure, PromptScanRequest};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+// The CLI summary quotes the first match. Model reasons and failure messages
+// can also echo input, so build the event from structured fields only.
+fn audit_result(data: &Map<String, Value>) -> Map<String, Value> {
+    let mut result: Map<_, _> = [
+        "schema_version",
+        "ok",
+        "verdict",
+        "risk_level",
+        "threat_type",
+        "confidence",
+        "engine_version",
+        "elapsed_ms",
+        "engine_init_ms",
+        "scan_ms",
+        "input_truncated",
+        "input_bytes_scanned",
+        "degraded",
+        "layer_results",
+    ]
+    .into_iter()
+    .filter_map(|key| data.get(key).map(|value| (key.to_owned(), value.clone())))
+    .collect();
+    if let Some(Value::Array(findings)) = data.get("findings") {
+        let findings: Vec<_> = findings
+            .iter()
+            .filter_map(|finding| finding.get("rule_id")?.as_str())
+            .map(|id| json!({"rule_id": id}))
+            .collect();
+        let verdict = data
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        result.insert(
+            "summary".into(),
+            json!(format!(
+                "Prompt scan {verdict} ({} findings)",
+                findings.len()
+            )),
+        );
+        result.insert("findings".into(), Value::Array(findings));
+    }
+    result
+}
 
 /// Projects prompt-scan inputs and outputs into `SecurityEvent.details`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -13,25 +58,24 @@ impl AuditProjector for PromptScanAuditProjector {
 
     fn project(&self, request: &PromptScanRequest, outcome: &ActionOutcome) -> AuditProjection {
         let mut audited_request = Map::new();
-        audited_request.insert("text".to_owned(), Value::String(request.text.clone()));
+        audited_request.insert(
+            "text_sha256".into(),
+            json!(format!("{:x}", Sha256::digest(request.text.as_bytes()))),
+        );
         if let Some(mode) = &request.mode {
             audited_request.insert("mode".to_owned(), Value::String(mode.clone()));
         }
         if let Some(source) = &request.source {
             audited_request.insert("source".to_owned(), Value::String(source.clone()));
         }
-        // The chosen L2 backend decides what judged the prompt, so it belongs
-        // in the audit trail. `history` and `assistant_response` stay out:
-        // like `text` they are the scanned input, and the triple's query is
-        // already recorded, keeping events bounded on long conversations.
         if let Some(model) = &request.model {
             audited_request.insert("model".to_owned(), Value::String(model.clone()));
         }
         AuditProjection::Completed {
             request: audited_request,
-            result: outcome.data.clone(),
+            result: audit_result(&outcome.data),
             failure: (!outcome.success && !outcome.error_type.is_empty()).then(|| Failure {
-                error: outcome.error.clone(),
+                error: Some("Prompt scan failed".to_owned()),
                 error_type: outcome.error_type.clone(),
                 exit_code: outcome.exit_code,
             }),
@@ -69,7 +113,10 @@ mod tests {
         assert_eq!(
             projection.into_details(),
             json!({
-                "request": {"text": "hello", "mode": "fast", "source": "user_input"},
+                "request": {
+                    "text_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+                    "mode": "fast", "source": "user_input"
+                },
                 "result": {"verdict": "pass"}
             })
             .as_object()
@@ -104,7 +151,7 @@ mod tests {
             .and_then(Value::as_object)
             .expect("request");
         assert_eq!(request.len(), 1);
-        assert!(request.contains_key("text"));
+        assert!(request.contains_key("text_sha256"));
     }
 
     #[test]
@@ -129,10 +176,8 @@ mod tests {
                 &outcome,
             )
             .into_details();
-        assert_eq!(
-            details["error"],
-            json!("unsupported prompt scan mode: \"turbo\"")
-        );
+        assert_eq!(details["error"], "Prompt scan failed");
+        assert!(!details["request"].as_object().unwrap().contains_key("text"));
         assert_eq!(details["error_type"], json!("ErrInvalidMode"));
         assert_eq!(details["exit_code"], json!(1));
         // The backend override reaches the audit trail even for a request the

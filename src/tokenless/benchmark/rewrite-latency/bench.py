@@ -13,12 +13,17 @@ import random
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from contextlib import suppress
 from pathlib import Path
+
+PARENT_ATTEMPTS = 8
 
 CASES = {
     "git": ("git status", "replace_arguments"),
@@ -331,6 +336,97 @@ def benchmark(
     return report
 
 
+def resolve_argument_path(parser: argparse.ArgumentParser, path: Path, label: str) -> Path:
+    try:
+        return path.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        parser.error(f"{label} is not resolvable: {error}")
+
+
+def prepare_parents(output: Path, created: list[Path]) -> None:
+    missing = []
+    for parent in output.parents:
+        if parent.is_dir():
+            break
+        missing.append(parent)
+    for parent in reversed(missing):
+        try:
+            parent.mkdir()
+        except FileExistsError:
+            # A peer can win mkdir and then remove the directory. Let stat
+            # propagate ENOENT so the caller restarts from a fresh scan.
+            if not stat.S_ISDIR(parent.stat().st_mode):
+                raise NotADirectoryError(f"--output parent is not a directory: {parent}")
+        else:
+            created.append(parent)
+
+
+def writable_report_mode(output: Path) -> int | None:
+    """Check a resolved destination without following a newly swapped link."""
+    try:
+        mode = output.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if stat.S_ISDIR(mode):
+        raise IsADirectoryError(f"--output is a directory: {output}")
+    if not stat.S_ISREG(mode):
+        raise OSError(f"--output is not a regular file: {output}")
+    if not os.access(output, os.W_OK):
+        raise PermissionError(f"--output is not writable: {output}")
+    return stat.S_IMODE(mode)
+
+
+def prepare_output(output: Path, created: list[Path], temporary: Path | None = None):
+    """Check the destination before timing or open its sibling for publication."""
+    for attempt in range(PARENT_ATTEMPTS):
+        try:
+            prepare_parents(output, created)
+            if temporary is not None:
+                # Once open, the temporary file prevents a peer's rmdir.
+                return temporary.open("x", encoding="utf-8")
+
+            if writable_report_mode(output) is not None:
+                return
+            # access() hides ENOENT. Rescan even if a peer has already
+            # recreated the parent by the time we see the failed check.
+            if os.access(output.parent, os.W_OK | os.X_OK):
+                return
+        except FileNotFoundError:
+            # Bound retries if a directory is continually removed.
+            if attempt == PARENT_ATTEMPTS - 1:
+                raise
+    raise PermissionError(f"--output parent is not writable: {output.parent}")
+
+
+def write_report(output: Path, report: dict, created: list[Path]) -> None:
+    """Prefer atomic replacement where directory permissions allow it."""
+    data = json.dumps(report, indent=2) + "\n"
+    if writable_report_mode(output) is not None:
+        if not os.access(output.parent, os.W_OK):
+            # The file may be writable even when we cannot create a sibling.
+            output.write_text(data, encoding="utf-8")
+            return
+        stream = tempfile.NamedTemporaryFile(
+            dir=output.parent, mode="w", encoding="utf-8", delete=False
+        )
+        temporary = Path(stream.name)
+    else:
+        # Exclusive creation applies the process umask to the normal file mode.
+        temporary = output.parent / f".{uuid.uuid4().hex}.tmp"
+        stream = prepare_output(output, created, temporary)
+    try:
+        with stream:
+            stream.write(data)
+        # Rename only requires directory permissions. Check the report itself
+        # again in case it appeared or changed while writing the sibling.
+        mode = writable_report_mode(output)
+        if mode is not None:
+            temporary.chmod(mode)
+        os.replace(temporary, output)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -353,7 +449,9 @@ def main() -> None:
             or label in variants
         ):
             parser.error("variants require unique LABEL=PLUGIN_ROOT entries")
-        root = Path(directory).resolve(strict=True)
+        if not directory.strip():
+            parser.error(f"variant {label!r} requires a non-empty plugin root")
+        root = resolve_argument_path(parser, Path(directory), f"variant {label!r} plugin root")
         required = (
             "bin/tokenless",
             "hooks/run-hook.sh",
@@ -363,11 +461,32 @@ def main() -> None:
             if not (root / name).is_file():
                 parser.error(f"missing plugin resource: {root / name}")
         variants[label] = root
-    report = benchmark(
-        variants, args.cwd.resolve(strict=True), args.samples, args.warmup, args.seed
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(report, indent=2) + "\n")
+    cwd = resolve_argument_path(parser, args.cwd, "--cwd")
+    created = []
+    try:
+        try:
+            output = args.output.resolve()
+            prepare_output(output, created)
+        except (OSError, RuntimeError) as error:
+            parser.error(f"cannot prepare --output {args.output}: {error}")
+
+        report = benchmark(variants, cwd, args.samples, args.warmup, args.seed)
+        try:
+            # A link may have appeared or changed targets during sampling.
+            output = args.output.resolve()
+            if args.output.is_symlink():
+                # Writing through a link cannot create its target's parents.
+                output.parent.stat()
+            write_report(output, report, created)
+            created.clear()
+        except (OSError, RuntimeError) as error:
+            raise SystemExit(f"cannot write --output {args.output}: {error}") from error
+    finally:
+        # Only remove empty directories created by this invocation.
+        for parent in reversed(created):
+            with suppress(OSError):
+                parent.rmdir()
+
     print("variant\tcase/layer\tmedian_ms\tp90_ms")
     for label, variant in report["variants"].items():
         for name, result in variant["measurements"].items():

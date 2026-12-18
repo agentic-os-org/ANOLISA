@@ -45,6 +45,83 @@ async fn query(config: &mut CoreConfig, action: &str, params: Value) -> Value {
     serde_json::to_value(handle_auth("trial-test", action, &params, config).await).unwrap()
 }
 
+#[test]
+fn guarded_commit_readback_accepts_only_transport_metadata_and_valid_reference() {
+    isolated(|home| {
+        run(async {
+            struct ReadbackBackend;
+            impl crate::provider::sysom::oauth::store::OAuthSecretBackend for ReadbackBackend {
+                fn set(
+                    &self,
+                    _: &str,
+                    _: &str,
+                ) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError>
+                {
+                    Ok(())
+                }
+                fn get(
+                    &self,
+                    _: &str,
+                ) -> Result<Option<String>, crate::provider::sysom::oauth::contract::OAuthError>
+                {
+                    panic!("readback must not read secrets")
+                }
+                fn delete(
+                    &self,
+                    _: &str,
+                ) -> Result<(), crate::provider::sysom::oauth::contract::OAuthError>
+                {
+                    Ok(())
+                }
+            }
+            let store = crate::provider::sysom::oauth::store::OAuthStore::new(
+                &home.join(".copilot-shell"),
+                Arc::new(ReadbackBackend),
+            );
+            store
+                .commit_login(
+                    &store.read_state().unwrap(),
+                    "fixture-app",
+                    "synthetic",
+                    None,
+                )
+                .unwrap();
+            store.commit_logout().unwrap();
+            let current = store.read_state().unwrap();
+            let state_path = home
+                .join(".copilot-shell")
+                .join(crate::provider::sysom::oauth::contract::state_file_name());
+            let before = std::fs::read(&state_path).unwrap();
+            let salt = std::fs::read(home.join(".copilot-shell/oauth-commit.key")).unwrap();
+            use hmac::Mac;
+            let mut digest = hmac::Hmac::<sha2::Sha256>::new_from_slice(&salt).unwrap();
+            digest.update(&serde_json::to_vec(&current).unwrap());
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let writer = child.id();
+            child.wait().unwrap();
+            let mut reference = serde_json::json!({
+                "guarded_writes":true,
+                "writer_pid":writer,
+                "generation":current.counter+1,
+                "slot":format!("candidate-{}", uuid::Uuid::new_v4()),
+                "starting_sha256":hex::encode(digest.finalize().into_bytes()),
+                "candidate_sha256":"a".repeat(64),
+            });
+            let mut config = configured();
+            let valid = query(&mut config, "oauth_commit_state", reference.clone()).await;
+            assert_eq!(valid["success"], true, "{valid}");
+            assert_eq!(valid["data"]["outcome"], "not_committed");
+            reference["unknown_field"] = serde_json::json!(true);
+            let invalid = query(&mut config, "oauth_commit_state", reference).await;
+            assert_eq!(invalid["success"], false);
+            assert_eq!(std::fs::read(state_path).unwrap(), before);
+        })
+    });
+}
+
 fn configured() -> CoreConfig {
     let mut config = CoreConfig::default();
     config.ai.active_provider = Some("mine".into());
@@ -240,6 +317,59 @@ fn live_ecs_activation_rechecks_user_definition(changed_type: bool) {
         reader.join().unwrap();
         if let Err(failure) = outcome {
             std::panic::resume_unwind(failure);
+        }
+    });
+}
+
+#[test]
+fn explicit_provider_selection_retires_expired_oauth_locally() {
+    use crate::provider::sysom::oauth::{contract::OAuthError, store::OAuthSecretBackend};
+
+    struct UnusedSecrets;
+    impl OAuthSecretBackend for UnusedSecrets {
+        fn set(&self, _: &str, _: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+        fn get(&self, _: &str) -> Result<Option<String>, OAuthError> {
+            panic!("provider selection must not read refresh credentials")
+        }
+        fn delete(&self, _: &str) -> Result<(), OAuthError> {
+            Ok(())
+        }
+    }
+
+    isolated(|home| {
+        for (action, params) in [
+            ("activate", serde_json::json!({"provider_id":"mine"})),
+            ("activate_trial", Value::Null),
+        ] {
+            run(crate::auth::oauth::TEST_CONFIG_DIR.scope(
+                home.join("isolated-oauth-state"),
+                crate::auth::oauth::TEST_BACKEND.scope(Arc::new(UnusedSecrets), async {
+                    let store = crate::auth::oauth::store();
+                    let mut config = configured();
+                    crate::config::persist_config(&config).unwrap();
+                    let (login, _) = store
+                        .commit_login(&store.read_state().unwrap(), "fixture-app", "fixture", None)
+                        .unwrap();
+                    store.deactivate_login(&login).unwrap();
+                    assert!(store.read_state().unwrap().selected);
+
+                    let response = TEST_ECS_PROBE
+                        .scope(
+                            (Ok(true), Arc::default()),
+                            query(&mut config, action, params),
+                        )
+                        .await;
+                    assert_eq!(response["success"], true, "{action}: {response}");
+                    let state = store.read_state().unwrap();
+                    assert!(
+                        !state.selected,
+                        "{action} left the expired selection active"
+                    );
+                    assert!(state.active.is_none());
+                }),
+            ));
         }
     });
 }

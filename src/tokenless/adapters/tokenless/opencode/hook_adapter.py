@@ -23,7 +23,7 @@ is_retrieve_result = is_tokenless_retrieve_command
 
 
 def post_tool_replacement_capability() -> str:
-    return "full_retrievable"
+    return "full_retrievable" if recovery_available() else "lossless_only"
 
 
 def prepare_input(data: dict) -> dict:

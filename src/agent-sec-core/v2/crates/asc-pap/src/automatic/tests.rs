@@ -50,7 +50,7 @@ fn many_uid_targets_share_source_and_an_oversized_assignment_fails_independently
                 candidate: None,
             },
         )]);
-        let result = desired.prepare_publication(&mut updates);
+        let result = desired.prepare_publication(&mut updates, &mut Vec::new());
         if desired.scopes[id].group.uid == Some(1000) {
             assert!(matches!(result, Err(PapError::InvalidScope(_))));
             assert!(updates[id].candidate.is_none());

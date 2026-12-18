@@ -2,9 +2,11 @@
 
 import os
 import stat
+from collections.abc import Sequence
 from pathlib import Path
 
 from agent_sec_cli.skill_score.contracts import ContractError
+from agent_sec_cli.skill_score.evidence.redact import _REDACTED
 from agent_sec_skill_score_runtime.files import (
     ENTRY_LIMIT,
     TREE_LIMIT,
@@ -12,13 +14,21 @@ from agent_sec_skill_score_runtime.files import (
     read_regular,
 )
 
+_REDACTED_BYTES = _REDACTED.encode("ascii")
+
+
+def _redact_secret_bytes(content: bytes, keys: Sequence[bytes]) -> bytes:
+    for key in sorted(set(keys) - {b""}, key=lambda item: (-len(item), item)):
+        content = content.replace(key, _REDACTED_BYTES)
+    return content
+
 
 def scrub_artifacts(root: Path) -> None:
-    keys = {
-        os.environ[name].encode()
+    keys = tuple(
+        value.encode()
         for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
-        if os.environ.get(name)
-    }
+        if (value := os.environ.get(name))
+    )
     if not keys:
         return
     entries, size = 0, 0
@@ -54,9 +64,7 @@ def scrub_artifacts(root: Path) -> None:
                 size += len(content)
                 if size > TREE_LIMIT:
                     raise ContractError("cannot safely scrub excessive artifact bytes")
-                redacted = content
-                for key in keys:
-                    redacted = redacted.replace(key, b"[REDACTED]")
+                redacted = _redact_secret_bytes(content, keys)
                 if redacted != content:
                     fd = os.open(
                         item.name,

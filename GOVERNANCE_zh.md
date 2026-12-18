@@ -58,7 +58,7 @@ ANOLISA 按影响范围采用分级决策，优先遵循**懒惰共识（Lazy Co
 
 ANOLISA 区分**仓库内核心组件**（登记于 [`.github/components.json`](.github/components.json)）与**独立生态扩展**（如仓库外 AW Provider、外部 Agent Adapter 及社区镜像目录条目）：
 
-- **独立生态扩展**：开发者可基于公开协议（如 `aw-provider/v1alpha1`）在仓库外独立开发与分发 AW Provider 或 Adapter。如需收录至 [`providers/`](providers/README_zh.md) 或[镜像目录](docs/user-guide/zh/getting-started/images.md)，由对应维护者依据契约测试与文档规范评审合入。
+- **独立生态扩展**：开发者可基于公开协议（如 `aw-provider/v1alpha2`）在仓库外独立开发与分发 AW Provider 或 Adapter。如需收录至 [`providers/`](providers/README_zh.md) 或[镜像目录](docs/user-guide/zh/getting-started/images.md)，由对应维护者依据契约测试与文档规范评审合入。
 - **仓库内组件生命周期**（与 `.github/components.json` 中的 `status` 字段对应）：
   1. **`incubating`（孵化中）**：完成 L3 立项讨论并满足[组件接入规范](specs/component-onboarding.md)（可编译骨架、基础测试、CI 接入、定位清晰且至少有 1 名 Owner）。
   2. **`active`（正式活跃）**：具备中英双语用户/开发者文档、可验证的发布制品或 Preview 安装路径、完备自动化测试与活跃维护团队，经 Core Maintainers 评审毕业。

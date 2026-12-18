@@ -1,9 +1,6 @@
 //! Shared tool callback payloads and bounded routes for explicit SDK factories.
 
-use crate::{
-    adapter::{HookEvent, NativeContext},
-    Result,
-};
+use crate::{adapter::HookEvent, Result};
 use aw_core::{
     admission::{AdapterCapabilities, AdmittedStep},
     routes::{
@@ -11,8 +8,11 @@ use aw_core::{
         DEFAULT_MAX_BUDGET_MS, OBSERVED_TOOL_EVENTS,
     },
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
+
+mod native;
+pub(super) use native::normalize_tools;
 
 const fn eq_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
@@ -71,6 +71,7 @@ pub(super) fn sdk_worker_observed(source_id: &str) -> RouteOptions<'_> {
 fn sdk_worker_explicit(source_id: &str) -> RouteOptions<'_> {
     RouteOptions {
         events: super::lifecycle::CLAUDE_SDK,
+        include_tool_selectors: true,
         observe_events: &[],
         ..sdk_worker_observed(source_id)
     }
@@ -79,30 +80,43 @@ fn sdk_worker_explicit(source_id: &str) -> RouteOptions<'_> {
 fn semantic_sdk(source_id: &str) -> RouteOptions<'_> {
     RouteOptions {
         events: super::lifecycle::SEMANTIC_SDK,
+        include_tool_selectors: true,
         include_replace_input: true,
         ..sdk_worker_observed(source_id)
     }
 }
 
-fn qwenpaw_resident(_: &str) -> RouteOptions<'_> {
-    super::qwenpaw::route_options(true)
-}
-
-fn agentscope_resident(_: &str) -> RouteOptions<'_> {
-    super::agentscope::route_options()
-}
-
-fn pi_resident(_: &str) -> RouteOptions<'_> {
-    super::pi::route_options()
-}
+const QWENPAW_APP: ResidentDialect = ResidentDialect {
+    adapter: "qwenpaw",
+    entrypoint: Some("app"),
+    options: Some(|_| super::qwenpaw::route_options(true)),
+    project_after_validation: false,
+    validate: Some(super::qwenpaw::validate_approvals),
+    budget_errors: (
+        "invalid native event budget",
+        "QwenPaw native event budgets must be 1..55000 ms",
+        "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
+    ),
+};
 
 const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "qoder-sdk",
         entrypoint: Some("sdk-worker"),
-        options: Some(sdk_worker_observed),
+        options: Some(|source_id| RouteOptions {
+            include_tool_selectors: true,
+            ..sdk_worker_observed(source_id)
+        }),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::qoder_sdk::approval::ordinary),
+        budget_errors: SDK_BUDGET_ERRORS,
+    },
+    ResidentDialect {
+        adapter: "qoder-sdk",
+        entrypoint: Some(super::qoder_sdk::approval::ENTRY),
+        options: Some(semantic_sdk),
+        project_after_validation: true,
+        validate: Some(super::qoder_sdk::approval::validate),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
@@ -110,7 +124,7 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         entrypoint: Some("sdk-worker"),
         options: Some(sdk_worker_explicit),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::claude_sdk::validate_approvals),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
@@ -121,24 +135,18 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
         validate: Some(super::sdk::validate_capabilities),
         budget_errors: SDK_BUDGET_ERRORS,
     },
+    QWENPAW_APP,
     ResidentDialect {
-        adapter: "qwenpaw",
-        entrypoint: Some("app"),
-        options: Some(qwenpaw_resident),
-        project_after_validation: false,
-        validate: None,
-        budget_errors: (
-            "invalid native event budget",
-            "QwenPaw native event budgets must be 1..55000 ms",
-            "QwenPaw native event budgets must be integer milliseconds in 1..55000 ms",
-        ),
+        entrypoint: Some("app-tool-approvals"),
+        options: Some(super::qwenpaw::approval_routes),
+        ..QWENPAW_APP
     },
     ResidentDialect {
         adapter: "agentscope",
         entrypoint: Some("factory"),
-        options: Some(agentscope_resident),
+        options: Some(super::agentscope::route_options),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::agentscope::validate_sdk),
         budget_errors: (
             "invalid native event budget",
             "AgentScope native event budgets must be 1..55000 ms",
@@ -148,9 +156,9 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     ResidentDialect {
         adapter: "pi",
         entrypoint: Some("sdk"),
-        options: Some(pi_resident),
+        options: Some(|_| super::pi::route_options()),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::pi::validate_approvals),
         budget_errors: (
             "invalid Pi event budget",
             "Pi event budget must be 1..55000 ms",
@@ -168,10 +176,10 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     },
     ResidentDialect {
         adapter: "openclaw",
-        entrypoint: None,
-        options: None,
+        entrypoint: Some("gateway-exec-approvals"),
+        options: Some(super::openclaw::approval_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::openclaw::validate_approval_profile),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
@@ -184,18 +192,26 @@ const RESIDENT_DIALECTS: &[ResidentDialect] = &[
     },
     ResidentDialect {
         adapter: "codex",
-        entrypoint: None,
-        options: None,
+        entrypoint: Some("gateway-worker"),
+        options: Some(super::codex::sdk_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::codex::validate_sdk),
+        budget_errors: SDK_BUDGET_ERRORS,
+    },
+    ResidentDialect {
+        adapter: "codex",
+        entrypoint: Some("gateway-approval-worker"),
+        options: Some(super::codex::approval_routes),
+        project_after_validation: false,
+        validate: Some(super::codex::validate_sdk),
         budget_errors: SDK_BUDGET_ERRORS,
     },
     ResidentDialect {
         adapter: "deepseek-harness",
         entrypoint: Some("cordis"),
-        options: Some(super::deepseek::route_options),
+        options: Some(super::deepseek::cordis_routes),
         project_after_validation: false,
-        validate: None,
+        validate: Some(super::deepseek::validate_cordis),
         budget_errors: SDK_BUDGET_ERRORS,
     },
 ];
@@ -215,11 +231,14 @@ pub(crate) fn format_route_error(
 }
 
 pub(crate) fn resident_supported(capabilities: &AdapterCapabilities) -> Result<()> {
-    if let Some(dialect) = RESIDENT_DIALECTS
+    if RESIDENT_DIALECTS
         .iter()
-        .find(|dialect| dialect.adapter == capabilities.adapter)
+        .any(|dialect| dialect.adapter == capabilities.adapter)
     {
-        if dialect.entrypoint == Some(capabilities.entrypoint.as_str()) {
+        if RESIDENT_DIALECTS.iter().any(|dialect| {
+            dialect.adapter == capabilities.adapter
+                && dialect.entrypoint == Some(capabilities.entrypoint.as_str())
+        }) {
             return Ok(());
         }
         return Err("resident policy updates require a verified resident entrypoint".into());
@@ -266,10 +285,10 @@ pub(crate) fn compile_resident_routes(
     capabilities: &AdapterCapabilities,
 ) -> Result<PreparedRoutes> {
     resident_supported(capabilities)?;
-    if let Some(dialect) = RESIDENT_DIALECTS
-        .iter()
-        .find(|dialect| dialect.adapter == capabilities.adapter)
-    {
+    if let Some(dialect) = RESIDENT_DIALECTS.iter().find(|dialect| {
+        dialect.adapter == capabilities.adapter
+            && dialect.entrypoint == Some(capabilities.entrypoint.as_str())
+    }) {
         if let Some(validate) = dialect.validate {
             validate(capabilities)?;
         }
@@ -277,6 +296,10 @@ pub(crate) fn compile_resident_routes(
             .options
             .ok_or("unsupported resident policy adapter")?;
         let mut options = build(&capabilities.adapter);
+        if super::agentscope::approval_factory(capabilities) {
+            options.events = &["permission.request", "tool.before"];
+            options.include_tool_selectors = true;
+        }
         if dialect.project_after_validation {
             options.event_filter = EventFilter::ProjectAfterValidation(&capabilities.events);
         }
@@ -329,59 +352,6 @@ pub(crate) fn routes(
     Ok(convert_routes(&prepared))
 }
 
-// SDK dialects share tool payload fields and preserve native session/call identities.
-pub(super) fn normalize_tools(
-    binding: &NativeContext,
-    event: &str,
-    native: &Value,
-    adapter: &str,
-) -> Result<Value> {
-    let name = native["hook_event_name"].as_str();
-    if !matches!(
-        (event, name),
-        ("tool.before", Some("PreToolUse"))
-            | ("tool.after", Some("PostToolUse" | "PostToolUseFailure"))
-    ) {
-        return Err("SDK event differs from its callback route".into());
-    }
-    let id = |value: &Value| -> Result<String> {
-        value
-            .as_str()
-            .filter(|s| !s.trim().is_empty() && s.len() <= 512)
-            .map(str::to_owned)
-            .ok_or_else(|| "SDK requires bounded native identities".into())
-    };
-    let session = id(&native["session_id"])?;
-    let call = id(&native["tool_use_id"])?;
-    let tool = id(&native["tool_name"])?;
-    if native["cwd"].as_str() != binding.cwd.to_str() || !native["tool_input"].is_object() {
-        return Err("SDK callback requires bound cwd and object tool_input".into());
-    }
-    let result = match name {
-        Some("PostToolUse") => native
-            .get("tool_response")
-            .ok_or("SDK success callback requires tool_response")?
-            .clone(),
-        Some("PostToolUseFailure") => {
-            if !native["error"].is_string() {
-                return Err("SDK failure callback requires error".into());
-            }
-            json!({"is_error": true, "error": native["error"], "is_interrupt": native["is_interrupt"]})
-        }
-        _ => Value::Null,
-    };
-    let standard = match tool.as_str() {
-        "Bash" => "bash",
-        "Read" => "file_read",
-        "Write" | "Edit" => "file_write",
-        _ => &tool,
-    };
-    Ok(
-        json!({"name": event, "agent": {"adapter": adapter, "binding_id": binding.target, "instance_id": binding.instance_id}, "session_id": session,
-            "tool": {"name": standard, "native_name": tool, "call_id": call, "input": native["tool_input"], "result": result}, "native": native}),
-    )
-}
-
 pub(super) fn invocation_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(i, byte)| match i {
@@ -405,10 +375,13 @@ pub(crate) fn checks_skill_tool(step: &AdmittedStep, adapter: &str, tool: &str) 
 mod tests {
     use super::*;
     use aw_core::admission::StepExecution;
+    use serde_json::json;
 
     #[test]
     fn skill_resolution_is_selected_only_for_its_operation_and_native_tool() {
         let mut step = AdmittedStep {
+            assurance: None,
+            post_permission: false,
             event: "tool.before".into(),
             step_id: "skill".into(),
             provider: "security".into(),
@@ -480,6 +453,8 @@ mod tests {
         let mk_step =
             |event: &str, step_id: &str, provider: &str, on_error: &str, op: &str, fx: &[&str]| {
                 AdmittedStep {
+                    assurance: None,
+                    post_permission: false,
                     event: event.into(),
                     step_id: step_id.into(),
                     provider: provider.into(),
@@ -560,6 +535,7 @@ mod tests {
         ] {
             let doc = json!({"spec": {"agents": {"target": {"adapter": adapter}}, "events": {}, "execution": {"default_event_budget_ms": 2000}}});
             let caps = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.into(),
                 version: "1.0.0".into(),
                 entrypoint: entrypoint.into(),
@@ -574,14 +550,13 @@ mod tests {
                 .map(|h| h["step"].as_str().unwrap())
                 .collect();
             assert_eq!(actual_steps, expected_steps, "{adapter}");
-            assert_eq!(
+            assert!(
                 policy["hooks"][0].get("replace_result").is_some(),
-                adapter != "pi",
                 "{adapter}"
             );
             assert_eq!(
                 policy["hooks"][0].get("event_tools").is_some(),
-                adapter == "qwenpaw",
+                matches!(adapter, "claude-sdk" | "qoder-sdk" | "qwenpaw" | "pi"),
                 "{adapter}"
             );
             assert_eq!(
@@ -619,6 +594,7 @@ mod tests {
         }
         // Semantic SDK validates tool observation budgets before projecting subscribed events.
         let sdk_caps = AdapterCapabilities {
+            post_permission: false,
             adapter: "sdk".into(),
             version: "aw-hook-source/v1".into(),
             entrypoint: "application".into(),
@@ -640,13 +616,11 @@ mod tests {
         // early at registration until the Source SPI takes over callback normalization.
         for entrypoint in ["application", "sdk", "sdk-worker", "factory"] {
             let doc = json!({"spec": {"agents": {"target": {"adapter": "sdk"}}, "events": {}, "execution": {"default_event_budget_ms": 3000}}});
-            let events = BTreeMap::from([("tool.before".into(), vec!["observe".into()])]);
             let caps = AdapterCapabilities {
-                adapter: "sdk".into(),
                 version: "1.0.0".into(),
                 entrypoint: entrypoint.into(),
-                events: events.clone(),
-                failure_actions: BTreeMap::new(),
+                events: BTreeMap::from([("tool.before".into(), vec!["observe".into()])]),
+                ..sdk_caps.clone()
             };
             let prepared = compile_standard_resident_routes(&doc, &[], &caps).unwrap();
             assert_eq!(
@@ -679,6 +653,7 @@ mod tests {
             ("future-source", "tui"),
         ] {
             let caps = AdapterCapabilities {
+                post_permission: false,
                 adapter: adapter.into(),
                 version: "1.0.0".into(),
                 entrypoint: entrypoint.into(),

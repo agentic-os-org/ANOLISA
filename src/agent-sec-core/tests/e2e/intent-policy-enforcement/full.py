@@ -190,7 +190,7 @@ def exercise(args, account, report: Path, cleanup: ExitStack) -> None:
     draft = intent.generate_policy(row, report)
     section("策略发布与文件保护 Scope")
     policy = publish(draft, report.name, cleanup)
-    scope = sight.scope_for(policy, cleanup, "--process-name", "cosh")
+    scope = sight.scope_for(policy)
     read = fixture_reader(row, account)
     published = read("dist/latest.zip")
 

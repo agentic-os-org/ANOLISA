@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 fn step(event: &str, id: &str, operation: &str, effects: &[&str]) -> AdmittedStep {
     AdmittedStep {
+        assurance: None,
+        post_permission: false,
         event: event.into(),
         step_id: id.into(),
         provider: "policy".into(),
@@ -34,6 +36,7 @@ fn step(event: &str, id: &str, operation: &str, effects: &[&str]) -> AdmittedSte
 #[test]
 fn standard_options_retain_declared_events_and_provide_o1_step_lookup() {
     let capabilities = AdapterCapabilities {
+        post_permission: false,
         adapter: "custom-source".into(),
         version: "1.0.0".into(),
         entrypoint: "application".into(),
@@ -84,10 +87,49 @@ fn project_after_validation_checks_unsubscribed_observed_budgets() {
 }
 
 #[test]
+fn explicit_subscription_only_installs_admitted_hooks() {
+    for event in OBSERVED_TOOL_EVENTS {
+        let mut configured = step(event, "checked", "inspect", &["observe"]);
+        configured.assurance = Some("best_effort".into());
+        configured.on_error = "report".into();
+        let document = json!({"spec":{"events":{
+            (*event):{"steps":[{"id":"checked","assurance":"best_effort"}]}
+        },"execution":{"default_event_budget_ms":1000,"explicit_hooks":true}}});
+        let options = RouteOptions {
+            events: OBSERVED_TOOL_EVENTS,
+            observe_events: OBSERVED_TOOL_EVENTS,
+            event_filter: EventFilter::All,
+            max_budget_ms: DEFAULT_MAX_BUDGET_MS,
+            reverse_on_result_replacement: false,
+            include_replace_result: true,
+            include_replace_input: false,
+            include_tool_selectors: true,
+            skill_check: SkillCheck::None,
+        };
+        // Empty intent and omitted optional steps both keep explicit subscription.
+        let mut empty = document.clone();
+        empty["spec"]["events"] = json!({});
+        for source in [&empty, &document] {
+            assert_eq!(
+                compile(source, &[], &options).unwrap().to_policy_value(),
+                json!({"events":{}, "hooks":[], "explicit_hooks":true})
+            );
+        }
+        let value = compile(&document, &[configured], &options)
+            .unwrap()
+            .to_policy_value();
+        assert_eq!(value["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(value["hooks"][0]["event"], *event);
+        assert_eq!(value["hooks"][0]["assurance"], "best_effort");
+    }
+}
+
+#[test]
 fn reverse_replacement_and_metadata_projections_stay_deterministic() {
     let mut skill = step("tool.before", "skill", "check_skill", &["observe", "block"]);
     skill.step_tools = vec!["native:custom:Skill".into()];
-    let rewrite = step("tool.before", "rewrite", "rewrite", &["replace_input"]);
+    let mut rewrite = step("tool.before", "rewrite", "rewrite", &["replace_input"]);
+    rewrite.post_permission = true;
     let observe = step("tool.after", "observe", "record", &["observe"]);
     let compress = step("tool.after", "compress", "compress", &["replace_result"]);
     let document = json!({
@@ -129,6 +171,7 @@ fn reverse_replacement_and_metadata_projections_stay_deterministic() {
     assert_eq!(hooks[2]["step_tools"], json!(["native:custom:Skill"]));
     assert_eq!(hooks[3]["step"], "rewrite");
     assert_eq!(hooks[3]["replace_input"], true);
+    assert_eq!(hooks[3]["post_permission"], true);
 }
 
 #[test]

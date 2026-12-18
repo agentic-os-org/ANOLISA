@@ -26,7 +26,7 @@ Python hook integrations keep host protocol rules in
 `adapters/tokenless/<host>/hook_adapter.py`: payload parsing, capability checks,
 and replacement envelopes belong to that host. For example, Cosh-NG serializes
 shell replacements as text, Claude Code preserves structured slots, QwenWork
-replaces single-stream shell `stdout` as text while preserving non-shell
+replaces eligible native shell slots as text while preserving non-shell
 structured MCP slots, and Qoder preserves its native Bash stdout object. `common/hooks` contains
 Protocol v2 transport, normalized result transformations, and lifecycle state.
 Its historical command files remain bootstrap entrypoints; host selection lives
@@ -79,8 +79,8 @@ that parser for `command_output` searches and routes them, like the native `Grep
 format recognition and savings checks stay inside the compressor. Disabled search compression
 or no candidate returns the original, including with `force_json`, without trying another domain.
 Qoder's native Bash adapter replaces only a string `stdout`, even when it is short or empty or
-`stderr` is larger. A missing or non-string `stdout` disables replacement; error diagnostics
-can still inspect `stderr`. Rewrapping preserves every other field.
+`stderr` is larger. A missing or non-string `stdout` disables replacement. Rewrapping preserves
+every other field.
 
 This protection covers the complete output of any compound command containing a recognized
 search. For example, `grep -q needle Cargo.toml && cargo build` also keeps its build log
@@ -107,9 +107,12 @@ retain raw tool values for UI and business logic and pass only copied, final mod
 On macOS, QwenWork registers PostToolUse and a PreToolUse hook for recovery commands.
 PostTool normalizes recognized
 workspace Shell MCP names to `Bash` and unwraps an exact single plain text block.
-Unknown block arrays pass through. Native Bash replaces only single-stream
-`stdout` in the host's text slot and passes through multi-stream, failed, or
-unfamiliar shell envelopes. The adapter checks net savings on the delivered text.
+Unknown block arrays pass through. Native Bash selects the dominant string stream (`stdout` or `stderr`) in the
+host's text slot and composes any non-empty sibling stream or non-zero exit
+code, without rejecting extra host metadata or telemetry keys. It passes
+through interrupted, signal-terminated (`signal` non-null), image,
+error-flagged, multimodal, conflicting-exit-code, or non-string-stream shell
+envelopes. The adapter checks net savings on the delivered text.
 
 PostTool uses the configured Tokenless data directory and can run the bundled
 binary. For standalone recovery commands on macOS, PreTool supplies the bundled
@@ -139,7 +142,7 @@ No separate persistence hook reprocesses the result. Adapter failures retain the
 host result; the adapter catches them because the host treats thrown middleware errors as
 tool failures. Legacy middleware preprocessing can already have clipped text or metadata.
 Tokenless neither rejects such hosts above the API minimum nor reconstructs missing content.
-Only `applied` compression replaces text; tool-error diagnostics may still append context.
+Only `applied` compression replaces text; environment-error `additional_context` is retired and remains `None`.
 See the [host compatibility boundary](../../../../docs/user-guide/en/tokenless/framework-integration.md#openclaw).
 
 After building the CLI and OpenClaw adapter, run the optional container regression from
@@ -158,10 +161,12 @@ requires full native input at middleware entry and lossless JSON candidate deliv
 checks transport behavior, not model answer quality or billing savings.
 
 The Python lifecycle configuration reads the global, search, HTML, and Diff environment switches
-at construction time. Explicit `TokenlessConfig` arguments win over environment defaults, and
-the resolved flags are passed to the in-process Runtime. This also covers QwenPaw and AgentScope;
-the direct Runtime constructor remains explicit. Diff is enabled by default, and disabling global
-compression selects dry-run without disabling PreTool RTK.
+as well as `~/.tokenless/config.json` / environment `rtk_rollout` and `exclude_commands` policy
+at construction time. Explicit `TokenlessConfig` arguments win over file/environment defaults:
+resolved flags and `exclude_commands` are passed to the in-process Runtime, and `rtk_rollout` /
+`exclude_commands` are forwarded to the `pre_tool` child process so CLI and SDK stay aligned.
+This also covers QwenPaw and AgentScope; the direct Runtime constructor remains explicit. Diff is
+enabled by default, and disabling global compression selects dry-run without disabling PreTool RTK.
 
 ## Build-log layout and progress
 

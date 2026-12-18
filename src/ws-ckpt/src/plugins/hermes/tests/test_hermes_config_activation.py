@@ -3,8 +3,10 @@
 import copy
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from types import ModuleType
 from typing import Any
 
@@ -147,6 +149,22 @@ def test_saved_update_activates_configuration_and_preserves_cron_warnings(
             assert cron.CrontabManager.list_installed(harness.old_workspace) == []
 
 
+def test_view_shows_the_active_workspace_after_switching_from_an_env_default(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = config_harness
+    monkeypatch.setenv("WS_CKPT_WORKSPACE", harness.old_workspace)
+    update = {"action": "update", "key": "workspace", "value": harness.new_workspace}
+    assert json.loads(tools.handle_ws_ckpt_config(update))["success"]
+
+    view = json.loads(tools.handle_ws_ckpt_config({"action": "view"}))
+    assert view["success"]
+    assert harness.commands[-1][2:4] == ["-w", harness.new_workspace]
+    lines = view["output"].splitlines()
+    field = next(line for line in lines if line.strip().startswith("workspace:"))
+    assert field.split(":", 1)[1].strip() == harness.new_workspace
+
+
 def test_auto_checkpoint_persistence_failure_keeps_existing_setting(
     config_harness: ConfigHarness,
 ) -> None:
@@ -163,3 +181,81 @@ def test_auto_checkpoint_persistence_failure_keeps_existing_setting(
     assert harness.manager.config.auto_checkpoint is True
     assert harness.stored["plugins"]["ws-ckpt"]["autoCheckpoint"] is True
     assert harness.writes == []
+
+
+@pytest.mark.parametrize("overlap", ["add", "move", "session_start", "first_load"])
+def test_overlapping_updates_keep_active_saved_and_installed_schedules_together(
+    config_harness: ConfigHarness, monkeypatch: pytest.MonkeyPatch, overlap: str
+) -> None:
+    h = config_harness
+    paused = Event()
+    second_started = Event()
+    second_done = Event()
+
+    def update(key: str, value: str) -> None:
+        args = {"action": "update", "key": key, "value": value}
+        assert json.loads(tools.handle_ws_ckpt_config(args))["success"]
+
+    # Pause a save, a session sync or the first manager initialization.
+    # Let an independent update finish if it can enter, then resume the first.
+    target: Any = sys.modules["hermes_cli.config"]
+    method = "save_config"
+    if overlap == "session_start":
+        target = cron.CrontabManager
+        method = "sync_with_retry"
+    elif overlap == "first_load":
+        monkeypatch.setattr(checkpoint_manager, "_manager", None)
+        monkeypatch.setattr(
+            checkpoint_manager, "load_config", lambda: copy.deepcopy(h.manager.config)
+        )
+        target = CheckpointManager
+        method = "__init__"
+    original = getattr(target, method)
+
+    def pause_first(*args: Any, **kwargs: Any) -> Any:
+        if not paused.is_set():
+            paused.set()
+            assert second_started.wait(5)
+            second_done.wait(0.25)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(target, method, pause_first)
+
+    def second_update() -> None:
+        second_started.set()
+        try:
+            if overlap == "move":
+                update("workspace", h.new_workspace)
+            elif overlap == "add":
+                update("cronSchedules", "add 30 * * * *")
+            else:
+                update("cronSchedules", "remove 0 * * * *")
+        finally:
+            second_done.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if overlap == "session_start":
+            first = pool.submit(hermes._on_session_start)
+        elif overlap == "first_load":
+            first = pool.submit(checkpoint_manager.get_manager)
+        else:
+            first = pool.submit(update, "cronSchedules", "add 15 * * * *")
+        assert paused.wait(5)
+        second = pool.submit(second_update)
+        first.result(timeout=5)
+        second.result(timeout=5)
+
+    workspace = h.new_workspace if overlap == "move" else h.old_workspace
+    schedules = {
+        "add": ["0 * * * *", "15 * * * *", "30 * * * *"],
+        "move": ["0 * * * *", "15 * * * *"],
+        "session_start": [],
+        "first_load": [],
+    }[overlap]
+    stored = h.stored["plugins"]["ws-ckpt"]
+    active = checkpoint_manager.get_manager().config
+    assert stored["workspace"] == active.workspace == workspace
+    assert stored["cronSchedules"] == active.cron_schedules == schedules
+    assert h.lines == [
+        cron._build_cron_line(workspace, expr, "/usr/bin/ws-ckpt") for expr in schedules
+    ]

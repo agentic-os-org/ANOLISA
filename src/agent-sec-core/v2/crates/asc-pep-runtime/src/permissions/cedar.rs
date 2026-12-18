@@ -15,7 +15,9 @@ use cedar_policy::pst::{
     ActionConstraint, BinaryOp, Clause, Expr, Literal, PatternElem, PrincipalConstraint,
     ResourceConstraint, UnaryOp, Var,
 };
-use cedar_policy::{Authorizer, Context, Entities, EntityUid, PolicySet, Request, Schema};
+use cedar_policy::{
+    Authorizer, Context, Entities, EntityId, EntityTypeName, EntityUid, PolicySet, Request, Schema,
+};
 use serde_json::{Value, json};
 
 use super::PermissionInputError as Error;
@@ -158,6 +160,19 @@ pub(super) fn project(
     project_parsed(source, launch, parse(source)?, facts)
 }
 
+pub(super) fn requests_network(source: &CedarPolicySource) -> Result<bool> {
+    // Empty candidates still acquire a launch baseline before policy admission.
+    let policies = source
+        .text
+        .parse::<PolicySet>()
+        .map_err(|error| unsupported(error.to_string()))?;
+    Evaluator {
+        policies,
+        schema: asc_policy_cedar::schema::load_schema(&source.schema)?,
+    }
+    .requests_network()
+}
+
 // Keep scope widening and exclusion retention in the same projection pipeline for review.
 #[allow(clippy::too_many_lines)]
 fn project_parsed(
@@ -232,7 +247,7 @@ fn project_parsed(
             "Cedar permission projection exceeds its region budget",
         ));
     }
-    let network = evaluator.query("network.use", "Network", "all", &json!({}), json!({}))?;
+    let network = evaluator.requests_network()?;
     let mut permissions = OsPermissionSet {
         version: 1,
         filesystem: FilesystemPermissions {
@@ -241,7 +256,7 @@ fn project_parsed(
         },
         execution: ExecutionPermissions::default(),
         network: NetworkPermissions {
-            mode: if network.allowed {
+            mode: if network {
                 NetworkMode::Full
             } else {
                 NetworkMode::Off
@@ -815,6 +830,12 @@ struct Access {
 }
 
 impl Evaluator {
+    fn requests_network(&self) -> Result<bool> {
+        Ok(self
+            .query("network.use", "Network", "all", &json!({}), json!({}))?
+            .allowed)
+    }
+
     fn can_create(&self, path: &str, programs: &BTreeSet<String>) -> Result<bool> {
         for program in programs {
             if self.query("file.write", "File", path, &json!({"path": path}), json!({"input": {
@@ -952,9 +973,13 @@ impl Evaluator {
 }
 
 fn uid(kind: &str, id: &str) -> Result<EntityUid> {
-    format!("SecCore::{kind}::{}", serde_json::to_string(id)?)
+    let type_name: EntityTypeName = format!("SecCore::{kind}")
         .parse()
-        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))
+        .map_err(|error: cedar_policy::ParseErrors| unsupported(error.to_string()))?;
+    Ok(EntityUid::from_type_name_and_id(
+        type_name,
+        EntityId::new(id),
+    ))
 }
 
 fn contains(parent: &str, child: &str) -> bool {

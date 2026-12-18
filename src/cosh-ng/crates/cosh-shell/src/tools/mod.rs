@@ -20,8 +20,12 @@ pub(crate) mod readonly_compound;
 mod readonly_compound_tests;
 pub(crate) mod readonly_interceptor;
 pub(crate) mod readonly_pipeline;
+#[cfg(test)]
+mod readonly_pipeline_tests;
 pub(crate) mod readonly_rules;
 mod temp_output;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::new();
@@ -41,11 +45,82 @@ pub(crate) fn strip_ansi(input: &str) -> String {
     out
 }
 
+/// Collapse repeated slashes and `.`/`..` segments so non-canonical
+/// spellings such as `//etc/shadow` or `/etc/../etc/shadow` cannot bypass
+/// the literal path checks below.
+fn lexically_normalize(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.last().is_some_and(|last| *last != "..") {
+                    segments.pop();
+                } else if !absolute {
+                    segments.push("..");
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    let joined = segments.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        path.to_owned()
+    } else {
+        joined
+    }
+}
+
+/// A target is sensitive when either its literal spelling or its lexically
+/// normalized spelling matches. Checking both keeps literal matches that
+/// normalization would drop (for example `.ssh/..`) while still catching
+/// non-canonical spellings such as `//etc/shadow`.
 pub(crate) fn is_sensitive_target(token: &str) -> bool {
     let token = token.trim_matches(|ch| ch == '"' || ch == '\'');
     let lower = token.to_ascii_lowercase();
-    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    basename == ".env"
+    let normalized = lexically_normalize(&lower);
+    matches_sensitive_spelling(&lower)
+        || (normalized != lower && matches_sensitive_spelling(&normalized))
+}
+
+/// `/proc/<pid>/...` entries exposing a process's environment, command line,
+/// memory, descriptors, or root filesystem, mirroring the platform audit
+/// guard's `/proc/*/...` rules. That glob's `*` crosses `/`, so the walk
+/// continues below the pid segment to cover `/proc/<pid>/task/<tid>/environ`.
+/// Relative spellings such as `proc/self/environ` are matched too: the
+/// working directory is unknown at assessment time, and the readonly path
+/// rule already refuses relative `proc` spellings for the same reason.
+fn is_sensitive_proc_path(lower: &str) -> bool {
+    let mut segments = lower
+        .trim_start_matches('/')
+        .split('/')
+        .skip_while(|segment| matches!(*segment, "." | ".."));
+    if segments.next() != Some("proc") {
+        return false;
+    }
+    segments.next();
+    let mut opened_dir = false;
+    for segment in segments {
+        if opened_dir {
+            return true;
+        }
+        match segment {
+            "environ" | "cmdline" | "mem" => return true,
+            "fd" | "root" => opened_dir = true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn matches_sensitive_spelling(lower: &str) -> bool {
+    let basename = lower.rsplit('/').next().unwrap_or(lower);
+    is_sensitive_proc_path(lower)
+        || lower.starts_with("/etc/sudoers.d/")
+        || basename == ".env"
         || basename.starts_with(".env.")
         || basename == "id_rsa"
         || basename == "id_ed25519"
@@ -54,6 +129,10 @@ pub(crate) fn is_sensitive_target(token: &str) -> bool {
         || basename.ends_with(".p12")
         || lower.contains(".ssh/")
         || lower.contains(".aws/credentials")
+        || lower.contains(".git-credentials")
+        || lower.contains(".docker/config.json")
+        || lower.contains(".config/gh/")
+        || lower.contains(".gnupg/")
         || lower.contains(".config/gcloud")
         || lower.contains(".azure")
         || lower.contains(".kube/config")

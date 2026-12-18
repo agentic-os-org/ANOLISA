@@ -31,6 +31,63 @@ const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 /** The ws-ckpt CLI binary name. */
 const WS_CKPT_BIN = "ws-ckpt";
 
+function pushOption(args: string[], flag: string, value: string): void {
+  // Attach leading-dash values (e.g. "-dir", "--help", "-V", "-1") to their
+  // flag with "=" so clap always binds them as the option's value instead of
+  // parsing them as standalone flags. Keep `[flag, value]` otherwise.
+  if (value.startsWith("-")) {
+    args.push(`${flag}=${value}`);
+  } else {
+    args.push(flag, value);
+  }
+}
+
+function formatExecError(error: unknown, command: string): CommandOutput {
+  const err = (typeof error === "object" && error !== null ? error : {}) as {
+    code?: number | string | null;
+    signal?: string | null;
+    killed?: boolean;
+    cmd?: string;
+    stdout?: string | Buffer;
+    stderr?: string | Buffer;
+    message?: string;
+  };
+  const rawStderr = err.stderr != null ? String(err.stderr) : "";
+  const rawMessage = typeof err.message === "string" ? err.message : "";
+  const trimmedMessage = rawMessage.trim();
+  const embedsCmd =
+    typeof err.cmd === "string" &&
+    err.cmd.trim().length > 0 &&
+    rawMessage.includes(err.cmd);
+
+  let stderr: string;
+  if (rawStderr.trim()) {
+    stderr = rawStderr;
+  } else if (err.killed && err.signal) {
+    stderr = `Command "${command}" terminated by ${err.signal} (possible timeout)`;
+  } else if (err.signal) {
+    stderr = `Command "${command}" terminated by ${err.signal}`;
+  } else if (
+    trimmedMessage &&
+    !embedsCmd &&
+    !/^Command failed:/i.test(trimmedMessage)
+  ) {
+    stderr = rawMessage;
+  } else if (typeof err.code === "number") {
+    stderr = `Command "${command}" exited with code ${err.code}`;
+  } else if (typeof err.code === "string" && err.code.trim()) {
+    stderr = `Command "${command}" failed (${err.code.trim()})`;
+  } else {
+    stderr = "Unknown command error";
+  }
+
+  return {
+    exitCode: typeof err.code === "number" ? err.code : 1,
+    stdout: err.stdout != null ? String(err.stdout) : "",
+    stderr,
+  };
+}
+
 /**
  * Executes ws-ckpt CLI commands and returns structured output.
  *
@@ -61,7 +118,9 @@ export class CommandExecutor {
    * @param workspace - Workspace directory path.
    */
   public async init(workspace: string): Promise<CommandOutput> {
-    return this.run(["init", "--workspace", workspace]);
+    const args = ["init"];
+    pushOption(args, "--workspace", workspace);
+    return this.run(args);
   }
 
   /**
@@ -81,18 +140,16 @@ export class CommandExecutor {
     id: string,
     options?: { message?: string; metadata?: string },
   ): Promise<CommandOutput> {
-    const args = [
-      "checkpoint",
-      "--workspace", workspace,
-      "--snapshot", id,
-    ];
+    const args = ["checkpoint"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--snapshot", id);
 
     if (options?.message) {
-      args.push("--message", options.message);
+      pushOption(args, "--message", options.message);
     }
 
     if (options?.metadata) {
-      args.push("--metadata", options.metadata);
+      pushOption(args, "--metadata", options.metadata);
     }
 
     return this.run(args);
@@ -112,14 +169,18 @@ export class CommandExecutor {
     numAncestors?: number,
     preview: boolean = false,
   ): Promise<CommandOutput> {
+    if (target && numAncestors !== undefined) {
+      throw new Error("'target' and 'numAncestors' are mutually exclusive");
+    }
     if (!target && numAncestors === undefined) {
       throw new Error("Either 'target' or 'numAncestors' is required");
     }
-    const args = ["rollback", "--workspace", workspace];
+    const args = ["rollback"];
+    pushOption(args, "--workspace", workspace);
     if (numAncestors !== undefined) {
-      args.push("--num-ancestors", String(numAncestors));
+      pushOption(args, "--num-ancestors", String(numAncestors));
     } else if (target) {
-      args.push("--snapshot", target);
+      pushOption(args, "--snapshot", target);
     }
     if (preview) {
       args.push("--preview");
@@ -142,10 +203,10 @@ export class CommandExecutor {
     const args = ["delete"];
 
     if (options?.workspace) {
-      args.push("--workspace", options.workspace);
+      pushOption(args, "--workspace", options.workspace);
     }
 
-    args.push("--snapshot", snapshot);
+    pushOption(args, "--snapshot", snapshot);
 
     if (options?.force) {
       args.push("--force");
@@ -167,7 +228,10 @@ export class CommandExecutor {
    * @param format    - Output format: "table" or "json" (default "json").
    */
   public async list(workspace: string, format: "table" | "json" = "json"): Promise<CommandOutput> {
-    return this.run(["list", "--workspace", workspace, "--format", format]);
+    const args = ["list"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--format", format);
+    return this.run(args);
   }
 
   /**
@@ -180,9 +244,11 @@ export class CommandExecutor {
    * @param to        - Target snapshot identifier or name. Omit to diff against current workspace.
    */
   public async diff(workspace: string, from: string, to?: string): Promise<CommandOutput> {
-    const args = ["diff", "--workspace", workspace, "--from", from];
+    const args = ["diff"];
+    pushOption(args, "--workspace", workspace);
+    pushOption(args, "--from", from);
     if (to) {
-      args.push("--to", to);
+      pushOption(args, "--to", to);
     }
     return this.run(args);
   }
@@ -197,9 +263,11 @@ export class CommandExecutor {
   public async status(workspace?: string, format?: "json"): Promise<CommandOutput> {
     const args = ["status"];
     if (workspace) {
-      args.push("--workspace", workspace);
+      pushOption(args, "--workspace", workspace);
     }
-    if (format) args.push("--format", format);
+    if (format) {
+      pushOption(args, "--format", format);
+    }
     return this.run(args);
   }
 
@@ -207,7 +275,7 @@ export class CommandExecutor {
   public async resolveWorkspacePath(workspace: string): Promise<string> {
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
-    if (workspace === "." || workspace === ".." || /[/\\]/.test(workspace)) return workspace;
+    if (isWorkspacePathSelector(workspace)) return workspace;
     try {
       const output = await this.status(workspace, "json");
       if (output.exitCode !== 0) throw new Error(output.stderr || output.stdout);
@@ -232,9 +300,10 @@ export class CommandExecutor {
    * @param keep      - Number of snapshots to keep.
    */
   public async cleanup(workspace: string, keep?: number): Promise<CommandOutput> {
-    const args = ["cleanup", "--workspace", workspace];
+    const args = ["cleanup"];
+    pushOption(args, "--workspace", workspace);
     if (keep !== undefined) {
-      args.push("--keep", String(keep));
+      pushOption(args, "--keep", String(keep));
     }
     return this.run(args);
   }
@@ -270,14 +339,16 @@ export class CommandExecutor {
           "No workspace specified: pass workspace explicitly or set plugins.entries.ws-ckpt.config.workspace.",
       };
     }
-    const args = ["config", "-w", ws, "--format", "json"];
+    const args = ["config"];
+    pushOption(args, "-w", ws);
+    args.push("--format", "json");
     if (options?.reset) {
       args.push("--reset");
     } else {
       if (options?.enableAutoCleanup) args.push("--enable-auto-cleanup");
       if (options?.disableAutoCleanup) args.push("--disable-auto-cleanup");
       if (options?.autoCleanupKeep !== undefined) {
-        args.push("--auto-cleanup-keep", options.autoCleanupKeep);
+        pushOption(args, "--auto-cleanup-keep", options.autoCleanupKeep);
       }
     }
     const out = await this.run(args);
@@ -310,21 +381,14 @@ export class CommandExecutor {
       };
     } catch (error: unknown) {
       // execFile rejects with an error that may contain exit code and output.
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error, WS_CKPT_BIN);
     }
   }
 
+}
+
+export function isWorkspacePathSelector(workspace: string): boolean {
+  return workspace === "." || workspace === ".." || /[/\\]/.test(workspace);
 }
 
 export function extractTiming(stdout: string): string {
@@ -344,9 +408,10 @@ export async function runCrontab(
   const timeout = opts?.timeout ?? 10_000;
 
   if (opts?.input !== undefined) {
-    const tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
-    const tmpFile = join(tmpDir, "crontab");
+    let tmpDir: string | undefined;
     try {
+      tmpDir = mkdtempSync(join(tmpdir(), "ws-ckpt-cron-"));
+      const tmpFile = join(tmpDir, "crontab");
       writeFileSync(tmpFile, opts.input, "utf-8");
       const { stdout, stderr } = await execFileAsync("crontab", [tmpFile], {
         timeout,
@@ -354,19 +419,12 @@ export async function runCrontab(
       });
       return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
     } catch (error: unknown) {
-      const err = error as {
-        code?: number | string;
-        stdout?: string;
-        stderr?: string;
-        message?: string;
-      };
-      return {
-        exitCode: typeof err.code === "number" ? err.code : 1,
-        stdout: err.stdout ?? "",
-        stderr: err.stderr ?? err.message ?? "Unknown command error",
-      };
+      return formatExecError(error, "crontab");
     } finally {
-      try { unlinkSync(tmpFile); rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      if (tmpDir !== undefined) {
+        try { unlinkSync(join(tmpDir, "crontab")); } catch { /* file may not exist */ }
+        try { rmdirSync(tmpDir); } catch { /* cleanup best-effort */ }
+      }
     }
   }
 
@@ -377,16 +435,6 @@ export async function runCrontab(
     });
     return { exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") };
   } catch (error: unknown) {
-    const err = error as {
-      code?: number | string;
-      stdout?: string;
-      stderr?: string;
-      message?: string;
-    };
-    return {
-      exitCode: typeof err.code === "number" ? err.code : 1,
-      stdout: err.stdout ?? "",
-      stderr: err.stderr ?? err.message ?? "Unknown command error",
-    };
+    return formatExecError(error, "crontab");
   }
 }

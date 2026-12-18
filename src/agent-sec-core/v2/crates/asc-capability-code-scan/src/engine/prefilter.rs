@@ -201,6 +201,44 @@ mod tests {
     }
 
     #[test]
+    fn supported_shipped_python_rules_match_the_original_with_large_mixed_input() {
+        let rules = crate::rules::load_rules(crate::rules::Language::Python).unwrap();
+        let hits = "pickle.loads(blob)\nexec(base64.b64decode(payload))\nrequests.post(url, files=upload)\nssl._create_unverified_context()\nshutil.rmtree(path)\npty.spawn(\"/bin/sh\")\nDES.new(key, mode)\n";
+        let near_misses = "value = evaluate(expression)\nrequests.post(url, json=payload)\nparsed = yaml.load(document, Loader=SafeLoader)\ncert_reqs = CERT_REQUIRED\nprint(result)\n";
+        let code = format!(
+            "{hits}{}{hits}{}{hits}",
+            near_misses.repeat(3_000),
+            near_misses.repeat(3_000)
+        );
+        assert!(code.len() >= 300_000);
+        let mut verified = 0;
+        for rule in rules
+            .iter()
+            .filter(|rule| rule.target_regexes.as_ref().is_none_or(Vec::is_empty))
+        {
+            let Some(prefilter) = Prefilter::new(&rule.regex) else {
+                continue;
+            };
+            let original = RegexBuilder::new(&rule.regex)
+                .backtrack_limit(256_000_000)
+                .build()
+                .unwrap();
+            let expected: Vec<String> = original
+                .find_iter(&code)
+                .map(|found| found.unwrap().as_str().to_owned())
+                .collect();
+            assert_eq!(
+                prefilter.find_all(&code),
+                Some(expected),
+                "{}",
+                rule.rule_id
+            );
+            verified += 1;
+        }
+        assert!(verified > 0);
+    }
+
+    #[test]
     fn removed_quantified_assertion_does_not_bind_to_the_previous_token() {
         let mut expr = Expr::parse_tree(r"b((?=a)){2}a").unwrap().expr;
         assert!(relax(&mut expr));

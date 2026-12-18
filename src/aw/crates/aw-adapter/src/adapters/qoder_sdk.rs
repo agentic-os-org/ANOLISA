@@ -11,6 +11,7 @@ use aw_core::admission::{AdapterCapabilities, AdmittedStep};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, time::Duration};
 
+pub(crate) mod approval;
 mod assets;
 
 #[cfg(test)]
@@ -33,6 +34,10 @@ struct Sdk {
 }
 
 impl Adapter for QoderSdk {
+    fn post_permission(&self, entrypoint: &str) -> bool {
+        entrypoint == approval::ENTRY
+    }
+
     fn prepare(
         &self,
         input: LaunchInput,
@@ -124,11 +129,11 @@ impl Adapter for QoderSdk {
         }))
     }
     fn normalize(&self, binding: &NativeContext, event: &str, native: &Value) -> Result<Value> {
-        if matches!(event, "session.start" | "session.end") {
-            let name = if event == "session.start" {
-                "SessionStart"
-            } else {
-                "SessionEnd"
+        if matches!(event, "compact.before" | "session.start" | "session.end") {
+            let name = match event {
+                "compact.before" => "PreCompact",
+                "session.start" => "SessionStart",
+                _ => "SessionEnd",
             };
             if native["hook_event_name"] != name
                 || native["cwd"].as_str() != binding.cwd.to_str()
@@ -148,6 +153,12 @@ impl Adapter for QoderSdk {
                 return Err("Qoder submit callback differs from its binding".into());
             }
             return super::submission::normalize(binding, native, "qoder-sdk", "prompt");
+        }
+        if native.get("raw_input_json").is_some()
+            && (native["tool_input"].get("dir_path").is_some()
+                || native["tool_input"]["pty"] == true)
+        {
+            return Err("Qoder approval requires the Query directory and foreground Bash".into());
         }
         super::sdk_tools::normalize_tools(binding, event, native, "qoder-sdk")
     }
@@ -176,6 +187,14 @@ impl PreparedLaunch for Prepared {
             .into();
             capabilities.failure_actions.clear();
             return capabilities;
+        }
+        if self.input.options.reloadable
+            || self
+                .versions
+                .values()
+                .any(|sdk| sdk.version != "1.0.56" || sdk.worker_version != "1.1.78")
+        {
+            capabilities.events.remove("compact.before");
         }
         if self.input.options.reloadable {
             capabilities.events.remove("input.submit");
@@ -254,6 +273,10 @@ impl PreparedLaunch for Prepared {
             include_bytes!("../../native/shared/js-runtime/final-records.mjs"),
         )?;
         for (name, bytes) in [
+            (
+                "tool-hooks.mjs",
+                include_bytes!("../../native/shared/tool-hooks.mjs").as_slice(),
+            ),
             (
                 "skills.mjs",
                 include_bytes!("../../native/qoder-sdk/skills.mjs").as_slice(),
@@ -370,6 +393,17 @@ mod lifecycle_tests {
             instance_id: "instance".into(),
             cwd: "/work".into(),
         };
+        let mut compact = json!({"hook_event_name":"PreCompact","session_id":"session","cwd":"/work",
+            "compaction":{"id":"operation","trigger":"manual"}});
+        let event = QoderSdk
+            .normalize(&context, "compact.before", &compact)
+            .unwrap();
+        assert_eq!(event["compaction"], compact["compaction"]);
+        assert_eq!(event["native"], json!({}));
+        compact["hook_event_name"] = json!("PostCompact");
+        assert!(QoderSdk
+            .normalize(&context, "compact.before", &compact)
+            .is_err());
         let mut native = json!({"hook_event_name":"SessionStart","session_id":"session","cwd":"/work","source":"startup"});
         assert!(QoderSdk
             .normalize(&context, "session.start", &native)

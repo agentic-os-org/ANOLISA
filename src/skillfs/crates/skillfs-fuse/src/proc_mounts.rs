@@ -15,12 +15,36 @@
 
 use std::borrow::Cow;
 
+/// Kernel mount reached by an open descriptor, including a detached mount
+/// returned by `open_tree` before publishing a backing bind.
+pub fn fd_mount_id(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let fields = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
+    fields
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|value| value.trim().parse().ok())
+        .ok_or_else(|| std::io::Error::other("descriptor mount ID unavailable"))
+}
+
 /// Whether the raw bytes of `/proc/mounts` list `target` (raw OS-string
 /// bytes of a path, e.g. via `OsStrExt::as_bytes`) as a mountpoint.
 pub fn mounts_contain_target(mounts: &[u8], target: &[u8]) -> bool {
     mounts
         .split(|&b| b == b'\n')
         .any(|line| line_mounts_target(line, target))
+}
+
+/// Sources and filesystem types at one exact mountpoint, including overmounts.
+/// A managed FUSE session publishes its instance name in the source field.
+pub fn sources_at<'a>(
+    mounts: &'a [u8],
+    target: &'a [u8],
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+    mounts
+        .split(|&b| b == b'\n')
+        .filter(move |line| line_mounts_target(line, target))
+        .filter_map(|line| Some((nth_field(line, 0)?, nth_field(line, 2)?)))
 }
 
 /// The mount ID of the entry mounting `target` in `/proc/self/mountinfo`.

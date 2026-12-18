@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime};
 use nix::libc;
 use nix::pty::{openpty, Winsize};
 
+use crate::i18n::{I18n, MessageId};
 use crate::raw_input::ZshPathPromptBuffering;
 
 use super::adapter::{BashAdapter, ShellAdapter, ZshAdapter};
-use super::auth::{generate_marker_token, marker_script_with_token};
+use super::auth::{generate_marker_token, marker_script_with_token, shell_single_quote_value};
 use super::lifecycle::push_shell_started_event;
 use super::login_effect::LoginEffectSource;
 use super::model::ShellHostConfig;
@@ -153,7 +154,7 @@ fn start_shell_session(
         let marker_token = generate_marker_token();
         let recovery_request_file_str = recovery_request_file.to_string_lossy().to_string();
         let handoff_request_file_str = handoff_request_file.to_string_lossy().to_string();
-        let marker_script = marker_script_with_token(
+        let mut marker_script = marker_script_with_token(
             adapter.marker_script(),
             &marker_token,
             &recovery_request_file_str,
@@ -161,6 +162,16 @@ fn start_shell_session(
             &assistance_state_file.to_string_lossy(),
             config.input_classifier.ai_enabled(),
         );
+        if adapter.isolates_readline() {
+            let notice = I18n::new(config.hint_language).t(MessageId::StartupLegacyBashNotice);
+            marker_script.insert_str(
+                0,
+                &format!(
+                    "_COSH_LEGACY_BASH_NOTICE='{}'\n",
+                    shell_single_quote_value(notice)
+                ),
+            );
+        }
         fs::write(&rcfile, &marker_script)?;
         fs::set_permissions(&rcfile, fs::Permissions::from_mode(0o600))?;
         if adapter.uses_login_identity_inject(config) {
@@ -321,6 +332,14 @@ fn start_shell_session(
     })
 }
 
+/// Terminal EOF (Ctrl-D, `VEOF`) supplied to profile probes. Login startup
+/// files sometimes read from the terminal (`read`, `ssh-add` passphrase
+/// prompts, ...); the pipes-based probe fed the child `/dev/null`, so every
+/// read returned EOF immediately. A dedicated writer keeps submitting VEOF
+/// for the probe lifetime, preserving that inexhaustible EOF contract on the
+/// PTY without imposing a fixed limit on profile reads.
+const PROFILE_PROBE_VEOF: u8 = 0x04;
+
 pub(crate) fn spawn_profile_probe_on_pty(
     mut command: Command,
     winsize: &Winsize,
@@ -351,6 +370,16 @@ pub(crate) fn spawn_profile_probe_on_pty(
     command.env("COSH_INTERNAL_SHELL", "1");
     let child = command.spawn()?;
     drop(command);
+    // The probe never needs interactive input. Keep feeding its private PTY
+    // terminal EOF for as long as the slave exists, so every profile read
+    // fails fast just as it did with `/dev/null`. The writer naturally blocks
+    // under backpressure and exits once the probe closes the slave.
+    let mut eof_writer = master.try_clone()?;
+    std::thread::spawn(
+        move || {
+            while eof_writer.write_all(&[PROFILE_PROBE_VEOF]).is_ok() {}
+        },
+    );
     Ok((child, master))
 }
 

@@ -1,4 +1,5 @@
 /** Configuration-driven public Hooks with task admission at the first protected boundary. */
+export { createQoderBashBridge } from "./bash.mjs";
 import { loadConfiguration } from "../../../typescript/src/configuration.mjs";
 import { Instance, AwError } from "../../../typescript/src/client.mjs";
 import { Admission } from "../../../typescript/src/admission.mjs";
@@ -10,11 +11,7 @@ import {
 } from "../../../../crates/aw-adapter/native/qoder-sdk/sdk.mjs";
 export { qoderOptions, qoderProfile, qoderCapabilities, qoderInstallRoutes };
 
-const hookEnvironment = (environment) => {
-  const copy = { ...environment };
-  delete copy.QODER_PERSONAL_ACCESS_TOKEN;
-  return copy;
-};
+import { hookEnvironment, queryIterator, closeQueries } from "./query.mjs";
 
 /** Select wiring from a trusted descriptor or AW's offline configuration parser. */
 export async function createQoderBridge({
@@ -40,6 +37,7 @@ export async function createQoderBridge({
   const {
     inputEnabled,
     sessionStartEnabled,
+    toolPolicy,
     availability: configuredAvailability,
     target: selected,
     endpoint,
@@ -69,7 +67,20 @@ export async function createQoderBridge({
     availability,
     reconnectMs: 100,
     capabilities,
-    install: (routes) => qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled),
+    install(routes) {
+      if (!qoderInstallRoutes(routes, inputEnabled, sessionStartEnabled)) return false;
+      // A Query's native subscriptions and detached guards are fixed at creation.
+      if (toolPolicy) {
+        for (const hook of routes.hooks) {
+          if (!hook.event.startsWith("tool.")) continue;
+          const installed = toolPolicy[hook.event]?.[hook.assurance];
+          if (!installed || !(hook.step_tools ?? ["*"]).every(
+            tool => installed.includes("*") || installed.includes(tool),
+          )) throw new AwError("qoder_bridge_reinstall_required");
+        }
+      }
+      return true;
+    },
   });
   // Preinstall the routes before Query creation; registration stays deployment-owned.
   instance.listen();
@@ -85,6 +96,7 @@ export async function createQoderBridge({
       const options = input.options ?? {};
       const lazy = new Admission(instance, {
         events: supported,
+        toolPolicy,
         timeoutMs: attachTimeoutMs,
         cwd: options.cwd ?? cwd,
         environment: hookEnvironment({ ...clean, ...options.env }),
@@ -96,7 +108,7 @@ export async function createQoderBridge({
           query({ ...input, options: integration.options }),
         );
       } catch (error) {
-        void lazy.close();
+        void lazy.closeAttached();
         throw error;
       }
       let closing;
@@ -108,7 +120,7 @@ export async function createQoderBridge({
             await session.close();
           } finally {
             try {
-              await lazy.close();
+              await lazy.closeAttached();
             } finally {
               pending.delete(close);
             }
@@ -121,36 +133,7 @@ export async function createQoderBridge({
         get(object, key) {
           if (key === "close") return close;
           if (key === Symbol.asyncIterator)
-            return () => {
-              const iterator = (async function* () {
-                try {
-                  for await (const message of object) yield message;
-                  if (integration.failure) throw integration.failure;
-                } finally {
-                  await close();
-                }
-              })();
-              return {
-                next: (...args) => iterator.next(...args),
-                async return(value) {
-                  try {
-                    return await iterator.return(value);
-                  } finally {
-                    await close();
-                  }
-                },
-                async throw(error) {
-                  try {
-                    return await iterator.throw(error);
-                  } finally {
-                    await close();
-                  }
-                },
-                [Symbol.asyncIterator]() {
-                  return this;
-                },
-              };
-            };
+            return () => queryIterator(object, close);
           const value = Reflect.get(object, key, object);
           return typeof value === "function" ? value.bind(object) : value;
         },
@@ -158,15 +141,7 @@ export async function createQoderBridge({
     },
     async close() {
       closed = true;
-      try {
-        const results = await Promise.allSettled(
-          [...pending].map((close) => close()),
-        );
-        const failure = results.find((result) => result.status === "rejected");
-        if (failure) throw failure.reason;
-      } finally {
-        await instance.close();
-      }
+      await closeQueries(pending, { close: () => instance.closeAttached() });
     },
   };
 }

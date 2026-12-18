@@ -7,7 +7,8 @@ import sys
 from unittest import TestCase
 
 from aw_sdk import AwError
-from aw_sdk.sources import LanguageSource, SourceDenied, SourceSession
+from aw_sdk.session_carrier import SessionCarrier, SessionIdentity
+from aw_sdk.sources import LanguageSource, SourceDenied, SourceSession, current_execution_context
 
 
 class BrandNewPythonAgent:
@@ -55,7 +56,25 @@ async def check_tool_snapshots(session: SourceSession) -> None:
         async def read_tool(*, request):
             entered.set()
             await release.wait()
-            yield command_of(request)
+            identity = current_execution_context()
+            assert identity.task_id == session.task.binding["instance_id"]
+            assert identity.session_id == session.session_id
+            assert identity.tool_name == "readTool" and identity.call_id
+            marks = []
+
+            def publish(marker):
+                marks.append(marker)
+                return True
+
+            def read():
+                instance = session.task.connection["handle"]["binding"]["instance_id"]
+                assert marks == [SessionIdentity(instance, session.session_id, "first")]
+                return command_of(request)
+
+            carrier = SessionCarrier(publish)
+            result = carrier.run_tool_sync(session.task, identity.session_id, "first", read)
+            assert marks[-1] is None
+            yield result
 
         snapshot = None
         if isinstance(request, Request):
@@ -79,6 +98,7 @@ async def check_tool_snapshots(session: SourceSession) -> None:
             request.command = "revised"
         release.set()
         assert await first == "draft"
+        assert current_execution_context() is None
         assert [item async for item in stream] == []
 
 
@@ -309,6 +329,11 @@ async def main() -> None:
                 raise AssertionError("denied tool executed")
             assert agent.prompts == ["allow-then-deny-tool"]
             assert agent.tool_runs == []
+
+            with TestCase().assertRaises(AwError) as oversized:
+                await agent.shell({"command": "x" * (2 * 1024 * 1024)})
+            assert agent.tool_runs == []
+            assert oversized.exception.code == "input_limit", oversized.exception.code
 
             # 3. Allowed input + tool executes once and emits tool.after with original snapshot.
             assert await agent.ask("allow-all", command="echo") == "ran:echo"

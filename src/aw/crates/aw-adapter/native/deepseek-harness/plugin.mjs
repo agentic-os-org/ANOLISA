@@ -1,7 +1,8 @@
 /** Native tool policy; framework permissions and structured values stay native. */
-import { evaluate, identity, installTools, validatePolicy } from "./hooks.mjs";
+import { compactObservation, evaluate, identity, installTools, isCanonicalCancellation, observeSessionStart, validatePolicy } from "./hooks.mjs";
 import { readFileSync, writeFileSync, renameSync, unlinkSync } from "node:fs";
 import { transport } from "./callback.mjs";
+import { callbackFailure } from "./tool-hooks.mjs";
 
 export const name = "aw-deepseek";
 export const inject = ["tools"];
@@ -25,6 +26,7 @@ export function apply(ctx) {
   })];
   const lifecycle = (event) => config.hooks.filter((hook) => hook.event === event);
   const sessionStart = lifecycle("session.start");
+  const compact = lifecycle("compact.before");
   const turnStop = lifecycle("turn.stop");
   const observationTasks = new Set();
   const enqueue = (routes, payload) => {
@@ -38,10 +40,12 @@ export function apply(ctx) {
   if (sessionStart.length)
     disposers.push(ctx.on("agent/created", async ({ agent, source, signal }) => {
       if (source === "compact") return;
-      await evaluate(binding, "session.start", {
-        event: "session.start", seam: "agent/created", session_id: identity(agent.session.id, "session id"),
-        source,
-      }, signal);
+      await observeSessionStart(binding, agent.session.id, { seam: "agent/created", source }, signal);
+    }));
+  if (compact.length)
+    disposers.push(ctx.on("session/event", (session, event) => {
+      if (event.type !== "compaction/start") return;
+      enqueue(compact, compactObservation(session.id, event.data));
     }));
   if (turnStop.length)
     disposers.push(ctx.on("session/event", (session, event) => {
@@ -63,6 +67,7 @@ export function apply(ctx) {
         error: { message: reason },
       });
       if (!record) return denied("AW final result identity was not verified");
+      if (exec.signal?.aborted && isCanonicalCancellation(result)) return result;
       try {
         const directive = await evaluate(binding, "security.violation", {
           ...record.payload,
@@ -71,7 +76,7 @@ export function apply(ctx) {
         }, exec.signal);
         return directive.block ? denied("AW final result security check blocked the result") : result;
       } catch (error) {
-        process.stderr.write(`AW final result gate: ${error.message}\n`);
+        process.stderr.write(`AW final result gate: ${callbackFailure(error)}\n`);
         return denied("AW final result security check failed");
       }
     };

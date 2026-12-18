@@ -36,9 +36,10 @@
 //!      `~/.config/anolisa/repo.toml` for user mode). The user-editable
 //!      location; unlike the execution policy this file is configuration,
 //!      not a packaged asset, so it is probed first.
-//!   2. **Packaged** — `<datadir>/templates/repo.toml`.
-//!   3. **Dev-tree** — `<workspace>/templates/repo.toml` via
-//!      `CARGO_MANIFEST_DIR` (what `cargo run` / `cargo test` see).
+//!   2. **Packaged** — `templates/repo.toml` under the packaged data
+//!      directory, then under the active layout's data directory.
+//!   3. **Debug builds only** — `<workspace>/templates/repo.toml` via
+//!      `CARGO_MANIFEST_DIR` for local development.
 //!
 //! [`RepoConfig::load`] uses the discovery chain first and provisions a site
 //! config only when every local source is missing. Callers do not need separate
@@ -849,13 +850,13 @@ impl RepoConfigSources {
             etc: Some(layout.etc_dir.join(REPO_FILE)),
             packaged: Some(packaged_root.join(REPO_SUBDIR).join(REPO_FILE)),
             layout_datadir: Some(layout.datadir.join(REPO_SUBDIR).join(REPO_FILE)),
-            dev_tree: Some(
+            dev_tree: cfg!(debug_assertions).then(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("..")
                     .join("..")
                     .join(REPO_SUBDIR)
-                    .join(REPO_FILE),
-            ),
+                    .join(REPO_FILE)
+            }),
         }
     }
 }
@@ -1245,6 +1246,33 @@ offline_fallback = true
         };
         let err = RepoConfig::load_local_with_sources(sources).expect_err("no fallback");
         assert!(matches!(err, RepoConfigError::NotFound));
+    }
+
+    #[test]
+    fn fresh_user_only_uses_workspace_template_in_debug_builds() {
+        let home = tempfile::tempdir().expect("home");
+        let layout =
+            FsLayout::user_with_overrides(home.path().to_path_buf(), None, None, None, None, None);
+        let sources =
+            RepoConfigSources::for_layout(&layout, &packaged::PackagedDataProbe::default());
+        if cfg!(debug_assertions) {
+            let config = RepoConfig::load_local_with_sources(sources).expect("workspace template");
+            let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/repo.toml");
+            assert_eq!(config.source_path(), Some(template.as_path()));
+        } else {
+            assert!(sources.dev_tree.is_none());
+            let body = "schema_version = 1\ndefault_backend = \"raw\"\n[backends.raw]\nbase_url = \"file:///srv/repo\"\n";
+            let url = serve_once(body.to_string());
+            let result = RepoConfig::load_with_sources(sources, false, &url).expect("bootstrap");
+            assert!(matches!(
+                result.provisioning,
+                RepoConfigProvisioning::Downloaded { .. }
+            ));
+            assert_eq!(
+                std::fs::read_to_string(layout.etc_dir.join(REPO_FILE)).expect("config"),
+                body
+            );
+        }
     }
 
     #[test]

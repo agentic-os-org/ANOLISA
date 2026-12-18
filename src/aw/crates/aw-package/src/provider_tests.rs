@@ -27,7 +27,7 @@ impl Fixture {
             "schema_version":1,"package_id":"external.provider","version":"3.2.1",
             "os":"linux","arch":std::env::consts::ARCH,
             "files":{"bin/provider":{"sha256":digest(&file).unwrap(),"mode":493}},
-            "dependencies":[],"provider":{"protocol":"aw-provider/v1alpha1"}
+            "dependencies":[],"provider":{"protocol":"aw-provider/v1alpha2"}
         });
         fs::write(
             bundle.join("package.json"),
@@ -151,7 +151,7 @@ fn previous_manifest_bundles_are_rejected_before_any_writes() {
         let manifest = json!({"format":1,"components":[{
             "format":1,"component":id,"version":"0.1.0",
             "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-            "provider_protocol":"aw-provider/v1alpha1","requires":{},
+            "provider_protocol":"aw-provider/v1alpha2","requires":{},
             "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
         }]});
         fs::remove_file(path).unwrap();
@@ -175,7 +175,7 @@ fn historical_receipts_cannot_be_queried_configured_migrated_or_removed_by_aw() 
     let manifest = json!({"format":1,"components":[{
         "format":1,"component":"aw-core","version":"0.1.0",
         "source_commit":"a".repeat(40),"os":"linux","arch":std::env::consts::ARCH,
-        "provider_protocol":"aw-provider/v1alpha1","requires":{},
+        "provider_protocol":"aw-provider/v1alpha2","requires":{},
         "files":{"bin/aw":{"sha256":digest(&file).unwrap(),"mode":493}}
     }]});
     fs::write(

@@ -19,7 +19,7 @@ pub(crate) fn finish_blocked_auto_request<W: Write>(
     if let Some(ctrl_request_id) = request.request_id.as_deref() {
         delivered = false;
         if let Some(active_run) = state.agent_run.active.as_ref() {
-            let response = provider_approval_response(request, ctrl_request_id);
+            let response = provider_approval_response(request, ctrl_request_id, false);
             if active_run.handle.respond_approval(response).is_ok() {
                 state
                     .control

@@ -55,6 +55,11 @@ anolisa install --all
 另一个 scope 中已有安装，不会让当前 scope 变成“already installed”。已有
 记录的重装或变更由 lifecycle planner 处理，不会被静默覆盖。
 
+raw 安装的 `--version <version>` 要求精确匹配已发布版本。指定版本不可用时，
+命令返回 `INVALID_ARGUMENT`（退出码 2），并在存在可安装版本时列出适合当前
+目标的版本。列表按降序排列：所有匹配版本都是合法 SemVer 时使用 SemVer
+顺序，否则整个列表使用字典序。`--json` 保留标准错误 envelope。
+
 RPM 安装支持 Yum 3 和 DNF 4。ANOLISA 优先使用 yum，不存在时使用 dnf。
 安装前可使用 `sudo` 检查依赖和冲突：
 
@@ -134,14 +139,28 @@ anolisa status
 anolisa status <component>
 ```
 
+直接用 `dnf` 更新后，RPM 包仍然装着，但版本或架构可能与 ANOLISA 的安装记录
+不同。这些标为 `drifted` 的组件仍会出现在 `anolisa list --installed` 中，并保留
+该标记；标为 `missing` 的组件不会出现在此列表中。
+
 user view 中两个 scope 都有同名组件时，user record 为 active，system record
 仍作为 shadowed state 可见。system-mode view 只读取 system root，不枚举其他
 用户的 state。
+
+所选 scope 的安装状态无法读取时，命令会报错。user view 中可见的 system
+状态无法读取时会输出警告，结果可能不完整。状态文件不存在时按空状态处理。
 
 未跟踪的 RPM 观察使用与安装相同的包解析器。index 映射优先于历史包 alias
 和 capability：提供 `anolisa-component(cosh)` 的旧 cosh-ng RPM 显示在
 cosh-ng 下。`action=install` 表示生命周期操作，
 并不代表已检查 native 依赖；请通过 RPM install dry-run 检查这些包能否共存。
+
+### env
+
+`anolisa env` 显示检测到的主机信息。在 Linux 和 macOS 上，每次外部 `uname`
+和 Linux `ldd` 探测的超时时间为三秒，每个输出流的上限为 64 KiB。探测超时或超出上限时，
+kernel 显示为未知，或使用原有的 Linux libc 默认值。一个命令可能执行多次
+检测，因此总耗时可能超过单次探测超时时间。
 
 ### doctor
 
@@ -158,6 +177,12 @@ anolisa --dry-run doctor <component>
 system root 时，它会在修复建议中补全
 `sudo anolisa --install-mode system`。`--fix` 在当前版本中仍为保留参数；请
 显式执行输出的 `fix_plan`。
+
+在 system mode 下，`doctor <component>` 会把绕过 ANOLISA 安装的 RPM 报告为
+`observed`，依据的是与 `status` 相同的 rpmdb 事实和 package resolver。该组件
+已经安装，因此不会被报告为缺失，也不会建议 `install`；如需纳管请执行 `adopt`。
+若同名记录处于 quarantine 状态，doctor 仍会给出 finding 与 `repair`/`forget`
+建议；只有在没有 finding 时才显示 `adopt` 提示。
 
 对于 raw 安装，`status` 和 `doctor` 允许修改声明为 `type = "config"` 的文件
 内容。文件缺失、不安全路径、意外符号链接、权限或 capability 偏移仍会检查失败；
@@ -317,6 +342,31 @@ driver 旁加载 receipt 归属文件，不修改桌面应用的激活状态。e
 应用 Bundle。已有脚本安装需先用原卸载器移除，再通过 CLI 启用。修改过的文件和无关文件
 会保留。依赖、迁移及 1.2.5 原生 Bash / 1.3.2 工作区 Shell 兼容性基线详见[千问办公集成](../tokenless/framework-integration.md#千问办公macos)。
 
+### telemetry
+
+管理遥测采集与上报：
+
+```bash
+sudo anolisa telemetry enable
+sudo anolisa telemetry disable
+anolisa telemetry status [--json]
+sudo anolisa telemetry link
+sudo anolisa telemetry unlink
+```
+
+`enable` 需要 root：它会移除 opt-out 标记、准备 ops 通道、重写
+`anolisa-telemetry.service` unit、启用并重启服务（未运行时会启动），使
+升级立即生效。`disable` 写入 opt-out 标记，随后停止并禁用 unit。
+`status` 报告采集状态及具名上报的 link id。`link` 与 `unlink` 建立
+或移除具名上报链接及缓存的身份信息。systemd 不可用时，`enable` 回退
+为直接启动 uploader，并以警告形式报告。
+
+#### 常驻 worker
+
+安装会在 CLI 旁交付常驻 worker `bin/anolisa-telemetry`。服务 unit 优先
+使用它；未包含 worker 的安装改由 CLI 执行同一 unit，两种布局对用户的
+表现完全一致。
+
 ### logs 与 bug report
 
 查看组件日志或生成诊断包：
@@ -331,6 +381,11 @@ anolisa bug
 
 `--level` 是 `--severity` 的别名。
 
+中央日志缺失时返回空结果。`anolisa logs` 会报告日志访问错误；`--limit 0` 不读取
+文件，直接返回零条记录。`anolisa bug` 无法读取自身 scope 的日志时会报错；对于
+其他 scope 的组件，它会标明最近日志不可用，并继续生成报告。日志读取保留源文件
+及其权限。
+
 `--since` 接受包含边界的 RFC3339 起始时间，按实际时间比较时区偏移和小数秒。
 例如，`2026-10-01T08:30:00+08:00` 和 `2026-10-01T00:30:00Z` 选择相同的时间窗口。
 `--limit` 按追加顺序保留最近的匹配记录。
@@ -338,6 +393,11 @@ anolisa bug
 无效的 `--since` 值返回 `INVALID_ARGUMENT`。启用时间筛选时，`started_at` 无法
 解析为 RFC3339 的记录不匹配；省略 `--since` 可查看这些记录。格式错误的 JSON
 仍会导致查询报错。查询不会修改日志文件。
+
+`anolisa bug --limit N` 按 RFC3339 时间戳选择最近的 warn/error 记录，并将选中的
+记录按时间从早到晚列出。小数秒和时区偏移按实际时间比较；同一时刻的记录保持文件
+顺序。时间戳无效的记录仍可查看，但排在有效记录之前，避免占用小规模报告中最近
+有效记录的位置。源日志不会被修改。
 
 使用 `--component cosh-ng` 时，`anolisa bug` 还会调用已安装的
 `cosh-shell` 二进制，将脱敏诊断包导出到全新的私有路径（`0600`，绝不
@@ -352,6 +412,12 @@ anolisa bug
 ---
 
 ## 恢复行为
+
+首次写入旧版安装状态（schema 4 或更早版本）时，ANOLISA 会先把原始字节保存在
+同目录的 `installed.toml.v4.bak` 中，再迁移状态。备份写入并同步完成后才发布
+最终文件名。备份写入失败时，旧状态保留并可重试。已有的普通备份文件会被保留，
+包括早期版本创建的备份。如果备份路径被目录、符号链接或其他非普通文件占用，
+迁移会停止，旧状态保持不变。请移走占用该路径的条目后重试。
 
 install、uninstall、update、adopt 和 repair 会先在所选 state root 写入
 recovery intent，再执行 lifecycle 副作用。native package 操作采用
@@ -385,6 +451,9 @@ journal 会有意保持 pending，等待人工检查。
 | `--version` | 显示 CLI 版本 |
 | `--help` | 显示命令帮助 |
 
+对于 `anolisa env`，`--quiet` 会隐藏面向用户的输出。与 `--json` 同时使用时，
+命令仍会输出 JSON envelope。
+
 ---
 
 ## 示例流程
@@ -416,6 +485,11 @@ default_backend = "raw"
 [backends.raw]
 base_url = "https://repo.example.com/anolisa/v1/"
 ```
+
+如果上述文件和安装目录中的模板都不存在，发布版 CLI 在 `anolisa list` 等命令
+首次需要仓库配置时，会下载已发布的 `repo.toml` 并尝试保存到上述路径。
+发布版不会在构建机器的源码目录中查找 `repo.toml`。如果访问配置文件时被拒绝，
+请检查文件权限后重试。
 
 如果读取 `repo.toml` 时提示 `invalid base_url`，可根据错误中的后端名和原因
 定位并修正配置项。CLI 将配置文件和 `--repo` 覆盖中校验失败的 URL 显示为

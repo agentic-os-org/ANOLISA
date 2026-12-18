@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use fuser::Request;
 
 use super::SkillFs;
-use crate::path::PathType;
+use crate::path::{PathType, is_skill_discover_path};
 use crate::security::{
-    self, PathPolicy, PolicyDecision, SkillEvent, SkillEventAction, SkillEventKind,
+    self, PathPolicy, PolicyDecision, SKILL_META_DIR, SkillEvent, SkillEventAction, SkillEventKind,
     TrustedWriterDecision, evaluate_trusted_writer, is_skill_meta_path,
     lifecycle::{LifecycleNameClass, classify_skill_name as classify_lifecycle_name},
+    skill_meta_subpath,
 };
 use crate::sys::errno;
 
@@ -44,6 +45,122 @@ impl SkillFs {
         self.policy.check_path(ctx)
     }
 
+    /// Extract `(skill_name, .skill-meta-rooted relative_path)` whenever
+    /// `path_type` references `.skill-meta` at any component position across
+    /// flat, inbox, or Hermes layouts.
+    ///
+    /// Returns `None` for the virtual read-only `skill-discover` namespace
+    /// (which has its own `EROFS` gate) and for paths with no `.skill-meta`
+    /// component.
+    pub(super) fn skill_meta_components(path_type: &PathType) -> Option<(String, PathBuf)> {
+        match path_type {
+            PathType::Passthrough {
+                skill_name,
+                relative_path,
+            } => {
+                if is_skill_discover_path(skill_name) {
+                    return None;
+                }
+                if skill_name == SKILL_META_DIR {
+                    return Some((
+                        skill_name.clone(),
+                        Path::new(SKILL_META_DIR).join(relative_path),
+                    ));
+                }
+                skill_meta_subpath(relative_path).map(|meta_rel| (skill_name.clone(), meta_rel))
+            }
+            PathType::InboxPassthrough {
+                skill_name,
+                relative_path,
+            } => {
+                if skill_name == SKILL_META_DIR {
+                    return Some((
+                        skill_name.clone(),
+                        Path::new(SKILL_META_DIR).join(relative_path),
+                    ));
+                }
+                skill_meta_subpath(relative_path).map(|meta_rel| (skill_name.clone(), meta_rel))
+            }
+            PathType::NestedPassthrough {
+                category,
+                skill_name,
+                relative_path,
+            } => {
+                if category == SKILL_META_DIR {
+                    return Some((
+                        category.clone(),
+                        Path::new(SKILL_META_DIR)
+                            .join(skill_name)
+                            .join(relative_path),
+                    ));
+                }
+                if skill_name == SKILL_META_DIR {
+                    return Some((
+                        category.clone(),
+                        Path::new(SKILL_META_DIR).join(relative_path),
+                    ));
+                }
+                skill_meta_subpath(relative_path)
+                    .map(|meta_rel| (Self::hermes_skill_id(category, skill_name), meta_rel))
+            }
+            PathType::NestedSkillDir {
+                category,
+                skill_name,
+            } => {
+                if skill_name == SKILL_META_DIR {
+                    Some((category.clone(), PathBuf::from(SKILL_META_DIR)))
+                } else if category == SKILL_META_DIR {
+                    Some((category.clone(), Path::new(SKILL_META_DIR).join(skill_name)))
+                } else {
+                    None
+                }
+            }
+            PathType::NestedSkillMd {
+                category,
+                skill_name,
+            } => {
+                if skill_name == SKILL_META_DIR {
+                    Some((category.clone(), Path::new(SKILL_META_DIR).join("SKILL.md")))
+                } else if category == SKILL_META_DIR {
+                    Some((
+                        category.clone(),
+                        Path::new(SKILL_META_DIR).join(skill_name).join("SKILL.md"),
+                    ))
+                } else {
+                    None
+                }
+            }
+            PathType::SkillDir { skill_name }
+            | PathType::InboxSkillDir { skill_name }
+            | PathType::CategoryDir {
+                category: skill_name,
+            }
+            | PathType::HermesMeta { name: skill_name }
+                if skill_name == SKILL_META_DIR =>
+            {
+                Some((skill_name.clone(), PathBuf::from(SKILL_META_DIR)))
+            }
+            PathType::SkillMd { skill_name } if skill_name == SKILL_META_DIR => Some((
+                skill_name.clone(),
+                Path::new(SKILL_META_DIR).join("SKILL.md"),
+            )),
+            PathType::HermesMetaChild {
+                name,
+                relative_path,
+            }
+            | PathType::CategoryPassthrough {
+                name,
+                relative_path,
+            } => {
+                if name == SKILL_META_DIR {
+                    return Some((name.clone(), Path::new(SKILL_META_DIR).join(relative_path)));
+                }
+                skill_meta_subpath(relative_path).map(|meta_rel| (name.clone(), meta_rel))
+            }
+            _ => None,
+        }
+    }
+
     /// Centralized `.skill-meta` mutation gate.
     ///
     /// Looks at the parsed path and the operation kind, asks the configured
@@ -58,25 +175,32 @@ impl SkillFs {
         req: &Request,
         detail: Option<String>,
     ) -> Option<i32> {
+        let meta_owned;
         let nested_id;
-        let (skill_name, relative_path) = match path_type {
-            PathType::Passthrough {
-                skill_name,
-                relative_path,
+        let (skill_name, relative_path) = if let Some(pair) = Self::skill_meta_components(path_type)
+        {
+            meta_owned = pair;
+            (meta_owned.0.as_str(), meta_owned.1.as_path())
+        } else {
+            match path_type {
+                PathType::Passthrough {
+                    skill_name,
+                    relative_path,
+                }
+                | PathType::InboxPassthrough {
+                    skill_name,
+                    relative_path,
+                } => (skill_name.as_str(), relative_path.as_path()),
+                PathType::NestedPassthrough {
+                    category,
+                    skill_name,
+                    relative_path,
+                } => {
+                    nested_id = Self::hermes_skill_id(category, skill_name);
+                    (nested_id.as_str(), relative_path.as_path())
+                }
+                _ => return None,
             }
-            | PathType::InboxPassthrough {
-                skill_name,
-                relative_path,
-            } => (skill_name.as_str(), relative_path.as_path()),
-            PathType::NestedPassthrough {
-                category,
-                skill_name,
-                relative_path,
-            } => {
-                nested_id = Self::hermes_skill_id(category, skill_name);
-                (nested_id.as_str(), relative_path.as_path())
-            }
-            _ => return None,
         };
 
         let ctx = PathPolicy::new(operation)
@@ -382,15 +506,8 @@ impl SkillFs {
         path_type: &PathType,
         req: &Request,
     ) -> Option<bool> {
-        let relative_path = match path_type {
-            PathType::Passthrough { relative_path, .. }
-            | PathType::InboxPassthrough { relative_path, .. }
-            | PathType::NestedPassthrough { relative_path, .. } => relative_path.as_path(),
-            _ => return None,
-        };
-        if !is_skill_meta_path(relative_path) {
-            return None;
-        }
+        let (_, meta_rel) = Self::skill_meta_components(path_type)?;
+        debug_assert!(is_skill_meta_path(&meta_rel));
         Some(self.evaluate_trusted_writer(req).is_allowed())
     }
 
@@ -420,5 +537,93 @@ impl SkillFs {
             relative_path: std::path::PathBuf::from(crate::security::SKILL_META_DIR),
         };
         self.is_trusted_skill_meta_access(&probe, req) == Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skill_meta_components_catches_nested_inbox_and_hermes_reclassified_paths() {
+        // Scenario A: categorized/Hermes skill accessed via /.skillfs-inbox/<cat>/<skill>/.skill-meta/**
+        let inbox_nested = PathType::InboxPassthrough {
+            skill_name: "apple".to_string(),
+            relative_path: PathBuf::from("apple-notes/.skill-meta/versions/v1.snapshot/SKILL.md"),
+        };
+        assert_eq!(
+            SkillFs::skill_meta_components(&inbox_nested),
+            Some((
+                "apple".to_string(),
+                PathBuf::from(".skill-meta/versions/v1.snapshot/SKILL.md"),
+            ))
+        );
+
+        // Scenario B: wrapped skill under /.skillfs-inbox/wrapper/<target>/.skill-meta/**
+        let inbox_wrapped = PathType::InboxPassthrough {
+            skill_name: "wrapper".to_string(),
+            relative_path: PathBuf::from("target/.skill-meta/activation.json"),
+        };
+        assert_eq!(
+            SkillFs::skill_meta_components(&inbox_wrapped),
+            Some((
+                "wrapper".to_string(),
+                PathBuf::from(".skill-meta/activation.json"),
+            ))
+        );
+
+        // Scenario C: Hermes top-level skill reclassified after SKILL.md rename
+        let hermes_dir = PathType::NestedSkillDir {
+            category: "my-skill".to_string(),
+            skill_name: ".skill-meta".to_string(),
+        };
+        assert_eq!(
+            SkillFs::skill_meta_components(&hermes_dir),
+            Some(("my-skill".to_string(), PathBuf::from(".skill-meta")))
+        );
+        let hermes_file = PathType::NestedPassthrough {
+            category: "my-skill".to_string(),
+            skill_name: ".skill-meta".to_string(),
+            relative_path: PathBuf::from("activation.json"),
+        };
+        assert_eq!(
+            SkillFs::skill_meta_components(&hermes_file),
+            Some((
+                "my-skill".to_string(),
+                PathBuf::from(".skill-meta/activation.json"),
+            ))
+        );
+
+        // CategoryPassthrough / HermesMetaChild carrying .skill-meta
+        let cat_pt = PathType::CategoryPassthrough {
+            name: "cat".to_string(),
+            relative_path: PathBuf::from("demo/.skill-meta/activation.json"),
+        };
+        assert_eq!(
+            SkillFs::skill_meta_components(&cat_pt),
+            Some((
+                "cat".to_string(),
+                PathBuf::from(".skill-meta/activation.json")
+            ))
+        );
+
+        // Virtual skill-discover namespace stays outside S1 so EROFS takes precedence.
+        let discover = PathType::Passthrough {
+            skill_name: "skill-discover".to_string(),
+            relative_path: PathBuf::from(".skill-meta/activation.json"),
+        };
+        assert_eq!(SkillFs::skill_meta_components(&discover), None);
+
+        // Ordinary non-meta paths remain unaffected.
+        let normal = PathType::InboxPassthrough {
+            skill_name: "alpha".to_string(),
+            relative_path: PathBuf::from("scripts/run.sh"),
+        };
+        assert_eq!(SkillFs::skill_meta_components(&normal), None);
+        let neighbour = PathType::Passthrough {
+            skill_name: "alpha".to_string(),
+            relative_path: PathBuf::from(".skill-meta2/file"),
+        };
+        assert_eq!(SkillFs::skill_meta_components(&neighbour), None);
     }
 }

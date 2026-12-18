@@ -26,18 +26,18 @@ class SdkContractTests(unittest.TestCase):
             root.mkdir()
             seen = []
 
-            def case(binary, command, output, environment, empty, state):
+            def case(binary, command, output, environment, mode, state):
                 state.mkdir(mode=0o700)
                 self.assertGreater(len(str(output)), 108)
                 with socket.socket(socket.AF_UNIX) as server:
                     server.bind(str(state / "aw.sock"))
-                seen.append(empty)
+                seen.append(mode)
 
             with patch.object(semantic, "run_case", side_effect=case), patch.dict(
                 "os.environ", {"TMPDIR": str(root)}
             ):
                 semantic.run("aw", [], root, {})
-            self.assertEqual(seen, [False, True])
+            self.assertEqual(seen, ["block", "report", "empty"])
 
     def test_native_package_profiles_seed_pip_and_build_backend(self) -> None:
         manifest = json.loads((AW / "tests/native-matrix.json").read_text())

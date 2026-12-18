@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import csv
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from unittest.mock import patch
 
 import pytest
 from pytest_mock import MockerFixture
+from rich.console import Console
 from typer.testing import CliRunner
 
 from swe_runner.agents import AgentEnvironmentError
@@ -118,6 +120,17 @@ def test_evaluate_help():
 def test_evaluate_missing_predictions():
     result = runner.invoke(app, ["evaluate", "--predictions", "/nonexistent/preds.json"])
     assert result.exit_code == 1
+
+
+def test_evaluate_rejects_empty_predictions(tmp_path: Path) -> None:
+    predictions = tmp_path / "preds.json"
+    predictions.write_text("{}", encoding="utf-8")
+
+    result = runner.invoke(app, ["evaluate", "--predictions", str(predictions), "--output", str(tmp_path)])
+
+    assert result.exit_code == 1
+    assert "No usable model_patch" in result.output
+    assert "preds.json" in result.output
 
 
 def test_evaluate_registered():
@@ -389,6 +402,96 @@ def test_analyze_traces_collects_openclaw_jsonl_by_session_ids_and_profile_dirs(
     )
 
 
+def test_analyze_traces_exports_only_collected_trace_files(tmp_path):
+    output = tmp_path / "output"
+    trace_root = output / "analyze-traces" / "traces"
+    old_file = trace_root / "old__case-1" / "trace1.json"
+    current_file = trace_root / "current__case-2" / "trace1.json"
+    for path, session, tokens in (
+        (old_file, "old-session", 99),
+        (current_file, "current-session", 5),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "session_id": session,
+                    "total_input_tokens": tokens,
+                    "total_output_tokens": 0,
+                    "total_steps": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [current_file])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    with summary_csv.open(encoding="utf-8", newline="") as summary:
+        rows = list(csv.DictReader(summary))
+    assert [row["用例ID"] for row in rows] == ["current__case-2"]
+    detail_dir = output / "analyze-traces" / "trace_details"
+    assert not (detail_dir / "old__case-1.csv").exists()
+    assert (detail_dir / "current__case-2.csv").exists()
+
+
+def test_analyze_traces_empty_collection_ignores_existing_trace_root(tmp_path):
+    output = tmp_path / "output"
+    old_file = output / "analyze-traces" / "traces" / "old__case-1" / "trace1.json"
+    old_file.parent.mkdir(parents=True, exist_ok=True)
+    old_file.write_text(
+        json.dumps(
+            {
+                "session_id": "old-session",
+                "total_input_tokens": 99,
+                "total_output_tokens": 0,
+                "total_steps": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    metadata_path = tmp_path / "run_metadata.json"
+    fake_plan = SimpleNamespace(should_collect=True, collect=lambda trace_root: [])
+
+    with patch(
+        "swe_runner.cli_commands.TraceCollectionPlan.resolve",
+        return_value=fake_plan,
+    ):
+        result = runner.invoke(
+            app,
+            [
+                "analyze-traces",
+                "--run-metadata",
+                str(metadata_path),
+                "--output",
+                str(output),
+            ],
+        )
+
+    assert result.exit_code == 0, result.output
+    summary_csv = output / "analyze-traces" / "trace_summary.csv"
+    assert summary_csv.read_text(encoding="utf-8").splitlines() == [
+        "用例ID,执行次数,平均执行步骤数,最小执行步骤数,最大执行步骤数,平均输入Token数,平均输出Token数,平均总Token数,截尾平均输入Token数,截尾平均输出Token数,截尾平均总Token数,最小总Token数,最大总Token数"
+    ]
+    assert list((output / "analyze-traces" / "trace_details").glob("*.csv")) == []
+
+
 def _forbid_side_effects():
     """Patch logger setup, trace collection, and CSV export to fail if touched."""
     return (
@@ -402,6 +505,23 @@ def _forbid_side_effects():
             side_effect=AssertionError("dry-run must not export CSVs"),
         ),
     )
+
+
+@pytest.mark.parametrize("ratio", ["-0.1", "0.5", "nan"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_analyze_traces_rejects_invalid_trim_ratio_before_collection(tmp_path, ratio, dry_run):
+    output = tmp_path / "out"
+    args = ["analyze-traces", "--output", str(output), "--start", "1000", "--trim-ratio", ratio]
+    if dry_run:
+        args.append("--dry-run")
+
+    patches = _forbid_side_effects()
+    with patches[0], patches[1], patches[2]:
+        result = runner.invoke(app, args)
+
+    assert result.exit_code == 1
+    assert "trim_ratio must be in [0, 0.5)" in result.output
+    assert not output.exists()
 
 
 def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effects(tmp_path):
@@ -434,6 +554,24 @@ def test_analyze_traces_dry_run_previews_existing_trace_mode_without_side_effect
         "source_name": None,
     }
     assert not (output / "analyze-traces").exists()
+
+
+def test_analyze_traces_dry_run_emits_plain_json_when_color_is_forced() -> None:
+    with patch("swe_runner.cli.console", Console(force_terminal=True, color_system="standard")):
+        result = runner.invoke(app, ["analyze-traces", "--dry-run"], color=True)
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["collection_plan"]["should_collect"] is False
+
+
+def test_analyze_traces_dry_run_keeps_literal_emoji_codes_in_paths() -> None:
+    output = Path("run:rocket:1")
+    result = runner.invoke(app, ["analyze-traces", "--dry-run", "--output", str(output)])
+
+    assert result.exit_code == 0, result.output
+    preview = json.loads(result.output)
+    assert preview["trace_root"] == str(output / "analyze-traces" / "traces")
+    assert preview["planned_report_paths"]["summary_csv"] == str(output / "analyze-traces" / "trace_summary.csv")
 
 
 def test_analyze_traces_dry_run_previews_explicit_window_and_profiles_dir(tmp_path):
@@ -781,6 +919,66 @@ def test_token_report_writes_totals_and_the_metric_definition(tmp_path: Path) ->
     assert "requests" in result.output, "prompt volume must never be printed without the round count"
 
 
+@pytest.mark.parametrize("alias", ["direct", "hardlink", "symlink"])
+def test_token_report_preserves_input_stores(tmp_path: Path, alias: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "first", aggregate_input=100)
+    _write_token_store(profiles, "second", aggregate_input=100)
+    store = next((profiles / "second").rglob("openclaw-agent.sqlite"))
+    previous = store.read_bytes()
+    output = tmp_path / "report.json"
+    if alias == "direct":
+        output = store
+    elif alias == "hardlink":
+        output.hardlink_to(store)
+    else:
+        try:
+            output.symlink_to(store)
+        except OSError as exc:
+            pytest.skip(f"symlinks unavailable: {exc}")
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "input SQLite store" in result.output
+    assert store.read_bytes() == previous
+    assert output.samefile(store)
+
+
+@pytest.mark.parametrize("failure", ["serialize", "flush", "replace"])
+def test_token_report_preserves_previous_report_on_io_error(tmp_path: Path, failure: str) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    output = reports / "report.json"
+    previous = b'{"previous": true}\n'
+    output.write_bytes(previous)
+
+    target = {"serialize": "json.dump", "flush": "os.fsync", "replace": "os.replace"}[failure]
+    with patch(target, side_effect=OSError("simulated I/O failure")):
+        result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "simulated I/O failure" in result.output
+    assert output.read_bytes() == previous
+    assert list(reports.iterdir()) == [output]
+
+
+def test_token_report_replaces_existing_report(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    _write_token_store(profiles, "case", aggregate_input=100)
+    output = tmp_path / "report.json"
+    output.write_text("old report", encoding="utf-8")
+    previous_mode = output.stat().st_mode
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(output.read_text(encoding="utf-8"))["totals"]["requests"] == 2
+    assert output.stat().st_mode == previous_mode
+
+
 def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> None:
     """A schema drift must break the run instead of shipping a plausible number."""
     import json as json_mod
@@ -798,6 +996,20 @@ def test_token_report_fails_when_the_two_readings_disagree(tmp_path: Path) -> No
     assert "disagrees" in result.output
     report = json_mod.loads(report_path.read_text(encoding="utf-8"))
     assert report["totals"]["instances_with_disagreeing_aggregate"] == ["instance-a"]
+
+
+def test_token_report_preserves_previous_report_when_profiles_root_is_empty(tmp_path: Path) -> None:
+    profiles = tmp_path / "profiles"
+    profiles.mkdir()
+    output = tmp_path / "report.json"
+    previous = b'{"totals": {"instances": 1}}'
+    output.write_bytes(previous)
+
+    result = runner.invoke(app, ["token-report", "--profiles-dir", str(profiles), "--arm", "a", "-o", str(output)])
+
+    assert result.exit_code == 1
+    assert "no profiles" in result.output
+    assert output.read_bytes() == previous
 
 
 def test_token_report_fails_on_a_missing_profiles_root(tmp_path: Path) -> None:

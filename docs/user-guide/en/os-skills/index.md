@@ -91,6 +91,57 @@ Once installed, OS Skills are available to any ANOLISA-compatible Agent runtime.
 > "Show running containers and their resource usage"
 ```
 
+To locate the ANOLISA handbook after a user install, run:
+
+```bash
+python3 ~/.copilot-shell/skills/anolisa-guide/scripts/check_docs.py
+```
+
+On success, the last line is the directory to read. If a refresh fails, the
+guide looks for `reference/` in its own installation. If you set `SKILLS_DIR`,
+run the script from that collection instead.
+
+---
+
+## Reuse an existing OpenClaw installation
+
+Before configuring an existing OpenClaw installation, check its dependencies:
+
+```bash
+python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
+  --skip-install-openclaw --precheck-only
+```
+
+When installation is skipped, starting Gateway or installing the DingTalk plugin
+requires an existing OpenClaw CLI. A missing CLI stops the precheck before model
+pre-flight or configuration changes. To generate configuration only, combine
+`--skip-install-openclaw` with `--skip-gateway` and omit
+`--install-dingtalk-plugin`. Configuration-only runs and `--dry-run` previews
+remain available without the CLI.
+
+Local installers take turns reading, merging and writing the OpenClaw
+configuration. On POSIX systems, this also applies to different config files
+in the same directory. After about two seconds of contention, the waiting
+installer exits with `OpenClaw config busy` without writing the config or its
+backup. Wait for the other installer to finish, then retry the same command.
+This coordination does not cover manual edits or Gateway operations.
+
+---
+
+## Kernel development setup
+
+From a source checkout on Alinux4, run the kernel development setup script:
+
+```bash
+sudo bash src/os-skills/devops/kernel-dev/scripts/setup.sh
+```
+
+If the common dependency installation fails, setup writes an error to stderr
+and exits with status 1. It skips the kernel-package installation and does not
+report a ready development environment, even if GCC and the kernel build tree
+already exist. Resolve the package installation failure before rerunning the
+script; packages installed before the failure are not automatically rolled back.
+
 ---
 
 ## Skill Categories

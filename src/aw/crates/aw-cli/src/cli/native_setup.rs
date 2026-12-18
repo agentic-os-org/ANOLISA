@@ -1,8 +1,9 @@
 //! Explicit startup installation creates only caller-selected, privately owned assets.
 
-use super::{read_file, Arguments, Exit, Result};
+use super::{Arguments, Exit, Result};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::Write,
@@ -26,21 +27,33 @@ impl Installation {
         if !path.is_absolute() {
             return Err("startup directory must be absolute".into());
         }
-        if python {
-            let environment = path
-                .ancestors()
-                .nth(3)
-                .ok_or("missing virtual environment")?;
-            if path.file_name().and_then(|name| name.to_str()) != Some("site-packages")
-                || !environment.join("pyvenv.cfg").is_file()
-            {
+        let path = if python {
+            if path.file_name().and_then(|name| name.to_str()) != Some("site-packages") {
                 return Err(
                     "Python setup requires an explicit dedicated venv site-packages directory"
                         .into(),
                 );
             }
-        }
-        let created_directory = match DirBuilder::new().mode(0o700).create(path) {
+            let parent = path
+                .parent()
+                .ok_or("missing virtual environment")?
+                .canonicalize()?;
+            let canonical = parent.join("site-packages");
+            let environment = canonical
+                .ancestors()
+                .nth(3)
+                .ok_or("missing virtual environment")?;
+            if !environment.join("pyvenv.cfg").is_file() {
+                return Err(
+                    "Python setup requires an explicit dedicated venv site-packages directory"
+                        .into(),
+                );
+            }
+            Cow::Owned(canonical)
+        } else {
+            Cow::Borrowed(path)
+        };
+        let created_directory = match DirBuilder::new().mode(0o700).create(&*path) {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
             Err(error) => return Err(error.into()),
@@ -48,7 +61,7 @@ impl Installation {
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(path)?;
+            .open(&*path)?;
         let metadata = directory.metadata()?;
         if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
             return Err(
@@ -70,10 +83,14 @@ impl Installation {
     }
 
     fn write(&mut self, name: &'static str, bytes: &[u8]) -> Result<PathBuf> {
+        self.write_mode(name, bytes, 0o600)
+    }
+
+    fn write_mode(&mut self, name: &'static str, bytes: &[u8], mode: u32) -> Result<PathBuf> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.pinned(name))?;
         let metadata = file.metadata()?;
@@ -126,6 +143,7 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
         &[
             "--config",
             "--agent",
+            "--binding",
             "--directory",
             "--remove",
             "--native-settings",
@@ -135,9 +153,12 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
         false,
     )?;
     let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes = read_file(&configuration, aw_config::MAX_DOCUMENT_BYTES)?;
-    let config = aw_config::Validator::new()?.parse(&bytes)?;
+    let bytes =
+        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
+            .bytes;
     let target = args.required("--agent")?;
+    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
+    let config = input.configuration();
     let name = config.as_value()["spec"]["agents"][target]["adapter"]
         .as_str()
         .ok_or("configured Agent target not found")?;
@@ -146,6 +167,27 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
     }
     if args.flags.contains_key("--remove") {
         return Err("startup removal is available for Qoder only".into());
+    }
+    if !input.profiles().is_empty() {
+        args.check(&["--config", "--agent", "--binding", "--directory"], false)?;
+        let requirements = aw_config::requirements::project(input.configuration(), target)?;
+        let availability = aw_core::descriptor::availability(&requirements, true);
+        let deployment = super::profile_launch::compile(input, availability)?;
+        let mut installation = Installation::open(Path::new(args.required("--directory")?), false)?;
+        if installation.directory.metadata()?.mode() & 0o777 != 0o700 {
+            return Err("instrumentation startup directory must be private (0700)".into());
+        }
+        let (runtime, files) = deployment.files(&bytes, None, |name, bytes| {
+            installation.write_mode(name, bytes, 0o400)
+        })?;
+        let guidance = super::profile_launch::guidance(runtime, files)?;
+        installation.verify()?;
+        let mut output = std::io::stdout().lock();
+        serde_json::to_writer(&mut output, &guidance)?;
+        writeln!(output)?;
+        output.flush()?;
+        installation.retained = true;
+        return Ok(Exit::Code(0));
     }
     let asset = aw_adapter::startup::asset(name)?;
     let mut descriptor = json!({"binary":std::env::current_exe()?.canonicalize()?,
@@ -250,6 +292,11 @@ fn qoder(args: &Arguments, configuration: &Path, config: &Value, target: &str) -
         );
     }
     let settings = profile.join("settings.json");
+    let policy_binding = args
+        .flags
+        .get("--binding")
+        .map(|path| Path::new(path).canonicalize())
+        .transpose()?;
     let executable = std::env::current_exe()?.canonicalize()?;
     let groups = aw_adapter::attachment::bootstrap::groups(
         &executable,
@@ -257,7 +304,8 @@ fn qoder(args: &Arguments, configuration: &Path, config: &Value, target: &str) -
         config["spec"]["agents"][target]["qoder"]["sequential"].as_bool(),
     )?;
     installation.write("aw-native-bootstrap.json", &serde_json::to_vec(&json!({
-        "binary":executable,"config":configuration,"agent":target,"settings":settings,"groups":groups
+        "binary":executable,"config":configuration,"agent":target,"settings":settings,"groups":groups,
+        "policy_binding":policy_binding
     }))?)?;
     aw_adapter::attachment::bootstrap::install(&settings, &groups)?;
     let result = (|| -> Result<()> {
@@ -339,5 +387,39 @@ mod tests {
         installation.verify().unwrap();
         drop(installation);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn python_setup_rejects_parent_traversal_and_intermediate_symlink_escape() {
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join("venv");
+        let venv_site = venv.join("lib/python3.12/site-packages");
+        fs::create_dir_all(&venv_site).unwrap();
+        fs::set_permissions(&venv_site, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), "home = /fixture/python\n").unwrap();
+
+        let outside = root.path().join("outside");
+        let outside_site = outside.join("site-packages");
+        fs::create_dir_all(&outside_site).unwrap();
+        fs::set_permissions(&outside_site, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Parent traversal out of a valid venv into an unrelated directory.
+        let traversed = venv_site.join("../../../../outside/site-packages");
+        assert!(Installation::open(&traversed, true).is_err());
+
+        // Intermediate symlink escaping the venv before the final site-packages component.
+        let outside_python = outside.join("python3.12");
+        fs::create_dir_all(&outside_python).unwrap();
+        let symlink_lib = venv.join("symlink_lib");
+        symlink(&outside, &symlink_lib).unwrap();
+        let escaped = symlink_lib.join("python3.12/site-packages");
+        assert!(Installation::open(&escaped, true).is_err());
+        assert!(!outside_python.join("site-packages").exists());
+
+        // Internal venv symlink (e.g. lib64 -> lib) remains confined to the venv.
+        let lib64 = venv.join("lib64");
+        symlink(venv.join("lib"), &lib64).unwrap();
+        let internal = lib64.join("python3.12/site-packages");
+        assert!(Installation::open(&internal, true).is_ok());
     }
 }

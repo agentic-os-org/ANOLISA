@@ -1,7 +1,9 @@
 """Unit tests for cosh-extension/hooks/sandbox-guard.py."""
 
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -439,3 +441,91 @@ class TestMainDecision:
         assert "linux-sandbox" in sandboxed_cmd
         # 沙箱内不应包含 sudo
         assert "sudo" not in sandboxed_cmd.split("bash -c")[1]
+
+
+def _clean_hook_env(**overrides: str) -> dict[str, str]:
+    """Return a subprocess env isolated from ambient sandbox-hook toggles."""
+    env = os.environ.copy()
+    env.pop("AGENT_SEC_COSH_SANDBOX_ALL_SHELL", None)
+    env.pop("COSH_HOOK_EMPTY_OUTPUT_POLICY", None)
+    env.update(overrides)
+    return env
+
+
+class TestNonObjectPayloads:
+    """Verify malformed tool_input/command/cwd payloads in legacy vs all_shell modes."""
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"tool_name": "Bash", "tool_input": "not-a-dict"},
+            {"tool_name": "Bash", "tool_input": None},
+            {"tool_name": "Bash", "tool_input": {"command": 123}},
+            {"tool_name": "Bash", "tool_input": {"command": "   "}},
+        ],
+        ids=["str_tool_input", "null_tool_input", "int_command", "blank_command"],
+    )
+    def test_non_dict_tool_input_allows_when_legacy(self, payload: dict):
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-guard.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        assert json.loads(proc.stdout) == {"decision": "allow"}
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"tool_name": "Bash", "tool_input": "not-a-dict"},
+            {"tool_name": "Bash", "tool_input": None},
+            {"tool_name": "Bash", "tool_input": {"command": 123}},
+            {"tool_name": "Bash", "tool_input": {"command": "   "}},
+        ],
+        ids=["str_tool_input", "null_tool_input", "int_command", "blank_command"],
+    )
+    def test_non_dict_tool_input_blocks_when_all_shell(self, payload: dict):
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-guard.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(AGENT_SEC_COSH_SANDBOX_ALL_SHELL="1"),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        output = json.loads(proc.stdout)
+        assert output["decision"] == "block"
+        assert "hookSpecificOutput" not in output
+        assert "non-empty shell command" in output["systemMessage"]
+
+    @pytest.mark.parametrize(
+        "cwd_value",
+        [None, 123, ""],
+        ids=["null_cwd", "int_cwd", "empty_cwd"],
+    )
+    def test_non_string_cwd_defaults_to_tmp_in_legacy_mode(self, cwd_value: object):
+        payload = {
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": "rm -rf /tmp/build"},
+            "cwd": cwd_value,
+        }
+        proc = subprocess.run(
+            [sys.executable, str(_HOOKS_DIR / "sandbox-guard.py")],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=_clean_hook_env(),
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, f"stderr: {proc.stderr}"
+        output = json.loads(proc.stdout)
+        assert output["decision"] == "allow"
+        sandboxed_cmd = output["hookSpecificOutput"]["tool_input"]["command"]
+        assert "--sandbox-policy-cwd '/tmp'" in sandboxed_cmd

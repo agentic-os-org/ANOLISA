@@ -50,6 +50,7 @@ fn qoder_and_qwenpaw_facts_export_after_service_shutdown_without_sight() {
                     Operation::Bind {
                         target: "qoder".into(),
                         capabilities: Capabilities {
+                            post_permission: false,
                             adapter: adapter.into(),
                             version: "fixture".into(),
                             entrypoint: "fixture".into(),
@@ -193,7 +194,7 @@ fn qoder_claude_and_openclaw_after_results_export_and_replay() {
             .unwrap()
             .canonicalize()
             .unwrap();
-        config["spec"]["providers"]["policy"] = json!({"protocol":"aw-provider/v1alpha1",
+        config["spec"]["providers"]["policy"] = json!({"protocol":"aw-provider/v1alpha2",
             "transport":{"type":"stdio","location":"agent","argv":[python,
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/policy.py"), directory.path()]},
             "timeout_ms":1000,"max_output_bytes":4096,"config":{}});
@@ -214,6 +215,7 @@ fn qoder_claude_and_openclaw_after_results_export_and_replay() {
                     Operation::Bind {
                         target: "qoder".into(),
                         capabilities: Capabilities {
+                            post_permission: false,
                             adapter: adapter.into(),
                             version: "fixture".into(),
                             entrypoint: "fixture".into(),

@@ -51,6 +51,7 @@
       "get_terminal_output",
       "execute_command",
       "process",
+      "run_command",
       "shell_command"
     ],
     "thresholds": {

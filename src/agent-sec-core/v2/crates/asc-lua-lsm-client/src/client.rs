@@ -26,8 +26,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{NativeSecurityFs, SecurityFs};
 use asc_lua_lsm_protocol::{
-    DEFAULT_STATE_DIRECTORY, LUA_LSM_PLAN_FORMAT, LUA_LSM_ROUTE, LuaLsmPlan, is_supported_path,
-    is_supported_pattern, module_name, render_module, render_module_with_views,
+    DEFAULT_STATE_DIRECTORY, LUA_LSM_DRAIN_TEMPLATE_REVISION, LUA_LSM_PLAN_FORMAT, LUA_LSM_ROUTE,
+    LUA_LSM_TEMPLATE_REVISION, LuaLsmPlan, is_supported_path, is_supported_pattern, module_name,
+    render_module, render_module_with_views,
 };
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -38,6 +39,17 @@ const BASE_HOOKS: u64 = 15;
 const PREVIOUS_WRITE_HOOKS: u64 = 17;
 const PREVIOUS_FULL_HOOKS: u64 = 19;
 const HOOKS_WITH_CREATION: u64 = BASE_HOOKS + 3;
+
+/// Saved-evidence capability for the bounded `drain` control command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainCapability {
+    /// The receipt records a template revision that implements `drain`.
+    Supported,
+    /// The receipt records an older template revision.
+    Unsupported,
+    /// No usable same-boot receipt exists, so the revision is unidentified.
+    Unavailable,
+}
 
 /// Synchronous Client; dropping it never unregisters kernel modules.
 pub struct LuaLsmClient {
@@ -214,6 +226,7 @@ impl LuaLsmClient {
                 digest,
                 initialized: false,
                 instance: uuid::Uuid::new_v4().simple().to_string(),
+                template: Some(LUA_LSM_TEMPLATE_REVISION),
             };
             let source = render_module_with_views(&plan, &self.directory, &views);
             if source.len() > MAX_BYTES {
@@ -418,6 +431,36 @@ impl LuaLsmClient {
                 .read("modules")
                 .map_err(|error| kernel_error(&error, "QUERY"))?,
         )
+    }
+
+    /// Identifies the deployed template revision from saved evidence without
+    /// issuing a kernel request. A stale or partial receipt is not a verdict,
+    /// and an unknown control-command error never proves unsupported.
+    pub fn drain_capability(&self, target: &TargetRef) -> DrainCapability {
+        let Some(record) = self.read_confirmation(target) else {
+            return DrainCapability::Unavailable;
+        };
+        if !boot_id().is_ok_and(|boot| record.boot == boot)
+            || !record.initialized
+            || !valid_instance(&record.instance)
+        {
+            return DrainCapability::Unavailable;
+        }
+        match record.template {
+            Some(revision)
+                if (LUA_LSM_DRAIN_TEMPLATE_REVISION..=LUA_LSM_TEMPLATE_REVISION)
+                    .contains(&revision) =>
+            {
+                DrainCapability::Supported
+            }
+            Some(revision) if revision < LUA_LSM_DRAIN_TEMPLATE_REVISION => {
+                DrainCapability::Unsupported
+            }
+            // A newer template than this Client understands.
+            Some(_) => DrainCapability::Unavailable,
+            // Written before template revisions were recorded.
+            None => DrainCapability::Unsupported,
+        }
     }
 
     fn command(&self, controls: &Path, command: &str) -> Result<(), Failure> {

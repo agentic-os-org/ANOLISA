@@ -361,6 +361,7 @@ fn apply_heuristic_normalization(content: &str, env: &EnvironmentProfile) -> Str
                 has_uv,
                 &node_pm,
                 env.has_env("PIP_USER"),
+                &shell,
             ));
         } else {
             output.push_str(body);
@@ -705,11 +706,7 @@ fn rewrite_after_doc_label(line: &str, rewrite: impl Fn(&str) -> String) -> Stri
 /// is never partially rewritten. Position checks always run against the full
 /// (pre-substitution) line with absolute offsets, so a later match on the same
 /// line — an argument of an earlier rewritten command — keeps its original
-/// context.
-fn rewrite_invocation_tokens(line: &str, needle: &str, candidates: &[(&str, &str)]) -> String {
-    rewrite_invocation_tokens_if(line, needle, candidates, |_, _, _| true)
-}
-
+/// context. The predicate checks the prefix and arguments of each match.
 fn rewrite_invocation_tokens_if(
     line: &str,
     needle: &str,
@@ -747,7 +744,7 @@ fn rewrite_invocation_tokens_if(
 /// Normalize bare pip invocations without changing interpreter module calls.
 /// The historical `Run: ` documentation label is transparent only at the
 /// beginning of a line; other prose and shell arguments stay untouched.
-fn rewrite_pip_install_invocations(line: &str) -> String {
+fn rewrite_pip_install_invocations(line: &str, shell: &shell::MultilineGuard) -> String {
     rewrite_after_doc_label(line, |commands| {
         rewrite_invocation_tokens_if(
             commands,
@@ -756,33 +753,55 @@ fn rewrite_pip_install_invocations(line: &str) -> String {
                 ("pip3 install", "uv pip install"),
                 ("pip install", "uv pip install"),
             ],
-            |prefix, _, tail| pip_install_can_use_uv(prefix, tail),
+            |prefix, _, tail| {
+                !shell.in_command_substitution(prefix) && pip_install_can_use_uv(prefix, tail)
+            },
         )
     })
 }
 
 // Track backtick runs rather than line position: lists and prose can contain
 // several independent inline spans, including spans delimited by double ticks.
-fn inline_code_delimiter(prefix: &str) -> Option<usize> {
-    let mut delimiter = None;
-    let mut chars = prefix.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && delimiter.is_none() {
-            chars.next();
-        } else if ch == '`' {
-            let mut length = 1;
-            while chars.peek() == Some(&'`') {
+//
+// Backticks inside shell quotes cannot start or end the surrounding span.
+fn inline_code_span(prefix: &str) -> Option<(usize, &str)> {
+    let mut span = None;
+    let mut quote: Option<char> = None;
+    let mut chars = prefix.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
                 chars.next();
-                length += 1;
+            } else if ch == q {
+                quote = None;
             }
-            if delimiter == Some(length) {
-                delimiter = None;
-            } else if delimiter.is_none() {
-                delimiter = Some(length);
+            continue;
+        }
+        match ch {
+            '\\' if span.is_none() => {
+                chars.next();
             }
+            '\'' | '"' => quote = Some(ch),
+            '`' => {
+                let mut length = 1;
+                while matches!(chars.peek(), Some((_, '`'))) {
+                    chars.next();
+                    length += 1;
+                }
+                match span {
+                    None => span = Some((length, &prefix[start + length..])),
+                    Some((open, _)) if open == length => span = None,
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
-    delimiter
+    span
+}
+
+fn inline_code_delimiter(prefix: &str) -> Option<usize> {
+    inline_code_span(prefix).map(|(length, _)| length)
 }
 
 // These pip options either fail in uv or request behavior uv cannot preserve.
@@ -801,9 +820,6 @@ fn pip_option_requires_pip(word: &str) -> bool {
     )
 }
 
-// Inspect only this invocation's arguments, preserving quoting and command
-// boundaries in the output. An unfinished token can continue on the next line,
-// so leave it to pip as well.
 fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
     // uv ignores PIP_USER. Keep pip whenever the preceding shell text mentions
     // it, including assignments, exports and wrapper arguments. Evaluating
@@ -814,9 +830,21 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
     {
         return false;
     }
+    invocation_can_use_uv(prefix, tail, |word, _| pip_option_requires_pip(word))
+}
+
+// Inspect only this invocation's arguments. An unfinished token can continue
+// on the next line, so preserve the original command in that case too.
+fn invocation_can_use_uv(
+    prefix: &str,
+    tail: &str,
+    mut requires_original: impl FnMut(&str, bool) -> bool,
+) -> bool {
     let mut word = String::new();
     let mut quote = None;
     let mut escaped = false;
+    let mut quoted = false;
+    let mut redirect_target = false;
     let mut chars = tail.chars().peekable();
     let inline_delimiter = inline_code_delimiter(prefix);
     while let Some(ch) = chars.next() {
@@ -825,6 +853,7 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
             escaped = false;
         } else if ch == '\\' && quote != Some('\'') {
             escaped = true;
+            quoted = true;
         } else if let Some(delimiter) = quote {
             if ch == delimiter {
                 quote = None;
@@ -835,10 +864,13 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
             }
         } else {
             match ch {
-                '\'' | '"' => quote = Some(ch),
-                ';' | '|' | ')' => return !pip_option_requires_pip(&word),
-                '&' if chars.peek() != Some(&'>') => return !pip_option_requires_pip(&word),
-                '#' if word.is_empty() => return true,
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    quoted = true;
+                }
+                ';' | '|' | ')' => break,
+                '&' if chars.peek() != Some(&'>') => break,
+                '#' if word.is_empty() && !quoted => break,
                 '`' => {
                     let mut length = 1;
                     while chars.peek() == Some(&'`') {
@@ -846,64 +878,120 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
                         length += 1;
                     }
                     // Stop at this span, not at a later span or trailing prose.
-                    return !pip_option_requires_pip(&word) && inline_delimiter == Some(length);
+                    if inline_delimiter != Some(length) {
+                        return false;
+                    }
+                    break;
                 }
                 // Bare parentheses delimit prose; substitutions can supply
-                // unknown arguments and must retain the original installer.
+                // unknown arguments and must retain the original command.
                 '$' if chars.peek() == Some(&'(') => return false,
-                '(' => return !pip_option_requires_pip(&word),
+                '(' => break,
                 '<' | '>' => {
-                    if pip_option_requires_pip(&word) || chars.peek() == Some(&'(') {
+                    // In `2>log`, neither the descriptor nor the target is a
+                    // positional argument. A quoted digit is a real argument.
+                    let descriptor = !quoted && word.bytes().all(|b| b.is_ascii_digit());
+                    if chars.peek() == Some(&'(')
+                        || (!descriptor && requires_original(&word, redirect_target))
+                    {
                         return false;
                     }
                     word.clear();
-                    // The ampersand in >& / <& duplicates a descriptor; it
-                    // does not end this invocation like a background operator.
-                    if chars.peek() == Some(&'&') {
+                    quoted = false;
+                    redirect_target = true;
+                    // In >&, <& and >| the second character belongs to the
+                    // redirection. Arguments can still follow its target.
+                    if chars.peek() == Some(&'&') || (ch == '>' && chars.peek() == Some(&'|')) {
                         chars.next();
                     }
                 }
                 ch if ch.is_whitespace() || ch == '&' => {
-                    if pip_option_requires_pip(&word) {
-                        return false;
+                    // An empty quoted word can still supply a --prompt value.
+                    if quoted || !word.is_empty() {
+                        if requires_original(&word, redirect_target) {
+                            return false;
+                        }
+                        word.clear();
+                        quoted = false;
+                        redirect_target = false;
                     }
-                    word.clear();
                 }
                 _ => word.push(ch),
             }
         }
     }
-    !escaped && quote.is_none() && !pip_option_requires_pip(&word)
+    !escaped
+        && quote.is_none()
+        && ((!quoted && word.is_empty()) || !requires_original(&word, redirect_target))
+}
+
+// Python accepts ENV_DIR [ENV_DIR ...], whereas uv accepts just one path.
+// Count operands per invocation, excluding the value consumed by --prompt.
+fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
+    let mut prompt_value = false;
+    let mut options = true;
+    let mut directories = 0;
+    invocation_can_use_uv(prefix, tail, |word, redirect_target| {
+        if prompt_value && !redirect_target {
+            prompt_value = false;
+            return false;
+        }
+        if options && word.starts_with("--") {
+            match word {
+                "--" if !redirect_target => options = false,
+                "--prompt" if !redirect_target => prompt_value = true,
+                "--clear" | "--system-site-packages" => {}
+                _ if word.starts_with("--prompt=") => {}
+                // Keep Python-only options such as --copies and --upgrade.
+                _ => return true,
+            }
+            return false;
+        }
+        // A placeholder like <env-dir> can make the next option look like a
+        // redirect target. Check options above, but never count a target.
+        if redirect_target {
+            return false;
+        }
+        directories += 1;
+        directories > 1
+    })
 }
 
 /// Normalize `python -m venv` / `python3 -m venv` without changing prose or
 /// argument positions: `echo python -m venv`, a prose mention, and the module
 /// name inside another command's arguments are not invocations. `venv` must be
 /// the whole module name, so `python -m venvwrapper` keeps its text. Both
-/// spellings are rewritten wherever they are invoked, and the `Run: `
+/// spellings keep Python for multiple directories or Python-only options. The `Run: `
 /// documentation label is transparent, as for the pip form.
 fn rewrite_python_venv_invocations(line: &str) -> String {
     rewrite_after_doc_label(line, |commands| {
-        rewrite_invocation_tokens(
+        rewrite_invocation_tokens_if(
             commands,
             "python",
             &[
                 ("python3 -m venv", "uv venv"),
                 ("python -m venv", "uv venv"),
             ],
+            |prefix, _, tail| venv_can_use_uv(prefix, tail),
         )
     })
 }
 
 /// Apply heuristic substitutions to a single line.
-fn normalize_line(line: &str, has_uv: bool, node_pm: &str, has_pip_user: bool) -> String {
+fn normalize_line(
+    line: &str,
+    has_uv: bool,
+    node_pm: &str,
+    has_pip_user: bool,
+    shell: &shell::MultilineGuard,
+) -> String {
     let mut result = line.to_string();
 
     if has_uv {
         // Preserve `python -m pip`: uv availability does not imply that
         // the selected interpreter can import the uv Python module.
         if !has_pip_user {
-            result = rewrite_pip_install_invocations(&result);
+            result = rewrite_pip_install_invocations(&result, shell);
         }
 
         // python -m venv / python3 -m venv → uv venv — only when it is the
@@ -969,9 +1057,13 @@ fn bare_install_ends_here(prefix: &str, tail: &str) -> bool {
         None | Some(';' | '|' | ')' | '#') => true,
         // Bash's &> and &>> redirect output without ending the command.
         Some('&') => !tail.starts_with("&>"),
-        // Only recognize a standalone inline span. A backtick elsewhere
-        // can start a command substitution that supplies package arguments.
-        Some('`') => prefix.trim() == "`" && tail.trim_end() == "`",
+        // Only recognize a closing Markdown inline code delimiter matching the
+        // currently open backtick run; an unmatched backtick can start a
+        // command substitution that supplies package arguments.
+        Some('`') => {
+            let closing_len = tail.chars().take_while(|&ch| ch == '`').count();
+            inline_code_delimiter(prefix) == Some(closing_len)
+        }
         _ => false,
     }
 }
@@ -1441,7 +1533,81 @@ Run: pip install requests
             let input = format!("{fence}sh\necho \"\n{fence}\npip install control\n");
             let expected = input.replace("pip install control", "uv pip install control");
             assert_eq!(compile(&input, &env_uv_pnpm()), expected);
+
+            let unterminated_heredoc =
+                format!("{fence}sh\ncat <<EOF\npip install inside\n{fence}\npip install control\n");
+            let expected_heredoc =
+                unterminated_heredoc.replace("pip install control", "uv pip install control");
+            assert_eq!(
+                compile(&unterminated_heredoc, &env_uv_pnpm()),
+                expected_heredoc
+            );
         }
+        let indented_fence_in_heredoc = concat!(
+            "```sh\n",
+            "cat <<-EOF\n",
+            "\t```\n",
+            "\tpip install inside\n",
+            "    ```\n",
+            "    pip install inside2\n",
+            "\tEOF\n",
+            "```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            compile(indented_fence_in_heredoc, &env_uv_pnpm()),
+            indented_fence_in_heredoc.replace("pip install control", "uv pip install control")
+        );
+        let pipeline = crate::transform::TransformPipeline::directive_only(env_uv_pnpm());
+        for open_indent in [" ", "  ", "   "] {
+            for body_indent in ["    ", "\t"] {
+                let with_eof = format!(
+                    "{open_indent}```sh\ncat <<'EOF'\n{body_indent}```\npip install literal\nEOF\n{open_indent}```\npip install control\n"
+                );
+                assert_eq!(
+                    pipeline.run(&with_eof),
+                    with_eof.replace("pip install control", "uv pip install control"),
+                    "{open_indent:?} / {body_indent:?}"
+                );
+                let unterminated = format!(
+                    "{open_indent}```sh\ncat <<'EOF'\n{body_indent}```\npip install literal\n{open_indent}```\npip install control\n"
+                );
+                assert_eq!(
+                    pipeline.run(&unterminated),
+                    unterminated.replace("pip install control", "uv pip install control"),
+                    "unterminated {open_indent:?} / {body_indent:?}"
+                );
+            }
+        }
+        let list_container = concat!(
+            "10. Step\n",
+            "     ```sh\n",
+            "    cat <<'EOF'\n",
+            "        ```\n",
+            "    pip install literal\n",
+            "    EOF\n",
+            "    ```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(list_container),
+            list_container.replace("pip install control", "uv pip install control")
+        );
+        let paragraph_continuation = concat!(
+            "Ordinary paragraph\n",
+            "2. Still the same paragraph\n",
+            "   ```sh\n",
+            "cat <<'EOF'\n",
+            "    ```\n",
+            "pip install literal\n",
+            "EOF\n",
+            "   ```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(paragraph_continuation),
+            paragraph_continuation.replace("pip install control", "uv pip install control")
+        );
         assert_eq!(
             compile(
                 "Use `echo \"` as an example.\npip install a\n",
@@ -1458,6 +1624,210 @@ Run: pip install requests
         );
         // Quotes can begin in the middle of a shell word as well.
         assert_multiline_preserved("echo a'b\npip install requests\n'\n");
+    }
+
+    #[test]
+    fn test_heuristic_consecutive_sibling_list_items_and_delimiters() {
+        let pipeline = crate::transform::TransformPipeline::directive_only(env_uv_pnpm());
+
+        let consecutive_siblings = concat!(
+            "1. First step\n",
+            "2. Second step\n",
+            "    ```sh\n",
+            "    echo \"\n",
+            "    ```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(consecutive_siblings),
+            consecutive_siblings.replace("pip install control", "uv pip install control")
+        );
+
+        let nested_then_outer_sibling = concat!(
+            "1. Outer\n",
+            "   - Inner\n",
+            "2. Outer 2\n",
+            "    ```sh\n",
+            "    echo \"\n",
+            "    ```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(nested_then_outer_sibling),
+            nested_then_outer_sibling.replace("pip install control", "uv pip install control")
+        );
+
+        let changed_delimiter = concat!(
+            "1. First step\n",
+            "2) Second step\n",
+            "    ```sh\n",
+            "    echo \"\n",
+            "    ```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(changed_delimiter),
+            changed_delimiter.replace("pip install control", "uv pip install control")
+        );
+
+        for switched in [
+            concat!(
+                "- Bullet\n",
+                "2. Ordered\n",
+                "    ```sh\n",
+                "    echo \"\n",
+                "    ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "1. Outer\n",
+                "   - Inner\n",
+                "   2) Nested sibling\n",
+                "       ```sh\n",
+                "       echo \"\n",
+                "       ```\n",
+                "pip install control\n",
+            ),
+        ] {
+            assert_eq!(
+                pipeline.run(switched),
+                switched.replace("pip install control", "uv pip install control"),
+                "{switched:?}"
+            );
+        }
+
+        for continuation in [
+            concat!(
+                "Ordinary paragraph\n",
+                "2) Still the same paragraph\n",
+                "   ```sh\n",
+                "cat <<'EOF'\n",
+                "    ```\n",
+                "pip install literal\n",
+                "EOF\n",
+                "   ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "1. Outer\n",
+                "   2) Continuation of item 1 paragraph\n",
+                "      ```sh\n",
+                "   cat <<'EOF'\n",
+                "       ```\n",
+                "   pip install literal\n",
+                "   EOF\n",
+                "      ```\n",
+                "pip install control\n",
+            ),
+        ] {
+            assert_eq!(
+                pipeline.run(continuation),
+                continuation.replace("pip install control", "uv pip install control"),
+                "{continuation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_heuristic_closing_fence_rejects_non_ascii_whitespace() {
+        let pipeline = crate::transform::TransformPipeline::directive_only(env_uv_pnpm());
+        let nbsp_fence = concat!(
+            "```sh\n",
+            "cat <<'EOF'\n",
+            "```\u{00a0}\n",
+            "pip install literal\n",
+            "EOF\n",
+            "```\n",
+            "pip install control\n",
+        );
+        assert_eq!(
+            pipeline.run(nbsp_fence),
+            nbsp_fence.replace("pip install control", "uv pip install control")
+        );
+    }
+
+    #[test]
+    fn test_heuristic_list_boundary_fences_and_block_transitions() {
+        let pipeline = crate::transform::TransformPipeline::directive_only(env_uv_pnpm());
+
+        for case in [
+            concat!(
+                "-\n",
+                "\n",
+                "  ```sh\n",
+                "  cat <<'EOF'\n",
+                "    ```\n",
+                "  pip install literal\n",
+                "  EOF\n",
+                "  ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "    echo code\n",
+                "2. Ordered item\n",
+                "    ```sh\n",
+                "    echo \"\n",
+                "    ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "Heading\n",
+                "===\n",
+                "2. Ordered item\n",
+                "    ```sh\n",
+                "    echo \"\n",
+                "    ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "-     code\n",
+                "  2. Ordered item\n",
+                "      ```sh\n",
+                "      echo \"\n",
+                "      ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "1. First item\n",
+                "Lazy continuation\n",
+                "2) Second item\n",
+                "    ```sh\n",
+                "    echo \"\n",
+                "    ```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "10. Step\n",
+                "    ```sh\n",
+                "    cat <<EOF\n",
+                "    pip install inside\n",
+                "\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "10. A list example\n",
+                "    ```sh\n",
+                "    echo hello\n",
+                "```\n",
+                "cat <<EOF\n",
+                "pip install inside_top_level\n",
+                "```\n",
+                "pip install control\n",
+            ),
+            concat!(
+                "- ```sh\n",
+                "  cat <<EOF\n",
+                "  pip install inside\n",
+                "  ```\n",
+                "pip install control\n",
+            ),
+        ] {
+            assert_eq!(
+                pipeline.run(case),
+                case.replace("pip install control", "uv pip install control"),
+                "{case:?}"
+            );
+        }
     }
 
     #[test]
@@ -1522,6 +1892,22 @@ Run: pip install requests
             "echo Run: pip install requests\n",
         );
         assert_eq!(compile(unchanged, &env), unchanged);
+    }
+
+    #[test]
+    fn pip_substitutions_preserve_only_the_nested_installs() {
+        let input = concat!(
+            "See #42 for `echo $(pip install requests)` and `pip install y`.\n",
+            "## Example ``echo $(pip install requests)``\n",
+            "PIP_USER=1 before `pip install requests`\n",
+            "```sh\n",
+            "echo $(case \"$v\" in x) true && pip install requests ;; esac); pip install y\n",
+            "echo $(case $v in a) : ;; esac-test) true && pip install b ;; esac)\n",
+            "echo $((pip install requests); echo done); pip install y\n",
+            "```\n",
+        );
+        let expected = input.replace("pip install y", "uv pip install y");
+        assert_eq!(compile(input, &env_darwin_uv()), expected);
     }
 
     #[test]
@@ -1598,6 +1984,19 @@ Run: pip install requests
             (
                 "pip install requests --user (optional)",
                 "pip install requests --user (optional)",
+            ),
+            (
+                "echo $(pip install requests)",
+                "echo $(pip install requests)",
+            ),
+            (
+                "```sh\nX=`pip install a`; pip install b\n```",
+                "```sh\nX=`pip install a`; uv pip install b\n```",
+            ),
+            ("X=$(pip install requests)", "X=$(pip install requests)"),
+            (
+                "pip install a; echo $(echo $(date) ')'; pip3 install b); (pip install c)",
+                "uv pip install a; echo $(echo $(date) ')'; pip3 install b); (uv pip install c)",
             ),
             (
                 "pip install $(printf -- --user) requests",
@@ -1721,6 +2120,16 @@ Run: pip install requests
     fn test_heuristic_pip_preserves_pip_only_options() {
         let env = env_darwin_uv();
         let pipeline = crate::transform::TransformPipeline::directive_only(env.clone());
+        for input in [
+            "pip install <package> --user",
+            "pip3 install <package> --root /tmp/rootz",
+            "pip install <package>==<version> --user",
+            "pip install <package> --root=/tmp/rootz",
+            "pip install requests > --user",
+        ] {
+            assert_eq!(compile(input, &env), input, "{input}");
+            assert_eq!(pipeline.run(input), input, "read-time pipeline: {input}");
+        }
         for option in [
             "--root",
             "--report",
@@ -2356,6 +2765,95 @@ Run: pip install requests
         assert_eq!(result, expected);
         assert_eq!(compile(&result, &env), result);
         assert_eq!(compile(input, &env_linux_no_uv()), input);
+    }
+
+    #[test]
+    fn test_heuristic_venv_preserves_python_options() {
+        let env = env_darwin_uv();
+        for input in [
+            "python -m venv <env-dir> --copies",
+            "python -m venv <env-dir> --upgrade-deps",
+            "python3 -m venv --copies .venv",
+            "python -m venv .venv --copies",
+            "python3 -m venv '.venv;a' '--copies'\r\n",
+            "python -m venv .venv \\\n  --copies\n",
+            "python -m venv --symlinks .venv",
+            "python -m venv --upgrade .venv",
+            "python -m venv --upgrade-deps .venv",
+            "python -m venv --without-pip .venv",
+            "python -m venv --without-scm-ignore-files .venv",
+        ] {
+            assert_eq!(compile(input, &env), input, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_scopes_options_to_invocation() {
+        let env = env_darwin_uv();
+        for interpreter in ["python3", "python"] {
+            for tail in [
+                ".venv",
+                ".venv && tool --copies",
+                ".venv | tool --copies",
+                ".venv; python -m venv --copies other",
+                "--prompt='env --copies' .venv",
+                "./--copies-backup",
+            ] {
+                let input = format!("{interpreter} -m venv {tail}");
+                assert_eq!(compile(&input, &env), format!("uv venv {tail}"), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_keeps_multiple_directories() {
+        let env = env_darwin_uv();
+        for line in [
+            "python3 -m venv build test",
+            "python -m venv 'red team' blue",
+            "python -m venv --prompt 'CI env' build qa",
+            "python3 -m venv --prompt='' build qa",
+            "python3 -m venv --prompt \"\" build qa",
+            "python -m venv --system-site-packages docs\\ env test",
+            "python3 -m venv -- -build -test",
+            "python3 -m venv first >out second",
+            "python3 -m venv > --prompt first second",
+            "python3 -m venv first >|log second",
+            "python -m venv 2>| log first second",
+            "python -m venv '2'>out second",
+            "python3 -m venv first 2>&1 second",
+            "Run: python -m venv 'one;two' three # both",
+            "Use `python3 -m venv first second` for two environments.",
+        ] {
+            assert_eq!(compile(line, &env), line, "{line}");
+        }
+    }
+
+    #[test]
+    fn test_heuristic_venv_scopes_directories_to_invocation() {
+        let env = env_darwin_uv();
+        for tail in [
+            "'red team'",
+            "docs\\ env",
+            "--prompt 'CI env' .venv",
+            "--prompt=\"CI env\" .venv",
+            "--system-site-packages --clear .venv",
+            "-- -name",
+            ".venv 2>&1",
+            ".venv >build.log",
+            ".venv >| build.log",
+            ".venv | cat > log",
+            "> 'build log' .venv",
+            "--prompt 'CI' .venv 2>>log",
+            "--prompt >log CI .venv",
+            ".venv # extra words",
+        ] {
+            let input = format!("python -m venv build test && python3 -m venv {tail}");
+            let expected = format!("python -m venv build test && uv venv {tail}");
+            assert_eq!(compile(&input, &env), expected, "{input}");
+            assert_eq!(compile(&expected, &env), expected);
+            assert_eq!(compile(&input, &env_linux_no_uv()), input);
+        }
     }
 
     #[test]

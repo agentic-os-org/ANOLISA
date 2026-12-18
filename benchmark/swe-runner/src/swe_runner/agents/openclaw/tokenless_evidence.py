@@ -29,10 +29,10 @@ from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
 from swe_runner.agents.openclaw.evidence_probes import (
     dir_probe,
     file_probe,
-    iter_json_line_objects,
     plugin_config_probe,
     plugin_trajectory_probe,
     read_json_file,
+    read_json_lines,
     safe_int,
     string_bool,
 )
@@ -61,10 +61,17 @@ _RESPONSE_COMPRESSION_MARKERS = (
 )
 
 
-def _summarize_session_jsonl(path: Path) -> dict[str, object]:
+def _summarize_session_jsonl(path: Path | None) -> dict[str, object]:
+    jsonl_result = read_json_lines(path)
+    observation_status = (
+        "observed"
+        if jsonl_result.status == "clean"
+        else ("partial" if jsonl_result.status == "partial" else "unobservable")
+    )
     summary: dict[str, object] = {
-        "path": str(path),
-        "exists": path.is_file(),
+        "path": str(path) if path is not None else None,
+        "exists": jsonl_result.exists,
+        "observation_status": observation_status,
         "line_count": 0,
         "tool_call_count": 0,
         "exec_tool_call_count": 0,
@@ -74,7 +81,7 @@ def _summarize_session_jsonl(path: Path) -> dict[str, object]:
     }
     sample_exec_commands: list[str] = []
 
-    for item in iter_json_line_objects(path):
+    for item in jsonl_result.items:
         summary["line_count"] = safe_int(summary["line_count"]) + 1
         message = item.get("message")
         if not isinstance(message, dict):
@@ -137,20 +144,18 @@ def write_tokenless_evidence(
     """Write tokenless activation evidence and return OpenClaw metadata updates."""
     run_artifacts = RunArtifacts.from_metadata(metadata)
     openclaw_artifacts = OpenClawArtifacts.from_metadata(metadata)
-    profile_dir = Path(openclaw_artifacts.openclaw_profile_dir or "")
-    config_path = Path(openclaw_artifacts.openclaw_config_path or "")
-    workspace_root = Path(openclaw_artifacts.openclaw_workspace_root or "")
-    agent_id = run_artifacts.agent_id or ""
-    session_id = run_artifacts.session_id or ""
-    session_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.jsonl"
-    trajectory_file = profile_dir / "agents" / agent_id / "sessions" / f"{session_id}.trajectory.jsonl"
-    plugin_extension_dir = profile_dir / "extensions" / _TOKENLESS_PLUGIN_ID
-    injection_manifest = workspace_root / ".runner" / "tokenless" / "injection.json"
-    tokenless_bin_dir = workspace_root / ".runner" / "tokenless" / "bin"
+    config_path = openclaw_artifacts.config_file_path
+    agent_id = run_artifacts.agent_id
+    session_id = run_artifacts.session_id
+    session_file = openclaw_artifacts.session_file(agent_id, session_id)
+    trajectory_file = openclaw_artifacts.trajectory_file(agent_id, session_id)
+    plugin_extension_dir = openclaw_artifacts.plugin_extension_dir(_TOKENLESS_PLUGIN_ID)
+    injection_manifest = openclaw_artifacts.workspace_path(".runner", "tokenless", "injection.json")
+    tokenless_binary = openclaw_artifacts.workspace_path(".runner", "tokenless", "bin", "tokenless")
 
     config = plugin_config_probe(config_path, _TOKENLESS_PLUGIN_ID)
     plugin_extension = dir_probe(plugin_extension_dir)
-    injected = {"tokenless": file_probe(tokenless_bin_dir / "tokenless")}
+    injected = {"tokenless": file_probe(tokenless_binary)}
     raw = _raw_output_tokenless_summary(raw_output)
     session = _summarize_session_jsonl(session_file)
     trajectory = plugin_trajectory_probe(trajectory_file, _TOKENLESS_PLUGIN_ID)
@@ -163,7 +168,9 @@ def write_tokenless_evidence(
     plugin_loaded = bool(
         raw["plugin_registered"] or trajectory.get("status") == "loaded" or trajectory.get("imported") is True
     )
-    hook_seen = bool(raw["rtk_rewrite"] or raw["response_compression"] or session.get("rtk_command_count", 0))
+    hook_seen = bool(
+        raw["rtk_rewrite"] or raw["response_compression"] or safe_int(session.get("rtk_command_count"))
+    )
     exec_tool_calls = safe_int(session.get("exec_tool_call_count"))
     strong = bool(
         config_enabled and sandbox_binaries_present and profile_extension_present and plugin_loaded and hook_seen

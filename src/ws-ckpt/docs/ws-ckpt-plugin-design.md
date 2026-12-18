@@ -88,7 +88,7 @@ Plugin 只管建快照，不主动删——清理交给 daemon auto-cleanup（`C
 
 | 阶段         | Hermes hook                        | OpenClaw hook        | 行为                                                                                    |
 | ------------ | ---------------------------------- | -------------------- | --------------------------------------------------------------------------------------- |
-| 会话起始     | `on_session_start`               | `session_start`    | 校验环境 →`ws-ckpt init`(idempotent) → 创建 `event=session_start` 的基线快照      |
+| 会话起始     | `on_session_start`               | `session_start`    | 校验环境。OpenClaw 对未绑定的目标先查 `status`，需要时再按路径执行 `init`。目标就绪后创建基线快照。 |
 | 用户消息到达 | `pre_llm_call(user_message=...)` | `message_received` | 截取 user message 前 80 字符,存到 in-memory tracker,下次 checkpoint 当作 commit message |
 | 回合结束     | `on_session_end`                 | `agent_end`        | `++turn_count` → 用 tracker 缓存的 message 创建 `event=turn_end` 快照              |
 
@@ -148,7 +148,7 @@ OpenClaw 的列表接口不在此变更范围。
 
 ### ws-ckpt-rollback 的 DAG 祖先回退
 
-`target` 和 `num_ancestors`（hermes snake_case）/ `numAncestors`（openclaw camelCase）互斥，至少提供一个。CLI 的 `-n 1` 表示 head 本身；plugin 在每轮结束后已经为当前状态创建 head，因此面向用户的“回退 N 轮”会映射到 CLI `ws-ckpt rollback -w <ws> -n <N+1>`。两个 plugin 各自校验 `>= 1`，与 `ancestor()` 入口校验形成四层防御。
+`target` 和 `num_ancestors`（hermes snake_case）/ `numAncestors`（openclaw camelCase）互斥，至少提供一个。CLI 的 `-n 1` 表示 head 本身；plugin 把 `num_ancestors`/`numAncestors` 原样传给 CLI `ws-ckpt rollback -w <ws> -n <N>`，不做 +1 偏移；`-n` 沿父链逐个计数所有 checkpoint（手动创建的也算），不区分 turn；只有在 autoCheckpoint 每轮结束恰好成功创建一个 checkpoint、且两轮之间没有其他 checkpoint 时，撤销最近 N 轮才对应传 N+1，否则应改用 `target` 指定核实过的目标。两个 plugin 各自校验 `>= 1`，与 `ancestor()` 入口校验形成四层防御。
 
 两个 plugin 均暴露可选布尔参数 `preview`。为 `true` 时透传 CLI `--preview`，返回完整文件变更摘要，不刷新 snapshot cache，也不把成功结果描述为已经完成回滚。
 
@@ -231,7 +231,9 @@ plugins:
 ## 实现细节
 
 - **Reload 安全**：`register()` 可重入，`pluginState` 模块级单例 + 原地更新引用，老 hook closure 不会引用陈旧对象
-- **OpenClaw tool allowlist 兜底**：OpenClaw 最低支持版本为 2026.2.13；这是 config 写入路径首次避免固化 runtime defaults，并在写盘前恢复未修改 `${VAR}` 引用的版本。`config set` 从 `$include` 和环境变量解析后的 `snapshot.resolved` 构造变更。`install-openclaw.sh` 在 `plugins install` 之前经 `openclaw config set`（官方 config mutation 通道）合并写入；已有非空 `tools.allow` 时沿用该字段，否则使用 `tools.alsoAllow`。OpenClaw ≥ 2026.9.1 必须使用条件写；2026.2.13 ≤ version < 2026.9.1 仅在根配置不含 `$include` 时使用 JSON 模式。版本或写入能力不可验证、legacy 配置含 `$include`、条件写失败时，安装会 fail closed；卸载则告警并继续清理本地文件。`register()` 只做缺失检测并告警，绝不直写 `openclaw.json`（OpenClaw ≥ 2026.9.2 的 config 快照哈希守卫会把外部直写判为 "config changed since last load"）。Hermes 不需要（toolset 直接注册）
+- **OpenClaw tool allowlist 兜底**：插件安装下限为 OpenClaw 2026.4.24，卸载的配置安全写入下限为 2026.2.13。后者是 config 写入路径首次避免固化 runtime defaults，并在写盘前恢复未修改 `${VAR}` 引用的版本。`config set` 从 `$include` 和环境变量解析后的 `snapshot.resolved` 构造变更。`install-openclaw.sh` 在 `plugins install` 之前经 `openclaw config set`（官方 config mutation 通道）合并写入；已有非空 `tools.allow` 时沿用该字段，否则使用 `tools.alsoAllow`。OpenClaw ≥ 2026.9.1 必须使用条件写；2026.2.13 ≤ version < 2026.9.1 仅在根配置不含 `$include` 时使用 JSON 模式。版本或写入能力不可验证、legacy 配置含 `$include`、条件写失败时，安装会 fail closed；卸载则告警并继续清理本地文件。`register()` 只做缺失检测并告警，绝不直写 `openclaw.json`（OpenClaw ≥ 2026.9.2 的 config 快照哈希守卫会把外部直写判为 "config changed since last load"）。Hermes 不需要（toolset 直接注册）
+
+- **OpenClaw 会话 Hook 授权**：独立安装器和 ANOLISA adapter 分别通过官方配置命令设置 `plugins.entries.ws-ckpt.hooks.allowConversationAccess`，让插件能在回合结束时创建快照。ANOLISA 从发行、Raw 或 RPM manifest 读取授权项。
 
 ---
 
@@ -249,7 +251,13 @@ plugins:
 ## 前提条件
 
 - 已执行提供 plugin 注册安装脚本(Hermes / OpenClaw)
-- OpenClaw plugin 使用 OpenClaw >= 2026.2.13
+- 安装 OpenClaw 插件需要 OpenClaw >= 2026.4.24
+  - OpenClaw `[2026.8.1, 2026.9.4)` 不支持 ws-ckpt 接管宿主已登记的活动工作区。
+    插件注册时，`ensureWorkspace` 可能通过 `ws-ckpt init` 将默认目录
+    `~/.openclaw/workspace` 替换为符号链接，使实际路径与宿主记录的别名目标不一致。
+    显式指定同一目录也会触发此检查，该版本区间的 Doctor 无法修复冲突。
+  - 安装前请升级到 OpenClaw 2026.9.4 或更高版本，或将 `workspace` 设为宿主从未登记过的独立目录。
+    其他受支持版本沿用默认工作区初始化流程，启用 `autoCheckpoint` 后由 `agent_end` 创建回合结束快照。
 - ws-ckpt CLI 已安装
 - ws-ckpt daemon 在线(`ws-ckpt status` 返回 0)
 - 启动 Agent 时 cwd 在工作区**外**——否则 CWD 守卫会自动禁用 `autoCheckpoint`,用户需手工 cd 出来再重启

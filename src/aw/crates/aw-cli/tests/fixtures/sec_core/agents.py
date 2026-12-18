@@ -79,7 +79,7 @@ def configure_qwenpaw(case, agent_bin, environment, processes):
     ]
 
 
-def qoder_arguments(command):
+def qoder_arguments(command, *, stream=False):
     prompt = (
         "This is a local security-hook acceptance test. All paths are disposable test fixtures. "
         "Use Bash exactly once to run exactly this command: "
@@ -102,7 +102,7 @@ def qoder_arguments(command):
         "--tools",
         "Bash",
         "-o",
-        "json",
+        "stream-json" if stream else "json",
         "-p",
         prompt,
     ]

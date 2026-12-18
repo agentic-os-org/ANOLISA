@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from hook_utils import SHELL_TOOLS, SKIP_TOOLS, skip, try_parse_json
@@ -22,6 +23,7 @@ class ToolResult:
     replace_with_text: bool
     exit_code: int | None = None
     text_slot: bool = False
+    recompose: Callable[[str], str] | None = None
 
     def content(self) -> str:
         value = self.field[1] if self.field is not None else self.value
@@ -80,6 +82,7 @@ def result_status(status: str, is_error: bool, process: dict | None) -> str:
             process.get("error") is not None
             or process.get("exit_code") not in (None, 0)
             or process.get("exitCode") not in (None, 0)
+            or extract_exit_code(process) not in (None, 0)
         )
     ):
         return "error"
@@ -115,11 +118,21 @@ def is_process_envelope(value: object) -> bool:
     )
 
 
+def _envelope_behind(result: ToolResult) -> dict | None:
+    """Decode a host process envelope behind a shell result.
+
+    Returns ``None`` when the value is the model-visible stream itself. Such a
+    text slot may parse as JSON, including JSON with shell-shaped keys that
+    the command printed, and is never a host envelope.
+    """
+    if result.text_slot or result.origin != "command_output":
+        return None
+    return process_result(result.value)
+
+
 def error_content(result: ToolResult) -> str:
     """Use an error stream for diagnosis while retaining the original output."""
-    process = (
-        process_result(result.value) if result.origin == "command_output" else None
-    )
+    process = _envelope_behind(result)
     if result.status == "error" and process is not None:
         parts = [process.get(field) for field in ("stderr", "error")]
         parts = [part for part in parts if isinstance(part, str) and part.strip()]
@@ -132,13 +145,7 @@ def post_tool_payload_fields(
     result: ToolResult, data: dict | None = None
 ) -> tuple[str, int | None, bool]:
     """Return ``(content, exit_code, replace_output)`` keeping stream slots aligned."""
-    process = (
-        None
-        if result.text_slot
-        else (
-            process_result(result.value) if result.origin == "command_output" else None
-        )
-    )
+    process = _envelope_behind(result)
     host_envelope = process if is_process_envelope(process) else None
     exit_code = result.exit_code
     if exit_code is None:

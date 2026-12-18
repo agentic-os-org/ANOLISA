@@ -1,6 +1,7 @@
 """One authenticated application loop consumes cooperative control intents."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ class Controller:
         self.enabled = automatic
         self.stopped = False
         self.finished = False
+        self.poll_failed = False
         self.identity = None
         self.active = None
         self.wake = asyncio.Event()
@@ -30,31 +32,31 @@ class Controller:
     async def stop(self) -> None:
         if self.stopping is None:
             self.stopping = asyncio.create_task(self.finish())
-        try:
-            await asyncio.shield(self.stopping)
-        finally:
-            if self.stopping.done():
-                self.finished = True
+        await asyncio.shield(self.stopping)
 
     async def finish(self) -> None:
-        self.stopped = True
-        self.wake.set()
-        await self.running
-        if self.identity and self.instance.control_key:
-            try:
-                await self.call({"action": "withdraw", "key": self.instance.control_key})
-            except AwError as error:
-                if not error.unavailable and error.code != "stale_service":
-                    raise
+        try:
+            self.stopped = True
+            self.wake.set()
+            await self.running
+            if self.identity and self.instance.control_key:
+                try:
+                    await self.call({"action": "withdraw", "key": self.instance.control_key})
+                except AwError as error:
+                    if not error.unavailable and error.code != "stale_service":
+                        raise
+        finally:
+            self.finished = True
 
     async def loop(self) -> None:
         while not self.stopped:
+            connection = self.instance.connection
             try:
                 await self.cycle()
             except Exception as error:
                 unavailable = isinstance(error, AwError) and error.unavailable
-                if unavailable and self.instance.connection:
-                    self.instance.lost(self.instance.connection, error)
+                if unavailable and connection is not None and self.instance.connection is connection:
+                    self.instance.lost(connection, error)
                 if not unavailable and not (
                     isinstance(error, AwError) and error.code == "stale_service"
                 ):
@@ -79,7 +81,7 @@ class Controller:
         )
         return response["result"]
 
-    async def cycle(self) -> None:
+    async def poll(self) -> dict:
         instance = self.instance
         discovery = await rpc(instance.endpoint, None, {"method": "status"}, instance.timeout_ms)
         if discovery["result"].get("sdk_control_protocol") != VERSION:
@@ -97,15 +99,47 @@ class Controller:
                 "request_id": str(uuid4()),
                 "owner": {"pid": os.getpid(), "start_ticks": ticks},
             }
-        snapshot = await self.call(
-            {
-                "action": "poll",
-                "key": instance.control_key,
-                "target": instance.target,
-                "availability": instance.availability,
-                "handle": instance.connection["handle"] if instance.connection else None,
-            }
-        )
+        connection = instance.connection
+        poll = {
+            "action": "poll",
+            "key": instance.control_key,
+            "target": instance.target,
+            "availability": instance.availability,
+            "handle": connection["handle"] if connection else None,
+        }
+        try:
+            return await self.call(poll)
+        except AwError as error:
+            if not connection or error.code != "sdk_control_not_ready":
+                raise
+            # A closing registration can still own work. Only retire a confirmed terminal handle.
+            snapshot = await instance._registration(
+                connection["identity"], {"action": "query", "key": connection["handle"]["key"]}
+            )
+            if (
+                instance.connection is not connection
+                or snapshot.get("handle") != connection["handle"]
+                or snapshot.get("state") not in ("released", "expired")
+            ):
+                raise
+            connection["released"] = True
+            instance.lost(connection, AwError(error.code))
+            # Read any pending detach before the normal reconnect path runs.
+            return await self.call({**poll, "handle": None})
+
+    async def cycle(self) -> None:
+        instance = self.instance
+        try:
+            snapshot = await self.poll()
+        except AwError as error:
+            if error.unavailable or error.code in {"stale_service", "sdk_control_unsupported"}:
+                raise
+            # A failed poll cannot invalidate an installed policy or cancel reconnect.
+            if not self.poll_failed:
+                logging.getLogger(__name__).warning("AW control poll failed")
+            self.poll_failed = True
+            return
+        self.poll_failed = False
         instance.application_id = snapshot["application_id"]
         request = snapshot.get("request")
         if self.stopped:
@@ -161,6 +195,8 @@ class Controller:
 
                 instance.confirm_control = confirm
                 if instance.state == "ready":
+                    if instance.profile_digests:
+                        await instance.installed(instance.connection["routes"])
                     await self.acknowledge(request, instance.connection["handle"])
                 elif not await instance.connect():
                     return

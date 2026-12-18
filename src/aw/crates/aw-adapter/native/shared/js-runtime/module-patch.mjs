@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { registerHooks } from "node:module";
 
-export function installVerifiedPatch({ target, digest, anchor, replacement, patches, variants, onPatched }) {
+export function installVerifiedPatch({ target, digest, anchor, replacement, patches, variants, onPatched, allowVerifiedCopies = false }) {
   if (typeof registerHooks !== "function")
     throw Error("AW final result gate requires synchronous Node module hooks");
   const candidates = variants ?? [{ digest, anchor, replacement, patches }];
@@ -22,7 +22,7 @@ export function installVerifiedPatch({ target, digest, anchor, replacement, patc
     load(url, context, nextLoad) {
       const loaded = nextLoad(url, context);
       if (!url.endsWith(target)) return loaded;
-      if (matched) throw Error("AW final result gate target loaded more than once");
+      if (matched && !allowVerifiedCopies) throw Error("AW final result gate target loaded more than once");
       const source = loaded.source?.toString();
       const sourceDigest = source && createHash("sha256").update(source).digest("hex");
       const profile = profiles.find(item => item.digest === sourceDigest);

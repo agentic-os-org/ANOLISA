@@ -33,25 +33,106 @@ from pathlib import Path
 #: constant: §5.2 of the design requires it to be set from measured data.
 DEFAULT_MAX_AGENT_LEN = 2000
 
+#: XML-style tag pairs injected into user turns by IDEs/CLIs; mirrors
+#: `SYSTEM_TAG_PAIRS` in `agentsight-trajectory-collector/src/store.rs`.
+SYSTEM_TAG_PAIRS = (
+    ("<system-reminder>", "</system-reminder>"),
+    ("<current_notes_content>", "</current_notes_content>"),
+    ("<command-message>", "</command-message>"),
+    ("<command-name>", "</command-name>"),
+    ("<command-args>", "</command-args>"),
+    ("<local-command-caveat>", "</local-command-caveat>"),
+    ("<local-command-stdout>", "</local-command-stdout>"),
+    ("<local-command-stderr>", "</local-command-stderr>"),
+)
+
+
+def _message_text(message: object) -> str:
+    """Flatten string, null and content-part ATIF messages like `de_message`."""
+    if message is None:
+        return ""
+    if isinstance(message, str):
+        return message
+    # agentsight_atif::de_message preserves structured messages as compact
+    # JSON text. Counting the input array measures parts instead of characters.
+    return json.dumps(message, ensure_ascii=False, separators=(",", ":"))
+
 
 def message_length(message: object) -> int:
     """Measure the shared ATIF reader's string, null and content-part forms."""
-    if message is None:
-        return 0
-    if isinstance(message, str):
-        return len(message)
-    # agentsight_atif::de_message preserves structured messages as compact
-    # JSON text. Counting the input array measures parts instead of characters.
-    return len(json.dumps(message, ensure_ascii=False, separators=(",", ":")))
+    return len(_message_text(message))
+
+
+def strip_system_context(text: str) -> str:
+    """Strip IDE/CLI-injected tag blocks left-to-right, mirroring `strip_system_context`."""
+    out = []
+    cursor = 0
+    while cursor < len(text):
+        best_pos = -1
+        best_open = ""
+        best_close = ""
+        for open_tag, close_tag in SYSTEM_TAG_PAIRS:
+            pos = text.find(open_tag, cursor)
+            if pos != -1 and (best_pos == -1 or pos < best_pos):
+                best_pos = pos
+                best_open = open_tag
+                best_close = close_tag
+        if best_pos == -1:
+            out.append(text[cursor:])
+            break
+        out.append(text[cursor:best_pos])
+        after_open = best_pos + len(best_open)
+        close_pos = text.find(best_close, after_open)
+        if close_pos == -1:
+            break
+        cursor = close_pos + len(best_close)
+    result = "".join(out)
+    while "\n\n\n" in result:
+        result = result.replace("\n\n\n", "\n\n")
+    return result.strip()
+
+
+def _is_typed_content_parts(value: object) -> bool:
+    """Return whether `value` is an ATIF v1.6+ Array<ContentPart>."""
+    return isinstance(value, list) and all(
+        isinstance(part, dict) and isinstance(part.get("type"), str)
+        for part in value
+    )
+
+
+def has_user_authored_text(message: object) -> bool:
+    """Return whether a user step keeps user-authored content after stripping tags."""
+    if _is_typed_content_parts(message):
+        for part in message:
+            if part.get("type") == "text":
+                raw = part.get("text")
+                if isinstance(raw, str) and strip_system_context(raw):
+                    return True
+            else:
+                return True
+        return False
+    text = _message_text(message)
+    if not any(open_tag in text for open_tag, _ in SYSTEM_TAG_PAIRS):
+        return bool(text.strip())
+    return bool(strip_system_context(text))
 
 
 def measure(atif_json):
-    """Extract the structural triage inputs from one ATIF document."""
+    """Extract the structural triage inputs from one ATIF document.
+
+    Mirrors `reuse::triage::TriageMetrics::measure` in `src/reuse/triage.rs`:
+    only user steps with non-empty text remaining after stripping injected
+    system context count toward `n_user_turns`.
+    """
     doc = json.loads(atif_json)
     steps = doc.get("steps") or []
     return {
         "n_steps": len(steps),
-        "n_user_turns": sum(1 for s in steps if s.get("source") == "user"),
+        "n_user_turns": sum(
+            1
+            for s in steps
+            if s.get("source") == "user" and has_user_authored_text(s.get("message"))
+        ),
         "n_tool_calls": sum(len(s.get("tool_calls") or []) for s in steps),
         "max_agent_len": max(
             (

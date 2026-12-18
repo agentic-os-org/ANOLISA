@@ -125,21 +125,25 @@ def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
     return cast(dict[str, object], payload)
 
 
+def _metadata_timestamp_ns(metadata: dict[str, object] | None, field: str) -> int | None:
+    if metadata is None:
+        return None
+    value = metadata.get(field)
+    if isinstance(value, bool):
+        raise ExtractionError(f"Run metadata field {field} must be an integer nanosecond timestamp")
+    return value if isinstance(value, int) else None
+
+
 def _resolve_start_ns(start: str | None, metadata: dict[str, object] | None) -> int | None:
     if start is not None:
         return parse_time_value(start)
-    if metadata is not None:
-        raw = metadata.get("started_at_ns")
-        if isinstance(raw, int):
-            return raw
-    return None
+    return _metadata_timestamp_ns(metadata, "started_at_ns")
 
 
 def _resolve_end_ns(end: str, metadata: dict[str, object] | None) -> int:
     if end != "now":
         return parse_time_value(end)
-    if metadata is not None:
-        raw = metadata.get("ended_at_ns")
-        if isinstance(raw, int):
-            return raw + 10_000_000_000
+    timestamp_ns = _metadata_timestamp_ns(metadata, "ended_at_ns")
+    if timestamp_ns is not None:
+        return timestamp_ns + 10_000_000_000
     return parse_time_value("now")

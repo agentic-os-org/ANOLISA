@@ -279,11 +279,20 @@ impl SslEvent {
         self.is_http_request() || self.is_http_response()
     }
 
+    pub(crate) const HTTP_REQUEST_METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"PUT ",
+        b"DELETE ",
+        b"HEAD ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+
     pub fn is_http_request(&self) -> bool {
-        const METHODS: &[&[u8]] = &[
-            b"GET ", b"POST", b"PUT ", b"DELE", b"HEAD", b"OPTI", b"PATC",
-        ];
-        METHODS.iter().any(|m| self.buf.starts_with(m))
+        Self::HTTP_REQUEST_METHODS
+            .iter()
+            .any(|method| self.buf.starts_with(&method[..4]))
     }
 
     pub fn is_http_response(&self) -> bool {
@@ -636,9 +645,17 @@ impl SslSniff {
                 };
                 if !reattach {
                     log::debug!("[attach_process] pid={pid}: skipping already-traced {path}");
-                    // Still record the pid→file association so detach_process
-                    // can track all pids referencing this file.
-                    attached_files.push(file);
+                    // Record the pid->file association only for attached or
+                    // scanning/queued-retry files so detach_process refcounting
+                    // and scan admission see every mapping pid without erasing
+                    // negatively-cached entries on process exit.
+                    record_already_traced_owner(
+                        &mut attached_files,
+                        file,
+                        self.attachments.contains_key(&file),
+                        self.scans.is_pending(file),
+                        self.scan_retry_after.contains_key(&file),
+                    );
                     continue;
                 }
                 // Build the replacement BEFORE dropping the old links: if the
@@ -673,9 +690,17 @@ impl SslSniff {
                         self.scan_retry_after.remove(&file);
                         attached_files.push(file);
                     }
-                    AttachOutcome::Untraceable | AttachOutcome::Failed => {
+                    AttachOutcome::Failed => {
+                        // 旧链接可能仍可用，但不能让本次失败固化为已完成的挂载。
+                        self.traced_files.remove(&file);
                         log::warn!(
-                            "[attach_process] pid={pid}: re-attach failed for {path}; keeping previous links"
+                            "[attach_process] pid={pid}: re-attach failed for {path}; keeping previous links and retrying on a later sweep"
+                        );
+                        attached_files.push(file);
+                    }
+                    AttachOutcome::Untraceable => {
+                        log::warn!(
+                            "[attach_process] pid={pid}: replacement for {path} is untraceable; keeping previous links"
                         );
                         attached_files.push(file);
                     }
@@ -1459,32 +1484,14 @@ impl SslSniff {
                 return self.build_shared_attach(pid, file, path, kind);
             }
             SslLibKind::ExplicitTap => {
-                // A successful attach proves the symbol is exported; avoid
-                // scanning the whole binary again for each new process.
-                if !self.attachments.contains_key(&file) && !cosh_tap_present(path) {
-                    // A pre-tap cosh-ng can be deployed alongside an upgraded
-                    // AgentSight, and then its LLM calls are simply not
-                    // capturable: there is no TLS-layer API to fall back to.
-                    // Say so once per file instead of staying silent, which
-                    // would be indistinguishable from a probe bug. The
-                    // decision uses the mapped pathname: `path` is the
-                    // `<pid>/exe` symlink for every ExplicitTap binary, so it
-                    // can never identify cosh-core.
-                    if missing_tap_is_a_coverage_gap(mapped_path) {
-                        log::warn!(
-                            "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
-                             this cosh-ng predates the plaintext tap, so its LLM traffic \
-                             cannot be captured -- upgrade cosh-ng to restore coverage"
-                        );
-                    } else {
-                        log::debug!(
-                            "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; \
-                             only the LLM-issuing binary carries the tap"
-                        );
-                    }
-                    return AttachOutcome::Untraceable;
-                }
-                attach_cosh_tap(&mut self.skel, path, -1)
+                return attach_explicit_tap(
+                    pid,
+                    file,
+                    path,
+                    mapped_path,
+                    self.attachments.contains_key(&file),
+                    |target| attach_cosh_tap(&mut self.skel, target, -1),
+                );
             }
             SslLibKind::Static | SslLibKind::StaticExeProbe => {
                 if let Some((off, handshake)) = self.static_attach_offsets.get(&file).cloned() {
@@ -2316,7 +2323,16 @@ fn find_static_ssl_offsets_with(
 /// working across toolchains.
 pub(super) const COSH_TAP_SYMBOL: &str = "cosh_llm_plaintext_tap";
 
-/// Whether `path` exports the plaintext tap at all.
+/// Result of probing an ExplicitTap binary for the plaintext symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CoshTapProbe {
+    Present,
+    Absent,
+    /// The file could not be opened or read, so its symbol table is unknown.
+    Unknown,
+}
+
+/// Probe whether `path` exports the plaintext tap.
 ///
 /// Only `cosh-core` issues LLM requests; `cosh-shell`, `cosh-cli` and
 /// `cosh-gateway` match the same name rule but carry no tap. Attaching to them
@@ -2326,10 +2342,15 @@ pub(super) const COSH_TAP_SYMBOL: &str = "cosh_llm_plaintext_tap";
 /// The check looks for the symbol name in the file rather than parsing
 /// `.dynsym`: the streaming scan is bounded and already available, and a name
 /// that appears nowhere in the binary certainly is not in its symbol table. A
-/// false positive merely lets the attach proceed and report the real error.
-pub(super) fn cosh_tap_present(path: &str) -> bool {
-    scan_file_patterns(path, &[COSH_TAP_SYMBOL.as_bytes()])
-        .is_some_and(|hits| hits.first().is_some_and(|h| !h.is_empty()))
+/// false positive merely lets the attach proceed and report the real error. A
+/// failed scan is [`CoshTapProbe::Unknown`] and must be retried: short-lived
+/// processes can disappear between discovery and this probe.
+pub(super) fn probe_cosh_tap(path: &str) -> CoshTapProbe {
+    match scan_file_patterns(path, &[COSH_TAP_SYMBOL.as_bytes()]) {
+        Some(hits) if hits.first().is_some_and(|h| !h.is_empty()) => CoshTapProbe::Present,
+        Some(_) => CoshTapProbe::Absent,
+        None => CoshTapProbe::Unknown,
+    }
 }
 
 /// Probe the main executable of `pid` for statically-linked SSL when maps
@@ -2488,6 +2509,26 @@ fn forget_owners_after_failed_result(
     }
 }
 
+/// Record a `pid -> file` ownership entry when skipping an already-traced
+/// file without re-attaching.
+///
+/// Attached files need refcounted exit cleanup, and files with a queued scan
+/// or scan retry need admission tracking when that scan finishes. Negatively
+/// cached entries (`Untraceable`, `NoMarkers`, `NoOffsets`) hold neither links
+/// nor pending scans; attaching them to later pids causes `detach_process` to
+/// evict them from `traced_files` when those pids exit.
+fn record_already_traced_owner(
+    attached_files: &mut Vec<FileKey>,
+    file: FileKey,
+    has_attachment: bool,
+    has_pending_scan: bool,
+    has_queued_retry: bool,
+) {
+    if has_attachment || has_pending_scan || has_queued_retry {
+        attached_files.push(file);
+    }
+}
+
 /// Whether a missing tap on this binary means lost LLM coverage.
 ///
 /// `path` is the mapped pathname from `<pid>/maps`, not the attach path: every
@@ -2603,6 +2644,55 @@ fn python_ssl_present(path: &str) -> Result<bool> {
     let hits = scan_file_patterns(path, &[b"SSL_write\0"])
         .with_context(|| format!("failed to scan Python SSL image {path}"))?;
     Ok(hits.first().is_some_and(|matches| !matches.is_empty()))
+}
+
+fn attach_explicit_tap(
+    pid: i32,
+    file: FileKey,
+    path: &str,
+    mapped_path: &str,
+    already_attached: bool,
+    attach: impl FnOnce(&str) -> Result<Vec<Link>>,
+) -> AttachOutcome {
+    let target = match open_uprobe_target(path, file) {
+        Ok(target) => target,
+        Err(error) => {
+            log::warn!(
+                "[attach_process] pid={pid}: cannot pin tap target {path} ({file:?}): {error}"
+            );
+            return AttachOutcome::Failed;
+        }
+    };
+    // 扫描和挂载复用同一个已校验 inode；发现进程退出不再使路径失效。
+    let attach_path = pinned_path(&target);
+    if !already_attached {
+        match probe_cosh_tap(&attach_path) {
+            CoshTapProbe::Present => {}
+            CoshTapProbe::Unknown => {
+                log::debug!(
+                    "[attach_process] pid={pid}: could not scan {path} for {COSH_TAP_SYMBOL}; retrying on a later sweep"
+                );
+                return AttachOutcome::Failed;
+            }
+            CoshTapProbe::Absent => {
+                if missing_tap_is_a_coverage_gap(mapped_path) {
+                    log::warn!(
+                        "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; this cosh-ng predates the plaintext tap, so its LLM traffic cannot be captured -- upgrade cosh-ng to restore coverage"
+                    );
+                } else {
+                    log::debug!(
+                        "[attach_process] pid={pid}: {path} exports no {COSH_TAP_SYMBOL}; only the LLM-issuing binary carries the tap"
+                    );
+                }
+                return AttachOutcome::Untraceable;
+            }
+        }
+    }
+    let mut outcome = finish_ssl_attach(pid, path, attach(&attach_path));
+    if let AttachOutcome::Attached(attachment) = &mut outcome {
+        attachment._target = Some(target);
+    }
+    outcome
 }
 
 fn attach_python_ssl(
@@ -4564,6 +4654,27 @@ mod tests {
         assert_eq!(COSH_TAP_SYMBOL, "cosh_llm_plaintext_tap");
     }
 
+    #[test]
+    fn cosh_tap_probe_distinguishes_present_absent_and_unreadable() {
+        with_static_ssl_fixture("cosh-tap-present", COSH_TAP_SYMBOL.as_bytes(), |path| {
+            assert_eq!(probe_cosh_tap(path), CoshTapProbe::Present);
+        });
+        with_static_ssl_fixture("cosh-tap-absent", b"not the tap", |path| {
+            assert_eq!(probe_cosh_tap(path), CoshTapProbe::Absent);
+        });
+
+        let missing = std::env::temp_dir().join(format!(
+            "agentsight-cosh-tap-missing-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&missing);
+        assert_eq!(
+            probe_cosh_tap(missing.to_str().unwrap()),
+            CoshTapProbe::Unknown,
+            "an unreadable executable is not evidence that the binary lacks the tap"
+        );
+    }
+
     /// A pre-tap cosh-ng deployed under an upgraded AgentSight loses coverage
     /// with no TLS-layer fallback available, so only `cosh-core` may report the
     /// missing symbol as a problem. Warning for the siblings, which never carry
@@ -4661,6 +4772,71 @@ mod tests {
             parse_reattach_ttl(Some("not-a-number")),
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    #[ignore = "requires CAP_BPF and CAP_PERFMON on an isolated test host"]
+    fn negative_cache_survives_reattach_sweep_and_detach() {
+        let guard = LEARNED_PATH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let learned_dir = tempfile::tempdir().unwrap();
+        let mut sniffer = sniffer_with_isolated_learned_cache(&guard, &learned_dir);
+
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let fake_ssl = fixture_dir.path().join("libpython3.11-untraceable.so");
+        fs::write(&fake_ssl, vec![0u8; 4096]).unwrap();
+        let file = fs::File::open(&fake_ssl).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: maps one valid page read-only and unmaps before returning.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(addr, libc::MAP_FAILED, "mmap untraceable libssl fixture");
+        drop(file);
+
+        let key = fixture_file_key(&fake_ssl);
+        let pid = std::process::id() as i32;
+
+        sniffer.attach_process(pid).unwrap();
+        assert!(sniffer.traced_files.contains(&key));
+        assert!(!sniffer.attachments.contains_key(&key));
+
+        // Simulate a second process (or rescan sweep) discovering the same
+        // negatively-cached library before it exits.
+        sniffer.attach_process(pid).unwrap();
+        sniffer.detach_process(pid as u32);
+
+        // SAFETY: `addr` was returned by the matching 4096-byte `mmap` above.
+        unsafe {
+            libc::munmap(addr, 4096);
+        }
+
+        assert!(
+            sniffer.traced_files.contains(&key),
+            "detaching a later process must not erase negative cache for {key:?}"
+        );
+    }
+
+    #[test]
+    fn already_traced_owner_tracks_only_attached_or_pending_files() {
+        let negative_cached = (1, 100);
+        let attached = (1, 101);
+        let pending_scan = (1, 102);
+        let queued_retry = (1, 103);
+
+        let mut owners = Vec::new();
+        record_already_traced_owner(&mut owners, negative_cached, false, false, false);
+        record_already_traced_owner(&mut owners, attached, true, false, false);
+        record_already_traced_owner(&mut owners, pending_scan, false, true, false);
+        record_already_traced_owner(&mut owners, queued_retry, false, false, true);
+
+        assert_eq!(owners, vec![attached, pending_scan, queued_retry]);
     }
 }
 

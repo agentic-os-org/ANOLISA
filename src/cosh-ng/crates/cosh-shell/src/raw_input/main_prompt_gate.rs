@@ -20,7 +20,7 @@ impl MainPromptGate {
         if at_prompt {
             self.prompt_epoch.fetch_add(1, Ordering::Relaxed);
         }
-        self.at_prompt.store(at_prompt, Ordering::Relaxed);
+        self.at_prompt.store(at_prompt, Ordering::Release);
         if !at_prompt {
             self.initial_prompt.store(false, Ordering::Relaxed);
         }
@@ -34,7 +34,7 @@ impl MainPromptGate {
     }
 
     pub(crate) fn is_at_prompt(&self) -> bool {
-        self.at_prompt.load(Ordering::Relaxed)
+        self.at_prompt.load(Ordering::Acquire)
     }
 
     pub(crate) fn seed_initial_prompt(&self) {

@@ -20,6 +20,7 @@ import contextlib
 import logging
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -55,23 +56,91 @@ def _default_work_dir(instance_id: str) -> Path:
     return default_work_dir(instance_id)
 
 
+def _force_remove_container(
+    container_name: str,
+    *,
+    instance_id: str,
+    log_event: str = "DOCKER_CLEANUP_FAILED",
+    success_event: str | None = None,
+) -> BaseException | None:
+    """Best-effort ``docker rm -f`` that never masks a caller's exception.
+
+    ``Exception`` failures are logged and swallowed (returning ``None``).
+    Non-``Exception`` ``BaseException`` interrupts are logged best-effort and
+    returned so callers can finish local cleanup without losing the interrupt
+    or replacing a primary failure.
+    """
+    try:
+        result = run_command(["docker", "rm", "-f", container_name], timeout=30)
+    except Exception as exc:
+        with contextlib.suppress(BaseException):
+            if log_event == "DOCKER_REMOVE_STALE_SKIP":
+                logger.debug(
+                    "%s instance=%s container=%s error=%s",
+                    log_event,
+                    instance_id,
+                    container_name,
+                    exc,
+                )
+            else:
+                logger.warning(
+                    "%s instance=%s container=%s error=%s",
+                    log_event,
+                    instance_id,
+                    container_name,
+                    exc,
+                )
+        return None
+    except BaseException as exc:
+        with contextlib.suppress(BaseException):
+            logger.warning(
+                "%s instance=%s container=%s error=%s",
+                log_event,
+                instance_id,
+                container_name,
+                exc,
+            )
+        return exc
+
+    if success_event is not None and not (
+        isinstance(getattr(result, "returncode", None), int) and result.returncode != 0
+    ):
+        with contextlib.suppress(BaseException):
+            logger.info("%s instance=%s container=%s", success_event, instance_id, container_name)
+    return None
+
+
 def pull_docker_image(
     image_name: str,
     *,
     pull_registry: str | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
 ) -> None:
-    """Pull an image, optionally via an alternate registry, and retag it to *image_name*."""
+    """Use the requested image, allowing an identified local cache when the pull fails."""
     pull_image_name = build_pull_image_name(image_name, pull_registry)
-    run_command(
-        ["docker", "pull", pull_image_name],
-        timeout=pull_timeout,
-    )
-    if pull_image_name != image_name:
-        run_command(
-            ["docker", "tag", pull_image_name, image_name],
-            timeout=30,
-        )
+    pull = run_command(["docker", "pull", pull_image_name], timeout=pull_timeout)
+    source = pull_image_name
+    if pull.returncode:
+        # Offline runs can use either a prepared local tag or the mirror's
+        # cached image. Prefer the canonical tag that the container will run.
+        for ref in dict.fromkeys((image_name, pull_image_name)):
+            cached = run_command(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30)
+            image_id = cached.stdout.strip()
+            if cached.returncode == 0 and image_id:
+                logger.warning(
+                    "Pull of %s failed (%s); found cached %s (%s)", pull_image_name, pull.stderr.strip(), ref, image_id
+                )
+                if ref == image_name:
+                    return
+                source = image_id
+                break
+        else:
+            raise RuntimeError(f"Cannot pull {pull_image_name} and no usable local image was found: {pull.stderr.strip()}")
+
+    if source != image_name:
+        tag = run_command(["docker", "tag", source, image_name], timeout=30)
+        if tag.returncode:
+            raise RuntimeError(f"Cannot tag {source} as {image_name}: {tag.stderr.strip()}")
 
 
 def prepare_workspace_from_image(
@@ -81,6 +150,7 @@ def prepare_workspace_from_image(
     work_dir: Path | None = None,
     pull_timeout: int = DEFAULT_DOCKER_PULL_TIMEOUT_SECONDS,
     pull_registry: str | None = None,
+    reset_workspace: Callable[[], None] | None = None,
 ) -> Path:
     """Copy `/testbed` from a SWE-bench image into a host work directory."""
     target_dir = work_dir or _default_work_dir(instance_id)
@@ -91,22 +161,44 @@ def prepare_workspace_from_image(
         pull_registry=pull_registry,
         pull_timeout=pull_timeout,
     )
+    # Adapters may also own state outside the checkout. Keep it until
+    # the requested image or a usable offline fallback is available.
+    if reset_workspace is not None:
+        reset_workspace()
     if target_dir.exists():
         shutil.rmtree(target_dir, ignore_errors=True)
     target_dir.mkdir(parents=True, exist_ok=True)
-    run_command(["docker", "rm", "-f", container_name], timeout=30)
     try:
-        run_command(
-            ["docker", "create", "--name", container_name, image_name, "sleep", "1"],
-            check=True,
+        stale_interrupt = _force_remove_container(
+            container_name,
+            instance_id=instance_id,
+            log_event="DOCKER_REMOVE_STALE_SKIP",
         )
-        run_command(
-            ["docker", "cp", f"{container_name}:/testbed/.", str(target_dir)],
-            check=True,
-        )
-    finally:
-        run_command(["docker", "rm", "-f", container_name], timeout=30)
-    install_repo_exclude_rules(target_dir, instance_id=instance_id)
+        if stale_interrupt is not None:
+            raise stale_interrupt
+
+        cleanup_interrupt: BaseException | None = None
+        try:
+            run_command(
+                ["docker", "create", "--name", container_name, image_name, "sleep", "1"],
+                check=True,
+            )
+            run_command(
+                ["docker", "cp", f"{container_name}:/testbed/.", str(target_dir)],
+                check=True,
+            )
+        finally:
+            cleanup_interrupt = _force_remove_container(
+                container_name,
+                instance_id=instance_id,
+            )
+        if cleanup_interrupt is not None:
+            raise cleanup_interrupt
+        install_repo_exclude_rules(target_dir, instance_id=instance_id)
+    except BaseException:
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)
+        raise
     return target_dir
 
 
@@ -148,17 +240,13 @@ class DockerManager:
 
     def _remove_stale_container(self) -> None:
         """Remove any existing container with our name so reruns don't conflict."""
-        try:
-            run_command(
-                ["docker", "rm", "-f", self.container_name],
-                timeout=30,
-            )
-        except Exception:
-            logger.debug(
-                "DOCKER_REMOVE_STALE_SKIP instance=%s container=%s",
-                self.instance_id,
-                self.container_name,
-            )
+        interrupt = _force_remove_container(
+            self.container_name,
+            instance_id=self.instance_id,
+            log_event="DOCKER_REMOVE_STALE_SKIP",
+        )
+        if interrupt is not None:
+            raise interrupt
 
     def start(self) -> Path:
         """Pull image, start container, copy /testbed to work_dir, return work_dir."""
@@ -177,52 +265,71 @@ class DockerManager:
             pull_registry=self.pull_registry,
             pull_timeout=self.pull_timeout,
         )
-        logger.info("DOCKER_PULL_DONE instance=%s image=%s", self.instance_id, self.image_name)
+        logger.info("DOCKER_IMAGE_READY instance=%s image=%s", self.instance_id, self.image_name)
 
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-
-        # Remove any stale container with the same name so reruns don't clash
+        # Remove any stale container first so its bind mount is released before
+        # clearing work_dir and so reruns don't clash with a leftover container.
         self._remove_stale_container()
 
-        result = run_command(
-            [
-                "docker",
-                "run",
-                "-d",
-                "--name",
+        if self.work_dir.exists():
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            result = run_command(
+                [
+                    "docker",
+                    "run",
+                    "-d",
+                    "--name",
+                    self.container_name,
+                    "-v",
+                    f"{self.work_dir}:{self.work_dir}",
+                    "-w",
+                    str(self.work_dir),
+                    "--rm",
+                    self.image_name,
+                    "sleep",
+                    self.container_timeout,
+                ],
+                check=True,
+            )
+
+            self._container_id = result.stdout.strip()
+            logger.info(
+                "DOCKER_RUN_DONE instance=%s container=%s container_id=%s",
+                self.instance_id,
                 self.container_name,
-                "-v",
-                f"{self.work_dir}:{self.work_dir}",
-                "-w",
-                str(self.work_dir),
-                "--rm",
-                self.image_name,
-                "sleep",
-                self.container_timeout,
-            ],
-            check=True,
-        )
+                self._container_id,
+            )
 
-        self._container_id = result.stdout.strip()
-        logger.info(
-            "DOCKER_RUN_DONE instance=%s container=%s container_id=%s",
-            self.instance_id,
-            self.container_name,
-            self._container_id,
-        )
+            run_command(
+                ["docker", "cp", f"{self._container_id}:/testbed/.", str(self.work_dir)],
+                check=True,
+            )
+            logger.info(
+                "DOCKER_COPY_DONE instance=%s container=%s work_dir=%s",
+                self.instance_id,
+                self.container_name,
+                self.work_dir,
+            )
 
-        run_command(
-            ["docker", "cp", f"{self._container_id}:/testbed/.", str(self.work_dir)],
-            check=True,
-        )
-        logger.info(
-            "DOCKER_COPY_DONE instance=%s container=%s work_dir=%s",
-            self.instance_id,
-            self.container_name,
-            self.work_dir,
-        )
-
-        install_repo_exclude_rules(self.work_dir, instance_id=self.instance_id)
+            install_repo_exclude_rules(self.work_dir, instance_id=self.instance_id)
+        except BaseException:
+            # The cleanup callback that removes the container is only
+            # registered after start() returns (CoshAdapter.prepare), so
+            # remove both the container and any partial work_dir here —
+            # including when `docker run` itself fails or is interrupted
+            # after the daemon already created the container. Cleanup errors
+            # must never replace the primary failure.
+            _force_remove_container(
+                self.container_name,
+                instance_id=self.instance_id,
+            )
+            self._container_id = None
+            if self.work_dir.exists():
+                shutil.rmtree(self.work_dir, ignore_errors=True)
+            raise
 
         return self.work_dir
 
@@ -299,30 +406,42 @@ class DockerManager:
             self.work_dir,
             timeout,
         )
+        pending_interrupt: BaseException | None = None
         try:
-            run_command(
-                ["docker", "stop", "--time", str(timeout), self.container_name],
-                timeout=timeout + 30,
-            )
-            logger.info("DOCKER_STOP_DONE instance=%s container=%s", self.instance_id, self.container_name)
-        except Exception:
-            logger.warning(
-                "DOCKER_STOP_FAILED instance=%s container=%s fallback=rm -f",
-                self.instance_id,
-                self.container_name,
-            )
-            with contextlib.suppress(Exception):
+            try:
                 run_command(
-                    ["docker", "rm", "-f", self.container_name],
-                    timeout=30,
+                    ["docker", "stop", "--time", str(timeout), self.container_name],
+                    timeout=timeout + 30,
+                    check=True,
                 )
-                logger.info("DOCKER_REMOVE_DONE instance=%s container=%s", self.instance_id, self.container_name)
+            except BaseException as exc:
+                with contextlib.suppress(BaseException):
+                    logger.warning(
+                        "DOCKER_STOP_FAILED instance=%s container=%s error=%s fallback=rm -f",
+                        self.instance_id,
+                        self.container_name,
+                        exc,
+                    )
+                rm_interrupt = _force_remove_container(
+                    self.container_name,
+                    instance_id=self.instance_id,
+                    success_event="DOCKER_REMOVE_DONE",
+                )
+                if not isinstance(exc, Exception):
+                    pending_interrupt = exc
+                elif rm_interrupt is not None:
+                    pending_interrupt = rm_interrupt
+            else:
+                logger.info("DOCKER_STOP_DONE instance=%s container=%s", self.instance_id, self.container_name)
+        finally:
+            self._container_id = None
+            if self.work_dir.exists():
+                shutil.rmtree(self.work_dir, ignore_errors=True)
+                with contextlib.suppress(BaseException):
+                    logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
 
-        self._container_id = None
-
-        if self.work_dir.exists():
-            shutil.rmtree(self.work_dir, ignore_errors=True)
-            logger.info("DOCKER_WORKDIR_REMOVED instance=%s work_dir=%s", self.instance_id, self.work_dir)
+        if pending_interrupt is not None:
+            raise pending_interrupt
 
     def __enter__(self) -> DockerManager:
         self.start()

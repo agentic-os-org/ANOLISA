@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Regression tests for pre-flight transport and URL validation in install_openclaw.py.
+
+Covers failures that previously escaped `preflight_model_call()` as raw
+tracebacks or bypassed HTTP-only validation:
+1. A server closing the connection before sending a status line
+   (`http.client.RemoteDisconnected`).
+2. A server returning a malformed non-HTTP status line
+   (`http.client.BadStatusLine`).
+3. Malformed `--base-url` values (missing scheme, invalid IPv6 literal, or
+   non-numeric port) raising `ValueError` or `http.client.InvalidURL`.
+4. Non-HTTP(S) schemes such as `file://` or `ftp://` (including an existing
+   local file at `<dir>/v1/messages` that `urllib.request.urlopen` would
+   otherwise read and treat as a passing pre-flight check).
+5. An `HTTPError` whose response body fails mid-read (`IncompleteRead` /
+   `OSError`) still reporting the HTTP status code and actionable hint.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import http.client
+import importlib.util
+import io
+import os
+import socket
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+# Keep bytecode disabled while importing the skill script so no __pycache__
+# directory is created under src/os-skills/.
+sys.dont_write_bytecode = True
+
+SCRIPT = (
+    Path(__file__).resolve().parents[1]
+    / "ai"
+    / "install-openclaw"
+    / "scripts"
+    / "install_openclaw.py"
+)
+
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def _load_installer():
+    spec = importlib.util.spec_from_file_location(
+        "install_openclaw_preflight_errors", SCRIPT
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _metadata(base_url: str) -> dict[str, str]:
+    return {
+        "api": "anthropic-messages",
+        "base_url": base_url,
+        "model_id": "qwen3.6-plus",
+        "api_key": "sk-test-placeholder",
+        "billing": "payg",
+        "api_key_url": "https://example.invalid/key",
+        "model_catalog_url": "https://example.invalid/models",
+    }
+
+
+def _serve_raw_once(response_bytes: bytes | None) -> tuple[int, threading.Thread]:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def worker() -> None:
+        try:
+            listener.settimeout(5.0)
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(2.0)
+                try:
+                    conn.recv(65536)
+                except OSError:
+                    pass
+                if response_bytes is not None:
+                    conn.sendall(response_bytes)
+        finally:
+            listener.close()
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    return port, thread
+
+
+class OpenClawPreflightErrorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.installer = _load_installer()
+
+    def _clean_proxy_env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in PROXY_ENV_KEYS}
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        return env
+
+    def _run_preflight(self, base_url: str) -> tuple[SystemExit | None, str]:
+        args = argparse.Namespace(skip_preflight=False, preflight_timeout=5)
+        buf = io.StringIO()
+        caught: SystemExit | None = None
+        with (
+            mock.patch.dict(os.environ, self._clean_proxy_env(), clear=True),
+            contextlib.redirect_stdout(buf),
+        ):
+            try:
+                self.installer.preflight_model_call(args, _metadata(base_url))
+            except SystemExit as exc:
+                caught = exc
+        return caught, buf.getvalue()
+
+    def test_remote_disconnect_exits_cleanly_without_traceback(self) -> None:
+        port, thread = _serve_raw_once(None)
+        try:
+            caught, _ = self._run_preflight(f"http://127.0.0.1:{port}/apps/anthropic")
+        finally:
+            thread.join(timeout=5)
+
+        self.assertIsNotNone(caught)
+        msg = str(caught)
+        self.assertIn("Model pre-flight check failed before writing OpenClaw config.", msg)
+        self.assertIn(f"http://127.0.0.1:{port}/apps/anthropic/v1/messages", msg)
+        self.assertIn("--skip-preflight", msg)
+
+    def test_malformed_http_status_line_exits_cleanly(self) -> None:
+        port, thread = _serve_raw_once(b"X-Not-HTTP\r\n\r\n")
+        try:
+            caught, _ = self._run_preflight(f"http://127.0.0.1:{port}/apps/anthropic")
+        finally:
+            thread.join(timeout=5)
+
+        self.assertIsNotNone(caught)
+        msg = str(caught)
+        self.assertIn("Model pre-flight check failed before writing OpenClaw config.", msg)
+        self.assertIn("error:", msg)
+
+    def test_malformed_base_urls_exit_cleanly(self) -> None:
+        cases = (
+            "example.com/apps/anthropic",
+            "http://127.0.0.1:notaport/apps/anthropic",
+            "http://[::1/apps/anthropic",
+            "http:///apps/anthropic",
+        )
+        for base_url in cases:
+            with self.subTest(base_url=base_url):
+                caught, _ = self._run_preflight(base_url)
+                self.assertIsNotNone(caught)
+                msg = str(caught)
+                self.assertIn(
+                    "Model pre-flight check failed before writing OpenClaw config.",
+                    msg,
+                )
+                self.assertIn("--skip-preflight", msg)
+
+    def test_non_http_schemes_are_rejected_before_urlopen(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="openclaw-preflight-file-") as td:
+            root = Path(td)
+            local_target = root / "v1" / "messages"
+            local_target.parent.mkdir(parents=True)
+            local_target.write_text('{"ok": true}\n', encoding="utf-8")
+
+            for base_url in (root.as_uri(), "ftp://127.0.0.1/apps/anthropic"):
+                with self.subTest(base_url=base_url):
+                    with mock.patch.object(
+                        self.installer.urllib.request,
+                        "urlopen",
+                        side_effect=AssertionError("urlopen must not be called"),
+                    ):
+                        caught, _ = self._run_preflight(base_url)
+                    self.assertIsNotNone(caught)
+                    msg = str(caught)
+                    self.assertIn("http:// or https://", msg)
+
+    def test_http_error_with_unreadable_body_still_reports_status_and_hint(self) -> None:
+        class BrokenHttpError(urllib.error.HTTPError):
+            def read(self, amt=None):
+                raise http.client.IncompleteRead(b'{"error":')
+
+        fake_err = BrokenHttpError(
+            "https://example.invalid/apps/anthropic/v1/messages",
+            401,
+            "Unauthorized",
+            hdrs=None,
+            fp=None,
+        )
+        with mock.patch.object(
+            self.installer.urllib.request, "urlopen", side_effect=fake_err
+        ):
+            caught, _ = self._run_preflight("https://example.invalid/apps/anthropic")
+
+        self.assertIsNotNone(caught)
+        msg = str(caught)
+        self.assertIn("HTTP 401", msg)
+        self.assertIn("Authentication failed.", msg)
+
+    def test_valid_http_200_endpoint_succeeds(self) -> None:
+        port, thread = _serve_raw_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        try:
+            caught, out = self._run_preflight(f"http://127.0.0.1:{port}/apps/anthropic")
+        finally:
+            thread.join(timeout=5)
+
+        self.assertIsNone(caught)
+        self.assertIn("[OK] API key, baseUrl, and model id accepted by endpoint", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

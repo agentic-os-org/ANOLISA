@@ -184,7 +184,9 @@ fn same_spec_failed_apply_prepares_again_and_resets_only_retry_controls() {
     ));
     let failed = rig.state();
     assert!(failed.binding.status.error.is_some());
-    assert_eq!(rig.apply().unwrap(), rig.binding);
+    let mut expected = rig.binding.clone();
+    expected.status.deployments = rig.state().binding.status.deployments;
+    assert_eq!(rig.apply().unwrap(), expected);
     let pending = rig.state();
     assert_eq!(pending.deployments, failed.deployments);
     assert_eq!(pending.binding.status.error, None);
@@ -337,7 +339,9 @@ fn maximum_revision_allows_same_spec_retry_and_delete_but_rejects_spec_change() 
             .unwrap(),
         Disposition::Failed { .. }
     ));
-    assert_eq!(rig.apply().unwrap(), rig.binding);
+    let mut expected = rig.binding.clone();
+    expected.status.deployments = rig.state().binding.status.deployments;
+    assert_eq!(rig.apply().unwrap(), expected);
     let before = rig.state();
     let mut changed = before.binding.clone();
     changed.spec.scope.process.start_time += 1;

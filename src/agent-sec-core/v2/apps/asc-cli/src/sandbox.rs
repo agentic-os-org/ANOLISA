@@ -5,7 +5,7 @@ use std::io::Read as _;
 use std::path::PathBuf;
 
 use asc_daemon_protocol::authorization::{
-    BackendEvidence, LandlockMode, LandlockStatus, LaunchSpec, LinuxSandboxOptions,
+    BackendEvidence, DecisionVerdict, LandlockMode, LandlockStatus, LaunchSpec, LinuxSandboxOptions,
 };
 use asc_os_permission_types::OsPermissionSet;
 use asc_pep_runtime::PermissionInput;
@@ -13,6 +13,7 @@ use asc_sandbox_docker::{DockerBackend, DockerConfig};
 use clap::{Args, Subcommand, ValueEnum};
 
 pub mod hook;
+mod shell;
 
 const MAX_PERMISSION_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -24,6 +25,13 @@ pub enum SandboxCommand {
     /// Internal Cosh authorization and execution handoff.
     #[command(subcommand, hide = true)]
     Hook(hook::HookCommand),
+    /// Prepare one non-interactive Bash invocation from a JSON request on stdin.
+    PrepareShell,
+    /// Consume a shell invocation prepared by an external pre-tool integration.
+    ExecuteShell {
+        /// Opaque, single-use identifier from prepare-shell.
+        decision_id: String,
+    },
 }
 
 /// Enforcement backend for direct sandbox execution.
@@ -50,12 +58,13 @@ pub struct SandboxRun {
     /// Operator-pinned container image, preferably by digest (docker backend).
     #[arg(long, required_if_eq("backend", "docker"))]
     pub image: Option<String>,
-    /// Trusted docker CLI absolute path (docker backend).
-    #[arg(long, default_value = "/usr/bin/docker")]
-    pub docker_cli: PathBuf,
-    /// Trusted local Docker Unix endpoint; personal contexts are not used.
-    #[arg(long, default_value = "unix:///var/run/docker.sock")]
-    pub docker_host: String,
+    /// Trusted docker CLI absolute path (docker backend; defaults to /usr/bin/docker).
+    #[arg(long)]
+    pub docker_cli: Option<PathBuf>,
+    /// Trusted local Docker Unix endpoint; personal contexts are not used
+    /// (docker backend; defaults to `unix:///var/run/docker.sock`).
+    #[arg(long)]
+    pub docker_host: Option<String>,
     /// Container memory limit in docker syntax, such as 512m (docker backend).
     #[arg(long)]
     pub memory: Option<String>,
@@ -73,7 +82,7 @@ pub struct SandboxRun {
 impl SandboxCommand {
     /// Only the explicit host integration uses the daemon.
     pub const fn requires_daemon(&self) -> bool {
-        matches!(self, Self::Hook(_))
+        !matches!(self, Self::Run(_))
     }
     /// Installs the supplied restrictions and returns the target's exit status.
     ///
@@ -94,6 +103,10 @@ impl SandboxCommand {
                     timeout,
                 );
             }
+            Self::PrepareShell => return shell::prepare(&shell_client(socket, timeout)?),
+            Self::ExecuteShell { decision_id } => {
+                return hook::execute_accepted(&shell_client(socket, timeout)?, decision_id, None);
+            }
         };
         let (program, args) = options
             .command
@@ -101,6 +114,7 @@ impl SandboxCommand {
             .ok_or(SandboxError::MissingCommand)?;
         let result = match options.backend {
             BackendKind::Linux => {
+                reject_docker_options(options)?;
                 let permissions = read_permissions(&options.permissions)?;
                 let launch = asc_pep_runtime::prepare_launch(
                     program,
@@ -128,6 +142,39 @@ impl SandboxCommand {
     }
 }
 
+const DEFAULT_DOCKER_CLI: &str = "/usr/bin/docker";
+const DEFAULT_DOCKER_HOST: &str = "unix:///var/run/docker.sock";
+
+/// Rejects docker-only options before the linux backend can silently drop them.
+fn reject_docker_options(options: &SandboxRun) -> Result<(), SandboxError> {
+    let provided = [
+        ("--image", options.image.is_some()),
+        ("--docker-cli", options.docker_cli.is_some()),
+        ("--docker-host", options.docker_host.is_some()),
+        ("--memory", options.memory.is_some()),
+        ("--cpus", options.cpus.is_some()),
+        ("--pids-limit", options.pids_limit.is_some()),
+    ];
+    if let Some((option, _)) = provided.into_iter().find(|(_, present)| *present) {
+        return Err(SandboxError::Execution(format!(
+            "{option} requires the docker backend"
+        )));
+    }
+    Ok(())
+}
+
+fn shell_client(
+    socket: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+) -> Result<asc_pep_runtime::DaemonAuthorizationClient, SandboxError> {
+    Ok(asc_pep_runtime::DaemonAuthorizationClient {
+        socket: socket
+            .ok_or_else(|| SandboxError::Execution("authorization socket missing".into()))?
+            .to_owned(),
+        timeout,
+    })
+}
+
 /// Runs the target inside one container; the program path is image-relative
 /// and must be absolute, and the working directory must be an allowed mount.
 fn docker_execute(
@@ -150,8 +197,14 @@ fn docker_execute(
         env: target_environment()?,
     };
     let backend = DockerBackend::new(DockerConfig {
-        cli: options.docker_cli.clone(),
-        host: options.docker_host.clone(),
+        cli: options
+            .docker_cli
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DOCKER_CLI)),
+        host: options
+            .docker_host
+            .clone()
+            .unwrap_or_else(|| DEFAULT_DOCKER_HOST.to_owned()),
         guard: None,
         image: options.image.clone().unwrap_or_default(),
         memory: options.memory.clone(),
@@ -264,6 +317,22 @@ pub enum SandboxError {
     /// The docker backend rejected the placement or its configuration.
     #[error(transparent)]
     Docker(#[from] asc_sandbox_docker::DockerError),
+    /// A blocked prepare-shell invocation could not confirm its receipt.
+    #[error(
+        "shell authorization blocked execution ({verdict:?}), but reporting its receipt failed: {error}"
+    )]
+    ShellDenialReceipt {
+        /// PDP verdict for the blocked invocation.
+        verdict: DecisionVerdict,
+        /// Failure returned by the receipt client.
+        error: String,
+    },
+    /// A `STEP_UP` handoff arrived without the one-time native approval bound to it.
+    #[error("STEP_UP approval is unavailable for this invocation: {error}")]
+    ShellApprovalNotBound {
+        /// Failure returned while consuming the native approval.
+        error: String,
+    },
     /// The backend reported a failed installation or launch.
     #[error("sandbox execution failed: {0}")]
     Execution(String),

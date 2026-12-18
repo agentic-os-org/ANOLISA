@@ -8,7 +8,7 @@ export class TaskScope {
   constructor(instance: Instance, options?: { timeoutMs?: number });
   reserve(): Promise<void>;
   release(): Promise<void>;
-  open(cwd: string, environment: Record<string, string>): Promise<void>;
+  open(cwd: string, environment: Record<string, string>, options?: { attached?: boolean }): Promise<void>;
   check(): void;
   policy(): Promise<Routes>;
   acknowledge(): Promise<void>;

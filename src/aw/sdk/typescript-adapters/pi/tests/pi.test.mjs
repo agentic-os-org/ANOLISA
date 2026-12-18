@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { Instance } from "../../../typescript/src/client.mjs";
+import { AwError, Instance } from "../../../typescript/src/client.mjs";
+import { installSessionBridge } from "../../../../crates/aw-adapter/native/pi/bridge.mjs";
 import { runPiWorker } from "../src/index.mjs";
 import {
+  approvalRelease,
   piProfile,
   strictOutputRelease,
   workerBinding,
@@ -16,6 +18,199 @@ const binary = process.env.AW_TEST_BINARY;
 const fixture = JSON.parse(
   await readFile(new URL("../../../tests/fixtures/deployment.json", import.meta.url)),
 );
+
+test("Pi observes each native pre-compaction dispatch and preserves extension decisions", async () => {
+  const calls = [];
+  const decision = { cancel: true };
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: type => type === "other",
+    emit(event) { calls.push(event.type); return decision; },
+  };
+  const original = { ...runner };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: { getSessionId: () => "session" },
+  };
+  const scope = { async invoke(hook, payload) {
+    calls.push(payload);
+    throw new Error("observer unavailable");
+  } };
+  const hooks = [{ event: "compact.before", step: "record", on_error: "report", budget_ms: 1000 }];
+  const bridge = installSessionBridge(session, "/work", scope, { hooks });
+  try {
+    assert.ok(runner.hasHandlers("session_before_compact"));
+    assert.ok(runner.hasHandlers("other"));
+    let selectionReads = 0;
+    for (const reason of ["manual", "threshold", "overflow"]) {
+      const event = { type: "session_before_compact", reason, get preparation() { selectionReads++; } };
+      assert.equal(await runner.emit(event), decision);
+    }
+    assert.equal(selectionReads, 0);
+    assert.deepEqual(calls.filter(x => typeof x === "string"), Array(3).fill("session_before_compact"));
+    const reports = [calls[0], calls[2], calls[4]];
+    assert.deepEqual(reports.map(x => x.compaction.trigger), ["manual", "automatic", "automatic"]);
+    assert.equal(new Set(reports.map(x => x.compaction.id)).size, 3);
+    assert.ok(reports.every(x => x.session_id === "session" && !("preparation" in x) && !("compaction_context" in x)));
+  } finally {
+    bridge.dispose();
+  }
+  assert.deepEqual(runner, original);
+});
+
+test("Pi snapshots only authorized selected messages and skips unavailable content", async () => {
+  const reports = [];
+  const runner = {
+    createContext: () => ({ cwd: "/work" }),
+    hasHandlers: () => false,
+    emit() { return { cancel: true }; },
+  };
+  const session = {
+    agent: { subscribe: () => () => {} }, extensionRunner: runner,
+    sessionManager: { getSessionId: () => "session" },
+  };
+  const scope = { async invoke(_hook, payload) {
+    reports.push(payload);
+    return { code: 0, stdout: Buffer.alloc(0) };
+  } };
+  const hook = { event: "compact.before", step: "save", on_error: "report",
+    include_compaction_context: true, budget_ms: 1000 };
+  const bridge = installSessionBridge(session, "/work", scope, { hooks: [hook] });
+  const emit = (messagesToSummarize, turnPrefixMessages = []) => runner.emit({
+    type: "session_before_compact", reason: "manual", branchEntries: ["outside selection"],
+    preparation: { messagesToSummarize, turnPrefixMessages, previousSummary: "previous" },
+  });
+  try {
+    const user = { role: "user", content: "before" };
+    const prefix = { role: "assistant", content: [{ type: "text", text: "prefix" }] };
+    const result = emit([user], [prefix]);
+    user.content = "after";
+    assert.deepEqual(await result, { cancel: true });
+    assert.deepEqual(reports.shift().compaction_context, {
+      scope: "selected", messages: [{ role: "user", content: "before" }, prefix],
+    });
+    const cycle = {};
+    cycle.loop = cycle;
+    for (const invalid of [[], [null], [cycle], Array(4097).fill({}),
+        [{ text: "界".repeat(90000) }], [{ counter: 1n }]]) {
+      assert.deepEqual(await emit(invalid), { cancel: true });
+      const report = reports.shift();
+      assert.equal(report.compaction.trigger, "manual");
+      assert.ok(!Object.hasOwn(report, "compaction_context"));
+    }
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test("a Pi session start reaches its admitted Scope without a tool", async () => {
+  const observed = [];
+  const scope = { async invoke(hook, payload) {
+    observed.push([hook.step, payload]);
+    return { code: 0, stdout: Buffer.alloc(0) };
+  } };
+  const hook = { event: "session.start", step: "record", on_error: "report", budget_ms: 1000 };
+  const session = {
+    agent: { subscribe: () => () => {} },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+    sessionManager: { getSessionId: () => "pi-session" },
+  };
+  const bridge = installSessionBridge(session, "/work", scope, { hooks: [hook] });
+  try {
+    await bridge.sessionStart();
+    assert.equal(observed.length, 1);
+    const [[step, payload]] = observed;
+    assert.equal(step, "record");
+    assert.equal(payload.event, "session.start");
+    assert.equal(payload.session_id, "pi-session");
+    assert.ok(payload.session_epoch);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test("an explicit empty Pi subscription keeps native callbacks without validating a tool scope", async (t) => {
+  const calls = [];
+  const agent = {
+    subscribe: () => () => {},
+    beforeToolCall() { calls.push("before"); },
+    afterToolCall() { calls.push("after"); },
+  };
+  const scope = {
+    checkExecution() {},
+    async validate() { calls.push("validate"); },
+  };
+  const bridge = installSessionBridge({
+    agent, sessionManager: { getSessionId: () => "session" },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+  }, "/work", scope, { explicit_hooks: true, hooks: [] });
+  t.after(() => bridge.dispose());
+  const context = { toolCall: { id: "call", name: "read" }, args: {}, result: {} };
+  await agent.beforeToolCall(context);
+  await agent.afterToolCall(context);
+  assert.deepEqual(calls, ["before", "after"]);
+});
+
+test("a worker adopts both text fields from the snapshot sent for masking", async (t) => {
+  const raw = "line with a private value";
+  const masked = "line with a [mask]";
+  const native = {
+    content: [{ type: "text", text: raw }],
+    structuredContent: { output: raw, lines: 1 },
+    details: { source: { format: "plain" } },
+    extra: { count: 1 },
+  };
+  const expected = structuredClone(native);
+  expected.content[0].text = masked;
+  expected.structuredContent.output = masked;
+  const scope = {
+    checkExecution() {}, async register() {}, async validate() {}, async finish() {},
+    invocations: new Map(), invocationLimit: 4,
+    async invoke(_hook, payload) {
+      assert.deepEqual(payload.tool_call.input, { aw_input_omitted: true });
+      // The tool can still write its own objects while the callback is in flight.
+      native.content[0].text = "later content";
+      native.structuredContent.output = "later output";
+      native.details.source.format = "changed during scan";
+      native.extra.count++;
+      native.newField = "added during scan";
+      await Promise.resolve();
+      const replacement = structuredClone(payload.tool_response);
+      replacement.content[0].text = masked;
+      replacement.structuredContent.output = masked;
+      return { code: 0, stdout: Buffer.from(JSON.stringify({ aw_replacement: replacement })) };
+    },
+  };
+  let observed;
+  const agent = { subscribe: () => () => {}, processEvents(event) { observed = event.result; } };
+  const bridge = installSessionBridge({
+    agent, sessionManager: { getSessionId: () => "session" },
+    extensionRunner: { createContext: () => ({ cwd: "/work" }) },
+  }, "/work", scope, {
+    replacement_step: "mask",
+    hooks: [{ event: "tool.after", step: "mask", on_error: "report", budget_ms: 1000, optional_tool_input: true }],
+  });
+  t.after(() => bridge.dispose());
+  const block = { type: "toolCall", id: "call", name: "bash", arguments: {} };
+  const stream = bridge.model(async () => ({
+    result: async () => ({ content: [block], stopReason: "toolUse" }),
+  }));
+  const { content: [toolCall] } = await (await stream()).result();
+  const args = { content: "x".repeat(1024 * 1024) };
+  const context = { toolCall, args, result: native, isError: false };
+  await agent.beforeToolCall(context);
+  const result = await agent.afterToolCall(context);
+  assert.equal(result.content[0].text, masked);
+  assert.deepEqual(result.structuredContent, { output: masked, lines: 1 });
+  assert.deepEqual(result.details, expected.details);
+  // Pi's merge keeps extra execute fields and falls back on nullish overrides.
+  const delivered = { ...native, content: result.content, details: result.details ?? native.details };
+  await agent.processEvents({ type: "tool_execution_end", toolCallId: toolCall.id, result: delivered });
+  assert.deepEqual(observed, expected);
+  assert.equal(native.details.source.format, "changed during scan");
+  assert.equal(native.content[0].text, "later content");
+  assert.equal(native.structuredContent.output, "later output");
+});
 
 test("strict output follows the release range shared with managed launch", () => {
   for (const [version, coreVersion, admitted] of [
@@ -36,13 +231,19 @@ test("strict output follows the release range shared with managed launch", () =>
 });
 
 test("worker capabilities follow the seams the loaded worker provides", () => {
+  for (const version of ["0.84.2", "1.3.0", "1.5.2"]) {
+    assert(approvalRelease({ version, coreVersion: version }));
+    assert(!approvalRelease({ version, coreVersion: "1.5.1" }));
+  }
+  assert(!approvalRelease({ version: "1.4.0", coreVersion: "1.4.0" }));
   const runWorker = { runWorker() {} };
   const strict = workerBinding({ worker: runWorker, inputEnabled: true, strictOutput: true });
   assert.deepEqual(
     { ...strict.capabilities, events: undefined, failure_actions: undefined },
-    { ...piProfile, events: undefined, failure_actions: undefined },
+    { ...piProfile, post_permission: true, events: undefined, failure_actions: undefined },
   );
   assert.deepEqual(Object.keys(strict.capabilities.events).sort(), [
+    "compact.before",
     "input.submit",
     "session.end",
     "session.start",
@@ -168,6 +369,61 @@ test(
     }
     assert.deepEqual(listened, [{ automatic: false }, { automatic: true }]);
 
+    // No Task snapshot exists yet. Pi can still finish text after a local
+    // refusal, and a second prompt must not abort the worker.
+    document.spec.events = {};
+    await writeFile(configFile, JSON.stringify(document));
+    await compile("pi-worker-hooks");
+    const offline = `${root}/worker-offline.mjs`;
+    await writeFile(offline, `
+      import assert from "node:assert/strict";
+      import { Agent } from "@earendil-works/pi-agent-core";
+      export function createSession({ sdk, cwd }) {
+        const agent = Object.assign(new Agent(), {
+          subscribe: () => () => {},
+          abort: () => assert.fail("unexpected native abort"),
+          streamFunction: () => ({ result: () => ({
+            stopReason: "toolUse", content: [{ type: "toolCall", name: "bash", arguments: {} }],
+          }) }),
+        });
+        const session = Object.assign(new sdk.AgentSession(), {
+          agent, abort() {}, dispose() {},
+          sessionManager: { getCwd: () => cwd, getSessionId: () => "session" },
+          extensionRunner: { createContext: () => ({ cwd }) },
+          async prompt() {
+            const stream = await agent.streamFunction();
+            const [toolCall] = (await stream.result()).content;
+            assert.equal((await agent.beforeToolCall({ toolCall, args: {} })).block, true);
+            return "done";
+          },
+        });
+        return { session };
+      }
+      export async function runWorker({ withSession }) {
+        await withSession({}, async session => {
+          assert.equal(await session.prompt(), "done");
+          assert.equal(await session.prompt(), "done");
+        });
+      }
+    `);
+    await runPiWorker({ ...options, application: offline, attachTimeoutMs: 100 });
+
+    // A permanent deployment error is diagnosed once; both prompts still reply
+    // and the unverifiable tool is refused locally.
+    const invalid = new AwError("sdk_protocol_version");
+    const reports = t.mock.method(process.stderr, "write", () => true);
+    const listen = t.mock.method(Instance.prototype, "listen", function () {
+      this.lastError = invalid;
+    });
+    try {
+      await runPiWorker({ ...options, application: offline, attachTimeoutMs: 100 });
+    } finally {
+      listen.mock.restore();
+      reports.mock.restore();
+    }
+    assert.equal(reports.mock.calls.filter(call =>
+      call.arguments[0] === "AW attachment degraded; cause=sdk_protocol_version\n").length, 1);
+
     // Stub crash preservation on close failure.
     await writeFile(
       application,
@@ -181,12 +437,8 @@ test(
       throw new Error("secondary_close_failure");
     };
     try {
-      await assert.rejects(runPiWorker(options), (error) => {
-        assert.ok(error instanceof AggregateError);
-        assert.equal(error.cause?.message, "primary_worker_crash");
-        assert.equal(error.errors[1]?.message, "secondary_close_failure");
-        return true;
-      });
+      await assert.rejects(runPiWorker(options), /^Error: primary_worker_crash$/);
+      await runPiWorker({ ...options, application: okApplication });
     } finally {
       Instance.prototype.close = originalClose;
     }

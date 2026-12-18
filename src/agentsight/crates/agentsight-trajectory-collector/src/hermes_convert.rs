@@ -41,7 +41,7 @@ pub(crate) struct HermesMessage {
     pub(crate) tool_call_id: Option<String>,
     pub(crate) tool_calls: Option<String>,
     pub(crate) tool_name: Option<String>,
-    pub(crate) timestamp: f64,
+    pub(crate) timestamp: Option<f64>,
     pub(crate) finish_reason: Option<String>,
     pub(crate) reasoning: Option<String>,
     pub(crate) reasoning_content: Option<String>,
@@ -95,10 +95,10 @@ pub(crate) fn convert_session(
         "hermes_session_id".into(),
         Value::String(session.id.clone()),
     );
-    if let Some(parent) = &session.parent_session_id {
+    if let Some(parent) = parent_session_id(session) {
         trajectory_extra.insert(
             "hermes_parent_session_id".into(),
-            Value::String(parent.clone()),
+            Value::String(parent.to_string()),
         );
         trajectory_extra.insert(
             "parent_session_id".into(),
@@ -145,7 +145,7 @@ fn message_step(
         step_id,
         source,
         message: content_text(message.content.as_deref()),
-        timestamp: format_timestamp(message.timestamp),
+        timestamp: message.timestamp.and_then(format_timestamp),
         model_name: None,
         reasoning_effort: None,
         reasoning_content: message
@@ -158,6 +158,7 @@ fn message_step(
         extra: Some(extra),
         llm_call_count: (message.role == "assistant").then_some(1),
         is_copied_context: None,
+        message_is_content_parts: false,
     }
 }
 
@@ -236,7 +237,7 @@ fn attach_tool_result(
                 call.tool_call_id = id;
             }
             result.source_call_id = Some(call.tool_call_id.clone());
-            if let Some(timestamp) = format_timestamp(message.timestamp) {
+            if let Some(timestamp) = message.timestamp.and_then(format_timestamp) {
                 call.extra
                     .get_or_insert_with(HashMap::new)
                     .insert("result_timestamp".into(), Value::String(timestamp));
@@ -255,7 +256,7 @@ fn attach_tool_result(
         step_id: steps.len() + 1,
         source: StepSource::Agent,
         message: String::new(),
-        timestamp: format_timestamp(message.timestamp),
+        timestamp: message.timestamp.and_then(format_timestamp),
         model_name: None,
         reasoning_effort: None,
         reasoning_content: None,
@@ -267,6 +268,7 @@ fn attach_tool_result(
         extra: None,
         llm_call_count: None,
         is_copied_context: None,
+        message_is_content_parts: false,
     });
 }
 
@@ -388,12 +390,30 @@ pub(crate) fn timestamp_ns(timestamp: f64) -> i64 {
     }
 }
 
+fn parent_session_id(session: &HermesSession) -> Option<&str> {
+    session
+        .parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+}
+
+pub(crate) fn is_subagent(session: &HermesSession) -> bool {
+    parent_session_id(session).is_some()
+}
+
 pub(crate) fn source_fingerprint(
     schema_version: Option<i64>,
     session: &HermesSession,
     messages: &[HermesMessage],
 ) -> i64 {
     let mut hasher = DefaultHasher::new();
+    // Domain tag child sessions so legacy unchanged rows stored with
+    // `is_subagent = 0` invalidate their scan state while main sessions keep
+    // identical fingerprints.
+    if is_subagent(session) {
+        "hermes-subagent-v1".hash(&mut hasher);
+    }
     schema_version.hash(&mut hasher);
     session.id.hash(&mut hasher);
     session.source.hash(&mut hasher);
@@ -429,7 +449,7 @@ pub(crate) fn source_fingerprint(
         message.tool_call_id.hash(&mut hasher);
         message.tool_calls.hash(&mut hasher);
         message.tool_name.hash(&mut hasher);
-        message.timestamp.to_bits().hash(&mut hasher);
+        message.timestamp.map(f64::to_bits).hash(&mut hasher);
         message.finish_reason.hash(&mut hasher);
         message.reasoning.hash(&mut hasher);
         message.reasoning_content.hash(&mut hasher);
