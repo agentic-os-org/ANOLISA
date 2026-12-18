@@ -125,12 +125,21 @@ pub fn ensure_state_dir(path: &Path) -> std::io::Result<()> {
 /// sidecar is a symbolic link, a non-regular file, or is replaced during
 /// tightening.
 pub fn ensure_private_database_file(path: &Path) -> std::io::Result<()> {
+    prepare_private_database_file(path, true)
+}
+
+/// Apply the writer policy without creating a missing file when reopening a database.
+pub(crate) fn prepare_private_database_file(path: &Path, create: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::fs::OpenOptions;
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::fs::PermissionsExt;
 
+        if !create {
+            restrict_existing_file(path, "database", false, set_file_mode_0600)?;
+            return restrict_database_sidecars(path);
+        }
         restrict_database_sidecars(path)?;
 
         match OpenOptions::new()
@@ -153,7 +162,7 @@ pub fn ensure_private_database_file(path: &Path) -> std::io::Result<()> {
                     || (error.kind() == std::io::ErrorKind::PermissionDenied
                         && std::fs::symlink_metadata(path).is_ok()) =>
             {
-                restrict_existing_file(path, "stats database", false, set_file_mode_0600)?;
+                restrict_existing_file(path, "database", false, set_file_mode_0600)?;
             }
             Err(error) => return Err(error),
         }
@@ -161,7 +170,7 @@ pub fn ensure_private_database_file(path: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, create);
         Ok(())
     }
 }
@@ -234,7 +243,7 @@ fn apply_owner_only_fd(file: &std::fs::File, path: &Path, mode: u32) -> std::io:
         return Err(std::io::Error::new(
             error.kind(),
             format!(
-                "cannot restrict stats database '{}' to 0600: {error}",
+                "cannot restrict database '{}' to 0600: {error}",
                 path.display()
             ),
         ));

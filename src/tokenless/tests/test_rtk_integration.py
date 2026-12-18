@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -281,12 +282,56 @@ class RtkIntegrationTest(unittest.TestCase):
                     self.assertEqual(result["disposition"], "passthrough")
                     self.assertEqual(result["output"], content)
 
+    @unittest.skipUnless(os.name == "posix", "Unix file modes")
+    def test_private_receipts_survive_registration_reporting_and_consumption(self) -> None:
+        data_dir = self.root / "tokenless"
+        data_dir.mkdir()
+        data_dir.chmod(0o755)
+        database = data_dir / "rtk-outcomes.db"
+        content = "unchanged tool output"
+        (self.root / "clean.txt").write_text(content)
+
+        for mode in (None, 0o644, 0o600):
+            with self.subTest(existing_mode=mode):
+                if mode is not None:
+                    database.chmod(mode)
+                command = self.rewrite_command("cat clean.txt")
+                self.assertEqual(database.stat().st_mode & 0o777, 0o600)
+                with closing(sqlite3.connect(database)) as db:
+                    # Hold the WAL open across the embedded RTK writer and PostTool.
+                    db.execute("PRAGMA journal_mode=WAL")
+                    self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone(), (1,))
+                    files = [database, data_dir / "rtk-outcomes.db-wal",
+                             data_dir / "rtk-outcomes.db-shm"]
+                    if mode == 0o644:
+                        for path in files:
+                            path.chmod(mode)
+                    self.assertEqual(self.execute(command), content)
+                    for path in files:
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+                    self.assertEqual(db.execute("SELECT changed FROM outcomes").fetchall(), [(0,)])
+                    self.post_rtk(content, command)
+                    self.assertEqual(db.execute("SELECT count(*) FROM calls").fetchone(), (0,))
+                self.assertEqual(data_dir.stat().st_mode & 0o777, 0o755)
+
+    @unittest.skipUnless(os.name == "posix", "Unix sidecar policy")
+    def test_unsafe_receipt_sidecar_skips_tracking_but_runs_command(self) -> None:
+        data_dir = self.root / "tokenless"
+        data_dir.mkdir()
+        (data_dir / "rtk-outcomes.db-journal").mkdir()
+        (self.root / "clean.txt").write_text("original output")
+        command = self.rewrite_command("cat clean.txt", tracked=False)
+        self.assertEqual(self.execute(command), "original output")
+        self.assertFalse((data_dir / "rtk-outcomes.db").exists())
+
     def test_rtk_receipt_failure_does_not_pollute_tool_output(self) -> None:
         content = "unchanged tool output"
         (self.root / "clean.txt").write_text(content)
         command = self.rewrite_command("cat clean.txt")
         database = self.root / "tokenless/rtk-outcomes.db"
         database.unlink()
+        self.assertEqual(self.execute(command), content)
+        self.assertFalse(database.exists())
         database.mkdir()
         result = subprocess.run(["/bin/sh", "-c", command], cwd=self.root, env=self.env,
                                 text=True, capture_output=True, timeout=30)
