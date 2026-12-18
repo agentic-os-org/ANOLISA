@@ -394,8 +394,10 @@ snapshot verification does not use this business-root entry point.
 
 Scan captures at most 2,000 regular files / 50 MiB / 10,000 directories / depth 32, excluding `.git` and `.skill-meta`.
 It scans a private staging tree, retains original symlink classifications for static findings,
-and rechecks live bytes, ordinary executable bits, directories, links and root identity after
-the temporary snapshot is written and verified, immediately before publication. Snapshots retain empty directories and strip setuid/setgid bits. A new snapshot is
+and rechecks live bytes, retained file mode bits, directories, links and root identity after
+the temporary snapshot is written and verified, immediately before publication. Snapshots retain empty
+directories. Regular files keep their permission bits except group and other write bits, and all
+special mode bits are stripped. Existing snapshots are not rewritten. A new snapshot is
 published before its signed version record and `latest.json`; each file uses an exclusive temporary
 file, fsync and atomic rename. An interrupted multi-file publication is detectable. Reconciliation
 and rollback orchestration are delivered in batch four, not claimed by this batch.

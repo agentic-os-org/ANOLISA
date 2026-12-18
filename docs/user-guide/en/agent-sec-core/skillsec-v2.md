@@ -318,8 +318,10 @@ agent-sec-cli skillsec activate /path/to/skill
 
 `allow` approves the selected version; `always_allow` persists the broader manual approval.
 `block` hides exposure. `rollback` restores the selected authenticated snapshot and records the
-decision; `--clear` removes the manual decision. Rollback restores files to the Skill directory
-owner so that its user can edit them afterward; privileged file mode bits are stripped.
+decision; `--clear` removes the manual decision. New snapshots retain regular-file permissions
+except for special mode bits and write access for group and other users. Rollback restores the
+snapshot's retained permissions and assigns files to the Skill directory owner. Existing snapshots
+are not rewritten and do not recover permissions lost when they were created.
 
 Export writes `snapshot/`, `manifest.json` and `findings.json` to an empty caller-owned directory.
 The CLI creates missing export directories as the caller with mode 0700 and leaves existing
