@@ -632,7 +632,9 @@ require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in 
 require_literal src/agentsight/packaging/systemd/agentsight.service.in "UMask=0077"
 require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in "UMask=0077"
 require_literal src/agentsight/packaging/systemd/agentsight.service.in "ExecStart=@BINDIR@/agentsight-start"
-require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in "ExecStart=@BINDIR@/agentsight-enforcer"
+require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in "ExecStart=@BINDIR@/agentsight-start --enforcer"
+require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in "StartLimitIntervalSec=300"
+require_literal src/agentsight/packaging/systemd/agentsight-enforcer.service.in "StartLimitBurst=3"
 
 require_literal distribution/anolisa/manifests/components/agentsight/component.toml \
     'source = "bin/agentsight-enforcer"'
