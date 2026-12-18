@@ -9,6 +9,11 @@ finishes before retrying. If it reports `Cannot lock OpenClaw config`, check
 directory permissions and local filesystem locking support first. Keep the
 existing configuration and backup in place.
 
+If the installer reports `unpaired Unicode surrogate`, check for a truncated
+character in the existing JSON or the supplied settings. Correct the value
+and retry. If writing the temporary config fails, the installer leaves
+`openclaw.json` and any existing `openclaw.json.bak` unchanged.
+
 For a retry, run the same entry script. It checks Node.js/npm, installs
 missing prerequisites with `dnf`/`yum` on Alibaba Cloud Linux 4 or Anolis-like
 images, installs OpenClaw with npm, writes config, and restarts the gateway.
