@@ -251,6 +251,7 @@ def load(path, input_index=1):
                     "selected": len(selected) if selected is not None else None,
                     "resolved": resolved,
                     "submitted": submitted,
+                    "harness_errors": len(error_ids or ()),
                     "status": "completed_no_predictions"
                     if no_predictions
                     else "scored"
@@ -272,6 +273,10 @@ def load(path, input_index=1):
                 if count(meta.get("run_count")) is not None and meta["run_count"] > 1:
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":
-                    row.notes.append("选定任务保留在分母清单中；未完成评分不发布解决率")
+                    row.notes.append(
+                        f"{len(error_ids)} 个已提交任务缺少 harness 判定；不发布解决率"
+                        if error_ids
+                        else "选定任务保留在分母清单中；未完成评分不发布解决率"
+                    )
                 rows.append(row)
     return rows

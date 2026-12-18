@@ -214,6 +214,38 @@ def test_metadata_only_shard_reports_invalid_predictions(
     assert not output.exists()
 
 
+def test_allow_legacy_does_not_parse_unused_predictions(tmp_path: Path) -> None:
+    run = tmp_path / "host1/out/repeat-1/arm-a/run"
+    write_json(
+        run.parent / "selection.json",
+        {"instance_ids": ["solved", "timeout"], "attempt_complete": True},
+    )
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "preds.json").write_bytes(b'{"truncated":')
+    evaluation = tmp_path / "host1/eval/repeat-1-arm-a"
+    write_json(
+        evaluation / "evaluate/model.legacy.json",
+        {"resolved_ids": ["solved"], "submitted_instances": 1, "completed_instances": 1},
+    )
+    output = tmp_path / "solve_rate.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-X", "utf8", str(SOLVE_RATE),
+            "--evals", str(tmp_path), "--allow-legacy", "--out", str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(output.read_text(encoding="utf-8"))["per_repeat_arm"]["repeat1-arma"][
+        "solve_rate_pct"
+    ] == 50.0
+
+
 @pytest.mark.parametrize("suffix", [".old", ".backup"])
 def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) -> None:
     evals, runs = "evals [a]", "runs [a]"

@@ -769,12 +769,15 @@ def test_l4_harness_errors_render_as_unscored(tmp_path):
     assert row.task["selected"] == 3
     assert row.task["resolved"] is None
     assert row.task["status"] == "unscored"
+    assert row.task["harness_errors"] == 1
     text = generate(
         parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
     )["tokenless-report_zh.md"]
     assert "官方已评分" not in text
     assert "未评分" in text
     assert "33.3%" not in text
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" in text
+    assert "未完成评分不发布解决率" not in text
 
 
 def test_l4_rejects_harness_error_without_submitted_patch(tmp_path):
@@ -871,7 +874,7 @@ def test_conflicting_l4_scores_are_not_order_dependent(tmp_path):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_matching_harness_error_snapshot_retains_verified_score(tmp_path, reverse):
+def test_matching_harness_error_snapshot_stays_unscored(tmp_path, reverse):
     import shutil
 
     from reportgen.l4 import load
@@ -889,7 +892,17 @@ def test_matching_harness_error_snapshot_retains_verified_score(tmp_path, revers
 
     rows = combine(load(paths[0]) + load(paths[1]))
     assert len(rows) == 1 and rows[0].observations == 2
-    assert rows[0].task["resolved"] == 1 and rows[0].task["status"] == "scored"
+    assert rows[0].task["resolved"] is None and rows[0].task["status"] == "unscored"
+    assert rows[0].task["harness_errors"] == 1
+    text = generate(
+        parser().parse_args(
+            ["--l4", str(paths[0]), "--l4", str(paths[1]), "--out", str(tmp_path / "generated")]
+        )
+    )["tokenless-report_zh.md"]
+    assert "官方已评分" not in text and "未评分" in text
+    assert "50.0%" not in text
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" in text
+    assert "未完成评分不发布解决率" not in text
 
 
 @pytest.mark.parametrize("reverse", [False, True])

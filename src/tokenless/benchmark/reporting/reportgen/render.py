@@ -118,6 +118,10 @@ def limitations(row):
             r"实例计量可读；不认证完整费用；未选中任务计量已排除：\d+", note
         ):
             visible.append(note)
+        elif isinstance(note, str) and re.fullmatch(
+            r"\d+ 个已提交任务缺少 harness 判定；不发布解决率", note
+        ):
+            visible.append(note)
         else:
             unknown += 1
     if unknown:

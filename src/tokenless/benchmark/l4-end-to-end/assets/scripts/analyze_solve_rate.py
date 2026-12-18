@@ -175,18 +175,12 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         verified = False
         submitted_ids = None
         predictions_digest = None
+        raw_predictions = None
         preds_path = os.path.join(run_dir, "preds.json")
         if os.path.isfile(preds_path):
             with open(preds_path, "rb") as predictions:
                 raw_predictions = predictions.read()
             predictions_digest = hashlib.sha256(raw_predictions).hexdigest()
-            try:
-                prediction_doc = json.loads(raw_predictions)
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                raise SystemExit(f"invalid predictions document: {preds_path}") from None
-            if not isinstance(prediction_doc, (dict, list)):
-                raise SystemExit(f"invalid predictions document: {preds_path}")
-            submitted_ids = submitted_instance_ids(prediction_doc)
         if marker:
             completed = marker.split()
             if len(completed) != 2 or not re.fullmatch(r"[0-9a-f]{64}", completed[0]):
@@ -235,6 +229,14 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             raise SystemExit(
                 f"evaluation report marks an empty patch as errored: {path}"
             )
+        if errors and raw_predictions is not None:
+            try:
+                prediction_doc = json.loads(raw_predictions)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise SystemExit(f"invalid predictions document: {preds_path}") from None
+            if not isinstance(prediction_doc, (dict, list)):
+                raise SystemExit(f"invalid predictions document: {preds_path}")
+            submitted_ids = submitted_instance_ids(prediction_doc)
         if errors and submitted_ids is not None and not errors <= submitted_ids:
             raise SystemExit(
                 f"evaluation error IDs are outside the submitted task set: {path}"

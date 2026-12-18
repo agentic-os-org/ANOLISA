@@ -160,10 +160,23 @@ def combine(rows):
                     raise ReportError("L4 同一输入窗口的评分证据不一致")
                 if existing.resolved_set_hash is None:
                     existing.resolved_set_hash = row.resolved_set_hash
-                if later is not None and (first is None or row.task.get("status") == "scored"):
+                first_errors = count(existing.task.get("harness_errors")) or 0
+                later_errors = count(row.task.get("harness_errors")) or 0
+                if first_errors or later_errors:
+                    # 任一观察含 harness 错误时整窗保持未评分，与 analyze_solve_rate 同口径。
+                    if not first_errors and later_errors:
+                        existing.task = deepcopy(row.task)
+                        existing.resolved_set_hash = row.resolved_set_hash
+                    else:
+                        existing.task["resolved"] = None
+                        existing.task["status"] = "unscored"
+                        existing.task["harness_errors"] = max(first_errors, later_errors)
+                elif later is not None and (first is None or row.task.get("status") == "scored"):
                     existing.task = deepcopy(row.task)
                     existing.resolved_set_hash = row.resolved_set_hash
-                if existing.task.get("status") != "unscored":
+                if existing.task.get("status") != "unscored" or (
+                    count(existing.task.get("harness_errors")) or 0
+                ) > 0:
                     existing.notes = [
                         note
                         for note in existing.notes
