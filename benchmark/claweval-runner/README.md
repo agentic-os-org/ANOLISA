@@ -463,7 +463,7 @@ and preserves its metadata/grouping/order.
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
-| `scripts/run_integration_test.py` | End-to-end integration test with timestamp & score checks |
+| `scripts/run_integration_test.py` | Check `batch_results.json` and `batch_summary.json` in the directory containing the new or updated task traces for each backend. In `--mode both`, both batches must pass. |
 | `scripts/run_task_compare.py` | Compare native and ce-runner traces. For a single task or explicit `--batch --tasks` list, the script exits with status 1 if a requested mode produces no new or updated trace for a task. |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |

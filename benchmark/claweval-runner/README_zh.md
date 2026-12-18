@@ -412,7 +412,7 @@ python scripts/list_tasks.py --prefix T --difficulty hard --tag general
 | `scripts/setup_env.py` | 一键环境搭建(见上表) |
 | `scripts/configure_model.py` | 配置模型 API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | 为 ce-runner 配置 openclaw 设置 |
-| `scripts/run_integration_test.py` | 端到端集成测试,含时间戳与分数校验 |
+| `scripts/run_integration_test.py` | 在各后端本次新增或更新的任务轨迹所在目录中校验 `batch_results.json` 和 `batch_summary.json`。使用 `--mode both` 时，两个批次都必须通过检查。 |
 | `scripts/run_task_compare.py` | 对比原生模式和 ce-runner 的轨迹。运行单个任务或通过 `--batch --tasks` 指定任务时，若所选模式中有任务未生成或更新轨迹，脚本以状态码 1 退出。 |
 | `scripts/list_tasks.py` | 按前缀(T/M/C)和难度列出任务 |
 | `scripts/debug_task.py` | 单任务交互式调试,输出详细信息 |
