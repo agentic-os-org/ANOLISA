@@ -1000,9 +1000,14 @@ def node_major():
         return 0
 
 
+def _is_root():
+    geteuid = getattr(os, "geteuid", None)
+    return geteuid is not None and geteuid() == 0
+
+
 def sudo_command(cmd):
     resolved_cmd = resolve_command(cmd)
-    if os.geteuid() == 0:
+    if _is_root():
         return resolved_cmd
     sudo_bin = find_command("sudo")
     if not sudo_bin:
@@ -1016,6 +1021,12 @@ def has_package_manager():
 
 def dependency_precheck(args):
     print("\n--- Dependency precheck ---\n")
+    print(f"  python={sys.version.split()[0]}")
+
+    if args.skip_install_openclaw and args.skip_gateway and not args.install_dingtalk_plugin:
+        print("  install_openclaw=skipped")
+        print("\nDependency precheck passed.")
+        return
 
     issues = []
     actions = []
@@ -1023,7 +1034,7 @@ def dependency_precheck(args):
     node_ok = command_exists("node") and node_major() >= 22
     npm_ok = command_exists("npm")
     openclaw_ok = command_exists("openclaw") and not args.force_install_openclaw
-    can_sudo = os.geteuid() == 0 or command_exists("sudo")
+    can_sudo = _is_root() or command_exists("sudo")
 
     node_status = (
         f"{command_output(['node', '--version'])} major={node_major()}"
@@ -1036,7 +1047,6 @@ def dependency_precheck(args):
     )
     package_manager = "dnf" if command_exists("dnf") else "yum" if command_exists("yum") else "missing"
 
-    print(f"  python={sys.version.split()[0]}")
     print(f"  node={node_status}")
     print(f"  npm={npm_status}")
     print(f"  openclaw={openclaw_status}")
@@ -1162,7 +1172,7 @@ def npm_install_openclaw(args):
     if args.npm_registry:
         env["NPM_CONFIG_REGISTRY"] = args.npm_registry
 
-    if os.geteuid() == 0:
+    if _is_root():
         run_command(
             ["npm", "install", "-g", args.openclaw_package],
             env=env,

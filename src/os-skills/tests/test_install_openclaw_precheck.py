@@ -182,6 +182,41 @@ class OpenClawPrecheckTests(unittest.TestCase):
         actions["install_dingtalk_plugin"].assert_not_called()
         actions["install_openclaw"].assert_not_called()
 
+    def test_config_only_skips_host_probes_for_precheck_and_write(self) -> None:
+        config = self.root / "openclaw.json"
+        argv = [
+            str(SCRIPT), "--skip-install-openclaw", "--skip-gateway",
+            "--config", str(config),
+        ]
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
+            patch.object(
+                self.installer, "find_command", side_effect=AssertionError("host tool probe")
+            ),
+            patch.object(os, "geteuid", side_effect=AssertionError("UID probe"), create=True),
+            redirect_stdout(io.StringIO()),
+        ):
+            with patch.object(sys, "argv", [*argv, "--precheck-only"]):
+                self.installer.main()
+            self.assertFalse(config.exists())
+
+            offline = [*argv, "--skip-preflight", "--api-key", "test-placeholder-key"]
+            with patch.object(sys, "argv", offline):
+                self.installer.main()
+            self.assertIn("models", json.loads(config.read_bytes()))
+
+    def test_missing_geteuid_does_not_grant_root(self) -> None:
+        with (
+            patch.object(os, "geteuid", None, create=True),
+            patch.object(self.installer, "find_command", return_value=""),
+            patch.object(self.installer, "run_command") as run,
+        ):
+            with self.assertRaisesRegex(SystemExit, "sudo is required"):
+                self.installer.sudo_command(["dnf", "install", "nodejs"])
+            with self.assertRaisesRegex(SystemExit, "sudo is required"):
+                self.installer.npm_install_openclaw(MagicMock(npm_registry=""))
+            run.assert_not_called()
+
     def test_dry_run_previews_missing_cli_actions_without_writing(self) -> None:
         for name, options, expected_action in (
             ("gateway", (), "start_gateway"),
@@ -217,7 +252,7 @@ class OpenClawPrecheckTests(unittest.TestCase):
                 with (
                     patch.dict(os.environ, {"HOME": str(self.home)}, clear=True),
                     patch.object(sys, "argv", argv),
-                    patch.object(os, "geteuid", return_value=1000),
+                    patch.object(os, "geteuid", return_value=1000, create=True),
                     patch.object(
                         self.installer,
                         "find_command",

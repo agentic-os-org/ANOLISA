@@ -116,8 +116,10 @@ When installation is skipped, starting Gateway or installing the DingTalk plugin
 requires an existing OpenClaw CLI. A missing CLI stops the precheck before model
 pre-flight or configuration changes. To generate configuration only, combine
 `--skip-install-openclaw` with `--skip-gateway` and omit
-`--install-dingtalk-plugin`. Configuration-only runs and `--dry-run` previews
-remain available without the CLI.
+`--install-dingtalk-plugin`. In this mode the dependency precheck skips local
+commands and installation privilege checks. The model pre-flight still runs
+before writing unless you pass `--skip-preflight`. You can also use `--dry-run`
+without the CLI.
 
 Local installers take turns reading, merging and writing the OpenClaw
 configuration. On POSIX systems, this also applies to different config files
