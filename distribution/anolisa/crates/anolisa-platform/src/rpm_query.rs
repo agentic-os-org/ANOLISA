@@ -99,6 +99,7 @@ impl<R: CommandRunner> RpmPackageQuery<R> {
     ///   drift the caller should surface rather than silently treat as
     ///   "no units".
     pub fn list_files(&self, package: &str) -> Result<Vec<String>, PackageQueryError> {
+        validate_package_arg(package)?;
         let out = self
             .runner
             .run(RPM, &["-q", "--list", package])
@@ -276,6 +277,7 @@ fn is_expected_miss(out: &CommandOutput, expected: &[&str]) -> bool {
 impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
     /// Presence does not require a single installed version or parsed metadata.
     fn is_installed(&self, package: &str) -> Result<bool, PackageQueryError> {
+        validate_package_arg(package)?;
         let out = self
             .runner
             .run(RPM, &["-q", package])
@@ -304,6 +306,7 @@ impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
     }
 
     fn query_installed(&self, package: &str) -> Result<Option<PackageInfo>, PackageQueryError> {
+        validate_package_arg(package)?;
         let out = self
             .runner
             .run(RPM, &["-q", "--qf", INSTALLED_QF, package])
@@ -334,6 +337,7 @@ impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
     }
 
     fn what_provides_installed(&self, capability: &str) -> Result<Vec<String>, PackageQueryError> {
+        validate_capability_arg(capability)?;
         let out = self
             .runner
             .run(
@@ -379,6 +383,7 @@ impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
         &self,
         package: &str,
     ) -> Result<Vec<String>, PackageQueryError> {
+        validate_package_arg(package)?;
         let out = self
             .runner
             .run(RPM, &["-q", "--provides", package])
@@ -405,6 +410,26 @@ impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
     ) -> Result<Vec<String>, PackageQueryError> {
         Ok(self.snapshot()?.capabilities(package))
     }
+}
+
+fn validate_package_arg(package: &str) -> Result<(), PackageQueryError> {
+    crate::package_manager::validate_package_spec(package).map_err(|stderr| {
+        PackageQueryError::QueryFailed {
+            command: RPM.to_string(),
+            code: None,
+            stderr,
+        }
+    })
+}
+
+fn validate_capability_arg(capability: &str) -> Result<(), PackageQueryError> {
+    crate::package_manager::validate_capability_spec(capability).map_err(|stderr| {
+        PackageQueryError::QueryFailed {
+            command: RPM.to_string(),
+            code: None,
+            stderr,
+        }
+    })
 }
 
 fn dedup_nonempty_lines(stdout: &str) -> Vec<String> {
@@ -1269,5 +1294,32 @@ mod tests {
             err,
             PackageQueryError::CommandMissing { command } if command == RPM
         ));
+    }
+
+    #[test]
+    fn rejects_option_injection_before_invoking_rpm() {
+        let q = query_with_rpm("never-called", FakeOutcome::Err(io::ErrorKind::NotFound));
+        for bad in ["--eval=%(id)", "-qa", "", "pkg\n--qf"] {
+            assert!(matches!(
+                q.list_files(bad),
+                Err(PackageQueryError::QueryFailed { code: None, .. })
+            ));
+            assert!(matches!(
+                q.is_installed(bad),
+                Err(PackageQueryError::QueryFailed { code: None, .. })
+            ));
+            assert!(matches!(
+                q.query_installed(bad),
+                Err(PackageQueryError::QueryFailed { code: None, .. })
+            ));
+            assert!(matches!(
+                q.what_provides_installed(bad),
+                Err(PackageQueryError::QueryFailed { code: None, .. })
+            ));
+            assert!(matches!(
+                q.provided_capabilities_installed(bad),
+                Err(PackageQueryError::QueryFailed { code: None, .. })
+            ));
+        }
     }
 }

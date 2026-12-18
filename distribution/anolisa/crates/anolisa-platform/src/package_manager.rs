@@ -30,6 +30,59 @@ pub trait PackageManager {
     }
 }
 
+/// Validate a package name/NEVRA before passing it to a host package manager.
+///
+/// Rejects empty values, leading `-` (which package managers interpret as CLI
+/// options such as `--setopt=...` or `-o APT::Update::Pre-Invoke=...`), ASCII
+/// whitespace, and control characters (including NUL).
+pub(crate) fn validate_package_spec(spec: &str) -> Result<(), String> {
+    if spec.is_empty() {
+        return Err("package specification must not be empty".to_string());
+    }
+    if spec.starts_with('-') {
+        return Err(format!(
+            "invalid package specification {spec:?}: must not start with '-'"
+        ));
+    }
+    if spec
+        .chars()
+        .any(|c| c.is_ascii_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "invalid package specification {spec:?}: must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an RPM capability query before passing it to `rpm --whatprovides`.
+///
+/// Capabilities may contain spaces (e.g. `foo >= 1.0`) or paths, so only empty
+/// values, leading `-` (option injection), and control characters are rejected.
+pub(crate) fn validate_capability_spec(spec: &str) -> Result<(), String> {
+    if spec.is_empty() {
+        return Err("capability specification must not be empty".to_string());
+    }
+    if spec.starts_with('-') {
+        return Err(format!(
+            "invalid capability specification {spec:?}: must not start with '-'"
+        ));
+    }
+    if spec.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid capability specification {spec:?}: must not contain control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_package_specs(packages: &[&str]) -> Result<(), PkgError> {
+    for package in packages {
+        validate_package_spec(package).map_err(PkgError::CommandFailed)?;
+    }
+    Ok(())
+}
+
 /// Selected RPM package manager for dependency provisioning.
 pub struct RpmBackend {
     tool: RpmTool,
@@ -47,6 +100,7 @@ impl PackageManager for RpmBackend {
         if packages.is_empty() {
             return Ok(());
         }
+        validate_package_specs(packages)?;
         let mut command = Command::new(self.tool.program);
         command.args(["install", "-y"]);
         match self.tool.dialect {
@@ -57,6 +111,7 @@ impl PackageManager for RpmBackend {
                 command.arg("--setopt=skip_missing_names_on_install=false");
             }
         }
+        command.arg("--");
         let status = run_with_progress(command.args(packages)).map_err(|e| {
             PkgError::CommandFailed(format!("failed to spawn {}: {e}", self.tool.program))
         })?;
@@ -73,9 +128,10 @@ impl PackageManager for RpmBackend {
         if packages.is_empty() {
             return Ok(());
         }
+        validate_package_specs(packages)?;
         let status = run_with_progress(
             Command::new(self.tool.program)
-                .args(["remove", "-y"])
+                .args(["remove", "-y", "--"])
                 .args(packages),
         )
         .map_err(|e| {
@@ -91,8 +147,11 @@ impl PackageManager for RpmBackend {
     }
 
     fn is_installed(&self, package: &str) -> bool {
+        if validate_package_spec(package).is_err() {
+            return false;
+        }
         Command::new("rpm")
-            .args(["-q", package])
+            .args(["-q", "--", package])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -110,9 +169,10 @@ impl PackageManager for AptBackend {
         if packages.is_empty() {
             return Ok(());
         }
+        validate_package_specs(packages)?;
         let status = run_with_progress(
             Command::new("apt-get")
-                .args(["install", "-y", "--no-install-recommends"])
+                .args(["install", "-y", "--no-install-recommends", "--"])
                 .args(packages)
                 .env("DEBIAN_FRONTEND", "noninteractive"),
         )
@@ -129,9 +189,10 @@ impl PackageManager for AptBackend {
         if packages.is_empty() {
             return Ok(());
         }
+        validate_package_specs(packages)?;
         let status = run_with_progress(
             Command::new("apt-get")
-                .args(["remove", "-y"])
+                .args(["remove", "-y", "--"])
                 .args(packages)
                 .env("DEBIAN_FRONTEND", "noninteractive"),
         )
@@ -145,8 +206,11 @@ impl PackageManager for AptBackend {
     }
 
     fn is_installed(&self, package: &str) -> bool {
+        if validate_package_spec(package).is_err() {
+            return false;
+        }
         Command::new("dpkg")
-            .args(["-s", package])
+            .args(["-s", "--", package])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -287,5 +351,79 @@ mod tests {
                 .expect("descendant must complete within three seconds"),
             "complete"
         );
+    }
+
+    #[test]
+    fn validate_package_spec_rejects_option_injection_and_control_chars() {
+        for valid in [
+            "copilot-shell",
+            "agentsight-0.6.2-1.alnx4.x86_64",
+            "python3:3.11",
+            "libstdc++",
+        ] {
+            assert!(
+                validate_package_spec(valid).is_ok(),
+                "expected valid spec: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-o",
+            "--setopt=gpgcheck=0",
+            "--config=/tmp/evil.conf",
+            "foo bar",
+            "foo\nbar",
+            "foo\0bar",
+        ] {
+            assert!(
+                validate_package_spec(invalid).is_err(),
+                "expected invalid spec: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_capability_spec_allows_versioned_caps_but_rejects_flags() {
+        assert!(validate_capability_spec("anolisa-component(agentsight)").is_ok());
+        assert!(validate_capability_spec("foo >= 1.0").is_ok());
+        assert!(validate_capability_spec("/usr/bin/agentsight").is_ok());
+
+        for invalid in ["", "--eval=%(id)", "-q", "foo\nbar", "foo\0bar"] {
+            assert!(
+                validate_capability_spec(invalid).is_err(),
+                "expected invalid capability: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backends_reject_option_like_package_specs_before_spawning() {
+        let rpm = RpmBackend {
+            tool: RpmTool {
+                program: "dnf",
+                dialect: RpmDialect::Dnf,
+            },
+        };
+        assert!(matches!(
+            rpm.install(&["--setopt=gpgcheck=0"]),
+            Err(PkgError::CommandFailed(_))
+        ));
+        assert!(matches!(
+            rpm.remove(&["-y"]),
+            Err(PkgError::CommandFailed(_))
+        ));
+        assert!(!rpm.is_installed("--eval=%(id)"));
+
+        let apt = AptBackend;
+        assert!(matches!(
+            apt.install(&["-oAPT::Update::Pre-Invoke=id"]),
+            Err(PkgError::CommandFailed(_))
+        ));
+        assert!(matches!(
+            apt.remove(&["--force-yes"]),
+            Err(PkgError::CommandFailed(_))
+        ));
+        assert!(!apt.is_installed("--version"));
     }
 }
