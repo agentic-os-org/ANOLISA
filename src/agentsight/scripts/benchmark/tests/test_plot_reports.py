@@ -345,3 +345,12 @@ def test_rolling_rss_slope_keeps_both_window_boundaries(
 
     assert rolling_times == expected_times
     assert slopes == pytest.approx([10800.0, 10800.0, 10800.0])
+
+
+def test_duplicate_times_use_one_reading_for_both_adjacent_segments():
+    from plot_ab_comparison import align_series
+
+    grid, base, opt = align_series([0, 1, 1, 2], [0, 80, 20, 40], [0.5, 1.5], [10, 30])
+    assert grid == [0, 0.5, 1, 1.5, 2]
+    assert base == [0, 10, 20, 30, 40]
+    assert opt == [None, 10, 20, 30, None]
