@@ -22,6 +22,7 @@ import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -282,6 +283,53 @@ def test_save_env_snapshot_preserves_json_and_disambiguates_duplicate_names(
 
 
 # ── execute_task_sandbox teardown & dynamic OPENCLAW_CONFIG ───────────────────
+
+
+@pytest.mark.parametrize("reset_status", [204, 503])
+def test_single_task_clears_probe_before_gateway_start(
+    tmp_path, monkeypatch, reset_status
+):
+    from ce_runner import infra, sandbox
+
+    task = tmp_path / "task.yaml"
+    task.write_text(
+        "task_id: T_PROBE\nservices:\n  - name: contacts\n    port: 9103\n"
+        "    health_check: http://localhost:9103/contacts/search\n"
+        "    reset_endpoint: http://localhost:9103/contacts/reset\n",
+        encoding="utf-8",
+    )
+    definition = SimpleNamespace(task_id="T_PROBE", sandbox_files=[])
+    runner = Mock()
+    runner.start_container.return_value = SimpleNamespace(sandbox_url="unused")
+    runner.inject_files.return_value = 0
+    _install_fake_claw_eval(monkeypatch, definition, Mock(return_value=runner))
+    monkeypatch.setattr(
+        infra, "configure_tools", Mock(return_value=("agent", None, None))
+    )
+    monkeypatch.setattr(infra, "cleanup_mock_services", Mock())
+    monkeypatch.setattr(infra, "kill_mcp_bridges", Mock())
+    gateway = Mock(return_value=False)
+    monkeypatch.setattr(infra, "restart_gateway", gateway)
+
+    audit = []
+
+    def post(url, **kwargs):
+        if url.endswith("/search"):
+            audit.append("search")
+            return httpx.Response(200)
+        if reset_status == 204:
+            audit.clear()
+        return httpx.Response(reset_status)
+
+    monkeypatch.setattr(httpx, "post", post)
+    result = sandbox.execute_task_sandbox(str(task), str(tmp_path), str(tmp_path), {})
+    runner.stop_container.assert_called_once()
+    if reset_status == 204:
+        gateway.assert_called_once()
+        assert audit == []
+    else:
+        gateway.assert_not_called()
+        assert "reset contacts returned HTTP 503" in result["error"]
 
 
 def test_execute_task_sandbox_stops_container_and_cleans_resources_on_teardown_failure(

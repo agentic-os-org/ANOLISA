@@ -369,8 +369,9 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                     task_yaml, sandbox_url=sandbox_url
                 )
             cleanup_mock_services()
-            reset_services(task_yaml)
             start_mock_services(task_yaml, task_dir)
+            # The pinned services record successful health probes in their audit.
+            reset_services(task_yaml, after_start=True)
 
             active_config_path = _resolve_config_path(config_path, context=tool_ctx)
             try:

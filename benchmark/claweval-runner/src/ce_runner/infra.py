@@ -670,14 +670,15 @@ def kill_mcp_bridges(task_yaml: str | None = None) -> int:
     return len(reaped)
 
 
-def reset_services(task_yaml: str = None):
+def reset_services(task_yaml: str | None = None, *, after_start: bool = False):
     """Reset remaining services via reset endpoints.
 
     If *task_yaml* is given, reset endpoints are read from the task YAML
-    (preferred).  Otherwise falls back to the hardcoded ``RESET_PATHS``.
+    (preferred). After startup, a probed service must clear its audit.
+    Without task YAML, fall back to the hardcoded ``RESET_PATHS``.
     """
     if task_yaml:
-        reset_services_with_offset(task_yaml, port_offset=0)
+        reset_services_with_offset(task_yaml, port_offset=0, after_start=after_start)
         return
     for port, path in RESET_PATHS.items():
         try:
