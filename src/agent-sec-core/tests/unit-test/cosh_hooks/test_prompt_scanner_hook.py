@@ -387,3 +387,21 @@ class TestScanModeDiagnostics:
 
     def test_unset_scan_mode_stays_silent(self):
         assert _run_hook_process(None).stderr == ""
+
+
+class TestNonDictStdinPayloads:
+    """Valid non-object JSON on stdin must fail open instead of crashing."""
+
+    @pytest.mark.parametrize("raw_payload", ["null", "[]", '"hello"', "123"])
+    def test_non_dict_stdin_allows_without_crashing(self, raw_payload: str) -> None:
+        proc = subprocess.run(
+            [sys.executable, _COSH_HOOK],
+            input=raw_payload,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Hook stderr: {proc.stderr}"
+        assert json.loads(proc.stdout) == {"decision": "allow"}
+        assert proc.stderr == ""
