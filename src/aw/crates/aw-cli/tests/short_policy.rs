@@ -176,6 +176,106 @@ fn short_policy_runs_through_init_validate_show_and_descriptor() {
 }
 
 #[test]
+fn default_binding_matches_only_the_initialized_policy_filename() {
+    for (name, other) in [
+        ("aw.yaml", "aw.yml"),
+        ("aw.yml", "aw.yaml"),
+        ("aw.yaml", "aw"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let config = root.path().join(name);
+        let binding = root.path().join("aw.deployment.json");
+        let state = root.path().join("state");
+        run(&[
+            text("config"),
+            text("init"),
+            text("--short"),
+            text("--prefix"),
+            root.path().join("prefix").display().to_string(),
+            text("--config"),
+            config.display().to_string(),
+            text("--state-dir"),
+            state.display().to_string(),
+            text("--qoder"),
+            text("/bin/true"),
+        ]);
+        let document: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+        assert_eq!(document["policy_file"], name);
+        assert_eq!(
+            document["configuration"]["spec"]["daemon"]["state_dir"],
+            json!(state)
+        );
+        let checked = validate(&config);
+        assert!(checked["result"].get("schema_only").is_none());
+        let shown = run(&[
+            "config",
+            "show",
+            "--config",
+            config.to_str().unwrap(),
+            "--agent",
+            "qoder",
+        ]
+        .map(text));
+        let view: Value = serde_json::from_slice(&shown.stdout).unwrap();
+        assert_eq!(
+            view["effective_revision"],
+            checked["result"]["config_revision"]
+        );
+        // A delayed binding rename can leave both policies beside the winner's binding.
+        let retained = root.path().join(other);
+        fs::copy(&config, &retained).unwrap();
+        check_mismatched_binding(&retained, &binding, name);
+    }
+}
+
+fn check_mismatched_binding(retained: &Path, binding: &Path, winner: &str) {
+    for action in ["show", "validate"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_aw"));
+        command.args(["config", action, "--config"]).arg(retained);
+        if action == "show" {
+            command.args(["--agent", "qoder"]);
+        }
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains(winner)
+                && error.contains(retained.to_str().unwrap())
+                && error.contains("--binding"),
+            "{error}"
+        );
+        assert!(command
+            .arg("--binding")
+            .arg(binding)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+}
+
+#[test]
+fn legacy_binding_accepts_an_aw_json_filename_with_the_same_stem() {
+    let root = tempfile::tempdir().unwrap();
+    let config = initialize(root.path(), true);
+    let binding = root.path().join("aw.deployment.json");
+    let retained = root.path().join("aw.json");
+    fs::copy(&config, &retained).unwrap();
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&binding).unwrap()).unwrap();
+    assert_eq!(
+        legacy.as_object_mut().unwrap().remove("policy_file"),
+        Some(json!("aw.yaml"))
+    );
+    fs::write(binding, legacy.to_string()).unwrap();
+    assert_eq!(
+        validate(&retained)["result"]["config_revision"],
+        validate(&config)["result"]["config_revision"]
+    );
+}
+
+#[test]
 fn unbound_short_policy_validates_only_the_user_document() {
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("aw.yaml");

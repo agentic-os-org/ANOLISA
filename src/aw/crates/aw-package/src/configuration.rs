@@ -7,6 +7,8 @@ mod templates;
 
 use serde_json::Value;
 use std::{
+    fs,
+    io::ErrorKind,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
@@ -63,7 +65,12 @@ pub fn configure(settings: &Settings<'_>) -> Result<()> {
 /// The existing template still supplies target argv, Provider programs and backend
 /// locations. Only versioned capabilities declared by that template are enabled.
 pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
-    let binding_path = settings.config.with_extension("deployment.json");
+    let policy_file = settings
+        .config
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| crate::Error::Invalid("short policy requires a UTF-8 filename".into()))?;
+    let binding_path = aw_config::default_binding(settings.config);
     let capabilities = match &settings.policy {
         Policy::None => Value::Object(Default::default()),
         Policy::Template { definition, .. } => definition
@@ -163,6 +170,7 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
                 providers.insert(id.clone(), selection["select"].clone());
             }
             let deployment = serde_json::json!({
+                "policy_file":policy_file,
                 "apiVersion":"aw-deployment/v1alpha1","configuration":bound,"capabilities":manifests
             });
             let mut deployment_bytes = serde_json::to_vec_pretty(&deployment)?;
@@ -178,15 +186,40 @@ pub fn configure_short(settings: &Settings<'_>) -> Result<()> {
                 .into_bytes();
             aw_config::ShortPolicy::parse(&policy)
                 .map_err(|error| crate::Error::Invalid(error.to_string()))?;
-            paths::write_private(&binding_path, &deployment_bytes)?;
-            if let Err(error) = paths::write_private(config, &policy) {
-                let _ = std::fs::remove_file(&binding_path);
-                return Err(error);
-            }
-            Ok(())
+            publish_short(config, &policy, &binding_path, || {
+                paths::write_private(&binding_path, &deployment_bytes)
+            })
         },
         true,
     )
+}
+
+fn publish_short(
+    config: &Path,
+    policy: &[u8],
+    binding: &Path,
+    write_binding: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match fs::symlink_metadata(binding) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(crate::Error::Invalid(format!(
+                "deployment binding already exists at {}. Review it before retrying or select another configuration path",
+                binding.display()
+            )))
+        }
+    }
+
+    paths::write_private(config, policy)?;
+    // Another writer can edit or replace the policy as soon as it becomes visible.
+    write_binding().map_err(|error| {
+        crate::Error::Invalid(format!(
+            "cannot publish {}: {error}. Configuration was written to {}. Review it and move it aside before retrying",
+            binding.display(),
+            config.display()
+        ))
+    })
 }
 
 /// Hold package read ownership through configuration validation and publication.
@@ -344,6 +377,116 @@ fn entrypoint(path: &Path, access: i32, label: &str, permission: &str) -> Result
         ),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn config_conflict_prevents_any_binding_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        fs::write(&config, b"existing").unwrap();
+        let mut attempted = false;
+        let result = publish_short(&config, b"policy", &binding, || {
+            attempted = true;
+            Ok(())
+        });
+        assert!(!attempted);
+        assert!(
+            matches!(result, Err(crate::Error::Io(error)) if error.kind() == ErrorKind::AlreadyExists)
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"existing");
+        assert!(!binding.exists());
+    }
+
+    #[test]
+    fn competing_short_policies_keep_the_winning_binding_and_both_policies() {
+        let directory = tempfile::tempdir().unwrap();
+        let loser = directory.path().join("aw.yml");
+        let winner = directory.path().join("aw.yaml");
+        let binding = aw_config::default_binding(&loser);
+        assert_eq!(binding, aw_config::default_binding(&winner));
+        let result = publish_short(&loser, b"first", &binding, || {
+            publish_short(&winner, b"second", &binding, || {
+                paths::write_private(&binding, br#"{"policy_file":"aw.yaml"}"#)
+            })?;
+            paths::write_private(&binding, br#"{"policy_file":"aw.yml"}"#)
+        });
+        assert!(result.unwrap_err().to_string().contains("cannot publish"));
+        assert_eq!(fs::read(loser).unwrap(), b"first");
+        assert_eq!(fs::read(winner).unwrap(), b"second");
+        assert_eq!(fs::read(binding).unwrap(), br#"{"policy_file":"aw.yaml"}"#);
+    }
+
+    #[test]
+    fn binding_failure_keeps_the_published_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        let error = publish_short(&config, b"policy", &binding, || {
+            Err(std::io::Error::other("binding write failed").into())
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read(&config).unwrap(), b"policy");
+        assert!(!binding.exists());
+        assert!(error.contains(&format!(
+            "cannot publish {}: binding write failed",
+            binding.display()
+        )));
+        assert!(error.contains(&format!(
+            "Configuration was written to {}",
+            config.display()
+        )));
+        assert!(error.contains("move it aside before retrying"));
+    }
+
+    fn check_binding_race(edit: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("aw.yaml");
+        let binding = config.with_extension("deployment.json");
+        let error = publish_short(&config, b"policy", &binding, || {
+            assert_eq!(fs::read(&config)?, b"policy");
+            edit(&config)?;
+            fs::write(&binding, b"existing")?;
+            paths::write_private(&binding, b"deployment")
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(fs::read(&config).unwrap(), b"edited");
+        assert_eq!(fs::read(&binding).unwrap(), b"existing");
+        assert!(error.contains(binding.to_str().unwrap()));
+        assert!(error.contains(config.to_str().unwrap()));
+        assert!(error.contains("move it aside before retrying"));
+    }
+
+    #[test]
+    fn binding_failure_preserves_a_renamed_replacement() {
+        check_binding_race(|config| {
+            let replacement = config.with_extension("new");
+            fs::write(&replacement, b"edited")?;
+            fs::rename(replacement, config)
+        });
+    }
+
+    #[test]
+    fn binding_failure_preserves_same_length_edits_with_restored_mtime() {
+        check_binding_race(|config| {
+            let mut file = fs::File::options().write(true).open(config)?;
+            let before = file.metadata()?;
+            file.write_all(b"edited")?;
+            file.set_modified(before.modified()?)?;
+            let after = fs::metadata(config)?;
+            assert_eq!(after.ino(), before.ino());
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified()?, before.modified()?);
+            Ok(())
+        });
+    }
 }
 
 #[cfg(test)]

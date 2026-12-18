@@ -1,6 +1,6 @@
-//! Preserve the latest native settings and retain a displaced concurrent write.
+//! Reject detected settings conflicts and retain displaced files that fail verification.
 
-use crate::Result;
+use crate::{Error, Result};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -40,8 +40,16 @@ pub(super) fn create(path: &Path, bytes: &[u8]) -> Result<()> {
     next.write_all(bytes)?;
     next.as_file().sync_all()?;
     next.persist_noclobber(path).map_err(|error| error.error)?;
+    sync_parent(parent).map_err(after_publication)
+}
+
+fn sync_parent(parent: &Path) -> Result<()> {
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+fn after_publication(error: Error) -> Error {
+    Error::AfterPublication(Box::new(error))
 }
 
 pub(super) fn update(
@@ -81,17 +89,26 @@ pub(super) fn update(
     {
         return Err(std::io::Error::last_os_error().into());
     }
-    File::open(parent)?.sync_all()?;
-    if read(next.path())? != original {
-        let (_, retained) = next.keep().map_err(|error| error.error)?;
-        return Err(format!(
-            "concurrent native settings write retained at {}; review before retrying",
-            retained.display()
-        )
-        .into());
-    }
-    // Drop removes only the displaced snapshot, never the newly published file.
-    Ok(())
+    finish_exchange(parent, next, &original).map_err(after_publication)
+}
+
+fn finish_exchange(
+    parent: &Path,
+    mut displaced: tempfile::NamedTempFile,
+    original: &[u8],
+) -> Result<()> {
+    // The temporary name now holds the user's file. Only a verified snapshot is disposable.
+    displaced.disable_cleanup(true);
+    let cause = match sync_parent(parent).and_then(|()| read(displaced.path())) {
+        Ok(bytes) if bytes == original => return Ok(displaced.close()?),
+        Ok(_) => "concurrent native settings write".into(),
+        Err(error) => error.to_string(),
+    };
+    Err(format!(
+        "{cause}. Displaced settings retained at {}. Review before retrying",
+        displaced.path().display()
+    )
+    .into())
 }
 
 pub(super) fn directory(path: &Path) -> Result<()> {
@@ -116,6 +133,25 @@ mod tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn exchange_keeps_unverified_settings_and_reports_the_recovery_path() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        for (parent, mode, original) in [
+            (missing.as_path(), 0o600, "edited"),
+            (root.path(), 0o666, "edited"),
+            (root.path(), 0o600, "original"),
+        ] {
+            let mut displaced = tempfile::NamedTempFile::new_in(root.path()).unwrap();
+            let path = displaced.path().to_owned();
+            displaced.write_all(b"edited").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let error = finish_exchange(parent, displaced, original.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert_eq!(fs::read(path).unwrap(), b"edited");
+        }
+    }
+
+    #[test]
     fn settings_updates_preserve_native_data_and_reject_symlinks_and_racing_edits() {
         let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/attachment-tests");
         fs::create_dir_all(&parent).unwrap();
@@ -132,11 +168,12 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&read(&path).unwrap()).unwrap(),
             serde_json::json!({"native":true,"added":1})
         );
-        assert!(update(&path, |_| {
+        let result = update(&path, |value| {
+            value["added"] = serde_json::json!(2);
             fs::write(&path, b"{\"concurrent\":true}")?;
             Ok(())
-        })
-        .is_err());
+        });
+        assert!(matches!(result, Err(Error::Invalid(_))));
         assert_eq!(read(&path).unwrap(), b"{\"concurrent\":true}");
         let alias = directory.path().join("alias");
         symlink(&path, &alias).unwrap();

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) fn descriptor(path: &Path) -> Result<Value> {
+pub(super) fn descriptor(path: &Path) -> Result<(File, Value)> {
     let parent = path.parent().ok_or("startup descriptor has no directory")?;
     let metadata = fs::symlink_metadata(parent)?;
     if !metadata.is_dir()
@@ -24,9 +24,10 @@ pub(super) fn descriptor(path: &Path) -> Result<Value> {
     private_json(path)
 }
 
-fn private_json(path: &Path) -> Result<Value> {
+fn private_json(path: &Path) -> Result<(File, Value)> {
     let file = open_record(path)?;
-    read_record(&file, &file.metadata()?)
+    let value = read_record(&file, &file.metadata()?)?;
+    Ok((file, value))
 }
 
 fn open_record(path: &Path) -> std::io::Result<File> {
@@ -67,7 +68,7 @@ pub(super) fn callback(args: &Arguments) -> Result<Exit> {
 fn invoke(args: &Arguments) -> Result<Exit> {
     args.check(&["--descriptor"], false)?;
     let path = Path::new(args.required("--descriptor")?);
-    let descriptor = descriptor(path)?;
+    let (_, descriptor) = descriptor(path)?;
     if descriptor["binary"] != json!(std::env::current_exe()?.canonicalize()?) {
         return Err("startup executable changed; reinstall its native Hooks".into());
     }
@@ -363,7 +364,7 @@ pub(super) fn recover(directory: &Path) -> Result<()> {
             }
             _ => {}
         }
-        let record = match private_json(&path) {
+        let (_, record) = match private_json(&path) {
             Ok(record) => record,
             Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
                 // A killed startup CLI can leave an unpublished claim. The exact

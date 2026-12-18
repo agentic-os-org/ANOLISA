@@ -56,6 +56,7 @@ By default, AW loads the sibling `<policy-stem>.deployment.json` (override with 
 
 | Field | Contract |
 | --- | --- |
+| `policy_file` | Optional policy filename, including the extension. `aw config init --short` records this name. AW rejects a different filename during default lookup. Explicit `--binding FILE` selection skips this check. |
 | `configuration` | Complete `aw/v1alpha1` config with target argv, Provider transports, and backend paths; `spec.events` must be empty |
 | `capabilities.<provider>` | Offline snapshot of `share/aw/providers/<provider>/capabilities.json` (refresh binding when Provider manifests change) |
 | `targets.<id>.shell_tools` | `{native_name, provider_name, input_pointer}` mappings; accepted only by Adapters allowing target mappings (`agentscope`, `codex`, `sdk`) |

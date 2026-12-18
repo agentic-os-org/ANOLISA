@@ -23,7 +23,13 @@ pub use expand::{AdapterPolicy, Deployment, ExpandedPolicy, ShellTool, DEPLOYMEN
 pub use short::{ShortPolicy, SHORT_SCHEMA};
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Return the sibling `<policy-stem>.deployment.json` for a short policy.
+pub fn default_binding(config: &Path) -> PathBuf {
+    config.with_extension("deployment.json")
+}
 
 /// Authoritative configuration shape, available to offline editor tooling.
 pub const SCHEMA: &str = include_str!("../schemas/configuration-v1alpha1.schema.json");

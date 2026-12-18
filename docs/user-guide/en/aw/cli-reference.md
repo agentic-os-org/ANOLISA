@@ -325,6 +325,17 @@ Hidden internal commands (`aw hook`, `aw bridge`, `aw scope`) are invoked only b
 
 Use these commands to keep an application's native startup command after one-time integration (`setup` for Qoder TUI/print, OpenClaw Gateway, Hermes local chat, and QwenPaw App; `prepare` and `release` for SDK application startup/teardown). Unprepared processes must be prepared and restarted before they can report Ready.
 
+Before Qoder `setup` or `setup --remove`, stop Qoder and all other programs
+that write `$HOME/.qoder/settings.json`. Close all writable handles to the file.
+After the command finishes, reopen the current file by path. Online attachment,
+probes and detachment do not require this shutdown.
+
+The directory lock coordinates only AW setup and removal in the same startup
+directory. AW protects replacements at the original descriptor path during
+cleanup. Do not modify or replace AW's internal temporary files. AW can miss
+concurrent writes and cannot guarantee recovery if a program replaces a
+temporary file or writes through an old handle.
+
 | Option | Commands | Meaning |
 | --- | --- | --- |
 | `--config FILE` | `setup`, `prepare` | Defaults to `./aw.yaml` |
@@ -336,6 +347,7 @@ Use these commands to keep an application's native startup command after one-tim
 | `--binding FILE` | `release` | Exact private binding returned by `prepare` |
 
 - `setup` outputs JSON with `environment` and created `files`, refuses overwrites, keeps existing Python `sitecustomize`, and leaves running processes unchanged. Apply `environment` and restart the target app.
+- AW rejects detected conflicts before it publishes Qoder settings. After an exchange, AW keeps the displaced file and reports its path if directory sync or safe reading fails, or if the contents changed. If AW reports a retained file, keep Qoder stopped and follow the [recovery steps](../../../developer-guide/en/aw/agents/qoder.md#recover-from-a-setup-or-removal-error).
 - `prepare` must run as a direct child of the app owner (no shell wrapper); it returns JSON (`instance_id`, `environment`, `binding`, `command`, `state: pending_ready`). Apply `environment` and enter the documented factory; native confirmation establishes readiness.
 - After work and cleanup finish, call `aw instance release --binding FILE` as a direct child to remove staged files without stopping sibling instances or the daemon. See [Independent instances](../../../developer-guide/en/aw/deployment/independent-instances.md).
 

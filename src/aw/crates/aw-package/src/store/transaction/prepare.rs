@@ -185,6 +185,12 @@ pub(super) fn initialize(paths: &DatabasePaths, changes: &ChangeSet) -> Result<b
         changes.database_before.is_none(),
         "planned database disappeared",
     )?;
+    publish_empty_database(paths)?;
+    // Either initializer can publish the empty snapshot. Check it under the root lock.
+    Ok(true)
+}
+
+pub(super) fn publish_empty_database(paths: &DatabasePaths) -> Result<()> {
     let mode = if paths.scope() == Scope::System {
         0o755
     } else {
@@ -198,13 +204,29 @@ pub(super) fn initialize(paths: &DatabasePaths, changes: &ChangeSet) -> Result<b
     // Publish a complete empty database atomically. A crash cannot expose root+lock without data.
     let stage = parent.join(format!(".local-database-init-{}", journal::new_id()?));
     fs::mkdir(&stage, mode)?;
-    let _lock = fs::lock(&stage.join("lock"), true)?;
-    fs::mkdir(&stage.join("transactions"), transactions_mode(paths))?;
-    let (file, _) = fs::write_bytes(&stage, &empty_database()?, 0o644)?;
+    let stage_id = fs::directory_identity(&stage)?;
+    let lock = stage.join("lock");
+    let _lock = fs::new_lock(&lock)?;
+    let lock_id = fs::identity(&lock)?;
+    let transactions = stage.join("transactions");
+    fs::mkdir(&transactions, transactions_mode(paths))?;
+    let transactions_id = fs::directory_identity(&transactions)?;
+    let (file, database_id) = fs::write_bytes(&stage, &empty_database()?, 0o644)?;
     fs::publish(&file, &stage.join("installed.json"))?;
     fs::directory(&stage)?.sync_all()?;
-    fs::move_noreplace(&stage, &paths.root)?;
-    Ok(true)
+    match fs::move_noreplace(&stage, &paths.root) {
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::unlink(&stage.join("installed.json"), &database_id)?;
+            fs::unlink(&lock, &lock_id)?;
+            require(
+                fs::rmdir(&transactions, Some(&transactions_id))?
+                    && fs::rmdir(&stage, Some(&stage_id))?,
+                format!("database staging directory changed: {}", stage.display()),
+            )?;
+            fs::owned(&paths.root)
+        }
+        result => result,
+    }
 }
 
 fn transactions_mode(paths: &DatabasePaths) -> u32 {

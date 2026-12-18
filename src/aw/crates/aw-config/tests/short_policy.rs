@@ -67,6 +67,48 @@ fn parse_deployment(value: Value) -> Deployment {
 }
 
 #[test]
+fn default_binding_uses_the_policy_stem() {
+    use std::path::Path;
+    for (policy, binding) in [
+        ("aw.yaml", "aw.deployment.json"),
+        ("combined.yaml", "combined.deployment.json"),
+        ("aw.yml", "aw.deployment.json"),
+        ("aw.json", "aw.deployment.json"),
+        ("aw", "aw.deployment.json"),
+        (".yaml", ".yaml.deployment.json"),
+        ("aw.local.yaml", "aw.local.deployment.json"),
+        ("aw.", "aw.deployment.json"),
+    ] {
+        let parent = Path::new("policies");
+        assert_eq!(
+            aw_config::default_binding(&parent.join(policy)),
+            parent.join(binding)
+        );
+    }
+}
+
+#[test]
+fn deployment_accepts_an_optional_policy_filename_only() {
+    let mut value = deployment(base("qoder"));
+    assert_eq!(parse_deployment(value.clone()).policy_file(), None);
+    value["policy_file"] = json!("aw.yaml");
+    assert_eq!(
+        parse_deployment(value.clone()).policy_file(),
+        Some("aw.yaml")
+    );
+    for invalid in [
+        json!(""),
+        json!("a/b"),
+        json!("a\0b"),
+        json!("a".repeat(256)),
+        Value::Null,
+    ] {
+        value["policy_file"] = invalid;
+        assert!(Deployment::parse(&serde_json::to_vec(&value).unwrap()).is_err());
+    }
+}
+
+#[test]
 fn independent_provider_manifests_compile_without_core_knowledge() {
     let policy = ShortPolicy::parse(POLICY).unwrap();
     let expanded = policy

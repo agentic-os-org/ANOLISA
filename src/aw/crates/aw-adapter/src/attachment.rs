@@ -279,7 +279,7 @@ fn merge(value: &mut Value, groups: &Value) -> Result<()> {
             .ok_or("native Hook event is not an array")?;
         for group in added.as_array().ok_or("invalid owned event")? {
             if current.contains(group) {
-                return Err("native attachment already installed".into());
+                return Err(crate::Error::AlreadyInstalled);
             }
             current.push(group.clone());
         }
@@ -312,6 +312,10 @@ mod tests {
             ready: directory.path().join("ready.json"),
         };
         registration.install().unwrap();
+        assert!(matches!(
+            registration.install(),
+            Err(crate::Error::AlreadyInstalled)
+        ));
         let mut edited = groups.clone();
         edited["hooks"]["ConfigChange"][0]["matcher"] = json!("edited");
         fs::write(&settings, edited.to_string()).unwrap();
