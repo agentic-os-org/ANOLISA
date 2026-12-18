@@ -4795,6 +4795,61 @@ fn qwenpaw_enable_does_not_replace_a_concurrently_created_plugin() {
 }
 
 #[test]
+fn qwenpaw_disable_releases_only_unpublished_receipts_when_a_link_appears() {
+    for published in [false, true] {
+        let guard = EnvGuard::acquire();
+        let world = stage_qwenpaw();
+        let fake = write_fake_qwenpaw(&world.prefix);
+        let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+        let manager = world.manager();
+        if published {
+            manager.enable(COMPONENT, Some("qwenpaw"), false).unwrap();
+            std::fs::rename(&plugin_dir, world.prefix.join("original")).unwrap();
+        } else {
+            guard.set("FAKE_QWENPAW_FAIL", Path::new("install"));
+            manager
+                .enable(COMPONENT, Some("qwenpaw"), false)
+                .expect_err("failed staging leaves a receipt");
+        }
+        let foreign = world.prefix.join("other-plugin");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("notes"), b"untouched").unwrap();
+        std::fs::create_dir_all(plugin_dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&foreign, &plugin_dir).unwrap();
+        let before = std::fs::read(&log).unwrap();
+        assert_eq!(
+            world
+                .load_state()
+                .adapter_claims_for_component(COMPONENT)
+                .len(),
+            1
+        );
+        for dry_run in [true, false] {
+            let result = manager.disable(COMPONENT, Some("qwenpaw"), dry_run);
+            if published {
+                assert!(matches!(result, Err(AdapterError::ClaimValidation(_))));
+            } else {
+                let outcome = result.expect("only the never-published receipt needs removal");
+                assert_eq!(outcome.claim_removed, !dry_run);
+                if dry_run {
+                    assert_eq!(outcome.report.messages, ["would remove adapter receipt"]);
+                }
+            }
+            assert_eq!(
+                world
+                    .load_state()
+                    .adapter_claims_for_component(COMPONENT)
+                    .len(),
+                usize::from(published || dry_run)
+            );
+            assert_eq!(std::fs::read_link(&plugin_dir).unwrap(), foreign);
+            assert_eq!(std::fs::read(foreign.join("notes")).unwrap(), b"untouched");
+            assert_eq!(std::fs::read(&log).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn qwenpaw_enable_refuses_a_destination_symlink() {
     let guard = EnvGuard::acquire();
     let world = stage_qwenpaw();
