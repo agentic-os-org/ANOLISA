@@ -86,6 +86,12 @@ def validate_resume_args(resume_from: str | None, retry_failed: bool) -> str | N
     return str(candidate.resolve())
 
 
+def _validated_task_id(task_id: Any, source: str) -> str:
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError(f"{source}: expected non-empty string task_id")
+    return task_id
+
+
 def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
     return (
         isinstance(value, int)
@@ -95,8 +101,7 @@ def _is_valid_trial_number(value: Any, max_trials: int) -> bool:
 
 
 def _normalize_entry(task_id: Any, trial: Any, max_trials: int, source: str) -> dict[str, Any]:
-    if not isinstance(task_id, str) or not task_id.strip():
-        raise ValueError(f"{source}: expected non-empty string task_id")
+    task_id = _validated_task_id(task_id, source)
     if not isinstance(trial, dict):
         raise ValueError(f"{source}: expected trial mapping for task {task_id!r}")
     trial_num = trial.get("trial")
@@ -212,6 +217,9 @@ def load_resume_state(
             trial_list = task_item.get("trials")
             if not isinstance(trial_list, list):
                 raise ValueError(f"{results_path}: expected 'trials' list for task {tid!r}")
+            if not trial_list:
+                # A worker can fail before producing its first numbered trial.
+                recorded_task_ids.add(_validated_task_id(tid, str(results_path)))
             for trial_obj in trial_list:
                 raw_entries.append(
                     _normalize_entry(tid, trial_obj, trials, str(results_path))

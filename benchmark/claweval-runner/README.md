@@ -159,7 +159,7 @@ completion because the runner consumes the final `[DONE]` signal locally.
 | `--trace-prefix` | `openclaw` | Prefix for trace directory name |
 | `--skip-preflight` | false | Skip openclaw plugins + docker pre-flight checks |
 | `--dry-run` | false | Preview selected batch tasks and requested trial count |
-| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint, even those without a trial yet. You can reorder tasks or add more. |
+| `--resume-from DIR` | — | Resume unfinished tasks/trials inside an existing trace directory (reads `batch_checkpoint.json` or legacy `batch_results.json`). Include every task selected in the checkpoint or listed in the legacy results, even if a worker failed before its first trial. You can reorder tasks or add more. |
 | `--retry-failed` | false | Requires `--resume-from DIR`; retains non-errored trials and re-runs errored and unattempted trials |
 
 Execution limits (`--timeout`, `--parallel`, `--chunk-size`, and `--trials`)
