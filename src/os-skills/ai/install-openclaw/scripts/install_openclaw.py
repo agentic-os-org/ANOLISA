@@ -673,7 +673,7 @@ def restrict_to_owner(path):
         pass
 
 
-def _write_private_file(target_path, mode, writer):
+def _write_private_file(target_path, mode, writer, *, before_replace=None):
     """Atomically publish a private (0600-from-creation) file via mkstemp + replace.
 
     Everything this installer writes under the OpenClaw state directory can hold
@@ -697,6 +697,9 @@ def _write_private_file(target_path, mode, writer):
         with os.fdopen(fd, mode, **open_kwargs) as fh:
             fd = None
             writer(fh)
+        # Closing the staged file can still fail while flushing buffered data.
+        if before_replace is not None:
+            before_replace()
         os.replace(staging, target)
         staging = None
     finally:
@@ -717,14 +720,14 @@ def write_private_bytes(target_path, payload):
     _write_private_file(target_path, "wb", lambda fh: fh.write(payload))
 
 
-def write_private_json(target_path, data):
+def write_private_json(target_path, data, *, before_replace=None):
     """Atomically serialize ``data`` as UTF-8 JSON to ``target_path`` with mode 0600."""
 
     def _dump(fh):
         json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
 
-    _write_private_file(target_path, "w", _dump)
+    _write_private_file(target_path, "w", _dump, before_replace=before_replace)
 
 
 def _try_config_lock(config_path: Path) -> int:
@@ -797,12 +800,18 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
                 directories.append(directory)
         merged["skills"]["load"]["extraDirs"] = directories
 
-    if raw_existing is not None:
-        backup_path = config_path.with_name(config_path.name + ".bak")
-        # The backup keeps the previous API key in cleartext.
-        write_private_bytes(backup_path, raw_existing)
+    def backup_existing():
+        if raw_existing is not None:
+            backup_path = config_path.with_name(config_path.name + ".bak")
+            # The backup keeps the previous API key in cleartext.
+            write_private_bytes(backup_path, raw_existing)
 
-    write_private_json(config_path, merged)
+    try:
+        write_private_json(config_path, merged, before_replace=backup_existing)
+    except UnicodeEncodeError:
+        raise SystemExit(
+            f"Cannot write OpenClaw config {config_path}: unpaired Unicode surrogate"
+        ) from None
     return existing, merged
 
 
