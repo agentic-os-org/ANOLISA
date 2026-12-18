@@ -70,7 +70,7 @@ pub fn validate_policy_snapshot(
     use asc_policy_types::{Validate, authoring::PolicySource};
     policy.validate().map_err(PapError::InvalidPolicy)?;
     let rules = match &policy.template {
-        PolicySource::Cedar(source) => asc_policy_cedar::http::registrations(source)?,
+        PolicySource::Cedar(source) => snapshot_registrations(source)?,
         PolicySource::SecCore(source) if source.uses_credentials() => {
             return Err(PapError::InvalidCedar(
                 "native credential snapshots are unsupported".into(),
@@ -91,6 +91,39 @@ pub fn validate_policy_snapshot(
         ));
     }
     Ok(())
+}
+
+// SQLite rechecks pinned snapshots on every read, including background scans.
+// Remember only successful, empty registration sets for the embedded schema.
+// Neither policy IDs nor revisions can prove that stored source is unchanged.
+fn snapshot_registrations(
+    source: &asc_policy_types::cedar::CedarPolicySource,
+) -> Result<Vec<asc_policy_cedar::http::CredentialRegistration>, PapError> {
+    use asc_policy_types::cedar::CedarSchemaReference;
+    use sha2::{Digest, Sha256};
+    use std::{collections::VecDeque, sync::Mutex};
+
+    // Bound retained metadata and keep policy text out of the cache.
+    const CAPACITY: usize = 64;
+    type Key = (CedarSchemaReference, [u8; 32]);
+    static EMPTY: Mutex<VecDeque<Key>> = Mutex::new(VecDeque::new());
+    let key = (source.schema.clone(), Sha256::digest(&source.text).into());
+    if EMPTY.lock().is_ok_and(|entries| entries.contains(&key)) {
+        return Ok(Vec::new());
+    }
+
+    // Never hold the lock across Cedar parsing. A poisoned cache is a miss.
+    let rules = asc_policy_cedar::http::registrations(source)?;
+    if rules.is_empty()
+        && let Ok(mut entries) = EMPTY.lock()
+        && !entries.contains(&key)
+    {
+        if entries.len() == CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(key);
+    }
+    Ok(rules)
 }
 
 /// Pin the bare statements that an operator can assign to a process Scope.
