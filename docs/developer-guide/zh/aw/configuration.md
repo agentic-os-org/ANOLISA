@@ -56,6 +56,7 @@ hooks:
 
 | 字段 | 合同 |
 | --- | --- |
+| `policy_file` | 可选的策略文件名，含扩展名。`aw config init --short` 会记录此名称。默认加载时，文件名不匹配会导致加载失败。显式指定 `--binding FILE` 时跳过此项检查。 |
 | `configuration` | 完整 `aw/v1alpha1` 配置（含目标 argv、Provider transport 与后端路径），`spec.events` 必须为空 |
 | `capabilities.<provider>` | `share/aw/providers/<provider>/capabilities.json` 的离线快照（Provider 清单变动后须刷新绑定） |
 | `targets.<id>.shell_tools` | `{native_name, provider_name, input_pointer}` 映射；仅允许目标映射的 Adapter 接受（`agentscope`、`codex`、`sdk`） |

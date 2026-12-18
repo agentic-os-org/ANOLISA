@@ -44,7 +44,7 @@ fn validate(options: &super::Validate) -> Result<Outcome, ValidationError> {
     if candidate_value["apiVersion"] == "aw/v1alpha2"
         && options.binding.is_none()
         && options.against.is_none()
-        && crate::configuration::default_binding(candidate_path)
+        && aw_config::default_binding(candidate_path)
             .symlink_metadata()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {

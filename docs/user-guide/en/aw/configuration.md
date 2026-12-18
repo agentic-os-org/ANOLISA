@@ -69,6 +69,9 @@ Generate an `aw/v1alpha2` short capability policy that enforces Shell command sc
    ```
 
 This short policy enforces Shell scanning (blocking on violations or check failures) and compresses supported tool outputs on a best-effort basis; it does not enable Tokenless command rewriting or retry suggestions.
+
+Use different filename stems for policies in the same directory. For example, `aw.yaml` and `aw.yml` both use `aw.deployment.json`. AW checks the filename recorded in a generated binding. If initialization leaves a policy after a binding conflict, inspect both files. Move the retained policy aside before you retry with a different stem.
+
 Keep `combined.deployment.json` private and regenerate it when target or Provider paths change. Pass `--binding FILE` to use a nonstandard binding path. You can also add an optional `hooks` map in `combined.yaml` to run a local command or a bound Provider operation on a specific event.
 
 Additional short-policy capabilities:

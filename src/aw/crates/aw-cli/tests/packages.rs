@@ -85,6 +85,52 @@ fn unified_install_init_and_uninstall_preserve_external_and_unowned_files() {
 }
 
 #[test]
+fn short_init_leaves_no_binding_when_the_config_name_is_too_long() {
+    let mut f = Fixture::new();
+    // Stay within the schema's character limit but exceed the filesystem's byte limit.
+    f.config = f.root.join(format!("aw.{}", "\u{e9}".repeat(128)));
+    let result = support::invoke(f.init().arg("--short"));
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        error.contains(&std::io::Error::from_raw_os_error(libc::ENAMETOOLONG).to_string()),
+        "{error}"
+    );
+    assert!(!fs::read_dir(&f.root).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .as_encoded_bytes()
+        .ends_with(b".deployment.json")));
+}
+
+#[test]
+fn short_init_preserves_conflicts_and_can_retry_after_config_creation_fails() {
+    let mut f = Fixture::new();
+    f.config = f.root.join("aw.yml");
+    let binding = f.root.join("aw.deployment.json");
+    let init = || support::invoke(f.init().arg("--short"));
+    fs::write(&f.config, b"existing").unwrap();
+    assert_eq!(init().status.code(), Some(1));
+    assert_eq!(fs::read(&f.config).unwrap(), b"existing");
+    assert!(!binding.exists());
+    fs::remove_file(&f.config).unwrap();
+
+    fs::write(&binding, b"existing binding").unwrap();
+    let result = init();
+    assert_eq!(result.status.code(), Some(1));
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains(binding.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(&binding).unwrap(), b"existing binding");
+    assert!(!f.config.exists());
+    fs::remove_file(&binding).unwrap();
+
+    assert!(init().status.success());
+    assert!(f.config.is_file());
+    let deployment: Value = serde_json::from_slice(&fs::read(binding).unwrap()).unwrap();
+    assert_eq!(deployment["policy_file"], "aw.yml");
+}
+
+#[test]
 fn config_init_identifies_rejected_check_programs_and_agent_entrypoints() {
     let f = Fixture::new();
     let missing = f.root.join("missing");

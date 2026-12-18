@@ -87,12 +87,17 @@ approval integrity. For single-use Bash approvals, use the
 
 ## Prepare native startup
 
-Prerequisites: Stop Qoder first. Ensure `argv[0]` resolves to the real
-`qodercli` executable (not an inferred wrapper), and ensure `HOME/.qoder` and
-the startup directory are canonical, same-user mode-`0700` directories. Setup
-preserves existing settings and user Hooks.
+Set `argv[0]` to the actual `qodercli` executable. Use canonical paths for
+`$HOME/.qoder` and the startup directory. Both directories must belong to
+the current user and have mode `0700`.
 
-1. Install startup Hooks once, then launch `qoder` normally (TUI or print mode):
+Before each `aw instance setup` or `aw instance setup --remove`, stop Qoder.
+Stop other programs that write `$HOME/.qoder/settings.json` and close all
+writable handles to that file. Do not modify or replace AW's temporary files.
+After the command finishes, reopen the current settings file by path before
+editing it. Online attachment, probes and detachment can run with Qoder active.
+
+1. Install the startup Hooks. After setup succeeds, start `qoder` in TUI or print mode.
 
 ```bash
 mkdir -p "$HOME/.local/state/aw"
@@ -116,8 +121,9 @@ target/debug/aw update --config aw.yaml --instance INSTANCE_ID
    Print requests keep their startup policy; custom settings sources, disabled
    Hooks, worktrees, resume, and remote entrypoints remain unsupported.
 
-3. After all owners exit (and Service cleanup settles after any abnormal exit),
-   remove the installation cleanly:
+3. After all owners exit, close the settings writers and writable handles as
+   described above. After an abnormal exit, wait for Service cleanup to finish.
+   Remove the startup Hooks:
 
 ```bash
 target/debug/aw instance setup --remove --config aw.yaml --agent qoder \
@@ -128,6 +134,22 @@ target/debug/aw instance setup --remove --config aw.yaml --agent qoder \
    any manual edits to AW groups first), and preserves user settings. See
    [independent instances](../deployment/independent-instances.md) for TUI
    attachment.
+
+### Recover from a setup or removal error
+
+Keep Qoder stopped during recovery. The directory lock coordinates only AW
+setup and removal in the same startup directory. AW rejects conflicts it
+detects before publication. After a settings exchange, AW keeps the displaced
+file and reports its path if directory sync fails, the file cannot be read
+safely or its contents differ from the original.
+
+AW can miss concurrent edits. Writes through an old handle can go to a file
+that AW has already removed. AW cannot guarantee recovery of these writes
+or of files placed at AW's internal temporary paths.
+
+- If AW reports a displaced settings file, check its ownership and permissions. Compare the file with `$HOME/.qoder/settings.json`. Merge the user edits you want to keep.
+- If AW kept the startup descriptor, use the removal command in step 3 with the original setup arguments. Check that your own Hooks remain in the settings.
+- If another writer replaces the descriptor at its normal path during cleanup, AW tries to restore that replacement without overwriting a newer file. If AW reports a recovery path, compare both files and check which configuration the Hooks reference.
 
 ## Check user submissions
 

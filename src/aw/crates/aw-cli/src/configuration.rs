@@ -1,8 +1,8 @@
 //! Load legacy configurations or expand a short policy at the deployment boundary.
 
-use aw_config::{Deployment, ShortPolicy};
+use aw_config::{default_binding, Deployment, ShortPolicy};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Configuration bytes plus provenance when a short policy was expanded.
 pub struct Loaded {
@@ -14,11 +14,6 @@ pub struct Loaded {
     pub mapping_sha256: Option<String>,
     /// Manifest versions keyed by enabled Provider ID.
     pub provider_versions: BTreeMap<String, String>,
-}
-
-/// Return the conventional generated binding next to a short policy.
-pub fn default_binding(config: &Path) -> PathBuf {
-    config.with_extension("deployment.json")
 }
 
 /// Load one execution configuration without changing legacy raw-byte semantics.
@@ -47,15 +42,23 @@ pub fn from_bytes(
         });
     }
     let policy = ShortPolicy::parse(&bytes)?;
-    let binding = binding.map_or_else(|| default_binding(config), Path::to_path_buf);
-    let binding_bytes =
-        crate::cli::read_file(&binding, aw_config::MAX_DOCUMENT_BYTES).map_err(|error| {
+    let binding_path = binding.map_or_else(|| default_binding(config), Path::to_path_buf);
+    let binding_bytes = crate::cli::read_file(&binding_path, aw_config::MAX_DOCUMENT_BYTES)
+        .map_err(|error| {
             format!(
                 "short policy requires deployment binding {}: {error}",
-                binding.display()
+                binding_path.display()
             )
         })?;
     let deployment = Deployment::parse(&binding_bytes)?;
+    if let (None, Some(expected)) = (binding, deployment.policy_file()) {
+        if config.file_name().and_then(|name| name.to_str()) != Some(expected) {
+            return Err(format!(
+                "default deployment binding {} belongs to {expected:?}. Initialize a matching binding for {} or pass --binding explicitly.",
+                binding_path.display(), config.display()
+            ).into());
+        }
+    }
     let expanded = policy.expand(&deployment, aw_adapter::policies())?;
     Ok(Loaded {
         source_sha256: Some(expanded.source_sha256().to_owned()),

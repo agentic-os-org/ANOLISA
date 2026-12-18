@@ -325,6 +325,12 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 
 一次接入后保留应用原生启动方式（`setup` 用于 Qoder TUI/print、OpenClaw Gateway、Hermes 本机 chat 与 QwenPaw App；`prepare`/`release` 用于 SDK 应用启停）。未准备的运行中进程须完成准备并重启后才能报告 Ready。
 
+为 Qoder 执行 `setup` 或 `setup --remove` 前，停止 Qoder 和其他写入 `$HOME/.qoder/settings.json` 的程序。
+关闭该文件的所有可写句柄。命令结束后，按路径重新打开当前文件。在线挂接、探测和解除挂接无需停机。
+
+目录锁只协调同一启动目录下的 AW 安装与移除操作。清理时，AW 会保护正式路径上的替换描述符。
+其他程序不得修改或替换 AW 的内部临时文件。AW 可能漏检并发写入。如果程序替换临时文件或通过旧句柄写入，AW 无法保证恢复全部修改。
+
 | 选项 | 命令 | 含义 |
 | --- | --- | --- |
 | `--config FILE` | `setup`、`prepare` | 默认 `./aw.yaml` |
@@ -336,6 +342,7 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 | `--binding FILE` | `release` | `prepare` 返回的精确私有 binding |
 
 - `setup` 输出含 `environment` 与新建 `files` 的 JSON，拒绝覆盖已有文件，保留 Python `sitecustomize`，不影响运行中进程；应用返回的环境变量并重启目标进程。
+- 发布 Qoder 设置前检测到冲突时，AW 拒绝发布。交换后，如果目录同步失败、无法安全读取旧文件或旧文件内容有变化，AW 会保留旧文件并报告路径。此时保持 Qoder 停止运行，按[恢复步骤](../../../developer-guide/zh/aw/agents/qoder.md#处理安装或移除错误)处理。
 - `prepare` 须由应用 owner 直接作为子进程启动（不经 Shell）；返回 JSON（`instance_id`、`environment`、`binding`、`command`、`state: pending_ready`）。设置环境并进入文档规定的工厂后，由原生确认建立 Ready。
 - 任务与清理完成后，直接调用 `aw instance release --binding FILE` 清理暂存目录，不影响兄弟实例或 daemon。详见[独立实例接入](../../../developer-guide/zh/aw/deployment/independent-instances.md)。
 
