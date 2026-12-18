@@ -9,6 +9,44 @@
 
 ## [未发布]
 
+## [0.7.0] - 2026-12-18
+
+### 从 0.6.1 升级
+
+1. 使用 `--decision-command` 时须同时开启 `--security`；确保源目录不位于挂载点之下；
+   分类源目录启用决策命令时请使用独立挂载点（不再支持 `--in-place`）。
+2. 检查自定义 OS 适配规则在双向是否存在冲突映射，非规范替代项改用单向规则。
+3. 若环境设置了 `RUST_LOG`，CLI 现会按其过滤日志（未设置仍为 `info`，`--verbose` 为 `debug`）。
+
+### 新增
+
+- **支持 Agent Plugins 1.0（实验性）**：支持离线校验插件包（`skillfs validate --package`）、
+  通过 `[[packages]]` 在 `/plugins/<id>` 只读挂载完整包，并将指定包内 Skill 投影到
+  `/skills` 供现有 Agent 直接使用，配合 `skillfs explain` 追溯包来源。
+- **支持在 Shell 中调用插件 MCP 工具（实验性）**：新增
+  `skillfs tools PACKAGE SERVER MOUNTPOINT --data-dir DIR`，借助可选的 `mcpfs-fusefs`
+  将受信包内的 stdio MCP 服务以命令行工具形式暴露给 Shell Agent。
+- **增强 Skill 用量统计**：会话统计新增识别 OpenClaw 原生 `read` 工具的技能读取，
+  聊天统计对相同调用次数的条目按名称确定性排序。
+
+### 变更
+
+- **强化 FUSE 挂载安全边界**：强制启用 `nosuid`/`nodev` 并限制仅属主可修改文件权限与归属，
+  防止通过挂载点提权或篡改他人文件。
+- **优化 Hermes 视图展示**：根列表隐藏仅属次级视图的 Skill 与 `.skill-meta`
+  （已知次级路径仍可直接读取），并保留 `skill-discover` 为虚拟目录。
+- **收紧启动校验与日志控制**：决策命令强制依赖 `--security`，拒绝挂载点覆盖源目录，
+  加载 OS 规则时双向校验冲突，并使 CLI 遵循 `RUST_LOG`。
+
+### 修复
+
+- 修复分类扁平挂载与 `skill-discover` 的安全激活快照解析，客户端退出后及时释放托管锁。
+- 在装有 `uv` 的环境中，保留命令替换内的 `pip` 与多目录 `python -m venv` 调用。
+- 优化 `skillfs explain --config` 大包扫描的文件句柄占用，并修复 `ledger-init.py`
+  初始化失败时误删空目录的问题。
+- 聊天用量统计将 Cosh 通过 `name` 参数发起的技能调用与 `list` 动作分开计数（此前漏计命名调用）；
+  会话统计在缺少 `cwd` 时改用已配置的 Agent 工作区目录，并在遇到超限 JSONL 记录时跳过而非中止。
+
 ## [0.6.1] - 2026-12-08
 
 ### 修复

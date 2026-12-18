@@ -810,7 +810,7 @@ dependencies = [
 
 [[package]]
 name = "skillfs"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "clap",
  "libc",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "skillfs-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "libc",
  "notify",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "skillfs-fuse"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64",
  "fuser",
