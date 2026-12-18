@@ -1,6 +1,10 @@
 """Installed V2 CLI coverage for the daemon-backed code scanner."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -118,6 +122,72 @@ def test_recursive_delete_matches_command_invocations_only(
         assert findings[0]["evidence"] == expected_evidence
     else:
         assert findings == []
+
+
+def test_qwen_hook_blocks_recursive_delete_invocations(daemon, tmp_path):
+    """Send input only to the Qwen hook, backed by the isolated V2 daemon."""
+    if os.environ.get("CODE_SCANNER_E2E_RUNTIME") == "v2":
+        # RPM and source builds expose /opt assets. Raw uses the adapter tree.
+        roots = [
+            Path("/opt/agent-sec/qwen-code-extension"),
+            Path("/usr/local/share/anolisa/adapters/sec-core/qwencode"),
+        ]
+        installed = [root for root in roots if (root / "qwen-extension.json").is_file()]
+        assert len(installed) == 1, f"unexpected Qwen roots: {installed}"
+        extension = installed[0]
+    else:
+        extension = Path(__file__).resolve().parents[3] / "qwen-code-extension"
+
+    hook = extension / "hooks" / "code_scanner_hook.py"
+    env = dict(
+        os.environ,
+        AGENT_SEC_DAEMON_SOCKET=str(daemon.socket_path),
+        CODE_SCANNER_HOOK_ENABLED="true",
+        CODE_SCANNER_MODE="block",
+    )
+    env.pop("PYTHONPATH", None)
+
+    def run_code_scan(command):
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "qwen-e2e-session",
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": command},
+            "tool_call_id": "call-code-scan",
+        }
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=tmp_path,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    for command in (
+        "rm -rf /home/user",
+        "rm --force --recursive /home/user",
+        "rm -f -r /home/user",
+        "rm --interactive=never --force --recursive /home/user",
+        "sudo rm --force -r /tmp/build",
+    ):
+        output = run_code_scan(command)
+        assert "hookSpecificOutput" in output, (command, output)
+        decision = output["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        assert "shell-recursive-delete" in decision["permissionDecisionReason"]
+
+    for command in (
+        "printf %s 'rm -f -r example-directory'",
+        "printf '%s' \"rm --force --recursive example-directory\"",
+        "echo 'rm -rf /tmp/build'",
+    ):
+        assert run_code_scan(command) == {}
 
 
 @pytest.mark.parametrize(
