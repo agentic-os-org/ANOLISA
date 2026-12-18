@@ -348,10 +348,23 @@ async fn mock_server_handle(mut stream: tokio::net::UnixStream) {
                 outcome: GuardedRollbackOutcomeV2::Started,
             }),
         },
+        Request::WorkspaceList => Response::WorkspaceListOk { nodes: vec![] },
+        Request::SnapshotTree { workspace, .. } => Response::SnapshotTreeOk {
+            ws_id: workspace,
+            nodes: vec![],
+        },
+        Request::ManageWorkspace { .. } => Response::Error {
+            code: ws_ckpt_common::ErrorCode::InvalidPath,
+            message: "no workspace selected".into(),
+        },
         Request::WorkspaceTree { .. } => Response::WorkspaceTreeOk {
             target_ws_id: "ws-child".to_string(),
             root_ws_id: "ws-root".to_string(),
             nodes: vec![WorkspaceTreeNode {
+                retained_at: None,
+                reconnected_from: None,
+                source_available: false,
+                snapshot_count: 0,
                 ws_id: "ws-child".to_string(),
                 path: "/tmp/child".to_string(),
                 depth: 1,

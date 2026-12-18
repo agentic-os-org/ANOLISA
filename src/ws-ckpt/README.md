@@ -117,7 +117,7 @@ A forked workspace has its own writable subvolume and a pinned `fork-initial`
 checkpoint, so later writes in the source and the fork stay independent. The
 source is recorded in `fork-origin.json` beside the fork's snapshot index;
 `tree --all` shows the whole provenance tree. See the
-[user guide](../../docs/user-guide/en/ws-ckpt/index.md#creating-an-independent-workspace-from-a-snapshot).
+[user guide](../../docs/user-guide/en/ws-ckpt/cli-reference.md#creating-an-independent-workspace-from-a-snapshot).
 
 ### Snapshot Management
 

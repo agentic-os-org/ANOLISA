@@ -159,6 +159,10 @@ pub struct DaemonState {
     wsid_locks: DashMap<String, Arc<Mutex<()>>>,
     /// Serializes init and recovery before a workspace ID can be resolved.
     pub(crate) init_lock: Mutex<()>,
+    /// Bound in-flight forks to one preparing and one finishing publication.
+    pub(crate) fork_slots: Semaphore,
+    /// Prevent writes to reserved members until a failed operation resumes.
+    pub(crate) reserved_members: DashMap<String, ()>,
     /// Serializes manifest snapshots and writes across different workspaces.
     manifest_save_lock: Mutex<()>,
 }
@@ -290,6 +294,8 @@ impl DaemonState {
             selection_method,
             wsid_locks: DashMap::new(),
             init_lock: Mutex::new(()),
+            fork_slots: Semaphore::new(2),
+            reserved_members: DashMap::new(),
             manifest_save_lock: Mutex::new(()),
         }
     }
@@ -414,8 +420,13 @@ impl DaemonState {
     ) -> Option<(String, tokio::sync::OwnedMutexGuard<()>)> {
         let ws_id = workspace.read().await.ws_id.clone();
         let guard = self.lock_wsid(&ws_id).await;
-        self.workspace_arc_is_current(&ws_id, workspace)
+        (self.workspace_arc_is_current(&ws_id, workspace) && !self.mutation_reserved(&ws_id))
             .then_some((ws_id, guard))
+    }
+
+    /// Check under the ID lock so a confirmed removal cannot race a new write.
+    pub(crate) fn mutation_reserved(&self, ws_id: &str) -> bool {
+        self.reserved_members.contains_key(ws_id)
     }
 
     /// get the index storage directory for a workspace
@@ -535,6 +546,8 @@ impl DaemonState {
             );
         }
 
+        crate::lineage::reconcile(&state).await?;
+        crate::workspace_actions::resume(&state).await?;
         crate::fork_recovery::reconcile(&state).await?;
 
         // Reconcile both sides of a crash between backend mutation and index save.
@@ -617,6 +630,33 @@ impl DaemonState {
     #[cfg(test)]
     pub(crate) async fn pause_manifest_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.manifest_save_lock.lock().await
+    }
+
+    /// Rebind the survivor after the old root has been unregistered.
+    pub(crate) async fn move_registration(&self, id: &str, path: &Path) -> anyhow::Result<()> {
+        let ws = self.get_by_wsid(id).context("missing survivor")?;
+        let mut ws = ws.write().await;
+        let mut next = ws.index.clone();
+        next.workspace_path = path.into();
+        index_store::save_durable(&self.index_dir(id), &next).await?;
+        {
+            let mut registry = self.registry.write().unwrap_or_else(|err| err.into_inner());
+            anyhow::ensure!(
+                registry
+                    .path_to_wsid
+                    .get(path)
+                    .is_none_or(|owner| owner == id),
+                "root registration changed"
+            );
+            registry.path_to_wsid.remove(&ws.path);
+            registry.path_to_wsid.insert(path.into(), id.to_owned());
+            ws.path = path.into();
+            ws.index = next;
+        }
+        drop(ws);
+        self.save_manifest().await?;
+        self.rearm_watcher(id, path);
+        Ok(())
     }
 
     /// Save current runtime state to state.json (atomic write+rename+fsync)
@@ -1458,6 +1498,8 @@ impl DaemonState {
             }
         }
 
+        crate::lineage::reconcile(&state).await?;
+        crate::workspace_actions::resume(&state).await?;
         crate::fork_recovery::reconcile(&state).await?;
         Ok(state)
     }

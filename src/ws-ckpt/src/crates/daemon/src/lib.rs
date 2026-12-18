@@ -6,6 +6,7 @@ pub mod fs_watcher;
 mod guarded_checkpoint;
 mod health_probe;
 pub mod index_store;
+mod lineage;
 pub mod listener;
 mod lockfile;
 pub mod ops_log;
@@ -17,6 +18,7 @@ pub mod snapshot_mgr;
 mod startup;
 pub mod state;
 mod util;
+mod workspace_actions;
 pub mod workspace_mgr;
 pub mod workspace_tree;
 

@@ -71,6 +71,7 @@ pub(crate) async fn dispatch_with_context(
         Request::Rollback { to: Some(id), .. }
         | Request::RollbackPreview { to: Some(id), .. }
         | Request::Fork { snapshot: id, .. }
+        | Request::SnapshotTree { snapshot: id, .. }
         | Request::Diff {
             from: id, to: None, ..
         } => {
@@ -304,8 +305,44 @@ pub(crate) async fn dispatch_with_context(
             destination,
         } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::fork(state, &workspace, &snapshot, &destination).await,
+            Ok(()) => {
+                crate::workspace_mgr::fork_as(
+                    state,
+                    &workspace,
+                    &snapshot,
+                    &destination,
+                    context.peer_uid(),
+                )
+                .await
+            }
         },
+        Request::WorkspaceList => {
+            let _guard = state.init_lock.lock().await;
+            crate::workspace_tree::inventory(state)
+                .await
+                .map(|nodes| Response::WorkspaceListOk {
+                    nodes: nodes.into_values().collect(),
+                })
+        }
+        Request::SnapshotTree {
+            workspace,
+            snapshot,
+            all,
+        } => crate::workspace_tree::snapshots(state, &workspace, &snapshot, all).await,
+        Request::ManageWorkspace {
+            workspace,
+            action,
+            confirmation,
+        } => {
+            crate::workspace_actions::manage(
+                state,
+                &workspace,
+                action,
+                confirmation,
+                context.peer_uid(),
+            )
+            .await
+        }
         Request::WorkspaceTree { workspace, all } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
             Ok(()) => crate::workspace_tree::tree(state, &workspace, all).await,
