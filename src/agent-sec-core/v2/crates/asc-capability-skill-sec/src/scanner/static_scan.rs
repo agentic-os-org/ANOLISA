@@ -1,6 +1,7 @@
 //! Embedded Cisco-inspired static rules and Skill package checks.
 
 use super::input::{EntryKind, MAX_BYTES, SKIP, ScanTree};
+use super::metadata::{FRONT_MATTER_MAX_BYTES, ParseError};
 use super::{finding, truthy};
 use crate::{Finding, ScanStatus, SkillSecError, check_deadline};
 use fancy_regex::{Regex, RegexBuilder};
@@ -8,6 +9,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 use yaml_rust2::YamlLoader;
+use yaml_rust2::scanner::{Scanner, TScalarStyle, TokenType};
 
 const CODE_EXTENSIONS: &[&str] = &[
     "bash", "cjs", "js", "mjs", "pl", "ps1", "py", "rb", "sh", "ts", "zsh",
@@ -72,9 +74,9 @@ pub(super) fn scan(
     let rules = load_rules()?;
     let mut findings = Vec::new();
     let skill_text = read_manifest(tree, deadline, &mut findings)?;
-    let (metadata, body) = skill_text
+    let (metadata, body, front_matter_scan) = skill_text
         .as_ref()
-        .map_or((json!({}), String::new()), |text| {
+        .map_or((json!({}), String::new(), None), |text| {
             manifest(text, &mut findings)
         });
     let mut files = Vec::new();
@@ -132,13 +134,13 @@ pub(super) fn scan(
     for rule in &rules {
         check_deadline(deadline)?;
         if rule.target == "skill" && skill_text.is_some() {
-            apply(rule, "SKILL.md", &body, &mut findings);
+            apply_skill(rule, &body, front_matter_scan.as_deref(), &mut findings);
         }
         if rule.target == "all_text" || rule.target == "code" {
             for file in &files {
                 check_deadline(deadline)?;
                 if rule.target == "all_text" || file.is_code {
-                    apply(rule, &file.path, &file.text, &mut findings);
+                    apply(rule, &file.path, &file.text, None, &mut findings);
                 }
             }
         }
@@ -246,11 +248,35 @@ fn read_manifest(
     }
 }
 
-fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
+const FRONT_MATTER_MAX_DEPTH: usize = 32;
+const FRONT_MATTER_MAX_NODES: usize = 10_000;
+
+struct ScanBudget {
+    remaining: usize,
+}
+
+impl ScanBudget {
+    fn new() -> Self {
+        Self {
+            remaining: FRONT_MATTER_MAX_BYTES,
+        }
+    }
+
+    fn take(&mut self, text: &str) -> bool {
+        if text.len() > self.remaining {
+            return false;
+        }
+        self.remaining -= text.len();
+        true
+    }
+}
+
+fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String, Option<Vec<String>>) {
     let split_text = split_lines(text);
     let lines: Vec<_> = split_text.lines().collect();
     let mut metadata = json!({});
     let mut body = text.to_owned();
+    let mut front_matter_scan = None;
     if lines.first().is_some_and(|line| line.trim() == "---") {
         if let Some(closing) = lines
             .iter()
@@ -259,25 +285,62 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             .find_map(|(i, line)| (line.trim() == "---").then_some(i))
         {
             body = lines[closing + 1..].join("\n");
-            match super::metadata::parse(&lines[1..closing].join("\n")) {
-                Ok(parsed) => {
-                    if parsed.is_object() {
-                        metadata = parsed;
-                    } else if truthy(&parsed) {
+            let raw = lines[1..closing].join("\n");
+            if raw.len() > FRONT_MATTER_MAX_BYTES {
+                findings.push(manifest_error(
+                    "skill-frontmatter-invalid",
+                    "SKILL.md front matter exceeds metadata scan limits.",
+                    "Skill metadata exceeds scan limits",
+                    "Keep SKILL.md front matter small and non-recursive.",
+                ));
+            } else {
+                match super::metadata::parse(&raw) {
+                    Ok(parsed) => {
+                        if parsed.is_object() {
+                            metadata = parsed;
+                            let (segments, complete) = front_matter_scan_segments(&raw, &metadata);
+                            if complete {
+                                front_matter_scan = Some(segments);
+                            } else {
+                                findings.push(manifest_error(
+                                    "skill-frontmatter-invalid",
+                                    "SKILL.md front matter exceeds metadata scan limits.",
+                                    "Skill metadata exceeds scan limits",
+                                    "Keep SKILL.md front matter small and non-recursive.",
+                                ));
+                                front_matter_scan = Some(raw_front_matter_segments(&raw));
+                            }
+                        } else {
+                            front_matter_scan = Some(raw_front_matter_segments(&raw));
+                            if truthy(&parsed) {
+                                findings.push(manifest_error(
+                                    "skill-frontmatter-invalid",
+                                    "SKILL.md front matter must be a YAML object.",
+                                    "Invalid Skill metadata",
+                                    "Use key-value YAML front matter.",
+                                ));
+                            }
+                        }
+                    }
+                    Err(ParseError::Limit) => {
+                        front_matter_scan = Some(raw_front_matter_segments(&raw));
                         findings.push(manifest_error(
                             "skill-frontmatter-invalid",
-                            "SKILL.md front matter must be a YAML object.",
+                            "SKILL.md front matter exceeds metadata scan limits.",
+                            "Skill metadata exceeds scan limits",
+                            "Keep SKILL.md front matter small and non-recursive.",
+                        ));
+                    }
+                    Err(ParseError::Invalid) => {
+                        front_matter_scan = Some(raw_front_matter_segments(&raw));
+                        findings.push(manifest_error(
+                            "skill-frontmatter-invalid",
+                            "SKILL.md front matter is invalid YAML.",
                             "Invalid Skill metadata",
-                            "Use key-value YAML front matter.",
+                            "Fix YAML syntax in SKILL.md front matter.",
                         ));
                     }
                 }
-                _ => findings.push(manifest_error(
-                    "skill-frontmatter-invalid",
-                    "SKILL.md front matter is invalid YAML.",
-                    "Invalid Skill metadata",
-                    "Fix YAML syntax in SKILL.md front matter.",
-                )),
             }
         } else {
             findings.push(manifest_error(
@@ -305,7 +368,398 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
             ));
         }
     }
-    (metadata, body)
+    (metadata, body, front_matter_scan)
+}
+
+fn raw_front_matter_segments(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        Vec::new()
+    } else {
+        vec![raw.to_owned()]
+    }
+}
+
+enum MetadataWalk<'a> {
+    Value(&'a Value, usize),
+    Key(&'a str),
+}
+
+fn front_matter_scan_segments(raw: &str, metadata: &Value) -> (Vec<String>, bool) {
+    let mut budget = ScanBudget::new();
+    let (mut segments, complete) = collect_metadata_strings(metadata, &mut budget);
+    if !complete {
+        return (segments, false);
+    }
+    let Some(comments) = yaml_comments(raw) else {
+        return (segments, false);
+    };
+    for comment in comments {
+        if !budget.take(&comment) {
+            return (segments, false);
+        }
+        if !comment.is_empty() {
+            segments.push(comment);
+        }
+    }
+    (segments, true)
+}
+
+fn collect_metadata_strings(metadata: &Value, budget: &mut ScanBudget) -> (Vec<String>, bool) {
+    let mut segments = Vec::new();
+    let mut stack = vec![MetadataWalk::Value(metadata, 0)];
+    let mut nodes = 0usize;
+    while let Some(item) = stack.pop() {
+        nodes += 1;
+        if nodes > FRONT_MATTER_MAX_NODES {
+            return (segments, false);
+        }
+        match item {
+            MetadataWalk::Key(key) => {
+                if !push_metadata_scalar(&mut segments, budget, key) {
+                    return (segments, false);
+                }
+            }
+            MetadataWalk::Value(value, depth) => match value {
+                Value::String(text) => {
+                    if !push_metadata_scalar(&mut segments, budget, text) {
+                        return (segments, false);
+                    }
+                }
+                Value::Array(items) => {
+                    if depth >= FRONT_MATTER_MAX_DEPTH {
+                        return (segments, false);
+                    }
+                    for item in items.iter().rev() {
+                        stack.push(MetadataWalk::Value(item, depth + 1));
+                    }
+                }
+                Value::Object(map) => {
+                    if depth >= FRONT_MATTER_MAX_DEPTH {
+                        return (segments, false);
+                    }
+                    for (key, value) in map.iter().rev() {
+                        stack.push(MetadataWalk::Value(value, depth + 1));
+                        stack.push(MetadataWalk::Key(key));
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    (segments, true)
+}
+
+fn push_metadata_scalar(segments: &mut Vec<String>, budget: &mut ScanBudget, value: &str) -> bool {
+    let normalized = value
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', " ");
+    if !budget.take(&normalized) {
+        return false;
+    }
+    if !normalized.is_empty() {
+        segments.push(normalized);
+    }
+    true
+}
+
+fn yaml_comments(raw: &str) -> Option<Vec<String>> {
+    let line_starts = line_starts(raw);
+    let spans = scalar_spans(raw, &line_starts)?;
+    let mut comments = Vec::new();
+    let mut group: Vec<&str> = Vec::new();
+    let mut offset = 0usize;
+    for line in raw.split('\n') {
+        let mut comment_start = None;
+        for (rel, byte) in line.bytes().enumerate() {
+            if byte != b'#' {
+                continue;
+            }
+            let absolute = offset + rel;
+            if in_spans(&spans, absolute) {
+                continue;
+            }
+            if rel == 0 || matches!(line.as_bytes()[rel - 1], b' ' | b'\t') {
+                comment_start = Some(rel);
+                break;
+            }
+        }
+        if let Some(start) = comment_start {
+            let comment = &line[start..];
+            if line[..start].chars().all(|ch| matches!(ch, ' ' | '\t')) {
+                group.push(comment);
+            } else {
+                if !group.is_empty() {
+                    comments.push(group.join("\n"));
+                    group.clear();
+                }
+                comments.push(comment.to_owned());
+            }
+        } else if !group.is_empty() {
+            comments.push(group.join("\n"));
+            group.clear();
+        }
+        offset += line.len() + 1;
+    }
+    if !group.is_empty() {
+        comments.push(group.join("\n"));
+    }
+    Some(comments)
+}
+
+fn line_starts(raw: &str) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    for (index, byte) in raw.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(index + 1);
+        }
+    }
+    starts
+}
+
+fn in_spans(spans: &[(usize, usize)], offset: usize) -> bool {
+    let index = spans.partition_point(|(start, _)| *start <= offset);
+    index > 0 && offset < spans[index - 1].1
+}
+
+fn scalar_spans(raw: &str, line_starts: &[usize]) -> Option<Vec<(usize, usize)>> {
+    let mut scanner = Scanner::new(raw.chars());
+    let mut spans = Vec::new();
+    loop {
+        match scanner.next_token() {
+            Ok(Some(token)) => {
+                let TokenType::Scalar(style, _) = token.1 else {
+                    continue;
+                };
+                let marker = token.0;
+                let line = marker.line();
+                let start = marker_byte_offset(raw, line_starts, line, marker.col())?;
+                let line_start = *line_starts.get(line.checked_sub(1)?)?;
+                match style {
+                    TScalarStyle::Plain => {}
+                    TScalarStyle::SingleQuoted => {
+                        if let Some(end) = quoted_scalar_end(raw, start, '\'') {
+                            spans.push((start, end));
+                        }
+                    }
+                    TScalarStyle::DoubleQuoted => {
+                        if let Some(end) = double_quoted_scalar_end(raw, start) {
+                            spans.push((start, end));
+                        }
+                    }
+                    TScalarStyle::Literal | TScalarStyle::Folded => {
+                        if let Some(span) = block_scalar_span(raw, start, line_start) {
+                            spans.push(span);
+                        }
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Some(merged)
+}
+
+fn marker_byte_offset(raw: &str, line_starts: &[usize], line: usize, col: usize) -> Option<usize> {
+    let start = *line_starts.get(line.checked_sub(1)?)?;
+    let line_end = line_starts.get(line).copied().unwrap_or(raw.len());
+    let text = raw[start..line_end]
+        .strip_suffix('\n')
+        .unwrap_or(&raw[start..line_end]);
+    if text.is_ascii() {
+        return (col <= text.len()).then_some(start + col);
+    }
+    let mut byte = start;
+    let mut current = 0usize;
+    for ch in text.chars() {
+        if current == col {
+            return Some(byte);
+        }
+        byte += ch.len_utf8();
+        current += 1;
+    }
+    (current == col).then_some(byte)
+}
+
+fn quoted_scalar_end(raw: &str, start: usize, quote: char) -> Option<usize> {
+    let mut chars = raw[start..].char_indices().peekable();
+    let (_, first) = chars.next()?;
+    if first != quote {
+        return None;
+    }
+    while let Some((index, ch)) = chars.next() {
+        if ch != quote {
+            continue;
+        }
+        if quote == '\'' && chars.peek().is_some_and(|(_, next)| *next == quote) {
+            chars.next();
+            continue;
+        }
+        return Some(start + index + ch.len_utf8());
+    }
+    None
+}
+
+fn double_quoted_scalar_end(raw: &str, start: usize) -> Option<usize> {
+    let mut chars = raw[start..].char_indices().peekable();
+    let (_, first) = chars.next()?;
+    if first != '"' {
+        return None;
+    }
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            let escaped = chars.next().map(|(_, escaped)| escaped);
+            if escaped == Some('\r') && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+                chars.next();
+            }
+            continue;
+        }
+        if ch == '"' {
+            return Some(start + index + 1);
+        }
+    }
+    None
+}
+
+fn block_scalar_span(raw: &str, start: usize, line_start: usize) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    if start >= bytes.len() || !matches!(bytes[start], b'|' | b'>') {
+        return None;
+    }
+    let header_rel_end = raw[start..].find('\n')?;
+    let header_end = start + header_rel_end;
+    let leading_indent = bytes[line_start..]
+        .iter()
+        .take_while(|b| **b == b' ')
+        .count();
+    let mut explicit = 0usize;
+    let mut cursor = start + 1;
+    while cursor < header_end {
+        match bytes[cursor] {
+            b'+' | b'-' => cursor += 1,
+            b'0'..=b'9' => {
+                if explicit == 0 {
+                    explicit = usize::from(bytes[cursor] - b'0');
+                }
+                cursor += 1;
+            }
+            _ => break,
+        }
+    }
+    let content_start = header_end + 1;
+    let base_indent = if explicit > 0 {
+        let parent_indent = if mapping_prefix_has_colon(&raw[line_start..start]) {
+            prefix_key_column(&raw[line_start..start])
+        } else {
+            leading_indent
+        };
+        parent_indent + explicit
+    } else {
+        let mut pos = content_start;
+        let mut discovered = None;
+        while pos < raw.len() {
+            let line_end = raw[pos..].find('\n').map_or(raw.len(), |i| pos + i);
+            let line = &raw[pos..line_end];
+            if line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r')) {
+                if line_end >= raw.len() {
+                    break;
+                }
+                pos = line_end + 1;
+                continue;
+            }
+            let indent = line.bytes().take_while(|b| *b == b' ').count();
+            if indent > leading_indent {
+                discovered = Some(indent);
+            }
+            break;
+        }
+        discovered?
+    };
+    let mut pos = content_start;
+    let mut last_content_end = None;
+    while pos < raw.len() {
+        let line_end = raw[pos..].find('\n').map_or(raw.len(), |i| pos + i);
+        let line = &raw[pos..line_end];
+        let blank = line.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r'));
+        if !blank {
+            let indent = line.bytes().take_while(|b| *b == b' ').count();
+            if indent < base_indent {
+                break;
+            }
+            last_content_end = Some(if line_end < raw.len() {
+                line_end + 1
+            } else {
+                line_end
+            });
+        }
+        if line_end >= raw.len() {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    let end = last_content_end?;
+    (end > content_start).then_some((content_start, end))
+}
+
+fn mapping_prefix_has_colon(prefix: &str) -> bool {
+    let mut single = false;
+    let mut double = false;
+    let mut escaped = false;
+    for byte in prefix.bytes() {
+        if double {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                double = false;
+            }
+            continue;
+        }
+        if single {
+            if byte == b'\'' {
+                single = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => double = true,
+            b'\'' => single = true,
+            b':' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn prefix_key_column(prefix: &str) -> usize {
+    let bytes = prefix.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && bytes[pos] == b' ' {
+        pos += 1;
+    }
+    while pos < bytes.len()
+        && bytes[pos] == b'-'
+        && bytes.get(pos + 1).is_none_or(|b| matches!(b, b' ' | b'\t'))
+    {
+        pos += 1;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+    pos
 }
 
 fn manifest_error(rule: &str, message: &str, title: &str, remediation: &str) -> Finding {
@@ -364,14 +818,42 @@ fn is_code(path: &str, text: &str) -> bool {
             .any(|m| first.contains(m))
 }
 
-fn apply(rule: &Rule, path: &str, text: &str, findings: &mut Vec<Finding>) {
+fn apply_skill(
+    rule: &Rule,
+    body: &str,
+    front_matter: Option<&[String]>,
+    findings: &mut Vec<Finding>,
+) {
+    apply(rule, "SKILL.md", body, None, findings);
+    if let Some(front_matter) = front_matter {
+        for segment in front_matter.iter().filter(|text| !text.is_empty()) {
+            if apply(rule, "SKILL.md", segment, Some(1), findings) {
+                break;
+            }
+        }
+    }
+}
+
+fn apply(
+    rule: &Rule,
+    path: &str,
+    text: &str,
+    line: Option<u64>,
+    findings: &mut Vec<Finding>,
+) -> bool {
     match rule.regex.find(text) {
-        Ok(Some(matched)) => findings.push(item(&rule.id, &rule.severity, &rule.message, Some(path),
-            Some(u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1),
-            json!({"category":rule.category,"title":rule.title,"remediation":rule.remediation,"matchedText":excerpt(matched.as_str())}))),
-        Ok(None) => {},
-        Err(error) => findings.push(item("scanner-rule-error", "medium", &format!("Static rule '{}' failed during scan: {error}", rule.id), None, None,
-            json!({"category":"scanner_error","title":"Static rule error","remediation":"Fix or disable the failing static rule."}))),
+        Ok(Some(matched)) => {
+            findings.push(item(&rule.id, &rule.severity, &rule.message, Some(path),
+                Some(line.unwrap_or_else(|| u64::try_from(text[..matched.start()].bytes().filter(|c| *c == b'\n').count()).unwrap_or(u64::MAX) + 1)),
+                json!({"category":rule.category,"title":rule.title,"remediation":rule.remediation,"matchedText":excerpt(matched.as_str())})));
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            findings.push(item("scanner-rule-error", "medium", &format!("Static rule '{}' failed during scan: {error}", rule.id), None, None,
+                json!({"category":"scanner_error","title":"Static rule error","remediation":"Fix or disable the failing static rule."})));
+            true
+        }
     }
 }
 
