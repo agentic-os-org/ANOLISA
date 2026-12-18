@@ -14,10 +14,12 @@ use ws_ckpt_common::{
 use crate::state::{normalize_registration_path, DaemonState};
 use crate::{fork_recovery, index_store};
 
-/// Checkpoint created inside a forked workspace, and the name of the durable
-/// record that ties it back to the snapshot it was forked from.
-const FORK_INITIAL_SNAPSHOT_ID: &str = "fork-initial";
+/// Local checkpoint created before publishing the fork.
+pub(crate) const FORK_INITIAL_SNAPSHOT_ID: &str = "fork-initial";
+/// Durable record of the fork's source and local checkpoint identities.
 pub(crate) const FORK_ORIGIN_FILE: &str = "fork-origin.json";
+/// A promoted workspace keeps its local checkpoint identity after pruning.
+pub(crate) const PROMOTED_ORIGIN_FILE: &str = "promoted-origin.json";
 
 /// Durable provenance of a forked workspace, stored beside its snapshot index.
 ///
@@ -28,6 +30,12 @@ pub(crate) const FORK_ORIGIN_FILE: &str = "fork-origin.json";
 pub(crate) struct ForkOrigin {
     pub(crate) source_ws_id: String,
     pub(crate) source_snapshot_id: String,
+    /// Older records cannot prove that a same-named snapshot is the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_snapshot_uuid: Option<[u8; 16]>,
+    /// This local identity stays with the fork when its parent changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) initial_snapshot_uuid: Option<[u8; 16]>,
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
     /// The workspace this fork used to name, kept when that workspace was
     /// removed and the fork was re-pointed at its grandparent.
@@ -35,82 +43,23 @@ pub(crate) struct ForkOrigin {
     pub(crate) reconnected_from: Option<ForkHop>,
 }
 
-/// The hop dropped when a fork was reconnected to its grandparent.
-#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ForkHop {
-    pub(crate) ws_id: String,
-    pub(crate) snapshot_id: String,
-}
+pub(crate) use ws_ckpt_common::ForkHop;
 
 // ── helpers ──
 
 /// Persists provenance atomically: a torn `fork-origin.json` would lose the only
 /// durable record of where the workspace came from.
-async fn write_fork_origin(dir: &std::path::Path, origin: &ForkOrigin) -> anyhow::Result<()> {
+pub(crate) async fn write_fork_origin(
+    dir: &std::path::Path,
+    origin: &ForkOrigin,
+) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(origin).context("failed to serialize fork provenance")?;
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        ws_ckpt_common::persist::atomic_write(&dir, FORK_ORIGIN_FILE, &json, None)
+        ws_ckpt_common::persist::atomic_write_strict(&dir, FORK_ORIGIN_FILE, &json, None)
     })
     .await
     .context("fork provenance writer failed")?
-}
-
-/// Re-points the children of `removed_ws_id` at that workspace's own source.
-///
-/// A fork of a fork names its immediate parent, so removing an intermediate
-/// workspace would strand its descendants: `tree --all` from the root could no
-/// longer reach them. Rewriting each child to the grandparent keeps one chain,
-/// and the dropped hop is recorded in `reconnected_from` rather than
-/// overwritten, because this file is the only durable provenance.
-///
-/// A workspace that is not itself a fork has no source to hand down; its
-/// children keep naming it and `tree` reports the parent as not registered.
-///
-/// Returns the children that could not be rewritten. A caller must abort the
-/// removal when this is non-empty: a half-reconnected tree is worse than a
-/// registration the operator can still see.
-pub(crate) async fn reconnect_descendants(state: &DaemonState, removed_ws_id: &str) -> Vec<String> {
-    let removed_origin =
-        match tokio::fs::read(state.index_dir(removed_ws_id).join(FORK_ORIGIN_FILE)).await {
-            Ok(bytes) => serde_json::from_slice::<ForkOrigin>(&bytes).ok(),
-            Err(_) => None,
-        };
-    let Some(removed_origin) = removed_origin else {
-        return Vec::new();
-    };
-
-    let mut failures = Vec::new();
-    for workspace in state.all_workspaces() {
-        let (ws_id, index_dir) = {
-            let workspace = workspace.read().await;
-            (workspace.ws_id.clone(), state.index_dir(&workspace.ws_id))
-        };
-        if ws_id == removed_ws_id {
-            continue;
-        }
-        let Ok(bytes) = tokio::fs::read(index_dir.join(FORK_ORIGIN_FILE)).await else {
-            continue;
-        };
-        let Ok(mut origin) = serde_json::from_slice::<ForkOrigin>(&bytes) else {
-            continue;
-        };
-        if origin.source_ws_id != removed_ws_id {
-            continue;
-        }
-        if origin.reconnected_from.is_none() {
-            origin.reconnected_from = Some(ForkHop {
-                ws_id: removed_ws_id.to_string(),
-                snapshot_id: origin.source_snapshot_id.clone(),
-            });
-        }
-        origin.source_ws_id = removed_origin.source_ws_id.clone();
-        origin.source_snapshot_id = removed_origin.source_snapshot_id.clone();
-        if let Err(error) = write_fork_origin(&index_dir, &origin).await {
-            failures.push(format!("{ws_id}: {error:#}"));
-        }
-    }
-    failures
 }
 
 fn error_resp(code: ErrorCode, msg: impl Into<String>) -> Response {
@@ -140,6 +89,10 @@ async fn adopt_existing_subvol(
     requested_path: std::path::PathBuf,
 ) -> anyhow::Result<Response> {
     let _wsid_guard = state.lock_wsid(ws_id).await;
+    anyhow::ensure!(
+        !state.mutation_reserved(ws_id),
+        "workspace recovery pending for {ws_id}"
+    );
     let data_root = tokio::fs::canonicalize(state.backend.data_root()).await?;
     let live_path = tokio::fs::canonicalize(data_root.join(ws_id)).await?;
     if live_path.parent() != Some(data_root.as_path()) {
@@ -420,7 +373,7 @@ pub(crate) async fn init_authorized(
     // Init is globally serialized; use stable path identities if
     // concurrent initialization of unrelated workspaces becomes necessary.
     let init_guard = state.init_lock.lock().await;
-
+    crate::workspace_actions::check_path(state, std::path::Path::new(workspace))?;
     if let Some(existing) = state.resolve_workspace(workspace).await {
         if let Some(error) = state.detached_registration_error(&existing).await {
             return Ok(error);
@@ -497,6 +450,7 @@ pub(crate) async fn init_authorized(
             format!("resolved path is not valid UTF-8: {}", abs_path.display()),
         ));
     }
+    crate::workspace_actions::check_path(state, &abs_path)?;
     if abs_path.to_string_lossy() != workspace {
         info!(
             "workspace path resolved: {} -> {}",
@@ -807,11 +761,19 @@ async fn reserve_ws_id(
     let mut ws_id = base_id.clone();
     let mut suffix = 2u32;
     loop {
+        // A hash collision with the guarded source must never re-lock its ID.
+        if state.get_by_wsid(&ws_id).is_some() {
+            ws_id = format!("{}-{}", base_id, suffix);
+            suffix += 1;
+            continue;
+        }
         let guard = state.lock_wsid(&ws_id).await;
         let index_dir = state.index_dir(&ws_id);
-        let occupied = state.get_by_wsid(&ws_id).is_some()
+        let occupied = state.mutation_reserved(&ws_id)
+            || state.get_by_wsid(&ws_id).is_some()
             || data_root.join(&ws_id).try_exists()?
             || state.backend.snapshots_root().join(&ws_id).try_exists()?
+            || state.state_dir.join("retired").join(&ws_id).try_exists()?
             || index_dir.try_exists()?
             || index_dir
                 .with_file_name(format!("{}.unregistered", ws_id))
@@ -835,6 +797,23 @@ pub async fn fork(
     workspace: &str,
     snapshot: &str,
     destination: &str,
+) -> anyhow::Result<Response> {
+    fork_as(
+        state,
+        workspace,
+        snapshot,
+        destination,
+        Some(nix::unistd::Uid::effective().as_raw()),
+    )
+    .await
+}
+
+pub(crate) async fn fork_as(
+    state: &Arc<DaemonState>,
+    workspace: &str,
+    snapshot: &str,
+    destination: &str,
+    uid: Option<u32>,
 ) -> anyhow::Result<Response> {
     if workspace.trim().is_empty() {
         return Ok(error_resp(
@@ -880,6 +859,12 @@ pub async fn fork(
         }
     };
     let destination_path = parent.join(destination_path.file_name().unwrap_or_default());
+    let Some(destination_utf8) = destination_path.to_str() else {
+        return Ok(error_resp(
+            ErrorCode::InvalidPath,
+            "resolved destination is not valid UTF-8",
+        ));
+    };
     if destination_path == std::path::Path::new("/") {
         return Ok(error_resp(
             ErrorCode::InvalidPath,
@@ -926,7 +911,13 @@ pub async fn fork(
         ));
     }
 
+    let _slot = state.fork_slots.acquire().await?;
     let init_guard = state.init_lock.lock().await;
+    crate::workspace_actions::check_path(state, &destination_path)?;
+    anyhow::ensure!(
+        !state.has_registered_descendant(&destination_path),
+        "destination contains another registration"
+    );
     // The checks above are a fast path that runs without the global lock, so a
     // concurrent init or fork can publish this destination while we wait. A
     // fork that lost the race must stop here: continuing would create storage
@@ -985,7 +976,7 @@ pub async fn fork(
             format!("workspace not found: {workspace}"),
         ));
     };
-    let (source_ws_id, source_snapshot_id) = {
+    let (source_ws_id, source_snapshot_id, owner_uid) = {
         let source = source.read().await;
         let (id, meta) = match source.index.resolve_by_prefix(snapshot) {
             Ok(resolved) => resolved,
@@ -1011,28 +1002,34 @@ pub async fn fork(
                 format!("snapshot {id} is missing from storage"),
             ));
         }
-        (source.ws_id.clone(), id.clone())
+        (source.ws_id.clone(), id.clone(), source.index.owner_uid)
     };
 
     let data_root = state.backend.data_root().to_path_buf();
+    let uid = uid.context("missing fork caller credentials")?;
+    // Recheck the registration under its mutation lock after dispatch.
+    if uid != 0 && owner_uid != Some(uid) {
+        return Ok(error_resp(
+            ErrorCode::PermissionDenied,
+            "permission denied for fork source",
+        ));
+    }
+    let pinned = crate::backends::btrfs_common::PinnedParent::open_for_workspace(
+        destination_path
+            .to_str()
+            .context("destination is not valid UTF-8")?,
+    )?;
+    crate::workspace_actions::authorize(uid, &parent).await?;
+    crate::workspace_actions::authorize(uid, &data_root.join(&source_ws_id)).await?;
+    let source_snapshot_uuid = state
+        .backend
+        .snapshot_uuid(&source_ws_id, &source_snapshot_id)
+        .context("identify fork source snapshot")?;
     let (ws_id, _wsid_guard) = reserve_ws_id(state, &destination_path).await?;
     let subvol_path = data_root.join(&ws_id);
     let snapshot_dir = state.backend.snapshots_root().join(&ws_id);
     let index_dir = state.index_dir(&ws_id);
     let snapshot_file = snapshot_dir.join(FORK_INITIAL_SNAPSHOT_ID);
-
-    if let Err(error) = state
-        .backend
-        .fork(&source_ws_id, &source_snapshot_id, &ws_id)
-        .await
-    {
-        // A backend refusal before publication leaves nothing behind; a
-        // partially created subvolume is removed so the ID stays reusable.
-        let _ = crate::backends::btrfs_common::delete_subvolume(&subvol_path).await;
-        return Err(error.context(format!(
-            "failed to fork workspace {source_ws_id} at snapshot {source_snapshot_id}"
-        )));
-    }
 
     // Nothing links to the forked data yet, so a failure here may delete all of
     // it: no other process can have written through a destination that does not
@@ -1048,12 +1045,17 @@ pub async fn fork(
         let _ = tokio::fs::remove_dir_all(&index_dir).await;
     };
 
-    let preparation = async {
-        tokio::fs::create_dir_all(&index_dir)
+    tokio::fs::create_dir_all(&index_dir)
+        .await
+        .context("failed to create index directory")?;
+    let storage = async {
+        state
+            .backend
+            .fork(&source_ws_id, &source_snapshot_id, &ws_id)
             .await
-            .context("failed to create index directory")?;
-        // `btrfs subvolume snapshot` requires the destination's parent to exist;
-        // the fork already owns this directory because the ws-id is fresh.
+            .with_context(|| {
+                format!("failed to fork workspace {source_ws_id} at snapshot {source_snapshot_id}")
+            })?;
         tokio::fs::create_dir_all(&snapshot_dir)
             .await
             .context("failed to create snapshot directory")?;
@@ -1062,8 +1064,26 @@ pub async fn fork(
             .create_snapshot(&ws_id, FORK_INITIAL_SNAPSHOT_ID)
             .await
             .context("failed to create the initial checkpoint")?;
-
+        let initial_snapshot_uuid = state
+            .backend
+            .snapshot_uuid(&ws_id, FORK_INITIAL_SNAPSHOT_ID)
+            .context("identify fork initial checkpoint")?;
+        let origin = ForkOrigin {
+            source_ws_id: source_ws_id.clone(),
+            source_snapshot_id: source_snapshot_id.clone(),
+            source_snapshot_uuid: Some(source_snapshot_uuid),
+            initial_snapshot_uuid: Some(initial_snapshot_uuid),
+            created_at: chrono::Utc::now(),
+            reconnected_from: None,
+        };
+        write_fork_origin(&index_dir, &origin)
+            .await
+            .context("failed to persist fork provenance")
+    };
+    let metadata = async {
         let mut index = SnapshotIndex::new(destination_path.clone());
+        // The workspace keeps its source owner even if root publishes the fork.
+        index.owner_uid = owner_uid;
         index.snapshots.insert(
             FORK_INITIAL_SNAPSHOT_ID.to_string(),
             SnapshotMeta {
@@ -1081,25 +1101,20 @@ pub async fn fork(
             },
         );
         index.head = Some(FORK_INITIAL_SNAPSHOT_ID.to_string());
-        index_store::save_durable(&index_dir, &index).await?;
-
-        let origin = ForkOrigin {
-            source_ws_id: source_ws_id.clone(),
-            source_snapshot_id: source_snapshot_id.clone(),
-            created_at: chrono::Utc::now(),
-            reconnected_from: None,
-        };
-        write_fork_origin(&index_dir, &origin)
-            .await
-            .context("failed to persist fork provenance")?;
-        fork_recovery::prepare(state, &ws_id, &destination_path)
-            .await
-            .context("failed to persist pending fork registration")?;
+        // These writes have distinct destinations. Wait for every writer, even
+        // on failure, so rollback cannot race a detached blocking write.
+        let (saved, pending) = tokio::join!(
+            index_store::save_durable(&index_dir, &index),
+            fork_recovery::prepare(state, &ws_id, &destination_path),
+        );
+        saved?;
+        pending.context("failed to persist pending fork registration")?;
         Ok::<SnapshotIndex, anyhow::Error>(index)
-    }
-    .await;
-
-    let index = match preparation {
+    };
+    // One fork at a time holds the source mutation guard. Independent I/O
+    // inside that critical section can overlap without relaxing admission.
+    let (prepared, recorded) = tokio::join!(storage, metadata);
+    let index = match prepared.and(recorded) {
         Ok(index) => index,
         Err(error) => {
             rollback_unpublished(
@@ -1118,7 +1133,10 @@ pub async fn fork(
     // another process write into the subvolume before the initial checkpoint
     // existed, and a failed checkpoint would then delete those writes with the
     // link.
-    if let Err(error) = tokio::fs::symlink(&subvol_path, &destination_path).await {
+    if let Err(error) = pinned
+        .verify_parent_path_unchanged()
+        .and_then(|()| pinned.symlink_original_to_subvol(&subvol_path))
+    {
         rollback_unpublished(
             subvol_path.clone(),
             snapshot_file.clone(),
@@ -1143,6 +1161,12 @@ pub async fn fork(
             ),
         )
     };
+    if let Err(error) = pinned
+        .verify_parent_path_unchanged()
+        .and_then(|()| pinned.verify_original_symlink(&subvol_path))
+    {
+        return Ok(pending(error));
+    }
     if let Err(error) = state.register_workspace_with_policy(
         ws_id.clone(),
         destination_path.clone(),
@@ -1158,15 +1182,25 @@ pub async fn fork(
         Err(error) => warn!("Failed to start watcher for {}: {}", ws_id, error),
     }
 
-    // Keep the lifecycle locks through persistence so recovery or unregister
-    // cannot remove this identity while we commit it.
-    if let Err(error) = state.save_manifest().await {
+    // The destination guard still excludes removal, and save_manifest
+    // serializes durable snapshots. A second fork can now prepare its
+    // subvolumes while the first waits for the directory sync.
+    drop(_source_guard);
+    drop(init_guard);
+    let (link, manifest) = tokio::join!(
+        index_store::sync_parent(&destination_path),
+        state.save_manifest()
+    );
+    if let Err(error) = link {
+        return Ok(pending(
+            error.context("could not sync the destination directory"),
+        ));
+    }
+    if let Err(error) = manifest {
         return Ok(pending(error.context("could not save the state manifest")));
     }
     fork_recovery::complete(&index_dir).await;
     drop(_wsid_guard);
-    drop(init_guard);
-    crate::backends::btrfs_common::warmup_snapshot_metadata(&subvol_path).await;
     info!(
         "workspace forked: {} -> {} at {} (initial checkpoint {})",
         source_ws_id,
@@ -1177,7 +1211,7 @@ pub async fn fork(
 
     Ok(Response::ForkOk {
         ws_id,
-        path: destination_path.to_string_lossy().to_string(),
+        path: destination_utf8.to_owned(),
         source_ws_id,
         source_snapshot_id,
         initial_snapshot_id: FORK_INITIAL_SNAPSHOT_ID.to_string(),
@@ -1356,6 +1390,7 @@ async fn recover_workspace_inner(
     let mut resolved = state.resolve_workspace(workspace).await;
     if resolved.is_none() {
         if let Some(original) = orphan_workspace_path(workspace).await? {
+            crate::workspace_actions::check_path(state, &original)?;
             // Parent aliases can hide a registered workspace from full-path
             // canonicalization, which follows the final managed symlink.
             resolved = state.get_by_path(&original);
@@ -1419,32 +1454,26 @@ async fn recover_workspace_inner(
     // Intentionally no cwd guard: recover is a terminal "tear out" operation
     // gated by CLI ConfirmationRequired. The CLI prompt is the contract.
 
-    // 2b. Reconnect the forks of this workspace before anything is torn out:
-    // once the registration is gone its children would name a workspace that no
-    // longer exists, and `tree --all` from the root could not reach them.
-    let unreconnected = reconnect_descendants(state, &ws_id).await;
-    if !unreconnected.is_empty() {
-        return Ok(error_resp(
-            ErrorCode::InternalError,
-            format!(
-                "cannot recover: the forks of {} could not be reconnected, so nothing was \
-                 changed: {}",
-                ws_id,
-                unreconnected.join("; ")
-            ),
-        ));
-    }
+    let change = crate::lineage::stage(state, &ws_id).await?;
 
     // 3. call backend recover; the temp-snapshot paths it could not
     //    delete join the response as a cleanup warning.
-    let temp_leftovers = state
+    let result = state
         .backend
         .recover_workspace(&ws_id, &original_path)
-        .await?;
+        .await;
+    if result.is_err() {
+        change
+            .finish(state)
+            .await
+            .context("backend recovery failed, provenance rollback pending")?;
+    }
+    let temp_leftovers = result?;
 
     // Keep the index and runtime registration until the manifest records the
     // removal. If that write fails, unregister can finish without recopying files.
     let unregister_error = state.persist_unregister_workspace(&ws_id).await.err();
+    change.finish(state).await?;
     if unregister_error.is_none() {
         wipe_index_dir(state, &ws_id).await;
     }
@@ -1598,28 +1627,22 @@ async fn finish_unregister(
     original: std::path::PathBuf,
     subvol: std::path::PathBuf,
 ) -> anyhow::Result<Response> {
-    // Same contract as recover: children are re-pointed before the record that
-    // names this workspace stops existing, and a failure aborts the removal.
-    let unreconnected = reconnect_descendants(state, &ws_id).await;
-    if !unreconnected.is_empty() {
-        anyhow::bail!(
-            "cannot unregister {}: its forks could not be reconnected, so nothing was changed: {}",
-            ws_id,
-            unreconnected.join("; ")
-        );
-    }
     let index_dir = state.index_dir(&ws_id);
     // Preserve snapshot metadata outside the active index namespace.
     let retained_index = index_dir.with_file_name(format!("{}.unregistered", ws_id));
     let archive_index = index_dir.try_exists()?;
+    if archive_index && retained_index.try_exists()? {
+        anyhow::bail!(
+            "retained index {:?} already exists; move it before unregistering",
+            retained_index
+        );
+    }
+    let change = crate::lineage::stage(state, &ws_id).await?;
     if archive_index {
-        if retained_index.try_exists()? {
-            anyhow::bail!(
-                "retained index {:?} already exists; move it before unregistering",
-                retained_index
-            );
+        if let Err(error) = tokio::fs::rename(&index_dir, &retained_index).await {
+            change.finish(state).await?;
+            return Err(error.into());
         }
-        tokio::fs::rename(&index_dir, &retained_index).await?;
     }
     let persisted = async {
         if archive_index {
@@ -1630,6 +1653,7 @@ async fn finish_unregister(
         state.persist_unregister_workspace(&ws_id).await
     }
     .await;
+    change.finish(state).await?;
     if let Err(error) = persisted {
         // save_state only returns errors before its atomic rename; runtime state
         // is unchanged, so restore the active index namespace for a safe retry.
@@ -1648,7 +1672,7 @@ async fn finish_unregister(
         .await
         .is_ok_and(|target| target == subvol)
     {
-        tokio::fs::remove_file(&original).await.with_context(|| {
+        crate::workspace_actions::entry::unlink_owned(&original, &subvol).await.with_context(|| {
             format!("registration removed, but could not remove dangling symlink {:?}; remove it before reinitializing", original)
         })?;
     }
@@ -3773,6 +3797,10 @@ mod tests {
             .is_dir());
         assert!(state.get_by_path(&destination).is_some());
         let index = index_store::load(&state.index_dir(&ws_id)).await.unwrap();
+        assert_eq!(
+            index.owner_uid,
+            Some(nix::unistd::Uid::effective().as_raw())
+        );
         assert_eq!(index.head.as_deref(), Some(FORK_INITIAL_SNAPSHOT_ID));
         assert!(index.snapshots[FORK_INITIAL_SNAPSHOT_ID].pinned);
         let origin: ForkOrigin = serde_json::from_slice(
@@ -4242,10 +4270,249 @@ mod tests {
         };
         assert_eq!(root_ws_id, "ws-source");
         assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(nodes
+            .iter()
+            .any(|node| node.ws_id == c_id && node.source_available));
         assert!(
-            nodes.iter().any(|node| node.ws_id == c_id),
+            nodes
+                .iter()
+                .any(|node| node.ws_id == c_id && node.reconnected_from == origin.reconnected_from),
             "the grandchild must stay reachable from the root: {nodes:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reused_snapshot_name_or_legacy_record_cannot_prove_provenance() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source_path, _) = fork_fixture(&temp).await;
+        let (_, _, id, _) = fork_chain(&temp, &state, &source_path).await;
+        let source = backend.snapshots_root().join("ws-source/snap-1");
+        let original = source.with_file_name("old");
+        let available = || async {
+            crate::workspace_tree::inventory(&state).await.unwrap()[&id].source_available
+        };
+        assert!(available().await);
+        tokio::fs::rename(&source, &original).await.unwrap();
+        assert!(!available().await);
+        tokio::fs::create_dir(&source).await.unwrap();
+        assert!(!available().await);
+        tokio::fs::remove_dir(&source).await.unwrap();
+        tokio::fs::rename(&original, &source).await.unwrap();
+        assert!(available().await);
+
+        let mut legacy = crate::lineage::origin(&state, &id).await.unwrap().unwrap();
+        legacy.source_snapshot_uuid = None;
+        write_fork_origin(&state.index_dir(&id), &legacy)
+            .await
+            .unwrap();
+        assert!(!available().await);
+    }
+
+    #[tokio::test]
+    async fn only_the_recorded_local_snapshot_is_initial() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source_path, _) = fork_fixture(&temp).await;
+        let (_, _, id, _) = fork_chain(&temp, &state, &source_path).await;
+        let initial = || async {
+            let Response::SnapshotTreeOk { nodes, .. } =
+                crate::workspace_tree::snapshots(&state, &id, FORK_INITIAL_SNAPSHOT_ID, true)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a snapshot tree")
+            };
+            nodes[0].initial
+        };
+        assert!(initial().await);
+
+        let dir = state.index_dir(&id);
+        let mut origin = crate::lineage::origin(&state, &id).await.unwrap().unwrap();
+        let uuid = origin.initial_snapshot_uuid.take();
+        write_fork_origin(&dir, &origin).await.unwrap();
+        assert!(!initial().await);
+        origin.initial_snapshot_uuid = uuid;
+        write_fork_origin(&dir, &origin).await.unwrap();
+        tokio::fs::rename(dir.join(FORK_ORIGIN_FILE), dir.join(PROMOTED_ORIGIN_FILE))
+            .await
+            .unwrap();
+        assert!(initial().await);
+
+        let snapshot = backend
+            .snapshots_root()
+            .join(&id)
+            .join(FORK_INITIAL_SNAPSHOT_ID);
+        tokio::fs::rename(&snapshot, snapshot.with_file_name("old"))
+            .await
+            .unwrap();
+        assert!(!initial().await);
+        tokio::fs::create_dir(&snapshot).await.unwrap();
+        assert!(!initial().await);
+    }
+
+    #[tokio::test]
+    async fn second_child_or_backend_failure_restores_all_edges_after_restart() {
+        for backend_failure in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (state, backend, src, dest) = fork_fixture(&temp).await;
+            let (_, b, parent, c) = fork_chain(&temp, &state, &src).await;
+            let d = fork_ok_id(
+                fork(&state, &b, "fork-initial", &dest.to_string_lossy())
+                    .await
+                    .unwrap(),
+            );
+            let mut children = [c, d];
+            children.sort();
+            if backend_failure {
+                backend
+                    .fail_recover
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                ws_ckpt_common::persist::test_support::fail_next_atomic_rename(
+                    state.index_dir(&children[1]).join(FORK_ORIGIN_FILE),
+                );
+            }
+            let error = recover_workspace(&state, &b).await.unwrap_err();
+            let expected = if backend_failure {
+                "backend refused"
+            } else {
+                "could not be reconnected"
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(
+                backend
+                    .recover_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(backend_failure)
+            );
+            let state = restart_from_manifest(state).await;
+            assert!(state.get_by_wsid(&parent).is_some());
+            for child in children {
+                let edge = crate::lineage::origin(&state, &child)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(edge.source_ws_id, parent);
+                assert!(edge.reconnected_from.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_uses_manifest_to_finish_or_undo_reconnection() {
+        for committed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (state, _, src, _) = fork_fixture(&temp).await;
+            let (_, _, parent, child) = fork_chain(&temp, &state, &src).await;
+            let _pending = crate::lineage::stage(&state, &parent).await.unwrap();
+            if committed {
+                state.persist_unregister_workspace(&parent).await.unwrap();
+            }
+            let state = restart_from_manifest(state).await;
+            let edge = crate::lineage::origin(&state, &child)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                edge.source_ws_id,
+                if committed {
+                    "ws-source"
+                } else {
+                    parent.as_str()
+                }
+            );
+            assert_eq!(edge.reconnected_from.is_some(), committed);
+            assert!(!state.state_dir.join("reconnect.json").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_replay_rejects_a_changed_scope_and_reserves_reconnected_children() {
+        use crate::{workspace_actions, workspace_tree};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, src, _) = fork_fixture(&temp).await;
+        let (_, path, parent, child) = fork_chain(&temp, &state, &src).await;
+        let family = workspace_tree::family(
+            workspace_tree::inventory(&state).await.unwrap(),
+            &parent,
+            true,
+        )
+        .unwrap();
+        let journal = state.state_dir.join("workspace-operation.json");
+        let mut record = json!({
+            "plan": {
+                "action": "delete", "root": family[0], "target": family[1],
+                "previous": null, "remove": [family[2]], "digest": "legacy"
+            },
+            "storage": { (parent.clone()): { "live": vec![0u8; 16], "snapshots": {} } },
+            "marks": {}
+        });
+        tokio::fs::write(&journal, record.to_string())
+            .await
+            .unwrap();
+        let error = workspace_actions::resume(&state).await.unwrap_err();
+        assert!(error.to_string().contains("inconsistent delete plan"));
+        assert!(state.reserved_members.is_empty());
+        assert!(!state.state_dir.join("preferred-forks.json").exists());
+
+        // Simulate already absent storage so replay exercises the manifest
+        // and link checks without requiring a Btrfs mount.
+        record["plan"]["remove"] = json!([family[1]]);
+        let pending = record.to_string();
+        tokio::fs::write(&journal, &pending).await.unwrap();
+        for root in [backend.data_root(), backend.snapshots_root()] {
+            tokio::fs::remove_dir_all(root.join(&parent)).await.unwrap();
+        }
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::write(&path, "keep").await.unwrap();
+        let mut state = state;
+        for _ in 0..2 {
+            state = restart_from_manifest(state).await;
+            assert!(state.get_by_wsid(&parent).is_none());
+            for id in ["ws-source", &parent, &child] {
+                assert!(state.mutation_reserved(id));
+            }
+            assert_eq!(tokio::fs::read_to_string(&journal).await.unwrap(), pending);
+            assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "keep");
+        }
+        tokio::fs::rename(&path, temp.path().join("saved"))
+            .await
+            .unwrap();
+        let state = restart_from_manifest(state).await;
+        assert!(state.reserved_members.is_empty() && !journal.exists());
+        let edge = crate::lineage::origin(&state, &child)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(edge.source_ws_id, "ws-source");
+        assert_eq!(edge.reconnected_from.unwrap().ws_id, parent);
+    }
+
+    #[tokio::test]
+    async fn unreadable_parent_or_child_blocks_removal_and_preserves_evidence() {
+        for malformed_parent in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let (state, backend, src, _) = fork_fixture(&temp).await;
+            let (_, b, parent, child) = fork_chain(&temp, &state, &src).await;
+            let bad = if malformed_parent { &parent } else { &child };
+            let file = state.index_dir(bad).join(FORK_ORIGIN_FILE);
+            tokio::fs::write(&file, b"{").await.unwrap();
+            assert!(recover_workspace(&state, &b).await.is_err());
+            assert_eq!(
+                backend
+                    .recover_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            tokio::fs::remove_dir_all(backend.data_root().join(&parent))
+                .await
+                .unwrap();
+            assert!(unregister_missing_workspace(&state, &b).await.is_err());
+            assert_eq!(tokio::fs::read(&file).await.unwrap(), b"{");
+            assert!(state.get_by_wsid(&parent).is_some());
+            assert!(state.get_by_wsid(&child).is_some());
+        }
     }
 
     #[tokio::test]
@@ -4255,10 +4522,9 @@ mod tests {
         let (_source, b, b_id, c_id) = fork_chain(&temp, &state, &source_path).await;
 
         // Make the child's provenance unwritable: rewriting it must fail.
-        let blocked = state
-            .index_dir(&c_id)
-            .join(format!("{FORK_ORIGIN_FILE}.tmp"));
-        tokio::fs::create_dir_all(&blocked).await.unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(
+            state.index_dir(&c_id).join(FORK_ORIGIN_FILE),
+        );
         // `unregister` only applies once the live subvolume is gone.
         tokio::fs::remove_dir_all(backend.data_root().join(&b_id))
             .await
@@ -4402,10 +4668,11 @@ mod tests {
     async fn fork_with_blocked_manifest(
         state: &Arc<DaemonState>,
         destination: &std::path::Path,
-    ) -> (String, PathBuf) {
+    ) -> String {
         state.save_manifest().await.unwrap();
-        let blocked = state.state_dir.join("state.json.tmp");
-        tokio::fs::create_dir(&blocked).await.unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(
+            state.state_dir.join("state.json"),
+        );
         let response = fork(state, "ws-source", "snap", &destination.to_string_lossy())
             .await
             .unwrap();
@@ -4424,14 +4691,14 @@ mod tests {
             }
             other => panic!("expected incomplete registration, got {other:?}"),
         }
-        (id, blocked)
+        id
     }
 
     #[tokio::test]
     async fn fork_manifest_failure_reports_pending_and_survives_repeated_restarts() {
         let temp = tempfile::tempdir().unwrap();
         let (state, _, _, destination) = fork_fixture(&temp).await;
-        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
+        let id = fork_with_blocked_manifest(&state, &destination).await;
         assert_eq!(
             tokio::fs::read_to_string(destination.join("payload"))
                 .await
@@ -4441,10 +4708,12 @@ mod tests {
         tokio::fs::write(destination.join("payload"), "pending-write")
             .await
             .unwrap();
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(
+            state.state_dir.join("state.json"),
+        );
         let rebuilt = restart_from_manifest(state).await;
         assert!(rebuilt.get_by_wsid(&id).is_some());
         assert!(rebuilt.index_dir(&id).join("fork-pending.json").is_file());
-        tokio::fs::remove_dir(&blocked).await.unwrap();
         let rebuilt = restart_from_manifest(rebuilt).await;
         assert!(!rebuilt.index_dir(&id).join("fork-pending.json").exists());
         let saved = ws_ckpt_common::persist::load_state(&rebuilt.state_dir)
@@ -4466,8 +4735,7 @@ mod tests {
     async fn fork_recovery_never_publishes_missing_or_retargeted_links() {
         let temp = tempfile::tempdir().unwrap();
         let (state, backend, source, destination) = fork_fixture(&temp).await;
-        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
-        tokio::fs::remove_dir(blocked).await.unwrap();
+        let id = fork_with_blocked_manifest(&state, &destination).await;
         tokio::fs::remove_file(&destination).await.unwrap();
         let rebuilt = restart_from_manifest(state).await;
         crate::util::ensure_symlinks(&rebuilt).await;
@@ -4492,11 +4760,10 @@ mod tests {
     async fn fork_recovery_requires_matching_metadata_and_replays_only_once() {
         let temp = tempfile::tempdir().unwrap();
         let (state, backend, _, destination) = fork_fixture(&temp).await;
-        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
+        let id = fork_with_blocked_manifest(&state, &destination).await;
         let dir = state.index_dir(&id);
         let pending = dir.join("fork-pending.json");
         let record = tokio::fs::read(&pending).await.unwrap();
-        tokio::fs::remove_dir(blocked).await.unwrap();
 
         let mut index = index_store::load(&dir).await.unwrap();
         index.workspace_path = temp.path().join("work/other");
@@ -4679,6 +4946,8 @@ mod tests {
         let cycle = ForkOrigin {
             source_ws_id: fork_id.clone(),
             source_snapshot_id: "snap-1".to_string(),
+            source_snapshot_uuid: None,
+            initial_snapshot_uuid: None,
             created_at: now,
             reconnected_from: None,
         };
@@ -4718,6 +4987,7 @@ mod tests {
         recover_calls: std::sync::atomic::AtomicUsize,
         init_calls: std::sync::atomic::AtomicUsize,
         fork_calls: std::sync::atomic::AtomicUsize,
+        fail_recover: std::sync::atomic::AtomicBool,
         fail_fork: std::sync::atomic::AtomicBool,
         fail_initial_snapshot: std::sync::atomic::AtomicBool,
         /// Destination a test wants watched while the initial checkpoint is made.
@@ -4743,6 +5013,7 @@ mod tests {
                 recover_calls: std::sync::atomic::AtomicUsize::new(0),
                 init_calls: std::sync::atomic::AtomicUsize::new(0),
                 fork_calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_recover: std::sync::atomic::AtomicBool::new(false),
                 fail_fork: std::sync::atomic::AtomicBool::new(false),
                 fail_initial_snapshot: std::sync::atomic::AtomicBool::new(false),
                 publish_probe: std::sync::Mutex::new(None),
@@ -4773,6 +5044,11 @@ mod tests {
         fn snapshots_root(&self) -> &std::path::Path {
             &self.snapshots_root_path
         }
+        fn snapshot_uuid(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<[u8; 16]> {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(self.snapshots_root().join(ws_id).join(snapshot_id))?;
+            Ok(u128::from(meta.ino()).to_le_bytes())
+        }
         async fn recover_workspace(
             &self,
             ws_id: &str,
@@ -4780,6 +5056,10 @@ mod tests {
         ) -> anyhow::Result<Vec<String>> {
             self.recover_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::ensure!(
+                !self.fail_recover.load(std::sync::atomic::Ordering::SeqCst),
+                "backend refused recovery"
+            );
             if self.restore_live_directory {
                 tokio::fs::remove_file(original).await?;
                 tokio::fs::rename(self.data_root().join(ws_id), original).await?;

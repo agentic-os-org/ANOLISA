@@ -6,6 +6,7 @@ pub mod fs_watcher;
 mod guarded_checkpoint;
 mod health_probe;
 pub mod index_store;
+mod lineage;
 pub mod listener;
 mod lockfile;
 pub mod ops_log;
@@ -18,6 +19,7 @@ pub mod snapshot_mgr;
 mod startup;
 pub mod state;
 mod util;
+mod workspace_actions;
 pub mod workspace_mgr;
 pub mod workspace_tree;
 
@@ -145,6 +147,9 @@ async fn shutdown_daemon(state: &state::DaemonState, lockfile_holder: lockfile::
     info!("Flushing workspace indexes...");
     for ws in &state.all_workspaces() {
         let ws_guard = ws.read().await;
+        if state.mutation_reserved(&ws_guard.ws_id) {
+            continue;
+        }
         let ws_dir = state.index_dir(&ws_guard.ws_id);
         if let Err(e) = tokio::fs::create_dir_all(&ws_dir).await {
             tracing::error!("Failed to create index directory {:?}: {}", ws_dir, e);
@@ -233,6 +238,46 @@ mod listener_supervision_tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("listener panicked"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_only_unreserved_indexes_and_saves_the_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        let lock_path = state_dir.join(LOCKFILE_NAME);
+        let lock = lockfile::acquire(&lock_path).unwrap();
+        let backend = Arc::new(backends::btrfs_loop::BtrfsLoopBackend::new(
+            root.path().join("data"),
+            root.path().join("loop.img"),
+        ));
+        let state = state::DaemonState::new(DaemonConfig::default(), backend, state_dir.clone());
+        for id in ["ws-111111", "ws-222222"] {
+            let path = root.path().join(id);
+            state
+                .register_workspace(
+                    id.into(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path),
+                )
+                .unwrap();
+        }
+        // Replay may already have removed this index. Shutdown must not recreate it.
+        state
+            .reserved_members
+            .insert("ws-111111".into(), root.path().join("ws-111111"));
+
+        shutdown_daemon(&state, lock).await;
+
+        assert!(!state.index_dir("ws-111111").exists());
+        let saved = index_store::load(&state.index_dir("ws-222222"))
+            .await
+            .unwrap();
+        assert_eq!(saved.workspace_path, root.path().join("ws-222222"));
+        let manifest = ws_ckpt_common::persist::load_state(&state_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.workspaces.len(), 2);
+        assert!(!lock_path.exists());
     }
 
     #[tokio::test]

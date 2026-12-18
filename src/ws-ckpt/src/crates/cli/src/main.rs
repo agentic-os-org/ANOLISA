@@ -27,6 +27,7 @@ use std::cell::RefCell;
 
 mod checkpoint;
 mod rollback;
+mod workspace;
 
 /// Backend-usage advisory threshold (percent); CLI-side since daemon returns raw bytes.
 const ADVISORY_FS_USAGE_PCT: f64 = 90.0;
@@ -206,6 +207,10 @@ enum Commands {
         #[arg(long, short = 'w', value_parser = workspace_value_parser())]
         workspace: String,
 
+        /// Show local checkpoint ancestry instead of workspace provenance
+        #[arg(short = 's', long, value_parser = snapshot_id_value_parser())]
+        snapshot: Option<String>,
+
         /// Walk to the root and show every descendant
         #[arg(long)]
         all: bool,
@@ -213,6 +218,19 @@ enum Commands {
         /// Output format: text or json (default: text)
         #[arg(long, default_value = "text", value_parser = ["text", "json"])]
         format: String,
+    },
+    /// List registrations or delete a single fork
+    Workspace {
+        #[command(subcommand)]
+        command: workspace::Command,
+    },
+    /// Mark a preferred fork, optionally pruning the rest of its tree
+    Promote {
+        /// Keep this fork at the original path and delete all other members
+        #[arg(long)]
+        prune_root: bool,
+        #[command(flatten)]
+        options: workspace::Options,
     },
     /// Create a checkpoint (readonly snapshot)
     Checkpoint {
@@ -605,19 +623,17 @@ async fn run(cli: Cli) -> Result<()> {
             destination,
             format,
         } => {
-            // Resolve a relative destination against this CLI's cwd so the
-            // request carries one unambiguous path to the daemon.
-            let destination = if destination.is_absolute() {
-                destination
-            } else {
-                std::env::current_dir()
-                    .context("cannot resolve the current directory")?
-                    .join(destination)
-            };
+            let destination = destination
+                .to_str()
+                .context("destination is not valid UTF-8")?;
             let request = Request::Fork {
                 workspace: resolve_workspace_arg(&workspace)?,
                 snapshot,
-                destination: destination.to_string_lossy().to_string(),
+                destination: resolve_path_arg_from(
+                    std::env::current_dir().ok().as_deref(),
+                    destination,
+                    false,
+                )?,
             };
             let response = send_request_to_daemon(&request).await?;
             match response {
@@ -668,8 +684,23 @@ async fn run(cli: Cli) -> Result<()> {
                 other => handle_response(other, &request).await?,
             }
         }
+        Commands::Workspace { command } => workspace::run(command).await?,
+        Commands::Promote {
+            prune_root,
+            options,
+        } => workspace::promote(options, prune_root).await?,
         Commands::Tree {
             workspace,
+            snapshot: Some(snapshot),
+            all,
+            format,
+        } => {
+            workspace::snapshots(resolve_workspace_arg(&workspace)?, snapshot, all, &format)
+                .await?;
+        }
+        Commands::Tree {
+            workspace,
+            snapshot: None,
             all,
             format,
         } => {
@@ -701,8 +732,13 @@ async fn run(cli: Cli) -> Result<()> {
                                         "ws_id": source,
                                         "snapshot_id": node.source_snapshot_id,
                                         "registered": node.source_registered,
+                                        "available": node.source_available,
                                     })),
                                     "target": node.target,
+                                    "reconnected_from": node.reconnected_from,
+                                    "retained_at": node.retained_at,
+                                    "recovery_pending": node.recovery_pending,
+                                    "snapshot_count": node.snapshot_count,
                                 }))
                                 .collect::<Vec<_>>(),
                             "warnings": warnings,
@@ -715,14 +751,7 @@ async fn run(cli: Cli) -> Result<()> {
                         for node in &nodes {
                             let indent = "  ".repeat(node.depth as usize);
                             let marker = if node.target { " *" } else { "" };
-                            let source = match (&node.source_ws_id, &node.source_snapshot_id) {
-                                (Some(source_ws_id), Some(snapshot_id)) => format!(
-                                    "  from {}/{}",
-                                    escape_terminal_text(source_ws_id),
-                                    escape_terminal_text(snapshot_id)
-                                ),
-                                _ => String::new(),
-                            };
+                            let source = workspace::describe(node);
                             println!(
                                 "{}- {} {}{}{}",
                                 indent,
@@ -930,7 +959,17 @@ async fn run(cli: Cli) -> Result<()> {
             // cosh-ng mirror (#7592 review). An older daemon fails the
             // request and the section is simply omitted.
             let watcher_health = fetch_watcher_health().await;
-            handle_status_response(response, &format, watcher_health)?;
+            // A missing sidecar means unknown, never a claim that recovery is complete.
+            let provenance = match tokio::time::timeout(
+                WATCHER_HEALTH_TIMEOUT,
+                try_send_request_to_daemon_silent(&Request::WorkspaceList),
+            )
+            .await
+            {
+                Ok(Ok(Response::WorkspaceListOk { nodes })) => Some(nodes),
+                _ => None,
+            };
+            handle_status_response(response, &format, watcher_health, provenance.as_deref())?;
         }
         Commands::Cleanup { workspace, keep } => {
             let request = Request::Cleanup {
@@ -2072,6 +2111,7 @@ fn handle_status_response(
     response: Response,
     format: &str,
     watcher_health: Option<(Vec<String>, u64)>,
+    provenance: Option<&[ws_ckpt_common::WorkspaceTreeNode]>,
 ) -> Result<()> {
     match response {
         Response::StatusOk { report } => {
@@ -2080,6 +2120,14 @@ fn handle_status_response(
             let watcher_health = scope_watcher_health_to_report(watcher_health, &report);
             if format == "json" {
                 let mut value = serde_json::to_value(&report)?;
+                if let (Some(nodes), Some(items)) = (provenance, value["workspaces"].as_array_mut())
+                {
+                    for item in items {
+                        if let Some(node) = nodes.iter().find(|n| item["ws_id"] == n.ws_id) {
+                            item["provenance"] = serde_json::to_value(node)?;
+                        }
+                    }
+                }
                 if let Some((workspaces_without_watcher, watcher_queue_overflows)) = &watcher_health
                 {
                     value["workspaces_without_watcher"] =
@@ -2119,6 +2167,14 @@ fn handle_status_response(
                             escape_terminal_text(&ws.path),
                             ws.snapshot_count
                         );
+                        if let Some(node) =
+                            provenance.and_then(|nodes| nodes.iter().find(|n| n.ws_id == ws.ws_id))
+                        {
+                            let details = workspace::describe(node);
+                            if !details.is_empty() {
+                                let _ = writeln!(&mut rendered, "  {details}");
+                            }
+                        }
                     }
                     let _ = writeln!(
                         &mut rendered,
@@ -3630,6 +3686,7 @@ mod tests {
             Commands::Tree {
                 workspace,
                 all,
+                snapshot: None,
                 format,
             } => {
                 assert_eq!(workspace, "/tmp/forked");

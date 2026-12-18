@@ -10,6 +10,11 @@
 | 命令 | 说明 |
 |------|------|
 | `ws-ckpt init -w <workspace>` | 初始化工作区 |
+| `ws-ckpt fork -w <workspace> -s <snapshot> --destination <path>` | 创建独立工作区 |
+| `ws-ckpt workspace list` | 列出工作区及来源 |
+| `ws-ckpt tree -w <workspace> [-s <snapshot>] [--all]` | 查看工作区或本地快照树 |
+| `ws-ckpt promote -w <fork> [--prune-root] [--dry-run]` | 标记保留结果，可选择剪枝 |
+| `ws-ckpt workspace delete -w <fork> [--dry-run]` | 删除一个分叉及其检查点 |
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | 创建新检查点。省略 `-s` 时自动生成快照 ID。 |
 | `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | 查询登记身份，按指定代次创建快照，或回查执行凭据。 |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | 回滚到指定检查点，可选 JSON 输出 |
@@ -117,7 +122,7 @@ ws-ckpt config -w /home/user/projects/my-project --enable-auto-cleanup --auto-cl
 ### 从快照创建独立工作区
 
 `fork` 将某个快照复制为一个拥有独立可写子卷的新工作区。源工作区与 fork 之后的写入
-互不可见，且 fork 自带一个 pinned 的 `fork-initial` 检查点，可随时回滚到起始状态。
+互不可见。分叉自带一个固定保留的 `fork-initial` 检查点，供回滚到起始状态。
 
 ```bash
 # 从快照派生新工作区；父目录必须存在，目标路径必须不存在
@@ -135,9 +140,17 @@ ws-ckpt tree -w /home/user/projects/my-project-variant
 ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
 ```
 
+`--destination` 始终按路径解析，包括 `ws-abcdef` 这样的名称。
+相对路径以 CLI 的当前目录为起点。若目标路径无法用 UTF-8 表示，
+或使用相对路径时当前目录无法用 UTF-8 表示，CLI 会拒绝请求。
+
+分叉继承来源工作区记录的属主 UID。非 root 调用者必须拥有来源工作区和目标路径的
+父目录，标记、剪枝或删除分叉时还须拥有同一棵树中的所有已注册工作区。
+`workspace list` 与 `tree` 按照与 `status` 相同的规则提供静态元数据。
+
 每个 fork 会在新工作区的快照索引旁写入 `fork-origin.json` 记录来源。`tree` 读取这些
 记录，默认展示目标、其父节点、兄弟节点和直接子节点；`--all` 展示根之下的整棵树。
-来源记录不可读时只作为警告返回，不影响其余结果；来源成环时返回错误而不是死循环。
+来源记录无法读取或来源成环时，查询会报错。
 移除某个被其他 fork 记录为来源的工作区时，这些 fork 会改指向该工作区自身的来源，
 链条保持连通，`tree --all` 仍能到达它们；被移除的一跳保留在记录中，`tree` 依然会显示。
 同一快照的并发 fork 是受支持的：同一个目标路径只会有一个 fork 成功，失败的 fork
@@ -154,6 +167,60 @@ ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
 `ws-ckpt status -w <destination>` 核实注册状态。如果软链接缺失或指向其他位置，
 daemon 会保留待恢复的 fork，不改动目标路径。请查看 daemon 日志，核实原始链接目标后
 再恢复链接并重启。
+
+### 保留分叉结果或清理候选工作区
+
+通过 `ws-ckpt workspace list --format json` 找到工作区 ID，再用
+`ws-ckpt status -w <id> --format json` 核对来源快照、快照是否可用、重连前的父节点
+以及当前保留标记的时间。`tree -w <id> -s fork-initial --all` 显示该工作区内部的快照树，
+包括当前 head 和初始检查点。加上 `--format json` 可以获取结构化结果。
+分叉只隔离文件，不隔离进程、内存和外部副作用。
+
+只有索引中的来源快照仍与记录的 Btrfs 子卷 UUID 一致时，`source_available`
+才为 true。删除后重建同名快照不会恢复原来的身份。缺少 UUID 的旧记录会显示
+false。只要分叉自己的 `fork-initial` 检查点仍在，就可以回滚到该检查点。
+
+只有本地检查点的 Btrfs UUID 与创建分叉时记录的起点 UUID 一致，快照树才会显示
+`initial: true`。强制删除 `fork-initial` 后重建的同名快照显示 false。
+如果本地起点 UUID 缺失或无法核验，该标记也为 false。
+
+以下示例独立使用。将 `FORK_ID` 设为已注册分叉的 ID，先停止使用相关工作区的进程，
+并备份需要保留的结果。
+
+```bash
+ws-ckpt promote -w "$FORK_ID"
+ws-ckpt promote -w "$FORK_ID" --prune-root --dry-run --format json
+ws-ckpt workspace delete -w "$FORK_ID" --dry-run --format json
+```
+
+单独执行 `promote` 会替换整棵树的保留标记，重复标记同一工作区会保留首次标记时间。
+删除单个分叉会移除其可写数据和本地检查点，直接子节点会重连到它的父节点。
+剪枝只保留本次显式指定的分叉，即使之前标记了另一个分叉。选中的工作区将移至原始
+入口，旧根最后清理。两个入口必须位于支持原子交换的同一文件系统上。
+
+从接回原目录的分叉再次创建候选工作区后，可以用该分叉的 ID 或原目录路径
+再次执行 `promote -w <ID或原路径> --prune-root`。照常预览并确认新计划后，
+只清理其他候选工作区，保留已有的 ID、入口和检查点，跳过路径交换。
+普通的原始工作区仍不能作为剪枝保留对象。
+
+通过 `recover` 将原根恢复为普通目录后，仍可预览并删除任意层级中没有子节点的分叉。
+例如在 `R → B → C` 中，删除 C 不会改动 B 或已恢复的目录 R。剪枝需要原根仍处于注册状态。
+
+**删除不可撤销。** 核对预览中的 ID 和路径，确定要执行时去掉 `--dry-run` 并在提示时
+输入 `DELETE`。在自动化任务中，用 `--confirm` 传入已核对的 JSON 预览中的
+`plan.digest`。计划变化后需要重新预览。若执行中断，请保留状态目录、软链接和子卷，
+修复报错后重启 daemon 以续做原计划。等计划完成后再降级。重启不能找回已删除的数据。
+删除待恢复期间，计划锁定的工作区会拒绝新的 guarded 检查点和回滚写入。
+只要工作区仍然注册，就可以用 `--result` 查询已有回执。
+
+若记录的剪枝或单个分叉删除计划无法完成，daemon 会锁定受影响的树和路径，
+包括已注销分叉的原路径和已经重连至其父节点的子分叉。其他树仍可使用。
+在 `workspace list` 或 `status` 中查看已注册工作区的 `recovery pending` 提示。
+使用 `--format json` 时，列表中的字段为 `workspaces[].recovery_pending`，
+状态中的字段为 `workspaces[].provenance.recovery_pending`。缺少 `provenance`
+表示状态查询未能确认恢复情况。请查看 daemon 日志中的路径。若旧分叉路径被新文件占用，
+将文件移至安全位置，保留恢复记录并重启 daemon。确认标记已清除后再继续写入。
+无法读取恢复记录或无法确认恢复范围时，daemon 仍可能拒绝启动。
 
 ### 检查点的 JSON 输出
 

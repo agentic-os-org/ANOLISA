@@ -77,6 +77,7 @@ pub(crate) async fn dispatch_with_context(
         Request::Rollback { to: Some(id), .. }
         | Request::RollbackPreview { to: Some(id), .. }
         | Request::Fork { snapshot: id, .. }
+        | Request::SnapshotTree { snapshot: id, .. }
         | Request::Diff {
             from: id, to: None, ..
         } => {
@@ -332,8 +333,44 @@ pub(crate) async fn dispatch_with_context(
             destination,
         } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::fork(state, &workspace, &snapshot, &destination).await,
+            Ok(()) => {
+                crate::workspace_mgr::fork_as(
+                    state,
+                    &workspace,
+                    &snapshot,
+                    &destination,
+                    context.peer_uid(),
+                )
+                .await
+            }
         },
+        Request::WorkspaceList => {
+            let _guard = state.init_lock.lock().await;
+            crate::workspace_tree::inventory(state)
+                .await
+                .map(|nodes| Response::WorkspaceListOk {
+                    nodes: nodes.into_values().collect(),
+                })
+        }
+        Request::SnapshotTree {
+            workspace,
+            snapshot,
+            all,
+        } => crate::workspace_tree::snapshots(state, &workspace, &snapshot, all).await,
+        Request::ManageWorkspace {
+            workspace,
+            action,
+            confirmation,
+        } => {
+            crate::workspace_actions::manage(
+                state,
+                &workspace,
+                action,
+                confirmation,
+                context.peer_uid(),
+            )
+            .await
+        }
         Request::WorkspaceTree { workspace, all } => match state.ensure_bootstrapped().await {
             Err(e) => Err(e),
             Ok(()) => crate::workspace_tree::tree(state, &workspace, all).await,
@@ -699,6 +736,7 @@ async fn authorize_request(
         Request::Rollback { workspace, .. }
         | Request::RollbackPreview { workspace, .. }
         | Request::Fork { workspace, .. }
+        | Request::ManageWorkspace { workspace, .. }
         | Request::Delete {
             workspace: Some(workspace),
             ..
@@ -740,6 +778,8 @@ async fn authorize_request(
         | Request::ListPage { .. }
         | Request::ListPageReverse { .. }
         | Request::WorkspaceTree { .. }
+        | Request::WorkspaceList
+        | Request::SnapshotTree { .. }
         | Request::Status { .. }
         | Request::Config
         | Request::ConfigOverview
@@ -867,8 +907,13 @@ async fn handle_status(
         // subvolume would look healthy while the user's directory is not the
         // one being described. Global status stays unguarded so `recover
         // --all` can still enumerate detached workspaces to repair them.
-        if let Some(resp) = state.detached_registration_error(&arc).await {
-            return Ok(resp);
+        // During replay the registered path can already have moved. Status
+        // must still identify the reserved workspace so it can be repaired.
+        let pending = state.mutation_reserved(&arc.read().await.ws_id);
+        if !pending {
+            if let Some(resp) = state.detached_registration_error(&arc).await {
+                return Ok(resp);
+            }
         }
 
         let ws = arc.read().await;
@@ -3735,6 +3780,16 @@ mod tests {
 
         let other_ctx = DispatchContext::new(Some(other_uid));
         let denied_v1_requests = vec![
+            Request::Fork {
+                workspace: ws_path.clone(),
+                snapshot: "snap-1".into(),
+                destination: temp.path().join("candidate").to_string_lossy().into_owned(),
+            },
+            Request::ManageWorkspace {
+                workspace: "ws-owned".into(),
+                action: ws_ckpt_common::WorkspaceAction::Prune,
+                confirmation: None,
+            },
             Request::ReloadConfig,
             Request::ReloadGlobalConfig,
             Request::Init {
@@ -3940,6 +3995,11 @@ mod tests {
             Response::StatusOk { report } => assert_eq!(report.workspaces.len(), 1),
             other => panic!("expected StatusOk, got {other:?}"),
         }
+
+        assert!(matches!(
+            dispatch_with_context(&state, Request::WorkspaceList, other_ctx).await,
+            Response::WorkspaceListOk { nodes } if nodes.len() == 1
+        ));
 
         // Unregistered directory owned by another UID cannot be initialized.
         let unreg_dir = temp.path().join("unreg-ws");
