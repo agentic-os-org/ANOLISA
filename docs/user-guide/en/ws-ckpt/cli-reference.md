@@ -11,6 +11,11 @@ For recovery procedures, see [Recovery and troubleshooting](troubleshooting.md).
 | Command | Description |
 |---------|-------------|
 | `ws-ckpt init -w <workspace>` | Initialize a workspace for checkpointing |
+| `ws-ckpt fork -w <workspace> -s <snapshot> --destination <path>` | Create an independent workspace |
+| `ws-ckpt workspace list` | List registered workspaces and provenance |
+| `ws-ckpt tree -w <workspace> [-s <snapshot>] [--all]` | Show workspace or local snapshot ancestry |
+| `ws-ckpt promote -w <fork> [--prune-root] [--dry-run]` | Select a preferred fork and optionally prune other candidates |
+| `ws-ckpt workspace delete -w <fork> [--dry-run]` | Remove one fork and its checkpoints |
 | `ws-ckpt checkpoint -w <workspace> [-s <snapshot-id>] [-m <message>] [--metadata <json>] [--json]` | Create a new checkpoint. Omit `-s` to generate the snapshot ID automatically. |
 | `ws-ckpt checkpoint --guarded --json -w <path-or-id> [--check\|--result]` | Check a registration, create a snapshot for that generation, or query its receipt. |
 | `ws-ckpt rollback -w <workspace> -s <snapshot> [--preview] [--json]` | Restore a workspace to a checkpoint, optionally using JSON output |
@@ -157,11 +162,20 @@ ws-ckpt tree -w /home/user/projects/my-project-variant
 ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
 ```
 
+`--destination` always names a path, even for names like `ws-abcdef`.
+Relative paths start in the CLI's working directory. The CLI rejects paths
+that cannot be represented in UTF-8, including a non-UTF-8 working directory
+for a relative destination.
+
+A fork inherits its source workspace's recorded owner UID. Non-root callers
+must own the source and the destination's parent directory. They must own
+the registered family to promote, prune or delete a fork. `workspace list`
+and `tree` expose static metadata under the same rules as `status`.
+
 Each fork records its source in `fork-origin.json` beside the new workspace's
 snapshot index. `tree` reads those records and shows the target, its parent, its
 siblings and its direct children; `--all` shows the whole tree under the root.
-Unreadable provenance becomes a warning instead of an error, and a provenance
-cycle is reported as an error instead of looping. Removing a workspace that other
+Unreadable records and ancestry cycles produce errors. Removing a workspace that other
 forks name as their source re-points those forks at its own source, so the chain
 stays connected and `tree --all` still reaches them; the dropped hop stays in the
 record and `tree` keeps showing it. Forking the same snapshot
@@ -183,6 +197,77 @@ the daemon stopped before sending a response. Verify with
 points elsewhere, the daemon leaves the pending fork untouched. Check the
 daemon log and verify the original link target before restoring the link
 and restarting.
+
+### Keep a fork or remove candidates
+
+Use `ws-ckpt workspace list --format json` to find workspace IDs. Check one
+with `ws-ckpt status -w <id> --format json`. The provenance includes the source
+snapshot, its availability, the former parent after reconnection and the time
+the current preference was set. `tree -w <id> -s fork-initial --all` shows the
+local checkpoints, including the head and initial checkpoint. Use `--format json`
+for structured output. Forks isolate files only. Processes, memory and external
+effects remain shared.
+
+`source_available` is true only when the indexed source snapshot still has
+the recorded Btrfs subvolume UUID. Reusing its name does not restore that
+identity. Older records without a UUID report false. You can still roll back
+to the fork's own `fork-initial` checkpoint while it exists.
+
+The snapshot tree reports `initial: true` only when the local checkpoint's
+Btrfs UUID matches the one recorded at fork creation. If you force-delete
+`fork-initial` and reuse its name, the replacement reports false. The flag
+is also false when the local UUID is missing or cannot be verified.
+
+Run these examples separately. Set `FORK_ID` to a registered fork ID.
+Stop processes using the affected workspaces and back up any results you need.
+
+```bash
+ws-ckpt promote -w "$FORK_ID"
+ws-ckpt promote -w "$FORK_ID" --prune-root --dry-run --format json
+ws-ckpt workspace delete -w "$FORK_ID" --dry-run --format json
+```
+
+A plain promotion replaces the preference for that tree. Repeating it preserves
+the original selection time. Deleting a fork removes its live data and local
+checkpoints, reconnecting its children to its parent. Pruning preserves only
+the explicitly selected fork, even if another fork was preferred. It moves the
+selected entry to the original path and removes the old root last. The two
+entries must support atomic exchange on the same filesystem.
+
+If you fork again from the survivor, you can keep it again with
+`promote -w <id-or-original-path> --prune-root`. Preview and confirm the new
+plan as usual. The survivor keeps its ID, entry and checkpoints. Only the
+other candidates are removed. This requires a previously promoted fork at
+the root. An ordinary original workspace remains ineligible.
+
+After `recover` returns the original root to an ordinary directory, you can
+still preview and delete a fork with no children at any depth. For example,
+in `R → B → C`, deleting C leaves B and the restored directory R untouched.
+Pruning requires the original root to remain registered.
+
+**Deletion is irreversible.** Review the IDs and paths in the preview. To
+proceed, omit `--dry-run` and type `DELETE` at the prompt. For automation,
+pass `--confirm` with the exact `plan.digest` from the reviewed JSON preview.
+A changed plan needs a fresh preview. If interrupted, fix any reported
+storage error and restart the daemon to resume the recorded operation.
+While removal is pending, guarded checkpoints and rollbacks on reserved
+workspaces reject new writes. Existing receipts remain queryable with
+`--result` while the workspace is registered.
+Preserve the state directory, links and subvolumes. Wait for completion
+before downgrading. Restarting cannot recover deleted data.
+
+If a recorded prune or single-fork deletion cannot finish, the daemon reserves
+the affected tree and paths. This includes the old path of an unregistered
+fork and children already reconnected to its parent. Other trees remain
+usable. For registered workspaces, look for
+`recovery pending` in `workspace list` or `status`. With `--format json`, check
+`workspaces[].recovery_pending` in the list or
+`workspaces[].provenance.recovery_pending` in status. Missing provenance means
+the status query could not confirm recovery. Check the daemon log for the path.
+If a new file occupies the old fork path, move it somewhere safe, keep the
+journal intact and restart the daemon. Verify that the flag clears before
+resuming writes. An unreadable journal or an ambiguous recovery scope can
+still prevent startup.
 
 ### Checkpoint JSON output
 

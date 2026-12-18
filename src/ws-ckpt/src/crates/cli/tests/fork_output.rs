@@ -167,3 +167,44 @@ fn text_fork_reports_warnings_on_stderr() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(warning), "{stderr}");
 }
+
+#[test]
+fn destination_that_looks_like_an_id_is_always_a_path() {
+    let (output, request) = run_fork(fork_ok(Vec::new()), &["--destination", "ws-abcdef"]);
+    assert!(output.status.success());
+    let expected = std::env::current_dir().unwrap().join("ws-abcdef");
+    assert!(matches!(request, Request::Fork { destination, .. }
+        if std::path::Path::new(&destination) == expected));
+}
+
+#[test]
+fn unrepresentable_destinations_never_reach_the_daemon() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = SocketDir::new();
+    let socket = dir.0.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let invalid = OsStr::from_bytes(b"bad\xff");
+    let cwd = dir.0.join(invalid);
+    std::fs::create_dir(&cwd).unwrap();
+    for (base, target) in [(&dir.0, invalid), (&cwd, OsStr::new("relative"))] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
+            .args(["fork", "-w", "ws-abcdef", "-s", "snap-1", "--destination"])
+            .arg(target)
+            .current_dir(base)
+            .env("WS_CKPT_SOCKET", &socket)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("UTF-8"),
+            "{output:?}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}

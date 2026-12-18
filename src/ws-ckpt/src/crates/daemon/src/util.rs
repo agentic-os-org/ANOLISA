@@ -148,6 +148,11 @@ pub async fn ensure_symlinks(state: &DaemonState) {
             let ws = arc.read().await;
             (ws.ws_id.clone(), ws.path.clone())
         };
+        // Pending replay owns these paths. Even a missing entry may be
+        // intentional after an exchange, and its watcher must stay detached.
+        if state.mutation_reserved(&ws_id) {
+            continue;
+        }
         let expected_subvol_path = state.backend.data_root().join(&ws_id);
 
         if !tokio::fs::try_exists(&expected_subvol_path)
@@ -1118,6 +1123,60 @@ not enough fields
             min_free_percent: 1.0,
         };
         DaemonState::new(config, backend, data_root.join("state"))
+    }
+
+    #[tokio::test]
+    async fn ensure_symlinks_skips_reserved_entries_and_watchers_until_replay_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let state = test_state_with_data_root(data.clone(), data.clone());
+        let missing = dir.path().join("missing");
+        let live = dir.path().join("live");
+        let healthy = dir.path().join("healthy");
+        for (id, path) in [
+            ("ws-111111", &missing),
+            ("ws-222222", &live),
+            ("ws-333333", &healthy),
+        ] {
+            std::fs::create_dir_all(data.join(id)).unwrap();
+            state
+                .register_workspace(
+                    id.into(),
+                    path.clone(),
+                    ws_ckpt_common::SnapshotIndex::new(path.clone()),
+                )
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(data.join("ws-222222"), &live).unwrap();
+        state
+            .reserved_members
+            .insert("ws-111111".into(), missing.clone());
+        state
+            .reserved_members
+            .insert("ws-222222".into(), live.clone());
+
+        ensure_symlinks(&state).await;
+        assert_eq!(
+            std::fs::symlink_metadata(&missing).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(std::fs::read_link(&live).unwrap(), data.join("ws-222222"));
+        assert!(!state.has_watcher("ws-111111"));
+        assert!(!state.has_watcher("ws-222222"));
+        assert_eq!(
+            std::fs::read_link(&healthy).unwrap(),
+            data.join("ws-333333")
+        );
+        assert!(state.has_watcher("ws-333333"));
+
+        state.reserved_members.clear();
+        ensure_symlinks(&state).await;
+        assert_eq!(
+            std::fs::read_link(&missing).unwrap(),
+            data.join("ws-111111")
+        );
+        assert!(state.has_watcher("ws-111111"));
+        assert!(state.has_watcher("ws-222222"));
     }
 
     #[tokio::test]

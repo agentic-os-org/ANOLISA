@@ -11,7 +11,7 @@ use ws_ckpt_common::{
     decode_payload, encode_frame, escape_terminal_text, CleanupRetention, ConfigReport,
     EffectivePolicy, ErrorCode, GlobalPolicySnapshot, GuardedRollbackEvidenceV2,
     GuardedRollbackOutcomeV2, GuardedRollbackRejectionCodeV2, RecoveryPreview, Request, Response,
-    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy,
+    StatusReport, WorkspaceGenerationTokenV2, WorkspaceInfo, WorkspacePolicy, WorkspaceTreeNode,
     GUARDED_CHECKPOINT_PROTOCOL_VERSION_V2,
 };
 
@@ -95,6 +95,16 @@ fn run_cli_with_stdin(
     responses: Vec<Response>,
     stdin_bytes: Option<&[u8]>,
 ) -> Output {
+    run_cli_with_pipes(socket_dir, args, responses, stdin_bytes, false)
+}
+
+fn run_cli_with_pipes(
+    socket_dir: &SocketDir,
+    args: &[&str],
+    responses: Vec<Response>,
+    stdin_bytes: Option<&[u8]>,
+    close_stdout: bool,
+) -> Output {
     let socket = socket_dir.0.join("ckpt.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -106,6 +116,10 @@ fn run_cli_with_stdin(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    if close_stdout {
+        // Close the only reader before the mock daemon can send any response.
+        drop(child.stdout.take());
+    }
     let mut stdin = child.stdin.take().unwrap();
     if let Some(bytes) = stdin_bytes {
         stdin.write_all(bytes).unwrap();
@@ -138,6 +152,8 @@ fn run_cli_with_stdin(
         stream.read_exact(&mut payload).unwrap();
         let request: Request = decode_payload(&payload).unwrap();
         match &response {
+            Response::StatusOk { .. } => assert!(matches!(request, Request::Status { .. })),
+            Response::WorkspaceListOk { .. } => assert!(matches!(request, Request::WorkspaceList)),
             Response::RollbackOk { to, .. } => {
                 assert!(matches!(request, Request::Rollback { to: Some(id), .. } if id == *to));
             }
@@ -1004,71 +1020,81 @@ fn recover_confirmation_escapes_registration_paths() {
     );
 }
 
-/// `ws-ckpt status | true`: the reader closes the pipe before the report is
-/// written. That write used to panic with exit 101 and a Rust backtrace
-/// instead of ending the pipeline (#13317).
+fn status_with_forks() -> Vec<Response> {
+    let workspaces: Vec<_> = ["ws-a", "ws-b"]
+        .into_iter()
+        .map(|id| WorkspaceInfo {
+            ws_id: id.into(),
+            path: format!("/{id}"),
+            snapshot_count: 1,
+        })
+        .collect();
+    // The provenance response need not follow the status report's order.
+    let nodes = workspaces
+        .iter()
+        .rev()
+        .map(|ws| WorkspaceTreeNode {
+            ws_id: ws.ws_id.clone(),
+            path: ws.path.clone(),
+            snapshot_count: ws.snapshot_count as usize,
+            source_ws_id: Some("ws-parent".into()),
+            source_snapshot_id: Some(format!("base-{}", ws.ws_id)),
+            source_registered: true,
+            source_available: true,
+            depth: 1,
+            target: false,
+            recovery_pending: false,
+            reconnected_from: None,
+            retained_at: None,
+        })
+        .collect();
+    vec![
+        Response::StatusOk {
+            report: StatusReport {
+                uptime_secs: 1,
+                workspaces,
+                fs_total_bytes: 0,
+                fs_used_bytes: 0,
+            },
+        },
+        Response::WatcherHealthOk {
+            workspaces_without_watcher: vec![],
+            watcher_queue_overflows: 0,
+        },
+        Response::WorkspaceListOk { nodes },
+    ]
+}
+
+#[test]
+fn status_prints_each_fork_source_immediately_after_its_workspace() {
+    let output = run_cli(&SocketDir::new(), &["status"], status_with_forks());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    assert!(lines.next().unwrap().contains("Daemon Status"), "{stdout}");
+    assert!(lines.any(|line| line.contains("WORKSPACE")), "{stdout}");
+    for id in ["ws-a", "ws-b"] {
+        assert!(
+            lines.any(|line| line.trim_start().starts_with(id)),
+            "{stdout}"
+        );
+        assert_eq!(
+            lines.next().unwrap().trim(),
+            format!("from ws-parent/base-{id}"),
+            "{stdout}"
+        );
+    }
+}
+
+/// Exercise both an older daemon without sidecars and one returning fork
+/// provenance. Either path must terminate normally on a closed pipe (#13317).
 #[test]
 fn status_ends_the_pipeline_when_stdout_is_closed() {
-    let socket_dir = SocketDir::new();
-    let socket = socket_dir.0.join("ckpt.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_ws-ckpt"))
-        .env("WS_CKPT_SOCKET", &socket)
-        .args(["status"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // Close the only read end before answering, exactly like `| true` does.
-    drop(child.stdout.take());
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if child.try_wait().unwrap().is_some() || std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let output = child.wait_with_output().unwrap();
-                    panic!("CLI stopped before sending its request: {output:?}");
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("IPC accept failed: {error}"),
-        }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut len = [0; 4];
-    stream.read_exact(&mut len).unwrap();
-    let mut payload = vec![0; u32::from_le_bytes(len) as usize];
-    stream.read_exact(&mut payload).unwrap();
-    let request: Request = decode_payload(&payload).unwrap();
-    assert!(matches!(request, Request::Status { .. }));
-
-    let report = Response::StatusOk {
-        report: StatusReport {
-            uptime_secs: 1,
-            workspaces: vec![WorkspaceInfo {
-                ws_id: "ws".into(),
-                path: "/workspace".into(),
-                snapshot_count: 1,
-            }],
-            fs_total_bytes: 0,
-            fs_used_bytes: 0,
-        },
-    };
-    stream.write_all(&encode_frame(&report).unwrap()).unwrap();
-    // The watcher-health sidecar follows. Dropping the listener makes it fail
-    // fast, like an older daemon, so the section is omitted.
-    drop(stream);
-    drop(listener);
-
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    let mut legacy = status_with_forks();
+    legacy.truncate(1);
+    for responses in [legacy, status_with_forks()] {
+        let output = run_cli_with_pipes(&SocketDir::new(), &["status"], responses, None, true);
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
 }

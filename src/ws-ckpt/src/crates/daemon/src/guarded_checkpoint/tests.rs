@@ -627,6 +627,86 @@ async fn exact_duplicate_is_idempotent_and_conflicting_digest_is_rejected() {
     assert_snapshot_page(&fixture.state, &[CHECKPOINT_ID]).await;
 }
 
+#[tokio::test]
+async fn pending_removal_rejects_new_guarded_writes_without_reserving_receipts() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    let digest = preview_digest(&fixture, 1000).await;
+    fixture
+        .state
+        .reserved_members
+        .insert(WS_ID.to_string(), "/registered".into());
+
+    assert_rejected(
+        create_checkpoint(&fixture, 1000).await,
+        GuardedCheckpointRejectionCodeV2::WriteLockConflict,
+    );
+    assert_rollback_rejected(
+        switch(&fixture, 1000, digest).await,
+        GuardedRollbackRejectionCodeV2::WriteLockConflict,
+    );
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 0);
+    let workspace = fixture.state.get_by_wsid(WS_ID).unwrap();
+    let workspace = workspace.read().await;
+    assert!(workspace.index.governed_evidence.is_empty());
+    assert!(workspace.index.guarded_rollbacks.is_empty());
+    assert!(!workspace.index.snapshots.contains_key(CHECKPOINT_ID));
+}
+
+#[tokio::test]
+async fn pending_removal_keeps_guarded_receipts_readable_and_retries_idempotent() {
+    let fixture = Fixture::new(true);
+    fixture.add_target_snapshot().await;
+    let digest = preview_digest(&fixture, 1000).await;
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert!(matches!(
+        create_checkpoint(&fixture, 1000).await,
+        Response::GuardedCheckpointV2Ok { .. }
+    ));
+    fixture
+        .state
+        .reserved_members
+        .insert(WS_ID.to_string(), "/registered".into());
+
+    assert!(matches!(
+        checkpoint_evidence(
+            &fixture.state,
+            Some(1000),
+            WS_ID,
+            fixture.backend.generation,
+            CHECKPOINT_ID,
+            DIGEST
+        )
+        .await,
+        Response::CheckpointEvidenceV2Ok { evidence: Some(_) }
+    ));
+    assert!(matches!(
+        rollback_evidence(
+            &fixture.state,
+            Some(1000),
+            WS_ID,
+            OPERATION_ID,
+            OPERATION_DIGEST
+        )
+        .await,
+        Response::GuardedRollbackEvidenceV2Ok { evidence: Some(_) }
+    ));
+    assert!(matches!(
+        create_checkpoint(&fixture, 1000).await,
+        Response::GuardedCheckpointV2Ok { .. }
+    ));
+    assert!(matches!(
+        switch(&fixture, 1000, digest).await,
+        Response::GuardedRollbackV2Ok { .. }
+    ));
+    assert_eq!(fixture.backend.create_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.backend.rollback_calls.load(Ordering::SeqCst), 1);
+}
+
 /// #7234: a refused space admission is a known-no-effect rejection and the
 /// same checkpoint can be retried once space is reclaimed.
 #[tokio::test]

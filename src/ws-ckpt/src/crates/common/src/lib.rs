@@ -275,6 +275,26 @@ pub enum Request {
         /// Walk up to the root and include every descendant.
         all: bool,
     },
+    /// List registrations with provenance and retention information.
+    WorkspaceList,
+    /// Inspect a local checkpoint lineage.
+    SnapshotTree {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Snapshot ID or unique prefix.
+        snapshot: String,
+        /// Include the entire connected component.
+        all: bool,
+    },
+    /// Preview a workspace operation or execute an unchanged preview.
+    ManageWorkspace {
+        /// Registered workspace selector.
+        workspace: String,
+        /// Operation explicitly requested by the caller.
+        action: WorkspaceAction,
+        /// Digest of the preview, absent for a read-only request.
+        confirmation: Option<String>,
+    },
 }
 
 /// Field-level patch op: `Unchanged` (default) / `Set(v)`.
@@ -499,6 +519,82 @@ pub enum Response {
         /// Provenance records that could not be read or no longer resolve.
         warnings: Vec<String>,
     },
+    /// Registered workspaces with lineage.
+    WorkspaceListOk {
+        /// Entries ordered by workspace ID.
+        nodes: Vec<WorkspaceTreeNode>,
+    },
+    /// Local checkpoint tree, parents before children.
+    SnapshotTreeOk {
+        /// Workspace that owns all the returned checkpoints.
+        ws_id: String,
+        /// Checkpoints in display order.
+        nodes: Vec<SnapshotTreeNode>,
+    },
+    /// The preview or the exact plan executed after confirmation.
+    WorkspacePlanOk {
+        /// Scope of the requested change.
+        plan: Box<WorkspacePlan>,
+        /// Whether the caller submitted a matching confirmation.
+        applied: bool,
+    },
+}
+
+/// Operation included in a workspace confirmation digest.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAction {
+    /// Replace the preferred fork in a tree.
+    Promote,
+    /// Rebind the selected fork and remove the others.
+    Prune,
+    /// Delete one fork and reconnect its children.
+    Delete,
+}
+
+/// Scope of one workspace mutation.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePlan {
+    /// Operation being confirmed.
+    pub action: WorkspaceAction,
+    /// Explicitly selected workspace.
+    pub target: WorkspaceTreeNode,
+    /// Original path and root identity.
+    pub root: WorkspaceTreeNode,
+    /// Previously selected workspace, if any.
+    pub previous: Option<String>,
+    /// Registrations and their checkpoints to remove, in execution order.
+    pub remove: Vec<WorkspaceTreeNode>,
+    /// Opaque digest covering identities, provenance and snapshot inventory.
+    pub digest: String,
+}
+
+/// An edge retained after removal of an intermediate fork.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ForkHop {
+    /// Former source workspace.
+    pub ws_id: String,
+    /// Snapshot used in that workspace.
+    pub snapshot_id: String,
+}
+
+/// One checkpoint of a single workspace.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTreeNode {
+    /// Local snapshot ID.
+    pub id: String,
+    /// Parent snapshot, if any.
+    pub parent_id: Option<String>,
+    /// Relative depth within this result.
+    pub depth: u32,
+    /// Selected checkpoint.
+    pub target: bool,
+    /// Current live parent.
+    pub head: bool,
+    /// Fork baseline.
+    pub initial: bool,
+    /// Whether the indexed subvolume is present.
+    pub available: bool,
 }
 
 /// Daemon-resolved recovery target; execution revalidates it under lifecycle locks.
@@ -1256,8 +1352,21 @@ pub struct WorkspaceInfo {
 /// One node of the workspace fork provenance tree.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceTreeNode {
+    /// The daemon has reserved this workspace for a confirmed operation.
+    #[serde(default)]
+    pub recovery_pending: bool,
+    /// Stable registration identity.
     pub ws_id: String,
+    /// Public workspace entry.
     pub path: String,
+    /// Source snapshot is still available.
+    pub source_available: bool,
+    /// First removed parent, preserved across further reconnections.
+    pub reconnected_from: Option<ForkHop>,
+    /// Time this workspace was selected, if it is still preferred.
+    pub retained_at: Option<DateTime<Utc>>,
+    /// Number of local indexed snapshots.
+    pub snapshot_count: usize,
     /// Distance from the root of the displayed tree.
     pub depth: u32,
     /// Workspace this one was forked from, when a provenance record exists.
@@ -3136,6 +3245,11 @@ mod tests {
             root_ws_id: "ws-source".to_string(),
             nodes: vec![
                 WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
                     ws_id: "ws-source".to_string(),
                     path: "/tmp/source".to_string(),
                     depth: 0,
@@ -3145,6 +3259,11 @@ mod tests {
                     target: false,
                 },
                 WorkspaceTreeNode {
+                    recovery_pending: false,
+                    retained_at: None,
+                    reconnected_from: None,
+                    source_available: false,
+                    snapshot_count: 0,
                     ws_id: "ws-forked".to_string(),
                     path: "/tmp/forked".to_string(),
                     depth: 1,
