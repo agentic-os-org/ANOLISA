@@ -966,19 +966,19 @@ def command_exists(name):
     return bool(find_command(name))
 
 
-def command_output(cmd):
+def command_output(cmd, *, check=False):
     resolved_cmd = resolve_command(cmd)
     run_env = _command_env(cmd, resolved_cmd)
     try:
         result = subprocess.run(
             resolved_cmd,
             env=run_env,
-            check=False,
+            check=check,
             capture_output=True,
             text=True,
             timeout=8,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return ""
     return (result.stdout or result.stderr or "").strip()
 
@@ -1013,7 +1013,12 @@ def dependency_precheck(args):
 
     node_ok = command_exists("node") and node_major() >= 22
     npm_ok = command_exists("npm")
-    openclaw_ok = command_exists("openclaw") and not args.force_install_openclaw
+    has_openclaw = command_exists("openclaw")
+    needs_existing_cli = (
+        args.skip_install_openclaw
+        and not args.dry_run
+        and (not args.skip_gateway or args.install_dingtalk_plugin)
+    )
     can_sudo = os.geteuid() == 0 or command_exists("sudo")
 
     node_status = (
@@ -1023,28 +1028,31 @@ def dependency_precheck(args):
     )
     npm_status = command_output(["npm", "--version"]) if command_exists("npm") else "missing"
     openclaw_status = (
-        command_output(["openclaw", "--version"]) if command_exists("openclaw") else "missing"
+        command_output(["openclaw", "--version"], check=needs_existing_cli)
+        if has_openclaw
+        else "missing"
     )
     package_manager = "dnf" if command_exists("dnf") else "yum" if command_exists("yum") else "missing"
 
     print(f"  python={sys.version.split()[0]}")
     print(f"  node={node_status}")
     print(f"  npm={npm_status}")
-    print(f"  openclaw={openclaw_status}")
+    print(f"  openclaw={openclaw_status or 'unknown'}")
     print(f"  package_manager={package_manager}")
     print(f"  sudo={'available' if can_sudo else 'missing'}")
     print(f"  npm_registry={args.npm_registry or 'default'}")
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
-        if (
-            not args.dry_run
-            and (not args.skip_gateway or args.install_dingtalk_plugin)
-            and not command_exists("openclaw")
-        ):
+        if needs_existing_cli and not has_openclaw:
             issues.append(
                 "OpenClaw is required for Gateway or DingTalk plugin setup, "
                 "but --skip-install-openclaw was passed and no CLI was found."
+            )
+        elif needs_existing_cli and not openclaw_status:
+            issues.append(
+                "With --skip-install-openclaw, run 'openclaw --version' and fix "
+                "the failed or empty response before Gateway or DingTalk setup."
             )
     else:
         if node_ok and npm_ok:
@@ -1059,7 +1067,7 @@ def dependency_precheck(args):
             actions.append("Install Node.js/npm with dnf/yum.")
 
         npm_available_after_actions = npm_ok or any("Node.js/npm" in action for action in actions)
-        if openclaw_ok:
+        if has_openclaw and not args.force_install_openclaw:
             print("  openclaw_cli=ok")
         elif not npm_available_after_actions:
             issues.append("OpenClaw is missing and npm is not available to install it.")
