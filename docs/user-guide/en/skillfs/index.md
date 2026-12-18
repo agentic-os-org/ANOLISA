@@ -874,6 +874,12 @@ remain unchanged: Yarn uses `add` for new dependencies and does not share all np
 options. For example, `npm install lodash` stays as written; use an explicit
 Yarn command in the skill when that is required.
 
+SkillFS keeps `npm run` and `npm test` when the command uses `--` to forward
+arguments. For example, `npm run build -- --mode local` passes `--mode local`
+to the script. Replacing npm with pnpm or modern Yarn can pass an extra `--`
+to the script and cause its option parser to ignore the requested mode.
+Other commands on the same line are checked separately.
+
 Both stages are optional: you can run both, directive-only (the default),
 adapter-only (directive disabled), or neither — an empty pipeline serves the
 selected raw bytes unchanged. Initialization diagnostics report the actual

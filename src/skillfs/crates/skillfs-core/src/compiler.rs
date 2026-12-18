@@ -830,12 +830,12 @@ fn pip_install_can_use_uv(prefix: &str, tail: &str) -> bool {
     {
         return false;
     }
-    invocation_can_use_uv(prefix, tail, |word, _| pip_option_requires_pip(word))
+    invocation_can_be_rewritten(prefix, tail, |word, _| pip_option_requires_pip(word))
 }
 
 // Inspect only this invocation's arguments. An unfinished token can continue
 // on the next line, so preserve the original command in that case too.
-fn invocation_can_use_uv(
+fn invocation_can_be_rewritten(
     prefix: &str,
     tail: &str,
     mut requires_original: impl FnMut(&str, bool) -> bool,
@@ -931,7 +931,7 @@ fn venv_can_use_uv(prefix: &str, tail: &str) -> bool {
     let mut prompt_value = false;
     let mut options = true;
     let mut directories = 0;
-    invocation_can_use_uv(prefix, tail, |word, redirect_target| {
+    invocation_can_be_rewritten(prefix, tail, |word, redirect_target| {
         if prompt_value && !redirect_target {
             prompt_value = false;
             return false;
@@ -1035,14 +1035,19 @@ fn normalize_line(
                     ("npm run", run.as_str()),
                     ("npm test", test.as_str()),
                 ],
-                |prefix, command, tail| {
+                |prefix, command, tail| match command {
                     // Yarn installs the manifest with `install`, but adds named
                     // packages with `add` and has different flags across versions.
                     // Preserve argument-bearing npm installs instead of guessing
                     // their translation. Only an unambiguous end of command is safe.
-                    node_pm != "yarn"
-                        || command != "npm install"
-                        || bare_install_ends_here(prefix, tail)
+                    "npm install" if node_pm == "yarn" => bare_install_ends_here(prefix, tail),
+                    // npm consumes the first -- before forwarding arguments.
+                    // pnpm and modern Yarn pass it to the script, where it
+                    // can turn every following option into a positional.
+                    "npm run" | "npm test" => {
+                        invocation_can_be_rewritten(prefix, tail, |word, _| word == "--")
+                    }
+                    _ => true,
                 },
             )
         });
@@ -3064,6 +3069,57 @@ Run: pip install requests
             "echo Run: npm install\n",
             "the label in argument position hides nothing"
         );
+    }
+
+    #[test]
+    fn test_npm_argument_forwarding_preserves_script_argv() {
+        for env in [env_node_pnpm(), env_node_yarn()] {
+            for source in [
+                "npm run build -- --mode local\n",
+                "npm test -- --watch=false\n",
+                "Run: npm test -- -- --literal\n",
+                "npm run build \"--\" --mode 'two words'\n",
+                "npm run build \\-\\- --flag\n",
+                "npm run check --\n",
+                "npm test >|log -- --mode ci\n",
+                "npm test -- 2>log\n",
+                "npm run check 2>&1 -- --mode ci\n",
+                "npm run build -- --mode staging && npm test -- --mode ci\n",
+            ] {
+                assert_eq!(compile(source, &env), source, "{source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_npm_argument_forwarding_stays_local_to_the_invocation() {
+        for (env, runner) in [(env_node_pnpm(), "pnpm"), (env_node_yarn(), "yarn")] {
+            for (source, expected) in [
+                (
+                    "npm run build -- --mode ci && npm test\n",
+                    format!("npm run build -- --mode ci && {runner} test\n"),
+                ),
+                (
+                    "npm run build; npm test -- --mode ci\n",
+                    format!("{runner} run build; npm test -- --mode ci\n"),
+                ),
+                ("npm test | echo --\n", format!("{runner} test | echo --\n")),
+                (
+                    "npm run build fixture--name\n",
+                    format!("{runner} run build fixture--name\n"),
+                ),
+                (
+                    "npm test # use -- for args\n",
+                    format!("{runner} test # use -- for args\n"),
+                ),
+                (
+                    "npm run build 'two -- words'\n",
+                    format!("{runner} run build 'two -- words'\n"),
+                ),
+            ] {
+                assert_eq!(compile(source, &env), expected, "{source:?}");
+            }
+        }
     }
 
     /// A package-manager name that merely contains `npm` is not the npm
