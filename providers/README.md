@@ -13,6 +13,11 @@ AW framework and protocol crates stay in `../src/aw/crates/`.
 | [Tokenless](tokenless/README.md) | Tool output compression and command suggestions | Separately installed Tokenless CLI |
 | [compress2file](compress2file/README.md) | Pre-compaction snapshots and metadata | Standalone Python 3 example |
 | [ws-ckpt](ws-ckpt/README.md) | Workspace snapshots on input submission | Separately installed ws-ckpt CLI and daemon |
+| [Semantic Arbiter](semantic-arbiter/README.md) | Observe-only `task_scope` shadow evaluation | First-party `src/semantic-arbiter` library |
+
+Semantic Arbiter uses the independent `aw-provider-semantic-arbiter` package and
+binary. Shadow evaluation does not approve or block tool execution. It is not
+included in the AW installer or distribution packages.
 
 ## Choose a hosting and delivery path
 

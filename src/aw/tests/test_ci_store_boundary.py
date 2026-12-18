@@ -63,7 +63,8 @@ class StoreBoundaryGateTests(GateFixture):
         repo = self.root
         aw = repo / "src/aw"
         providers = [
-            repo / "providers" / name for name in ("agent-sec-core", "tokenless", "ask", "ws-ckpt")
+            repo / "providers" / name
+            for name in ("agent-sec-core", "tokenless", "ask", "semantic-arbiter", "ws-ckpt")
         ]
         calls = []
 
