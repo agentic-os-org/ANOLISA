@@ -138,14 +138,30 @@ impl Runtime {
                         cwd,
                         reply,
                     } => {
+                        #[cfg(test)]
+                        self.approvals.expire_caller_if_requested(key);
                         // The final step can request approval while recv_timeout waits.
                         let callbacks_done = completed_steps.load(Ordering::Acquire) == step_count;
-                        let pending = holding();
-                        let result = self.resume_approval(key, &request_id, &raw, &cwd, event).and_then(|mut result| {
+                        // Only a previously held reply waits for event retirement.
+                        let was_held = holding();
+                        let result = self.resume_approval(
+                            key,
+                            &request_id,
+                            &raw,
+                            &cwd,
+                            event,
+                            &mut approval_skip,
+                        );
+                        let result = result.and_then(|mut result| {
                             if callbacks_done && result["decision"] == "allow_once" {
-                                let state = rewrite.lock().map_err(|_| rejected("input_replacement_state"))?;
-                                if let Some(replacement) = self.publish_input(instance_id, original, &state)? {
-                                    result["directive"] = json!({"type":"replace_input","input":replacement.input});
+                                let state = rewrite
+                                    .lock()
+                                    .map_err(|_| rejected("input_replacement_state"))?;
+                                if let Some(replacement) =
+                                    self.publish_input(instance_id, original, &state)?
+                                {
+                                    result["directive"] =
+                                        json!({"type":"replace_input","input":replacement.input});
                                     result["replacement_json"] = json!(replacement.raw);
                                 }
                             }
@@ -157,17 +173,10 @@ impl Runtime {
                         {
                             reserve_shadow();
                         }
-                        if pending && !holding() {
-                            match &result {
-                                Err(_) => {
-                                    cancelled.store(true, Ordering::Release);
-                                    approval_skip = Some("approval_cancelled".to_owned());
-                                }
-                                Ok(value) if value["decision"] == "block" => {
-                                    approval_skip =
-                                        value["reason_code"].as_str().map(str::to_owned);
-                                }
-                                _ => {}
+                        if was_held && !holding() {
+                            if result.is_err() {
+                                cancelled.store(true, Ordering::Release);
+                                approval_skip = Some("approval_cancelled");
                             }
                             if automatic && callbacks_done {
                                 *final_reply.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -447,7 +456,7 @@ impl Runtime {
                 "cancelled"
             };
             match self.discard_approval(key) {
-                Ok(Some(reason)) => approval_skip = Some(reason.to_owned()),
+                Ok(Some(reason)) => approval_skip = Some(reason),
                 Ok(None) => {}
                 Err(_) => self.stopped.store(true, Ordering::Release),
             }
@@ -482,7 +491,7 @@ impl Runtime {
                 let _ = worker.join();
             } else if has_shadows {
                 drop(reservation);
-                let reason = if let Some(reason) = approval_skip.as_deref() {
+                let reason = if let Some(reason) = approval_skip {
                     reason
                 } else if Instant::now() >= event.deadline() {
                     "event_budget"

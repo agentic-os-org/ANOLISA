@@ -434,12 +434,18 @@ fn failed_call_spawn_returns_the_slot_and_keeps_the_service_available() {
 #[test]
 fn failed_resume_admission_pairs_the_request_with_one_cancellation() {
     let f = fixture();
-    let (root, scope) = setup(&f, "closing", 6000);
-    let held = emit(&f, &scope, "closing", "tool.before", "confirm", false).unwrap();
+    check_failed_admission(&f, false);
+    check_failed_admission(&f, true);
+}
+
+fn check_failed_admission(f: &Fixture, expired: bool) {
+    let name = if expired { "expired" } else { "closing" };
+    let (root, scope) = setup_with_shadow(f, name, 6000, expired);
+    let held = emit(f, &scope, "closing", "tool.before", "confirm", false).unwrap();
     let key = held["event_id"].as_str().unwrap();
     let id = held["approval_pending"].as_str().unwrap();
-    assert_eq!(next(&f, &root, vec![])["request"]["requestId"], id);
-    answer(&f, &root, id, "allow_once").unwrap();
+    assert_eq!(next(f, &root, vec![])["request"]["requestId"], id);
+    answer(f, &root, id, "allow_once").unwrap();
     f.runtime
         .instances
         .lock()
@@ -449,8 +455,12 @@ fn failed_resume_admission_pairs_the_request_with_one_cancellation() {
         .as_mut()
         .unwrap()
         .closing = true;
+    f.runtime
+        .approvals
+        .expire_caller_on_resume
+        .store(expired, Ordering::Relaxed);
     code(
-        poll(&f, &scope, &held, json!("/tmp")),
+        poll(f, &scope, &held, json!("/tmp")),
         "unknown_or_draining_instance",
     );
     wait_for(|| f.runtime.audit.read(key).unwrap()["terminal"] == true);
@@ -467,6 +477,9 @@ fn failed_resume_admission_pairs_the_request_with_one_cancellation() {
     assert_eq!(records[1]["phase"], "approval_resolved");
     assert_eq!(records[1]["decision"], "approval_cancelled");
     assert_eq!(records[1]["digest"], records[0]["digest"]);
+    if expired {
+        assert_shadow_reason(f, key, "approval_cancelled");
+    }
     assert!(!f.directory.path().join("wrapped").exists());
 }
 
@@ -487,8 +500,68 @@ fn skipped_shadow_retains_the_presenter_decision() {
             poll(&f, &scope, &held, json!("/tmp")).unwrap()["reason_code"],
             reason
         );
-        wait_for(|| f.runtime.audit.read(key).unwrap()["shadow_records"].is_array());
-        let audit = f.runtime.audit.read(key).unwrap();
-        assert_eq!(audit["shadow_records"][1]["record"]["reason"], reason);
+        assert_shadow_reason(&f, key, reason);
+    }
+}
+
+fn assert_shadow_reason(f: &Fixture, key: &str, reason: &str) {
+    wait_for(|| f.runtime.audit.read(key).unwrap()["shadow_records"].is_array());
+    let audit = f.runtime.audit.read(key).unwrap();
+    let record = &audit["shadow_records"][1]["record"];
+    assert_eq!(record["status"], "not_evaluated");
+    assert_eq!(record["reason"], reason);
+}
+
+#[test]
+fn caller_lease_expiry_before_resume_cancels_the_shadow_check() {
+    let f = fixture();
+    let (_, scope) = setup_with_shadow(&f, "lease", 6000, true);
+    let held = emit(&f, &scope, "lease", "tool.before", "confirm", false).unwrap();
+    let key = held["event_id"].as_str().unwrap();
+    let mut unknown = held.clone();
+    unknown["approval_pending"] = json!("unknown");
+    code(
+        poll(&f, &scope, &unknown, json!("/tmp")),
+        "approval_unknown",
+    );
+    // Expire the lease at dequeue so idle retirement cannot win the race.
+    f.runtime
+        .approvals
+        .expire_caller_on_resume
+        .store(true, Ordering::Relaxed);
+    let reply = poll(&f, &scope, &held, json!("/tmp")).unwrap();
+    assert_eq!(reply["decision"], "block");
+    assert_eq!(reply["reason_code"], "approval_cancelled");
+    wait_for(|| f.runtime.audit.read(key).unwrap()["terminal"] == true);
+    let audit = f.runtime.audit.read(key).unwrap();
+    let resolved = audit["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| &row["record"])
+        .find(|row| row["phase"] == "approval_resolved")
+        .unwrap();
+    assert_eq!(resolved["request_id"], held["approval_pending"]);
+    assert_eq!(resolved["decision"], "approval_cancelled");
+    assert_shadow_reason(&f, key, "approval_cancelled");
+}
+
+#[test]
+fn skipped_shadow_retains_approval_expiry_and_snapshot_changes() {
+    let f = fixture();
+    for (session, timeout, reason) in [
+        ("expired", 100, "approval_expired"),
+        ("changed", 6000, "approval_snapshot_changed"),
+    ] {
+        let (_, scope) = setup_with_shadow(&f, session, timeout, true);
+        let held = emit(&f, &scope, session, "tool.before", "confirm", false).unwrap();
+        let cwd = if session == "expired" {
+            std::thread::sleep(Duration::from_millis(timeout));
+            json!("/tmp")
+        } else {
+            Value::Null
+        };
+        assert_eq!(poll(&f, &scope, &held, cwd).unwrap()["reason_code"], reason);
+        assert_shadow_reason(&f, held["event_id"].as_str().unwrap(), reason);
     }
 }
