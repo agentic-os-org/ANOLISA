@@ -235,6 +235,10 @@ def read_store_usage(store_path: Path) -> SessionUsage:
     uri = f"file:{quote_from_bytes(bytes(store_path))}?mode=ro"
     try:
         with sqlite3.connect(uri, uri=True) as connection:
+            # In legacy mode sqlite3 releases the snapshot when the first
+            # cursor is exhausted. Pin it until we have read the aggregate.
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             session_id, turns = _read_turns(connection, store_path)
             usage = SessionUsage(store_path=str(store_path), session_id=session_id, turns=turns)
             usage.reported = _read_aggregate(connection, usage.billing_totals)
