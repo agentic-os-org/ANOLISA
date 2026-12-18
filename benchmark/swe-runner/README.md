@@ -481,6 +481,10 @@ the recorder across concurrent writers so they share the same reservation protoc
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+When collecting a time window or a run selected by metadata, reports contain only
+that collection's traces, including an empty report when no traces match.
+Without collection options, analysis includes all traces under `--trace-root`.
+
 Analyze existing traces:
 
 ```bash
