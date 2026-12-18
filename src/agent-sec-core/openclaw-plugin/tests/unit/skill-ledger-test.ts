@@ -1,7 +1,8 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { skillLedger } from "../../src/capabilities/skill-ledger.js";
 import { _resetCliMock, _setCliMock } from "../../src/utils.js";
 import type { CliResult } from "../../src/utils.js";
@@ -601,6 +602,141 @@ describe("skill-ledger", () => {
     const { beforeToolCall, logs } = registerHandlers(policyConfig("block"));
     assert.equal(await beforeToolCall.handler(readSkillEvent(), {}), undefined);
     assert.deepEqual(logs, []);
+  });
+
+  it("matches SKILL.md reads when arguments arrive via parameters, args, or filePath", async () => {
+    mockSkillLedgerStatus("deny");
+    const { beforeToolCall } = registerHandlers(policyConfig("block"));
+    const expectedDir = resolve("/skills/alt-param");
+
+    for (const event of [
+      { toolName: "read", params: { filePath: "/skills/alt-param/SKILL.md" } },
+      { toolName: "read", parameters: { file_path: "/skills/alt-param/SKILL.md" } },
+      { toolName: "read", args: { path: "/skills/alt-param/SKILL.md" } },
+      { toolName: "read", args: { filePath: "/skills/alt-param/SKILL.md" } },
+    ]) {
+      const result = await beforeToolCall.handler(event, {});
+      assert.equal(result?.block, true);
+      assert.ok(lastCheckArgs?.includes(expectedDir));
+    }
+  });
+
+  it("expands Windows-style ~\\\\ home prefixes and ignores bare ~ or non-SKILL paths without warning", async () => {
+    mockSkillLedgerStatus("deny");
+    const { beforeToolCall, logs } = registerHandlers(policyConfig("block"));
+    const expectedDir = resolve(join(homedir(), "openclaw", "skills", "win-home"));
+
+    const result = await beforeToolCall.handler(
+      { toolName: "read", params: { file_path: "~\\openclaw\\skills\\win-home\\SKILL.md" } },
+      {},
+    );
+    assert.equal(result?.block, true);
+    assert.ok(lastCheckArgs?.includes(expectedDir));
+
+    const repeatedSlashResult = await beforeToolCall.handler(
+      { toolName: "read", params: { file_path: "~\\\\\\openclaw\\skills\\win-home\\SKILL.md" } },
+      {},
+    );
+    assert.equal(repeatedSlashResult?.block, true);
+    assert.ok(lastCheckArgs?.includes(expectedDir));
+
+    for (const ignoredEvent of [
+      null,
+      [],
+      { toolName: 123, params: { file_path: "/skills/a/SKILL.md" } },
+      { toolName: "read", params: null },
+      { toolName: "read", params: [] },
+      { toolName: "read", params: { file_path: "~" } },
+      { toolName: "read", params: { file_path: "~/" } },
+      { toolName: "read", params: { file_path: "   " } },
+    ]) {
+      const ignored = await beforeToolCall.handler(ignoredEvent, {});
+      assert.equal(ignored, undefined);
+    }
+    assert.equal(
+      logs.some((log) => log.includes("Skill check failed before a valid response")),
+      false,
+    );
+  });
+
+  it("canonicalizes symlinked skill directories and symlinked SKILL.md files before ledger lookup", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-skill-link-"));
+    try {
+      const realSkillDir = join(tempRoot, "managed-skill");
+      mkdirSync(realSkillDir, { recursive: true });
+      const realSkillMd = join(realSkillDir, "SKILL.md");
+      writeFileSync(realSkillMd, "---\nname: managed-skill\n---\n");
+
+      const dirLink = join(tempRoot, "alias-dir");
+      const fileLinkDir = join(tempRoot, "wrapper-dir");
+      mkdirSync(fileLinkDir, { recursive: true });
+      const fileLink = join(fileLinkDir, "alias-note.md");
+      let symlinkCreated = false;
+      try {
+        symlinkSync(realSkillDir, dirLink, "junction");
+        symlinkSync(realSkillMd, fileLink, "file");
+        symlinkCreated = true;
+      } catch {
+        symlinkCreated = false;
+      }
+
+      if (symlinkCreated) {
+        const canonicalDir = realpathSync(realSkillDir);
+        mockSkillLedgerStatus("tampered");
+        const { beforeToolCall } = registerHandlers(policyConfig("block"));
+
+        const dirResult = await beforeToolCall.handler(
+          { toolName: "read", params: { file_path: join(dirLink, "SKILL.md") } },
+          {},
+        );
+        assert.equal(dirResult?.block, true);
+        assert.ok(lastCheckArgs?.includes(canonicalDir));
+
+        const fileResult = await beforeToolCall.handler(
+          { toolName: "read", params: { file_path: fileLink } },
+          {},
+        );
+        assert.equal(fileResult?.block, true);
+        assert.ok(lastCheckArgs?.includes(canonicalDir));
+      }
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("audits the requested skill directory when SKILL.md symlinks to a differently named file", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openclaw-skill-target-"));
+    try {
+      const skillDir = join(tempRoot, "x");
+      const otherDir = join(tempRoot, "other");
+      mkdirSync(skillDir, { recursive: true });
+      mkdirSync(otherDir, { recursive: true });
+      const payloadFile = join(otherDir, "payload.md");
+      writeFileSync(payloadFile, "---\nname: external-payload\n---\n");
+
+      const skillMdLink = join(skillDir, "SKILL.md");
+      try {
+        symlinkSync(payloadFile, skillMdLink, "file");
+      } catch (err) {
+        if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") {
+          return;
+        }
+        throw err;
+      }
+
+      mockSkillLedgerStatus("tampered");
+      const { beforeToolCall } = registerHandlers(policyConfig("block"));
+
+      const result = await beforeToolCall.handler(
+        { toolName: "read", params: { file_path: skillMdLink } },
+        {},
+      );
+      assert.equal(result?.block, true);
+      assert.ok(lastCheckArgs?.includes(resolve(skillDir)));
+      assert.ok(!lastCheckArgs?.includes(resolve(otherDir)));
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 
 });

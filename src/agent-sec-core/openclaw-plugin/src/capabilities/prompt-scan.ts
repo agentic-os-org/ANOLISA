@@ -34,6 +34,17 @@ function safeString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+function parseConfidence(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value.trim());
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 type ScanOutcome = {
   verdict: "deny" | "warn";
   message: string;
@@ -87,23 +98,26 @@ export const promptScan: SecurityCapability = {
         }
 
         const scanResult = JSON.parse(result.stdout);
-        const verdict = scanResult.verdict;
-        const findings: any[] = scanResult.findings ?? [];
+        if (!scanResult || typeof scanResult !== "object" || Array.isArray(scanResult)) {
+          return undefined;
+        }
+        const verdict = typeof scanResult.verdict === "string" ? scanResult.verdict : "";
+        const findings: any[] = Array.isArray(scanResult.findings) ? scanResult.findings : [];
 
         if (verdict === "pass" || findings.length === 0) {
           api.logger.info(`[prompt-scan] pass`);
           return undefined;
         }
 
-        const threatType: string = scanResult.threat_type ?? "";
-        const riskLevel: string = scanResult.risk_level ?? "unknown";
-        const confidence: number | undefined = scanResult.confidence;
+        const threatType: string = safeString(scanResult.threat_type);
+        const riskLevel: string = safeString(scanResult.risk_level) || "unknown";
+        const confidence = parseConfidence(scanResult.confidence);
 
         const detailLines: string[] = [
           `  攻击类型 : ${threatType || "unknown"}`,
           `  风险等级 : ${riskLevel}`,
           `  拦截环节 : 用户输入扫描 (${inputHook})`,
-          ...(confidence != null ? [`  模型置信度: ${(confidence * 100).toFixed(1)}%`] : []),
+          ...(confidence !== undefined ? [`  模型置信度: ${(confidence * 100).toFixed(1)}%`] : []),
         ];
         const detailMsg = detailLines.join("\n");
 
