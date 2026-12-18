@@ -4289,6 +4289,7 @@ fn plan_disable_report(claim: &AdapterClaim) -> DisableReport {
             }
             None
         }
+        DriverPayload::QwenPaw(q) if q.never_published => None,
         DriverPayload::QwenPaw(q) => {
             cleanup_ids.push(&q.plugin_resource);
             Some((q.plugin_resource.as_str(), "uninstall"))

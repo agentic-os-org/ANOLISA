@@ -4766,6 +4766,12 @@ fn qwenpaw_enable_does_not_replace_a_concurrently_created_plugin() {
         std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
         b"concurrent user data\n"
     );
+    let preview = manager
+        .disable(COMPONENT, Some("qwenpaw"), true)
+        .expect("preview cleanup after failed enable");
+    assert_eq!(preview.report.messages, ["would remove adapter receipt"]);
+    assert!(!preview.claim_removed);
+
     let disabled = manager
         .disable(COMPONENT, Some("qwenpaw"), false)
         .expect("cleanup report");
