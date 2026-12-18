@@ -307,6 +307,62 @@ library_tests! {
 
 library_tests! {
     #[test]
+    fn proc_credential_paths_require_approval() {
+        // Mirrors the platform audit guard's `/proc/*/...` and sudoers.d
+        // rules; its `*` crosses `/`, so task/<tid> spellings are gated too.
+        for command in [
+            "cat /proc/self/environ",
+            "cat /proc/1234/environ",
+            "cat /proc/self/cmdline",
+            "cat /proc/1234/mem",
+            "cat /proc/self/fd/3",
+            "cat /proc/1234/root/etc/shadow",
+            "cat /proc/1234/task/1234/environ",
+            "cat /etc/sudoers.d/anolisa",
+            "cat //proc/self/environ",
+            "cat /proc/./self/environ",
+            "cat /proc/self/../1/environ",
+            "cat //etc/sudoers.d/anolisa",
+            "head -1 /proc/self/environ",
+            "cat /proc/self/environ | head -1",
+            "ls -la /proc/1234/root/root",
+            "ls -la /proc/1234/root/fd",
+            "ls -la /proc/1234/fd/fd",
+            "cat proc/self/environ",
+            "cat ./proc/1234/environ",
+            "cat ../proc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert_eq!(assessment.execution, ExecutionDecision::AskUser, "{command}");
+            assert_eq!(assessment.impact, RiskImpact::High, "{command}");
+            assert!(
+                assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_proc_files_are_not_sensitive_paths() {
+        for command in [
+            "cat /proc/meminfo",
+            "cat /proc/uptime",
+            "cat /proc/1/status",
+            "cat myproc/self/environ",
+        ] {
+            let assessment = auto(command);
+            assert!(
+                !assessment.reasons.contains(&"sensitive-path"),
+                "{command}: {:?}",
+                assessment.reasons
+            );
+        }
+    }
+}
+
+library_tests! {
+    #[test]
     fn noncanonical_sensitive_paths_require_approval() {
         for command in [
             "cat //etc/shadow",
