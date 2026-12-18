@@ -361,6 +361,21 @@ fn recursive_delete_rule_matches_command_position_and_option_grammar() {
             .expect("match does not exhaust backtracking");
         assert_eq!(matched, *expected, "shell-recursive-delete on: {case}");
     }
+
+    let indent = " \t".repeat(5_000);
+    for (line, expected) in [
+        ("echo hi", None),
+        ("# rm -f -r example", None),
+        ("rm -f -r example", Some("rm -f -r")),
+    ] {
+        let input = format!("{indent}{line}");
+        let captures = regex.captures(&input).expect("bounded indentation");
+        let evidence = captures
+            .as_ref()
+            .and_then(|matched| matched.name("evidence"))
+            .map(|m| m.as_str());
+        assert_eq!(evidence, expected, "indented {line}");
+    }
 }
 
 /// Sibling entry points of `pickle.load/loads`: the `Unpickler` class API and
