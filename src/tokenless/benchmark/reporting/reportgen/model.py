@@ -14,8 +14,8 @@ HARNESS_ERROR_NOTE_SUFFIX = " 个已提交任务缺少 harness 判定；不发�
 HARNESS_ERROR_NOTE_RE = re.compile(r"\d+" + re.escape(HARNESS_ERROR_NOTE_SUFFIX))
 
 
-def harness_error_note(count):
-    return f"{count}{HARNESS_ERROR_NOTE_SUFFIX}"
+def harness_error_note(total):
+    return f"{total}{HARNESS_ERROR_NOTE_SUFFIX}"
 
 
 class ReportError(ValueError):
