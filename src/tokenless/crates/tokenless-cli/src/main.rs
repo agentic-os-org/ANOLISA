@@ -826,7 +826,10 @@ fn run_command(command: Commands) -> Result<(), (String, i32)> {
                 Request::PreTool(_) => false,
             };
             let stash = needs_stash
-                .then(|| open_stash_store_or_err_with(&database_paths, stash_db.as_deref()))
+                .then(|| match &request.request {
+                    Request::Retrieve(_) => open_stash_reader(&database_paths, stash_db.as_deref()),
+                    _ => open_stash_store_or_err_with(&database_paths, stash_db.as_deref()),
+                })
                 .transpose()
                 .map_err(|error| (error, 1))?;
             let recorder = if config.is_stats_enabled() {
