@@ -29,7 +29,7 @@
 use super::ResponsesReasoningReplay;
 use super::types::{
     MessageRole, OpenAIChatMessage, OpenAIChoice, OpenAIContent, OpenAIRequest, OpenAIResponse,
-    OpenAiSseChunk,
+    OpenAiSseChunk, OpenAIUsage,
 };
 
 /// Upper bound on tool-call slots reconstructed from one streamed response.
@@ -1532,12 +1532,19 @@ impl OpenAIParser {
         // arrives once, the arguments as string fragments, so they accumulate
         // the same way the indexed tool_calls above do.
         let mut legacy_function_call: Option<(String, String)> = None;
+        let mut usage: Option<OpenAIUsage> = None;
 
         for chunk in chunks {
             // Try to parse as OpenAiSseChunk
             if let Ok(sse_chunk) = serde_json::from_value::<OpenAiSseChunk>(chunk.clone()) {
                 if first_chunk.is_none() {
                     first_chunk = Some(chunk);
+                }
+                // The explicit usage chunk has empty `choices`, so read it
+                // outside the per-choice loop. The last non-null value wins;
+                // `usage: null` on ordinary chunks leaves it unchanged.
+                if let Some(chunk_usage) = sse_chunk.usage.clone() {
+                    usage = Some(chunk_usage);
                 }
                 // Extract content delta for aggregation
                 for choice in &sse_chunk.choices {
@@ -1770,7 +1777,7 @@ impl OpenAIParser {
                             finish_reason,
                             logprobs: None,
                         }],
-                        usage: None,
+                        usage,
                         system_fingerprint: chunk.system_fingerprint,
                     }
                 })
@@ -1810,6 +1817,25 @@ impl Default for OpenAIParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_stream_preserves_reported_usage() {
+        use serde_json::json;
+        let chunks = json!([
+            {"object":"chat.completion.chunk","id":"x","created":1,"model":"m",
+             "choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}],
+             "usage":null},
+            {"object":"chat.completion.chunk","id":"x","created":1,"model":"m",
+             "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":null},
+            {"object":"chat.completion.chunk","id":"x","created":1,"model":"m",
+             "choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}
+        ]);
+        let r = OpenAIParser::parse_response(&chunks).unwrap();
+        assert_eq!(json!(r.choices[0].message.content), "ok");
+        assert_eq!(r.choices[0].finish_reason.as_deref(), Some("stop"));
+        let u = r.usage.expect("explicit usage in the final chunk");
+        assert_eq!((u.prompt_tokens, u.completion_tokens, u.total_tokens), (7, 3, 10));
+    }
 
     #[test]
     fn test_parse_request_simple() {

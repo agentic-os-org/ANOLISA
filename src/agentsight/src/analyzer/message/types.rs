@@ -657,6 +657,12 @@ pub struct OpenAiSseChunk {
     pub model: String,
     /// List of chunk choices with deltas
     pub choices: Vec<OpenAiSseChoice>,
+    /// Token usage statistics
+    ///
+    /// Chat Completions reports usage in a final chunk with an empty
+    /// `choices` array when `stream_options.include_usage` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<OpenAIUsage>,
     /// System fingerprint
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_fingerprint: Option<String>,
