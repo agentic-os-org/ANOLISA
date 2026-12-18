@@ -114,6 +114,51 @@ class OpenCodeAdapterRootTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((config / "plugins" / "tokenless.js").resolve(), plugin.resolve())
 
+    def test_legacy_relative_link_can_be_recovered_and_removed(self) -> None:
+        # A pre-fix installer linked straight to the unresolved value, which a
+        # relative ANOLISA_ADAPTER_DIR turns into a dangling link once read back
+        # from the plugins directory. install and uninstall must still
+        # recognise that link as theirs instead of treating it as unmanaged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin, cli, config = self._fixture(root, "adapter root")
+            env = self._env(root, "./adapter root", cli, config)
+            link = config / "plugins" / "tokenless.js"
+            link.parent.mkdir(parents=True)
+            link.symlink_to("./adapter root/opencode/plugin.js")
+            self.assertFalse(link.exists(), "fixture link should be dangling")
+
+            install = self._run("install.sh", root, env)
+            self.assertEqual(install.returncode, 0, install.stdout + install.stderr)
+            self.assertIn("already installed", install.stdout)
+
+            uninstall = self._run("uninstall.sh", root, env)
+            self.assertEqual(uninstall.returncode, 0, uninstall.stdout + uninstall.stderr)
+            self.assertFalse(link.exists() or link.is_symlink(), "legacy link must be removed")
+
+    def test_relative_root_through_symlinked_directory_and_dotdot(self) -> None:
+        # A relative root that walks into a directory symlink and back out with
+        # ".." must resolve the way the kernel would resolve the same path if it
+        # were already absolute: by following the symlink first, then "..".
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plugin = root / "physical" / "opencode" / "plugin.js"
+            plugin.parent.mkdir(parents=True)
+            plugin.write_text("// plugin\n", encoding="utf-8")
+            (root / "physical" / "child").mkdir()
+            (root / "alias").symlink_to(root / "physical" / "child")
+            cli = root / "bin" / "opencode"
+            cli.parent.mkdir()
+            cli.write_text("#!/usr/bin/env bash\necho 1.0.0\n", encoding="utf-8")
+            cli.chmod(0o755)
+            config = root / "config root" / "opencode"
+
+            env = self._env(root, "./alias/..", cli, config)
+            result = self._run("install.sh", root, env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            link = config / "plugins" / "tokenless.js"
+            self.assertEqual(link.resolve(), plugin.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()
