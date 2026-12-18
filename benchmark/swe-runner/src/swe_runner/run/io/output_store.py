@@ -165,9 +165,7 @@ class RunOutputStore:
     def _remove_prediction(self, instance_id: str) -> None:
         """Remove an obsolete prediction when the latest saved attempt has none."""
         with _predictions_lock:
-            if not self.predictions_path.exists():
-                return
-            predictions = json.loads(self.predictions_path.read_text(encoding="utf-8"))
+            predictions = self._load_predictions()
             if instance_id not in predictions:
                 return
             del predictions[instance_id]
