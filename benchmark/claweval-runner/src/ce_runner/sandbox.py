@@ -413,18 +413,19 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             temp_trace_path = os.path.join(trace_dir, f"{snapshot_stem}.jsonl")
             env_snapshot_path = save_env_snapshot(env_snapshot, temp_trace_path, task_id)
 
-            # Pre-fetch mock-service audit data BEFORE finally stops mock services.
+            # An empty capture still belongs to this run. Without a path the
+            # converter would query the service again after teardown.
             audit_data_path = ""
-            try:
+            if task_data.get("services"):
                 from .session_trace_converter import fetch_audit_data
+
                 audit = fetch_audit_data(task_data)
-                if audit:
-                    audit_dir = os.path.join(trace_dir, "audit_snapshots")
-                    audit_data_path = os.path.join(audit_dir, f"{snapshot_stem}.json")
-                    _atomic_write_json(Path(audit_data_path), audit)
-                    log(f"  [audit] saved {list(audit.keys())} -> {audit_data_path}")
-            except Exception as audit_exc:
-                log(f"  [audit] WARN: failed to pre-fetch audit data: {audit_exc}")
+                audit_path = (
+                    Path(trace_dir) / "audit_snapshots" / f"{snapshot_stem}.json"
+                )
+                _atomic_write_json(audit_path, audit)
+                audit_data_path = str(audit_path)
+                log(f"  [audit] saved {list(audit)} -> {audit_path}")
 
             succeeded = True
 
@@ -471,7 +472,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
         }
 
     except Exception as e:
-        return {"task_id": task_id, "error": str(e)}
+        return {"task_id": task_id, "error": trial_error_message(e)}
 
 
 def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
