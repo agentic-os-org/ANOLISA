@@ -901,3 +901,108 @@ fn indented_persistence_boundaries_remain_exact() {
         assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
     }
 }
+
+#[test]
+fn sensitive_home_paths_match_env_root_and_user_home_forms() {
+    let bash_cases = [
+        ("cat ~/.ssh/id_rsa", "shell-read-sensitive-file", true),
+        ("cat $HOME/.ssh/id_rsa", "shell-read-sensitive-file", true),
+        ("cat ${HOME}/.ssh/id_rsa", "shell-read-sensitive-file", true),
+        (
+            r#"cat "$HOME/.ssh/id_rsa""#,
+            "shell-read-sensitive-file",
+            true,
+        ),
+        (
+            r#"cat "${HOME}/.ssh/id_rsa""#,
+            "shell-read-sensitive-file",
+            true,
+        ),
+        ("cat /root/.ssh/id_rsa", "shell-read-sensitive-file", true),
+        (
+            "cat /home/alice/.ssh/id_rsa",
+            "shell-read-sensitive-file",
+            true,
+        ),
+        (
+            "cat /home/alice/.codex/auth.json",
+            "shell-read-sensitive-file",
+            true,
+        ),
+        ("cat $HOME/.bash_history", "shell-read-sensitive-file", true),
+        (
+            "cat ${HOME}/.zsh_history",
+            "shell-read-sensitive-file",
+            true,
+        ),
+        (
+            "cat /home/alice/.hermes/profiles/prod/.env",
+            "shell-read-sensitive-file",
+            true,
+        ),
+        (
+            "chmod 600 $HOME/.ssh/id_rsa",
+            "shell-tamper-sensitive-file",
+            true,
+        ),
+        ("cd /home/alice/.ssh", "shell-cd-sensitive-dir", true),
+        (
+            "cat /home/alice/project/readme.md",
+            "shell-read-sensitive-file",
+            false,
+        ),
+        (
+            "cat $HOME_BACKUP/.ssh/id_rsa",
+            "shell-read-sensitive-file",
+            false,
+        ),
+        (
+            "cat ${HOME_BACKUP}/.ssh/id_rsa",
+            "shell-read-sensitive-file",
+            false,
+        ),
+        (
+            "cat /home/alice /tmp/.ssh",
+            "shell-read-sensitive-file",
+            false,
+        ),
+        (
+            "cat /home/alice/.codex/skills/example/SKILL.md",
+            "shell-read-sensitive-file",
+            false,
+        ),
+    ];
+
+    for (code, rule_id, expected) in bash_cases {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let matched = result.findings.iter().any(|f| f.rule_id == rule_id);
+        assert_eq!(
+            matched, expected,
+            "{code:?} ({rule_id}): {:?}",
+            result.findings
+        );
+    }
+
+    let python_cases = [
+        ("open('~/.ssh/id_rsa').read()", true),
+        ("open('/root/.ssh/id_rsa').read()", true),
+        ("open('/home/alice/.ssh/id_rsa').read()", true),
+        ("open('$HOME/.ssh/id_rsa').read()", true),
+        ("open('${HOME}/.codex/auth.json').read()", true),
+        ("Path('/home/alice/.gnupg/secring.gpg').read_bytes()", true),
+        ("open('/home/alice/project/readme.md').read()", false),
+        ("open('/tmp/notes.txt').read()", false),
+        ("open('$HOME_BACKUP/.ssh/id_rsa').read()", false),
+    ];
+
+    for (code, expected) in python_cases {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let matched = result
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "py-sensitive-file-access");
+        assert_eq!(matched, expected, "{code:?}: {:?}", result.findings);
+    }
+}

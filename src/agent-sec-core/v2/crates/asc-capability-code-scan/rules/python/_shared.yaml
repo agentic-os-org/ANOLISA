@@ -1,9 +1,9 @@
 sensitive_file_paths:
   - /etc/shadow
   - /etc/gshadow
-  - ~/\.ssh
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.ssh'
   - /etc/ssh/
-  - ~/\.gnupg
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.gnupg'
   - \.env\b
   - /etc/machine-id
   - /etc/passwd
@@ -16,15 +16,15 @@ sensitive_file_paths:
   - /usr/lib/systemd/
   - /etc/systemd/system/
   # Agent runtime credential and auth state files.
-  - ~/\.codex/auth\.json\b
-  - ~/\.hermes/auth\.json\b
-  - ~/\.hermes/\.env\b
-  - ~/\.hermes/config\.yaml\b
-  - ~/\.hermes/profiles/[^/]+/auth\.json\b
-  - ~/\.hermes/profiles/[^/]+/\.env\b
-  - ~/\.hermes/profiles/[^/]+/config\.yaml\b
-  - ~/\.openclaw/openclaw\.json\b
-  - ~/\.openclaw/agents/[^/]+/agent/models\.json\b
-  - ~/\.copilot-shell/settings\.json\b
-  - ~/\.copilot-shell/aliyun_creds\.json\b
-  - ~/\.copilot-shell/mcp-oauth-tokens(-v2)?\.json\b
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.codex/auth\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/auth\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/\.env\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/config\.yaml\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/profiles/[^/]+/auth\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/profiles/[^/]+/\.env\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.hermes/profiles/[^/]+/config\.yaml\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.openclaw/openclaw\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.openclaw/agents/[^/]+/agent/models\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.copilot-shell/settings\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.copilot-shell/aliyun_creds\.json\b'
+  - '(?:~|\$(?:\{HOME\}|HOME)|/root|/home/[^/\s''"`]+)/\.copilot-shell/mcp-oauth-tokens(-v2)?\.json\b'
