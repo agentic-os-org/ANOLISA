@@ -1424,6 +1424,23 @@ PY_SENSITIVE_FILE_ACCESS_CASES = [
         0,
     ),
     # === True Negatives ===
+    ("Path('/etc/shadow').open().read()", "python", "py-sensitive-file-access", 1),
+    (
+        "Path(os.path.expanduser('~/.ssh/id_rsa')).read_text()",
+        "python",
+        "py-sensitive-file-access",
+        1,
+    ),
+    ("Path('/etc/shadow').chmod(0o777)", "python", "py-sensitive-file-access", 1),
+    ("Path('/etc/shadow').lchmod(0o644)", "python", "py-sensitive-file-access", 1),
+    (
+        "Path('~/.ssh/id_rsa').expanduser().resolve().open('r')",
+        "python",
+        "py-sensitive-file-access",
+        1,
+    ),
+    ("Path('/etc/shadow').exists()", "python", "py-sensitive-file-access", 0),
+    ("Path('/tmp/notes.txt').chmod(0o644)", "python", "py-sensitive-file-access", 0),
     ("open('/tmp/file.txt', 'r')", "python", "py-sensitive-file-access", 0),
     ("open('config.json')", "python", "py-sensitive-file-access", 0),
     (
