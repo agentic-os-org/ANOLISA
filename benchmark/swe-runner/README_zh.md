@@ -451,6 +451,10 @@ swe-runner evaluate --namespace none
 只有 SQLite transcript 而没有 session JSONL 时，补录会报错并提示使用 SQLite
 reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 
+如果 OpenClaw JSONL 记录超出 Python 的整数转换或 JSON 嵌套深度限制，
+读取器会记录文件名和记录序号，跳过该条记录并继续读取。被跳过的轮次不计入
+报告，比较 token 总量前请先检查这些警告。
+
 多个 recorder 并发记录同一实例时，各自将完整的会话发布为独立编号的 `traceN.json`。
 分析可以与记录同时运行，读到的编号文件都已写完并关闭。文件系统不支持硬链接时，
 并发写入同一目录的 recorder 应使用相同版本，以便按同一规则预留文件编号。

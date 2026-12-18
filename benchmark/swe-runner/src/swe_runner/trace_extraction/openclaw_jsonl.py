@@ -63,7 +63,7 @@ def _logical_records(physical_line: str) -> Iterable[str]:
             pos += 1
         try:
             _, end = _DECODER.raw_decode(text, pos)
-        except ValueError:
+        except (ValueError, RecursionError):
             end = start
         if end > boundary.start():
             boundary = _LEGACY_BREAK.search(text, end)
@@ -86,7 +86,7 @@ def _iter_jsonl(path: Path) -> Generator[dict[str, Any], None, None]:
                     if not line:
                         continue
                     entry = json.loads(line)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                except (ValueError, RecursionError) as exc:
                     logger.warning(
                         "Skipping malformed OpenClaw JSONL line file=%s line=%s error=%s", path, line_number, exc
                     )

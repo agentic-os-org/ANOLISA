@@ -16,6 +16,7 @@
 
 import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -172,6 +173,28 @@ class TestRecordOpenClawJsonlTracesInWindow:
         assert f"line={4 if position == 'middle' else 5}" in caplog.text
         for path, payload in originals.items():
             assert path.read_bytes() == payload
+
+    @pytest.mark.parametrize("separator", ["\n", "\u2028"], ids=["newline", "legacy"])
+    @pytest.mark.parametrize("limit", ["integer", "nesting"])
+    def test_jsonl_reader_recovers_after_decoder_limit(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, separator: str, limit: str
+    ) -> None:
+        from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
+
+        if limit == "integer":
+            digits = sys.get_int_max_str_digits()
+            if not digits:
+                pytest.skip("Python integer conversion limit is disabled")
+            value = "1" * (digits + 1)
+        else:
+            value = "[" * 10_000 + "]" * 10_000
+
+        path = tmp_path / "session.jsonl"
+        records = ['{"id":"before"}', '{"data":' + value + "}", '{"id":"after"}']
+        path.write_text(separator.join(records), encoding="utf-8")
+
+        assert list(_iter_jsonl(path)) == [{"id": "before"}, {"id": "after"}]
+        assert f"Skipping malformed OpenClaw JSONL line file={path} line=2 " in caplog.text
 
     def test_jsonl_reader_propagates_filesystem_errors(self, tmp_path: Path) -> None:
         from swe_runner.trace_extraction.openclaw_jsonl import _iter_jsonl
