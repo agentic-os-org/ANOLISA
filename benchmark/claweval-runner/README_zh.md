@@ -270,6 +270,13 @@ ce-runner 使用 openclaw 原生的 MCP 运行时(stdio)向 agent 暴露任务�
 时不探测就绪状态；评测需要等待服务就绪时应提供该 URL。有健康检查 URL
 的服务仍按健康状态复用。
 
+两个启动器对本地 `/calendar/events` 发送不带请求体的 POST 请求，对
+`/contacts/search` 和 `/kb/search` 发送带查询词的 POST 请求。健康检查
+遵循固定版本的服务接口约定，仍须收到 HTTP 200 才会判定服务就绪。
+服务会记录成功的健康检查，因此 `ce-runner run` 在启动服务后、调用
+Agent 前重置服务。如果已通过健康检查的服务未响应其声明的重置请求，
+或返回非 2xx 状态码，任务会在评分前停止。
+
 两者都通过 `openclaw mcp set` 注册(持久化,stdio 传输)。sandbox 桥接把所有文件/shell 操作路由到隔离的 Docker 容器 —— 即使 agent 调用 `Bash`,也是在容器内执行,而非宿主机。
 
 并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、

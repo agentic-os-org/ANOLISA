@@ -27,7 +27,7 @@ import httpx
 
 from ._common import (_PYTHON, init_config_defaults, is_sandbox_task,
                        load_task_yaml, log)
-from .mcp_mock_services import _parse_command, _shift_url
+from .mcp_mock_services import _parse_command, _probe_health, _shift_url
 from .tool_injector import ToolInjector
 
 PORT_STRIDE = 50  # port gap between adjacent worker slots
@@ -74,15 +74,6 @@ def setup_parallel_workers(
     return injector.setup_parallel_workers(
         task_yamls, parallel, sandbox_image=sandbox_image,
     )
-
-
-def _probe_health(url: str, method: str, timeout: float):
-    """Send a single HTTP health-check request using the normalized method."""
-    if method == "POST":
-        return httpx.post(url, json={}, timeout=timeout)
-    if method == "GET":
-        return httpx.get(url, timeout=timeout)
-    return httpx.request(method, url, timeout=timeout)
 
 
 def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: int):
@@ -181,9 +172,13 @@ def start_mock_services_with_offset(task_yaml: str, task_dir: str, port_offset: 
 
 
 def reset_services_with_offset(
-    task_yaml: str, port_offset: int, *, require_success: bool = False
+    task_yaml: str,
+    port_offset: int,
+    *,
+    require_success: bool = False,
+    after_start: bool = False,
 ) -> None:
-    """Require a clean service state for batch trials, but allow cold-start resets."""
+    """Require clean state for every batch trial and each probed single-task service."""
     task = load_task_yaml(task_yaml) or {}
     for svc in task.get("services") or []:
         if not isinstance(svc, dict):
@@ -192,14 +187,15 @@ def reset_services_with_offset(
         reset_ep = _shift_url(svc.get("reset_endpoint") or "", port_offset)
         if not reset_ep:
             continue
+        # A service without a health URL may still be starting.
+        required = require_success or (after_start and bool(svc.get("health_check")))
         try:
             response = httpx.post(reset_ep, json={}, timeout=5)
         except Exception as exc:
-            if require_success:
+            if required:
                 raise RuntimeError(
                     f"reset {name} failed ({type(exc).__name__})"
                 ) from exc
-            # Single-task setup resets before starting its mock services.
             if isinstance(exc, httpx.ConnectError):
                 log(
                     f"  [INFO] reset {name} skipped (service not running yet — cold start, normal)"
@@ -210,7 +206,7 @@ def reset_services_with_offset(
 
         if not 200 <= response.status_code < 300:
             message = f"reset {name} returned HTTP {response.status_code}"
-            if require_success:
+            if required:
                 raise RuntimeError(message)
             log(f"  [WARNING] {message}")
 

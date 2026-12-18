@@ -114,13 +114,39 @@ def build_tool_handler(
     return handler
 
 
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
+
+
+def _probe_health(url: str, method: str, timeout: float) -> httpx.Response:
+    """Probe the configured endpoint with a valid read-only request."""
+    if method == "POST":
+        parts = urlsplit(url)
+        if parts.hostname in _LOOPBACK_HOSTS:
+            # The pinned mocks exempt health probes from error injection.
+            headers = {"X-Health-Check": "1"}
+            if parts.path == "/calendar/events":
+                # Omitting the body selects the default date. {} requires one.
+                return httpx.post(url, headers=headers, timeout=timeout)
+            if parts.path in {"/contacts/search", "/kb/search"}:
+                return httpx.post(
+                    url,
+                    json={"query": "__ce_health_check__"},
+                    headers=headers,
+                    timeout=timeout,
+                )
+        return httpx.post(url, json={}, timeout=timeout)
+    if method == "GET":
+        return httpx.get(url, timeout=timeout)
+    return httpx.request(method, url, timeout=timeout)
+
+
 def _shift_url(url: str | None, offset: int) -> str:
     """Offset the explicit port of a loopback authority, leaving the payload intact."""
     if not url or not offset:
         return url or ""
     try:
         parts = urlsplit(url)
-        if parts.hostname not in {"localhost", "127.0.0.1", "::1"}:
+        if parts.hostname not in _LOOPBACK_HOSTS:
             return url
         port = parts.port
     except ValueError:
@@ -379,12 +405,7 @@ class MockServiceManager:
             return True
         method = str(method or "POST").upper()
         try:
-            if method == "POST":
-                resp = httpx.post(url, json={}, timeout=3)
-            elif method == "GET":
-                resp = httpx.get(url, timeout=3)
-            else:
-                resp = httpx.request(method, url, timeout=3)
+            resp = _probe_health(url, method, timeout=3)
             return resp.status_code == 200
         except Exception:
             return False

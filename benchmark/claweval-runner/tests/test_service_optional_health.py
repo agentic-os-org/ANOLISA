@@ -20,6 +20,10 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
 from ce_runner import parallel
 from ce_runner.mcp_mock_services import MockServiceManager
 
@@ -66,8 +70,17 @@ def test_services_without_health_urls_start_without_probing(
 
 
 @pytest.mark.parametrize("launcher", ["parallel", "mcp"])
-def test_declared_healthy_services_are_reused(tmp_path: Path, launcher: str) -> None:
-    path = _task(tmp_path, "http://localhost:9103/health")
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("http://localhost:9103/health", "http://localhost:9153/health"),
+        ("https://example.org/kb/search", "https://example.org/kb/search"),
+    ],
+)
+def test_declared_healthy_services_are_reused(
+    tmp_path: Path, launcher: str, url: str, expected: str
+) -> None:
+    path = _task(tmp_path, url)
     with (
         patch("subprocess.Popen") as popen,
         patch("httpx.post", return_value=SimpleNamespace(status_code=200)) as post,
@@ -78,14 +91,15 @@ def test_declared_healthy_services_are_reused(tmp_path: Path, launcher: str) -> 
             MockServiceManager(path, port_offset=50).start_all()
 
     popen.assert_not_called()
-    assert post.call_args.args[0] == "http://localhost:9153/health"
+    post.assert_called_once_with(expected, json={}, timeout=3)
 
 
 @pytest.mark.parametrize("launcher", ["parallel", "mcp"])
+@pytest.mark.parametrize("status", [422, 503])
 def test_unhealthy_declared_services_still_wait_for_readiness(
-    tmp_path: Path, launcher: str
+    tmp_path: Path, launcher: str, status: int
 ) -> None:
-    path = _task(tmp_path, "http://localhost:9103/health")
+    path = _task(tmp_path, "http://localhost:9103/contacts/search")
     task = yaml.safe_load(path.read_text(encoding="utf-8"))
     task["services"][0]["ready_timeout"] = 1
     path.write_text(yaml.safe_dump(task), encoding="utf-8")
@@ -94,7 +108,7 @@ def test_unhealthy_declared_services_still_wait_for_readiness(
         patch(
             "httpx.post",
             side_effect=[
-                SimpleNamespace(status_code=503),
+                SimpleNamespace(status_code=status),
                 SimpleNamespace(status_code=200),
             ],
         ) as post,
@@ -108,5 +122,61 @@ def test_unhealthy_declared_services_still_wait_for_readiness(
     popen.assert_called_once()
     assert post.call_count == 2
     assert all(
-        call.args[0] == "http://localhost:9153/health" for call in post.call_args_list
+        call.args[0] == "http://localhost:9153/contacts/search"
+        for call in post.call_args_list
     )
+
+
+@pytest.mark.parametrize("launcher", ["parallel", "mcp"])
+@pytest.mark.parametrize(
+    ("host", "route"),
+    [
+        ("localhost", "/calendar/events"),
+        ("127.0.0.1", "/contacts/search"),
+        ("[::1]", "/kb/search?lang=en"),
+    ],
+)
+def test_reuse_services_with_required_post_fields(
+    tmp_path: Path, host: str, route: str, launcher: str
+) -> None:
+    # The pinned calendar accepts an absent body, but {} lacks a date.
+    # Both search handlers require a query even when the body is absent.
+    class Events(BaseModel):
+        date: str
+
+    class Search(BaseModel):
+        query: str
+
+    app = FastAPI()
+
+    @app.post("/calendar/events")
+    def events(body: Events | None = None):
+        return []
+
+    @app.post("/contacts/search")
+    @app.post("/kb/search")
+    def search(body: Search):
+        return []
+
+    path = _task(tmp_path, f"http://{host}:9103{route}")
+    with TestClient(app) as client:
+
+        def probe(url, *, timeout, **kwargs):
+            return client.post(route, **kwargs)
+
+        with (
+            patch("httpx.post", side_effect=probe) as post,
+            patch("subprocess.Popen") as popen,
+            patch("time.sleep"),
+        ):
+            if launcher == "parallel":
+                parallel.start_mock_services_with_offset(
+                    str(path), str(path.parent), 50
+                )
+            else:
+                MockServiceManager(path, port_offset=50).start_all()
+
+    popen.assert_not_called()
+    post.assert_called_once()
+    assert post.call_args.args[0] == f"http://{host}:9153{route}"
+    assert post.call_args.kwargs["headers"]["X-Health-Check"] == "1"
