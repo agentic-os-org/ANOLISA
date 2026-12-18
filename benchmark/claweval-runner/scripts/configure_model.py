@@ -28,8 +28,11 @@ Usage:
 """
 
 import argparse
+from contextlib import suppress
 import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -56,16 +59,61 @@ CONFIG_FILES = [
 ]
 
 
+class ConfigFileError(ValueError):
+    """Raised when a YAML config file cannot be read or is not a mapping."""
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            with suppress(OSError, ValueError):
+                stream.reconfigure(errors="replace")
+
+
+def _clean_optional_str(value: str | None) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
 def load_yaml(path: Path) -> dict:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return {}
-    with open(path) as f:
-        return yaml.safe_load(f) or {}
+    if path.is_dir():
+        raise ConfigFileError(f"Config path is a directory: {path}")
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = yaml.safe_load(f)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ConfigFileError(f"Failed to read YAML config {path}: {exc}") from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ConfigFileError(
+            f"Expected YAML mapping at top level of {path}, got {type(loaded).__name__}"
+        )
+    return loaded
 
 
-def save_yaml(path: Path, data: dict):
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+def save_yaml(path: Path, data: dict) -> None:
+    target = path.resolve() if path.is_symlink() else path
+    if target.is_dir():
+        raise ConfigFileError(f"Config path is a directory: {target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else 0o600
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+            f.flush()
+            os.fsync(f.fileno())
+        with suppress(OSError):
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
 
 
 def prompt_input(label: str, default: str = "", hide_default: bool = False) -> str:
@@ -93,7 +141,8 @@ def update_config_file(path: Path, model: dict, judge: dict,
             "model_id": model["model_id"],
         }
     )
-    model_config.setdefault("input_modalities", ["text", "image"])
+    if model_config.get("input_modalities") is None:
+        model_config["input_modalities"] = ["text", "image"]
     data["model"] = model_config
 
     judge_config = data.get("judge")
@@ -105,7 +154,8 @@ def update_config_file(path: Path, model: dict, judge: dict,
             "model_id": judge["model_id"],
         }
     )
-    judge_config.setdefault("enabled", True)
+    if judge_config.get("enabled") is None:
+        judge_config["enabled"] = True
     data["judge"] = judge_config
 
     if user_agent_model:
@@ -136,50 +186,67 @@ def run_interactive(config_dir: Path, api_key: str = None):
     print(f"  Judge:    {_DEFAULT_JUDGE_MODEL_ID}")
     print(f"  Base URL: {_DEFAULT_BASE_URL}")
 
-    # API key is required
-    if not api_key:
-        print("\nAPI Key is required:")
-        api_key = prompt_input("API Key", hide_default=False)
+    try:
+        # API key is required
+        api_key = _clean_optional_str(api_key)
         if not api_key:
-            print("Error: API key is required", file=sys.stderr)
-            sys.exit(1)
+            print("\nAPI Key is required:")
+            api_key = prompt_input("API Key", hide_default=False)
+            if not api_key:
+                print("Error: API key is required", file=sys.stderr)
+                sys.exit(1)
 
-    # Ask if all roles use same API key
-    print("\nUse same API key for all roles? [Y/n]: ", end="")
-    same_key = input().strip().lower()
-    use_same_key = same_key in ("", "y", "yes")
+        # Ask if all roles use same API key
+        print("\nUse same API key for all roles? [Y/n]: ", end="")
+        same_key = input().strip().lower()
+        use_same_key = same_key in ("", "y", "yes")
 
-    judge_api_key = api_key if use_same_key else prompt_input("Judge API Key", hide_default=True)
-    ua_api_key = api_key if use_same_key else prompt_input("User Agent API Key", hide_default=True)
+        judge_api_key = (
+            api_key
+            if use_same_key
+            else prompt_input("Judge API Key", default=api_key, hide_default=True)
+        )
+        ua_api_key = (
+            api_key
+            if use_same_key
+            else prompt_input("User Agent API Key", default=api_key, hide_default=True)
+        )
 
-    # Model config with defaults
-    print(f"\n-- Model (agent under test) --")
-    model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-    base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
-    model = {"api_key": api_key, "base_url": base_url, "model_id": model_id}
+        # Model config with defaults
+        print("\n-- Model (agent under test) --")
+        model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
+        base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        model = {"api_key": api_key, "base_url": base_url, "model_id": model_id}
 
-    # Judge config with defaults
-    print(f"\n-- Judge --")
-    judge_default = os.environ.get("JUDGE_MODEL_ID", _DEFAULT_JUDGE_MODEL_ID)
-    judge_model_id = prompt_input("Model ID", judge_default)
-    judge_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
-    judge = {"api_key": judge_api_key, "base_url": judge_base_url, "model_id": judge_model_id}
+        # Judge config with defaults
+        print("\n-- Judge --")
+        judge_default = _clean_optional_str(os.environ.get("JUDGE_MODEL_ID")) or _DEFAULT_JUDGE_MODEL_ID
+        judge_model_id = prompt_input("Model ID", judge_default)
+        judge_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        judge = {"api_key": judge_api_key, "base_url": judge_base_url, "model_id": judge_model_id}
 
-    # User agent config with defaults
-    print(f"\n-- User Agent --")
-    ua_model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
-    ua_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
-    ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
+        # User agent config with defaults
+        print("\n-- User Agent --")
+        ua_model_id = prompt_input("Model ID", _DEFAULT_MODEL_ID)
+        ua_base_url = prompt_input("Base URL", _DEFAULT_BASE_URL)
+        ua_model = {"api_key": ua_api_key, "base_url": ua_base_url, "model_id": ua_model_id}
+    except (EOFError, KeyboardInterrupt):
+        print("\nError: interactive input aborted", file=sys.stderr)
+        sys.exit(1)
 
     # Apply to all config files
     print(f"\nUpdating config files in {config_dir}...")
-    for fname in CONFIG_FILES:
-        fpath = config_dir / fname
-        if fpath.exists() or fname == "config.yaml":
-            update_config_file(fpath, model, judge, ua_model)
-            print(f"  Updated: {fname}")
-        else:
-            print(f"  Skipped (not found): {fname}")
+    try:
+        for fname in CONFIG_FILES:
+            fpath = config_dir / fname
+            if fpath.exists() or fpath.is_symlink() or fname == "config.yaml":
+                update_config_file(fpath, model, judge, ua_model)
+                print(f"  Updated: {fname}")
+            else:
+                print(f"  Skipped (not found): {fname}")
+    except (ConfigFileError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     print("\nConfiguration complete.")
     print_summary(model, judge, ua_model)
@@ -189,37 +256,50 @@ def run_cli(args):
     """Run CLI-based configuration."""
     config_dir = Path(args.config_dir)
 
-    if not args.api_key:
+    api_key = _clean_optional_str(args.api_key)
+    if not api_key:
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
         sys.exit(1)
 
+    base_url = _clean_optional_str(args.base_url) or _DEFAULT_BASE_URL
+    model_id = _clean_optional_str(args.model_id) or _DEFAULT_MODEL_ID
+    judge_model_id = (
+        _clean_optional_str(args.judge_model_id)
+        or _clean_optional_str(os.environ.get("JUDGE_MODEL_ID"))
+        or _DEFAULT_JUDGE_MODEL_ID
+    )
+
     model = {
-        "api_key": args.api_key,
-        "base_url": args.base_url or _DEFAULT_BASE_URL,
-        "model_id": args.model_id or _DEFAULT_MODEL_ID,
+        "api_key": api_key,
+        "base_url": base_url,
+        "model_id": model_id,
     }
 
     judge = {
-        "api_key": args.api_key,
-        "base_url": args.base_url or _DEFAULT_BASE_URL,
-        "model_id": args.judge_model_id or os.environ.get("JUDGE_MODEL_ID") or _DEFAULT_JUDGE_MODEL_ID,
+        "api_key": api_key,
+        "base_url": base_url,
+        "model_id": judge_model_id,
         "enabled": True,
     }
 
     ua_model = {
-        "api_key": args.api_key,
-        "base_url": args.base_url or _DEFAULT_BASE_URL,
-        "model_id": args.model_id or _DEFAULT_MODEL_ID,
+        "api_key": api_key,
+        "base_url": base_url,
+        "model_id": model_id,
     }
 
     # Apply
     updated = 0
-    for fname in CONFIG_FILES:
-        fpath = config_dir / fname
-        if fpath.exists() or fname == "config.yaml":
-            update_config_file(fpath, model, judge, ua_model)
-            updated += 1
-            print(f"Updated: {fpath}")
+    try:
+        for fname in CONFIG_FILES:
+            fpath = config_dir / fname
+            if fpath.exists() or fpath.is_symlink() or fname == "config.yaml":
+                update_config_file(fpath, model, judge, ua_model)
+                updated += 1
+                print(f"Updated: {fpath}")
+    except (ConfigFileError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
     if updated == 0:
         print(f"No config files found in {config_dir}", file=sys.stderr)
@@ -260,9 +340,13 @@ Examples:
     parser.add_argument("--model-id", help=f"Model ID (default: {_DEFAULT_MODEL_ID})")
     parser.add_argument("--judge-model-id", help=f"Judge model ID (default: {_DEFAULT_JUDGE_MODEL_ID})")
 
+    _configure_stdio()
     args = parser.parse_args()
 
-    has_cli_args = any([args.api_key, args.base_url, args.model_id, args.judge_model_id])
+    has_cli_args = any(
+        val is not None
+        for val in (args.api_key, args.base_url, args.model_id, args.judge_model_id)
+    )
 
     if has_cli_args:
         run_cli(args)
