@@ -78,61 +78,6 @@ def _split_segments(code: str, language: Language) -> list[str]:
     return segments
 
 
-def _split_command_segments(code: str, language: Language) -> list[str]:
-    """Split on quote-aware shell command boundaries for evidence extraction."""
-    if language == Language.PYTHON:
-        code = _normalize_python_parens(code)
-    escape_in_single = language == Language.PYTHON
-    segments: list[str] = []
-    start = 0
-    i = 0
-    n = len(code)
-    while i < n:
-        ch = code[i]
-        if ch == "\\" and i + 1 < n and code[i + 1] != "\n":
-            i += 2
-            continue
-        if ch == "#" and (
-            language == Language.PYTHON or i == 0 or code[i - 1] in " \t\n;|&("
-        ):
-            nl = code.find("\n", i + 1)
-            if nl == -1:
-                break
-            segments.append(code[start:nl])
-            i = nl + 1
-            start = i
-            continue
-        if ch in ("'", '"'):
-            triple = language == Language.PYTHON and code.startswith(ch * 3, i)
-            end_quote = _find_closing_quote(
-                code, i, ch, escape_in_single=escape_in_single, triple=triple
-            )
-            if end_quote != -1:
-                i = end_quote
-                continue
-            i += 1
-            continue
-        if ch in (";", "\n", "|", "`", "(", "{"):
-            segments.append(code[start:i])
-            i += 1
-            start = i
-            continue
-        if ch == "&":
-            step = 2 if i + 1 < n and code[i + 1] == "&" else 1
-            segments.append(code[start:i])
-            i += step
-            start = i
-            continue
-        if ch == "$" and i + 1 < n and code[i + 1] == "(":
-            segments.append(code[start:i])
-            i += 2
-            start = i
-            continue
-        i += 1
-    segments.append(code[start:])
-    return segments
-
-
 def _normalize_python_parens(code: str) -> str:
     """Collapse newlines inside parentheses into spaces.
 
@@ -210,26 +155,16 @@ def run_regex_rules(
                 pattern = re.compile(rule.regex)
             except re.error:
                 raise ErrRegexCompile(rule.rule_id)
-            if "evidence" in pattern.groupindex:
-                evidence = []
-                for segment in _split_command_segments(code, language):
-                    for match in pattern.finditer(segment):
-                        text = match.group("evidence")
-                        evidence.append(text or match.group())
-                if not evidence:
-                    continue
-            else:
-                matches = list(pattern.finditer(code))
-                if not matches:
-                    continue
-                evidence = [match.group() for match in matches]
+            matches = list(pattern.finditer(code))
+            if not matches:
+                continue
             findings.append(
                 Finding(
                     rule_id=rule.rule_id,
                     severity=rule.severity,
                     desc_zh=rule.desc_zh,
                     desc_en=rule.desc_en,
-                    evidence=evidence,
+                    evidence=[m.group() for m in matches],
                 )
             )
     return findings
