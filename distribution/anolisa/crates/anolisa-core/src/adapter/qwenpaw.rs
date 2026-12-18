@@ -181,7 +181,7 @@ impl FrameworkDriver for QwenPawDriver {
         bundle: &AdapterBundle,
         ctx: &DriverCtx,
     ) -> Result<DriverPlan, AdapterError> {
-        let home = require_home(ctx)?;
+        let home = require_enable_home(ctx)?;
         let plugin_id = require_plugin_id(bundle)?;
         validate_plugin_id(&plugin_id)?;
         let preview = home.join("plugins").join(".anolisa-qwenpaw-stage-<unique>");
@@ -204,7 +204,7 @@ impl FrameworkDriver for QwenPawDriver {
         bundle: &AdapterBundle,
         ctx: &DriverCtx,
     ) -> Result<(AdapterClaim, PreparedEnable), AdapterError> {
-        let home = require_home(ctx)?;
+        let home = require_enable_home(ctx)?;
         let plugin_id = require_plugin_id(bundle)?;
         validate_plugin_id(&plugin_id)?;
         let resources = vec![
@@ -296,7 +296,7 @@ impl FrameworkDriver for QwenPawDriver {
         ctx: &DriverCtx,
         progress: &mut dyn super::driver::EnableProgress,
     ) -> Result<(), AdapterError> {
-        let home = require_home(ctx)?;
+        let home = require_enable_home(ctx)?;
         let plugin_id = claim
             .plugin_id
             .clone()
@@ -468,6 +468,17 @@ impl FrameworkDriver for QwenPawDriver {
             });
         };
         validate_plugin_id(&plugin_id)?;
+        // This flag is cleared durably before the first live rename. A
+        // directory created by another installer needs no cleanup from us.
+        if matches!(
+            &claim.driver_payload,
+            DriverPayload::QwenPaw(payload) if payload.never_published
+        ) {
+            return Ok(completed_disable(
+                claim,
+                vec!["QwenPaw plugin was never published; no plugin cleanup is needed".to_string()],
+            ));
+        }
         let identity = match ownership_token(claim) {
             Ok(token) => owned_directory_identity(&dir, token),
             // Legacy receipts cannot authorize CLI or filesystem removal, but
@@ -483,17 +494,10 @@ impl FrameworkDriver for QwenPawDriver {
         match identity {
             Ok(Some(_)) => {}
             Ok(None) => {
-                let message = if matches!(
-                    &claim.driver_payload,
-                    DriverPayload::QwenPaw(payload) if payload.never_published
-                ) {
-                    "QwenPaw plugin was never published; no plugin cleanup is needed".to_string()
-                } else {
-                    format!(
-                        "QwenPaw plugin directory {} is already absent; restart any running QwenPaw server to unload a previously loaded plugin",
-                        dir.display()
-                    )
-                };
+                let message = format!(
+                    "QwenPaw plugin directory {} is already absent; restart any running QwenPaw server to unload a previously loaded plugin",
+                    dir.display()
+                );
                 return Ok(completed_disable(claim, vec![message]));
             }
             Err(error) => {
@@ -678,7 +682,7 @@ fn build_install_cmd(
     user_home: Option<&Path>,
     resource_root: &Path,
 ) -> FrameworkCommand {
-    base_cmd(
+    let mut cmd = base_cmd(
         home,
         user_home,
         vec![
@@ -687,7 +691,12 @@ fn build_install_cmd(
             resource_root.to_string_lossy().into_owned(),
         ],
         INSTALL_TIMEOUT,
-    )
+    );
+    // QwenPaw loads project .env defaults for standalone installs. Keep
+    // those defaults from selecting a live runtime in the staging child.
+    cmd.env_set
+        .push(("QWENPAW_RUNTIME_ID".to_string(), String::new()));
+    cmd
 }
 
 /// Build `qwenpaw plugin uninstall <plugin_id>`, answering its confirmation
@@ -1073,9 +1082,14 @@ fn require_plugin_id(bundle: &AdapterBundle) -> Result<String, AdapterError> {
         })
 }
 
-/// QwenPaw working directory, or [`AdapterError::FrameworkCli`] when `$HOME`
-/// is unresolvable and no working-dir variable is set.
-fn require_home(ctx: &DriverCtx) -> Result<PathBuf, AdapterError> {
+/// A managed runtime routes plugin install to its live API regardless of
+/// the working directory. Reject it before planning or saving a receipt.
+fn require_enable_home(ctx: &DriverCtx) -> Result<PathBuf, AdapterError> {
+    if std::env::var_os("QWENPAW_RUNTIME_ID").is_some_and(|id| !id.is_empty()) {
+        return Err(qwenpaw_error(
+            "QWENPAW_RUNTIME_ID selects a live API that bypasses offline staging. Run adapter enable outside the managed QwenPaw runtime.",
+        ));
+    }
     qwenpaw_home(ctx.user_home.as_deref()).ok_or_else(|| AdapterError::FrameworkCli {
         program: qwenpaw_bin(),
         reason: "cannot resolve QwenPaw working directory (no $HOME and no QWENPAW_WORKING_DIR)"
@@ -1089,7 +1103,8 @@ mod tests {
     use std::ffi::{OsStr, OsString};
     use std::sync::{Mutex, MutexGuard};
 
-    const ENV_KEYS: [&str; 4] = [
+    const ENV_KEYS: [&str; 5] = [
+        "QWENPAW_RUNTIME_ID",
         "QWENPAW_BIN",
         "QWENPAW_WORKING_DIR",
         "COPAW_WORKING_DIR",
@@ -1099,7 +1114,7 @@ mod tests {
 
     struct EnvGuard {
         _lock: MutexGuard<'static, ()>,
-        saved: [(&'static str, Option<OsString>); 4],
+        saved: [(&'static str, Option<OsString>); ENV_KEYS.len()],
     }
 
     impl EnvGuard {
@@ -1192,10 +1207,13 @@ mod tests {
         );
         assert_eq!(
             cmd.env_set,
-            vec![(
-                "QWENPAW_WORKING_DIR".to_string(),
-                "/home/alice/.qwenpaw".to_string()
-            )]
+            vec![
+                (
+                    "QWENPAW_WORKING_DIR".to_string(),
+                    "/home/alice/.qwenpaw".to_string()
+                ),
+                ("QWENPAW_RUNTIME_ID".to_string(), String::new())
+            ]
         );
         assert_eq!(cmd.env_remove, vec!["COPAW_WORKING_DIR"]);
         assert_eq!(
@@ -1307,7 +1325,7 @@ mod tests {
             plan.register_command.as_deref(),
             Some(
                 format!(
-                    "QWENPAW_WORKING_DIR={} qwenpaw plugin install {}",
+                    "QWENPAW_WORKING_DIR={} QWENPAW_RUNTIME_ID= qwenpaw plugin install {}",
                     expected_home
                         .join("plugins/.anolisa-qwenpaw-stage-<unique>")
                         .display(),

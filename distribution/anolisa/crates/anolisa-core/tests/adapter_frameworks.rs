@@ -62,6 +62,7 @@ const MANAGED_ENV: &[&str] = &[
     "FAKE_QODER_PLUGIN_ID",
     "FAKE_QODER_PROJECT_PLUGIN",
     "QWENPAW_BIN",
+    "QWENPAW_RUNTIME_ID",
     "QWENPAW_WORKING_DIR",
     "COPAW_WORKING_DIR",
     "QWENPAW_HOME",
@@ -4696,6 +4697,29 @@ fn stage_qwenpaw() -> World {
 }
 
 #[test]
+fn qwenpaw_managed_runtime_rejects_enable_before_cli_or_receipt() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    guard.set("QWENPAW_RUNTIME_ID", Path::new("managed"));
+
+    for dry_run in [false, true] {
+        let result = world.manager().enable(COMPONENT, Some("qwenpaw"), dry_run);
+        assert!(!log.exists(), "managed installs must never invoke the CLI");
+        let error = result.expect_err("managed runtimes bypass offline staging");
+        assert!(error.to_string().contains("QWENPAW_RUNTIME_ID"), "{error}");
+        assert!(!plugin_dir.exists());
+        assert!(
+            world
+                .load_state()
+                .find_adapter_claim(COMPONENT, "qwenpaw")
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn qwenpaw_enable_preserves_an_unowned_same_id_plugin() {
     let guard = EnvGuard::acquire();
     let world = stage_qwenpaw();
@@ -4745,9 +4769,13 @@ fn qwenpaw_enable_does_not_replace_a_concurrently_created_plugin() {
     let disabled = manager
         .disable(COMPONENT, Some("qwenpaw"), false)
         .expect("cleanup report");
+    assert!(disabled.report.cleanup_complete);
+    assert!(disabled.claim_removed);
     assert!(
-        !disabled.report.cleanup_complete,
-        "do not claim a foreign destination after a failed enable"
+        world
+            .load_state()
+            .find_adapter_claim(COMPONENT, "qwenpaw")
+            .is_none()
     );
     assert_eq!(
         std::fs::read(plugin_dir.join("user-data.txt")).unwrap(),
