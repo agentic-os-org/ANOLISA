@@ -97,6 +97,12 @@ impl PdpRuntime {
         self.evaluate_request(request, now)
     }
 
+    /// Selected launch statements for offline comparison, including namespaced rule IDs.
+    /// These do not represent the deployment backend or supersede request evaluation.
+    pub fn selected_policies(&self) -> &cedar_policy::PolicySet {
+        self.policy.selected_policies()
+    }
+
     /// Immutable publication identity used by this runtime.
     pub fn policy_version(&self) -> &str {
         &self.version

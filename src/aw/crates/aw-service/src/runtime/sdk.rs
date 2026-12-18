@@ -23,6 +23,9 @@ pub(super) fn validate_callback_windows(
     routes: &aw_core::routes::PreparedRoutes,
     windows: &std::collections::BTreeMap<String, CallbackWindow>,
 ) -> Result<()> {
+    if !crate::wire::valid_callback_windows(windows) {
+        return Err(rejected("sdk_callback_windows_invalid"));
+    }
     for (event, window) in windows {
         let mut hooks = routes.hooks().iter().filter(|hook| hook.event() == event);
         let fits = match window {

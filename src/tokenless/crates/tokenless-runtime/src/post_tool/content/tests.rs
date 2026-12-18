@@ -209,6 +209,149 @@ fn detects_search_results() {
 }
 
 #[test]
+fn detects_windows_drive_path_search_results() {
+    let windows_grep = concat!(
+        r"C:\work\src\main.rs:12:match value {",
+        "\n",
+        r"D:/repo/lib.rs:7:pub fn run() {}",
+        "\n",
+        r"C:\work\tests\case.rs:101:assert!(ok);",
+    );
+    assert_eq!(detect(windows_grep), ContentType::SearchResults);
+}
+
+#[test]
+fn rejects_invalid_windows_drive_search_results() {
+    let below_threshold = concat!(
+        r"C:\work\src\main.rs:12:match value {",
+        "\n",
+        r"D:/repo/lib.rs:7:pub fn run() {}",
+        "\n",
+        r"C:\work\tests\case.rs:101:assert!(ok);",
+        "\n",
+        r"C:\work\src\other.rs:no line here",
+    );
+    assert_ne!(detect(below_threshold), ContentType::SearchResults);
+
+    let missing_trailing_colon = concat!(
+        r"C:\work\src\main.rs:12",
+        "\n",
+        r"D:/repo/lib.rs:7",
+        "\n",
+        r"C:\work\tests\case.rs:101",
+    );
+    assert_ne!(detect(missing_trailing_colon), ContentType::SearchResults);
+
+    let non_drive_prefixes = concat!(
+        "::/x:1:y\n",
+        "ab://host/p:1:x\n",
+        r"\d+:1:2",
+        "\n",
+        r"1:\work\a.rs:1:x",
+    );
+    assert_ne!(detect(non_drive_prefixes), ContentType::SearchResults);
+
+    let plain_windows_paths = concat!(
+        r"C:\work\src\a.rs",
+        "\n",
+        r"C:\work\src\b.rs",
+        "\n",
+        r"C:\work\src\c.rs",
+    );
+    assert_eq!(detect(plain_windows_paths), ContentType::PlainText);
+}
+
+#[test]
+fn windows_compiler_diagnostics_stay_build_log() {
+    let compiler_log = concat!(
+        r"C:\proj\src\a.c:12:5: warning: unused variable 'x' [-Wunused-variable]",
+        "\n",
+        r"C:\proj\src\b.c:30:9: fatal error: missing.h: No such file or directory",
+        "\n",
+        r"C:\proj\src\c.c:45: note: declared here",
+        "\n",
+        r"C:/repo/long_directory_name/src/remarks.c:2:25: remark: 'add1' inlined into 'foo' [-Rpass=inline]",
+        "\n",
+        r"C:\proj\src\d.cpp:50:1: error: expected ';' before '}' token",
+    );
+    assert_eq!(detect(compiler_log), ContentType::BuildLog);
+
+    let c_column_grep = concat!(
+        r"C:\repo\src\app.c:12:5:int needle = 1;",
+        "\n",
+        r"C:\repo\src\app.c:13:5: * needle",
+        "\n",
+        r"C:\repo\src\app.c:14:  int needle2 = 2;",
+    );
+    assert_eq!(detect(c_column_grep), ContentType::SearchResults);
+
+    let c_plain_grep = concat!(
+        r"C:\repo\src\app.c:12:int needle = 1;",
+        "\n",
+        r"C:\repo\src\app.c:13:error: not a diagnostic",
+        "\n",
+        r"C:\repo\src\app.c:14:  remark: indented yaml or comment",
+    );
+    assert_eq!(detect(c_plain_grep), ContentType::SearchResults);
+}
+
+#[test]
+fn windows_go_diagnostics_stay_build_log() {
+    let go_log = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:1:2: undefined: value",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:2:2: undefined: value",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:3:2: undefined: value",
+    );
+    assert_eq!(detect(go_log), ContentType::BuildLog);
+
+    let go_column_grep = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:3:5:var needle01 = 1",
+        "\n",
+        "C:\\repo\\long_directory_name\\pkg\\main.go:4:1:\tvar needle02 = 2",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\main.go:5:1:  var needle03 = 3",
+    );
+    assert_eq!(detect(go_column_grep), ContentType::SearchResults);
+
+    let go_grep = concat!(
+        r"C:\repo\long_directory_name\pkg\main.go:10:func main() {",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\util.go:20:    return ok",
+        "\n",
+        r"C:\repo\long_directory_name\pkg\util.go:21:}",
+    );
+    assert_eq!(detect(go_grep), ContentType::SearchResults);
+}
+
+#[test]
+fn error_prefixed_search_matches_stay_search_results() {
+    let posix_unindented = concat!(
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:1:error: disabled\n",
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:2:error: disabled\n",
+        "src/configuration/production_services/long_directory_name/nested/errors.yaml:3:error: disabled",
+    );
+    assert_eq!(detect(posix_unindented), ContentType::SearchResults);
+
+    let posix_indented = concat!(
+        "config/services/internationalization/production/messages.yaml:1:  error: Unable to start service 0\n",
+        "config/services/internationalization/production/messages.yaml:2:  error: Unable to start service 0\n",
+        "config/services/internationalization/production/messages.yaml:3:  error: Unable to start service 0",
+    );
+    assert_eq!(detect(posix_indented), ContentType::SearchResults);
+
+    let windows_yaml = concat!(
+        r"C:\repo\config\errors.yaml:1:error: disabled",
+        "\n",
+        r"C:\repo\config\errors.yaml:2:error: disabled",
+        "\n",
+        r"C:\repo\config\errors.yaml:3:error: disabled",
+    );
+    assert_eq!(detect(windows_yaml), ContentType::SearchResults);
+}
+
+#[test]
 fn detects_build_log() {
     let cargo = "   \u{1b}[1m\u{1b}[32mCompiling\u{1b}[0m serde v1.0.229\n\
                  warning: unused variable: `seam`\n\

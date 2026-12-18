@@ -1615,7 +1615,11 @@ fn format_tool_result(result: &Value, retain: bool) -> ToolResult {
     } else {
         truncate_output(output)
     };
-    ToolResult { output, is_error }
+    ToolResult {
+        output,
+        is_error,
+        exit_code: None,
+    }
 }
 
 fn truncate_output(output: String) -> String {

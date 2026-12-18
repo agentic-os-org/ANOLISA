@@ -235,7 +235,9 @@ impl DaemonDispatcher {
             MethodId::GuardianBind | MethodId::GuardianEnd | MethodId::GuardianReview => {
                 self.guardian(request_id, peer, control, request)
             }
-            MethodId::IntentPropose
+            MethodId::IntentSnapshot => self.pap.snapshot(request_id, &principal, &request.params),
+            MethodId::IntentExtract
+            | MethodId::IntentPropose
             | MethodId::IntentProposeCommand
             | MethodId::IntentDrift
             | MethodId::IntentDriftObserve

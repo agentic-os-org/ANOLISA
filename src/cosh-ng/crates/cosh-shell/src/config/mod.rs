@@ -32,6 +32,7 @@ pub use model::{
     CoshConfig, HealthConfig, HealthMaintenanceConfig, HealthServiceConfig,
     HealthServiceExpectedState, RecommendationsConfig,
 };
+pub(crate) use parse::simple_config_content_consumable;
 pub(crate) use shell_prefs::{
     analysis_mode_status, bash_history_status, parse_analysis_mode, write_analysis_mode,
     write_analysis_mode_checked, write_bash_history, write_bash_history_checked,

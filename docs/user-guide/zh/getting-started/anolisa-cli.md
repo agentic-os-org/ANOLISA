@@ -486,6 +486,11 @@ default_backend = "raw"
 base_url = "https://repo.example.com/anolisa/v1/"
 ```
 
+如果上述文件和安装目录中的模板都不存在，发布版 CLI 在 `anolisa list` 等命令
+首次需要仓库配置时，会下载已发布的 `repo.toml` 并尝试保存到上述路径。
+发布版不会在构建机器的源码目录中查找 `repo.toml`。如果访问配置文件时被拒绝，
+请检查文件权限后重试。
+
 如果读取 `repo.toml` 时提示 `invalid base_url`，可根据错误中的后端名和原因
 定位并修正配置项。CLI 将配置文件和 `--repo` 覆盖中校验失败的 URL 显示为
 `<redacted>`。

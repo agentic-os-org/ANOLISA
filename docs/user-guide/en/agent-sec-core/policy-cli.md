@@ -213,6 +213,10 @@ historical name, `DASHSCOPE_API_KEY` must then contain that service's API key.
 The service must accept the JSON chat-completions request parameters and return a
 complete policy/unresolved response within the output and deadline limits.
 
+Sessions under the same UID can generate policies, check intent drift and
+request Guardian reviews for distinct decisions concurrently. Daemon connection
+limits and request deadlines still apply.
+
 `ASC_INTENT_THINKING` accepts `disabled` (default, sends the DashScope extension
 `enable_thinking: false`) or `provider` (omits that extension). Use `provider` for
 services that do not support the extension. For example, to select another model
@@ -646,6 +650,107 @@ nothing implicitly. The PDP restricts the request to the PAP-managed Cedar polic
 
 This path does not read or rewrite base policies, does not compute `effective` locally, and
 does not execute the command.
+
+## Guided intent and verification (unreleased V2)
+
+Start in any directory. The local wizard needs only the CLI. Choose **2** to analyze logs and write a report.
+Enter `/logs/` and `/out/report.txt`. In a path prompt, a trailing slash on a directory such as `/logs/`
+means `/logs/**`, including the directory and its contents. Use `/logs` for that exact path only.
+Relative paths require an explicit absolute base. The CLI never scans the working directory.
+
+When the draft reads inputs and writes results, both wizards ask about protecting the originals and
+network access. For a single input, choose `1` to reuse its path for pending restrictions or `2` to
+enter paths separately. When both decisions are missing, press Enter at each question to
+forbid all changes to the originals and deny network access. Option `3` adds no rule for that question.
+If the draft only forbids content changes, choose `1` to forbid all changes, `2` to also forbid deletion,
+or `3` to keep the rules. This question has no default. A ban on deletion or all changes skips it.
+If input and output overlap, move the output or keep the overlap without adding protection for that input.
+
+Review the numbered rules and the agent scope. Type a choice and press Enter. Enter alone never confirms.
+
+| Input | Result |
+| --- | --- |
+| `1`, `y` or `yes` | Generate an unapproved preview once the rules are valid. |
+| `2` or `n` | Choose `1` to edit, `2` to remove, `3` to add, `5` to change one rule's path or `0` to return. Choose `4` to set the agent type unless `--agent-type` already sets it. |
+| `3` | Discard your answers and start again. |
+| `q` | Exit at any prompt without generating a policy. |
+
+The commands `add`, `edit 2`, `remove 2`, `agent cosh`, `restart` and `cancel` still work.
+The prompts use Chinese for a task containing Han characters or a Chinese locale. They require terminal
+stdin and stderr. Redirect stdout to save the result. The example uses `jq` to extract the exact policy bytes.
+
+```bash
+umask 077
+agent-sec-cli intent init --interactive --format json > review.json
+jq -j '.policy' review.json > candidate.cedar
+agent-sec-cli intent verify --requirements review.json --policy candidate.cedar
+```
+
+To prefill the same review from a short task, enable Intent on a matching daemon as described above.
+By default one model request sends the numbered task text. The CLI displays line references and flags unmapped lines.
+Check every clause, including exceptions. References cannot establish that the model understood the task.
+Answers stay local. Restarting reuses the original draft without a second model call. Unsupported constraints such as host-specific network access block
+export. Explicit `--ttl` and `--include-policy` apply only to direct proposals.
+
+When the model flags a ban on external transfers, choose `1` to block all networking, including internal
+services, or `2` to stop. Blocking networking cannot prevent transfers through other channels.
+If the task also needs network access, split it or configure separate data protection controls.
+After a request limit error, wait and enter `1` to retry (charges may apply) or `q` to quit.
+Pressing Enter alone never retries.
+
+```bash
+agent-sec-cli intent propose --interactive --task 'Analyze logs and write a report' \
+  --agent-type cosh --format json > draft.json
+```
+
+For repeatable builds, save this example as `rules.json`. Omit `agent_type` to cover any subject.
+Use 1–64 rules. Actions are `read`, `exec`, `write` (including create, delete, rename and attribute changes),
+`modify` (ordinary write), `delete` and `network` (whole network, no path). Use an exact absolute path
+or append `/**` for the directory and all descendants. Effects are `allow`, `deny` or `confirm` for
+command-level review. `modify` and `delete` cannot request separate approval. A narrower prohibition
+can carve out an exception. A grant entirely covered by a prohibition fails validation.
+
+```json
+{
+  "format_version": "asc.intent.requirements.v1",
+  "agent_type": "cosh",
+  "rules": [
+    {"action": "read", "effect": "allow", "path": "/logs/**"},
+    {"action": "write", "effect": "allow", "path": "/out/report.txt"},
+    {"action": "delete", "effect": "deny", "path": "/logs/**"},
+    {"action": "network", "effect": "deny"}
+  ]
+}
+```
+
+```bash
+agent-sec-cli intent init --requirements rules.json > proposed.cedar
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --symcc
+agent-sec-cli intent verify --requirements rules.json --policy proposed.cedar --active
+```
+
+- Guided JSON includes reviewed `requirements`, `policy`, one-based statement numbers per rule and a local
+  verification report. `verify` uses only the requirements from that envelope. It independently checks the
+  supplied Cedar, including handwritten edits. Keep a trusted copy of your requirements. Digests identify
+  inputs and carry no approval. No command here publishes a policy.
+- The finite check compares Cedar decisions against a separate rule interpreter over lexical path regions,
+  agent types, five write operations, read, exec and whole-network requests. It checks missing grants,
+  extra grants, explicit prohibitions and confirmation annotations. Unsupported conditions or more than
+  8,192 probes cannot pass. A mismatch includes a request and matching statement IDs.
+- `--symcc` additionally checks both directions of Cedar allow/deny equivalence against the compiled reference
+  across schema request environments, replaying counterexamples in Cedar. Install a trusted `cvc5` on PATH
+  or set `CVC5` to its executable. Missing solver, unsupported input or timeout leaves this check inconclusive.
+  It cannot check approval annotations or recover omitted user intent.
+- `--active` requires policy administrator access to the local daemon. It also checks the Sandbox selection
+  after appending the candidate to one versioned PAP snapshot, for the specified subject if given. Writes
+  in this view cover ordinary write only. A witness records the previous decision in `before`. Recheck
+  after policy changes. Replacement, deployment, OS enforcement and actual approval remain outside this check.
+- `verify` shows a summary and differences in a terminal and defaults to JSON for pipes and redirection.
+  Use `--format text` or `--format json` to override this. Missing grants and explicit prohibitions can
+  both yield a deny decision. In that case, `--symcc` can report equivalent decisions while the overall
+  check fails because a required prohibition is missing.
+  Exit 0 means all requested checks passed within scope, 3 means a violation and
+  4 means inconclusive. Input and service errors return 1 or 2. An interrupted review emits no partial policy.
 
 ## Intent init: generate Cedar locally from explicit rules
 

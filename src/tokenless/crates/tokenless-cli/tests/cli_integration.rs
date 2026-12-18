@@ -3963,6 +3963,78 @@ fn compress_toon_keeps_original_json_when_numbers_would_not_survive() {
     }
 }
 
+/// Regression for GH-13451: `serde_json` can format an out-of-range integer's
+/// f64 approximation with the same decimal value (`10^39` becomes `1e39`).
+/// That spelling match must not allow the integer-to-float coercion through.
+#[test]
+fn compress_toon_rejects_out_of_range_integer_approximations() {
+    let fixture = match TempDataDir::new() {
+        Some(fixture) => fixture,
+        None => return,
+    };
+    for literal in [
+        "1000000000000000000000000000000000000000",
+        "-1000000000000000000000000000000000000000",
+        "18446744073709551616",
+        "-9223372036854775809",
+    ] {
+        let input = format!("{{\"n\":{literal},\"pad\":\"{}\"}}\n", "q".repeat(600));
+        let output = run_compress_toon(
+            &fixture,
+            &input,
+            "1",
+            "toon-large-integer-float-roundtrip",
+            &["--min-toon-chars", "0"],
+        );
+        assert!(
+            output.status.success(),
+            "compress-toon failed for {literal}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            input,
+            "out-of-range integer {literal} must pass through byte-for-byte"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("TOON cannot retain this JSON payload exactly")
+                && stderr.contains("skipping encoding"),
+            "expected the fidelity diagnostic for {literal}, got {stderr:?}"
+        );
+    }
+
+    // GH-13451 control: integers inside `u64` must still be encoded and decode
+    // exactly, including values that need more than f64's 53-bit precision.
+    let control_literal = "9007199254740993";
+    let control_input = format!(
+        "{{\"n\":{control_literal},\"pad\":\"{}\"}}\n",
+        "q".repeat(600)
+    );
+    let output = run_compress_toon(
+        &fixture,
+        &control_input,
+        "1",
+        "toon-large-integer-control",
+        &["--min-toon-chars", "0"],
+    );
+    assert!(
+        output.status.success(),
+        "compress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let encoded = String::from_utf8(output.stdout).unwrap();
+    assert_ne!(encoded, control_input, "control must exercise TOON");
+    let output = spawn_with_stdin(&mut fixture.command(), &["decompress-toon"], &encoded);
+    assert!(
+        output.status.success(),
+        "decompress-toon control failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let decoded: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(decoded["n"].as_u64(), Some(9_007_199_254_740_993));
+}
+
 /// Every advisory note on the `compress-toon` path is emitted after the payload
 /// and through a write whose failure is discarded. `eprintln!` panics when the
 /// write fails, so stderr redirected to a full filesystem used to turn a
@@ -8690,6 +8762,48 @@ fn scope_record(mode: CompressionMode) -> StatsRecord {
         10,
     )
     .with_mode(mode)
+}
+
+#[test]
+fn stats_summary_compare_rejects_partial_sessions() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("stats.db");
+    let recorder = StatsRecorder::new(&path).unwrap();
+    let active = scope_record(CompressionMode::Active).with_session_id("active");
+    let older = recorder.record(&active).unwrap();
+    // Identical timestamps exercise the ID tie-breaker for --limit 1.
+    recorder.record(&active).unwrap();
+    recorder
+        .record(&scope_record(CompressionMode::DryRun).with_session_id("base"))
+        .unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE stats SET applied_operations = '[' WHERE id = ?",
+            [older],
+        )
+        .unwrap();
+
+    let compare = |args: &[&str]| {
+        tokenless_bin()
+            .env("TOKENLESS_DATA_DIR", temp.path())
+            .env_remove("TOKENLESS_STATS_DB")
+            .args(["stats", "summary", "--compare", "base", "active"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let limited = compare(&["--limit", "1", "--json"]);
+    assert!(limited.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    assert_eq!(report["tokenless_tokens"], active.after_tokens);
+
+    for args in [&[][..], &["--json"][..]] {
+        let output = compare(args);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to query tokenless"));
+    }
 }
 
 #[test]

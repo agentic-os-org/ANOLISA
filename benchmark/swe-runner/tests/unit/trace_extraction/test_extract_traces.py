@@ -39,6 +39,24 @@ from swe_runner.trace_extraction.token_counting import count_tokens
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("scale", [1, 1_000, 1_000_000, 1_000_000_000])
+def test_numeric_epoch_respects_trace_window(tmp_path, scale):
+    from swe_runner.trace_extraction.openclaw_jsonl import iter_openclaw_jsonl_traces
+
+    sessions = tmp_path / "profile" / "agents" / "case" / "sessions"
+    sessions.mkdir(parents=True)
+    epoch = 1_700_000_000
+    for offset in (-1, 0, 1):
+        message = {"role": "assistant", "content": "done", "usage": {"input": 1}}
+        event = {"type": "message", "timestamp": (epoch + offset) * scale, "message": message}
+        (sessions / f"run{offset}.jsonl").write_text(json.dumps(event), encoding="utf-8")
+
+    instant = epoch * 1_000_000_000
+    traces = iter_openclaw_jsonl_traces(profiles_root=tmp_path, start_ns=instant, end_ns=instant)
+    assert [trace["session_id"] for trace in traces] == ["run0"]
+    assert traces[0]["steps"][0]["timestamp_ns"] == instant
+
+
 class TestNsToIso:
     def test_converts_nanoseconds(self):
         result = ns_to_iso(1_700_000_000_000_000_000)

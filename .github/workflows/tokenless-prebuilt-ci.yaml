@@ -37,6 +37,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            src/tokenless
+            .github/actions/build-tokenless-prebuilt
+            .github/actions/prebuilt-rust-common
+            .github/actions/package-source
+            .github/workflows
+            distribution/anolisa/manifests/components/tokenless
 
       - uses: actions/setup-python@v5
         with:

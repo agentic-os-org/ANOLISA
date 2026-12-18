@@ -10,6 +10,8 @@
 //! inventory rejects unregistered methods before authorization rather than
 //! defaulting into a family.
 
+/// Read the complete request-eligible PAP set for offline analysis.
+pub const INTENT_SNAPSHOT: &str = "intent.authorization_snapshot";
 /// Create one Policy identity from an authored template.
 pub const POLICY_TEMPLATES_CREATE: &str = "policy.templates.create";
 /// Update one existing Policy identity.
@@ -65,6 +67,8 @@ pub const OBS_RECORD: &str = "obs.record";
 /// Check daemon responsiveness and process uptime.
 pub const DAEMON_HEALTH: &str = "daemon.health";
 
+/// Extract unconfirmed fields for local interactive review.
+pub const INTENT_EXTRACT: &str = "intent.extract";
 /// Propose an initial task candidate without granting approval.
 pub const INTENT_PROPOSE: &str = "intent.propose";
 
@@ -84,7 +88,9 @@ pub const INTENT_DRIFT_OBSERVATIONS: &str = "intent.drift.observations";
 pub fn is_intent_method(name: &str) -> bool {
     matches!(
         name,
-        INTENT_PROPOSE
+        INTENT_EXTRACT
+            | INTENT_SNAPSHOT
+            | INTENT_PROPOSE
             | INTENT_PROPOSE_COMMAND
             | INTENT_DRIFT
             | INTENT_DRIFT_OBSERVE
@@ -285,6 +291,10 @@ pub enum GatewayMethod {
 pub enum MethodId {
     /// Local-peer proposals over submitted materials, without authorization or publication.
     IntentPropose,
+    /// Extract untrusted suggestions from task text.
+    IntentExtract,
+    /// Read request policies for local intent verification as an administrator.
+    IntentSnapshot,
     /// Derives Cedar requirements for one command; no authorization or publication side effects.
     IntentProposeCommand,
     /// Advisory intent drift check of a proposed tool action.
@@ -345,6 +355,7 @@ impl MethodId {
     pub const fn metadata(self) -> Metadata {
         match self {
             Self::Pap(_)
+            | Self::IntentSnapshot
             | Self::Gateway(
                 GatewayMethod::Enable
                 | GatewayMethod::Disable
@@ -360,6 +371,7 @@ impl MethodId {
             // rather than from the request. Gateway status uses the authenticated
             // peer UID; the shared public CA query carries no Scope authority.
             Self::Health
+            | Self::IntentExtract
             | Self::IntentPropose
             | Self::IntentProposeCommand
             | Self::IntentDrift
@@ -385,6 +397,8 @@ impl MethodId {
 pub fn resolve(method: &str) -> Option<MethodId> {
     match method {
         DAEMON_HEALTH => Some(MethodId::Health),
+        INTENT_EXTRACT => Some(MethodId::IntentExtract),
+        INTENT_SNAPSHOT => Some(MethodId::IntentSnapshot),
         INTENT_PROPOSE => Some(MethodId::IntentPropose),
         INTENT_PROPOSE_COMMAND => Some(MethodId::IntentProposeCommand),
         INTENT_DRIFT => Some(MethodId::IntentDrift),

@@ -89,6 +89,10 @@ pub(crate) fn forbidden(rules: Vec<Rule<'_>>, target: Option<&'static str>) -> P
 }
 
 impl CompiledPolicySet {
+    pub(super) fn selected_policies(&self) -> &PolicySet {
+        &self.policies
+    }
+
     pub fn from_members(members: &[AuthorizationPolicy]) -> Result<Self, PdpError> {
         let mut compiled = Self::default();
         for member in members {

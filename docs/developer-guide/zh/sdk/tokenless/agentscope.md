@@ -167,7 +167,9 @@ Block、Metadata 和最终结果状态均保持不变；后续 Block 失败时�
 当流入适配器的工具调用缺少 `input`、其值在 1.x 中不是 `Mapping` 或在 2.x 中无法解码为 JSON
 对象时，Tokenless 采用 fail-open 策略：跳过 PreTool 参数改写，将复制后的调用原样转发给宿主
 `Toolkit`，不保留逐调用状态，并对后续到达的 `ToolResponse` 仅执行无损 PostTool 处理
-（`OutputOptimization.NONE`、`command=None`）。非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。
+（`OutputOptimization.NONE`、`command=None`、`capabilities.recovery.kind="none"`）。
+即使宿主修复了参数，大结果也可能完整传给模型，不再用 Stash 标记替代。
+非映射入参的校验、修复或抛错语义均由宿主框架自身契约决定。
 
 ## 验证集成
 

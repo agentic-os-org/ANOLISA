@@ -9,6 +9,7 @@ from hermes.checkpoint_manager import (
     CheckpointResult,
     CommandOutput,
     map_error_to_message,
+    resolve_workspace_path,
 )
 from hermes.config import HermesPluginConfig
 
@@ -271,3 +272,13 @@ class TestCheckpointManager:
         mgr.create_checkpoint(snapshot_id="s1", message="agent turn")
         args = mock_run.call_args[0][0]
         assert args[args.index("--message") + 1] == "agent turn"
+
+
+class TestResolveWorkspacePathControlChars:
+    @pytest.mark.parametrize(
+        "bad_ws",
+        ["/ws\n* * * * * cmd", "/ws\rdir", "/ws\tdir", "ws\nid", "/ws\x7fdel"],
+    )
+    def test_rejects_control_characters(self, bad_ws):
+        with pytest.raises(ValueError, match="control"):
+            resolve_workspace_path(bad_ws)

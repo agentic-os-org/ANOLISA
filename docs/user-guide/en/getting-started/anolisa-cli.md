@@ -552,6 +552,12 @@ default_backend = "raw"
 base_url = "https://repo.example.com/anolisa/v1/"
 ```
 
+If that file and the installed templates are missing, the release CLI
+downloads the published `repo.toml` when a command such as `anolisa list`
+first needs it and tries to save it at the path above. It does not look
+for `repo.toml` in the build machine's source tree. If access is denied,
+check its permissions before retrying.
+
 If loading `repo.toml` fails with `invalid base_url`, use the backend name
 and the reason given to locate and correct the entry. The CLI shows the
 rejected URL as `<redacted>` for both configuration and `--repo` overrides.

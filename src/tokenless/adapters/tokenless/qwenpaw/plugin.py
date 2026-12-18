@@ -357,15 +357,17 @@ class TokenlessMiddleware(MiddlewareBase):
                 # middleware; raising here kills the whole agent reply.
                 # Fail open: forward the call untransformed and keep
                 # lossless-only output handling.
+                logger.debug("Invalid arguments for %s (%s), using lossless output", source.name, source.id)
                 async for item in next_handler(**input_kwargs):
                     if isinstance(item, ToolResponse):
                         yield await self._after_response(
                             item,
                             source.name,
                             origin,
-                            optimization,
+                            OutputOptimization.NONE,
                             attribution,
                             None,
+                            recovery_allowed=False,
                         )
                     else:
                         yield item
@@ -417,6 +419,8 @@ class TokenlessMiddleware(MiddlewareBase):
         optimization: Any,
         attribution: Any,
         command: str | None,
+        *,
+        recovery_allowed: bool = True,
     ) -> ToolResponse:
         from anolisa_tokenless import (
             ContentOrigin,
@@ -456,7 +460,8 @@ class TokenlessMiddleware(MiddlewareBase):
             # and failed results without a known shell exit code stay lossless-only.
             recovery = (
                 RecoveryMethod.tool(RETRIEVE_TOOL)
-                if (
+                if recovery_allowed
+                and (
                     block_status is ToolResultStatus.SUCCESS
                     or (
                         block_status is ToolResultStatus.ERROR

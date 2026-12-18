@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, ffi::OsString};
 
 mod environment;
 mod registration;
+pub(crate) use registration::valid_callback_windows;
 mod sdk_control;
 pub use registration::{
     Availability, CallbackWindow, RegistrationCommand, RegistrationHandle, RegistrationKey,
@@ -196,6 +197,19 @@ impl Request {
     }
 }
 
+// Allow one full generation of withdrawn IDs alongside all 4096 live events.
+pub(crate) fn valid_active_approvals(active: &[String]) -> bool {
+    active.len() <= 8192 && active.iter().all(|id| (1..=256).contains(&id.len()))
+}
+
+fn active_approvals<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let active = Vec::deserialize(d)?;
+    if !valid_active_approvals(&active) {
+        return Err(serde::de::Error::custom("invalid active approval IDs"));
+    }
+    Ok(active)
+}
+
 /// No operation grants native permission or certifies effect adoption.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
@@ -215,6 +229,7 @@ pub enum Operation {
         /// Presenter root.
         instance_id: String,
         /// Requests currently displayed by this presenter.
+        #[serde(deserialize_with = "active_approvals")]
         active: Vec<String>,
     },
     /// Resolve one request delivered to the authenticated presenter.

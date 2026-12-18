@@ -278,6 +278,68 @@ fn mixed_route_respects_the_switch() {
     assert_eq!(run.response.output, input);
 }
 
+fn assert_mixed_preserves_command_result(
+    input: &str,
+    kind: ContentType,
+    origin: ContentOrigin,
+    config: &PostToolPipelineConfig,
+) {
+    assert_eq!(detect(input), kind);
+    let mut req = request(input);
+    req.content_origin = origin;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    let run = PostToolPipeline::run(&req, config, Some(&store));
+    assert_eq!(run.response.content_type, Some(kind));
+    assert_eq!(run.response.disposition, Disposition::Passthrough);
+    assert_eq!(run.response.output, input);
+    assert!(run.response.applied_operations.is_empty());
+    assert!(run.response.stash_keys.is_empty());
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn mixed_regions_preserve_diff_context_when_the_diff_route_is_unavailable() {
+    let json = record_array(16);
+    // A context line starts with one space and can look like bare JSON.
+    let patch =
+        format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-old\n+new\n {json}\n");
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    config.diff_compression_enabled = false;
+    for origin in [ContentOrigin::CommandOutput, ContentOrigin::FileRead] {
+        assert_mixed_preserves_command_result(&patch, ContentType::Diff, origin, &config);
+    }
+    config.diff_compression_enabled = true;
+    assert_mixed_preserves_command_result(
+        &patch,
+        ContentType::Diff,
+        ContentOrigin::ApiResponse,
+        &config,
+    );
+
+    let report = format!("Inventory\n {json}\n");
+    let run = PostToolPipeline::run(&request(&report), &config, None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert_ne!(run.response.output, report);
+}
+
+#[test]
+fn mixed_regions_preserve_ineligible_api_logs_and_search_hits() {
+    let mut config = mixed_config();
+    config.search_path_sharing_enabled = false;
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    for (prefix, kind) in [
+        (build_log(), ContentType::BuildLog),
+        (search_input(), ContentType::SearchResults),
+    ] {
+        let input = format!("{prefix}{}\n", record_array(16));
+        assert_mixed_preserves_command_result(&input, kind, ContentOrigin::ApiResponse, &config);
+    }
+}
+
 #[test]
 fn grep_outputs_never_enter_the_mixed_route() {
     let table = mixed_tabular_region(40);

@@ -11,11 +11,17 @@ import json
 import os
 import re
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from .config import HermesPluginConfig, MSG_TRUNCATE_LEN, load_config
+from .config import (
+    HermesPluginConfig,
+    MSG_TRUNCATE_LEN,
+    emit_diagnostic,
+    load_config,
+)
 
 # Allows the daemon's 180 s bounded reclamation plus RPC overhead.
 DEFAULT_TIMEOUT_S = 240
@@ -163,6 +169,8 @@ class CheckpointManager:
                 [WS_CKPT_BIN, *args],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=DEFAULT_TIMEOUT_S,
                 env={**os.environ, "WS_CKPT_AGENT_NAME": "hermes"},
             )
@@ -265,6 +273,10 @@ class CheckpointManager:
 # Singleton & workspace helpers (shared by __init__ and tools)
 # ---------------------------------------------------------------------------
 
+# Serialize config read/modify/save and cron sync within this process.
+# Take this before the per-user crontab lock. Config updates may themselves
+# call get_manager() before the singleton has been initialized.
+plugin_config_lock = threading.RLock()
 _manager: Optional[CheckpointManager] = None
 
 
@@ -272,9 +284,11 @@ def get_manager() -> CheckpointManager:
     """Return (or create) the singleton CheckpointManager."""
     global _manager
     if _manager is None:
-        config = load_config()
-        _manager = CheckpointManager(config)
-        print("[ws-ckpt] Plugin initialized", flush=True)
+        with plugin_config_lock:
+            if _manager is None:
+                config = load_config()
+                _manager = CheckpointManager(config)
+                emit_diagnostic("[ws-ckpt] Plugin initialized")
     return _manager
 
 
@@ -284,9 +298,9 @@ def resolve_workspace_path(workspace: str) -> str:
         raise ValueError(
             f"Cannot resolve workspace {workspace!r}: workspace path is empty."
         )
-    if "\x00" in workspace:
+    if "\x00" in workspace or any(ord(ch) < 32 or ord(ch) == 127 for ch in workspace):
         raise ValueError(
-            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL character."
+            f"Cannot resolve workspace {workspace!r}: workspace path contains NUL or control characters."
         )
     if workspace in (".", "..") or "/" in workspace or "\\" in workspace:
         return workspace

@@ -18,6 +18,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          sparse-checkout: |
+            distribution/omarchy
+            .github/actions
+            .github/workflows
+            docs/user-guide/en/omarchy
+            docs/user-guide/zh/omarchy
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11.6'

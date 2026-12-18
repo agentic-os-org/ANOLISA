@@ -618,20 +618,30 @@ pub(crate) fn matches_exact(candidate: &Value, expected: &ExactValue<'_>) -> boo
     }
 }
 
-fn number_matches(candidate: &serde_json::Number, expected: &str) -> bool {
-    // The literal is read the way `serde_json` reads it, which is also the way
-    // it was handed to the encoder. That fixes the expected integer/float class
-    // without restating `serde_json`'s rules here, negative zero included.
-    let Ok(source) = serde_json::from_str::<serde_json::Number>(expected) else {
-        return false;
-    };
+/// Reports whether `candidate` preserves both the exact decimal value and
+/// the integer/float class of the validated JSON number literal `expected`.
+///
+/// Out-of-range integer literals such as `10^39` or `18446744073709552000`
+/// are coerced to `f64` by `serde_json` and can format back with the same
+/// exact decimal value (`1e39`, `1.8446744073709552e19`), so deriving the
+/// expected class from a lossy `serde_json` parse would accept the lost
+/// integer type. Inspecting the source literal directly avoids that coercion
+/// while keeping `-0` in the float class `serde_json` uses for negative zero.
+pub(crate) fn number_matches(candidate: &serde_json::Number, expected: &str) -> bool {
     let Some(candidate_value) = decimal_value(&candidate.to_string()) else {
         return false;
     };
     let Some(expected_value) = decimal_value(expected) else {
         return false;
     };
-    is_integer(candidate) == is_integer(&source) && candidate_value == expected_value
+    is_integer(candidate) == expects_integer(expected) && candidate_value == expected_value
+}
+
+// Coupled to `serde_json`'s default (non-`arbitrary_precision`) number model:
+// if the workspace ever enables `arbitrary_precision`, revisit this predicate
+// together with `is_integer`.
+fn expects_integer(literal: &str) -> bool {
+    !literal.contains(['.', 'e', 'E']) && literal != "-0"
 }
 
 fn is_integer(number: &serde_json::Number) -> bool {

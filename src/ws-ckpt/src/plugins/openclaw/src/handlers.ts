@@ -219,7 +219,13 @@ export async function handleListCheckpoints(): Promise<{
     return { text: workspaceError, isError: true };
   }
   try {
-    const checkpoints = await pluginState.manager!.listCheckpoints();
+    const manager = pluginState.manager!;
+    const store = manager.getStore();
+    const deletions = store.deletionCount;
+    const checkpoints = await manager.listCheckpoints();
+    if (deletions !== store.deletionCount) {
+      return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
+    }
     if (checkpoints.length === 0) {
       return {
         text: "No checkpoints found. The workspace is active and daemon is responding — there are simply no snapshots yet.",
@@ -444,12 +450,12 @@ export async function handleConfig(
     // neither is set, and reports the chosen ws via `usedWorkspace`.
 
     if (key === "maxSnapshotsNum") {
-      if (value === undefined) {
+      if (value === undefined || value.trim() === "") {
         return { text: "maxSnapshotsNum requires a value (positive integer, or \"unset\" to restore inherit-global)", isError: true };
       }
 
       // unset = restore default (delete policy.toml) so admin's later global toggle wins.
-      if (value === "unset") {
+      if (value.trim() === "unset") {
         const cmd = new CommandExecutor();
         const result = await cmd.config(undefined, { reset: true });
         if (result.exitCode !== 0) {
@@ -475,7 +481,7 @@ export async function handleConfig(
     }
 
     if (key === "maxSnapshotsDuration") {
-      if (value === undefined) {
+      if (value === undefined || String(value).trim() === "") {
         return { text: "maxSnapshotsDuration requires a value (e.g. \"7d\", \"24h\", or \"unset\" to restore inherit-global)", isError: true };
       }
 

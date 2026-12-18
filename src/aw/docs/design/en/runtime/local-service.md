@@ -71,8 +71,16 @@ After an unclean shutdown, restart in the same private state directory to retain
 retirement, so discovery rejects them before binding. Version 5 task-scope daemons lack the native-request
 idle check for `unbind` and are rejected during discovery. It is separate from the Provider stdio protocol
 `aw-provider/v1alpha2`. Each connection carries one length-framed JSON request
-and one response; a frame is limited to 8 MiB. Native stdin and normalized event data each retain
-a separate 1 MiB limit; the frame accounts for JSON byte-array expansion.
+and one response. Each frame can contain up to 9 MiB. The decoder accepts up to
+40 levels of nesting and 1,638,402 JSON values per frame. Each scalar, array and
+object counts once, including the root. The frame budget covers three parts.
+
+- A 1 MiB native input uses 1,048,577 values, one per byte plus the array itself.
+- The normalized event has a separate 1 MiB limit. Each additional value needs
+  at least two bytes on average, including JSON syntax. The budget allows
+  1,048,576 / 2 + 1 = 524,289 values for the event.
+- The budget includes 65,536 more values for the RPC envelope, environment and
+  diagnostics.
 
 A request contains `api_version`, `identity`, `deadline_ns` and `operation`.
 `Client::connect_with_status` returns the authenticated discovery status with
@@ -396,7 +404,12 @@ Event is stored beside its owning Host in a self-referential registry.
 Concurrent limits are configurable through `spec.daemon.limits`; defaults and
 usage are documented above. Each binding permits at most 64 configured steps across its events.
 All live connections, including control RPCs, consume the shared connection limit.
-Sixteen additional connection workers admit only control/cleanup operations above that limit.
+The service allows 16 extra workers for control and cleanup. The `io.sock`
+listener can use up to 8 of them, including workers that are still reading the
+first frame. This lets semantic clients check status and close events when
+ordinary requests reach the limit. Even if slow semantic clients use all these
+slots, at least 8 workers remain exclusive to `aw.sock`. After decoding, the
+service admits only control and cleanup operations above the shared limit.
 Overload fails visibly without retries or new execution budgets.
 
 ## Audit and uncertain outcomes

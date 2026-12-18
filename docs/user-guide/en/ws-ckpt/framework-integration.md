@@ -144,6 +144,11 @@ other crontab lines. To clean up by hand, run `crontab -e` and delete the
 
 ### Hermes Plugin Configuration
 
+Within one Hermes process, overlapping `ws-ckpt-config` updates run in
+sequence. Two concurrent additions to `cronSchedules` keep both entries.
+Session startup uses the same ordering, so it cannot reinstall a job
+after a successful removal.
+
 Hermes resolves `ws-ckpt` from the Agent's `PATH` when synchronizing
 schedules and saves the absolute executable path in crontab. For a custom
 installation prefix, add its `bin` directory to that `PATH` first. If the CLI

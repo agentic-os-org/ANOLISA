@@ -1052,7 +1052,12 @@ impl StatsRecorder {
         }
     }
 
-    /// Query all records for a given session, newest first, with optional limit.
+    /// Query a session's newest records, up to the requested or default limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the query fails or any selected row cannot be
+    /// decoded. A partial session would silently skew comparison totals.
     pub fn records_by_session(
         &self,
         session_id: &str,
@@ -1070,7 +1075,8 @@ impl StatsRecorder {
             Self::SELECT_COLS
         ))?;
         let rows = stmt.query_map(rusqlite::params![session_id, n as i64], Self::row_to_record)?;
-        Ok(rows.filter_map(|r| r.ok()).collect())
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StatsError::from)
     }
 
     /// Queries the newest records used to build a session or tool-use diff.

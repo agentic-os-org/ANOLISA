@@ -318,7 +318,7 @@ impl AuthorizationService {
                 if !active() || !current() {
                     return None;
                 }
-                let raw = intent.review(uid, system, input, deadline)?;
+                let raw = intent.review(system, input, deadline)?;
                 (active() && current()).then_some(raw)
             },
         );

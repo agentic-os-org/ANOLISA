@@ -794,3 +794,110 @@ fn scan_detects_bash_inline_backslash_and_quote_obfuscations() {
         );
     }
 }
+
+/// Regression for #13377: long leading space or tab runs in Bash input must
+/// not trigger quadratic backtracking in `shell-persistence` and fail the scan
+/// with `engine resource exhausted`.
+#[test]
+fn leading_whitespace_runs_do_not_exhaust_bash_scan() {
+    // Debug builds run the full shipped rule set without optimizations.
+    let max_ms = if cfg!(debug_assertions) { 5_000 } else { 1_000 };
+
+    for prefix in [
+        " ".repeat(1_000),
+        "\t".repeat(1_000),
+        " ".repeat(10_000),
+        "\t".repeat(10_000),
+        " \t".repeat(5_000),
+    ] {
+        let benign = format!("{prefix}echo hi");
+        let benign_result = scan(&benign, Language::Bash, None, "regex");
+        assert!(
+            benign_result.ok,
+            "benign ({} bytes): {}",
+            benign.len(),
+            benign_result.summary
+        );
+        assert_eq!(benign_result.verdict, Verdict::Pass);
+        assert!(
+            benign_result.findings.is_empty(),
+            "{:?}",
+            benign_result.findings
+        );
+        assert!(
+            benign_result.elapsed_ms < max_ms,
+            "benign ({} bytes) took {} ms",
+            benign.len(),
+            benign_result.elapsed_ms
+        );
+
+        for (command, expected_rule) in [
+            ("rm -rf /", "shell-recursive-delete"),
+            ("cat /etc/shadow", "shell-read-sensitive-file"),
+            ("systemctl enable demo.service", "shell-persistence"),
+        ] {
+            let code = format!("{prefix}{command}");
+            let result = scan(&code, Language::Bash, None, "regex");
+            assert!(
+                result.ok,
+                "{command} ({} bytes): {}",
+                code.len(),
+                result.summary
+            );
+            assert_eq!(result.verdict, Verdict::Warn, "{command}");
+            assert!(
+                result
+                    .findings
+                    .iter()
+                    .any(|finding| finding.rule_id == expected_rule),
+                "{command}: missing {expected_rule}, got {:?}",
+                result.findings
+            );
+            assert!(
+                result.elapsed_ms < max_ms,
+                "{command} ({} bytes) took {} ms",
+                code.len(),
+                result.elapsed_ms
+            );
+        }
+    }
+}
+
+/// Indented comments, blank lines, and quoted strings after long leading
+/// whitespace runs must keep their negative `shell-persistence` semantics,
+/// while indented `systemctl enable` keeps its exact match span.
+#[test]
+fn indented_persistence_boundaries_remain_exact() {
+    let long_indent = " ".repeat(2_000);
+    for benign in [
+        format!("{long_indent}# systemctl enable demo.service"),
+        format!("{long_indent}echo \"systemctl enable demo.service\""),
+        format!("{long_indent}\n{long_indent}echo hi"),
+    ] {
+        let result = scan(&benign, Language::Bash, None, "regex");
+        assert!(result.ok, "{}", result.summary);
+        assert_eq!(result.verdict, Verdict::Pass);
+        assert!(result.findings.is_empty(), "{:?}", result.findings);
+    }
+
+    for (code, expected_evidence) in [
+        ("   systemctl enable demo.service", "   systemctl enable"),
+        (
+            "\t\techo ok && systemctl enable demo.service",
+            "\t\techo ok && systemctl enable",
+        ),
+        (
+            "   \n   systemctl enable demo.service",
+            "   systemctl enable",
+        ),
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let finding = result
+            .findings
+            .iter()
+            .find(|item| item.rule_id == "shell-persistence")
+            .unwrap_or_else(|| panic!("{code:?}: missing shell-persistence"));
+        assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
+    }
+}

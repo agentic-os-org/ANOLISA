@@ -203,6 +203,14 @@ The workspace now exposes `action.code_scan`, `action.pii_scan` and `action.prom
 through the common Action Runtime. PII migration and its future policy boundary are described in the
 [two-stage PII design](../docs/design/PII_V2_MIGRATION.md).
 
+## Guided authoring and verification
+
+`intent init --interactive` and `intent init --requirements` compile reviewed requirements locally.
+`intent propose --interactive` uses `intent.extract` once for untrusted suggestions. Local review
+and `intent verify` share the finite interpreter. The optional `--active` view uses the administrator-only
+`intent.authorization_snapshot` method. Only `--symcc` starts a local solver.
+See [the guided CLI reference](../../../docs/user-guide/en/agent-sec-core/policy-cli.md#guided-intent-and-verification-unreleased-v2).
+
 ## Intent candidates
 
 `agent-sec-cli intent propose` sends only the task text to the configured model,
@@ -269,9 +277,11 @@ permissions. It publishes no policy and executes no command either, so PDP mappi
 and hook/sandbox integration remain separate work.
 
 The Rust entry point is `asc_intent::propose_command` with `CommandInput { command, cwd }`.
-The RPC uses the existing Intent model configuration, authenticated LocalUser access,
-shared per-UID/global concurrency limits and 35-second dispatch budget. Command/cwd
-are sent to the configured model service and can contain sensitive data or incur charges.
+The RPC uses the existing Intent model configuration and requires authenticated
+`LocalUser` access. Requests from the same UID can run concurrently, subject to
+daemon connection limits and a 35-second dispatch budget. The command and working
+directory are sent to the configured model service and can contain sensitive data
+or incur charges.
 `agent-sec-cli intent propose-command --command <text> [--cwd <dir>]` wraps the RPC for
 hook callers, defaults to JSON output and keeps `--format text|cedar`; `--format text`
 groups permissions as read/write/exec/spawn/network and falls back to the exact Cedar

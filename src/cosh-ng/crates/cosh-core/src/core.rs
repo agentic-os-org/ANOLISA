@@ -1571,12 +1571,12 @@ impl CoshCore {
                         );
                         let hook_input = serde_json::from_str::<serde_json::Value>(&tc.arguments)
                             .unwrap_or_else(|_| serde_json::Value::String(tc.arguments.clone()));
-                        let error_message = invalid_arguments_message(
+                        let rejected = ToolResult::error(invalid_arguments_message(
                             &tc.name,
                             &parse_error,
                             attempt,
                             MAX_INVALID_ARGUMENT_ATTEMPTS,
-                        );
+                        ));
                         let post_hook = self
                             .hook_system
                             .fire_post_tool_use(
@@ -1585,7 +1585,7 @@ impl CoshCore {
                                 &tc.id,
                                 &tc.name,
                                 &hook_input,
-                                &error_message,
+                                &rejected,
                                 None,
                             )
                             .await;
@@ -1609,14 +1609,14 @@ impl CoshCore {
                             let base = post_hook
                                 .updated_tool_response
                                 .as_deref()
-                                .unwrap_or(&error_message);
+                                .unwrap_or(&rejected.output);
                             if let Some(ref extra) = post_hook.additional_context {
                                 format!("{base}\n[Hook context] {extra}")
                             } else {
                                 base.to_string()
                             }
                         } else {
-                            error_message
+                            rejected.output
                         };
                         let result = ToolResult::error(error_message);
                         // Closes the pending tool in the UI before the run ends, so
@@ -2050,18 +2050,8 @@ impl CoshCore {
                                         result
                                     }
                                 }
-                                ApprovalResult::HostExecutedShell {
-                                    llm_content,
-                                    exit_code,
-                                } => {
-                                    self.metrics.approval_allow += 1;
-                                    let is_error = exit_code.is_some_and(|c| c != 0);
-                                    ToolResult {
-                                        output: llm_content,
-                                        is_error,
-                                    }
-                                }
-                                ApprovalResult::HostExecutedCheckpoint { result } => {
+                                ApprovalResult::HostExecutedShell { result }
+                                | ApprovalResult::HostExecutedCheckpoint { result } => {
                                     self.metrics.approval_allow += 1;
                                     result
                                 }
@@ -2133,7 +2123,7 @@ impl CoshCore {
                         &tc.id,
                         &tc.name,
                         &params_for_post_hook,
-                        &result.output,
+                        &result,
                         skill_context.as_ref(),
                     )
                     .await;
@@ -2166,11 +2156,7 @@ impl CoshCore {
                     {
                         output = format!("{output}\n[Hook context] {extra}");
                     }
-                    ToolResult {
-                        output,
-                        // Preserve the original is_error flag on normal replacement.
-                        is_error: result.is_error,
-                    }
+                    ToolResult { output, ..result }
                 } else {
                     result
                 };
@@ -2341,14 +2327,9 @@ impl CoshCore {
                                         }
                                     }
                                     ApprovalResult::HostExecutedShell {
-                                        llm_content,
-                                        exit_code,
+                                        result: host_result,
                                     } => {
-                                        let is_error = exit_code.is_some_and(|c| c != 0);
-                                        result = ToolResult {
-                                            output: llm_content,
-                                            is_error,
-                                        };
+                                        result = host_result;
                                     }
                                     ApprovalResult::HostExecutedCheckpoint { .. } => {
                                         // Sandbox bypass can only resolve a legacy shell tool.
@@ -2520,8 +2501,7 @@ impl CoshCore {
                 crate::tool::shell::run_public_command(params, ctx, true)
                     .await
                     .map(|output| {
-                        command_capture =
-                            Some((output.complete, output.exit_code, output.filtered));
+                        command_capture = Some((output.complete, output.filtered));
                         output.result
                     })
             }
@@ -2546,16 +2526,13 @@ impl CoshCore {
             if !ctx.retain_mcp_result() {
                 output
                     .push_str("\n[MCP output not retained: result reading is forbidden by policy]");
-                return ToolResult {
-                    output,
-                    is_error: result.is_error,
-                };
+                return ToolResult { output, ..result };
             }
             return self.retain_mcp_result(result).await;
         }
-        if let Some((complete, exit_code, filtered)) = command_capture.filter(|_| truncated) {
+        if let Some((complete, filtered)) = command_capture.filter(|_| truncated) {
             use std::fmt::Write as _;
-            let _ = write!(output, "\n[exit code: {}]", exit_code.unwrap_or(-1));
+            let _ = write!(output, "\n[exit code: {}]", result.exit_code.unwrap_or(-1));
             let retained = if complete {
                 self.compaction
                     .retain_filtered_task_result(result.output)
@@ -2575,10 +2552,7 @@ impl CoshCore {
                 }
             }
         }
-        ToolResult {
-            output,
-            is_error: result.is_error,
-        }
+        ToolResult { output, ..result }
     }
 
     async fn wait_for_answer<R: AsyncBufReadExt + Unpin>(
@@ -2836,6 +2810,7 @@ impl CoshCore {
                     return ToolResult {
                         output: result.llm_content,
                         is_error,
+                        exit_code: None,
                     }
                     .into();
                 }
@@ -2941,15 +2916,25 @@ impl CoshCore {
                                     "host_executed_shell response missing result".to_string(),
                                 ));
                             };
-                            let exit_code = result
-                                .metadata
-                                .as_ref()
+                            let metadata = result.metadata.as_ref();
+                            let status = metadata
+                                .and_then(|m| m.get("status"))
+                                .and_then(|v| v.as_str());
+                            let exit_code = metadata
                                 .and_then(|m| m.get("exit_code"))
                                 .and_then(|v| v.as_i64())
                                 .map(|v| v as i32);
+                            // A timed-out command can still exit zero after the host interrupt.
+                            let is_error = status.is_some_and(|s| s != "completed")
+                                || exit_code.is_some_and(|c| c != 0);
                             return ApprovalResult::HostExecutedShell {
-                                llm_content: result.llm_content,
-                                exit_code,
+                                result: ToolResult {
+                                    output: result.llm_content,
+                                    is_error,
+                                    // The host uses -1 for failures without a process status.
+                                    exit_code: exit_code
+                                        .filter(|&c| c != -1 && status != Some("timed_out")),
+                                },
                             };
                         }
                         Some("host_executed_checkpoint_create") => {
@@ -3252,8 +3237,7 @@ enum ApprovalResult {
     AllowedAlways,
     Denied(Option<String>),
     HostExecutedShell {
-        llm_content: String,
-        exit_code: Option<i32>,
+        result: ToolResult,
     },
     HostExecutedCheckpoint {
         result: ToolResult,

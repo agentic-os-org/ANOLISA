@@ -104,7 +104,25 @@ function migrate(db: DatabaseSync): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
+
+    CREATE TABLE IF NOT EXISTS recall_aliases (
+      session_id       TEXT NOT NULL,
+      live_turn_seq    INTEGER NOT NULL,
+      archive_turn_seq INTEGER,
+      archive_end_seq  INTEGER,
+      archive_count    INTEGER,
+      PRIMARY KEY (session_id, live_turn_seq)
+    );
   `);
+
+  // Older windows have no proven boundary. Keep their labels, but cold
+  // recall treats those anchors as unavailable until a new assembly.
+  if (!columnExists(db, "recall_aliases", "archive_end_seq")) {
+    db.exec("ALTER TABLE recall_aliases ADD COLUMN archive_end_seq INTEGER");
+  }
+  if (!columnExists(db, "recall_aliases", "archive_count")) {
+    db.exec("ALTER TABLE recall_aliases ADD COLUMN archive_count INTEGER");
+  }
 
   const ftsExists = db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='messages_fts'`
