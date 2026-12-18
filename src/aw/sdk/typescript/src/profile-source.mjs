@@ -27,6 +27,7 @@ import { AwError } from "./transport.mjs";
 
 export { functionCodeSha256 } from "./profile-patch.mjs";
 
+const cleanupTimeoutMs = 60_000;
 const profileToken = Symbol("verified instrumentation profile");
 const unavailable = (cause) => new AwError("source_unavailable", { cause });
 const cleanupUnconfirmed = (cause) =>
@@ -119,7 +120,7 @@ class WorkerConnection {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
-    const wait = timeoutMs !== undefined;
+    const wait = timeoutMs !== undefined && operation !== "close";
     const unwrap = (reply) => {
       // Revoke once, even if concurrent replies arrive out of order.
       if (scope && reply.fallback !== undefined) {
@@ -157,12 +158,10 @@ class WorkerConnection {
     } finally {
       if (wait) port1.close();
     }
-    let rejectRequest;
-    const pending = new Promise((resolve, reject) => {
-      rejectRequest = reject;
-      this.pending.add(reject);
-      port1.once("message", resolve);
-    });
+    const { promise, resolve, reject } = Promise.withResolvers();
+    this.pending.add(reject);
+    port1.once("message", resolve);
+    const pending = operation === "close" ? deadline(promise, timeoutMs) : promise;
     const cancellation =
       signal && addAbortListener(signal, () => port1.postMessage("cancel"));
     return pending
@@ -172,16 +171,18 @@ class WorkerConnection {
         throw error;
       })
       .finally(() => {
-        this.pending.delete(rejectRequest);
+        this.pending.delete(reject);
+        port1.off("message", resolve);
         cancellation?.[Symbol.dispose]();
         port1.close();
       });
   }
 
-  async close(options) {
+  async close(timeoutMs) {
     try {
-      await this.request("close", [options]);
+      await this.request("close", [{ timeoutMs }], undefined, timeoutMs);
     } finally {
+      this.checks.off("message", this.confirm);
       this.checks.close();
       await this.worker.terminate();
     }
@@ -397,7 +398,7 @@ export class ProfileSource {
     };
     if (needsWorker(this.profile.targets)) {
       const worker = new WorkerConnection(request, checkInstalled);
-      this.#binding = { close: (options) => worker.close(options) };
+      this.#binding = { close: (timeoutMs) => worker.close(timeoutMs) };
       const status = await worker.request("prepare", [], this.#startup.signal);
       const bind = (status, key) => {
         const budget = Math.max(0, ...(status.routes?.hooks ?? []).map((hook) => hook.budget_ms));
@@ -437,7 +438,7 @@ export class ProfileSource {
           return active[operation](...args.slice(0, -1), options);
         },
       });
-      this.#binding = { close: (options) => source.close(options) };
+      this.#binding = { close: (timeoutMs) => source.close({ timeoutMs }) };
       if (acquire) {
         this.#binding.acquire = async () => {
           const active = await acquire(this.#startup.signal);
@@ -564,13 +565,15 @@ export class ProfileSource {
           await this.#verification?.catch(() => {});
           await this.#activation?.catch(() => {});
           await Promise.all(this.#ledger);
-          await this.#binding?.close({ timeoutMs: 60000 });
+          await this.#binding?.close(cleanupTimeoutMs);
           if (this.#cleanupFailure) throw this.#cleanupFailure;
           if (restoration) throw restoration;
         } finally {
           this.#phase = "closed";
         }
       })();
+      // Cleanup can fail after every caller has stopped waiting.
+      this.#closing.catch(() => {});
     }
     try {
       await deadline(this.#closing, timeoutMs);

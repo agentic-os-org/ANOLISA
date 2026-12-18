@@ -100,6 +100,12 @@ integration, construct `Instance` with an absolute `endpoint`, configured
 `install(routes)` callback (optional: `cwd`, `environment`, `config`,
 `timeout_ms`, `reconnect_ms`). Match `cwd` to the native Agent's directory.
 
+Each Python `Instance` can run up to four synchronous `on_approval_requested`
+callbacks at a time. Return promptly when the cancellation event is set.
+A cancelled callback keeps its slot until it returns, even after a restart
+with `stop()` and `start()` or a reconnect. If all four slots are in use,
+new prompts wait for a free slot.
+
 ### Run file operations on a dedicated Python thread
 
 Copy [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py)
@@ -286,8 +292,9 @@ finally:
 | --- | --- |
 | `await instance.connect()` | Runs one connection attempt. |
 | `instance.start()` | Starts one background reconnect loop (`state` and `last_error` report status). |
-| `await instance.stop()` | Stops background reconnection. |
-| `await instance.close()` | Releases owned tasks and registration without stopping the native App or Service. |
+| `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
+| `await instance.retry_release()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
+| `await instance.close()` | Stops background work and attempts to release all remaining tasks and the registration. The application and shared Service keep running. |
 | `await instance.task()` / `await task.invoke_native(hook, payload)` | Opens a Task and invokes a native route, returning `(code, stdout_bytes, stderr_bytes)`. Always close in `finally` or `async with`. |
 
 - **Availability and timeouts**: Modes and policy rules match the

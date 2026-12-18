@@ -902,8 +902,9 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | --- | --- |
 | `await instance.connect()` | Runs one bounded connection attempt. Returns `false` only for `native_fallback` transport absence or unfinished registration. |
 | `instance.start()` | Starts one background reconnect loop. Inspect `state` and `lastError` for status. |
-| `await instance.stop()` | Stops background reconnection. Leaves shared Service and native daemon running. |
-| `await instance.close()` | Stops reconnection and releases this application's Scopes and registration. Leaves Service and daemon running. |
+| `await instance.stop()` | Stops reconnection, pauses background retries and waits for the current release. Pending releases stay queued. Call `instance.start()` or `instance.listen()` to resume retries. |
+| `await instance.retryRelease()` | Retries up to four queued releases. The batch stops at the first failure. You can call this method while background retries are paused. |
+| `await instance.close()` | Stops background work and attempts to release all remaining Scopes and the registration. The native daemon and shared Service keep running. |
 
 ## Availability and task ownership
 

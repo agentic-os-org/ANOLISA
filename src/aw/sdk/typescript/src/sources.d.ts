@@ -43,6 +43,7 @@ export class SourceDenied extends AwError {
   readonly callId?: string;
   readonly turnId?: string;
   readonly toolName?: string;
+  readonly toolExecuted?: boolean;
   constructor(
     event: SourceEvent,
     details?: {
@@ -50,6 +51,7 @@ export class SourceDenied extends AwError {
       callId?: string;
       turnId?: string;
       toolName?: string;
+      toolExecuted?: boolean;
     },
   );
 }

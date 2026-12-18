@@ -14,13 +14,15 @@ from aw_sdk._cleanup import (
     detach_instance_control,
     drain,
     fresh_error,
+    join_reconciliation,
     release_task,
     retry_pending_releases,
     schedule_release_retry,
     shutdown,
 )
 from aw_sdk._source_helpers import is_plain_json, matches_tool, parse_sdk_directive, reply_directive
-from aw_sdk.approval import poll_approval, present_approvals, presenter_capabilities
+from aw_sdk.approval import _present_approvals, _presenter_slots
+from aw_sdk.approval import poll_approval, presenter_capabilities
 from aw_sdk.transport import AwError, SDK, register_sdk_command, rpc, same_identity
 from aw_sdk.scope_watch import ScopeWatch
 
@@ -61,6 +63,7 @@ class Instance:
         self.capabilities = presenter_capabilities(capabilities, on_approval_requested)
         self.on_approval_requested = on_approval_requested
         self._presenter = None
+        self._presenter_slots = _presenter_slots()
         self.callback_windows = deepcopy(callback_windows or {})
         self.profile_digests = profile_digests
         self._availability, self.install = availability, install
@@ -249,21 +252,21 @@ class Instance:
             return
         if self._presenter and not self._presenter.done():
             return
+        self._presenter = asyncio.create_task(self._run_presenter(self.connection))
 
-        async def run(connection: dict) -> None:
-            try:
-                await present_approvals(
-                    self.endpoint,
-                    connection["identity"],
-                    connection["handle"]["binding"]["instance_id"],
-                    self.on_approval_requested,
-                )
-            except Exception as error:
-                if self.connection is connection:
-                    self.last_error = error
-                    self.lost(connection, error)
-
-        self._presenter = asyncio.create_task(run(self.connection))
+    async def _run_presenter(self, connection: dict) -> None:
+        try:
+            await _present_approvals(
+                self.endpoint,
+                connection["identity"],
+                connection["handle"]["binding"]["instance_id"],
+                self.on_approval_requested,
+                self._presenter_slots,
+            )
+        except Exception as error:
+            if self.connection is connection:
+                self.last_error = error
+                self.lost(connection, error)
 
     def start(self) -> None:
         if self.controller and not self.controller.finished:
@@ -277,7 +280,7 @@ class Instance:
             self._loop = asyncio.create_task(self._reconnect())
 
     async def retry_release(self) -> None:
-        await retry_pending_releases(self)
+        await retry_pending_releases(self, allow_paused=self._release_paused)
 
     async def _reconnect(self) -> None:
         while not self.closed:
@@ -305,6 +308,7 @@ class Instance:
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
                     setattr(self, attr, None)
+            await join_reconciliation(self)
 
     def lost(self, connection: dict, error: AwError | None = None) -> None:
         error = error or AwError("ECONNRESET", unavailable=True)
@@ -677,8 +681,6 @@ class Task:
                 logging.getLogger(__name__).warning("AW release pending error=%s", type(error).__name__)
         finally:
             if not self.closed:
-                if first_failure:
-                    self.instance._release_paused = False
                 self.environment.clear()
                 if self.watch is not None and self.watch.closed:
                     self.watch = None

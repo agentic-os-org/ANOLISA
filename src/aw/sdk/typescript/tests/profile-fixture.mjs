@@ -109,6 +109,9 @@ export async function policyFixture(t, root, hooks) {
   await once(worker, "message");
   return {
     endpoint,
+    released() {
+      return readFileSync(log + ".releases", "utf8").trim().split("\n").filter(Boolean);
+    },
     capabilities() { return JSON.parse(readFileSync(log + ".registration")); },
     events() {
       return readFileSync(log, "utf8")
@@ -122,13 +125,21 @@ export async function policyFixture(t, root, hooks) {
 
 if (!isMainThread) {
   const { endpoint, log, hooks } = workerData;
+  writeFileSync(log + ".releases", "");
   const routes = { events: {}, hooks };
   const handle = { binding: { instance_id: "parent" } };
-  function dispatch({ method, command, native_input: payload, close }) {
+  function dispatch({ method, command, native_input: payload, close, instance_id }) {
     const clean = { code: 0, stdout: [], stderr: [] };
     switch (method) {
       case "status":
-        return { sdk_protocol: SDK };
+        return { sdk_protocol: SDK, sdk_control_protocol: "aw-sdk-control/v1" };
+      case "sdk_control":
+        return {
+          application_id: "fixture",
+          request: command.action === "poll" && !command.handle
+            ? { state: "pending", intent: "attach", request_id: "attach" }
+            : null,
+        };
       case "registration":
         if (command.action === "register_sdk") {
           writeFileSync(log + ".registration", JSON.stringify(command.capabilities));
@@ -142,7 +153,9 @@ if (!isMainThread) {
       case "scope_policy":
         return routes;
       case "acknowledge_scope":
+        return {};
       case "release_instance":
+        appendFileSync(log + ".releases", instance_id + "\n");
         return {};
       case "sdk_callback":
         if (close) return clean;

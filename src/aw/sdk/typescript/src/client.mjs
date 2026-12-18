@@ -255,7 +255,8 @@ export class Instance {
     this.timer.unref();
   }
   retryRelease() {
-    return retryPendingReleases(this);
+    // A later stop still interrupts a batch started while running.
+    return retryPendingReleases(this, { allowPaused: this.releasePaused });
   }
   async stop() {
     this.releasePaused = true;
@@ -264,7 +265,7 @@ export class Instance {
     this.timer = undefined;
     clearTimeout(this.releaseTimer);
     this.releaseTimer = undefined;
-    await this.pump;
+    await Promise.all([this.pump, this.reconciling]);
     return (
       this.controller?.stop().catch((error) => {
         this.lastError = error;
