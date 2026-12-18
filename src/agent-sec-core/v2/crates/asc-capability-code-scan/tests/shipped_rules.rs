@@ -901,3 +901,54 @@ fn indented_persistence_boundaries_remain_exact() {
         assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
     }
 }
+
+#[test]
+fn py_obfuscation_matches_nested_calls_without_crossing_statements() {
+    let cases = [
+        ("exec(base64.b64decode(x))", true),
+        ("exec(__import__('base64').b64decode(x))", true),
+        (
+            "exec(__import__('zlib').decompress(__import__('base64').b64decode(x)))",
+            true,
+        ),
+        ("eval(__import__('base64').b64decode(x).decode())", true),
+        (
+            "exec(__import__('zlib').decompress(codecs.decode(x, 'rot_13')))",
+            true,
+        ),
+        ("eval(str(bytes.fromhex(x)))", true),
+        (
+            "exec(compile(__import__('base64').b64decode(x), '<string>', 'exec'))",
+            true,
+        ),
+        ("eval(a); base64.b64decode(b)", false),
+        ("eval(f(a)); base64.b64decode(b)", false),
+        ("eval(f(a)) + base64.b64decode(b)", false),
+        ("eval(f(a)); codecs.decode(b)", false),
+        ("eval(a)\nbase64.b64decode(b)", false),
+        ("exec(open('script.py').read())", false),
+    ];
+
+    for (code, expected) in cases {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let matched = result
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "py-obfuscation");
+        assert_eq!(matched, expected, "{code:?}: {:?}", result.findings);
+    }
+
+    let adversarial = format!("eval({})", "(x)".repeat(5_000));
+    let adv_res = scan(&adversarial, Language::Python, None, "regex");
+    assert!(adv_res.ok, "{}", adv_res.summary);
+    assert!(
+        !adv_res
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "py-obfuscation"),
+        "{:?}",
+        adv_res.findings
+    );
+    assert!(adv_res.elapsed_ms < 2_000, "{} ms", adv_res.elapsed_ms);
+}
