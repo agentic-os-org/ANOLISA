@@ -55,9 +55,76 @@ pub(super) fn clamp_cutoff_ns(cutoff_ns: u64) -> i64 {
     cutoff_ns.min(i64::MAX as u64) as i64
 }
 
+/// Column names of `table_name` in the main schema, folded to ASCII lowercase.
+///
+/// SQLite resolves column identifiers ignoring ASCII case, so `Mode` answers a
+/// query for `mode`; callers compare against lowercase names. The `PRAGMA`
+/// statement is used instead of the `pragma_table_info` table-valued function
+/// because a user table with that name would shadow the function. A missing
+/// table yields an empty set.
+pub(crate) fn table_column_names(
+    conn: &rusqlite::Connection,
+    table_name: &str,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut columns = std::collections::HashSet::new();
+    conn.pragma(
+        Some(rusqlite::DatabaseName::Main),
+        "table_info",
+        table_name,
+        |row| {
+            columns.insert(row.get::<_, String>("name")?.to_ascii_lowercase());
+            Ok(())
+        },
+    )?;
+    Ok(columns)
+}
+
+/// Whether `table_name` has `column_name`, compared ignoring ASCII case.
+pub(crate) fn table_has_column(
+    conn: &rusqlite::Connection,
+    table_name: &str,
+    column_name: &str,
+) -> rusqlite::Result<bool> {
+    Ok(table_column_names(conn, table_name)?.contains(&column_name.to_ascii_lowercase()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::clamp_cutoff_ns;
+    use super::{clamp_cutoff_ns, table_column_names, table_has_column};
+    use rusqlite::Connection;
+
+    #[test]
+    fn column_probe_matches_sqlite_identifier_rules() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE Stats (Mode TEXT, timestamp TEXT);
+             CREATE TABLE pragma_table_info (note TEXT);",
+        )
+        .unwrap();
+
+        let columns = table_column_names(&conn, "stats").unwrap();
+        assert_eq!(
+            columns,
+            ["mode", "timestamp"]
+                .map(str::to_string)
+                .into_iter()
+                .collect()
+        );
+        assert!(table_has_column(&conn, "STATS", "mode").unwrap());
+        assert!(table_has_column(&conn, "stats", "TIMESTAMP").unwrap());
+        assert!(!table_has_column(&conn, "stats", "session_id").unwrap());
+        assert!(table_column_names(&conn, "missing").unwrap().is_empty());
+        // The shadowing table is itself an ordinary table to the probe.
+        assert!(table_has_column(&conn, "pragma_table_info", "note").unwrap());
+    }
+
+    #[test]
+    fn column_probe_reads_only_the_main_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TEMP TABLE stats (mode TEXT);")
+            .unwrap();
+        assert!(!table_has_column(&conn, "stats", "mode").unwrap());
+    }
 
     #[test]
     fn clamp_cutoff_ns_preserves_representable_and_clamps_overflow() {

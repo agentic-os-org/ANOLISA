@@ -61,15 +61,7 @@ impl TokenlessStatsStore {
     /// agent actually received. The column was added after the first stats.db
     /// releases; an old database without it keeps its historical behaviour.
     fn active_mode_filter(&self) -> &'static str {
-        let has_mode = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('stats') WHERE name = 'mode'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false);
+        let has_mode = super::table_has_column(&self.conn, "stats", "mode").unwrap_or(false);
         if has_mode {
             " AND COALESCE(LOWER(mode), 'active') NOT IN ('dry-run', 'dryrun')"
         } else {
@@ -181,14 +173,7 @@ impl TokenlessStatsStore {
     /// foreign or stripped database may lack it; the windowed readers then
     /// keep their historical unbounded behaviour instead of failing.
     fn has_timestamp_column(&self) -> bool {
-        self.conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('stats') WHERE name = 'timestamp'",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|count| count > 0)
-            .unwrap_or(false)
+        super::table_has_column(&self.conn, "stats", "timestamp").unwrap_or(false)
     }
 
     /// Query optimization records for the given tool_use_ids whose recorded
@@ -748,6 +733,58 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Readers on a `stats` table holding `a` (active, 10 s), `b` (dry-run,
+    /// 10 s) and `c` (active, 1 s), queried for the 9–11 s window.
+    fn mode_and_window_readers(mode: &str, timestamp: &str, extra: &str) -> (Vec<String>, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE stats ({mode} TEXT, {timestamp} TEXT, session_id TEXT,
+                    tool_use_id TEXT, before_tokens INTEGER, after_tokens INTEGER,
+                    before_text TEXT, after_text TEXT, operation TEXT);
+                 INSERT INTO stats VALUES
+                    ('active', '1970-01-01T00:00:10Z', 's', 'a', 10, 1, NULL, NULL, 'x'),
+                    ('dry-run', '1970-01-01T00:00:10Z', 's', 'b', 20, 2, NULL, NULL, 'x'),
+                    ('active', '1970-01-01T00:00:01Z', 's', 'c', 40, 4, NULL, NULL, 'x');
+                 {extra}"
+            ))
+            .unwrap();
+        let store = TokenlessStatsStore::open_if_exists(&path).unwrap();
+        let ids = store
+            .get_stats_by_tool_use_ids_in_window(&["a", "b", "c"], 9_000_000_000, 11_000_000_000)
+            .into_iter()
+            .map(|row| row.tool_use_id)
+            .collect();
+        let records = store
+            .summary_in_window(9_000_000_000, 11_000_000_000)
+            .records;
+        (ids, records)
+    }
+
+    #[test]
+    fn mode_and_timestamp_columns_match_ignoring_case_and_shadowing() {
+        let expected = (vec!["a".to_string()], 1);
+        assert_eq!(mode_and_window_readers("mode", "timestamp", ""), expected);
+        assert_eq!(mode_and_window_readers("Mode", "timestamp", ""), expected);
+        assert_eq!(mode_and_window_readers("mode", "Timestamp", ""), expected);
+        assert_eq!(
+            mode_and_window_readers(
+                "mode",
+                "timestamp",
+                "CREATE TABLE pragma_table_info (note TEXT);"
+            ),
+            expected
+        );
+        // Without either column the readers keep their legacy behaviour:
+        // every matching row, and no windowed summary.
+        assert_eq!(
+            mode_and_window_readers("other", "older", ""),
+            (vec!["a".to_string(), "b".to_string(), "c".to_string()], 0)
+        );
     }
 
     #[test]
