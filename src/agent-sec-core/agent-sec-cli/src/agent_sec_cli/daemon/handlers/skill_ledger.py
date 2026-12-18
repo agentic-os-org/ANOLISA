@@ -1,6 +1,6 @@
 """Daemon handler for SkillFS change notifications."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent_sec_cli.daemon.errors import BadRequestError, UnavailableError
@@ -96,7 +96,7 @@ def parse_skillfs_change(params: dict[str, Any]) -> SkillFsChange:
     skill_id = _validate_skill_id(params.get("skillId"))
 
     event_kind = params.get("eventKind")
-    if event_kind not in SKILLFS_EVENT_KINDS:
+    if not isinstance(event_kind, str) or event_kind not in SKILLFS_EVENT_KINDS:
         allowed = ", ".join(sorted(SKILLFS_EVENT_KINDS))
         raise BadRequestError(f"params.eventKind must be one of: {allowed}")
 
@@ -143,8 +143,15 @@ def _validate_paths(value: Any) -> list[str]:
             raise BadRequestError("params.paths must contain non-empty strings")
         if "\x00" in item:
             raise BadRequestError("params.paths must not contain NUL characters")
+        posix_path = PurePosixPath(item)
         path = Path(item)
-        if not path.parts or path.is_absolute() or ".." in path.parts:
+        if (
+            not posix_path.parts
+            or posix_path.is_absolute()
+            or path.is_absolute()
+            or ".." in posix_path.parts
+            or ".." in path.parts
+        ):
             raise BadRequestError(
                 "params.paths must be relative paths under canonicalSkillDir"
             )
