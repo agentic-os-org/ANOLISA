@@ -144,9 +144,16 @@ ws-ckpt tree -w /home/user/projects/my-project-variant --all --format json
 不会触碰胜出者的注册。
 
 目标路径只在工作区准备完成之后才出现，因此解析到它的进程不会看到半成品；在发布之前
-失败的 fork 只删除还没有任何人能写入的数据。`--format json` 输出单个对象，包含
-`elapsed_secs`；如果 fork 已成功但注册无法持久化，该对象的 `warnings` 数组会说明
-这一点，而不是报告一次干净的成功。
+失败的 fork 只删除还没有任何人能写入的数据。成功时，`--format json` 输出包含
+`elapsed_secs` 的单个对象。
+
+如果目标路径已可见，但 daemon 无法保存注册信息，`fork` 会报错退出并给出工作区 ID。
+请保留软链接和数据，排除提示的存储故障后重启 daemon。只要目标仍直接指向预期的
+工作区，daemon 就会根据索引旁的 `fork-pending.json` 恢复原有 ID。即使 daemon
+在返回结果前中断，重启时也会执行这项检查。重试前请先用
+`ws-ckpt status -w <destination>` 核实注册状态。如果软链接缺失或指向其他位置，
+daemon 会保留待恢复的 fork，不改动目标路径。请查看 daemon 日志，核实原始链接目标后
+再恢复链接并重启。
 
 ### 检查点的 JSON 输出
 
