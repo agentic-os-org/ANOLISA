@@ -463,6 +463,7 @@ def main():
     # Phase 1: Batch task execution
     # =====================================================================
     phase1_ok = True
+    batch_traces: dict[str, dict[str, Path | None]] = {}
 
     if not args.pytest_only:
         print(f"\n{'='*72}")
@@ -471,8 +472,6 @@ def main():
 
         run_native_mode = args.mode in ("native", "both")
         run_ce_mode = args.mode in ("ce-runner", "both")
-
-        trace_results = {}  # task_id -> {mode: trace_path}
 
         # --- Native claw-eval ---
         if run_native_mode:
@@ -494,8 +493,8 @@ def main():
                 shutil.rmtree(Path(tmp_tasks_dir).parent, ignore_errors=True)
             native_elapsed = time.time() - t0
 
+            batch_traces["native"] = native_map
             for tid, path in native_map.items():
-                trace_results.setdefault(tid, {})["native"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
@@ -526,8 +525,8 @@ def main():
                 os.unlink(tmp_tasks_file)
             ce_elapsed = time.time() - t0
 
+            batch_traces["ce-runner"] = ce_map
             for tid, path in ce_map.items():
-                trace_results.setdefault(tid, {})["ce-runner"] = path
                 status = "✅" if path else "❌"
                 print(f"   {status} {tid}: {path.name if path else '失败'}")
 
@@ -547,44 +546,44 @@ def main():
         print(f"  {'─'*40} {'─'*10} {'─'*12}")
 
         for tid in task_ids:
-            native_ok = "✅" if trace_results.get(tid, {}).get("native") else "❌"
-            ce_ok = "✅" if trace_results.get(tid, {}).get("ce-runner") else "❌"
+            native_ok = "✅" if batch_traces.get("native", {}).get(tid) else "❌"
+            ce_ok = "✅" if batch_traces.get("ce-runner", {}).get(tid) else "❌"
             native_label = native_ok if run_native_mode else "-"
             ce_label = ce_ok if run_ce_mode else "-"
             print(f"  {tid:<40s} {native_label:<10s} {ce_label:<12s}")
     else:
         print("\n⏭️  跳过任务执行 (--pytest-only)")
-        trace_results = {}
 
     # =====================================================================
     # Phase 2: Output artifact checks
     # =====================================================================
     phase2_ok = True
 
-    if not args.pytest_only and trace_results:
+    if not args.pytest_only:
         print(f"\n{'='*72}")
         print("  Phase 2: 产物格式检查")
         print(f"{'='*72}")
 
-        # Check batch output files
-        latest_trace_dir = None
-        if TRACES_DIR.exists():
-            dirs = sorted(
-                [d for d in TRACES_DIR.iterdir() if d.is_dir() and d.name.startswith("openclaw")],
-                key=lambda d: d.stat().st_mtime,
-                reverse=True
-            )
-            if dirs:
-                latest_trace_dir = dirs[0]
+        # Each backend writes one batch alongside its task traces. The shared
+        # trace root can also contain newer runs from other invocations.
+        for mode, traces in batch_traces.items():
+            paths = [traces.get(tid) for tid in task_ids]
+            if any(path is None for path in paths):
+                print(f"\n❌ {mode}: 缺少任务 trace，无法确定批次目录")
+                phase2_ok = False
+                continue
+            run_dirs = {path.parent for path in paths if path is not None}
+            if len(run_dirs) != 1:
+                print(f"\n❌ {mode}: 任务 trace 来自不同批次目录")
+                phase2_ok = False
+                continue
 
-        if latest_trace_dir:
-            print(f"\n📁 最新trace目录: {latest_trace_dir.name}")
-            phase2_ok = _check_batch_artifacts(latest_trace_dir, task_ids, args.trials)
-        else:
-            print("\n⚠️  未找到trace目录")
-            phase2_ok = False
+            run_dir = run_dirs.pop()
+            print(f"\n📁 {mode} trace 目录: {run_dir.name}")
+            if not _check_batch_artifacts(run_dir, task_ids, args.trials):
+                phase2_ok = False
     else:
-        print("\n⏭️  跳过产物检查 (--pytest-only 或无trace)")
+        print("\n⏭️  跳过产物检查 (--pytest-only)")
 
     # =====================================================================
     # Phase 3: Full pytest suite
