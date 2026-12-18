@@ -3906,13 +3906,24 @@ mod tests {
         const CHILD: &str = "WS_CKPT_TEST_LIMIT_CONFIG_SIZE";
         let path = Path::new("config.toml");
         if std::env::var_os(CHILD).is_some() {
+            use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+
             let mut config = FileConfig::default();
             config.backend.btrfs_base = Some(BtrfsBaseConfig {
                 btrfs_mount: Some(Path::new("/").join("x".repeat(4096))),
             });
             assert!(toml::to_string_pretty(&config).unwrap().len() > 2048);
+            // Restore the soft limit before LLVM writes the child's coverage profile.
+            let original = getrlimit(Resource::Fsize);
+            let limit = Rlimit {
+                current: Some(1024),
+                ..original
+            };
+            setrlimit(Resource::Fsize, limit).unwrap();
+            let result = save_config_file(path, &config);
+            setrlimit(Resource::Fsize, original).unwrap();
             assert!(matches!(
-                save_config_file(path, &config),
+                result,
                 Err(WsCkptError::Io(e)) if e.kind() == io::ErrorKind::FileTooLarge
             ));
             return;
@@ -3924,7 +3935,7 @@ mod tests {
         fs::write(&target, original).unwrap();
         let expected = load_config_file(&target).unwrap();
         let output = std::process::Command::new("bash")
-            .args(["-c", r#"trap "" XFSZ && ulimit -f 1 && exec "$@""#, "bash"])
+            .args(["-c", r#"trap "" XFSZ && exec "$@""#, "bash"])
             .arg(std::env::current_exe().unwrap())
             .args(["--exact", "tests::failed_config_write_preserves_original"])
             .env(CHILD, "1")
