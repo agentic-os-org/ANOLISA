@@ -117,6 +117,24 @@ fn json_fork_is_one_document_with_timing_inside_it() {
 }
 
 #[test]
+fn pending_fork_registration_exits_with_an_error_in_both_formats() {
+    for format in ["json", "text"] {
+        let (output, _) = run_fork(
+            Response::Error {
+                code: ws_ckpt_common::ErrorCode::InternalError,
+                message: "registration is pending, check ws-ckpt status -w ws-abcdef".into(),
+            },
+            &["--destination", "/work/forked", "--format", format],
+        );
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains("registration is pending"), "{error}");
+        assert!(error.contains("ws-ckpt status -w ws-abcdef"), "{error}");
+    }
+}
+
+#[test]
 fn json_fork_carries_persistence_warnings_in_the_same_document() {
     let warning = "the workspace works, but its registration could not be written";
     let (output, _) = run_fork(
