@@ -308,6 +308,9 @@ heuristic command normalizations, for example:
 - `python -m venv .venv` -> `uv venv .venv`. Commands that create multiple
   environments, such as `python3 -m venv build test`, keep Python.
 - `npm install` -> `pnpm install` / `yarn install`
+- `npm run` and `npm test` keep npm when they use `--` to forward arguments.
+  For example, `npm run build -- --mode local` still passes `--mode local`
+  to the build script.
 
 ## Read-Time Transform Pipeline
 

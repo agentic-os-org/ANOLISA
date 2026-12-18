@@ -767,6 +767,11 @@ Python 可以一次创建多个环境。由于 `uv venv` 只接受一个目标�
 带包名、选项或重定向的安装命令保持原样：Yarn 使用 `add` 添加依赖，并不支持所有 npm
 选项。例如，`npm install lodash` 保持不变；如果技能要求使用 Yarn，请直接写出对应命令。
 
+`npm run` 和 `npm test` 使用 `--` 转发参数时，SkillFS 会保留 npm。例如，
+`npm run build -- --mode local` 会把 `--mode local` 传给构建脚本。
+换成 pnpm 或新版 Yarn 后，脚本可能多收到一个 `--`，导致选项解析器忽略指定的模式。
+同一行的其他命令仍会单独判断。
+
 两个 stage 都是可选的：可以两者都开、仅 directive（默认）、仅适配器（关闭
 directive），或两者都关闭——空流水线原样返回选中的字节。初始化诊断会报告实际
 启用的 stage 列表。
