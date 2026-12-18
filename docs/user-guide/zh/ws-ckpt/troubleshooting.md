@@ -17,6 +17,54 @@ systemd 服务在失败后等待 10 秒重试，5 分钟内最多启动 4 次（
 
 配置非法或存储后端选择有误时，参见[配置](configuration.md)。
 
+### 启动告警：工作区条目处于异常状态
+
+重启时，daemon 仅在注册路径的父目录链全部为真实非 symlink 目录且路径本身缺失
+（`ENOENT`）时重建工作区 symlink。如果该路径已存在且处于异常状态（损坏或目标失配的
+symlink、普通文件或目录），daemon 会保留磁盘上的现有条目不做修改，并记录以下告警之一：
+
+```text
+workspace entry "<workspace>" (<ws_id>) exists in an abnormal state (<reason>); preserving on-disk entry untouched.
+workspace entry "<workspace>" (<ws_id>) already exists in an abnormal state; preserving on-disk entry untouched.
+```
+
+在条目恢复正常前，该工作区处于悬空状态（定向 `status`、`checkpoint` 和 `rollback`
+请求会被拒绝；写监控 watcher 也可能未能挂起，但若异常条目是替换目录，其仍可能挂载
+watcher 并使 `workspaces_without_watcher` 为空）。按告警日志中输出的工作区路径、
+`<ws_id>` 和期望的 live 子卷路径，执行以下步骤处理：
+
+1. 查看启动告警日志，检查当前磁盘条目并确认期望的 live 子卷目标：
+
+   ```bash
+   sudo journalctl -u ws-ckpt -n 100 --no-pager
+   ls -ld /path/to/workspace /path/to/expected-subvolume
+   ```
+
+2. 确认 `/path/to/workspace` 的各级父目录均为真实目录（而非 symlink），然后根据需要
+   二选一处理：
+
+   - **修复 symlink 并继续由 ws-ckpt 纳管**：先创建新的同级备份目录并将异常条目移入
+     其中（保留其中可能存在的普通文件或目录数据以便核对，且避免覆盖此前的备份；若任一
+     命令失败，请立即停止），重新创建指向已确认 live 子卷的 symlink，重启 daemon，并
+     确认定向查询 `ws-ckpt status -w <ws_id> --format json` 执行成功且 `<ws_id>` 未出现
+     在 `workspaces_without_watcher` 中：
+
+     ```bash
+     backup=$(mktemp -d -- /path/to/workspace.abnormal.XXXXXXXX) && mv -- /path/to/workspace "$backup/entry" && \
+       ln -s -- /path/to/expected-subvolume /path/to/workspace && \
+       sudo systemctl restart ws-ckpt && \
+       ws-ckpt status -w <ws_id> --format json
+     ```
+
+   - **退出 ws-ckpt 纳管（会删除全部快照）**：仅当你希望将该工作区还原为独立普通目录
+     并删除全部快照时使用。先停止使用该工作区的任务，创建新的同级备份目录并将异常条目
+     移入其中（若任一命令失败，请立即停止），再按 `<ws_id>` 执行 `recover`：
+
+     ```bash
+     backup=$(mktemp -d -- /path/to/workspace.abnormal.XXXXXXXX) && mv -- /path/to/workspace "$backup/entry" && \
+       ws-ckpt recover -w <ws_id>
+     ```
+
 ## 中断后的恢复
 
 ### cleanup 中断后的快照恢复

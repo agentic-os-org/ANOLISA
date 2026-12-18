@@ -132,10 +132,16 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     scheduler_stop.cancel();
     state.pending_writes.wait().await;
 
-    // 15. Flush all workspace index.json files
+    // 15-17. Flush indexes, save final state, and release lockfile safely
+    shutdown_daemon(&state, lockfile_holder).await;
+
+    info!("daemon shutdown complete");
+    listener_result
+}
+
+async fn shutdown_daemon(state: &state::DaemonState, lockfile_holder: lockfile::LockfileHolder) {
     info!("Flushing workspace indexes...");
-    let all_ws = state.all_workspaces();
-    for ws in &all_ws {
+    for ws in &state.all_workspaces() {
         let ws_guard = ws.read().await;
         let ws_dir = state.index_dir(&ws_guard.ws_id);
         if let Err(e) = tokio::fs::create_dir_all(&ws_dir).await {
@@ -147,17 +153,14 @@ pub async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         }
     }
 
-    // 16. Save final state
     if let Err(e) = state.save_manifest().await {
         tracing::error!("Failed to save final state.json: {:#}", e);
     }
 
-    // 17. Remove lockfile (clean exit marker)
+    // `LockfileHolder::drop` unlinks only if the path still points to our
+    // exact locked `(st_dev, st_ino)` while holding `flock`; never issue a
+    // second unguarded `remove_file` after drop.
     drop(lockfile_holder);
-    let _ = std::fs::remove_file(&lockfile_path);
-
-    info!("daemon shutdown complete");
-    listener_result
 }
 
 async fn supervise_listener<F>(
@@ -228,5 +231,64 @@ mod listener_supervision_tests {
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains("listener panicked"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_daemon_preserves_replacement_lockfile_and_singleton_exclusion() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let lock_path = state_dir.join(LOCKFILE_NAME);
+
+        let first = lockfile::acquire(&lock_path).unwrap();
+
+        // Simulate a replacement daemon.lock taking over the path before
+        // `shutdown_daemon` flushes state and releases `first`.
+        std::fs::remove_file(&lock_path).unwrap();
+        let successor = lockfile::acquire(&lock_path).unwrap();
+        let successor_meta = std::fs::symlink_metadata(&lock_path).unwrap();
+
+        let data_root = root.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let backend = Arc::new(backends::btrfs_loop::BtrfsLoopBackend::new(
+            data_root.clone(),
+            data_root.join("loop.img"),
+        ));
+        let daemon_state = state::DaemonState::new(
+            DaemonConfig {
+                mount_path: data_root.clone(),
+                socket_path: state_dir.join("ws-ckpt.sock"),
+                log_level: "info".to_string(),
+                auto_cleanup: false,
+                auto_cleanup_keep: ws_ckpt_common::CleanupRetention::Count(20),
+                auto_cleanup_interval_secs: 86_400,
+                health_check_interval_secs: 300,
+                backend_type: "auto".to_string(),
+                btrfs_mount: None,
+                img_size: 30,
+                img_max_percent: 40.0,
+                min_free_bytes: 512 * 1024 * 1024,
+                min_free_percent: 1.0,
+            },
+            backend,
+            state_dir,
+        );
+
+        shutdown_daemon(&daemon_state, first).await;
+
+        let after_meta = std::fs::symlink_metadata(&lock_path)
+            .expect("replacement lockfile must survive full daemon shutdown");
+        assert_eq!(
+            (after_meta.dev(), after_meta.ino()),
+            (successor_meta.dev(), successor_meta.ino())
+        );
+        let err = lockfile::acquire(&lock_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Another"),
+            "singleton exclusion must remain active for successor lock, got: {err:#}"
+        );
+        drop(successor);
     }
 }
