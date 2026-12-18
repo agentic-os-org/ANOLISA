@@ -4627,6 +4627,56 @@ fn retrieve_from_nonwritable_directory_after_last_writer_closes() {
     assert_eq!(std::fs::read(&stash).unwrap(), original_stash);
 }
 
+#[cfg(unix)]
+#[test]
+fn protocol_retrieve_reads_only_visible_unexpired_entries_from_read_only_stash() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = TempDataDir::new().expect("create isolated data directory");
+    std::fs::create_dir_all(&fixture.data_dir).unwrap();
+    let path = fixture.data_dir.join("stash.db");
+    let payload = "read-only protocol payload";
+    let store = SqliteStore::new(&path).unwrap();
+    let hash = store.stash(payload).unwrap().key;
+    let expired = "bbbbbbbbbbbbbbbbbbbbbbbb";
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO stash(hash, payload, expires_at) VALUES (?, 'expired', 0)",
+            [expired],
+        )
+        .unwrap();
+    drop(store);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    let retrieve = |key: &str, visible: &[&str]| {
+        let request = serde_json::json!({
+            "protocol_version": 2,
+            "operation": "retrieve",
+            "attribution": {"agent_id": "integration-agent"},
+            "input": {"hash_or_marker": key, "visible_markers": visible}
+        });
+        spawn_with_stdin(
+            fixture.command().env("TOKENLESS_STATS_ENABLED", "0"),
+            &["compress"],
+            &request.to_string(),
+        )
+    };
+    let output = retrieve(&hash, &[&hash]);
+    assert!(output.status.success(), "{output:?}");
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["result"]["payload"], payload);
+    for (output, message) in [
+        (retrieve(&hash, &[]), "not authorized by a visible marker"),
+        (retrieve(expired, &[expired]), "no stashed payload"),
+    ] {
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+    }
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o400);
+}
+
 #[test]
 fn retrieve_leaves_the_stash_unchanged_when_stats_are_unavailable() {
     let Some(fixture) = TempDataDir::new() else {
