@@ -237,6 +237,51 @@ _VALUE_FLAGS: Dict[str, frozenset] = {
 }
 
 
+_SUDO_VALUE_FLAGS: frozenset = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "--close-from",
+        "-D",
+        "--chdir",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-U",
+        "--other-user",
+        "-T",
+        "--command-timeout",
+        "-R",
+        "--chroot",
+    }
+)
+
+
+def _extract_sudo_subcommand(parts: List[str]) -> List[str]:
+    """跳过 sudo 自身的选项及取值参数，返回真正要执行的子命令切片。"""
+    skip_value = False
+    for idx, arg in enumerate(parts[1:], start=1):
+        if skip_value:
+            skip_value = False
+            continue
+        if arg == "--":
+            return parts[idx + 1 :]
+        if arg.startswith("-"):
+            if arg in _SUDO_VALUE_FLAGS:
+                skip_value = True
+            continue
+        return parts[idx:]
+    return []
+
+
 def _extract_subcommand(cmd: str, args: List[str]) -> Optional[str]:
     """返回第一个子命令参数，跳过取值 flag 的值。"""
     value_flags = _VALUE_FLAGS.get(cmd, frozenset())
@@ -484,17 +529,21 @@ class CommandClassifier:
 
     def _is_destructive(self, parts: List[str], full_cmd: str) -> Tuple[bool, str]:
         """检查是否为毁灭性命令（含 sudo 递归）"""
-        if parts and PurePath(parts[0]).name == "sudo" and len(parts) > 1:
-            ok, reason = self._is_destructive(parts[1:], " ".join(parts[1:]))
-            if ok:
-                return True, f"sudo 提权 + {reason}"
+        if parts and PurePath(parts[0]).name == "sudo":
+            sub_parts = _extract_sudo_subcommand(parts)
+            if sub_parts:
+                ok, reason = self._is_destructive(sub_parts, " ".join(sub_parts))
+                if ok:
+                    return True, f"sudo 提权 + {reason}"
         return self._check_with_shell_wrapper(DESTRUCTIVE_RULES, parts, full_cmd)
 
     def _is_dangerous(self, parts: List[str], full_cmd: str) -> Tuple[bool, str]:
         """检查是否为危险命令"""
         # sudo 递归：所有 sudo 子命令视为 dangerous（destructive 层已优先检查）
-        if parts and PurePath(parts[0]).name == "sudo" and len(parts) > 1:
-            return True, f"sudo 提权执行: {' '.join(parts[1:])}"
+        if parts and PurePath(parts[0]).name == "sudo":
+            sub_parts = _extract_sudo_subcommand(parts)
+            if sub_parts:
+                return True, f"sudo 提权执行: {' '.join(sub_parts)}"
         return self._check_with_shell_wrapper(DANGEROUS_RULES, parts, full_cmd)
 
     @staticmethod
@@ -550,7 +599,11 @@ class CommandClassifier:
 
     def _is_safe(self, parts: List[str], full_cmd: str) -> Tuple[bool, str]:
         """安全命令检测（含 shell wrapper 递归，所有子命令须安全）"""
-        normalized = ["bash" if p == "zsh" else p for p in parts]
+        normalized = (
+            ["bash", *parts[1:]]
+            if parts and PurePath(parts[0]).name == "zsh"
+            else list(parts)
+        )
         ok, reason = self._is_safe_command(normalized)
         if ok:
             return True, reason
