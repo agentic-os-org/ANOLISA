@@ -97,8 +97,9 @@ python3 ~/.copilot-shell/skills/install-openclaw/scripts/install_openclaw.py \
 跳过安装时，启动 Gateway 或安装 DingTalk 插件需要已有的 OpenClaw CLI。
 CLI 缺失会在依赖预检阶段退出，模型预检和配置修改都不会开始。
 如需只生成配置，将 `--skip-install-openclaw` 与 `--skip-gateway` 一起使用，
-且不要传入 `--install-dingtalk-plugin`。只生成配置和 `--dry-run` 预演
-仍可在没有 CLI 时使用。
+且不要传入 `--install-dingtalk-plugin`。此时依赖预检会跳过本机命令和安装权限检查。
+除非指定 `--skip-preflight`，写入前仍会执行模型预检。没有 CLI 时也可使用
+`--dry-run` 预演。
 
 多个本地安装进程会依次读取、合并和写入 OpenClaw 配置。在 POSIX 系统上，
 同一目录下的不同配置文件也会相互等待。如果等待约两秒后仍无法写入，
