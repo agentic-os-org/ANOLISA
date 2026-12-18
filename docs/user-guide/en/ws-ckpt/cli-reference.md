@@ -170,10 +170,19 @@ fails without touching the winner's registration.
 
 The destination appears only after the workspace is complete, so a reader that
 resolves it never sees a half-prepared fork, and a fork that fails before
-publishing deletes only data nobody could have written to. `--format json`
-prints one object, including `elapsed_secs`; if the fork succeeded but its
-registration could not be persisted, the object's `warnings` array says so
-instead of reporting a clean success.
+publishing deletes only data nobody could have written to. On success,
+`--format json` prints one object including `elapsed_secs`.
+
+If the destination is visible but the daemon cannot save its registration,
+`fork` exits with an error and reports the workspace ID. Keep the link and
+data intact. Fix the reported storage error and restart the daemon. It uses
+`fork-pending.json` beside the index to restore the original ID when the
+destination still links to the expected workspace. This check also runs if
+the daemon stopped before sending a response. Verify with
+`ws-ckpt status -w <destination>` before retrying. If the link is missing or
+points elsewhere, the daemon leaves the pending fork untouched. Check the
+daemon log and verify the original link target before restoring the link
+and restarting.
 
 ### Checkpoint JSON output
 
