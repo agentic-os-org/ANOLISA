@@ -78,7 +78,7 @@ const cordisPatch = readFileSync(
 assert.match(cordisPatch, /name:\s+['"]@anolisa\/dsh-tokenless['"]/)
 assert.doesNotMatch(cordisPatch, /name:\s+\.\/dist\/index\.js/)
 
-function register(config = {}) {
+function register(config = {}, hooks) {
   let callback
   let preTool
   let shellEnvContributor
@@ -96,7 +96,7 @@ function register(config = {}) {
       },
     },
   }
-  plugin.apply(ctx, config)
+  plugin.apply(ctx, config, hooks)
   assert.equal(typeof callback, 'function')
   callback.shellEnvContributor = shellEnvContributor
   callback.preTool = preTool
@@ -1169,6 +1169,48 @@ await attributedListener({
   signal: new AbortController().signal,
 }, success(), async () => ({ kind: 'accept' }))
 assert.deepEqual(requests()[0].request.attribution, { agent_id: 'custom-dsh' })
+
+// Optional hooks must never break fail-open or trigger duplicate telemetry reports.
+{
+  const original = success()
+  const decision = { kind: 'accept', content: original.content }
+  const events = []
+  const throwResolve = register({ tokenlessBin: binary }, {
+    resolveBinary() { throw new Error('resolver failed') },
+    onOperation(ev) { events.push(ev); throw new Error('telemetry failed') },
+  })
+  assert.strictEqual(await throwResolve(exec, original, async () => decision), decision)
+  assert.equal(events.length, 1)
+  assert.match(events[0].error.message, /resolver failed/)
+
+  const skipEvents = []
+  const skipListener = register({ tokenlessBin: binary }, {
+    resolveBinary() { return undefined },
+    onOperation(ev) { skipEvents.push(ev); throw new Error('telemetry failed') },
+  })
+  assert.strictEqual(await skipListener(exec, original, async () => decision), decision)
+  assert.equal(skipEvents.length, 1)
+  assert.equal(skipEvents[0].skipped, 'binary_unavailable')
+
+  process.env.TOKENLESS_TEST_MODE = 'applied'
+  const okEvents = []
+  const throwOnOk = register({ tokenlessBin: binary }, {
+    onOperation(ev) { okEvents.push(ev); throw new Error('telemetry failed') },
+  })
+  const applied = await throwOnOk(exec, original, async () => ({ kind: 'accept' }))
+  assert.deepEqual(applied.content, [{ type: 'text', text: '{"ok":true}' }])
+  assert.equal(okEvents.length, 1)
+  assert.equal(okEvents[0].response.disposition, 'applied')
+
+  process.env.TOKENLESS_TEST_MODE = 'fail'
+  const errEvents = []
+  const throwOnErr = register({ tokenlessBin: binary }, {
+    onOperation(ev) { errEvents.push(ev); throw new Error('telemetry failed') },
+  })
+  assert.strictEqual(await throwOnErr(exec, original, async () => decision), decision)
+  assert.equal(errEvents.length, 1)
+  assert.ok(errEvents[0].error)
+}
 
 console.log('native DSH adapter tests passed')
 NODE
