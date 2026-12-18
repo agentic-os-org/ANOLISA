@@ -107,17 +107,21 @@ def response(data: dict) -> ToolResult:
         skip()
     tool = data.get("tool_name", "unknown")
     raw = data.get("tool_response", "")
+    wrapper = raw if isinstance(raw, dict) else None
+    if isinstance(raw, str):
+        decoded = try_parse_json(raw)
+        # A serialized tool payload can also use "isError" as a business field.
+        if isinstance(decoded, dict) and (
+            "llmContent" in decoded or "returnDisplay" in decoded
+        ):
+            wrapper = decoded
     value = raw
-    if isinstance(raw, dict):
-        visible = raw.get("llmContent")
+    if wrapper is not None:
+        visible = wrapper.get("llmContent")
         if visible is None:
-            visible = raw.get("returnDisplay")
+            visible = wrapper.get("returnDisplay")
         if visible is not None:
             value = visible
-    elif isinstance(raw, str):
-        wrapper = try_parse_json(raw)
-        if isinstance(wrapper, dict) and wrapper.get("llmContent") is not None:
-            value = wrapper["llmContent"]
     if isinstance(value, str) and is_skill_file(value):
         skip()
     envelope = value
@@ -150,7 +154,7 @@ def response(data: dict) -> ToolResult:
     status = result_status(
         data.get("status", ""),
         data.get("is_error") is True
-        or (isinstance(raw, dict) and raw.get("isError") is True),
+        or (wrapper is not None and wrapper.get("isError") is True),
         process_result(value) if tool in SHELL_TOOLS else None,
     )
     return ToolResult(
