@@ -13,6 +13,7 @@ regex: |-
   |\bdill\.(load|loads)\s*\(
   |\bcPickle\.(load|loads)\s*\(
   |\byaml\.load\s*\((?![^)]*Loader\s*=)
+  |\byaml\.load\s*\((?:[^()]|\([^()]*\)|\()*\bLoader\s*=\s*(?:\w+\.)*C?(?:Unsafe)?Loader\b
   |\byaml\.(unsafe_load|full_load)\s*\(
   |\bmarshal\.(load|loads)\s*\(
   |\bshelve\.open\s*\(

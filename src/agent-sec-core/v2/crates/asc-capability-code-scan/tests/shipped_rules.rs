@@ -901,3 +901,50 @@ fn indented_persistence_boundaries_remain_exact() {
         assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
     }
 }
+
+/// `yaml.load` with a Loader that constructs arbitrary Python objects is the
+/// same operation as `yaml.unsafe_load`; the `Loader=` keyword must not switch
+/// the rule off for those loaders.
+#[test]
+fn yaml_load_with_an_unsafe_loader_is_reported() {
+    for code in [
+        "yaml.unsafe_load(f)",
+        "yaml.load(f)",
+        "yaml.load(f, Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=yaml.Loader)",
+        "yaml.load(f, Loader=yaml.CLoader)",
+        "yaml.load(f, Loader=yaml.CUnsafeLoader)",
+        "yaml.load(open(path), Loader=yaml.UnsafeLoader)",
+        "yaml.load(f, Loader=UnsafeLoader)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "py-unsafe-deserialization"),
+            "{code:?} must be reported: {:?}",
+            result.findings
+        );
+    }
+
+    for code in [
+        "yaml.load(f, Loader=yaml.SafeLoader)",
+        "yaml.load(f, Loader=yaml.CSafeLoader)",
+        "yaml.load(f, Loader=yaml.BaseLoader)",
+        "yaml.load(f, Loader=yaml.FullLoader)",
+        "yaml.safe_load(f)",
+    ] {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .all(|f| f.rule_id != "py-unsafe-deserialization"),
+            "{code:?} uses a restricted loader and must stay quiet: {:?}",
+            result.findings
+        );
+    }
+}
