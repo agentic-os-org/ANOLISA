@@ -195,6 +195,19 @@ def _unwrap_cosh_shell_text(
     if _STDERR_SECTION_SEP in body:
         stdout_part, stderr_part = body.rsplit(_STDERR_SECTION_SEP, 1)
         if stdout_part:
+            # Compress stderr when stdout is below the 200-character text
+            # compression floor and stderr can benefit. A short stdout must
+            # not hide a long stderr log from Core; the other stream and its
+            # section marker are restored verbatim.
+            if len(stdout_part) < 200 <= len(stderr_part):
+                return (
+                    stderr_part,
+                    lambda compressed: (
+                        f"{prefix}{stdout_part}{_STDERR_SECTION_SEP}"
+                        f"{compressed}{suffix}"
+                    ),
+                    exit_code,
+                )
             return (
                 stdout_part,
                 lambda compressed: (

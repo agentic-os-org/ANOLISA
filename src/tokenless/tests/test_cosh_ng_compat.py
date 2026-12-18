@@ -918,6 +918,31 @@ class TestCoshNGCompressResponseIntegration(CompressHookTestCase):
                         f"{banner}{framed.replace(stream, stream[:20], 1)}",
                     )
 
+    def test_longer_stderr_is_compressed_without_losing_short_stdout(self):
+        """A short stdout must not hide a compressible stderr stream from Core."""
+        stdout = "ok\n"
+        stderr = "build log: " + "e" * 500
+        framed = f"{stdout}\n[stderr]\n{stderr}"
+        stdin_data = {
+            "tool_name": "shell",
+            "tool_response": {
+                "llmContent": framed,
+                "returnDisplay": "shell",
+            },
+        }
+
+        out = self._run_hook(
+            stdin_data,
+            env_overrides={"COSH_NG_VERSION": "0.21.0"},
+        )
+
+        request = json.loads((self.home / "request.json").read_text())
+        self.assertEqual(request["input"]["content"], stderr)
+        self.assertEqual(
+            out["hookSpecificOutput"]["updatedToolResponse"],
+            f"{stdout}\n[stderr]\n{stderr[:20]}",
+        )
+
     def test_cosh_ng_stderr_marker_inside_stdout_splits_at_the_last_one(self):
         """The last ``[stderr]`` marker opens the stderr section, even in stdout.
 
