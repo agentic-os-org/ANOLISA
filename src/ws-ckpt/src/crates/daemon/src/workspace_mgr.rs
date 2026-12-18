@@ -11,8 +11,8 @@ use ws_ckpt_common::{
     SnapshotMeta, WorkspacePolicy, LIVE_CHILD,
 };
 
-use crate::index_store;
 use crate::state::{normalize_registration_path, DaemonState};
+use crate::{fork_recovery, index_store};
 
 /// Checkpoint created inside a forked workspace, and the name of the durable
 /// record that ties it back to the snapshot it was forked from.
@@ -48,14 +48,12 @@ pub(crate) struct ForkHop {
 /// durable record of where the workspace came from.
 async fn write_fork_origin(dir: &std::path::Path, origin: &ForkOrigin) -> anyhow::Result<()> {
     let json = serde_json::to_vec_pretty(origin).context("failed to serialize fork provenance")?;
-    let path = dir.join(FORK_ORIGIN_FILE);
-    let tmp = dir.join(format!("{FORK_ORIGIN_FILE}.tmp"));
-    tokio::fs::write(&tmp, json)
-        .await
-        .with_context(|| format!("failed to write {}", tmp.display()))?;
-    tokio::fs::rename(&tmp, &path)
-        .await
-        .with_context(|| format!("failed to publish {}", path.display()))
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        ws_ckpt_common::persist::atomic_write(&dir, FORK_ORIGIN_FILE, &json, None)
+    })
+    .await
+    .context("fork provenance writer failed")?
 }
 
 /// Re-points the children of `removed_ws_id` at that workspace's own source.
@@ -829,10 +827,9 @@ async fn reserve_ws_id(
 
 /// Create an independent workspace from `snapshot` of `workspace`.
 ///
-/// Publication order is: forked writable subvolume, registration symlink,
-/// initial read-only checkpoint, provenance record, index, registration. Every
-/// step that can fail before the registration has a compensating cleanup, so a
-/// rejected or interrupted fork never exposes a half-registered workspace.
+/// Persist the initial checkpoint, index, origin and pending registration
+/// before publishing the link. Once published, user writes must survive even
+/// if the daemon exits before the manifest is committed.
 pub async fn fork(
     state: &Arc<DaemonState>,
     workspace: &str,
@@ -1084,7 +1081,7 @@ pub async fn fork(
             },
         );
         index.head = Some(FORK_INITIAL_SNAPSHOT_ID.to_string());
-        index_store::save(&index_dir, &index).await?;
+        index_store::save_durable(&index_dir, &index).await?;
 
         let origin = ForkOrigin {
             source_ws_id: source_ws_id.clone(),
@@ -1095,6 +1092,9 @@ pub async fn fork(
         write_fork_origin(&index_dir, &origin)
             .await
             .context("failed to persist fork provenance")?;
+        fork_recovery::prepare(state, &ws_id, &destination_path)
+            .await
+            .context("failed to persist pending fork registration")?;
         Ok::<SnapshotIndex, anyhow::Error>(index)
     }
     .await;
@@ -1133,6 +1133,16 @@ pub async fn fork(
 
     // The destination resolves from here on, so nothing below may delete it or
     // the subvolume: anything reachable is the operator's data now.
+    let pending = |error: anyhow::Error| {
+        error_resp(
+            ErrorCode::InternalError,
+            format!(
+                "fork {ws_id} was published at {destination_path:?} but registration is pending: \
+                 {error:#}. Keep the link and data at {subvol_path:?} intact. Resolve the error, \
+                 restart the daemon and check 'ws-ckpt status -w {ws_id}' before retrying."
+            ),
+        )
+    };
     if let Err(error) = state.register_workspace_with_policy(
         ws_id.clone(),
         destination_path.clone(),
@@ -1140,34 +1150,7 @@ pub async fn fork(
         WorkspacePolicy::default(),
         false,
     ) {
-        return Err(error.context(format!(
-            concat!(
-                "forked data remains at {} and is linked from {}, but the workspace ",
-                "could not be registered; remove that link and subvolume before retrying"
-            ),
-            subvol_path.display(),
-            destination_path.display()
-        )));
-    }
-
-    drop(_wsid_guard);
-    drop(init_guard);
-
-    let mut warnings: Vec<String> = Vec::new();
-    if let Err(error) = state.save_manifest().await {
-        // The workspace is usable, but a restart would not find it. Report that
-        // instead of returning a clean success or destroying what the operator
-        // can already use.
-        warnings.push(format!(
-            concat!(
-                "the workspace works, but its registration could not be written to ",
-                "the state manifest: {:#}. After a daemon restart it may report ",
-                "as not found even though {} and its data remain; fix the manifest ",
-                "or remove that link and subvolume before forking again"
-            ),
-            error,
-            destination_path.display()
-        ));
+        return Ok(pending(error));
     }
 
     match crate::fs_watcher::WorkspaceWatcher::start(&destination_path) {
@@ -1175,6 +1158,14 @@ pub async fn fork(
         Err(error) => warn!("Failed to start watcher for {}: {}", ws_id, error),
     }
 
+    // Keep the lifecycle locks through persistence so recovery or unregister
+    // cannot remove this identity while we commit it.
+    if let Err(error) = state.save_manifest().await {
+        return Ok(pending(error.context("could not save the state manifest")));
+    }
+    fork_recovery::complete(&index_dir).await;
+    drop(_wsid_guard);
+    drop(init_guard);
     crate::backends::btrfs_common::warmup_snapshot_metadata(&subvol_path).await;
     info!(
         "workspace forked: {} -> {} at {} (initial checkpoint {})",
@@ -1190,7 +1181,7 @@ pub async fn fork(
         source_ws_id,
         source_snapshot_id,
         initial_snapshot_id: FORK_INITIAL_SNAPSHOT_ID.to_string(),
-        warnings,
+        warnings: Vec::new(),
     })
 }
 
@@ -4286,57 +4277,261 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn fork_manifest_failure_reports_a_recoverable_warning() {
-        let temp = tempfile::tempdir().unwrap();
-        let (state, _backend, source_path, destination) = fork_fixture(&temp).await;
-        // Fail before atomic_write can rename the manifest into place.
-        let blocked = temp.path().join("state/state.json.tmp");
-        tokio::fs::create_dir_all(&blocked).await.unwrap();
-
-        let response = fork(
-            &state,
-            &source_path.to_string_lossy(),
-            "snap",
-            &destination.to_string_lossy(),
+    async fn restart_from_manifest(state: Arc<DaemonState>) -> Arc<DaemonState> {
+        let config = state.config_snapshot();
+        let backend = state.backend.clone();
+        let state_dir = state.state_dir.clone();
+        drop(state);
+        let manifest = ws_ckpt_common::persist::load_state(&state_dir)
+            .unwrap()
+            .unwrap();
+        Arc::new(
+            DaemonState::rebuild_from_persisted(&manifest, config, backend, state_dir, "persisted")
+                .await
+                .unwrap(),
         )
-        .await
-        .unwrap();
-        let warnings = match response {
-            Response::ForkOk { warnings, .. } => warnings,
-            other => panic!("expected ForkOk, got {other:?}"),
-        };
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("could not be written to the state manifest"),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings[0].contains("may report as not found"),
-            "the warning must say what a restart would look like: {warnings:?}"
-        );
+    }
 
-        // A persistence failure must not take the usable workspace away.
-        assert!(state.get_by_path(&destination).is_some());
+    #[tokio::test]
+    async fn interrupted_fork_keeps_writes_and_sibling_isolated_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source_path, destination) = fork_fixture(&temp).await;
+        let source = source_path.to_string_lossy().to_string();
+        let healthy_path = temp.path().join("work/healthy");
+        tokio::fs::write(source_path.join("payload"), "source-live")
+            .await
+            .unwrap();
+        let healthy_id = fork_ok_id(
+            fork(&state, &source, "snap-1", &healthy_path.to_string_lossy())
+                .await
+                .unwrap(),
+        );
+        tokio::fs::write(healthy_path.join("payload"), "healthy-write")
+            .await
+            .unwrap();
+
+        // Halt the request after publication, before even a failed save can
+        // return a response or run an error handler.
+        let paused = state.pause_manifest_writes().await;
+        let request = tokio::spawn({
+            let state = state.clone();
+            let dest = destination.to_string_lossy().into_owned();
+            async move { fork(&state, &source, "snap-1", &dest).await }
+        });
+        let id = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(id) = state.wsid_for_exact_registration_path(&destination) {
+                    break id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fork was never published");
+        assert_ne!(id, healthy_id);
         assert_eq!(
             tokio::fs::read_to_string(destination.join("payload"))
                 .await
                 .unwrap(),
             "v1"
         );
+        tokio::fs::write(destination.join("payload"), "fork-write")
+            .await
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        drop(paused);
 
-        // Once the manifest can be written again the registration persists.
-        tokio::fs::remove_dir(&blocked).await.unwrap();
-        state.save_manifest().await.unwrap();
+        let manifest = ws_ckpt_common::persist::load_state(&state.state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(manifest
+            .workspaces
+            .iter()
+            .any(|entry| entry.ws_id == healthy_id));
+        assert!(!manifest.workspaces.iter().any(|entry| entry.ws_id == id));
+        let rebuilt = restart_from_manifest(state).await;
+        let saved = ws_ckpt_common::persist::load_state(&rebuilt.state_dir)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            tokio::fs::read_to_string(temp.path().join("state/state.json"))
-                .await
-                .unwrap()
-                .matches("ws-")
-                .count()
-                > 0,
-            true
+            saved
+                .workspaces
+                .iter()
+                .filter(|entry| entry.ws_id == id && entry.workspace_path == destination)
+                .count(),
+            1
         );
+        let rebuilt = restart_from_manifest(rebuilt).await;
+        assert_eq!(rebuilt.all_workspaces().len(), 3);
+        for (ws_id, path, expected) in [
+            ("ws-source", &source_path, "source-live"),
+            (&healthy_id, &healthy_path, "healthy-write"),
+            (&id, &destination, "fork-write"),
+        ] {
+            let workspace = rebuilt.get_by_wsid(ws_id).unwrap();
+            assert!(rebuilt.exact_registration_is_current(path, ws_id, &workspace));
+            assert_eq!(
+                tokio::fs::read_to_string(path.join("payload"))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        let workspace = rebuilt.get_by_wsid(&id).unwrap();
+        let workspace = workspace.read().await;
+        assert_eq!(
+            workspace.index.head.as_deref(),
+            Some(FORK_INITIAL_SNAPSHOT_ID)
+        );
+        assert!(workspace.index.snapshots[FORK_INITIAL_SNAPSHOT_ID].pinned);
+        let origin: ForkOrigin = serde_json::from_slice(
+            &tokio::fs::read(rebuilt.index_dir(&id).join(FORK_ORIGIN_FILE))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(origin.source_ws_id, "ws-source");
+        assert_eq!(origin.source_snapshot_id, "snap-1");
+        assert_eq!(
+            backend.fork_calls.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    async fn fork_with_blocked_manifest(
+        state: &Arc<DaemonState>,
+        destination: &std::path::Path,
+    ) -> (String, PathBuf) {
+        state.save_manifest().await.unwrap();
+        let blocked = state.state_dir.join("state.json.tmp");
+        tokio::fs::create_dir(&blocked).await.unwrap();
+        let response = fork(state, "ws-source", "snap", &destination.to_string_lossy())
+            .await
+            .unwrap();
+        let id = state.wsid_for_exact_registration_path(destination).unwrap();
+        match response {
+            Response::Error {
+                code: ErrorCode::InternalError,
+                message,
+            } => {
+                assert!(message.contains("registration is pending"), "{message}");
+                assert!(message.contains("state manifest"), "{message}");
+                assert!(
+                    message.contains(&format!("ws-ckpt status -w {id}")),
+                    "{message}"
+                );
+            }
+            other => panic!("expected incomplete registration, got {other:?}"),
+        }
+        (id, blocked)
+    }
+
+    #[tokio::test]
+    async fn fork_manifest_failure_reports_pending_and_survives_repeated_restarts() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, _, _, destination) = fork_fixture(&temp).await;
+        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
+        assert_eq!(
+            tokio::fs::read_to_string(destination.join("payload"))
+                .await
+                .unwrap(),
+            "v1"
+        );
+        tokio::fs::write(destination.join("payload"), "pending-write")
+            .await
+            .unwrap();
+        let rebuilt = restart_from_manifest(state).await;
+        assert!(rebuilt.get_by_wsid(&id).is_some());
+        assert!(rebuilt.index_dir(&id).join("fork-pending.json").is_file());
+        tokio::fs::remove_dir(&blocked).await.unwrap();
+        let rebuilt = restart_from_manifest(rebuilt).await;
+        assert!(!rebuilt.index_dir(&id).join("fork-pending.json").exists());
+        let saved = ws_ckpt_common::persist::load_state(&rebuilt.state_dir)
+            .unwrap()
+            .unwrap();
+        assert!(saved
+            .workspaces
+            .iter()
+            .any(|entry| entry.ws_id == id && entry.workspace_path == destination));
+        assert_eq!(
+            tokio::fs::read_to_string(destination.join("payload"))
+                .await
+                .unwrap(),
+            "pending-write"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_recovery_never_publishes_missing_or_retargeted_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, source, destination) = fork_fixture(&temp).await;
+        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
+        tokio::fs::remove_dir(blocked).await.unwrap();
+        tokio::fs::remove_file(&destination).await.unwrap();
+        let rebuilt = restart_from_manifest(state).await;
+        crate::util::ensure_symlinks(&rebuilt).await;
+        assert!(rebuilt.get_by_wsid(&id).is_none());
+        assert!(tokio::fs::symlink_metadata(&destination).await.is_err());
+
+        tokio::fs::symlink(&source, &destination).await.unwrap();
+        let rebuilt = restart_from_manifest(rebuilt).await;
+        crate::util::ensure_symlinks(&rebuilt).await;
+        assert!(rebuilt.get_by_path(&destination).is_none());
+        assert_eq!(tokio::fs::read_link(&destination).await.unwrap(), source);
+        assert!(rebuilt.index_dir(&id).join("fork-pending.json").is_file());
+        assert_eq!(
+            tokio::fs::read_to_string(backend.data_root().join(&id).join("payload"))
+                .await
+                .unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn fork_recovery_requires_matching_metadata_and_replays_only_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let (state, backend, _, destination) = fork_fixture(&temp).await;
+        let (id, blocked) = fork_with_blocked_manifest(&state, &destination).await;
+        let dir = state.index_dir(&id);
+        let pending = dir.join("fork-pending.json");
+        let record = tokio::fs::read(&pending).await.unwrap();
+        tokio::fs::remove_dir(blocked).await.unwrap();
+
+        let mut index = index_store::load(&dir).await.unwrap();
+        index.workspace_path = temp.path().join("work/other");
+        index_store::save(&dir, &index).await.unwrap();
+        let state = restart_from_manifest(state).await;
+        assert!(state.get_by_wsid(&id).is_none());
+        assert!(pending.is_file());
+
+        index.workspace_path = destination.clone();
+        index_store::save(&dir, &index).await.unwrap();
+        let origin = dir.join(FORK_ORIGIN_FILE);
+        let original = tokio::fs::read(&origin).await.unwrap();
+        tokio::fs::write(&origin, b"{").await.unwrap();
+        let state = restart_from_manifest(state).await;
+        assert!(state.get_by_wsid(&id).is_none());
+        assert!(pending.is_file());
+        assert_eq!(
+            tokio::fs::read_link(&destination).await.unwrap(),
+            backend.data_root().join(&id)
+        );
+
+        tokio::fs::write(origin, original).await.unwrap();
+        let state = restart_from_manifest(state).await;
+        assert!(state.get_by_wsid(&id).is_some());
+        assert!(!pending.exists());
+
+        // Simulate a crash after the manifest rename and before marker removal.
+        tokio::fs::write(&pending, record).await.unwrap();
+        let state = restart_from_manifest(state).await;
+        assert_eq!(state.all_workspaces().len(), 2);
+        assert_eq!(
+            state.wsid_for_exact_registration_path(&destination),
+            Some(id)
+        );
+        assert!(!pending.exists());
     }
 
     #[tokio::test]

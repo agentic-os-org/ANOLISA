@@ -685,6 +685,8 @@ impl DaemonState {
             );
         }
 
+        crate::fork_recovery::reconcile(&state).await?;
+
         // Reconcile both sides of a crash between backend mutation and index save.
         for ws_id in state.workspace_ids() {
             if let Some(ws_arc) = state.get_by_wsid(&ws_id) {
@@ -763,6 +765,12 @@ impl DaemonState {
             index_dir
         );
         Ok(Some((index, policy)))
+    }
+
+    /// Hold the real persistence boundary while a test interrupts a request.
+    #[cfg(test)]
+    pub(crate) async fn pause_manifest_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.manifest_save_lock.lock().await
     }
 
     /// Save current runtime state to state.json (atomic write+rename+fsync)
@@ -1811,6 +1819,7 @@ impl DaemonState {
             Self::rebuild_single_workspace(&state, &ws_id).await?;
         }
 
+        crate::fork_recovery::reconcile(&state).await?;
         Ok(state)
     }
 
