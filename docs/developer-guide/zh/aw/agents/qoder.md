@@ -61,6 +61,16 @@ target/debug/aw service stop --config crates/aw-service/examples/aw.qoder.yaml
   （短策略 `best_effort` 或 `effects: [observe]` + `on_error: report`）。原生 `PreCompact` 在单一预算内等待观察步骤，
   共用操作 ID，仅传递会话与触发方式（不含正文、路径或自定义指令），失败不阻止压缩。print、预装与可重载入口未开放此事件。
 
+## 恢复已保存的会话
+
+上一个进程退出后，在原工作目录用已保存的会话 ID 启动 Qoder。
+在上面的 `aw run` 启动命令末尾加上 `-- --resume <id>`。
+如果已预装启动 Hook，直接运行 `qodercli --resume <id>`。
+
+Qoder 恢复会话历史。AW 按本次启动的策略处理新输入和工具调用。
+Provider 收到的事件保留原会话 ID。AW 也接受 `--resume=<id>`，
+拒绝空 ID、未指定 ID 的 `--resume`、`-r`、`--continue` 和 `-c`。
+
 ## 单次工具审批
 
 独立 `qoder` CLI 适配器在受管启动、预装启动 Hook 与 TUI 附着下均拒绝 `permission.request` 与 `tool.before` `ask`
@@ -93,7 +103,7 @@ qoder -p 'Review this harmless prompt.'
 target/debug/aw update --config aw.yaml --instance INSTANCE_ID
 ```
 
-   print 请求保持启动时的策略；自定义设置源、关闭 Hook、worktree、恢复会话与远程入口不在范围内。
+   print 请求保持启动时的策略；自定义设置源、关闭 Hook、worktree 与远程入口不在范围内。
 
 3. 全部进程退出（异常退出需待 Service 清理完成）后，无损移除安装：
 
@@ -152,4 +162,4 @@ target/debug/aw run --config ./aw.yaml --agent qoder --native-settings ./qoder.s
 
 - **不支持顺序输入改写链**：若前置命令返回 `updatedInput`，后续收到变更输入的 AW 回调将按 `on_error` 拒绝。
 - **拒绝冲突参数与范围**：AW 拒绝直接传 `--settings`、`--setting-sources`、`--headless-fast-hooks` 与禁用 Hook 的设置。
-  自定义配置根目录、恢复／远程会话与 worktree 不在当前范围内。短选项须拆分传入，并在目标工作目录启动。
+  自定义配置根目录、远程会话与 worktree 不在当前范围内。短选项须拆分传入，并在目标工作目录启动。
