@@ -684,8 +684,9 @@ aw service serve --config /absolute/aw.yaml --state-dir /absolute/private/state
 | --- | --- |
 | `await instance.connect()` | 执行一次有界连接尝试。仅在 `native_fallback` 下传输不可用或登记未完成时返回 `false`。 |
 | `instance.start()` | 启动单一后台重连循环。通过 `state` 与 `lastError` 查看状态。 |
-| `await instance.stop()` | 停止后台重连。不影响共享 Service 与原生 daemon。 |
-| `await instance.close()` | 停止重连并释放本应用的 Scope 与登记。不影响 Service 与 daemon。 |
+| `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
+| `await instance.retryRelease()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
+| `await instance.close()` | 停止后台工作，尝试释放所有剩余 Scope 和实例登记。原生 daemon 和共享 Service 继续运行。 |
 
 ## 可用性与任务归属
 

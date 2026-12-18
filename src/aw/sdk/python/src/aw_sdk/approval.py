@@ -4,10 +4,12 @@ import asyncio
 import inspect
 import json
 import re
+from collections.abc import Callable
+from contextvars import copy_context
 from copy import deepcopy
 from decimal import Decimal
-from threading import Event
-from typing import Any, Callable
+from threading import Event, Thread
+from typing import Any
 
 from aw_sdk._source_helpers import reply_directive
 from aw_sdk.transport import AwError, rpc
@@ -117,8 +119,78 @@ def resolve_acp_permission_response(
     raise AwError("invalid_acp_permission")
 
 
+async def _present_sync(
+    callback: Callable, request: dict, cancel: Event, slots: asyncio.BoundedSemaphore
+) -> Any:
+    # A presenter can ignore cancellation. Keep it out of the loop's executor,
+    # which asyncio.run() joins during shutdown.
+    loop = asyncio.get_running_loop()
+    response = loop.create_future()
+
+    def deliver(value: Any, error: BaseException | None) -> None:
+        if response.done():
+            if inspect.iscoroutine(value):
+                value.close()
+        elif error is None:
+            response.set_result(value)
+        elif isinstance(error, StopIteration):
+            response.set_exception(
+                RuntimeError("approval presenter raised StopIteration")
+            )
+        else:
+            response.set_exception(error)
+
+    def run() -> None:
+        try:
+            value, error = callback(request, cancel), None
+        except BaseException as exc:  # noqa: BLE001 - Relay to the loop.
+            value, error = None, exc
+        finally:
+            # Only the callback's return frees capacity, even if its waiter left.
+            try:
+                loop.call_soon_threadsafe(slots.release)
+                loop.call_soon_threadsafe(deliver, value, error)
+            except RuntimeError:
+                # The application can close its loop before a cancelled prompt returns.
+                if inspect.iscoroutine(value):
+                    value.close()
+
+    await slots.acquire()
+    try:
+        Thread(target=copy_context().run, args=(run,), daemon=True).start()
+    except RuntimeError:
+        slots.release()  # No worker started.
+        raise
+    try:
+        return await response
+    except asyncio.CancelledError:
+        # Cancellation can race with delivery of a coroutine before we await it.
+        if not response.cancelled() and response.exception() is None:
+            value = response.result()
+            if inspect.iscoroutine(value):
+                value.close()
+        raise
+
+
 async def present_approvals(
     endpoint: str, identity: dict, instance_id: str, callback: Callable
+) -> None:
+    await _present_approvals(
+        endpoint, identity, instance_id, callback, _presenter_slots()
+    )
+
+
+def _presenter_slots() -> asyncio.BoundedSemaphore:
+    # Synchronous callbacks can outlive a polling session after stop or reconnect.
+    return asyncio.BoundedSemaphore(4)
+
+
+async def _present_approvals(
+    endpoint: str,
+    identity: dict,
+    instance_id: str,
+    callback: Callable,
+    slots: asyncio.BoundedSemaphore,
 ) -> None:
     active = {}
     asynchronous = inspect.iscoroutinefunction(callback) or (
@@ -141,7 +213,7 @@ async def present_approvals(
                 if asynchronous:
                     response = await callback(request, cancel)
                 else:
-                    response = await asyncio.to_thread(callback, request, cancel)
+                    response = await _present_sync(callback, request, cancel, slots)
                     if inspect.isawaitable(response):
                         response = await response
                 if isinstance(response, str):

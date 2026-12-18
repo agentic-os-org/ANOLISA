@@ -88,6 +88,10 @@ python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-
 和 `install(routes)` 回调（可选：`cwd`、`environment`、`config`、`timeout_ms`、`reconnect_ms`），
 确保 `cwd` 与原生 Agent 工作目录一致。
 
+每个 Python `Instance` 最多同时执行 4 个同步 `on_approval_requested` 回调。
+收到取消信号后，请让回调尽快返回。回调返回前会一直占用名额，即使调用
+`stop()` 和 `start()` 重启实例或实例自动重连也是如此。4 个名额都被占用时，新审批请求会等待空闲名额。
+
 ### 在专用 Python 线程执行文件操作
 
 将 [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py) 复制到应用。
@@ -224,8 +228,9 @@ finally:
 | --- | --- |
 | `await instance.connect()` | 执行一次连接尝试。 |
 | `instance.start()` | 启动单一后台重连循环（通过 `state`、`last_error` 查看状态）。 |
-| `await instance.stop()` | 停止后台重连。 |
-| `await instance.close()` | 释放持有的任务与登记，不影响原生 App 与共享 Service。 |
+| `await instance.stop()` | 停止重连，暂停后台重试，等待当前释放操作结束。其余待释放任务留在队列中。调用 `instance.start()` 或 `instance.listen()` 恢复后台重试。 |
+| `await instance.retry_release()` | 手动重试释放队列中的任务，每次最多处理 4 项，首次失败时结束本轮重试。后台重试暂停期间仍可调用。 |
+| `await instance.close()` | 停止后台工作，尝试释放所有剩余任务和实例登记。应用和共享 Service 继续运行。 |
 | `await instance.task()` / `await task.invoke_native(hook, payload)` | 打开 Task 并调用原生路由，返回 `(code, stdout_bytes, stderr_bytes)`；务必在 `finally` 或 `async with` 中关闭。 |
 
 - **可用性与超时**：模式与策略约束同 [TypeScript SDK](native-sdk.md#可用性与任务归属)。

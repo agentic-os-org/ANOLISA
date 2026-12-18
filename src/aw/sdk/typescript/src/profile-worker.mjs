@@ -33,6 +33,14 @@ async function checkInstalled() {
 const opening = openProfileConnection(options, startup.signal, checkInstalled);
 opening.catch(() => {});
 const requests = new Map();
+let cleanupFailure;
+
+async function release(key) {
+  const session = requests.get(key);
+  requests.delete(key);
+  await session?.close();
+}
+
 parentPort.on("message", async ({ operation, args, port, wait }) => {
   let active;
   function respond(reply) {
@@ -40,7 +48,11 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
     port.postMessage(reply);
   }
   const cancel = new AbortController();
-  port.on("message", () => cancel.abort());
+  port.once("message", () => {
+    cancel.abort();
+    if (wait && operation === "acquire")
+      release(args[0]).catch((error) => { cleanupFailure ??= error; });
+  });
   try {
     let value;
     if (operation === "close") {
@@ -49,6 +61,7 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
         if (error.code === "source_cleanup_unconfirmed") throw error;
       });
       await binding?.source.close(...args);
+      if (cleanupFailure) throw cleanupFailure;
     } else {
       const { session, acquire } = await opening;
       if (operation === "prepare") {
@@ -58,9 +71,7 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
         requests.set(args[0], active);
         value = profileStatus(active);
       } else if (operation === "release") {
-        const active = requests.get(args[0]);
-        requests.delete(args[0]);
-        await active?.close();
+        await release(args[0]);
       } else {
         active = session ?? requests.get(args.shift());
         const options = { ...args.at(-1), signal: cancel.signal };
@@ -72,6 +83,7 @@ parentPort.on("message", async ({ operation, args, port, wait }) => {
     respond({ error: packProfileError(error) });
   } finally {
     if (wait) notify();
-    port.close();
+    // The caller closes its end after reading the reply or posting a late cancel.
+    if (!wait || operation !== "acquire") port.close();
   }
 });

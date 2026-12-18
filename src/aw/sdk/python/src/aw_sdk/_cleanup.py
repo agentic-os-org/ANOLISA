@@ -83,15 +83,34 @@ async def _run_release_loop(instance: "Instance", immediate: bool = False) -> No
     if immediate and not instance.closed and instance._releases:
         await asyncio.sleep(0)
         if not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
-            await instance.retry_release()
+            await retry_pending_releases(instance)
     while not instance.closed and not getattr(instance, "_release_paused", False) and instance._releases:
         await asyncio.sleep(min(instance.reconnect_ms, 1000) / 1000)
         if instance.closed or getattr(instance, "_release_paused", False) or not instance._releases:
             return
-        await instance.retry_release()
+        await retry_pending_releases(instance)
 
 
-async def retry_pending_releases(instance: "Instance") -> None:
+async def join_reconciliation(instance: "Instance") -> None:
+    """Wait for the shielded sweep unless it called stop itself."""
+    active = instance._reconciling
+    current = asyncio.current_task()
+    if active is None or active is current:
+        return
+    # Task.close() runs the release in a child that the sweep itself awaits.
+    pending = next(iter(instance._releases), None)
+    if getattr(pending, "_closing", None) is current:
+        return
+    try:
+        await asyncio.shield(active)
+    finally:
+        if active.done() and instance._reconciling is active:
+            instance._reconciling = None
+
+
+async def retry_pending_releases(
+    instance: "Instance", *, allow_paused: bool = False
+) -> None:
     if instance.closed or not instance._releases:
         return
     active = getattr(instance, "_reconciling", None)
@@ -102,6 +121,8 @@ async def retry_pending_releases(instance: "Instance") -> None:
             limit = min(len(instance._releases), 4)
             for _ in range(limit):
                 if instance.closed or not instance._releases:
+                    break
+                if instance._release_paused and not allow_paused:
                     break
                 task = next(iter(instance._releases))
                 if task.closed or task.connection.get("released"):
@@ -147,12 +168,8 @@ async def retry_pending_releases(instance: "Instance") -> None:
                 if not task.closed:
                     break
 
-        active = instance._reconciling = asyncio.create_task(sweep())
-    try:
-        await asyncio.shield(active)
-    finally:
-        if active.done() and getattr(instance, "_reconciling", None) is active:
-            instance._reconciling = None
+        instance._reconciling = asyncio.create_task(sweep())
+    await join_reconciliation(instance)
 
 
 async def detach_instance_control(instance: "Instance") -> None:

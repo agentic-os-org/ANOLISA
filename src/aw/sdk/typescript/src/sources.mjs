@@ -31,7 +31,7 @@ export const DEFAULT_MAX_STREAM_ITEMS = 1024;
 const WRAPPED = Symbol("aw.source.wrapped");
 
 export class SourceDenied extends AwError {
-  constructor(event, { sessionId, callId, turnId, toolName } = {}) {
+  constructor(event, { sessionId, callId, turnId, toolName, toolExecuted } = {}) {
     super("source_denied", { transport: false });
     this.name = "SourceDenied";
     this.event = event;
@@ -39,6 +39,7 @@ export class SourceDenied extends AwError {
     this.callId = callId;
     this.turnId = turnId;
     this.toolName = toolName;
+    if (typeof toolExecuted === "boolean") this.toolExecuted = toolExecuted;
   }
 }
 

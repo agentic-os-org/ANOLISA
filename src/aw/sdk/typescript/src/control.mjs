@@ -239,16 +239,18 @@ export function scheduleReleaseRetry(
     return;
   instance.releaseTimer = setTimeout(() => {
     instance.releaseTimer = undefined;
-    if (!instance.closed && !instance.releasePaused) void instance.retryRelease();
+    if (!instance.closed && !instance.releasePaused)
+      void retryPendingReleases(instance);
   }, delayMs);
   instance.releaseTimer.unref();
 }
 
-export function retryPendingReleases(instance) {
+export function retryPendingReleases(instance, { allowPaused = false } = {}) {
   if (instance.closed || !instance.releases.size) return Promise.resolve();
   instance.reconciling ??= (async () => {
     const limit = Math.min(instance.releases.size, 4);
     for (let i = 0; i < limit && !instance.closed; i++) {
+      if (instance.releasePaused && !allowPaused) break;
       const [task] = instance.releases;
       if (!task) break;
       try {
@@ -335,10 +337,8 @@ export async function releaseTask(task) {
       }
     }
   }
-  const firstFailure = !task.instance.releases.has(task);
   task.instance.tasks.delete(task);
   if (!confirmedGone && !connection.released && !task.closed) {
-    if (firstFailure) task.instance.releasePaused = false;
     task.environment = {};
     task.pendingReleaseError = failure;
     task.instance.releases.delete(task);

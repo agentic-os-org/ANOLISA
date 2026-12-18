@@ -1,6 +1,7 @@
 """Exercise the packaged Claude worker entry with actual offline CLI output."""
 
 import asyncio
+from collections.abc import Callable
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -245,6 +246,73 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await bridge.callback({"hook_event_name": "PostToolUse",
                                                    "tool_use_id": "call"}, "call", {}), {})
             bridge._transport.assert_awaited_once()
+
+    async def test_optional_pretool_keeps_host_and_aw_matchers_separate(self) -> None:
+        with self.sdk_stubs() as Options:
+            from aw_sdk_claude import ResidentClaude
+            from claude_agent_sdk import ClaudeSDKClient
+
+            worker = ResidentClaude(
+                endpoint="/tmp/aw-optional.sock",
+                target="app",
+                availability="native_fallback",
+            )
+            hook = {
+                "event": "tool.before",
+                "step": "observe",
+                "assurance": "best_effort",
+                "on_error": "report",
+                "budget_ms": 100,
+                "replace_result": False,
+            }
+            routes = {"hooks": [hook]}
+            worker.instance.state = "ready"
+            worker.instance.connection = {"routes": routes}
+            task = AsyncMock()
+
+            async def open_task(*, install: Callable, **kwargs: object) -> AsyncMock:
+                self.assertTrue(install(routes))
+                return task
+
+            worker.instance.task = open_task
+            local = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": {"file_path": "local.txt"},
+                }
+            }
+            host = AsyncMock(return_value=local)
+            client = worker.create_client(
+                Options(hooks={"PreToolUse": [{"hooks": [host]}]})
+            )
+            with (
+                patch.object(ClaudeSDKClient, "connect", new=AsyncMock(), create=True),
+                patch.object(
+                    ClaudeSDKClient, "disconnect", new=AsyncMock(), create=True
+                ),
+            ):
+                await client.connect()
+                try:
+                    first, second = client.options.hooks["PreToolUse"]
+                    (native,) = first["hooks"]
+                    (observe,) = second["hooks"]
+                    self.assertIs(native, host)
+                    payload = {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Read",
+                        "tool_use_id": "call",
+                        "tool_input": {},
+                    }
+                    for result in [(0, b"", b""), (2, b'"deny"', b"")]:
+                        task.invoke_native.return_value = result
+                        self.assertEqual(await native(payload, "call", {}), local)
+                        self.assertEqual(await observe(payload, "call", {}), {})
+                    self.assertEqual(await observe(payload, "mismatch", {}), {})
+                    self.assertEqual(task.invoke_native.await_count, 2)
+                    task.invoke_native.side_effect = AwError("ECONNRESET")
+                    self.assertEqual(await observe(payload, "call", {}), {})
+                finally:
+                    await client.disconnect()
 
     async def test_attached_optional_post_survives_transport_loss(self) -> None:
         with self.sdk_stubs() as Options:
