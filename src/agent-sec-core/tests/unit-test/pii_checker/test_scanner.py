@@ -708,3 +708,17 @@ def test_access_key_secret_short_value_spellings_are_consistent(text: str) -> No
     result = _scan(text, source="tool_output", redact_output=True)
     assert result["verdict"] == "deny", f"{text}: {result}"
     assert "aliyun_access_key_secret" in _types(result), f"{text}: {result}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "client_secret=short123",
+        "secret-key=short123",
+    ],
+)
+def test_short_non_access_key_secret_field_values_stay_exempt(text: str) -> None:
+    # Only access-key field names are exempt from the minimum-length rule in
+    # the other direction: other short secret-field values are still skipped.
+    result = _scan(text, source="tool_output", redact_output=True)
+    assert "generic_secret_field" not in _types(result), f"{text}: {result}"
