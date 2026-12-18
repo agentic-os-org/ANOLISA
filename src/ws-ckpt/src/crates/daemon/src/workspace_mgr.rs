@@ -173,18 +173,25 @@ async fn orphan_storage_paths(
 
 // ── init ──
 
-pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+pub(crate) fn validate_init_workspace(workspace: &str) -> Option<Response> {
     if workspace.trim().is_empty() {
-        return Ok(error_resp(
+        return Some(error_resp(
             ErrorCode::InvalidPath,
             "workspace path is empty",
         ));
     }
     if !std::path::Path::new(workspace).is_absolute() {
-        return Ok(error_resp(
+        return Some(error_resp(
             ErrorCode::InvalidPath,
             "init requires an absolute workspace path",
         ));
+    }
+    None
+}
+
+pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<Response> {
+    if let Some(error) = validate_init_workspace(workspace) {
+        return Ok(error);
     }
     let workspace = strip_trailing_slashes(workspace);
     // Lock before resolving aliases or observing the rename-to-symlink gap.
@@ -192,7 +199,10 @@ pub async fn init(state: &Arc<DaemonState>, workspace: &str) -> anyhow::Result<R
     // concurrent initialization of unrelated workspaces becomes necessary.
     let init_guard = state.init_lock.lock().await;
 
-    if state.resolve_workspace(workspace).await.is_some() {
+    if let Some(existing) = state.resolve_workspace(workspace).await {
+        if let Some(error) = state.detached_registration_error(&existing).await {
+            return Ok(error);
+        }
         return Ok(error_resp(
             ErrorCode::AlreadyInitialized,
             format!("workspace is already registered: {workspace}"),
@@ -1080,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_rejects_relative_path_before_bootstrap() {
+    async fn dispatch_init_rejects_relative_path_before_bootstrap() {
         let tmpdir = tempfile::tempdir().unwrap();
         let state_dir = tmpdir.path().join("state");
         let state = Arc::new(DaemonState::new(
@@ -1090,7 +1100,13 @@ mod tests {
         ));
 
         for relative in ["ws-123abc", "../sibling", "./sibling"] {
-            let resp = init(&state, relative).await.unwrap();
+            let resp = crate::dispatcher::dispatch(
+                &state,
+                ws_ckpt_common::Request::Init {
+                    workspace: relative.to_string(),
+                },
+            )
+            .await;
             match resp {
                 Response::Error { code, message } => {
                     assert_eq!(code, ErrorCode::InvalidPath, "input {relative:?}");
@@ -1527,7 +1543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn init_registered_but_regular_dir_returns_already_initialized() {
+    async fn init_registered_but_regular_dir_returns_detached_registration_error() {
         let state = Arc::new(DaemonState::new(
             test_config(),
             test_backend(),
@@ -1546,14 +1562,18 @@ mod tests {
         let resp = init(&state, &path).await.unwrap();
         match resp {
             Response::Error { code, message } => {
-                assert_eq!(code, ErrorCode::AlreadyInitialized);
+                assert_eq!(code, ErrorCode::InternalError);
                 assert!(
-                    message.contains("already registered"),
-                    "hint missing: {message}"
+                    message.contains("no longer a workspace symlink"),
+                    "detach cause missing: {message}"
+                );
+                assert!(
+                    message.contains("ws-ckpt recover"),
+                    "recovery hint missing: {message}"
                 );
             }
-            _ => panic!(
-                "expected AlreadyInitialized for registered workspace whose symlink was replaced"
+            other => panic!(
+                "expected detached registration error for registered workspace whose symlink was replaced, got {other:?}"
             ),
         }
     }

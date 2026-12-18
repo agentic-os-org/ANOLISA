@@ -108,10 +108,18 @@ pub(crate) async fn dispatch_with_context(
 
     let reverse_list = matches!(request, Request::ListPageReverse { .. });
     let result = match request {
-        Request::Init { workspace } => match state.ensure_bootstrapped().await {
-            Err(e) => Err(e),
-            Ok(()) => crate::workspace_mgr::init(state, &workspace).await,
-        },
+        Request::Init { workspace } => {
+            // The IPC entry point must reject invalid paths before bootstrap can
+            // initialize storage; workspace_mgr repeats this guard for direct
+            // callers and future dispatch paths.
+            if let Some(error) = crate::workspace_mgr::validate_init_workspace(&workspace) {
+                return error;
+            }
+            match state.ensure_bootstrapped().await {
+                Err(e) => Err(e),
+                Ok(()) => crate::workspace_mgr::init(state, &workspace).await,
+            }
+        }
         Request::Checkpoint {
             workspace,
             id,
