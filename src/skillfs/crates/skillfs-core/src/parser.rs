@@ -242,7 +242,7 @@ fn parse_frontmatter(
             // Name validation
             validate_name(&meta.name, issues);
             // Description fallback
-            if meta.description.is_empty() {
+            if meta.description.trim().is_empty() {
                 meta.description = extract_first_paragraph(body);
                 issues.push("missing description".to_string());
             }

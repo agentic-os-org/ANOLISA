@@ -97,7 +97,7 @@ pub fn parse_skill_file_with_limit(path: &Path, max_size: usize) -> Result<Skill
 - `parse_skill_md` 永远返回 `SkillEntry`，不会因为 frontmatter 或正文格式问题返回 `Err`。
 - 文件 I/O 错误和超大文件由 `ParseError` 表示。
 - 缺失 `name` 时回退到目录名。
-- 缺失 `description` 时回退到正文首段。
+- 缺失、为空或仅包含空白字符的 `description` 时回退到正文首段，并标记为降级解析（Degraded）；非空白描述保留原文。
 - `## Parameters` 和 `## Returns` 会被解析成结构化列表。
 - 解析质量通过 `ParseStatus` 表示。
 
