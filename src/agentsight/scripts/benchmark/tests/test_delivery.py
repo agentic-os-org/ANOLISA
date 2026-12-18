@@ -179,6 +179,54 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(any(path.name == "anolisa" for path in stage.rglob("*")))
         self.assertFalse((self.source / "packaging/anolisa").exists())
 
+    def test_install_core_enforcer_start_checks_the_runtime_kernel(self):
+        stage = self.base / "stage"
+        self.enforcer.write_text('#!/bin/sh\nprintf "enforcer executed\\n"\nexit 23\n')
+        self.receipt.write_text(hashlib.sha256(self.enforcer.read_bytes()).hexdigest())
+        result = self.make("install-core", f"DESTDIR={stage}", f"ENFORCER_BIN={self.enforcer}")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        unit = (stage / "usr/lib/systemd/system/agentsight-enforcer.service").read_text()
+        command = next(
+            line.removeprefix("ExecStart=")
+            for line in unit.splitlines()
+            if line.startswith("ExecStart=")
+        )
+        executable, *args = shlex.split(command)
+        self.assertEqual((executable, args), ("/usr/bin/agentsight-start", ["--enforcer"]))
+        uname = self.base / "uname"
+        uname.write_text('#!/bin/sh\n[ "$1" = -r ] && printf "%s\\n" "$TEST_KERNEL_RELEASE"\n')
+        uname.chmod(0o755)
+        env = dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}")
+
+        cases = (
+            ("7.0.0-44-generic", False),
+            ("7.0.0-1025-aiext2604", False),
+            ("7.0-rc1", False),
+            ("7.0", False),
+            ("", False),
+            ("5.10.134-19.2.an8.x86_64", True),
+            ("6.6.100-0606100-generic", True),
+            ("7.1.0", True),
+            ("7.10.0", True),
+        )
+        for release, starts_enforcer in cases:
+            with self.subTest(release=release):
+                run = subprocess.run(
+                    [str(stage / executable.lstrip("/")), *args],
+                    env=dict(env, TEST_KERNEL_RELEASE=release),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if not starts_enforcer:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertIn("enforcer not started", run.stderr)
+                    self.assertEqual(run.stdout, "")
+                else:
+                    self.assertEqual(run.returncode, 23, run.stderr)
+                    self.assertEqual(run.stdout, "enforcer executed\n")
+
     def test_namespace_and_independent_binary_resource_roots(self):
         stage = self.base / "custom"
         result = self.make(
@@ -196,7 +244,7 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue((stage / "opt/vendor/share/work/agentsight/LICENSE").is_file())
         self.assertTrue((stage / "srv/adapters/dsh/lib/index.js").is_file())
         self.assertIn(
-            "ExecStart=/srv/bin/agentsight-enforcer",
+            "ExecStart=/srv/bin/agentsight-start --enforcer",
             (stage / "srv/units/agentsight-enforcer.service").read_text(),
         )
         self.assertIn(
@@ -442,13 +490,13 @@ class DeliveryTests(unittest.TestCase):
         self.assertIn("/usr/bin/agentsight trace &", launcher)
         self.assertIn("/usr/bin/agentsight serve --host 0.0.0.0 &", launcher)
         self.assertEqual((generated / "agentsight-start.sh").stat().st_mode & 0o777, 0o755)
-        for name, binary in (
+        for name, command in (
             ("agentsight.service", "agentsight-start"),
-            ("agentsight-enforcer.service", "agentsight-enforcer"),
+            ("agentsight-enforcer.service", "agentsight-start --enforcer"),
         ):
             with self.subTest(asset=name):
                 unit = generated / name
-                self.assertIn(f"ExecStart=/usr/bin/{binary}", unit.read_text())
+                self.assertIn(f"ExecStart=/usr/bin/{command}", unit.read_text().splitlines())
                 self.assertEqual(unit.stat().st_mode & 0o777, 0o644)
 
     def test_source_launcher_workers_read_the_installed_configuration(self):

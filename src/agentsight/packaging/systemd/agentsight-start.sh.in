@@ -4,6 +4,21 @@
 # exits. Deliberately no `set -e`: wait returns non-zero whenever a signal
 # arrives or a worker fails, and both cases are handled explicitly below.
 
+if [[ ${1:-} == --enforcer ]]; then
+    if ! kernel_release=$(uname -r) || [[ -z $kernel_release ]]; then
+        printf 'AgentSight: cannot determine kernel release; enforcer not started.\n' >&2
+        exit 0
+    fi
+    case "$kernel_release" in
+        7.0|7.0.*|7.0-*)
+            printf 'AgentSight: Linux %s is observation-only; enforcer not started (eBPF verifier incompatibility).\n' \
+                "$kernel_release" >&2
+            exit 0
+            ;;
+    esac
+    exec "$(dirname -- "$0")/agentsight-enforcer"
+fi
+
 start_workers() {
     @AGENTSIGHT_COMMAND@ trace@CONFIG_ARGUMENT@ &
     TRACE_PID=$!
