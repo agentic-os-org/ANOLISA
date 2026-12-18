@@ -13,6 +13,7 @@ call, which is per-turn (one user message), not per-session.
 
 from __future__ import annotations
 
+import re
 import secrets
 import threading
 from datetime import datetime, timezone
@@ -37,6 +38,7 @@ from .tools import TOOLS, check_ws_ckpt_available
 
 _last_user_message: dict[str, str] = {}
 _msg_lock = threading.Lock()
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 # ---------------------------------------------------------------------------
@@ -58,9 +60,11 @@ def _warn_checkpoint_skipped(reason: str) -> None:
 
 
 def _init_already_registered(output: CommandOutput) -> bool:
-    """Return True only for the CLI's confirmed AlreadyInitialized response."""
-    combined = f"{output.stdout}\n{output.stderr}"
-    return output.exit_code != 0 and "Error [AlreadyInitialized]:" in combined
+    """Return True only for a CLI error line that confirms registration."""
+    combined = _ANSI_ESCAPE_RE.sub("", f"{output.stdout}\n{output.stderr}")
+    return output.exit_code != 0 and any(
+        line.startswith("Error [AlreadyInitialized]:") for line in combined.splitlines()
+    )
 
 
 def _resolve_workspace_or_skip(

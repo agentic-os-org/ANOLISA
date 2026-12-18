@@ -588,6 +588,28 @@ class TestOnSessionStart:
         assert mgr.init_workspace.call_count == 2
         assert mgr.create_checkpoint.call_count == 2
 
+    def test_already_initialized_requires_an_error_line_prefix(self):
+        import hermes as h
+
+        marker = "Error [AlreadyInitialized]:"
+        assert h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=f"\x1b[31m{marker} workspace is already registered\x1b[0m",
+            )
+        )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo {marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
+
     def test_cron_lock_timeout_prints_lockdir_and_recovery(
         self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]
     ):

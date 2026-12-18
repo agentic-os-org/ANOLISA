@@ -1093,11 +1093,12 @@ mod tests {
     async fn dispatch_init_rejects_relative_path_before_bootstrap() {
         let tmpdir = tempfile::tempdir().unwrap();
         let state_dir = tmpdir.path().join("state");
-        let state = Arc::new(DaemonState::new(
-            test_config(),
-            test_backend(),
-            state_dir.clone(),
+        let backend = Arc::new(crate::backends::btrfs_base::BtrfsBaseBackend::new(
+            tmpdir.path().join("btrfs-mount"),
+            crate::backends::btrfs_base::BtrfsBaseScenario::InPlace,
         ));
+        let data_root = backend.data_root().to_path_buf();
+        let state = Arc::new(DaemonState::new(test_config(), backend, state_dir.clone()));
 
         for relative in ["ws-123abc", "../sibling", "./sibling"] {
             let resp = crate::dispatcher::dispatch(
@@ -1121,6 +1122,10 @@ mod tests {
         assert!(
             !state_dir.exists(),
             "relative init must not bootstrap daemon state"
+        );
+        assert!(
+            !data_root.exists(),
+            "relative init must not initialize backend storage"
         );
     }
 
