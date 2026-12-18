@@ -572,6 +572,34 @@ impl FrameworkDriver for QwenPawDriver {
     }
 }
 
+/// Only a first, unpublished install with just the two profile references
+/// can drop its receipt without any filesystem cleanup. Unknown publication
+/// history, backups and extra resources stay on the fully checked path.
+pub(super) fn unpublished_plugin_location(claim: &AdapterClaim) -> Option<(&str, &Path)> {
+    let DriverPayload::QwenPaw(payload) = &claim.driver_payload else {
+        return None;
+    };
+    if claim.framework != "qwenpaw"
+        || claim.claim_schema != CLAIM_SCHEMA_VERSION
+        || claim.driver_schema != DRIVER_SCHEMA_VERSION
+        || !payload.never_published
+        || payload.home_resource != RES_HOME
+        || payload.plugin_resource != RES_PLUGIN
+        || claim.resources.len() != 2
+        || !claim.materialized_files.is_empty()
+        || ownership_token(claim).is_err()
+    {
+        return None;
+    }
+    let ClaimResourceKind::ExternalPath { path } = &claim.resource(RES_PLUGIN)?.kind else {
+        return None;
+    };
+    let expected = claim_home(claim)?
+        .join("plugins")
+        .join(claim.plugin_id.as_ref()?);
+    (path == &expected).then_some((RES_PLUGIN, path.as_path()))
+}
+
 fn completed_disable(claim: &AdapterClaim, mut messages: Vec<String>) -> DisableReport {
     // The manager will remove the receipt. Report its recorded backup paths
     // before dropping the only record of copies intentionally left on disk.

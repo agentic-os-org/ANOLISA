@@ -1474,7 +1474,26 @@ impl AdapterManager {
         // Re-validate the receipt before acting on it (forged-state guard).
         let mut claim_allowed_roots = driver.allowed_external_roots(&ctx);
         trust.extend_allowed_roots(&framework, &mut claim_allowed_roots);
-        claim.validate_with_trust(
+        // A never-published QwenPaw destination may now be a foreign link.
+        // Validate its location (including ancestors), not its target. Keep
+        // the normal receipt and integrity checks for everything else.
+        let mut validation_claim;
+        let checked = if let Some((id, path)) = super::qwenpaw::unpublished_plugin_location(&claim)
+        {
+            use super::claim::{ClaimValidationError, validate_external_link_location};
+            validate_external_link_location(path, &claim_allowed_roots).map_err(|source| {
+                ClaimValidationError::ExternalPath {
+                    id: id.to_string(),
+                    source,
+                }
+            })?;
+            validation_claim = claim.clone();
+            validation_claim.resources.retain(|r| r.id != id);
+            &validation_claim
+        } else {
+            &claim
+        };
+        checked.validate_with_trust(
             &self.layout,
             &claim_allowed_roots,
             &trust.target_roots,
