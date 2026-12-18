@@ -8,7 +8,15 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, number, read_json
+from .model import (
+    ReportError,
+    Row,
+    count,
+    digest,
+    harness_error_note,
+    number,
+    read_json,
+)
 
 
 def selected_ids(arm):
@@ -274,7 +282,7 @@ def load(path, input_index=1):
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":
                     row.notes.append(
-                        f"{len(error_ids)} 个已提交任务缺少 harness 判定；不发布解决率"
+                        harness_error_note(len(error_ids))
                         if error_ids
                         else "选定任务保留在分母清单中；未完成评分不发布解决率"
                     )

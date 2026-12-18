@@ -926,6 +926,55 @@ def test_harness_error_score_conflicts_with_scored_copy(tmp_path, reverse):
         combine(load(paths[0]) + load(paths[1]))
 
 
+def test_duplicate_windows_render_one_canonical_error_note_in_any_order(tmp_path):
+    import shutil
+
+    from reportgen.l4 import load
+
+    base = l4_snapshot(tmp_path / "base", run_id="shared-run")
+    arm = base / "out/repeat-1/arm-b"
+    ids = ["fixture", "harness-error", "harness-error-2"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    snapshots = [base]
+    for name in ("errored-one", "errored-two"):
+        copy = tmp_path / name
+        shutil.copytree(base, copy)
+        snapshots.append(copy)
+    score_l4_snapshot(base, ["fixture"])
+    score_l4_snapshot(snapshots[1], ["fixture"], ["harness-error"])
+    score_l4_snapshot(snapshots[2], ["fixture"], ["harness-error", "harness-error-2"])
+
+    rendered = []
+    for index, order in enumerate(
+        ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+    ):
+        paths = [snapshots[i] for i in order]
+        rows = combine(load(paths[0]) + load(paths[1]) + load(paths[2]))
+        assert len(rows) == 1 and rows[0].observations == 3
+        assert rows[0].task["resolved"] is None and rows[0].task["status"] == "unscored"
+        assert rows[0].task["harness_errors"] == 2
+        documents = generate(
+            parser().parse_args(
+                [
+                    "--l4",
+                    str(paths[0]),
+                    "--l4",
+                    str(paths[1]),
+                    "--l4",
+                    str(paths[2]),
+                    "--out",
+                    str(tmp_path / f"generated-{index}"),
+                ]
+            )
+        )
+        rendered.append(documents["tokenless-report_zh.md"])
+    assert all(text == rendered[0] for text in rendered)
+    assert rendered[0].count("个已提交任务缺少 harness 判定；不发布解决率") == 1
+    assert "2 个已提交任务缺少 harness 判定；不发布解决率" in rendered[0]
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" not in rendered[0]
+
+
 def test_l3_source_document_is_fingerprinted_once(tmp_path, monkeypatch):
     from reportgen import loaders
 

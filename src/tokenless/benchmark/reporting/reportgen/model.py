@@ -5,9 +5,17 @@
 import hashlib
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+
+HARNESS_ERROR_NOTE_SUFFIX = " 个已提交任务缺少 harness 判定；不发布解决率"
+HARNESS_ERROR_NOTE_RE = re.compile(r"\d+" + re.escape(HARNESS_ERROR_NOTE_SUFFIX))
+
+
+def harness_error_note(count):
+    return f"{count}{HARNESS_ERROR_NOTE_SUFFIX}"
 
 
 class ReportError(ValueError):
@@ -182,6 +190,17 @@ def combine(rows):
                         for note in existing.notes
                         if note != "选定任务保留在分母清单中；未完成评分不发布解决率"
                     ]
+                final_errors = count(existing.task.get("harness_errors")) or 0
+                if final_errors > 0:
+                    existing.notes = [
+                        note
+                        for note in existing.notes
+                        if not (
+                            isinstance(note, str)
+                            and HARNESS_ERROR_NOTE_RE.fullmatch(note)
+                        )
+                    ]
+                    existing.notes.append(harness_error_note(final_errors))
     windows = {}
     for row in grouped.values():
         if row.layer == "l4":

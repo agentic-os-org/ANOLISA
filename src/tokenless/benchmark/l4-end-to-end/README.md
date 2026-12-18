@@ -516,12 +516,9 @@ failures before a patch reaches `preds.json` remain unresolved. A submitted
 patch listed in `error_ids` has no harness verdict: it remains `unscored`, is
 excluded from the model-failure ranking, appears in
 `instances_erroring_most_often`, and suppresses the affected repeat and pooled
-rate until a later report grades it. The rendered report likewise stays
-unscored when any observation of an input window lists `error_ids`, reports the
-error count, and restores the rate only after a later validated report regrades
-the cell (replacing the errored report or dropping the stale errored snapshot);
-reportgen merges duplicate input windows and keeps the window unscored if any
-observation lists `error_ids`. `prediction_verification` describes only
+rate until a later report grades it. Rendered reports follow the same rule for
+duplicate input windows as documented in `benchmark/reporting/README.md`.
+`prediction_verification` describes only
 whether the report is bound to the current predictions; score completeness is
 reported by `evaluation_complete`. Shards with only `run/run_metadata.json` stay
 in the pool before an evaluation arrives. Its `ended_at` records completion when

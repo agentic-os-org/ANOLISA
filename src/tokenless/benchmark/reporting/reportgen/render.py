@@ -6,6 +6,7 @@ import re
 from collections import defaultdict
 from statistics import median
 
+from .model import HARNESS_ERROR_NOTE_RE
 from .privacy import anonymous, safe_choice
 from .statistics import describe, independent, percentile, summary
 from .terms import (
@@ -114,12 +115,9 @@ def limitations(row):
     for note in dict.fromkeys(row.notes):
         if note in allowed:
             visible.append(note)
-        elif isinstance(note, str) and re.fullmatch(
-            r"实例计量可读；不认证完整费用；未选中任务计量已排除：\d+", note
-        ):
-            visible.append(note)
-        elif isinstance(note, str) and re.fullmatch(
-            r"\d+ 个已提交任务缺少 harness 判定；不发布解决率", note
+        elif isinstance(note, str) and (
+            re.fullmatch(r"实例计量可读；不认证完整费用；未选中任务计量已排除：\d+", note)
+            or HARNESS_ERROR_NOTE_RE.fullmatch(note)
         ):
             visible.append(note)
         else:
