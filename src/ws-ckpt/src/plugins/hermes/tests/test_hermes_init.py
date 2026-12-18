@@ -609,6 +609,16 @@ class TestOnSessionStart:
                 ),
             )
         )
+        assert not h._init_already_registered(
+            CommandOutput(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "Error [InternalError]: workspace registered but detached at "
+                    f"'demo\u2028{marker} copy'; run ws-ckpt recover"
+                ),
+            )
+        )
 
     def test_cron_lock_timeout_prints_lockdir_and_recovery(
         self, tmp_path, monkeypatch, capsys: pytest.CaptureFixture[str]

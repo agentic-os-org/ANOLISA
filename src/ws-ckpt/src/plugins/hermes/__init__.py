@@ -60,11 +60,11 @@ def _warn_checkpoint_skipped(reason: str) -> None:
 
 
 def _init_already_registered(output: CommandOutput) -> bool:
-    """Return True only for a CLI error line that confirms registration."""
-    combined = _ANSI_ESCAPE_RE.sub("", f"{output.stdout}\n{output.stderr}")
-    return output.exit_code != 0 and any(
-        line.startswith("Error [AlreadyInitialized]:") for line in combined.splitlines()
-    )
+    """Return True only when the CLI's first diagnostic confirms registration."""
+    if output.exit_code == 0:
+        return False
+    stderr = _ANSI_ESCAPE_RE.sub("", output.stderr)
+    return stderr.startswith("Error [AlreadyInitialized]:")
 
 
 def _resolve_workspace_or_skip(
