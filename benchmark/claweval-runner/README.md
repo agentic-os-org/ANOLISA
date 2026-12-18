@@ -296,6 +296,12 @@ the explicit port on a loopback host. Remote hosts, paths, queries, and fragment
 are preserved. When the converter uses saved data, it records the same worker URL
 in `audit_snapshot` without making another request.
 
+For a single task with mock services, `ce-runner run` saves the audit data in
+`audit_snapshots/` under the trace directory before stopping the services.
+If all audit requests fail, the snapshot contains `{}`. Conversion uses that
+empty snapshot so a later run cannot supply actions for this task. If the
+snapshot cannot be saved, the run stops before grading.
+
 ### Batch Cross-Task Isolation
 
 In batch mode, each task's deny list also includes other tasks' MCP server names (`claw-eval-mock-<other_task>__*`), preventing one agent from calling another task's mock services.

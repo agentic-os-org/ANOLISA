@@ -8,27 +8,32 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+import httpx
 import pytest
 
 
-@pytest.mark.parametrize("cli_error", ["", "cli_exit_17: gateway unavailable"])
-def test_sandbox_grades_only_completed_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cli_error: str
-) -> None:
-    """local_grader_files must persist when env_snapshot is empty, and audit
-    data must be fetched before mock services are torn down."""
+def _run_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    cli_error: str = "",
+    audit_status: int = 200,
+) -> tuple[dict, list[str]]:
     from ce_runner import infra as infra_mod
     from ce_runner import sandbox as sandbox_mod
     from ce_runner import session_trace_converter as conv_mod
 
     task_dir = tmp_path / "task"
     (task_dir / "fixtures").mkdir(parents=True)
-    expected_bytes = b'{"answer": 42}'
-    (task_dir / "fixtures" / "expected.json").write_bytes(expected_bytes)
+    (task_dir / "fixtures" / "expected.json").write_bytes(b'{"answer": 42}')
     task_yaml = task_dir / "task.yaml"
-    task_yaml.write_text("task_id: T_SANDBOX\nservices: []\n", encoding="utf-8")
+    task_yaml.write_text(
+        "task_id: T_SANDBOX\nservices:\n  - name: calendar\n"
+        "    reset_endpoint: http://localhost:9101/calendar/reset\n",
+        encoding="utf-8",
+    )
     trace_dir = tmp_path / "traces"
-    trace_dir.mkdir()
+    trace_dir.mkdir(exist_ok=True)
 
     events: list[str] = []
 
@@ -72,6 +77,7 @@ def test_sandbox_grades_only_completed_sessions(
     )
     sys.modules["claw_eval.runner.sandbox_runner"].SandboxRunner = FakeSandboxRunner
 
+    monkeypatch.setattr(infra_mod, "kill_mcp_bridges", lambda *_a: None)
     monkeypatch.setattr(infra_mod, "configure_tools", lambda *_a, **_kw: ("agent1", None, None))
     monkeypatch.setattr(infra_mod, "cleanup_mock_services", lambda: events.append("cleanup_mock_services"))
     monkeypatch.setattr(infra_mod, "reset_services", lambda *_a, **_kw: None)
@@ -86,21 +92,37 @@ def test_sandbox_grades_only_completed_sessions(
     monkeypatch.setattr(sandbox_mod, "run_agent", run_cli)
     monkeypatch.setattr(sandbox_mod, "collect_env_snapshot", lambda *_a, **_kw: {})
 
-    def fake_fetch_audit(_task_data):
+    def get_audit(url, **kwargs):
+        later = "stop_container" in events
         events.append("fetch_audit_data")
-        return {"calendar": {"calls": [{"method": "POST"}]}}
+        return httpx.Response(
+            200 if later else audit_status,
+            request=httpx.Request("GET", url),
+            json={"calls": [{"method": "later" if later else "POST"}]},
+        )
 
-    monkeypatch.setattr(conv_mod, "fetch_audit_data", fake_fetch_audit)
-
+    monkeypatch.setattr(conv_mod.httpx, "get", get_audit)
     res = sandbox_mod.execute_task_sandbox(
         str(task_yaml), str(task_dir), str(trace_dir), model_config={}
     )
-    if cli_error:
-        assert res == {"task_id": "T_SANDBOX", "error": cli_error}
-        assert events[-2:] == ["cleanup_mock_services", "stop_container"]
-        assert "fetch_audit_data" not in events
-        assert list(trace_dir.iterdir()) == []
-        return
+    return res, events
+
+
+def test_failed_cli_skips_audit(tmp_path, monkeypatch):
+    cli_error = "cli_exit_17: gateway unavailable"
+    res, events = _run_sandbox(tmp_path, monkeypatch, cli_error=cli_error)
+
+    assert res == {"task_id": "T_SANDBOX", "error": cli_error}
+    assert events[-2:] == ["cleanup_mock_services", "stop_container"]
+    assert "fetch_audit_data" not in events
+    assert list((tmp_path / "traces").iterdir()) == []
+
+
+@pytest.mark.parametrize("audit_status", [200, 503])
+def test_single_task_converts_only_its_own_audit(tmp_path, monkeypatch, audit_status):
+    from ce_runner import session_trace_converter as converter
+
+    res, events = _run_sandbox(tmp_path, monkeypatch, audit_status=audit_status)
     assert "error" not in res
 
     # 1. local_grader_files persisted even though collect_env_snapshot returned {}
@@ -109,7 +131,7 @@ def test_sandbox_grades_only_completed_sessions(
     saved_snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
     entry = saved_snap["local_file:fixtures/expected.json"]
     assert entry["encoding"] == "base64"
-    assert base64.b64decode(entry["content"]) == expected_bytes
+    assert base64.b64decode(entry["content"]) == b'{"answer": 42}'
 
     # 2. audit data pre-fetched after start_mock_services and BEFORE teardown cleanup
     assert events == [
@@ -120,11 +142,61 @@ def test_sandbox_grades_only_completed_sessions(
         "cleanup_mock_services",
         "stop_container",
     ]
-    audit_path = res["audit_data_path"]
-    assert audit_path and Path(audit_path).is_file()
-    assert json.loads(Path(audit_path).read_text(encoding="utf-8")) == {
-        "calendar": {"calls": [{"method": "POST"}]}
+
+    # The converter must never see a different trial after teardown.
+    session = Path(res["session_file"])
+    session.write_text(
+        '{"type":"message","message":{"role":"assistant","content":"Done"}}\n',
+        encoding="utf-8",
+    )
+    trace = tmp_path / "trace.jsonl"
+    task = tmp_path / "task" / "task.yaml"
+    argv = ["converter", "--session", str(session), "--task-yaml", str(task)]
+    argv.extend(["--output", str(trace)])
+    if res["audit_data_path"]:
+        argv.extend(["--audit-data", res["audit_data_path"]])
+    monkeypatch.setattr(sys, "argv", argv)
+    converter.main()
+    records = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    audits = {
+        r["service_name"]: r["audit_data"]
+        for r in records
+        if r["type"] == "audit_snapshot"
     }
+    expected = (
+        {"calendar": {"calls": [{"method": "POST"}]}} if audit_status == 200 else {}
+    )
+    assert audits == expected
+    assert events.count("fetch_audit_data") == 1
+    assert (
+        json.loads(Path(res["audit_data_path"]).read_text(encoding="utf-8")) == expected
+    )
+
+
+def test_unwritable_audit_snapshot_stops_before_conversion(tmp_path, monkeypatch):
+    blocked = tmp_path / "traces" / "audit_snapshots"
+    blocked.parent.mkdir()
+    blocked.write_text("occupied", encoding="utf-8")
+
+    res, events = _run_sandbox(tmp_path, monkeypatch)
+
+    assert "audit_snapshots" in res.get("error", "")
+    assert events[-2:] == ["cleanup_mock_services", "stop_container"]
+
+
+def test_audit_capture_exception_cannot_enable_live_fetch(tmp_path, monkeypatch):
+    from ce_runner import session_trace_converter as converter
+
+    def fail_capture(_task):
+        raise RuntimeError()
+
+    monkeypatch.setattr(converter, "fetch_audit_data", fail_capture)
+    res, events = _run_sandbox(tmp_path, monkeypatch)
+
+    assert res.get("error") == "RuntimeError"
+    assert events[-2:] == ["cleanup_mock_services", "stop_container"]
 
 
 def test_attach_local_grader_files_before_save_writes_nonempty_snapshot(tmp_path: Path) -> None:
