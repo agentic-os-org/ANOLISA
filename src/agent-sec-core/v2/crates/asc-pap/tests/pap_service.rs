@@ -702,6 +702,46 @@ fn credential_scope_service() -> (
 }
 
 #[test]
+fn repeated_snapshot_reads_still_check_source_schema_and_associations() {
+    use asc_policy_types::{cedar::CedarPolicySource, policy::CredentialBinding};
+
+    let (pap, _) = service();
+    let source = CedarPolicySource {
+        schema: asc_policy_cedar::schema::embedded_reference(),
+        text: r#"forbid(principal, action == SecCore::Action::"file.read", resource is SecCore::File);"#.into(),
+    };
+    let mut policy = pap
+        .create_policy("file", &PolicySource::Cedar(source.clone()))
+        .unwrap();
+    asc_pap::validate_policy_snapshot(&policy).unwrap();
+    asc_pap::validate_policy_snapshot(&policy).unwrap();
+    policy.credential_bindings.push(CredentialBinding {
+        rule_id: "forged".into(),
+        pair_id: "pair".into(),
+    });
+    assert!(matches!(
+        asc_pap::validate_policy_snapshot(&policy),
+        Err(PapError::InvalidCedar(_))
+    ));
+    policy.credential_bindings.clear();
+    let mut stale = source.clone();
+    stale.schema.revision = Revision::new(1).unwrap();
+    let mut malformed = source;
+    malformed.text.push_str("invalid");
+    for changed in [
+        PolicySource::Cedar(stale),
+        PolicySource::Cedar(malformed),
+        credential_template(),
+    ] {
+        policy.template = changed;
+        assert!(matches!(
+            asc_pap::validate_policy_snapshot(&policy),
+            Err(PapError::InvalidCedar(_))
+        ));
+    }
+}
+
+#[test]
 fn invalid_credential_metadata_still_precedes_registration_and_persistence() {
     let (pap, repo, lifecycle, first) = credential_scope_service();
     let PolicySource::Cedar(source) = &first.template else {
