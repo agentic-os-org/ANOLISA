@@ -197,6 +197,16 @@ pub fn memory_import(
     }
 
     let clear_planned = strategy == ImportStrategy::Overwrite && !archive_is_malformed;
+    // Only a whole-store replacement requires a complete archive. The
+    // exporter counts memories separately from tasks. Check previews too.
+    if clear_planned && archive.total_memories != archive.memories.len() {
+        return Err(MemoryError::InvalidArgument(format!(
+            "cannot overwrite: AMA count mismatch (total_memories={}, memories length={})",
+            archive.total_memories,
+            archive.memories.len()
+        )));
+    }
+
     let backup_path = if clear_planned && !dry_run {
         let path = (|| -> Result<PathBuf> {
             let backup = crate::tools::memory_export::memory_export(

@@ -375,6 +375,48 @@ fn malformed_overwrite_does_not_treat_file_ancestors_as_cleared() {
 }
 
 #[test]
+fn overwrite_checks_the_memory_count_before_clearing() {
+    let (_tmp, svc) = setup();
+    svc.write("notes/keep.md", "ORIGINAL\n", false).unwrap();
+    let new_note = entry("notes/new.md");
+    for (declared, entries) in [(1, ""), (2, new_note.as_str()), (0, new_note.as_str())] {
+        let mut data: serde_json::Value = serde_json::from_str(&archive(entries)).unwrap();
+        data["total_memories"] = serde_json::json!(declared);
+        for dry_run in [true, false] {
+            let error = memory_import(&svc, &data.to_string(), ImportStrategy::Overwrite, dry_run)
+                .unwrap_err();
+            assert!(error.to_string().contains("total_memories"), "{error}");
+            assert_eq!(svc.read("notes/keep.md").unwrap(), "ORIGINAL\n");
+            assert!(!svc.mount.root.join("notes/new.md").exists());
+        }
+    }
+    assert!(
+        !std::fs::read_dir(&svc.mount.meta_dir).unwrap().any(|file| {
+            file.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("import-backup-")
+        })
+    );
+}
+
+#[test]
+fn overwrite_counts_memories_separately_from_tasks() {
+    let (_tmp, svc) = setup();
+    let mut data: serde_json::Value =
+        serde_json::from_str(&archive(&entry("notes/new.md"))).unwrap();
+    data["tasks"] = serde_json::json!([
+        {"path": "tasks/plan.md", "frontmatter": {}, "content": "Plan\n"}
+    ]);
+    let out = memory_import(&svc, &data.to_string(), ImportStrategy::Overwrite, false).unwrap();
+    assert!(
+        out.contains("2 imported") && out.contains("0 errors"),
+        "{out}"
+    );
+    assert_eq!(svc.read("tasks/plan.md").unwrap(), "Plan\n");
+}
+
+#[test]
 fn overwrite_persists_a_private_recoverable_backup() {
     let (_tmp, svc) = setup();
     svc.write("notes/keep.md", "ORIGINAL\n", false).unwrap();
