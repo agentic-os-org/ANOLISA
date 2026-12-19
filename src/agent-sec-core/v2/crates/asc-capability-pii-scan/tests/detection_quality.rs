@@ -860,3 +860,57 @@ fn compound_prefix_scanning_is_bounded_on_segmented_hyphen_runs() {
         "segmented names inside the bound stay detected"
     );
 }
+
+#[test]
+fn slack_xoxe_tokens_are_classified_and_redacted() {
+    let scanner = PiiScanner::new().unwrap();
+    let token = concat!(
+        "xoxe-",
+        "1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w"
+    );
+    let input = format!("leaked {token} in output");
+    let report = scanner
+        .scan(
+            &input,
+            &PiiScanOptions {
+                redact_output: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_ne!(report.verdict, Verdict::Pass);
+    assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    assert!(!report.redacted_text.unwrap().contains(token));
+
+    // Slack token-rotation config tokens use the xoxe.xoxp- form.
+    let rotation = concat!(
+        "xoxe.xoxp-",
+        "1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w"
+    );
+    let report = scanner
+        .scan(
+            rotation,
+            &PiiScanOptions {
+                redact_output: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(report.findings.iter().any(|f| f.pii_type == "api_key"));
+    assert!(!report.redacted_text.unwrap().contains(rotation));
+}
+
+#[test]
+fn slack_token_lookalikes_are_not_flagged() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        "xoxe-short",
+        "xoxz-1-Mi0yLTM0NTY3ODkwMTIzLTk4NzY1NDMyMTA5OC1hYmNkZWZnaGlqa2xtbm9w",
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions::default()).unwrap();
+        assert!(
+            !report.findings.iter().any(|f| f.pii_type == "api_key"),
+            "{input}"
+        );
+    }
+}
