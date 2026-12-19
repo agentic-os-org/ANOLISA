@@ -22,8 +22,10 @@ export const AgentHealthNotifier: React.FC = () => {
   const notifiedRef = useRef<Set<number>>(new Set());
   // A tick starts a request, but only a newer snapshot can supersede one.
   // Otherwise every response slower than the interval gets discarded.
+  // Failed polls leave appliedRef unchanged so an older success can still notify.
   const startedRef = useRef(0);
   const appliedRef = useRef(0);
+  const pendingRef = useRef(new Map<AbortController, ReturnType<typeof setTimeout>>());
 
   const addToast = useCallback((message: string) => {
     const id = ++toastIdRef.current;
@@ -35,6 +37,7 @@ export const AgentHealthNotifier: React.FC = () => {
     const token = ++startedRef.current;
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), 60_000);
+    pendingRef.current.set(controller, deadline);
     try {
       const data = await fetchAgentProcessHealth({ includeClients: true, signal: controller.signal });
       if (controller.signal.aborted || token <= appliedRef.current) return;
@@ -66,10 +69,12 @@ export const AgentHealthNotifier: React.FC = () => {
       // 通知是尽力而为的能力，接口失败时静默跳过本轮
     } finally {
       clearTimeout(deadline);
+      pendingRef.current.delete(controller);
     }
   }, [addToast, t]);
 
   useEffect(() => {
+    const pending = pendingRef.current;
     void poll();
     const timer = setInterval(poll, 10_000);
     return () => {
@@ -77,6 +82,11 @@ export const AgentHealthNotifier: React.FC = () => {
       // Unmount (or a StrictMode remount): invalidate any response that is
       // still in flight so it cannot raise toasts or mutate markers.
       appliedRef.current = startedRef.current;
+      pending.forEach((deadline, controller) => {
+        clearTimeout(deadline);
+        controller.abort();
+      });
+      pending.clear();
     };
   }, [poll]);
 
