@@ -27,6 +27,8 @@ sudo agentsight serve --host 0.0.0.0 --port 7396
 | 本机访问 `http://127.0.0.1:7396`（或 `localhost`） | 只读页面请求通常免认证；部分 API 仍需要凭据 |
 | 从其他机器访问 `http://<host>:7396` | 需要 Dashboard 令牌：URL 上带 `?token=<TOKEN>`、请求头 `Authorization: Bearer <TOKEN>`，或在登录框里输入 |
 
+读取 `/api/security/` 下的安全可观测数据需要启用 Dashboard 认证并提供有效凭据，本机访问也一样。请先登录，再打开安全可观测页面。各接口只接受各自支持的筛选参数，未知参数会返回 `400`。URL 中的 Dashboard 令牌仅用于本地认证。
+
 已保存的 Tokenless 记录列表即使从 loopback 访问也需要 Dashboard 凭据。这项变更约束
 元数据访问；现有页面、登录流程及统计计算保持不变。
 

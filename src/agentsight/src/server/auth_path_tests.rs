@@ -639,3 +639,48 @@ async fn configured_tokenless_savings_queries_require_credentials() {
         );
     }
 }
+
+#[actix_web::test]
+async fn security_proxy_reads_require_an_enabled_dashboard_credential() {
+    let fixture = AuthFixture::new();
+    let token = fixture.auth.token().unwrap();
+    let disabled = Arc::new(DashboardAuth::init(
+        &ServerAuthConfig { enabled: false },
+        &fixture.directory,
+    ));
+    for (auth, enabled) in [(Arc::clone(&fixture.auth), true), (disabled, false)] {
+        let app = awtest::init_service(
+            App::new()
+                .wrap(AuthMiddleware::new(auth))
+                .default_service(web::to(|| async { HttpResponse::NoContent().finish() })),
+        )
+        .await;
+        let local_read = |uri: &str| {
+            awtest::TestRequest::get()
+                .uri(uri)
+                .peer_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)))
+                .insert_header(("Host", "localhost"))
+        };
+        for uri in [
+            "/api/security",
+            "/api/security/status",
+            "/api/security/observability/timeline",
+        ] {
+            let response = awtest::call_service(&app, local_read(uri).to_request()).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let request = local_read("/api/security/status")
+            .insert_header(("Authorization", format!("Bearer {token}")))
+            .to_request();
+        let response = awtest::call_service(&app, request).await;
+        let expected = if enabled {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(response.status(), expected);
+        let response =
+            awtest::call_service(&app, local_read("/api/security-summary").to_request()).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    }
+}
