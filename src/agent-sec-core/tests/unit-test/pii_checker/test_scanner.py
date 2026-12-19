@@ -690,3 +690,110 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_field"),
+    [
+        ("db_password=abcdefghijklmnop1234", "..._password"),
+        ("DB_PASSWORD=sup3rs3cretPw9", "..._PASSWORD"),
+        ("MYSQL_ROOT_PASSWORD=anotherLongSecret1", "..._PASSWORD"),
+        ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI7TESTKEY2", "..._ACCESS_KEY"),
+        ("github_token=abcdefghijklmnop1234", "..._token"),
+        ("stripe_access_token=abcdefghijklmnop1234", "..._token"),
+        ("SESSION_TOKEN=compoundSessionValue9", "..._TOKEN"),
+        ("redis_password=replica-auth-secret9", "..._password"),
+        ("stripe_api_key=abcdefghijklmnop1234", "..._api_key"),
+        ('oauth-client-secret: "abcdefghijklmnop1234"', "..._secret"),
+        ("db_password：'abcdefghijklmnop1234'", "..._password"),
+        ("db-primary-replica-cache_pool_TOKEN=abcdefghijklmno9", "..._TOKEN"),
+        ("secret_key=abcdefghijklmnop1234", "secret_key"),
+        ("SECRET_KEY=django-insecure-example-key", "SECRET_KEY"),
+        ("private_key=abcdefghijklmnop1234", "private_key"),
+        ("PRIVATE_KEY=unencryptedkeymaterial1", "PRIVATE_KEY"),
+        ("auth_token=abcdefghijklmnop1234", "auth_token"),
+        ("AUTH_TOKEN=neutralAlphanumeric12", "AUTH_TOKEN"),
+        ("access_token=abcdefghijklmnop1234", "access_token"),
+        ("access-token=ya29.examplevalues123", "access-token"),
+    ],
+)
+def test_compound_and_suffixed_secret_field_names_are_detected(
+    text: str, expected_field: str
+) -> None:
+    result = _scan(text, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    secret_findings = [
+        f for f in result["findings"] if f["type"] == "generic_secret_field"
+    ]
+    assert len(secret_findings) == 1
+    assert secret_findings[0]["metadata"]["field"] == expected_field
+    assert result["redacted_text"] != text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "MAX_TOKEN_LIFETIME=3600",
+        "TOKEN_LIFETIME=3600",
+        "TOKEN_LIFETIME=abcdefghijklmnop1234",
+        "PASSWORD_MIN_LENGTH=12",
+        "PASSWORD_MIN_LENGTH=abcdefghijklmnop1234",
+        "API_KEY_ID=AKIAIOSFODNN7EXAMPLE",
+        "API_KEY_ID=abcdefghijklmnop1234",
+        "FOREIGN_KEY=customers_order_id",
+        "PRIMARY_KEY=abcdefghijklmnop1234",
+        "mypassword=hunter2secret9",
+        "db_password=shortvalue1",
+        "secret_key=shortvalue1",
+        "123_password=abcdefghijklmnop1234",
+    ],
+)
+def test_compound_secret_field_negative_controls_produce_no_findings(text: str) -> None:
+    result = _scan(text)
+
+    assert "generic_secret_field" not in _types(result)
+
+
+def test_compound_field_labels_never_re_expose_embedded_credentials() -> None:
+    result = _scan("sk_live_abcdefghijklmnop_PASSWORD=abcdefghijklmno9")
+
+    secret_findings = [
+        f for f in result["findings"] if f["type"] == "generic_secret_field"
+    ]
+    assert len(secret_findings) == 1
+    assert secret_findings[0]["metadata"]["field"] == "..._PASSWORD"
+    serialized = json.dumps(result)
+    assert "sk_live_abcdefghijklmnop" not in serialized
+    assert "abcdefghijklmno9" not in serialized
+
+
+def test_compound_field_metadata_stays_bounded_on_huge_prefix() -> None:
+    text = f"{'A' * 1_100_000}_TOKEN=abcdefghijklmno9"
+    result = _scan(text)
+
+    secret_findings = [
+        f for f in result["findings"] if f["type"] == "generic_secret_field"
+    ]
+    assert len(secret_findings) == 1
+    assert secret_findings[0]["metadata"]["field"] == "..._TOKEN"
+
+
+def test_compound_prefix_scanning_is_bounded_on_segmented_hyphen_runs() -> None:
+    segmented = "seg-" * 50_000
+    positive = f"{segmented}tail_TOKEN=abcdefghijklmno9"
+    negative = f"{segmented}tail_LIFETIME=abcdefghijklmno9"
+
+    started = time.process_time()
+    positive_result = _scan(positive)
+    negative_result = _scan(negative)
+    elapsed = time.process_time() - started
+
+    assert elapsed < 2.0
+    secret_findings = [
+        f for f in positive_result["findings"] if f["type"] == "generic_secret_field"
+    ]
+    assert len(secret_findings) == 1
+    assert secret_findings[0]["metadata"]["field"] == "..._TOKEN"
+    assert negative_result["verdict"] == "pass"
+    assert negative_result["findings"] == []
