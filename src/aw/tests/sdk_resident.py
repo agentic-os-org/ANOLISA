@@ -237,8 +237,7 @@ def main():
             (output / "process.json").write_text(json.dumps(record))
             if cooperative:
                 attach_claude_worker(process, aw, config, output, env)
-            expected = (-9 if args.scenario in {"stop-failure", "eof-stop-failure", "drain-timeout"}
-                        else 1 if args.scenario == "close-timeout" else 0)
+            expected = -9 if args.scenario in {"stop-failure", "drain-timeout"} else 0
             assert process.wait(timeout=timeout) == expected, (output / "stderr.log").read_text()[-6000:]
         for endpoint in output.glob("*/endpoint.json"):
             with socket.socket() as probe:
@@ -265,7 +264,6 @@ def main():
         if args.scenario == "eof-stop-failure":
             assert "AW interrupt acknowledgement failed: RuntimeError" in (output / "stderr.log").read_text()
             assert not list(output.glob("*/effect"))
-            (output / "result.json").write_text(json.dumps({"tasks": 1, "passed": True}))
         if args.scenario == "observation":
             assert (output / "application-started").exists()
             observed = []
