@@ -2,11 +2,19 @@ import {readFile, stat} from 'node:fs/promises';
 import path from 'node:path';
 import {exists, walkFiles, websiteDir} from './lib.mjs';
 
-const buildDir = path.join(websiteDir, 'build');
+// `CHECK_LINKS_BUILD_DIR` lets the regression test validate a fixture tree
+// instead of requiring a full Docusaurus build.
+const buildDir = process.env.CHECK_LINKS_BUILD_DIR ?? path.join(websiteDir, 'build');
 const basePath = (process.env.BASE_URL ?? '/').replace(/^\/|\/$/g, '');
 const siteUrl = process.env.SITE_URL ?? 'https://agentic-os.sh';
 const htmlFiles = await walkFiles(buildDir, (file) => file.endsWith('.html'));
 const errors = [];
+
+// Attributes such as `data-id="intro"` are not anchors, so collect the real
+// `id` attributes once and compare fragment names exactly.
+function domIds(html) {
+  return [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+}
 
 async function targetFile(urlPath) {
   let decoded = decodeURIComponent(urlPath).replace(/^\//, '');
@@ -31,7 +39,7 @@ for (const htmlFile of htmlFiles) {
     : relativeHtmlPath === 'index.html'
       ? '/'
       : `/${relativeHtmlPath}`;
-  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+  const ids = domIds(html);
   const duplicates = ids.filter((id, index) => ids.indexOf(id) !== index);
   for (const id of new Set(duplicates)) {
     errors.push(`${path.relative(buildDir, htmlFile)}: duplicate DOM id "${id}"`);
@@ -50,7 +58,8 @@ for (const htmlFile of htmlFiles) {
       errors.push(`${path.relative(buildDir, htmlFile)}: deprecated Copilot Shell link ${href}`);
       continue;
     }
-    if (/^(?:https?:|mailto:|tel:|javascript:)/.test(href)) continue;
+    // Any scheme and protocol-relative `//host/...` URLs leave the site.
+    if (/^(?:[a-z][\w+.-]*:|\/\/)/i.test(href)) continue;
     const parsed = new URL(href, `${siteUrl}${currentPath}`);
     const target = parsed.pathname === currentPath
       ? htmlFile
@@ -61,8 +70,9 @@ for (const htmlFile of htmlFiles) {
     }
     if (parsed.hash && target.endsWith('.html')) {
       const targetHtml = target === htmlFile ? html : await readFile(target, 'utf8');
+      const targetIds = target === htmlFile ? ids : domIds(targetHtml);
       const id = decodeURIComponent(parsed.hash.slice(1));
-      if (id && !targetHtml.includes(`id="${id}"`)) {
+      if (id && !targetIds.includes(id)) {
         errors.push(`${path.relative(buildDir, htmlFile)}: missing fragment ${href}`);
       }
     }
