@@ -1237,8 +1237,13 @@ async fn exchange_frame(stream: &mut UnixStream, frame: &[u8]) -> Result<Respons
 }
 
 /// Best-effort pre-view reload. `None` = global only; `Some(ws)` = global + that ws.
+/// Global daemon config reload is root-only, so non-root callers skip it to avoid
+/// spurious permission-denied warnings on read-only workspace config views.
 async fn try_reload_daemon_for_view(workspace: Option<&str>) {
-    silent_reload(&Request::ReloadGlobalConfig).await;
+    use std::os::unix::fs::MetadataExt;
+    if std::fs::metadata("/proc/self").is_ok_and(|meta| meta.uid() == 0) {
+        silent_reload(&Request::ReloadGlobalConfig).await;
+    }
     if let Some(ws) = workspace {
         // The view request below reports an unresolvable selector; the
         // best-effort reload must not send it unresolved.

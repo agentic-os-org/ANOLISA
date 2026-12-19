@@ -722,6 +722,27 @@ pub async fn list_snapshot_page(
     orphans_only: bool,
     reverse: bool,
 ) -> anyhow::Result<Response> {
+    list_snapshot_page_scoped(
+        state,
+        workspace,
+        limit,
+        raw_cursor,
+        orphans_only,
+        reverse,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn list_snapshot_page_scoped(
+    state: &Arc<DaemonState>,
+    workspace: Option<&str>,
+    limit: usize,
+    raw_cursor: Option<&str>,
+    orphans_only: bool,
+    reverse: bool,
+    allowed_ws_ids: Option<&std::collections::HashSet<String>>,
+) -> anyhow::Result<Response> {
     let arcs = if let Some(workspace) = workspace {
         let Some(arc) = state.resolve_workspace(workspace).await else {
             return Ok(workspace_not_found(workspace));
@@ -730,6 +751,15 @@ pub async fn list_snapshot_page(
             return Ok(resp);
         }
         vec![arc]
+    } else if let Some(allowed) = allowed_ws_ids {
+        let mut scoped = Vec::new();
+        for arc in state.all_workspaces() {
+            let ws_id = arc.read().await.ws_id.clone();
+            if allowed.contains(&ws_id) {
+                scoped.push(arc);
+            }
+        }
+        scoped
     } else {
         state.all_workspaces()
     };
