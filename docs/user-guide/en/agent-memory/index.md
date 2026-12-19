@@ -424,7 +424,7 @@ you need the restored tree to remain unchanged.
 | `memory_task_resume` | `id` | — | resume task context (formatted for continuing in a new session) |
 | `memory_task_close` | `id` | `reason` | close a task (mark done) |
 | `memory_summary` | — | `recent_limit` (default 10) | memory store statistics overview JSON |
-| `memory_session_context` | — | `limit` | session-start context injection |
+| `memory_session_context` | — | `limit` | session-start context up to 8 KiB including headings. Each group includes up to `limit` complete entries that fit. Summaries are ranked by creation time, newest first, with unrecognized dates last. Ties use the original timestamp text descending, then session ID and path ascending. Other facts are ranked by confidence |
 | `mem_dream` | — | — | user profile synthesis JSON |
 
 If you edit `tasks/<id>.md` outside Agent Memory, keep each `---` frontmatter
