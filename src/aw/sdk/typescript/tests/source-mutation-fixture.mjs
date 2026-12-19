@@ -60,7 +60,9 @@ elif r['method'] == 'invoke':
 print(json.dumps(out))
 `;
 
-export async function startAwService(root, { approvals = false, logicalRewrite = false, observeOnly = false, sdk } = {}) {
+export async function startAwService(root, {
+  approvals = false, logicalRewrite = false, observeOnly = false, explicitHooks = false, sdk,
+} = {}) {
   const state = path.join(root, "s");
   mkdirSync(state, { mode: 0o700 });
   const provider = path.join(root, "provider.py");
@@ -151,6 +153,7 @@ export async function startAwService(root, { approvals = false, logicalRewrite =
       { id: "observe", provider: "p", operation: "guard", effects: ["observe"], on_error: "report" },
     ] } };
   }
+  if (explicitHooks) config.spec.execution.explicit_hooks = true;
   const cfgPath = path.join(root, "aw.json");
   writeFileSync(cfgPath, JSON.stringify(config), { mode: 0o600 });
   const endpoint = path.join(state, "aw.sock");
