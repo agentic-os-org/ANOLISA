@@ -1457,6 +1457,8 @@ def wait_gateway_ready(args):
             print(status_output.strip())
     except subprocess.TimeoutExpired:
         print("openclaw gateway status --deep timed out")
+    except OSError as exc:
+        print(f"openclaw gateway status --deep unavailable: {exc}")
     print("Recent gateway service logs:")
     print_gateway_logs(args)
 
