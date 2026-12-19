@@ -73,7 +73,6 @@ impl Default for InMemoryStore {
 
 impl StashStore for InMemoryStore {
     fn stash(&self, payload: &str) -> Result<StashWrite, StashError> {
-        let key = compute_key(payload.as_bytes());
         let mut inner = self
             .inner
             .lock()
@@ -84,6 +83,7 @@ impl StashStore for InMemoryStore {
         if inner.capacity == 0 {
             return Err(StashError::Backend(ERR_ZERO_CAPACITY.to_string()));
         }
+        let key = compute_key(payload.as_bytes());
         let now = Instant::now();
         let previous_generation = match inner.map.get(&key) {
             Some(e) if now.duration_since(e.inserted_at) < inner.ttl => Some(e.generation),
@@ -291,6 +291,22 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(store.evict_expired().unwrap(), 2);
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn zero_capacity_rejects_stash() {
+        let store = InMemoryStore::with_limits(Duration::from_secs(60), 0);
+        assert!(store.stash("payload").is_err());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn zero_ttl_rejects_stash_without_allocating_a_generation() {
+        let store = InMemoryStore::with_limits(Duration::ZERO, 1);
+        assert!(store.stash("payload").is_err());
+        let inner = store.inner.lock().unwrap();
+        assert!(inner.map.is_empty());
+        assert_eq!(inner.last_generation, 0);
     }
 
     #[test]

@@ -53,6 +53,13 @@ pub trait StashStore: Send + Sync {
     /// the token this session last recorded. A later refresh by another
     /// compressor stays live because that mismatch drops the key from the
     /// rollback list (and a stale `delete(hash, generation)` is a no-op).
+    ///
+    /// # Errors
+    ///
+    /// Zero capacity, zero TTL, and generation exhaustion reject the write
+    /// without changing stash state. If capacity enforcement evicts the write
+    /// itself, SQLite rolls back the transaction and returns an error.
+    /// Backend failures can also prevent a write.
     fn stash(&self, payload: &str) -> Result<StashWrite, StashError>;
 
     /// Retrieve a stashed payload by key. Returns `Ok(None)` if the key is
