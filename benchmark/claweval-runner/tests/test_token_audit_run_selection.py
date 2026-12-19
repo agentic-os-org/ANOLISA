@@ -181,3 +181,45 @@ def test_run_includes_graded_trace_when_archive_is_missing(tmp_path, paired):
     assert "events" not in rows
     if paired:
         assert rows["trial"]["status"] == "ok"
+
+
+def test_invalid_utf8_in_auxiliary_logs_keeps_other_runs(tmp_path: Path) -> None:
+    write_pair(tmp_path, "healthy")
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "timer.jsonl").write_bytes(b'\xff\n{"type":"log"}\n{"type":"trace_start"}\n')
+    (other / "empty.jsonl").write_bytes(b"\xff\n")
+    output = tmp_path / "audit.csv"
+
+    result = invoke(tmp_path, "--csv", str(output))
+
+    assert result.returncode == 0, result.stderr
+    assert "timer.jsonl:1: invalid UTF-8" in result.stderr
+    assert "empty.jsonl:1: invalid UTF-8" in result.stderr
+    assert "total_pairs: 1" in result.stdout
+    assert "matched: 1" in result.stdout
+    rows = output.read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 2
+    assert rows[1].startswith("healthy,trial,ok,")
+
+
+def test_missing_session_after_unreadable_prefix(tmp_path: Path) -> None:
+    run = tmp_path / "daily"
+    run.mkdir()
+    trace = run / "calendar.jsonl"
+    original = b'\xff\n\xfe\n{"type":"trace_start"}\n'
+    trace.write_bytes(original)
+    output = tmp_path / "audit.csv"
+
+    result = invoke(tmp_path, "--run", "daily", "--csv", str(output))
+
+    assert result.returncode == 0, result.stderr
+    assert "calendar.jsonl:1: invalid UTF-8" in result.stderr
+    assert "calendar.jsonl:2: invalid UTF-8" in result.stderr
+    assert "missing_session: 1" in result.stdout
+    assert "daily,calendar,missing_session," in output.read_text(encoding="utf-8")
+
+    collision = invoke(tmp_path, "--run", "daily", "--csv", str(trace))
+    assert collision.returncode == 2
+    assert "--csv would overwrite input file" in collision.stderr
+    assert trace.read_bytes() == original
