@@ -104,6 +104,10 @@ fn v1_scanner_and_analyze_fixtures_preserve_findings_and_coverage() {
             case["code"][0]["metadata"]["evidence"] = evidence.clone();
             case["analyze"]["scanners"][0]["findings"][0]["metadata"]["evidence"] = evidence;
         }
+        if case["name"] == "file-metadata" {
+            // Keep the metadata checks. V2 now rejects the NUL case covered below.
+            case["files"]["asset.txt"] = json!("plain text\n");
+        }
         let (_temporary, root) = skill();
         materialize(&root, &case);
         let results = ScannerRegistry::default()
@@ -228,6 +232,45 @@ fn analyze_risk_is_success_but_incomplete_coverage_is_not() {
             .is_empty()
     );
 }
+#[test]
+fn nul_in_text_candidates_denies_scan_and_marks_analysis_incomplete() {
+    for file in ["script.js", "asset", "asset.txt"] {
+        let (_temporary, root) = skill();
+        fs::write(root.join(file), b"start\0end\n").unwrap();
+
+        let scans = ScannerRegistry::default()
+            .scan(&root, Some(&["static-scanner".into()]), deadline())
+            .unwrap();
+        assert_eq!(scans[0].status, ScanStatus::Deny, "{file}");
+        assert!(scans[0].findings.iter().any(|finding| {
+            finding.rule == "file-decode-error"
+                && finding.level == ScanStatus::Deny
+                && finding.file.as_deref() == Some(file)
+        }));
+
+        let result = analyze(&root, deadline()).unwrap();
+        assert_eq!(result.exit_code, 1, "{file}");
+        assert_eq!(result.data["status"], "error", "{file}");
+        assert_eq!(result.data["coverage_complete"], false, "{file}");
+        let static_result = &result.data["scanners"][1];
+        assert_eq!(static_result["coverage_complete"], false, "{file}");
+        assert_eq!(static_result["errors"][0]["code"], "file-decode-error");
+        assert_eq!(static_result["errors"][0]["file"], file);
+    }
+}
+
+#[test]
+fn ordinary_text_retains_complete_analysis() {
+    let (_temporary, root) = skill();
+    fs::write(root.join("script.js"), "const count = 1;\n").unwrap();
+    fs::write(root.join("asset"), "plain text\n").unwrap();
+
+    let result = analyze(&root, deadline()).unwrap();
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.data["status"], "pass");
+    assert_eq!(result.data["coverage_complete"], true);
+}
+
 #[test]
 fn invalid_roots_and_manifest_links_do_not_follow_target() {
     let (_temporary, root) = skill();
