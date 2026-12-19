@@ -281,6 +281,8 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
 - `python -m venv .venv` -> `uv venv .venv`。一次创建多个环境的命令保留 Python，
   例如 `python3 -m venv build test`。
 - `npm install` -> `pnpm install` / `yarn install`
+- `npm run` 和 `npm test` 使用 `--` 转发参数时保留 npm。例如，
+  `npm run build -- --mode local` 仍将 `--mode local` 传给构建脚本。
 
 ## 读时转换流水线
 
