@@ -298,22 +298,20 @@ Before requesting review, confirm that:
 
 ### Draft PRs and claiming
 
-Use a **Draft PR** (`isDraft=true`) for early work-in-progress or prototype
-feedback, and mark it **Ready for review** (`isDraft=false`) when it is ready
-for formal review and merge gates:
+Open a Draft PR for early collaboration, or submit a completed change as
+Ready. Both count toward the applicable open PR limit. For long-running
+work, link a tracking issue, RFC or development fork.
 
-- Opening a Draft PR does **not** claim or lock an issue by itself. To reserve
-  an accepted issue while iterating, comment `/claim` on the issue first (see
-  [`.github/TRIAGE.md`](.github/TRIAGE.md#claiming-community-work)).
-- Draft PRs do not enter formal code review unless you explicitly ask for early
-  feedback in a PR comment.
-- Post a short progress update if you need more time on a claimed issue, or
-  comment `/unclaim` if you can no longer continue. Maintainers may check in
-  after 7 days without visible progress and release inactive claims after 14
-  days (staying in Draft does not extend an inactive claim indefinitely).
-- When a linked issue is resolved by another PR or closed, competing
-  ready-for-review PRs are closed with a courtesy note linking the resolution;
-  unconverted Draft PRs do not block issue closure.
+- Use [`/claim`](.github/TRIAGE.md#claiming-community-work) on eligible issues.
+  Keep progress visible there and release the claim with `/unclaim` if needed.
+- Before requesting formal review, finish the change, self-review and
+  report checks and gaps. Returning to Draft pauses review. The first Ready
+  transition starts the review process without losing earlier discussion.
+- Active drafts can stay open. After 7 idle days expect a reminder. Closure
+  requires 14 idle days and at least 7 days after that reminder. The first
+  qualifying request for changes after the reminder also gives you 7 days
+  to respond. Reopening or toggling state preserves the activity record.
+  See [how to report progress](specs/issue-claim-and-pr-lifecycle.md#draft-inactivity).
 
 ### Unaddressed review feedback
 
@@ -330,7 +328,7 @@ runs in three layers:
   writes, maintainers may add a fix commit to it. They do not rewrite, squash,
   or force-push existing commits on your branch, do not change the approach,
   and keep CI green afterwards.
-- **Your call**: your comments, commits, and Draft changes restart the window
+- **Your call**: your comments and commits restart the window
   and end a takeover, subject to the lifecycle rules below. Status-only replies
   may do so at most twice without a new commit while findings remain unresolved;
   further such replies do neither. Substantive review replies are not subject

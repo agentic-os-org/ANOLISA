@@ -1,3 +1,6 @@
+<!-- Use Draft for collaboration. Mark Ready after self-review and applicable
+checks. Link design discussions or progress on longer-running work. -->
+
 ## Why
 
 <!-- What problem does this change solve? Why is it needed now? -->
