@@ -639,28 +639,28 @@ def _iter_session_files(
     profiles_root: Path | None,
     profile_dirs: Iterable[str | Path] | None,
 ) -> list[Path]:
+    if profile_dirs is None:
+        if profiles_root is None:
+            return []
+        profiles_root = profiles_root.expanduser()
+        if not profiles_root.exists():
+            logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
+            return []
+        candidates: Iterable[Path] = sorted(path for path in profiles_root.iterdir() if path.is_dir())
+    else:
+        candidates = (Path(path).expanduser() for path in profile_dirs)
+
     session_files: list[Path] = []
-
-    if profile_dirs is not None:
-        for raw_profile_dir in profile_dirs:
-            profile_dir = Path(raw_profile_dir).expanduser()
-            if not profile_dir.exists():
-                logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
-                continue
-            found = _session_files_in_profile(profile_dir)
-            if not found:
-                _reject_sqlite_only_profile(profile_dir)
-            session_files.extend(found)
-        return sorted(dict.fromkeys(session_files))
-
-    if profiles_root is None:
-        return []
-
-    profiles_root = profiles_root.expanduser()
-    if not profiles_root.exists():
-        logger.warning("OpenClaw profiles dir not found, skipping JSONL trace record: %s", profiles_root)
-        return []
-    for profile_dir in sorted(path for path in profiles_root.iterdir() if path.is_dir()):
+    seen_profiles: set[Path] = set()
+    for profile_dir in candidates:
+        if not profile_dir.exists():
+            logger.warning("OpenClaw profile dir not found, skipping JSONL trace record: %s", profile_dir)
+            continue
+        # Use the resolved path for identity but retain the selected path in each trace.
+        resolved = profile_dir.resolve()
+        if resolved in seen_profiles:
+            continue
+        seen_profiles.add(resolved)
         found = _session_files_in_profile(profile_dir)
         if not found:
             _reject_sqlite_only_profile(profile_dir)
