@@ -1,7 +1,9 @@
 # Included by the component root Makefile; no separate public build entrypoint.
 # Legacy file defaults must not leak into the public file installation.
 delivery_input = $(if $(filter command line environment,$(origin $(1))),$($(1)),$(2))
-DELIVERY_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/..)
+# GNU make's abspath treats spaces as separators. Keep each path intact.
+delivery_absolute = $(if $(filter /%,$(firstword $(1))),$(1),$(CURDIR)/$(1))
+DELIVERY_ROOT := $(if $(filter .,$(_sight_dir)),$(CURDIR),$(call delivery_absolute,$(_sight_dir)))
 DELIVERY_AWPRJ := $(call delivery_input,AWPRJ,)
 DELIVERY_INSTALL_PROFILE := $(call delivery_input,INSTALL_PROFILE,system)
 DELIVERY_PREFIX := $(call delivery_input,PREFIX,/usr/local)
@@ -19,9 +21,9 @@ DELIVERY_SYSCONFDIR := $(call delivery_input,SYSCONFDIR,$(if $(filter /usr,$(DEL
 DELIVERY_CONFIGDIR := $(call delivery_input,CONFIGDIR,$(DELIVERY_SYSCONFDIR)/agentsight)
 DELIVERY_UNITDIR := $(call delivery_input,UNITDIR,$(DELIVERY_PREFIX_BASE)/lib/systemd/system)
 DELIVERY_AGENTSIGHT_BIN := $(call delivery_input,AGENTSIGHT_BIN,$(DELIVERY_ROOT)/target/release/agentsight)
-DELIVERY_CORE_BINARY := $(abspath $(DELIVERY_AGENTSIGHT_BIN))
+DELIVERY_CORE_BINARY := $(call delivery_absolute,$(DELIVERY_AGENTSIGHT_BIN))
 DELIVERY_ENFORCER_BIN := $(call delivery_input,ENFORCER_BIN,$(DELIVERY_ROOT)/target/delivery/agentsight-enforcer)
-DELIVERY_ENFORCER_SOURCE := $(if $(strip $(DELIVERY_ENFORCER_BIN)),$(abspath $(DELIVERY_ENFORCER_BIN)),)
+DELIVERY_ENFORCER_SOURCE := $(if $(strip $(DELIVERY_ENFORCER_BIN)),$(call delivery_absolute,$(DELIVERY_ENFORCER_BIN)),)
 
 # User-profile removal belongs to the retained legacy installer. System removal
 # follows public installation while honoring explicit legacy path arguments.
