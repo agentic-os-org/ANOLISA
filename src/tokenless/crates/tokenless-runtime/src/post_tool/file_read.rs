@@ -58,12 +58,19 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     if *program == "sed" {
         return sed_prints_local_files(rest);
     }
-    let operands: Vec<&str> = rest
-        .iter()
-        .filter(|word| !word.starts_with('-'))
-        .copied()
-        .collect();
-    PRINT_PROGRAMS.contains(program) && !operands.is_empty()
+    // A lone dash reads stdin with or without an option terminator.
+    if rest.contains(&"-") {
+        return false;
+    }
+    // Only the first `--` ends option parsing. A second `--` names a file.
+    let (before, after) = match rest.iter().position(|word| *word == "--") {
+        Some(end) => (&rest[..end], &rest[end + 1..]),
+        None => (rest, &rest[..0]),
+    };
+    // An operand can precede the terminator (`cat page.html --`) or follow
+    // it, even with a leading dash (`cat -- -report.html`).
+    let has_operand = !after.is_empty() || before.iter().any(|word| !word.starts_with('-'));
+    PRINT_PROGRAMS.contains(program) && has_operand
 }
 
 /// Parses the words after `sed` the way its option parser does and returns
@@ -244,6 +251,11 @@ mod tests {
     fn plain_prints_of_local_files_qualify() {
         for command in [
             "cat page.html",
+            "cat ./-report.html",
+            "cat -- -report.html",
+            "cat -n -- '-my report.html'",
+            "cat -- --",
+            "cat page.html --",
             "cat a.html b.html",
             "head -n 50 page.html",
             "tail -n +5 page.html",
@@ -263,11 +275,30 @@ mod tests {
     }
 
     #[test]
+    fn print_programs_share_terminator_and_stdin_rules() {
+        for program in PRINT_PROGRAMS {
+            for args in ["-- -report.html", "-- --", "page.html --"] {
+                let command = format!("{program} {args}");
+                assert!(prints_local_files(&command), "{command:?}");
+            }
+            for args in ["--", "page.html -", "- -- page.html", "-- page.html -"] {
+                let command = format!("{program} {args}");
+                assert!(!prints_local_files(&command), "{command:?}");
+            }
+        }
+    }
+
+    #[test]
     fn anything_beyond_a_plain_print_keeps_command_output() {
         for command in [
             "",
             "cat",
             "cat -",
+            "cat -n",
+            "cat --",
+            "cat -- -",
+            "cat -- -report.html -",
+            "cat -- -report.html | grep div",
             "/bin/cat page.html",
             "LC_ALL=C cat page.html",
             "cat page.html | grep div",
