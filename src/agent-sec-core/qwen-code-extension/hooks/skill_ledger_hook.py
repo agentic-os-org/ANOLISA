@@ -112,9 +112,28 @@ def _valid_skill_name(skill_name: str) -> bool:
     )
 
 
+def _without_trailing_comment(value: str) -> str:
+    """Drop a YAML ``#`` comment that follows the scalar value.
+
+    A ``#`` inside a quoted scalar is part of the value. Only an unquoted
+    ``#`` preceded by whitespace starts a trailing comment.
+    """
+    quote: str | None = None
+    for index, char in enumerate(value):
+        if quote is not None:
+            if char == quote:
+                quote = None
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif char == "#" and (index == 0 or value[index - 1].isspace()):
+            return value[:index].rstrip()
+    return value.rstrip()
+
+
 def _frontmatter_scalar(value: str) -> str | None:
     """Parse the plain or quoted scalar forms accepted for a Skill name."""
-    value = value.strip()
+    value = _without_trailing_comment(value.strip())
     if not value:
         return None
     if value.startswith('"') and value.endswith('"'):
@@ -126,14 +145,12 @@ def _frontmatter_scalar(value: str) -> str | None:
     if value.startswith("'") and value.endswith("'"):
         decoded = value[1:-1].replace("''", "'").strip()
         return decoded or None
-    if " #" in value:
-        value = value.split(" #", 1)[0].rstrip()
     return value or None
 
 
 def _frontmatter_disables_model(value: str) -> bool | None:
     """Parse Qwen's boolean-or-literal-"true" model-invocation flag."""
-    raw = value.strip()
+    raw = _without_trailing_comment(value.strip())
     if not raw:
         return False
     if raw.startswith('"'):
@@ -148,8 +165,6 @@ def _frontmatter_disables_model(value: str) -> bool | None:
         if not raw.endswith("'"):
             return None
         return raw[1:-1].replace("''", "'") == "true"
-    if " #" in raw:
-        raw = raw.split(" #", 1)[0].rstrip()
     return raw.lower() == "true"
 
 
@@ -166,13 +181,17 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
                 line = stream.readline()
                 if not line:
                     return None
-                stripped = line.strip()
-                if stripped == "---":
+                content = line.rstrip("\r\n")
+                if content == "---":
                     if name is None or not description_present:
                         return None
                     return name, disable_model_invocation
-                key, separator, value = line.partition(":")
-                key = key.strip()
+                # Frontmatter keys are top-level only. Indented lines belong
+                # to nested mappings or block scalars and must not override
+                # the skill's name or model-invocation flag.
+                if not content or content[0].isspace():
+                    continue
+                key, separator, value = content.partition(":")
                 if separator and key == "name":
                     name = _frontmatter_scalar(value)
                 elif separator and key == "description":
