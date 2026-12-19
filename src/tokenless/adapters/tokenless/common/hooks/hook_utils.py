@@ -262,9 +262,16 @@ def _bare_retrieve_hash(command: str) -> str | None:
     return re.search(r"[0-9a-fA-F]{24}", shlex.split(command)[2]).group().lower()
 
 
-def is_tokenless_retrieve_command(tool_name: str, arguments: object) -> bool:
+def optional_str(value: object) -> str:
+    """Return *value* when it is a string, otherwise an empty string."""
+    return value if isinstance(value, str) else ""
+
+
+def is_tokenless_retrieve_command(tool_name: object, arguments: object) -> bool:
     """Recognize the exact local recovery command emitted by Tokenless markers."""
-    if tool_name not in SHELL_TOOLS or not isinstance(arguments, dict):
+    if not isinstance(tool_name, str) or tool_name not in SHELL_TOOLS:
+        return False
+    if not isinstance(arguments, dict):
         return False
     command = arguments.get("command")
     if not isinstance(command, str):
@@ -297,14 +304,14 @@ _TRUNCATE_ARRAYS_AT = _layer3_thr.get("truncate_arrays_at", 65_536)
 _MAX_DEPTH = _layer3_thr.get("max_depth", 32)
 
 
-def get_thresholds(tool_name: str) -> tuple[int, int, int]:
+def get_thresholds(tool_name: object) -> tuple[int, int, int]:
     """Return (truncate_strings_at, truncate_arrays_at, max_depth) for a tool.
 
     Layer 2 (shell/exec) tools use moderate truncation; all others use
     Layer 3 zero-truncation thresholds. Single dispatch point used by all
     adapters (codex, hermes, openclaw, compress_response_hook).
     """
-    if tool_name in SHELL_TOOLS:
+    if isinstance(tool_name, str) and tool_name in SHELL_TOOLS:
         return (_SHELL_TRUNCATE_STRINGS_AT, _SHELL_TRUNCATE_ARRAYS_AT, _SHELL_MAX_DEPTH)
     return (_TRUNCATE_STRINGS_AT, _TRUNCATE_ARRAYS_AT, _MAX_DEPTH)
 
@@ -533,8 +540,12 @@ def secure_write_text(path: str, content: str) -> None:
         raise
 
 
-def _optimization_state_path(agent_id: str, session_id: str, tool_use_id: str) -> str:
-    identity = "\0".join((agent_id, session_id, tool_use_id)).encode()
+def _optimization_state_path(
+    agent_id: object, session_id: object, tool_use_id: object
+) -> str:
+    identity = "\0".join(
+        (optional_str(agent_id), optional_str(session_id), optional_str(tool_use_id))
+    ).encode()
     digest = hashlib.sha256(identity).hexdigest()
     return os.path.join(_OPTIMIZATION_STATE_DIR, digest)
 
@@ -572,17 +583,25 @@ def _prune_optimization_states() -> None:
                 pass
 
 
-def mark_rtk_optimized(agent_id: str, session_id: str, tool_use_id: str) -> None:
+def mark_rtk_optimized(agent_id: str, session_id: object, tool_use_id: object) -> None:
     """Persist RTK ownership for one tool call before applying its rewrite."""
+    call_id = optional_str(tool_use_id)
+    if not call_id:
+        return
     _prune_optimization_states()
-    secure_write_text(_optimization_state_path(agent_id, session_id, tool_use_id), "rtk\n")
+    secure_write_text(
+        _optimization_state_path(agent_id, optional_str(session_id), call_id), "rtk\n"
+    )
 
 
-def consume_output_optimization(agent_id: str, session_id: str, tool_use_id: str) -> str:
+def consume_output_optimization(
+    agent_id: str, session_id: object, tool_use_id: object
+) -> str:
     """Consume one tool call's optimization state for its final result."""
-    if not tool_use_id:
+    call_id = optional_str(tool_use_id)
+    if not call_id:
         return "none"
-    path = _optimization_state_path(agent_id, session_id, tool_use_id)
+    path = _optimization_state_path(agent_id, optional_str(session_id), call_id)
     consuming_path = f"{path}.consuming.{os.getpid()}"
     try:
         os.rename(path, consuming_path)
@@ -662,14 +681,14 @@ def run(
 
 def _attribution(
     agent_id: str,
-    session_id: str = "",
-    tool_use_id: str = "",
+    session_id: object = "",
+    tool_use_id: object = "",
 ) -> dict:
     """Build the shared Protocol v2 attribution object."""
     value = {"agent_id": agent_id}
-    if session_id:
+    if isinstance(session_id, str) and session_id:
         value["session_id"] = session_id
-    if tool_use_id:
+    if isinstance(tool_use_id, str) and tool_use_id:
         value["tool_use_id"] = tool_use_id
     return value
 
@@ -721,7 +740,7 @@ def build_pre_tool_request(
         "operation": "pre_tool",
         "attribution": _attribution(agent_id, session_id, tool_use_id),
         "input": {
-            "tool_name": tool_name,
+            "tool_name": optional_str(tool_name),
             "arguments": arguments,
             "command_field": command_field,
             "capabilities": capabilities,
@@ -757,7 +776,7 @@ def build_post_tool_request(
         "attribution": _attribution(agent_id, session_id, tool_use_id),
         "input": {
             "result_kind": result_kind,
-            "tool_name": tool_name,
+            "tool_name": tool_name if isinstance(tool_name, str) else "unknown",
             "content": content,
             "status": status,
             "content_origin": content_origin,
