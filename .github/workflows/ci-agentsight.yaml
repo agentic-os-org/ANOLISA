@@ -73,6 +73,10 @@ jobs:
         working-directory: src/agentsight/dashboard
         run: npm run test:dashboard-controls
 
+      - name: Run dashboard agent-health notifier regression
+        working-directory: src/agentsight/dashboard
+        run: npm run test:agent-health-notifier
+
       - name: Install eBPF build dependencies
         run: |
           sudo apt-get update
