@@ -4657,6 +4657,7 @@ if [ "$1" = plugin ] && [ "$2" = install ]; then
   rm -rf "$dst"
   mkdir -p "$plugins"
   cp -R "$3" "$dst"
+  rm -f "$plugins/.plugin-intents/$id.json"
   if [ -n "$FAKE_QWENPAW_RACE_TARGET" ]; then
     mkdir -p "$FAKE_QWENPAW_RACE_TARGET"
     printf 'concurrent user data\n' > "$FAKE_QWENPAW_RACE_TARGET/user-data.txt"
@@ -4671,6 +4672,8 @@ if [ "$1" = plugin ] && [ "$2" = uninstall ]; then
     exit 0
   fi
   rm -rf "$plugins/$3"
+  mkdir -p "$plugins/.plugin-intents"
+  printf '{"schema":1,"intent":"uninstalled"}\n' > "$plugins/.plugin-intents/$3.json"
   exit 0
 fi
 exit 0
@@ -5483,6 +5486,99 @@ fn qwenpaw_status_degraded_when_plugin_removed_externally() {
     std::fs::write(plugin_dir.join("plugin.json"), br#"{"id":"someone-else"}"#).expect("other");
     let status = manager.status(Some(COMPONENT)).expect("status");
     assert_eq!(status.entries[0].report.summary, AdapterSummary::Degraded);
+}
+
+#[test]
+fn qwenpaw_enable_clears_uninstall_intent_after_disable() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let intents_dir = plugin_dir.parent().unwrap().join(".plugin-intents");
+    let intent_path = intents_dir.join("tokenless.json");
+    let other_intent = intents_dir.join("other-plugin.json");
+
+    let manager = world.manager();
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("initial enable");
+    let disabled = manager
+        .disable(COMPONENT, Some("qwenpaw"), false)
+        .expect("disable");
+    assert!(disabled.claim_removed);
+    assert!(
+        intent_path.is_file(),
+        "fake uninstall must record QwenPaw 2.3.1 uninstall intent"
+    );
+    std::fs::write(&other_intent, br#"{"schema":1,"intent":"uninstalled"}"#).unwrap();
+
+    guard.set("FAKE_QWENPAW_FAIL", Path::new("install"));
+    manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect_err("failed enable must not clear uninstall intent");
+    assert!(
+        intent_path.is_file(),
+        "failed enable must leave existing uninstall intent intact"
+    );
+
+    guard.set("FAKE_QWENPAW_FAIL", Path::new("none"));
+    let outcome = manager
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("re-enable after disable");
+    let EnableOutcome::Enabled(claim) = outcome else {
+        panic!("expected enabled");
+    };
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(
+        !intent_path.exists(),
+        "re-enable must clear {} so QwenPaw loads the plugin",
+        intent_path.display()
+    );
+    assert!(
+        other_intent.is_file(),
+        "unrelated plugin uninstall intents must remain untouched"
+    );
+    assert!(
+        !claim
+            .notices
+            .iter()
+            .any(|notice| notice.text.contains(&intent_path.display().to_string())),
+        "clean intent removal must not emit an intent warning: {:?}",
+        claim.notices
+    );
+}
+
+#[test]
+fn qwenpaw_enable_warns_when_uninstall_intent_cannot_be_removed() {
+    let guard = EnvGuard::acquire();
+    let world = stage_qwenpaw();
+    let fake = write_fake_qwenpaw(&world.prefix);
+    let (_log, plugin_dir) = apply_qwenpaw_env(&guard, &world, &fake);
+    let intent_path = plugin_dir
+        .parent()
+        .unwrap()
+        .join(".plugin-intents")
+        .join("tokenless.json");
+    std::fs::create_dir_all(&intent_path).unwrap();
+    std::fs::write(intent_path.join("blocker"), b"occupied").unwrap();
+
+    let outcome = world
+        .manager()
+        .enable(COMPONENT, Some("qwenpaw"), false)
+        .expect("publish must still succeed when intent removal fails");
+    let EnableOutcome::Enabled(claim) = outcome else {
+        panic!("expected enabled");
+    };
+    assert!(plugin_dir.join("plugin.json").is_file());
+    assert!(
+        claim.notices.iter().any(|notice| {
+            notice.when == anolisa_core::manifest::NoticeWhen::PostEnable
+                && notice.level == anolisa_core::manifest::NoticeLevel::Warning
+                && notice.text.contains(&intent_path.display().to_string())
+        }),
+        "post-enable warning must include the unremoved intent path: {:?}",
+        claim.notices
+    );
 }
 
 fn stage_opencode_bundle(root: &Path) {

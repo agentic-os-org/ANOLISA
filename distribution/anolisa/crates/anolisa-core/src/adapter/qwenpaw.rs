@@ -315,6 +315,10 @@ impl FrameworkDriver for QwenPawDriver {
         let cleanup = ctx.ops.remove_tree(&staging);
         match (outcome, cleanup) {
             (Ok(backup), cleanup) => {
+                let intent_path = parent
+                    .join(".plugin-intents")
+                    .join(format!("{plugin_id}.json"));
+                let intent_cleanup = ctx.ops.remove_path(&intent_path);
                 use crate::manifest::{AdapterNotice, NoticeLevel, NoticeWhen};
                 let mut text = match backup {
                     Some(path) => format!(
@@ -323,6 +327,12 @@ impl FrameworkDriver for QwenPawDriver {
                     ),
                     None => "Restart QwenPaw to load the new plugin.".to_string(),
                 };
+                if let Err(error) = intent_cleanup {
+                    text.push_str(&format!(
+                        " The QwenPaw uninstall intent at {} could not be removed; remove it before restarting QwenPaw: {error}",
+                        intent_path.display()
+                    ));
+                }
                 if let Err(error) = cleanup {
                     text.push_str(&format!(
                         " The temporary profile at {} could not be removed: {error}",
