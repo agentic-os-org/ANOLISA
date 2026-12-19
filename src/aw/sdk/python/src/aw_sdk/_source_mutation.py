@@ -10,7 +10,7 @@ import functools
 import inspect
 import json
 from uuid import uuid4
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Mapping
+from typing import Any, AsyncIterator, Callable, Mapping
 
 from aw_sdk._execution_context import admitted_task_id, tool_execution
 from aw_sdk._source_helpers import (
@@ -27,11 +27,8 @@ from aw_sdk._source_helpers import (
     tool_executed,
     validate_identity,
 )
-from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES, SourceDenied
+from aw_sdk._source_profile import DEFAULT_MAX_STREAM_BYTES
 from aw_sdk.transport import AwError
-
-if TYPE_CHECKING:
-    from aw_sdk.sources import SourceSession
 
 
 def _serialize_input_projection(value: dict[str, Any]) -> str:
@@ -337,6 +334,7 @@ async def deliver_strict_result(
 
 async def run_tool_stream(
     session: Any,
+    tool_name: str,
     fn: Callable[..., Any],
     call_args: tuple[Any, ...],
     call_kwargs: dict[str, Any],
@@ -353,10 +351,10 @@ async def run_tool_stream(
     buffer_stream: bool,
 ) -> AsyncIterator[Any]:
     """Execute a streaming tool with bounded buffering before audited delivery."""
-    strict_after = session._strict_after()
+    strict_after = session._strict_after(tool_name)
     if strict_after and not buffer_stream:
         raise AwError("source_stream_withhold_requires_buffering")
-    observe_after = session._observe_after()
+    observe_after = session._observe_after(tool_name)
     buffered_after = strict_after or (buffer_stream and observe_after)
     custom_extract = extract_result is not None
     items: list[Any] | None = [] if observe_after else None
@@ -365,7 +363,7 @@ async def run_tool_stream(
 
     async def finish(buffered: list[Any], *, strict: bool) -> dict[str, Any] | None:
         await stream.close()
-        if session._observe_after():
+        if session._observe_after(tool_name):
             return await observe_result(
                 buffered,
                 snapshot,
@@ -430,7 +428,7 @@ async def run_tool_stream(
                         await session._run_admitted_call(lambda: finish(items, strict=False))
                     break
                 session._require_open()
-                if items is not None and session._observe_after():
+                if items is not None and session._observe_after(tool_name):
                     if len(items) >= max_stream_items:
                         raise AwError("source_stream_result_too_large")
                     items.append(
@@ -465,6 +463,8 @@ def build_tool_wrapper(
     instrumented_attr: str,
 ) -> Callable[..., Any]:
     """Construct a wrapped tool callable or async generator bound to one SourceSession."""
+    if session._source.instance.tool_sources is not None:
+        raise AwError("sdk_tool_sources_unsupported")
     if not callable(fn):
         raise AwError("source_callable_required")
     if (
@@ -482,6 +482,12 @@ def build_tool_wrapper(
     session_id = session.session_id
 
     async def admit_call(args: tuple[Any, ...], kwargs: dict[str, Any]):
+        await session.prepare()
+        tools = session._tools
+        if tools is not None and not tools.before(tool_name) and not tools.after(tool_name):
+            call_id = extract_call_id(*args, **kwargs) if extract_call_id is not None else None
+            resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
+            return resolved_call, None, args, kwargs, native_step(resolved_call)
         call_args, call_kwargs = isolate_call_args(args, kwargs, snapshot_arg)
         raw_input = input_extractor(*call_args, **call_kwargs)
         original_snapshot = snapshot_tool_input(raw_input)
@@ -506,10 +512,12 @@ def build_tool_wrapper(
             rebuilt_input = snapshot_tool_input(input_extractor(*call_args, **call_kwargs))
             if _serialize_input_projection(rebuilt_input) != _serialize_input_projection(snapshot):
                 raise AwError("source_input_replace_mismatch")
-        native_step = functools.partial(
+        return resolved_call, snapshot, call_args, call_kwargs, native_step(resolved_call)
+
+    def native_step(resolved_call: str) -> Callable[[], AbstractContextManager]:
+        return functools.partial(
             tool_execution, admitted_task_id(session.task), session_id, resolved_call, tool_name
         )
-        return resolved_call, snapshot, call_args, call_kwargs, native_step
 
     async def observe_result(
         result: Any,
@@ -540,6 +548,7 @@ def build_tool_wrapper(
             session._require_open()
             inner = run_tool_stream(
                 session,
+                tool_name,
                 fn,
                 call_args,
                 call_kwargs,
@@ -566,7 +575,7 @@ def build_tool_wrapper(
     @functools.wraps(fn)
     async def wrapped(*args: Any, **kwargs: Any) -> Any:
         resolved_call, snapshot, call_args, call_kwargs, native_step = await admit_call(args, kwargs)
-        if is_sync_gen and session._strict_after() and not buffer_stream:
+        if is_sync_gen and session._strict_after(tool_name) and not buffer_stream:
             raise AwError("source_stream_withhold_requires_buffering")
 
         async def invoke() -> Any:
@@ -574,7 +583,7 @@ def build_tool_wrapper(
                 result = fn(*call_args, **call_kwargs)
                 if inspect.isawaitable(result):
                     result = await result
-            if session._strict_after():
+            if session._strict_after(tool_name):
                 return await deliver_strict_result(
                     result,
                     session=session,
@@ -589,7 +598,7 @@ def build_tool_wrapper(
                     max_stream_items=max_stream_items,
                     max_stream_bytes=max_stream_bytes,
                 )
-            if session._observe_after():
+            if session._observe_after(tool_name):
                 if (
                     buffer_stream
                     and is_lazy_result(result)
@@ -627,58 +636,3 @@ def build_tool_wrapper(
 
     setattr(wrapped, instrumented_attr, True)
     return wrapped
-
-
-async def emit_tool_gate(
-    session: SourceSession,
-    event: str,
-    name: str,
-    tool_input: Mapping[str, Any],
-    *,
-    call_id: str | None = None,
-    session_id: str | None = None,
-    raw_input_json: str | None = None,
-    verify_native: Callable | None = None,
-) -> tuple[str, dict[str, Any], dict[str, Any]]:
-    """Adopt a pre-execution decision for a native prompt or tool check."""
-    session._require_open()
-    resolved_session = session._session_identity(session_id)
-    tool_name = validate_identity(name)
-    resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
-    snapshot = snapshot_tool_input(tool_input)
-    await session.prepare()
-    if event in session.events:
-
-        async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
-            assert session.task is not None
-            decision = await session.task.emit(
-                event,
-                {
-                    "session_id": resolved_session,
-                    "call_id": resolved_call,
-                    "name": tool_name,
-                    "input": snapshot,
-                    **({"raw_input_json": raw_input_json} if raw_input_json is not None else {}),
-                },
-                **({"verify_native": verify_native} if verify_native else {}),
-                **({"string_binding": True} if raw_input_json is not None else {}),
-            )
-            if decision["decision"] == "block":
-                raise SourceDenied(
-                    event,
-                    session_id=resolved_session,
-                    call_id=resolved_call,
-                    tool_name=tool_name,
-                )
-            session._require_open()
-            effective = snapshot
-            if "updated_input" in decision:
-                effective = snapshot_tool_input(decision["updated_input"])
-                decision = {**decision, "updated_input": effective}
-            return resolved_call, effective, decision
-
-        return await session._run_admitted_call(emit)
-    session._require_open()
-    if event == "permission.request":
-        raise AwError("approval_unavailable")
-    return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}

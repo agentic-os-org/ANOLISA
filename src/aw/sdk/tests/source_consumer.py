@@ -85,7 +85,8 @@ async def check_tool_snapshots(session: SourceSession) -> None:
                 assert error.code == "source_input_snapshot_required"
             else:
                 raise AssertionError("shared request entered the tool stream")
-            snapshot = lambda value: Request(value.command)
+            def snapshot(value: Request) -> Request:
+                return Request(value.command)
         wrapped = session.wrap_tool(
             read_tool, name="readTool", extract_input=extract_input, snapshot_arg=snapshot
         )
@@ -269,6 +270,24 @@ async def main() -> None:
     endpoint, missing_endpoint, binary = sys.argv[1:]
     await check_pending_cleanup(binary, endpoint)
     await check_mixed_cleanup(binary, endpoint)
+    for can_block in (True, False):
+        async with LanguageSource.create(
+            endpoint=endpoint, target="app",
+            native_tool_hooks={
+                "tool.before": {
+                    "mode": "control" if can_block else "observe",
+                    "effects": ["observe", "block"] if can_block else ["observe"],
+                    "failure_actions": [],
+                },
+            },
+        ) as mixed:
+            async with mixed.session() as session:
+                assert session.tool_owners == {
+                    "tool.before": "native" if can_block else "python",
+                    "tool.after": "python",
+                }
+                with TestCase().assertRaisesRegex(AwError, "^sdk_tool_source_mismatch$"):
+                    await session.before_tool("shell", {})
     agent = BrandNewPythonAgent()
     async with LanguageSource.create(
         endpoint=endpoint, target="app", availability="required"

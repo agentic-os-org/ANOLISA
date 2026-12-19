@@ -1,10 +1,11 @@
 import { LanguageSource } from "../src/sources.mjs";
 
-export function fakeSource(handler, { events, availability = "required", fallback = false } = {}) {
+export function fakeSource(handler, { events, availability = "required", fallback = false, reloadable = false } = {}) {
   const source = LanguageSource.create({
     endpoint: "/tmp/nonexistent-aw.sock",
     target: "app",
     availability,
+    reloadable,
     ...(events ? { events } : {}),
   });
   source.instance.state = fallback ? "detached" : "ready";

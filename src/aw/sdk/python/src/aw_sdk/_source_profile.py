@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, Mapping
+from copy import deepcopy
+import json
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from uuid import uuid4
 
+from aw_sdk._source_helpers import is_plain_json, snapshot_tool_input, validate_identity
 from aw_sdk.transport import AwError
+
+if TYPE_CHECKING:
+    from aw_sdk.sources import SourceSession
 
 SOURCE_PROTOCOL = "aw-hook-source/v1"
 DEFAULT_MAX_STREAM_BYTES = 1024 * 1024
@@ -103,6 +111,109 @@ def source_capabilities(
     return caps
 
 
+def tool_sources(capabilities: dict, native: dict) -> list[dict]:
+    """Describe both callbacks without selecting an owner in the client."""
+    hooks = {
+        event: {
+            "mode": "control",
+            "effects": effects,
+            "failure_actions": capabilities.get("failure_actions", {}).get(event, []),
+        }
+        for event, effects in capabilities["events"].items()
+        if event in ("tool.before", "tool.after")
+    }
+    return [
+        {
+            "version": "aw-source-capability/v1alpha1",
+            "source_id": kind,
+            "kind": kind,
+            "adapter": capabilities["adapter"],
+            "contract": capabilities["version"],
+            "entrypoint": capabilities["entrypoint"],
+            "hooks": declared,
+        }
+        for kind, declared in (("native", deepcopy(native)), ("python", hooks))
+    ]
+
+
+def confirm_tool_owners(routes: dict, sources: list[dict]) -> Mapping[str, str]:
+    """Require a declared owner for each installed tool phase before acknowledgement."""
+    owners = routes.get("tool_owners")
+    hooks = routes.get("hooks")
+    if not isinstance(owners, dict) or not isinstance(hooks, list):
+        raise AwError("sdk_tool_source_incomplete")
+    phases = {
+        hook["event"] for hook in hooks
+        if isinstance(hook, dict) and hook.get("event") in ("tool.before", "tool.after")
+    }
+    if owners.keys() != phases or any(
+        not any(owner == s["source_id"] and event in s["hooks"] for s in sources)
+        for event, owner in owners.items()
+    ):
+        raise AwError("sdk_tool_source_incomplete")
+    return MappingProxyType(owners.copy())
+
+
+def _names(selectors: list[str]) -> set[str]:
+    if not isinstance(selectors, list) or any(not isinstance(s, str) for s in selectors):
+        raise AwError("source_route_coverage_incomplete")
+    # The semantic SDK uses one name for both native and normalized selectors.
+    return {
+        s.removeprefix("native:sdk:") for s in selectors
+        if not s.startswith("native:") or s.startswith("native:sdk:")
+    }
+
+
+def _selected_names(route: dict) -> set[str]:
+    events = _names(route.get("event_tools", ["*"]))
+    steps = _names(route.get("step_tools", ["*"]))
+    if "*" in events:
+        return steps
+    return events if "*" in steps else events & steps
+
+
+class ToolRoutes:
+    """Index the admitted snapshot once. A match opens the whole ordered phase."""
+
+    def __init__(self, capabilities: dict, hooks: list[dict], events: tuple[str, ...]) -> None:
+        self.hooks = hooks
+        self.count = len(hooks)
+        self.phases: set[str] = set()
+        self._before: set[str] = set()
+        self._after: set[str] = set()
+        self._strict: set[str] = set()
+        for hook in hooks:
+            event = hook.get("event")
+            if event not in events:
+                raise AwError("source_route_coverage_incomplete")
+            if not confirm_source_routes(capabilities, {"hooks": [hook]}):
+                raise AwError("source_route_effect_unsupported")
+            if event not in ("tool.before", "tool.after"):
+                continue
+            self.phases.add(event)
+            index = self._before if event == "tool.before" else self._after
+            if shadow := hook.get("shadow"):
+                index.update(_selected_names(shadow))
+                if shadow.get("only"):
+                    continue
+            names = _selected_names(hook)
+            index.update(names)
+            if event == "tool.after" and (
+                hook.get("on_error") == "withhold_result"
+                or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
+            ):
+                self._strict.update(names)
+
+    def before(self, name: str) -> bool:
+        return "*" in self._before or name in self._before
+
+    def after(self, name: str | None = None) -> bool:
+        return bool(self._after) if name is None else "*" in self._after or name in self._after
+
+    def strict(self, name: str | None = None) -> bool:
+        return bool(self._strict) if name is None else "*" in self._strict or name in self._strict
+
+
 def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, Any]) -> bool:
     """Confirm that every route matches declared semantic events, effects and failure actions."""
     events = capabilities.get("events")
@@ -138,22 +249,6 @@ def confirm_source_routes(capabilities: Mapping[str, Any], routes: Mapping[str, 
         ):
             return False
     return True
-
-
-def route_has_strict_after(routes: Mapping[str, Any] | None) -> bool:
-    """Return whether admitted tool.after routes require replacement or withholding."""
-    hooks = routes.get("hooks") if isinstance(routes, Mapping) else None
-    if not isinstance(hooks, list):
-        return False
-    return any(
-        isinstance(hook, Mapping)
-        and hook.get("event") == "tool.after"
-        and (
-            hook.get("on_error") == "withhold_result"
-            or (hook.get("replace_result") and hook.get("assurance") != "best_effort")
-        )
-        for hook in hooks
-    )
 
 
 def profile_capabilities(hooks: dict, on_approval_requested: Callable | None) -> dict:
@@ -205,3 +300,129 @@ def check_profile_binding(binding: dict, capabilities: dict) -> None:
             event: set(effects) for event, effects in capabilities.get(key, {}).items()
         }:
             raise AwError("source_profile_binding_mismatch")
+
+
+def approval_snapshot(
+    native: dict, payload: dict, cwd: str, verify_native: Callable | None
+) -> Callable[[], None]:
+    """Bind each approval poll to the original callback input."""
+    def encode(value: Any) -> str:
+        return json.dumps(
+            value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+
+    if not is_plain_json(native["input"], wire_integers=True):
+        raise AwError("approval_input_not_lossless")
+    logical = encode(native["input"])
+    native.setdefault("raw_input_json", logical)
+    native.setdefault("cwd", cwd)
+
+    def check_snapshot() -> None:
+        if verify_native:
+            verify_native()
+        if (
+            payload.get("cwd", cwd) != native["cwd"]
+            or encode(payload.get("input")) != logical
+            or any(
+                payload.get(key) != native.get(key)
+                for key in ("name", "call_id", "session_id")
+            )
+            or payload.get("raw_input_json", logical)
+            != native["raw_input_json"]
+        ):
+            raise AwError("approval_snapshot_changed")
+
+    return check_snapshot
+
+
+def skipped_tool_decision(session: SourceSession, event: str, source: str | None) -> dict[str, str]:
+    """A configured phase checks the selector locally even when no step matches."""
+    if session.fallback:
+        return {"decision": "continue", "coverage": "unavailable"}
+    owners = session.tool_owners
+    checked = (
+        session._tools is not None and event in session._tools.phases
+        and (owners is None or owners.get(event) == source)
+    )
+    return {"decision": "continue", "coverage": "checked" if checked else "not_configured"}
+
+
+async def emit_tool_gate(
+    session: SourceSession,
+    event: str,
+    name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    call_id: str | None = None,
+    session_id: str | None = None,
+    raw_input_json: str | None = None,
+    verify_native: Callable | None = None,
+    tool_source: str | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Adopt a pre-execution decision for a native prompt or tool check."""
+    session._require_open()
+    resolved_session = session._session_identity(session_id)
+    tool_name = validate_identity(name)
+    resolved_call = validate_identity(str(uuid4()) if call_id is None else call_id)
+    early = event == "permission.request" or (session._tools and session._tools.before(tool_name))
+    snapshot = snapshot_tool_input(tool_input) if early else None
+    await session.prepare()
+    if event == "tool.before" and session._tools and not session._tools.before(tool_name):
+        # The after callback needs the input as it was before native execution.
+        data = snapshot_tool_input(tool_input) if session._observe_after(tool_name) else tool_input
+        return resolved_call, data, skipped_tool_decision(session, event, tool_source)
+    if snapshot is None:
+        snapshot = snapshot_tool_input(tool_input)
+    if event in session.events:
+
+        async def emit() -> tuple[str, dict[str, Any], dict[str, Any]]:
+            assert session.task is not None
+            decision = await session.task.emit(
+                event,
+                {
+                    "session_id": resolved_session,
+                    "call_id": resolved_call,
+                    "name": tool_name,
+                    "input": snapshot,
+                    **({"aw_tool_source": tool_source} if tool_source is not None else {}),
+                    **({"raw_input_json": raw_input_json} if raw_input_json is not None else {}),
+                },
+                **({"verify_native": verify_native} if verify_native else {}),
+                **({"string_binding": True} if raw_input_json is not None else {}),
+            )
+            if decision["decision"] == "block":
+                raise SourceDenied(
+                    event,
+                    session_id=resolved_session,
+                    call_id=resolved_call,
+                    tool_name=tool_name,
+                )
+            session._require_open()
+            effective = snapshot
+            if "updated_input" in decision:
+                effective = snapshot_tool_input(decision["updated_input"])
+                decision = {**decision, "updated_input": effective}
+            return resolved_call, effective, decision
+
+        return await session._run_admitted_call(emit)
+    session._require_open()
+    if event == "permission.request":
+        raise AwError("approval_unavailable")
+    return resolved_call, snapshot, {"decision": "continue", "coverage": "not_configured"}
+
+
+def source_presenter(capabilities: dict, presenter: Callable | None) -> Callable | None:
+    # Instance infers approval events when a presenter has no declared ask.
+    if callable(presenter) and not any(
+        "ask" in effects for effects in capabilities["events"].values()
+    ):
+        return None
+    return presenter
+
+
+def session_events(capabilities: dict, events: Iterable[str] | None) -> tuple[str, ...]:
+    declared = capabilities["events"]
+    selected = tuple(declared if events is None else dict.fromkeys(events))
+    if not selected or any(event not in declared for event in selected):
+        raise AwError("admission_event_unavailable")
+    return selected

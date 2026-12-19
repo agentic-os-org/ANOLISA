@@ -18,11 +18,10 @@ import {
   DEFAULT_MAX_STREAM_BYTES,
   SourceResultWithheld,
   buildToolWrapper,
-  routeHasStrictAfter,
 } from "./source-mutation.mjs";
 import { AwError } from "./transport.mjs";
 
-import { SOURCE_PROTOCOL, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
+import { SOURCE_PROTOCOL, sourceCapabilities, confirmSourceRoutes, toolSources, toolRoutes, skippedToolDecision } from "./source-profile.mjs";
 export { SOURCE_PROTOCOL, DEFAULT_SOURCE_EVENTS, sourceCapabilities, confirmSourceRoutes } from "./source-profile.mjs";
 export { currentExecutionContext } from "./execution-context.mjs";
 export { DEFAULT_MAX_STREAM_BYTES, SourceResultWithheld };
@@ -87,15 +86,16 @@ export class SourceSession {
     return this._shutdown.signal;
   }
 
-  _observeAfter() {
-    return (
-      !this.fallback &&
-      this.task?.routes.hooks.some((hook) => hook.event === "tool.after")
-    );
+  get toolOwners() {
+    return this.task?.toolOwners;
   }
 
-  _strictAfter() {
-    return !this.fallback && routeHasStrictAfter(this.task?.routes);
+  _observeAfter(name) {
+    return !this.fallback && Boolean(this._tools?.after(name));
+  }
+
+  _strictAfter(name) {
+    return !this.fallback && Boolean(this._tools?.strict(name));
   }
 
   _requireOpen() {
@@ -114,18 +114,6 @@ export class SourceSession {
     }
   }
 
-  _verifyRouteCoverage() {
-    const task = this.admission.task;
-    if (this.fallback || !task) return;
-    const caps = this._source.instance.options.capabilities;
-    for (const hook of task.routes?.hooks ?? []) {
-      if (!this.events.includes(hook.event))
-        throw new AwError("source_route_coverage_incomplete");
-      if (!confirmSourceRoutes(caps, { hooks: [hook] }))
-        throw new AwError("source_route_effect_unsupported");
-    }
-  }
-
   _combineSignal(signal) {
     if (!signal || signal === this.signal) return this.signal;
     return AbortSignal.any([signal, this.signal]);
@@ -135,7 +123,12 @@ export class SourceSession {
     this._requireOpen();
     signal?.throwIfAborted();
     await this.admission.prepare(this._combineSignal(signal));
-    this._verifyRouteCoverage();
+    if (!this.fallback && this.task) {
+      if (!this.task._activeScope()) throw this.task.connectionError ?? new AwError("task_closed");
+      const { hooks } = this.task.routes;
+      if (this._tools?.hooks !== hooks || this._tools.count !== hooks.length)
+        this._tools = toolRoutes(this._source.instance.options.capabilities, this.task.routes, this.events);
+    }
     this._requireOpen();
     signal?.throwIfAborted();
   }
@@ -239,15 +232,23 @@ export class SourceSession {
     return this._toolGate("permission.request", name, input, options);
   }
 
-  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, rawInputJson, verifyNative, stringBinding = false } = {}) {
+  async _toolGate(event, name, input, { callId, sessionId = this.sessionId, signal, toolSource, rawInputJson, verifyNative, stringBinding = false } = {}) {
     validateIdentity(sessionId);
     this._requireOpen();
     signal?.throwIfAborted();
     const toolName = validateIdentity(name);
     const resolvedCall = validateIdentity(callId ?? randomUUID());
-    const snapshot = snapshotToolInput(input);
     const combined = this._combineSignal(signal);
+    const early = event === "permission.request" || this._tools?.before(toolName)
+      ? snapshotToolInput(input) : undefined;
     await this.prepare(combined);
+    if (event === "tool.before" && this._tools && !this._tools.before(toolName))
+      return {
+        callId: resolvedCall,
+        input: this._observeAfter(toolName) ? snapshotToolInput(input) : input,
+        decision: skippedToolDecision(this, event, toolSource),
+      };
+    const snapshot = early ?? snapshotToolInput(input);
     if (this.events.includes(event)) {
       return this._runAdmittedCall(async () => {
         const decision = await this.task.emit(
@@ -257,6 +258,7 @@ export class SourceSession {
             call_id: resolvedCall,
             name: toolName,
             input: snapshot,
+            ...(toolSource !== undefined && { aw_tool_source: toolSource }),
             ...(rawInputJson === undefined ? {} : { raw_input_json: rawInputJson }),
           },
           combined,
@@ -290,7 +292,7 @@ export class SourceSession {
     };
   }
 
-  async afterTool(name, input, result, { callId, sessionId = this.sessionId, signal } = {}) {
+  async afterTool(name, input, result, { callId, sessionId = this.sessionId, signal, toolSource } = {}) {
     try {
       this._requireOpen();
       validateIdentity(sessionId);
@@ -298,7 +300,7 @@ export class SourceSession {
         return { decision: "continue", coverage: "not_configured" };
       await this.prepare(signal);
       return await this._runAdmittedCall(() =>
-        this._afterAdmittedTool(name, input, result, { callId, sessionId, signal }),
+        this._afterAdmittedTool(name, input, result, { callId, sessionId, signal, toolSource }),
       );
     } catch (error) {
       throw toolExecuted(error);
@@ -309,15 +311,12 @@ export class SourceSession {
     name,
     input,
     result,
-    { callId, sessionId = this.sessionId, signal, normalized = false },
+    { callId, sessionId = this.sessionId, signal, normalized = false, toolSource },
   ) {
     try {
       if (this._taskClosed) throw new AwError("source_session_closed");
-      if (!this._observeAfter())
-        return {
-          decision: "continue",
-          coverage: this.fallback ? "unavailable" : "not_configured",
-        };
+      if (!this._observeAfter(name))
+        return skippedToolDecision(this, "tool.after", toolSource);
       const toolName = validateIdentity(name);
       const resolvedCall = validateIdentity(callId);
       const snapshot = snapshotToolInput(input);
@@ -328,6 +327,7 @@ export class SourceSession {
           call_id: resolvedCall,
           name: toolName,
           input: snapshot,
+          ...(toolSource !== undefined && { aw_tool_source: toolSource }),
           result: normalized ? result : normalizeJson(result),
         },
         signal,
@@ -405,6 +405,10 @@ export class SourceSession {
   }
 
   wrapTool(fn, options = {}) {
+    // The automatic wrapper cannot carry a native call across both phases.
+    // Reject it before an after-only policy could let the tool run untracked.
+    if (this._source.instance.options.toolSources)
+      throw new AwError("sdk_tool_sources_unsupported");
     return buildToolWrapper(
       this,
       fn,
@@ -428,6 +432,8 @@ export class SourceSession {
             typeof spec === "string" ? { name: spec } : { ...spec },
           ]),
         );
+    if (Object.keys(toolSpec).length && this._source.instance.options.toolSources)
+      throw new AwError("sdk_tool_sources_unsupported");
     for (const name of Object.keys(inputSpec)) {
       if (Object.hasOwn(toolSpec, name))
         throw new AwError("source_method_conflict");
@@ -568,6 +574,7 @@ export class LanguageSource {
     availability = "required",
     onApprovalRequested,
     reloadable = false,
+    nativeToolHooks,
     events,
     replaceInput = false,
     replaceResult = false,
@@ -578,6 +585,8 @@ export class LanguageSource {
     timeoutMs,
     reconnectMs,
   }) {
+    if (nativeToolHooks !== undefined && (reloadable || availability !== "required"))
+      throw new AwError("sdk_tool_sources_unsupported");
     const capabilities = sourceCapabilities(events, {
       onApprovalRequested,
       replaceInput,
@@ -591,6 +600,7 @@ export class LanguageSource {
     )
       onApprovalRequested = undefined;
     const instance = new Instance({
+      ...(nativeToolHooks !== undefined && { toolSources: toolSources(capabilities, nativeToolHooks) }),
       reloadable,
       onApprovalRequested,
       endpoint,
@@ -630,7 +640,8 @@ export class LanguageSource {
   async withSession(options, callback) {
     const session = this.session(options);
     try {
-      if (this.instance.options.reloadable) await session.prepare();
+      if (this.instance.options.reloadable || this.instance.options.toolSources)
+        await session.prepare();
       return await callback(session);
     } finally {
       await session.close();
