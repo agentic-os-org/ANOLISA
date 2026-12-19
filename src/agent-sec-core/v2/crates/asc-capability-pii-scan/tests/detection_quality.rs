@@ -860,3 +860,66 @@ fn compound_prefix_scanning_is_bounded_on_segmented_hyphen_runs() {
         "segmented names inside the bound stay detected"
     );
 }
+
+#[test]
+fn cookie_fields_are_classified_and_redacted() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        "Cookie: session=synthetic-session-value-123456",
+        "cookie=synthetic-session-value-123456",
+        "set_cookie: synthetic-session-value-123456",
+        "SESSION_COOKIE=synthetic-session-value-123456",
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions { redact_output: true, ..Default::default() }).unwrap();
+        assert_eq!(report.verdict, Verdict::Deny, "{input}");
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.pii_type == "generic_secret_field"),
+            "{input}"
+        );
+        let redacted = report.redacted_text.unwrap();
+        assert!(!redacted.contains("synthetic-session-value-123456"), "{input}");
+    }
+}
+
+#[test]
+fn set_cookie_redaction_preserves_non_secret_attributes() {
+    let scanner = PiiScanner::new().unwrap();
+    let input = "Set-Cookie: session=synthetic-session-value-123456; Path=/; HttpOnly; SameSite=Lax";
+    let report = scanner.scan(input, &PiiScanOptions { redact_output: true, ..Default::default() }).unwrap();
+    assert_eq!(report.verdict, Verdict::Deny);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.pii_type == "generic_secret_field")
+    );
+    let redacted = report.redacted_text.unwrap();
+    assert!(!redacted.contains("synthetic-session-value-123456"));
+    assert!(redacted.contains("Path=/"), "{redacted}");
+    assert!(redacted.contains("HttpOnly"), "{redacted}");
+    assert!(redacted.contains("SameSite=Lax"), "{redacted}");
+}
+
+#[test]
+fn ordinary_and_empty_cookie_fields_are_not_flagged() {
+    let scanner = PiiScanner::new().unwrap();
+    for input in [
+        "theme=dark-mode-preference-value",
+        "Cookie:",
+        "Cookie: ",
+        "set_cookie=",
+        "Set-Cookie: Path=/; HttpOnly",
+    ] {
+        let report = scanner.scan(input, &PiiScanOptions { redact_output: true, ..Default::default() }).unwrap();
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.pii_type == "generic_secret_field"),
+            "{input}"
+        );
+    }
+}
