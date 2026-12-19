@@ -405,7 +405,9 @@ impl ContainmentCoordinator {
         let Some(action) = self.store.containment_action_by_binding(binding_id)? else {
             return Ok(false);
         };
-        if action.lifecycle_state == ContainmentLifecycle::Expired {
+        if action.lifecycle_state == ContainmentLifecycle::Expired
+            || rollback::is_audit_restored(&action)
+        {
             return Ok(true);
         }
         if action.lifecycle_state == ContainmentLifecycle::Failed {
@@ -418,7 +420,20 @@ impl ContainmentCoordinator {
             });
         }
         let current_time_ns = now_ns();
-        if !self
+        if action.lifecycle_state == ContainmentLifecycle::Expiring {
+            // Preserve stored rollback metadata and attempt count while making
+            // an in-flight cleanup immediately due.
+            let mut due = action.clone();
+            due.next_retry_at_ns = Some(current_time_ns);
+            due.updated_at_ns = current_time_ns.max(action.updated_at_ns.saturating_add(1));
+            if !self.store.finish_containment_reconciliation(
+                &due,
+                ContainmentLifecycle::Expiring,
+                action.updated_at_ns,
+            )? {
+                return Err(ContainmentError::ClaimLost(action.action_id));
+            }
+        } else if !self
             .store
             .request_containment_expiry(binding_id, current_time_ns)?
         {
@@ -429,11 +444,13 @@ impl ContainmentCoordinator {
             .store
             .containment_action(action.action_id)?
             .ok_or(ContainmentError::ClaimLost(action.action_id))?;
-        if restored.lifecycle_state != ContainmentLifecycle::Expired {
+        if restored.lifecycle_state != ContainmentLifecycle::Expired
+            && !rollback::is_audit_restored(&restored)
+        {
             return Err(ContainmentError::CleanupRequired {
                 action_id: action.action_id,
                 binding_id,
-                reason: restored.failure_reason.unwrap_or_else(|| {
+                reason: rollback::operator_failure_reason(&restored).unwrap_or_else(|| {
                     "requested containment action did not restore audit ownership".into()
                 }),
             });
