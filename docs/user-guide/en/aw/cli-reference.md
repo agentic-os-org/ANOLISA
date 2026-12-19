@@ -29,6 +29,7 @@ aw config init --help
 | `aw connect` | Register persistent native Hooks or attach a supported native/SDK application |
 | `aw disconnect` | Detach a live native/SDK application while keeping its process running |
 | `aw config init` | Generate configuration offline (`aw/v1alpha1` or `--short` `aw/v1alpha2`) |
+| `aw config profile` | Generate a custom SDK profile for one tool function |
 | `aw config descriptor` | Compile config-bound SDK deployment hints (`aw-deployment/v1alpha1`) |
 | `aw config show` | Print full or filtered configuration as JSON |
 | `aw config validate` | Validate configuration and optionally check `--against` update scope |
@@ -165,6 +166,37 @@ A successful check exits `0`. The summary shows which checks passed.
 - `policy update scope valid; runtime activation is not checked` indicates that the comparison with `--against` passed.
 
 A failed check exits `1`. For configuration errors, `--json` reports `invalid_configuration`. See [CLI automation](../../../developer-guide/en/aw/reference/cli.md).
+
+### `aw config profile`
+
+Create an `aw-instrumentation-profile/v1alpha1` file in the application's environment.
+Install the matching AW SDK and the target package first. Use only trusted code.
+The probe imports the module and runs its initializers. It does not call the tool or install Hooks.
+For Node.js, the probe clears `NODE_OPTIONS`. Use a writable named CommonJS export when the package supports `import`.
+
+For example, run these commands from an application directory where `app-tools` exports synchronous `run(input)`.
+Use a new output path.
+
+```sh
+aw config profile --runtime js --module app-tools --target run --output tools.json
+sha256sum tools.json
+```
+
+AW creates a mode `0600` file with the package release and function fingerprint.
+Add its absolute path and the printed file digest to [`sdk.profile_files`](configuration.md#pin-application-tool-functions).
+After an upgrade, generate a new file and update both values. Keep the previous file and digest for rollback.
+
+| Option | Use |
+| --- | --- |
+| `--runtime`, `--module`, `--target` | Required. Select `python` or `js`, the import name or npm specifier, and the dotted function or export path. |
+| `--package` | Supply the Python distribution name if it differs from the top-level import. |
+| `--id` | Set a unique profile ID. The default is the target path. |
+| `--call` | Select `sync` (default), `async`, `sync_iter`, or `async_iter`. |
+| `--event` | Use `tool.before` (default) for observation and blocking or `tool.after` for observation of a JSON result. Repeat to include both. |
+| `--tool-name`, `--tool-name-from` | Set a literal name or read text from a field path. The default is the last target segment. |
+| `--input-from` | Read JSON input from a field path. The default is `arg.0`. For `run(name, input)`, use `--tool-name-from arg.0 --input-from arg.1`. |
+| `--resolve-from`, `--interpreter` | Select the application directory or entry file and interpreter. Defaults are the current directory and `python3` or `node` on `PATH`. |
+| `--output` | Atomically create a new file. Omit this option to print formatted JSON to stdout. |
 
 ### `aw config descriptor`
 

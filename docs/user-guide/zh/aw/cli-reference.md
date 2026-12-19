@@ -29,6 +29,7 @@ aw config init --help
 | `aw connect` | 注册持久原生 Hook，或挂接受支持的原生/SDK 应用 |
 | `aw disconnect` | 断开运行中原生/SDK 应用连接，保留进程 |
 | `aw config init` | 离线生成配置（`aw/v1alpha1` 或 `--short` `aw/v1alpha2`） |
+| `aw config profile` | 为一个工具函数生成自定义 SDK Profile |
 | `aw config descriptor` | 编译绑定配置的 SDK 部署提示（`aw-deployment/v1alpha1`） |
 | `aw config show` | 以 JSON 打印完整或筛选后的配置 |
 | `aw config validate` | 校验配置，可选 `--against` 检查策略更新范围 |
@@ -165,6 +166,37 @@ AW 按需启动本地服务，Agent 退出后服务继续保留以供复用。�
 - `policy update scope valid; runtime activation is not checked` 表示 `--against` 策略更新范围校验通过。
 
 校验失败时，命令退出码为 `1`。配置有误时，`--json` 报告 `invalid_configuration`。脚本用法见 [CLI 自动化参考](../../../developer-guide/zh/aw/reference/cli.md)。
+
+### `aw config profile`
+
+在应用环境中生成 `aw-instrumentation-profile/v1alpha1` 文件。
+先安装匹配的 AW SDK 和目标包。仅使用可信代码。
+探针会导入模块并执行初始化代码。探针不调用工具，也不安装 Hook。
+Node.js 探针会清除 `NODE_OPTIONS`。如果 CommonJS 包支持 `import`，请使用可写的具名导出。
+
+下例假定应用使用的 `app-tools` 包导出了同步函数 `run(input)`。
+在应用目录中执行下列命令。输出路径须指向新文件。
+
+```sh
+aw config profile --runtime js --module app-tools --target run --output tools.json
+sha256sum tools.json
+```
+
+AW 创建权限为 `0600` 的文件，记录包版本和函数指纹。
+将文件的绝对路径和命令输出的文件摘要填入 [`sdk.profile_files`](configuration.md#固定应用工具函数)。
+升级后生成新文件并更新这两项。保留原文件和摘要以便回滚。
+
+| 选项 | 用法 |
+| --- | --- |
+| `--runtime`、`--module`、`--target` | 必填。依次指定 `python` 或 `js`、导入名或 npm 模块标识、以点分隔的函数或导出路径。 |
+| `--package` | 如果 Python 发行包名与顶层导入名不同，指定发行包名。 |
+| `--id` | 设置唯一的 Profile ID。默认使用目标路径。 |
+| `--call` | 选择 `sync`（默认）、`async`、`sync_iter` 或 `async_iter`。 |
+| `--event` | `tool.before`（默认）支持观察和阻断，`tool.after` 支持观察 JSON 结果。重复指定可同时启用两者。 |
+| `--tool-name`、`--tool-name-from` | 指定固定名称或从字段路径读取文本。默认使用目标路径的最后一段。 |
+| `--input-from` | 从字段路径读取 JSON 输入。默认为 `arg.0`。对于 `run(name, input)`，使用 `--tool-name-from arg.0 --input-from arg.1`。 |
+| `--resolve-from`、`--interpreter` | 指定应用目录或入口文件及解释器。默认使用当前目录和 `PATH` 中的 `python3` 或 `node`。 |
+| `--output` | 原子创建新文件。省略此选项时，将格式化的 JSON 写入标准输出。 |
 
 ### `aw config descriptor`
 
