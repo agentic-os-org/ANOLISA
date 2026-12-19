@@ -169,6 +169,13 @@ If a reset fails, the runner records a trial error in `batch_results.json`
 and skips the agent and grader for that trial. Later trials attempt their own
 resets. This prevents a previous trial's actions from earning credit again.
 
+Single and batch runs stop before calling the agent if the sandbox receives
+only some or none of the declared `sandbox_files` (or `environment.fixtures`
+when the list is empty). Incomplete `sandbox_grader_files` uploads after the
+agent runs stop the trial before grading. The error names the affected list
+and shows the upload count. After fixing the transfer, use
+`--resume-from DIR --retry-failed` to retry failed batch trials.
+
 ```
 claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 ├── <task_id>_xxxx.jsonl   # Converted trace

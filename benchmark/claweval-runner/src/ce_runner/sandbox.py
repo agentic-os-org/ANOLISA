@@ -24,11 +24,16 @@ import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 import httpx
 
 from .agent import last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log
+
+if TYPE_CHECKING:
+    from claw_eval.models.task import TaskDefinition
+    from claw_eval.runner.sandbox_runner import ContainerHandle, SandboxRunner
 
 
 def _atomic_write_json(path: Path, payload: object) -> None:
@@ -315,6 +320,33 @@ def save_env_snapshot(snapshot: dict, trace_path: str, task_id: str) -> str:
     return str(snapshot_json_path)
 
 
+def inject_sandbox_files(
+    runner: SandboxRunner,
+    handle: ContainerHandle,
+    task_def: TaskDefinition,
+    task_dir: str,
+    *,
+    grader: bool = False,
+) -> None:
+    """Check the successful upload count before using the sandbox."""
+    if grader:
+        field = "sandbox_grader_files"
+        files = getattr(task_def, field, None)
+        injected = runner.inject_grader_files(handle, task_def, task_dir=task_dir)
+    else:
+        field = "sandbox_files"
+        files = getattr(task_def, field, None)
+        if not files:
+            # SandboxRunner uses the legacy manifest only without sandbox_files.
+            field = "environment.fixtures"
+            files = getattr(getattr(task_def, "environment", None), "fixtures", None)
+        injected = runner.inject_files(handle, task_def, task_dir=task_dir)
+
+    # A rejected write can leave a partial workspace without raising.
+    if files and injected < len(files):
+        raise RuntimeError(f"Incomplete {field} injection ({injected}/{len(files)})")
+
+
 def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                          model_config: dict, sandbox_image: str = None,
                          timeout: int = DEFAULT_AGENT_TIMEOUT_S,
@@ -353,11 +385,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             sandbox_url = handle.sandbox_url
 
             # --- Inject task files ---
-            n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
-            expected = len(task_def.sandbox_files) if task_def.sandbox_files else 0
-            log(f"  [sandbox] Injected {n_injected}/{expected} files into container")
-            if expected and n_injected < expected:
-                log(f"  [WARNING] inject_files: only {n_injected}/{expected} files injected")
+            inject_sandbox_files(runner, handle, task_def, task_dir)
 
             # --- Configure MCP with sandbox bridge ---
             if config_path is not None:
@@ -401,9 +429,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 return {"task_id": task_id, "error": last_agent_error() or "No session file found"}
 
             # --- Inject grader-only files AFTER agent loop ---
-            n_grader = runner.inject_grader_files(handle, task_def, task_dir=task_dir)
-            if task_def.sandbox_grader_files and n_grader < len(task_def.sandbox_grader_files):
-                log(f"  [WARNING] inject_grader_files: only {n_grader}/{len(task_def.sandbox_grader_files)} files injected")
+            inject_sandbox_files(runner, handle, task_def, task_dir, grader=True)
 
             # --- Collect env snapshot + host local grader files before destroying container ---
             env_snapshot = collect_env_snapshot(sandbox_url, task_data)
