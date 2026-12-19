@@ -109,7 +109,13 @@ pub fn svc_action(name: &str, action: &str, dry_run: bool) -> Result<SvcActionRe
 
 /// List services matching an optional state filter.
 pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> {
-    let mut args = vec!["list-units", "--type=service", "--no-pager", "--no-legend"];
+    let mut args = vec![
+        "list-units",
+        "--type=service",
+        "--no-pager",
+        "--no-legend",
+        "--plain",
+    ];
     if let Some(state) = state_filter {
         validate_state_filter(state)?;
         args.push("--state");
@@ -143,7 +149,7 @@ pub fn svc_list(state_filter: Option<&str>) -> Result<SvcListResult, CoshError> 
     Ok(SvcListResult { services, total })
 }
 
-/// Parse a single line from `systemctl list-units --no-legend` output.
+/// Parse a single line from `systemctl list-units --plain --no-legend` output.
 ///
 /// Expected columns: UNIT  LOAD  ACTIVE  SUB  DESCRIPTION...
 fn parse_svc_list_line(line: &str) -> Option<SvcStatus> {
