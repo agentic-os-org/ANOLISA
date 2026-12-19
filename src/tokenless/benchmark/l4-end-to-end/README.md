@@ -115,6 +115,18 @@ For a fleet, set `L4_HOSTS` in shard order and evaluate on each host before
 collection. Inspect every exit code, the solve report's `evaluation_complete`,
 and the economics report's validity/provenance gates before citing results.
 
+In `reference_proxy_activation`, compare `measured_requests` with `requests`
+before quoting wire savings. Only requests with both original and optimized
+nonnegative whole counts (including integral floats) contribute to token totals and host rates. Without
+a pair, token totals and savings are `null`. A rate also needs a positive
+original total. An explicit optimized zero counts as measured. Activity uses
+the logged `tokens_saved` signal across all requests.
+An unpaired request is excluded from savings calculations. Missing counts
+provide no evidence that compression was inactive. Check `measured_requests_by_host`
+for coverage. The range spans only hosts with a measured rate, so one host
+alone can produce a zero-width range. `skipped_rows` counts malformed JSON
+and non-object rows outside the request count.
+
 If the machine assigned to a fleet slot changes, keep the two collections in
 separate run roots. The solve-rate, economics, and reproducibility reports
 use the slot (for example, `host1`) to identify a shard. If both `host1-east`
