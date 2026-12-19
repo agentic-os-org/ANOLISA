@@ -352,7 +352,7 @@ and preserves its metadata/grouping/order.
 | `scripts/setup_env.py` | One-shot environment setup (see table above) |
 | `scripts/configure_model.py` | Configure model API key / base-url / model-id |
 | `scripts/configure_openclaw.py` | Configure openclaw settings for ce-runner |
-| `scripts/run_integration_test.py` | End-to-end integration test with timestamp & score checks |
+| `scripts/run_integration_test.py` | Run integration tests and check `batch_results.json` and `batch_summary.json` in the trace directory for each backend. In `--mode both`, both batches must pass. |
 | `scripts/run_task_compare.py` | Run a task in native + ce-runner modes for comparison |
 | `scripts/list_tasks.py` | List tasks grouped by prefix (T/M/C) and difficulty |
 | `scripts/debug_task.py` | Single-task interactive debug with verbose output |
