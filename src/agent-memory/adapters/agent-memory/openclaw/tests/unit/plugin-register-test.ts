@@ -283,6 +283,34 @@ describe("plugin shutdown ownership", () => {
 });
 
 describe("auto-capture persistence", () => {
+  const user = { role: "user", content: "Check the deployment." };
+  const answer = { role: "assistant", content: "I found that the deployment uses SQLite." };
+  for (const [scenario, event] of [
+    ["a failed run", { success: false, messages: [user, answer] }],
+    ["an unanswered prompt", { success: true, messages: [answer, user] }],
+    ["a provider error", { success: true, messages: [user, { ...answer, stopReason: "error" }] }],
+    ["an aborted reply", { success: true, messages: [user, { ...answer, stopReason: "aborted" }] }],
+  ] as const) {
+    it(`skips ${scenario} without suppressing a later success`, async (context) => {
+      const host = register(mockApi(config("ses_capture_turn")));
+      context.after(async () => { await host.handlers.get("gateway_stop")!(); });
+      const writes: Array<{ name: string; content: unknown }> = [];
+      const write = async (name: string, args: Record<string, unknown>) => {
+        writes.push({ name, content: args.content });
+        return "observed at fixture.md";
+      };
+      context.mock.method(McpStdioClient.prototype, "callTool", write);
+      const capture = host.handlers.get("agent_end")!;
+      await capture(event, {});
+      assert.deepEqual(writes, []);
+
+      const completed = { success: true, messages: [user, answer] };
+      await capture(completed, {});
+      await capture(completed, {});
+      assert.deepEqual(writes, [{ name: "memory_capture", content: answer.content }]);
+    });
+  }
+
   for (const rejectFirst of [false, true]) {
     it(`deduplicates pending captures when the first write ${rejectFirst ? "fails" : "succeeds"}`, async () => {
       const host = register(mockApi(config("ses_capture_pending")));
