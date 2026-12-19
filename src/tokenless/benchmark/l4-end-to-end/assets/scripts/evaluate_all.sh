@@ -34,7 +34,12 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from analyze_solve_rate import evaluation_complete
 
-sys.exit(0 if evaluation_complete(*sys.argv[2:]) else 1)
+try:
+    complete = evaluation_complete(*sys.argv[2:])
+except SystemExit as error:
+    print(error, file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if complete else 1)
 PY
 }
 
@@ -87,10 +92,17 @@ for rep in $REPEATS; do
         if [ -f "$out/.eval-complete" ]; then
             read -r completed_digest completed_run_id < "$out/.eval-complete" || true
         fi
-        if [ "$completed_digest" = "$preds_digest" ] && [ -n "$completed_run_id" ] \
-            && has_verdicts "${preds%/*}" "$out" "$completed_run_id"; then
-            echo "[eval] done already repeat-$rep arm-$arm"
-            continue
+        if [ "$completed_digest" = "$preds_digest" ] && [ -n "$completed_run_id" ]; then
+            has_verdicts "${preds%/*}" "$out" "$completed_run_id"
+            verdict_status=$?
+            if [ "$verdict_status" -eq 0 ]; then
+                echo "[eval] done already repeat-$rep arm-$arm"
+                continue
+            elif [ "$verdict_status" -eq 2 ]; then
+                echo "[eval] repeat-$rep arm-$arm FAILED: invalid selection manifest"
+                fails=$((fails + 1))
+                continue
+            fi
         fi
         mkdir -p "$out" || { fails=$((fails + 1)); continue; }
         printf '%s\n' pending > "$out/.eval-complete" || { fails=$((fails + 1)); continue; }

@@ -370,9 +370,6 @@ def test_z_end_time_completes_metadata_only_shard(tmp_path: Path, ended_at: str)
         ('{"instance_ids":[]}', "expected a non-empty instance_ids list"),
         ('{"instance_ids":null}', "expected a non-empty instance_ids list"),
         ('{"instance_ids":["a","a"]}', "duplicate instance IDs"),
-        ('{"instance_ids":["a",', "not readable as JSON"),
-        ('["a","b"]', "expected an object"),
-        pytest.param(None, "not readable as JSON", id="directory"),
     ],
 )
 def test_invalid_selection_document_aborts_before_the_report(
@@ -403,3 +400,104 @@ def test_invalid_selection_document_aborts_before_the_report(
     assert result.returncode == 1
     assert result.stderr.strip() == f"invalid selected tasks in {path}: {reason}"
     assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        pytest.param('{"instance_ids":[', id="truncated-json"),
+        pytest.param(None, id="directory"),
+        pytest.param('["a","b"]', id="non-object-json"),
+    ],
+)
+def test_unreadable_selection_document_warns_and_falls_back(
+    tmp_path: Path, document: str | None
+) -> None:
+    evals = tmp_path / "evals"
+    runs = tmp_path / "runs"
+    seed_run_tree(evals, runs, "current")
+    arm = runs / "host1/out/repeat-1/arm-a"
+    selection = arm / "selection.json"
+    selection.unlink()
+    if document is None:
+        selection.mkdir()
+    else:
+        selection.write_text(document, encoding="utf-8")
+    write_json(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["current-solved"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(SOLVE_RATE),
+            "--evals",
+            str(evals),
+            "--runs",
+            str(runs),
+            "--out",
+            str(tmp_path / "solve_rate.json"),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert str(selection) in result.stderr
+    report = json.loads((tmp_path / "solve_rate.json").read_text(encoding="utf-8"))
+    assert report["per_repeat_arm"]["repeat1-arma"]["selected"] == 1
+
+
+def test_deep_selection_document_warns_and_falls_back(tmp_path: Path) -> None:
+    import json
+
+    depth = sys.getrecursionlimit() * 50
+    deep_document = "[" * depth + "]" * depth
+    try:
+        json.loads(deep_document)
+    except RecursionError:
+        deep_document_recurses = True
+    else:
+        deep_document_recurses = False
+
+    evals = tmp_path / "evals"
+    runs = tmp_path / "runs"
+    seed_run_tree(evals, runs, "current")
+    arm = runs / "host1/out/repeat-1/arm-a"
+    selection = arm / "selection.json"
+    selection.write_text(deep_document, encoding="utf-8")
+    write_json(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["current-solved"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(SOLVE_RATE),
+            "--evals",
+            str(evals),
+            "--runs",
+            str(runs),
+            "--out",
+            str(tmp_path / "solve_rate.json"),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    if deep_document_recurses:
+        assert "RecursionError" in result.stderr
+    else:
+        assert "non-object selection document" in result.stderr
+    assert str(selection) in result.stderr

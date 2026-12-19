@@ -636,6 +636,49 @@ exit "${STUB_EVAL_RC:-0}"
     assert len((work / "evaluation-calls").read_text().splitlines()) == 4
 
 
+def test_invalid_selection_does_not_replace_evaluation_marker(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    arm = work / "out/repeat-1/arm-a"
+    run = arm / "run"
+    run.mkdir(parents=True)
+    predictions = run / "preds.json"
+    predictions.write_text('[{"instance_id":"fixture"}]', encoding="utf-8")
+    (arm / "selection.json").write_text(
+        '{"instance_ids":["fixture","fixture"]}', encoding="utf-8"
+    )
+    cell = work / "eval/repeat-1-arm-a"
+    (cell / "evaluate").mkdir(parents=True)
+    marker = cell / ".eval-complete"
+    marker.write_text(
+        f"{hashlib.sha256(predictions.read_bytes()).hexdigest()} existing-run\n",
+        encoding="utf-8",
+    )
+    (cell / "evaluate/existing.existing-run.json").write_text(
+        '{"resolved_ids":["fixture"]}', encoding="utf-8"
+    )
+
+    result = subprocess.run(
+        ["bash", str(SCRIPTS / "evaluate_all.sh")],
+        env=dict(
+            os.environ,
+            L4_REMOTE_WORK=str(work),
+            L4_EVAL_REPEATS="1",
+            L4_EVAL_ARMS="a",
+        ),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 1
+    assert "duplicate instance IDs" in result.stderr
+    assert "invalid selection manifest" in result.stdout
+    assert marker.read_text(encoding="utf-8").endswith("existing-run\n")
+    assert list((cell / "evaluate").iterdir()) == [
+        cell / "evaluate/existing.existing-run.json"
+    ]
+
+
 @pytest.mark.parametrize(
     ("verdict", "retry"),
     [

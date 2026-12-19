@@ -58,12 +58,19 @@ def selected_tasks(run_dir):
                 evidence = json.load(selection_file)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, RecursionError):
-            raise SystemExit(
-                f"invalid selected tasks in {path}: not readable as JSON"
-            ) from None
+        except (OSError, ValueError, RecursionError) as error:
+            print(
+                f"Warning: skipping unreadable selection document {path}: "
+                f"{type(error).__name__}: {error}",
+                file=sys.stderr,
+            )
+            continue
         if not isinstance(evidence, dict):
-            raise SystemExit(f"invalid selected tasks in {path}: expected an object")
+            print(
+                f"Warning: skipping non-object selection document: {path}",
+                file=sys.stderr,
+            )
+            continue
         ids = evidence.get("instance_ids")
         if not isinstance(ids, list) or not ids:
             reason = "expected a non-empty instance_ids list"
@@ -148,6 +155,9 @@ def evaluation_complete(run_dir, cell_root, run_id):
             doc = json.load(report)
         selected, _ = selected_tasks(run_dir)
         submitted = submitted_task_ids(run_dir)
+    except SystemExit as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(2) from None
     except (OSError, ValueError, RecursionError):
         return False
     if selected is None or submitted is None or not isinstance(doc, dict):
