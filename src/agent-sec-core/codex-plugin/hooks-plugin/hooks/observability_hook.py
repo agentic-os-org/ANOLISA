@@ -383,6 +383,9 @@ def _redact_sensitive_value(
     security_trace_context: dict[str, str],
 ) -> Any:
     """Redact one sensitive value, returning ``_DROP`` on any scan failure."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return value
+
     cache_key = f"{type(value).__name__}:{_json_dumps(value)}"
     if cache_key in cache:
         return cache[cache_key]
