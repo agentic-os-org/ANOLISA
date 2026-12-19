@@ -54,6 +54,7 @@ class ProfileCleanupTests(ProfileFixture):
                 waiter = loop.run_in_executor(None, wait_for_resource)
                 await asyncio.wait_for(waiting.wait(), 1)
             self.assertTrue(await waiter)
+            await self.drain_requests(profile)
             self.assertTrue(session.task.closed)
             self.assertEqual(closed, [False])
         finally:
@@ -100,7 +101,7 @@ class ProfileCleanupTests(ProfileFixture):
                 await loop.run_in_executor(reader, lambda: None)
                 del chunks
                 await asyncio.sleep(0)
-            await asyncio.sleep(0)
+            await self.drain_requests(profile)
             gc.collect()
             self.assertFalse(worker.done())
             self.assertIsNone(request())
@@ -129,9 +130,11 @@ class ProfileCleanupTests(ProfileFixture):
         profile = await self.activate_stream(stream)
 
         async def serve(index):
+            active = profile._requests.copy()
             async with profile.request() as session:
                 chunks = self.module.stream(index)
                 self.assertEqual(await asyncio.to_thread(next, chunks), index)
+            await self.drain_requests(profile, exclude=active)
             self.assertTrue(session.task.closed)
 
         first = asyncio.create_task(serve(1))

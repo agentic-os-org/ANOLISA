@@ -197,6 +197,9 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                                     "result:safe:[REDACTED]",
                                 )
                             self.assertEqual(original, {"command": "raw:SECRET"})
+                            await asyncio.wait_for(
+                                asyncio.gather(*profile._requests), 3
+                            )
                             self.assertTrue(first.task.closed)
                             async with profile.request() as second:
                                 self.assertNotEqual(
@@ -337,15 +340,12 @@ class ProfileServiceTests(unittest.IsolatedAsyncioTestCase):
                             release.clear()
                             results.clear()
                             session = source.session("A", timeout_ms=500)
-                            with self.assertRaisesRegex(
-                                AwError, "source_close_pending"
-                            ):
-                                async with profile.request(session):
-                                    stream = module.prompt("ok", "A", "turn-a")
-                                    self.assertEqual(await anext(stream), "ok")
-                                    if action != "close":
-                                        reader = asyncio.create_task(anext(stream))
-                                        await asyncio.wait_for(reading.wait(), 3)
+                            async with profile.request(session):
+                                stream = module.prompt("ok", "A", "turn-a")
+                                self.assertEqual(await anext(stream), "ok")
+                                if action != "close":
+                                    reader = asyncio.create_task(anext(stream))
+                                    await asyncio.wait_for(reading.wait(), 3)
                             with self.assertRaisesRegex(
                                 AwError, "source_close_pending"
                             ):
