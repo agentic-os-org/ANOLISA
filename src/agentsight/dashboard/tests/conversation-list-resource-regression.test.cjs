@@ -299,7 +299,9 @@ test('conversation list: commits queryRangeNs and savings links only on successf
   await failed;
   await settle();
   rendered = driver.render(page.ConversationList);
-  assert.deepEqual(driver.slots[12].value, [1700000000000 * 1_000_000, 1700003600000 * 1_000_000]);
+  assert.deepEqual(driver.slots[12].value, {
+    range: [1700000000000 * 1_000_000, 1700003600000 * 1_000_000], agent: 'claude',
+  });
   assert.equal(savingsParams(rendered.element).get('agent'), 'claude');
 
   // Successful query commits the new range and agent.
@@ -311,7 +313,9 @@ test('conversation list: commits queryRangeNs and savings links only on successf
   await succeeded;
   await settle();
   rendered = driver.render(page.ConversationList);
-  assert.deepEqual(driver.slots[12].value, [1700100000000 * 1_000_000, 1700103600000 * 1_000_000]);
+  assert.deepEqual(driver.slots[12].value, {
+    range: [1700100000000 * 1_000_000, 1700103600000 * 1_000_000], agent: 'codex',
+  });
   assert.equal(savingsParams(rendered.element).get('start'), '1700100000000');
   assert.equal(savingsParams(rendered.element).get('end'), '1700103600000');
   assert.equal(savingsParams(rendered.element).get('agent'), 'codex');
