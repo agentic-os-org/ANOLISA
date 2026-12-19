@@ -221,6 +221,17 @@ if [[ -n "$HERMES_HOME_SELECTED" ]]; then
     HERMES_CLI_HINT="HERMES_HOME='$quoted_home' hermes"
 fi
 
+# The tokenless plugin step also runs after entering the checkout, so anchor
+# the paths it searches here.
+if [[ -n "${ANOLISA_TOKENLESS_ADAPTER_DIR:-}" && "$ANOLISA_TOKENLESS_ADAPTER_DIR" != /* ]]; then
+    ANOLISA_TOKENLESS_ADAPTER_DIR="$PWD/$ANOLISA_TOKENLESS_ADAPTER_DIR"
+fi
+# Empty when the script is piped into bash and has no location of its own.
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+if [[ -n "$SCRIPT_PATH" && "$SCRIPT_PATH" != /* ]]; then
+    SCRIPT_PATH="$PWD/$SCRIPT_PATH"
+fi
+
 # ============================================================================
 # Helper functions
 # ============================================================================
@@ -2530,7 +2541,8 @@ find_tokenless_adapter_dir() {
         "$HOME/.local/share/anolisa/adapters/tokenless"
     )
     # Source tree layout relative to this script, following symlink chains.
-    local script_dir source="${BASH_SOURCE[0]:-$0}" original="${BASH_SOURCE[0]:-$0}" dir target hops=0 read_source
+    local script_dir source="${SCRIPT_PATH-${BASH_SOURCE[0]:-$0}}" dir target hops=0 read_source
+    local original="$source"
     while [ -L "$source" ]; do
         [ "$hops" -lt 40 ] || break
         dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" || break
@@ -2543,9 +2555,11 @@ find_tokenless_adapter_dir() {
         esac
         hops=$((hops + 1))
     done
-    script_dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" ||
-        script_dir="$(CDPATH= cd -P -- "$(dirname -- "$original")" && pwd)"
-    candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
+    if [ -n "$original" ]; then
+        script_dir="$(CDPATH= cd -P -- "$(dirname -- "$source")" && pwd)" ||
+            script_dir="$(CDPATH= cd -P -- "$(dirname -- "$original")" && pwd)"
+        candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
+    fi
 
     for candidate in "${candidates[@]}"; do
         [ -n "$candidate" ] || continue
