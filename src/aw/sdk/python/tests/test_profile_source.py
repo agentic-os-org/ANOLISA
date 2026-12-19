@@ -123,6 +123,12 @@ class ProfileFixture(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(metadata.stop)
         self.tasks: list[FakeTask] = []
 
+    async def drain_requests(
+        self, profile: ProfileSource, *, exclude: set[asyncio.Task] | None = None
+    ) -> None:
+        pending = profile._requests.difference(exclude or ())
+        await asyncio.wait_for(asyncio.gather(*pending), 2)
+
     def fake_language(
         self,
         profile: ProfileSource,
@@ -574,17 +580,16 @@ class ProfileRuntimeTests(ProfileFixture):
                 try:
                     async with source.request():
                         delayed = cached({})
+                        with self.assertRaisesRegex(
+                            AwError, "source_cleanup_unconfirmed"
+                        ):
+                            await source.teardown(20)
                         if availability == "required":
-                            with self.assertRaisesRegex(
-                                AwError, "source_cleanup_unconfirmed"
-                            ):
-                                await source.teardown(20)
                             with self.assertRaisesRegex(AwError, "source_unavailable"):
                                 cached({})
                             with self.assertRaisesRegex(AwError, "source_unavailable"):
                                 await delayed
                         else:
-                            await source.teardown(20)
                             self.assertEqual(await cached({}), "native")
                             self.assertEqual(await delayed, "native")
                     self.assertIs(self.module.run, cached)

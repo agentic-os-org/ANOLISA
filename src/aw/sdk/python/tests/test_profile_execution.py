@@ -6,15 +6,14 @@ from contextlib import nullcontext
 from contextvars import copy_context
 from unittest.mock import AsyncMock
 
-from test_profile_eval import capability, document, field, target
-from test_profile_source import BLOCK, CONTINUE, MODULE, ProfileFixture, tool_target
-from tid_carrier_fixture import CarrierCase
-
 from aw_sdk import AwError
 from aw_sdk._execution_context import tool_execution
 from aw_sdk._profile_process import ProcessProfile
 from aw_sdk.profile_source import function_code_sha256
 from aw_sdk.sources import ExecutionContext, SourceDenied, current_execution_context
+from test_profile_eval import capability, document, field, target
+from test_profile_source import BLOCK, CONTINUE, MODULE, ProfileFixture, tool_target
+from tid_carrier_fixture import CarrierCase
 
 
 class ProfileExecutionTests(ProfileFixture):
@@ -366,11 +365,16 @@ class ProfileExecutionTests(ProfileFixture):
             await result.aclose()
             self.assertIs(current_execution_context(), parent)
 
+        drain: asyncio.Task[None]
+
         async def run(payload: dict) -> str:
+            nonlocal drain
             async with profile.request() as sub:
                 sub.task.fallback = True
                 await check_cached()
-            await profile.teardown(timeout_ms=1)
+            drain = asyncio.create_task(profile.teardown())
+            await asyncio.sleep(0)
+            self.assertEqual(profile._state, "draining")
             await check_cached()
             return "done"
 
@@ -393,7 +397,7 @@ class ProfileExecutionTests(ProfileFixture):
         async with profile.request():
             self.assertEqual(await self.module.run({}), "done")
         self.assertEqual(self.tasks[1].events, [])
-        await profile.teardown()
+        await asyncio.wait_for(drain, 2)
         native = cached_items({})
         self.assertIs(native.gi_code, items.__code__)
         native.close()

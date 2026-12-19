@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import sys
 import threading
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -13,7 +13,7 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from time import monotonic
 from types import ModuleType
-from typing import Any, Callable, Self, TypeVar
+from typing import Any, Self, TypeVar
 
 from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
 from aw_sdk._profile_eval import (
@@ -120,7 +120,7 @@ class ProfileSource:
         self._sync_closer = None
         self._state = "probed"
         self._activation_epoch = 0
-        self._requests: set[asyncio.Task[BaseException | None]] = set()
+        self._requests: set[asyncio.Task[None]] = set()
         self._finder = ProfileFinder(
             set(self._targets), self._check_import, self._loaded, self._import_failed
         )
@@ -460,8 +460,9 @@ class ProfileSource:
         """Bind one child Scope to a business request on the activation loop.
 
         The caller owns a supplied session and closes it after its last use.
-        Otherwise this context opens and closes a session. Await all calls and
-        exhaust their iterators in the same request. Explicit close/aclose can
+        Otherwise this context opens a session and schedules its release.
+        Await all calls and exhaust their iterators in the same request.
+        Await teardown to confirm cleanup. Explicit close/aclose can
         release an iterator from another context. Automatic sync cleanup
         preserves the first reader's context but may run on another thread.
         Exhaust or close thread-bound iterators on their owning thread.
@@ -495,7 +496,6 @@ class ProfileSource:
             cleanup = self._loop.create_task(self._finish_request(request, owned))
             self._requests.add(cleanup)
             cleanup.add_done_callback(self._requests.discard)
-        interrupted = False
         try:
             await session.prepare()
             if (
@@ -511,51 +511,34 @@ class ProfileSource:
                 yield session
             finally:
                 self._request_context.reset(token)
-        except (asyncio.CancelledError, TimeoutError):
-            interrupted = True
-            raise
         finally:
             with self._lock:
                 request.ended = True
                 for stream in request.sync_streams:
                     stream.schedule_close()
                 self._check_drained(request)
-            # Teardown retains pending cleanup past cancellation or the request deadline.
-            done, _ = await asyncio.wait(
-                {cleanup}, timeout=session.admission.timeout_ms / 1000
-            )
-            if not interrupted:
-                if not done:
-                    raise AwError("source_close_pending")
-                if failure := cleanup.result():
-                    raise failure
 
     async def _install_request_routes(self, routes: dict[str, Any]) -> bool:
         if not self._owns_source:
             await self._source.instance.installed(routes)
         return self._confirm_routes(routes)
 
-    async def _finish_request(
-        self, request: _Request, owned: bool
-    ) -> BaseException | None:
+    async def _finish_request(self, request: _Request, owned: bool) -> None:
         try:
             await request.drained.wait()
+            if request.cleanup_error is not None:
+                self._cleanup_unconfirmed = True
             if owned:
                 try:
                     await request.session.close()
                 except AwError as error:
                     if error.code != "source_close_pending":
                         raise
-                    # Session.close keeps draining an already admitted SDK operation.
-                    if failure := await request.session._closing:
-                        raise failure
-            if request.cleanup_error is not None:
-                self._cleanup_unconfirmed = True
-                return request.cleanup_error
-        except (Exception, asyncio.CancelledError) as error:  # noqa: BLE001
+                    # Retain the Scope until the session finishes its own drain.
+                    self._cleanup_unconfirmed = True
+                    await request.session._closing
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001
             self._cleanup_unconfirmed = True
-            return error
-        return None
 
     def _current_request(self) -> _Request | None:
         return self._request_context.get(None)
@@ -609,7 +592,13 @@ class ProfileSource:
             yield call
         finally:
             if call is not None and call.settled is not None:
-                self._loop.call_soon_threadsafe(call.settled.set_result, None)
+                # A borrowed session can start draining in the same loop turn.
+                # Retire the call before gather can see an already done Future.
+                def settle() -> None:
+                    request.session._active_calls.discard(call.settled)
+                    call.settled.set_result(None)
+
+                self._loop.call_soon_threadsafe(settle)
             with self._lock:
                 if current is not None:
                     request.calls -= 1
@@ -666,15 +655,15 @@ class ProfileSource:
         )
         if not done:
             with self._lock:
+                self._cleanup_unconfirmed = True
                 if self.availability == "required":
-                    self._poisoned = self._cleanup_unconfirmed = True
-                    raise AwError("source_cleanup_unconfirmed")
-            return
+                    self._poisoned = True
+            raise AwError("source_cleanup_unconfirmed")
         failure = self._drain_task.result()
-        if self.availability == "required" and (
-            failure is not None or self._cleanup_unconfirmed
-        ):
-            raise AwError("source_cleanup_unconfirmed") from failure
+        with self._lock:
+            self._cleanup_unconfirmed |= failure is not None
+            if self._cleanup_unconfirmed:
+                raise AwError("source_cleanup_unconfirmed") from failure
 
     async def _drain(self, timeout_ms: int) -> BaseException | None:
         if self._requests:
