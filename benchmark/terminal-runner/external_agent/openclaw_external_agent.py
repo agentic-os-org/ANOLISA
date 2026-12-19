@@ -1571,6 +1571,22 @@ class OpenClawExternalAgent(BaseAgent):
         """Extract exec commands from OpenClaw toolCall responses."""
         commands: list[str] = []
 
+        # One reply may mirror a call in both payloads and metadata.
+        # Identical commands with different IDs are separate executions.
+        seen: set[tuple[str, str]] = set()
+
+        def collect(entry: Any) -> None:
+            command = _command_from_tool_entry(entry)
+            if not command:
+                return
+            call_id = entry.get("id")
+            if isinstance(call_id, str) and call_id.strip():
+                key = (call_id, command)
+                if key in seen:
+                    return
+                seen.add(key)
+            commands.append(command)
+
         # Check payloads for toolCall entries.
         payloads = parsed.get("payloads")
         if not isinstance(payloads, list):
@@ -1582,9 +1598,7 @@ class OpenClawExternalAgent(BaseAgent):
             if isinstance(content, list):
                 for c in content:
                     if isinstance(c, dict) and c.get("type") in ("toolCall", "function"):
-                        cmd = _command_from_tool_entry(c)
-                        if cmd:
-                            commands.append(cmd)
+                        collect(c)
 
         # Also check meta-level toolCalls.
         meta = _dict_or_empty(parsed.get("meta"))
@@ -1592,9 +1606,7 @@ class OpenClawExternalAgent(BaseAgent):
             calls = meta.get(key, [])
             if isinstance(calls, list):
                 for call in calls:
-                    cmd = _command_from_tool_entry(call)
-                    if cmd:
-                        commands.append(cmd)
+                    collect(call)
         return commands
 
     @staticmethod
