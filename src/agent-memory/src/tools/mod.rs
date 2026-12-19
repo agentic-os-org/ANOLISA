@@ -32,6 +32,7 @@ pub mod remove;
 pub mod session_history;
 pub mod session_log;
 pub mod write;
+pub(crate) mod write_lock;
 
 pub use append::append;
 pub use diff::diff;

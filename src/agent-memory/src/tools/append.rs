@@ -75,6 +75,15 @@ pub fn append(svc: &MemoryService, path: &str, content: &str) -> Result<u64> {
         }
     }
 
+    // Without the lock, an append landing between a mem_edit's read and its
+    // rename goes to the replaced inode and is lost.
+    let _lock = match super::write_lock::lock(svc) {
+        Ok(l) => l,
+        Err(e) => {
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+            return Err(e);
+        }
+    };
     let bytes = match safe_fs::append(svc.mount.root_fd.as_fd(), rel_path, content.as_bytes()) {
         Ok(n) => n,
         Err(e) => {
