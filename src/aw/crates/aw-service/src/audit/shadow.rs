@@ -1,26 +1,32 @@
 //! Private, best-effort observation chains keyed by the associated event.
 
-use aw_core::{journal::FileJournal, ports::Journal as _};
+use super::retention::{private_reader, remove_chain};
+use aw_core::{
+    journal::{reader::JournalReader, FileJournal},
+    ports::Journal as _,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
 pub(crate) struct Journal {
     directory: PathBuf,
+    primary: Arc<JournalReader>,
     journal: Mutex<Option<FileJournal>>,
     failed: AtomicBool,
 }
 
 impl Journal {
-    pub(super) fn new(directory: PathBuf) -> Self {
+    pub(super) fn new(directory: PathBuf, primary: Arc<JournalReader>) -> Self {
         Self {
             directory,
+            primary,
             journal: Mutex::new(None),
             failed: AtomicBool::new(false),
         }
@@ -54,6 +60,17 @@ impl Journal {
                 journal
                     .claim(key, &json!({"kind":"shadow","event_id":key}))
                     .map_err(unavailable)?;
+                // Shadow evaluation may finish after the primary chain was evicted.
+                // Check after creating the file so either writer or evictor removes it.
+                if !self
+                    .primary
+                    .pinned_path()
+                    .join(format!("{key}.jsonl"))
+                    .try_exists()?
+                {
+                    self.remove(key);
+                    return Ok(());
+                }
                 for mut record in records {
                     record["createdAt"] = json!(crate::runtime::facts::timestamp()?);
                     journal.append(key, &record).map_err(unavailable)?;
@@ -67,6 +84,18 @@ impl Journal {
             result
         })();
         if result.is_err() {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn remove(&self, key: &str) {
+        // Never wait for an optional writer while holding the primary journal lock.
+        let failed = match private_reader(&self.primary.pinned_path().join("shadow")) {
+            Ok(reader) => remove_chain(&reader, key).is_err(),
+            Err(aw_core::journal::reader::Error::Missing) => false,
+            Err(_) => true,
+        };
+        if failed {
             self.failed.store(true, Ordering::Release);
         }
     }
@@ -122,7 +151,8 @@ mod tests {
     #[test]
     fn read_checks_the_chain_size_after_a_writer_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let shadow = Journal::new(dir.path().join("shadow"));
+        let audit = super::super::Audit::new(&dir.path().join("audit")).unwrap();
+        let shadow = &audit.shadow;
         let key = "a".repeat(64);
         let path = shadow.directory.join(format!("{key}.jsonl"));
         let mut writer = shadow.journal.lock().unwrap();
