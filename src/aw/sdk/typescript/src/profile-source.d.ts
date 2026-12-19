@@ -1,4 +1,5 @@
 import type { ApprovalPresenter, Availability } from "./index.js";
+import type { SessionCarrier, TidCarrier } from "./tid-carrier.js";
 
 export type ProfileCallShape = "sync" | "async" | "sync_iter" | "async_iter";
 export type ProfileCodec = "text" | "json" | "json_string";
@@ -45,6 +46,10 @@ export interface ProfileProbeOptions {
   availability?: Availability;
   /** Require a text session_id field on every target and a stable string at native dispatch. */
   requireSessionField?: boolean;
+  /** Publish only during admitted synchronous tool calls. Supply sessionEpoch with the carrier. */
+  threadCarrier?: SessionCarrier | TidCarrier;
+  /** The host dispatch generation, or a synchronous resolver for the admitted session ID. */
+  sessionEpoch?: string | ((sessionId: string) => string);
   resolveSessionId?: (context: ProfileInvocation) => string | null | undefined;
   /** An AsyncLocalStorage store may contain a session ID or an object with sessionId. */
   sessionStorage?: { getStore(): string | { sessionId?: string } | undefined };

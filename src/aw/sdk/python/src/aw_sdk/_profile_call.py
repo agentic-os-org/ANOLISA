@@ -6,7 +6,6 @@ import asyncio
 import functools
 import inspect
 from collections.abc import (
-    AsyncIterable,
     AsyncIterator,
     Callable,
     Iterator,
@@ -23,6 +22,7 @@ from aw_sdk._execution_context import (
     current_execution_context,
     tool_execution,
 )
+from aw_sdk._profile_carrier import dispose_after_failure, is_deferred
 from aw_sdk._profile_eval import INPUT_ISOLATION_EVENTS, CallFields
 from aw_sdk._profile_patch import Seam
 from aw_sdk._profile_stream import _RequestAsyncStream, _RequestStream
@@ -308,12 +308,7 @@ class Invocation:
         return config, config is not None and config["buffer"], self.audit_after
 
     async def after(self, result: Any) -> Any:
-        if (
-            inspect.isawaitable(result)
-            or isinstance(result, AsyncIterable)
-            or hasattr(type(result), "__next__")
-            or hasattr(type(result), "__anext__")
-        ):
+        if is_deferred(result):
             with tool_executed(), self.native_step():
                 await _reject_deferred(result)
         if self.audit_after:
@@ -623,10 +618,31 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                 with _fallback_step(seam.target)():
                     return fn(*fields.args, **fields.kwargs)
             source._sync(call.before())
+            failure = None
             with call.native_step():
-                result = fn(*fields.args, **fields.kwargs)
-            _reject_foreign_future(result, source, request, admission)
-            return source._sync(call.after(result))
+                if source._run_tool and call.tool_name is not None and not call.session.fallback:
+                    returned: list[Any] = []
+                    try:
+                        result = source._run_tool(
+                            call.session.task,
+                            call.session_id,
+                            fn,
+                            returned,
+                            *fields.args,
+                            **fields.kwargs,
+                        )
+                    except BaseException as error:  # noqa: BLE001 - Re-raised after cleanup.
+                        # Generator context managers assign __traceback__ on exit.
+                        # Leave both scopes before propagating a read-only exception.
+                        failure = error
+                        if returned:
+                            dispose_after_failure(returned[0], error, source, request, admission)
+                else:
+                    result = fn(*fields.args, **fields.kwargs)
+            if failure is None:
+                _reject_foreign_future(result, source, request, admission)
+                return source._sync(call.after(result))
+        raise failure
 
     def invoke(fields: CallFields) -> Any:
         request = source._request_context.get(None)

@@ -69,6 +69,11 @@ session.start:
 为 `session_id` 生成新的 `session_epoch`，随 `session.start` 发送并保留至 `session.end`。
 在工具体采纳 `tool.before` 后调用载体。保持 Task、会话和映射可用，直至所有归属子进程退出。
 
+若 [`ProfileSource`](../deployment/native-sdk.md#标记同步工具的执行线程) 已包装获准执行的 `call: "sync"` 工具，
+请将宿主持有的 `TidCarrier` 和派发时的会话代次传给 `probe()`。Python 使用 `thread_carrier` 和
+`session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。该工具可省略下例中手动调用载体的步骤。
+请让工具返回已完成的结果。原生回退、异步目标和迭代器目标均跳过标记发布。
+
 SDK 写入工作进程可见的进程 ID 和线程 ID。如果消费者比对宿主机 ID，请在宿主机 PID 命名空间中运行应用。
 如需在其他 PID 命名空间中运行，启动器必须为每个进程实例提供独立的全零映射。
 消费者必须按进程实例选择映射，并在工作进程的命名空间内比对 ID。不同工作进程或重启后的进程可能使用相同的 PID。

@@ -15,6 +15,7 @@ from time import monotonic
 from types import ModuleType
 from typing import Any, Self, TypeVar
 
+from aw_sdk import _profile_carrier
 from aw_sdk._profile_call import Invocation, SessionIdentity, build_wrapper
 from aw_sdk._profile_eval import (
     CallFields,
@@ -70,6 +71,8 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        thread_carrier: _profile_carrier.ThreadCarrier | None = None,
+        session_epoch: _profile_carrier.Epoch | None = None,
         on_approval_requested: Callable | None = None,
         _binding: dict | None = None,
     ) -> None:
@@ -95,6 +98,7 @@ class ProfileSource:
         self._availability = availability
         self._session_id = None if session_id is None else validate_identity(session_id)
         self._session_id_context = session_id_context
+        self._run_tool = _profile_carrier.bind(thread_carrier, session_epoch)
         self._targets: dict[str, list[dict[str, Any]]] = {}
         for target in targets:
             fields = target["fields"]
@@ -110,7 +114,6 @@ class ProfileSource:
                 if not isinstance(module, ModuleType):
                     raise AwError("source_probe_target_unavailable")
                 Seam.resolve(module, target)
-
         self._capabilities = profile_capabilities(self._hooks, on_approval_requested)
         if _binding is not None:
             check_profile_binding(_binding, self._capabilities)
@@ -129,9 +132,7 @@ class ProfileSource:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._drain_task: asyncio.Task[BaseException | None] | None = None
         self._source: LanguageSource | None = None
-        self._request_context: ContextVar[_Request | None] = ContextVar(
-            "aw_profile_request"
-        )
+        self._request_context: ContextVar[_Request | None] = ContextVar("aw_profile_request")
         self._timeout_ms = 5000
         self._owns_source = False
         self._poisoned = False
@@ -145,14 +146,16 @@ class ProfileSource:
         availability: str = "required",
         session_id: str | None = None,
         session_id_context: SessionIdentity | None = None,
+        thread_carrier: _profile_carrier.ThreadCarrier | None = None,
+        session_epoch: _profile_carrier.Epoch | None = None,
         on_approval_requested: Callable | None = None,
     ) -> ProfileSource:
         """Validate without importing the declared target modules or patching them."""
         return cls(
             profile,
             availability=availability,
-            session_id=session_id,
-            session_id_context=session_id_context,
+            session_id=session_id, session_id_context=session_id_context,
+            thread_carrier=thread_carrier, session_epoch=session_epoch,
             on_approval_requested=on_approval_requested,
         )
 

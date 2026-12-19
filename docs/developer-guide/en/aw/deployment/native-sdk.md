@@ -395,6 +395,22 @@ version, and argument mapping (the starter assumes `app-tools@1.0.0` exporting
 synchronous `run(input)`), and run `node custom-profile.mjs && sha256sum tools.json`
 in a directory without an existing `tools.json`.
 
+### Mark synchronous profile tools
+
+Thread marking is off by default. To enable it, pass both options to
+`ProfileSource.probe()`. Use `thread_carrier` and `session_epoch` in Python,
+or `threadCarrier` and `sessionEpoch` in TypeScript. The host owns the
+`SessionCarrier` or [`TidCarrier`](../providers/sec-core.md#attribute-custom-sdk-tools)
+and keeps it available until all calls finish. Supply the dispatch epoch as
+a nonblank string or a synchronous function that returns it for the admitted session ID.
+
+The SDK marks the calling thread only during an admitted `call: "sync"` tool
+and restores the previous marker when the tool returns or throws. Denied calls,
+`native_fallback`, `async`, `sync_iter`, and `async_iter` skip epoch lookup and publication.
+Return a completed result. A marked call that returns an awaitable, a Promise,
+or an iterator fails after execution. If an error has `tool_executed` (Python)
+or `toolExecuted` (TypeScript) set to true, do not retry the tool.
+
 ### Verification lifecycle and edge cases
 
 - **Fixed phase order**: Both SDKs run `probe()` (check declarations and loaded
