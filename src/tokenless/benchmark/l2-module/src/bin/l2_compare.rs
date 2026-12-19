@@ -96,9 +96,11 @@ fn parse_args() -> Result<Options> {
             "--no-probe" => opts.no_probe = true,
             "--model" => opts.model = Some(args.next().context("--model requires a value")?),
             "--report-dir" => {
-                opts.report_dir = Some(PathBuf::from(
-                    args.next().context("--report-dir requires a value")?,
-                ));
+                let value = args.next().context("--report-dir requires a value")?;
+                if value.is_empty() {
+                    bail!("--report-dir must not be empty");
+                }
+                opts.report_dir = Some(PathBuf::from(value));
             }
             other => bail!("unknown argument {other:?} (see file-top usage)"),
         }

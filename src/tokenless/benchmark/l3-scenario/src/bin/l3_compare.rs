@@ -46,7 +46,7 @@ struct Options {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown flag or for `--report-dir` without a value,
+/// Returns an error for an unknown flag or a missing or empty `--report-dir` value,
 /// rather than ignoring it: silently dropping a flag the README documents is how
 /// a run ends up probing when the caller asked it not to.
 fn parse_args() -> Result<Options> {
@@ -64,6 +64,7 @@ fn parse_args() -> Result<Options> {
             "--recovery" => opts.recovery = true,
             "--report-dir" => {
                 let value = args.next().context("--report-dir requires a value")?;
+                anyhow::ensure!(!value.is_empty(), "--report-dir must not be empty");
                 opts.report_dir = Some(PathBuf::from(value));
             }
             other => anyhow::bail!(
@@ -76,7 +77,10 @@ fn parse_args() -> Result<Options> {
 
 fn main() -> Result<()> {
     let opts = parse_args()?;
-    let report_dir = opts.report_dir.clone().unwrap_or_else(report_dir);
+    let report_dir = match opts.report_dir {
+        Some(dir) => dir,
+        None => report_dir()?,
+    };
     let assets = assets_root();
     let scenarios =
         asset::load_all(&assets).with_context(|| format!("loading scenarios from {assets:?}"))?;
@@ -725,8 +729,10 @@ fn assets_root() -> PathBuf {
 }
 
 /// Report directory, overridable so a caller can keep artifacts elsewhere.
-fn report_dir() -> PathBuf {
-    std::env::var("L3_REPORT_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("reports"))
+fn report_dir() -> Result<PathBuf> {
+    if let Ok(value) = std::env::var("L3_REPORT_DIR") {
+        anyhow::ensure!(!value.is_empty(), "L3_REPORT_DIR must not be empty");
+        return Ok(PathBuf::from(value));
+    }
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("reports"))
 }
