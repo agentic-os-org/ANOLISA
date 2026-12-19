@@ -43,7 +43,8 @@ ANOLISA 覆盖运维技能、框架适配器、系统服务与内核探针等多
 
 - **Linux 发行版支持**：为 `cosh-ng`（见 [cosh-ng 添加发行版](cosh-ng/adding-distros.md)）及 `anolisa` 扩展发行版识别、平台适配与 RPM/DEB/raw 打包支持。
 - **镜像与云环境目录**：向[镜像与云服务入口](../../docs/user-guide/zh/getting-started/images.md)贡献容器基础镜像、预装系统镜像或沙箱预置方案。
-- **跨平台子集体验**：完善 macOS/Windows 受支持子集（`anolisa` CLI、`cosh-ng` 受限模式、`agentsight` 轨迹与 Dashboard 前端）。
+- **macOS 工作流**涵盖 `anolisa` CLI、`cosh-ng` 受限模式、`agentsight` 轨迹与 Dashboard 前端。
+- **Windows x64 工作流**涵盖原生 `tokenless` CLI 和千问办公（QwenWork）Adapter。构建与测试见 [Windows 构建与测试指南](../../docs/developer-guide/zh/tokenless/windows.md#在-windows-上构建和测试)。
 
 ## 6. 核心系统组件研发与架构演进
 
