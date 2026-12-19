@@ -38,6 +38,21 @@ def artifact(path: Path, compressed: bool, payload: bytes) -> Path:
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+def test_decoder_digit_limit_preserves_neighboring_requests(
+    tmp_path: Path, compressed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+    if not 0 < limit <= 100_000:
+        pytest.skip("requires a bounded integer digit limit")
+    damage = b'{"value":' + b"1" * (limit + 1) + b"}\n"
+    path = artifact(tmp_path / "k6.jsonl", compressed, point(0) + damage + point(2))
+    ids = {"bench-0", "bench-2"}
+    assert validate_results.load_expected(path) == (ids, ids)
+    assert "Skipped 1 malformed JSONL records" in caplog.text
+    assert render_report.summarize_load(path)["requests"] == 2
+
+
+@pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize("damage", [b"\xff\n", b'{"note":"\xff"}\n', b'{"broken":\n', b"null\n"])
 def test_all_consumers_retain_records_on_both_sides(
     tmp_path: Path, compressed: bool, damage: bytes
