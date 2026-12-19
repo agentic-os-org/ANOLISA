@@ -1430,11 +1430,12 @@ install_node_deps() {
 
         log_info "Installing Node.js dependencies (browser tools)..."
         cd "$INSTALL_DIR"
-        npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null || {
+        if npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            log_success "Node.js dependencies installed"
+        else
             log_warn "npm install failed (browser tools may not work)"
             log_info "Retry manually: cd $INSTALL_DIR && npm install --registry=$NPM_REGISTRY"
-        }
-        log_success "Node.js dependencies installed"
+        fi
 
         # Install WhatsApp Bridge dependencies if present.
         # NOTE: @whiskeysockets/baileys is fetched directly from GitHub (not npm registry),
@@ -1520,11 +1521,12 @@ install_node_deps() {
     if [ -f "$INSTALL_DIR/ui-tui/package.json" ]; then
         log_info "Installing TUI dependencies..."
         cd "$INSTALL_DIR/ui-tui"
-        npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null || {
+        if npm install --registry="$NPM_REGISTRY" --silent 2>/dev/null; then
+            log_success "TUI dependencies installed"
+        else
             log_warn "TUI npm install failed (hermes --tui may not work)"
             log_info "Retry manually: cd $INSTALL_DIR/ui-tui && npm install --registry=$NPM_REGISTRY"
-        }
-        log_success "TUI dependencies installed"
+        fi
     fi
 
 
