@@ -481,6 +481,10 @@ the recorder across concurrent writers so they share the same reservation protoc
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+Malformed timestamps in session entries emit a warning and use another supported
+timestamp field when available. Messages and token usage are retained even when
+an entry has no usable timestamp; explicit analysis time bounds remain validated.
+
 Analyze existing traces:
 
 ```bash
