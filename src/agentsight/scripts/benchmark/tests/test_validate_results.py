@@ -14,6 +14,25 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "single_run"))
 import validate_results
 
 
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n"])
+def test_ffi_token_accuracy_across_receipt_boundaries(tmp_path: Path, ending: bytes) -> None:
+    path = tmp_path / "ffi-events.log"
+    first = b"T\tbench-1\t200\t42\t1" + ending
+    second = b"T\tbench-2\t200\t42\t0" + ending
+    path.write_bytes(first + second[:-1])
+    captured, offset = validate_results.load_ffi_captured(path)
+    assert offset == len(first)
+    assert captured == {"bench-1": [("complete", 42)]}
+    report = validate_results.make_report({"bench-1"}, {"bench-1"}, captured, 42)
+    assert report["token_accuracy"] == 1.0
+
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    later, offset = validate_results.load_ffi_captured(path, offset=offset)
+    assert later == {"bench-2": [("complete", None)]}
+    assert offset == len(first + second)
+
+
 @pytest.mark.parametrize(
     ("observations", "complete", "correct", "captured_total"),
     [
