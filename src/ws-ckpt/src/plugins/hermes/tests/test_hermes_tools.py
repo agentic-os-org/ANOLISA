@@ -520,6 +520,31 @@ class TestResolveWorkspace:
         assert ws == ""
         assert err is not None
 
+    @pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+    @patch("hermes.tools.get_manager")
+    def test_blank_workspace_is_rejected(self, mock_mgr, blank):
+        """A blank selector must not fall back to the default workspace (#13343)."""
+        mock_mgr.return_value.config.workspace = "/ws"
+        ws, err = _resolve_workspace({"workspace": blank})
+        assert ws == ""
+        assert err is not None
+        assert json.loads(err)["success"] is False
+        assert "workspace" in json.loads(err)["error"]
+
+    @patch("hermes.tools.get_manager")
+    def test_null_workspace_falls_back_to_default(self, mock_mgr):
+        mock_mgr.return_value.config.workspace = "/ws"
+        ws, err = _resolve_workspace({"workspace": None})
+        assert ws == "/ws"
+        assert err is None
+
+    @patch("hermes.tools.get_manager")
+    def test_non_string_workspace_is_rejected(self, mock_mgr):
+        mock_mgr.return_value.config.workspace = "/ws"
+        ws, err = _resolve_workspace({"workspace": 42})
+        assert ws == ""
+        assert err is not None
+
 
 class TestRejectIfCwdInsideWorkspace:
     @patch("hermes.tools.cwd_inside_workspace", return_value=(True, "/ws/sub"))
@@ -1569,3 +1594,4 @@ class TestBareWorkspaceIdCwdGuard:
             )["success"] is True
 
         assert not any(argv[1] == "status" for argv in calls)
+

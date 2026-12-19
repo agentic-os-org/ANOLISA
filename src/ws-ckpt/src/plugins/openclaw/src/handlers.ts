@@ -44,6 +44,25 @@ const WORKSPACE_UPDATE_BUSY = "Workspace setup is in progress. Retry the workspa
 // Reserve config writes during validation without gating operations on the current binding.
 let workspaceUpdateInProgress = false;
 
+const BLANK_WORKSPACE_MSG =
+  "'workspace' must be a non-empty absolute path or registered ID; " +
+  "omit it to use the configured default workspace";
+
+/**
+ * Separate an omitted workspace selector from a blank one.
+ *
+ * An omitted selector (or JSON null) means "use the configured default
+ * workspace". A present but blank value is a malformed argument: treating it
+ * as omitted made checkpoint, rollback and delete act on — and roll back or
+ * delete from — the default workspace that the caller never named (#13343).
+ */
+function explicitWorkspace(value: unknown): { selector?: string; error?: string } {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== "string") return { error: "'workspace' must be a string" };
+  const selector = value.trim();
+  return selector ? { selector } : { error: BLANK_WORKSPACE_MSG };
+}
+
 // ---------------------------------------------------------------------------
 // Handler functions
 // ---------------------------------------------------------------------------
@@ -61,7 +80,9 @@ export async function handleCheckpoint(
     return { text: "Missing required parameter: id", isError: true };
   }
   const message = args.message?.trim() || "manual checkpoint";
-  const explicitWs = (args.workspace as string | undefined)?.trim();
+  const workspaceArg = explicitWorkspace(args.workspace);
+  if (workspaceArg.error) return { text: workspaceArg.error, isError: true };
+  const explicitWs = workspaceArg.selector;
 
   // Explicit workspace bypasses the manager (and its workspace-bound cache),
   // mirroring the handleDelete pattern.
@@ -135,7 +156,9 @@ export async function handleRollback(
     return { text: "'numAncestors' must be an integer >= 1", isError: true };
   }
 
-  const explicitWs = workspace?.trim();
+  const workspaceArg = explicitWorkspace(workspace);
+  if (workspaceArg.error) return { text: workspaceArg.error, isError: true };
+  const explicitWs = workspaceArg.selector;
   const resolvedWs = explicitWs || pluginState.resolvedConfig?.workspace;
   if (!resolvedWs) {
     return { text: "No workspace configured", isError: true };
@@ -282,11 +305,14 @@ export async function handleDelete(
       isError: true,
     };
   }
-  const ws = workspace || pluginState.resolvedConfig?.workspace;
+  const workspaceArg = explicitWorkspace(workspace);
+  if (workspaceArg.error) return { text: workspaceArg.error, isError: true };
+  const explicitWs = workspaceArg.selector;
+  const ws = explicitWs || pluginState.resolvedConfig?.workspace;
   if (!ws) {
     return { text: "No workspace path available", isError: true };
   }
-  if (!workspace) {
+  if (!explicitWs) {
     const workspaceError = defaultWorkspaceError();
     if (workspaceError) return { text: workspaceError, isError: true };
   }
@@ -660,3 +686,4 @@ export async function handleConfig(
     isError: true,
   };
 }
+

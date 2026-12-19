@@ -514,6 +514,39 @@ describe("handlers — explicit workspace", () => {
     expect(r.text).toContain("Refused");
   });
 
+  // --- blank workspace selectors must not fall back to the default ---
+  it("rejects a blank checkpoint workspace instead of using the default", async () => {
+    const r = await handleCheckpoint(JSON.stringify({ id: "snap1", workspace: "   " }));
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("'workspace'");
+    expect(pluginState.manager!.createCheckpoint).not.toHaveBeenCalled();
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a blank rollback workspace instead of using the default", async () => {
+    const r = await handleRollback("snap1", "");
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("'workspace'");
+    expect(pluginState.manager!.rollback).not.toHaveBeenCalled();
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a blank delete workspace instead of using the default", async () => {
+    const r = await handleDelete("snap1", "  ");
+    expect(r.isError).toBe(true);
+    expect(r.text).toContain("'workspace'");
+    expect(promisifiedMock).not.toHaveBeenCalled();
+  });
+
+  it("still selects the default workspace when the selector is omitted", async () => {
+    promisifiedMock.mockResolvedValue({ stdout: "deleted", stderr: "" });
+    const r = await handleDelete("snap1");
+    expect(r.isError).toBe(false);
+    expect(promisifiedMock.mock.calls[0][1]).toEqual(
+      expect.arrayContaining(["--workspace", "/ws"]),
+    );
+  });
+
   // --- delete success ---
   it("delete success via CommandExecutor", async () => {
     promisifiedMock.mockResolvedValue({ stdout: "deleted", stderr: "" });
@@ -1156,3 +1189,4 @@ describe("handleRollback — numAncestors", () => {
     migrateSpy.mockRestore();
   });
 });
+
