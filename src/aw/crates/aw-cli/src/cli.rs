@@ -62,7 +62,7 @@ impl Arguments {
             return Err("unknown option".into());
         }
         if !native && !self.native.is_empty() {
-            return Err("native arguments are only accepted by aw run".into());
+            return Err("native arguments require aw run or aw instance exec".into());
         }
         Ok(())
     }
@@ -163,6 +163,7 @@ pub(crate) fn dispatch(command: &str, args: &Arguments) -> Result<Exit> {
     match command {
         "run" => run::launch(args),
         "qoder-bootstrap" => qoder_bootstrap::callback(args),
+        "native-exec" => native_setup::exec(args),
         "native-setup" => native_setup::setup(args),
         "native-prepare" => native::prepare(args),
         "native-release" => native::release(args),

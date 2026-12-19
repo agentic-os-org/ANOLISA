@@ -96,6 +96,7 @@ fn metadata_and_human_inventory_describe_public_syntax_only() {
             "aw update",
             "aw inspect",
             "aw instance setup",
+            "aw instance exec",
             "aw instance prepare",
             "aw instance release",
             "aw instance list",
