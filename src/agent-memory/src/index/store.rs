@@ -363,19 +363,14 @@ impl BM25Store {
         self.search_scoped(query, top_k, exclude_cold, None, None)
     }
 
-    /// Search with optional agent scope filter.
-    /// `agent_scope` can be:
-    /// - None: return all results (shared mode, default)
-    /// - Some("isolated:<agent_id>"): only results tagged with this agent_id
-    /// - Some("filter:<agent_id>"): results tagged with this agent_id plus
-    ///   any unscoped (agent_id IS NULL) memories
+    /// Search with an optional, case-sensitive agent scope.
+    /// - `None` or `Some("shared")` searches all agents.
+    /// - `isolated:<id>` matches only that exact agent ID.
+    /// - `filter:<id>` also includes untagged rows (SQL NULL).
     ///
-    /// Returns `InvalidArgument` when the scope prefix is recognised but the
-    /// agent_id contains characters that would let it escape the parameterised
-    /// binding path (`'`, `"`, `;`, `\`, `/`, control bytes). Callers must
-    /// surface the error rather than silently falling back to shared mode,
-    /// otherwise a misconfigured `MCP_CLIENT_NAME` would silently widen the
-    /// visibility domain.
+    /// An empty ID matches an empty client name. An empty scope, an unknown
+    /// spelling or an ID containing quotes, semicolons, path separators or
+    /// control characters returns `InvalidArgument`.
     ///
     /// `category` restricts results to one fact category and is applied **in
     /// SQL, before `LIMIT`**, on every bm25 path — the MATCH query, its
@@ -393,6 +388,7 @@ impl BM25Store {
         agent_scope: Option<&str>,
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
+        let scope = resolve_agent_scope(agent_scope)?;
         if query.trim().is_empty() {
             return Err(MemoryError::InvalidArgument("empty search query".into()));
         }
@@ -408,7 +404,6 @@ impl BM25Store {
         };
         let superseded_filter = "AND f.is_superseded = 0";
 
-        let scope = resolve_agent_scope(agent_scope)?;
         if top_k == 0 {
             return Ok(Vec::new());
         }
@@ -533,7 +528,7 @@ impl BM25Store {
         top_k: usize,
         cold_filter: &str,
         superseded_filter: &str,
-        scope: &AgentScope,
+        scope: &AgentScope<'_>,
         category: Option<&str>,
     ) -> Result<Vec<SearchHit>> {
         if tokens.is_empty() {
@@ -1223,52 +1218,49 @@ enum ScopeKind {
     Filter,
 }
 
-/// A resolved agent scope: `None` is shared (no filter), `Some((kind, id))`
-/// constrains results to the named agent. Centralising this here keeps the
-/// agent_id validation in one place — both the MATCH and LIKE search paths
-/// must reject the same set of SQL-meta / path-separator characters so a
-/// misconfigured `MCP_CLIENT_NAME` can't widen the visibility domain.
-type AgentScope = Option<(ScopeKind, String)>;
+type AgentScope<'a> = Option<(ScopeKind, &'a str)>;
 
-fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope> {
-    let Some(scope) = agent_scope else {
-        return Ok(None);
+/// Validate an explicit override before checking the health of an enabled index.
+pub(crate) fn validate_agent_scope(scope: &str) -> Result<()> {
+    resolve_agent_scope(Some(scope)).map(|_| ())
+}
+
+/// Only omission and the exact spelling `shared` remove the SQL predicate.
+fn resolve_agent_scope(agent_scope: Option<&str>) -> Result<AgentScope<'_>> {
+    let scope = match agent_scope {
+        None | Some("shared") => return Ok(None),
+        Some(scope) => scope,
     };
-    if !scope.starts_with("isolated:") && !scope.starts_with("filter:") {
-        return Ok(None);
-    }
-    let agent_id = scope.split_once(':').map(|x| x.1).unwrap_or("");
-    if agent_id.contains(|c: char| {
-        c == '\''
-            || c == '"'
-            || c == ';'
-            || c == '\\'
-            || c == '/'
-            || c == '\0'
-            || c == '\n'
-            || c == '\r'
-    }) {
+    // Split once and preserve the entire ID. An empty MCP_CLIENT_NAME is
+    // indexed as an empty string, distinct from an untagged (NULL) row.
+    let (kind, agent_id) = match scope.split_once(':') {
+        Some(("isolated", id)) => (ScopeKind::Isolated, id),
+        Some(("filter", id)) => (ScopeKind::Filter, id),
+        _ => {
+            return Err(MemoryError::InvalidArgument(
+                "invalid agent_scope, expected shared, isolated:<id> or filter:<id>".into(),
+            ));
+        }
+    };
+    if agent_id.contains(|c: char| c.is_control() || matches!(c, '\'' | '"' | ';' | '\\' | '/')) {
         return Err(MemoryError::InvalidArgument(format!(
             "agent_scope contains invalid characters: {agent_id:?}"
         )));
     }
-    let kind = if scope.starts_with("isolated:") {
-        ScopeKind::Isolated
-    } else {
-        ScopeKind::Filter
-    };
-    Ok(Some((kind, agent_id.to_string())))
+    Ok(Some((kind, agent_id)))
 }
 
 /// Agent filter SQL for the FTS5 MATCH path. Uses explicit `?3` because the
 /// MATCH query numbers its parameters (`?1` = query, `?2` = limit).
-fn agent_scope_sql_match(scope: &AgentScope) -> (String, Option<String>) {
+fn agent_scope_sql_match(scope: &AgentScope<'_>) -> (String, Option<String>) {
     match scope {
         None => (String::new(), None),
-        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?3".to_string(), Some(id.clone())),
+        Some((ScopeKind::Isolated, id)) => {
+            ("AND f.agent_id = ?3".to_string(), Some(id.to_string()))
+        }
         Some((ScopeKind::Filter, id)) => (
             "AND (f.agent_id = ?3 OR f.agent_id IS NULL)".to_string(),
-            Some(id.clone()),
+            Some(id.to_string()),
         ),
     }
 }
@@ -1276,13 +1268,13 @@ fn agent_scope_sql_match(scope: &AgentScope) -> (String, Option<String>) {
 /// Agent filter SQL for the LIKE fallback path. Uses bare positional `?`
 /// because the LIKE query binds a variable number of leading pattern params,
 /// so fixed `?3` numbering would be wrong.
-fn agent_scope_sql_like(scope: &AgentScope) -> (String, Option<String>) {
+fn agent_scope_sql_like(scope: &AgentScope<'_>) -> (String, Option<String>) {
     match scope {
         None => (String::new(), None),
-        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?".to_string(), Some(id.clone())),
+        Some((ScopeKind::Isolated, id)) => ("AND f.agent_id = ?".to_string(), Some(id.to_string())),
         Some((ScopeKind::Filter, id)) => (
             "AND (f.agent_id = ? OR f.agent_id IS NULL)".to_string(),
-            Some(id.clone()),
+            Some(id.to_string()),
         ),
     }
 }
@@ -3209,6 +3201,74 @@ mod tests {
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert!(paths.contains(&"u/legacy.md"));
         assert!(!paths.iter().any(|p| p.starts_with("b/")));
+    }
+
+    #[test]
+    fn agent_scope_rejects_malformed_overrides_before_search() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for id in ["alpha", "beta"] {
+            s.upsert(id, 0, 0, "private 花名", Some(id)).unwrap();
+        }
+        for bad in [
+            "isolated",
+            "filter",
+            "ISOLATED:alpha",
+            "Isolated:alpha",
+            "FILTER:alpha",
+            "islated:alpha",
+            "shared:alpha",
+            "SHARED",
+            "Shared",
+            " isolated:alpha",
+            " shared",
+            "shared ",
+            "filter:a\tb",
+            "isolated:a\u{7f}b",
+        ] {
+            // MATCH, short-token LIKE, and a query that sanitizes to nothing.
+            for query in ["private", "花名", "!!!"] {
+                let result = s.search_scoped(query, 5, true, Some(bad), None);
+                assert!(
+                    matches!(&result, Err(MemoryError::InvalidArgument(msg)) if msg.contains("agent_scope")),
+                    "{bad:?} for {query:?}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn agent_scope_distinguishes_empty_scope_from_empty_id() {
+        let mut s = BM25Store::open_in_memory().unwrap();
+        for (path, id) in [
+            ("empty", Some("")),
+            ("legacy", None),
+            ("team", Some("team:alpha")),
+            ("other", Some("beta")),
+        ] {
+            s.upsert(path, 0, 0, "private 花名", id).unwrap();
+        }
+        for query in ["private", "花名"] {
+            let paths = |scope| {
+                let mut paths: Vec<_> = s
+                    .search_scoped(query, 10, true, scope, None)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.path)
+                    .collect();
+                paths.sort();
+                paths
+            };
+            assert_eq!(paths(None).len(), 4);
+            assert_eq!(paths(Some("shared")), paths(None));
+            assert_eq!(paths(Some("isolated:")), ["empty"]);
+            assert_eq!(paths(Some("filter:")), ["empty", "legacy"]);
+            assert_eq!(paths(Some("isolated:team:alpha")), ["team"]);
+            assert!(paths(Some("isolated:beta ")).is_empty());
+            assert!(matches!(
+                s.search_scoped(query, 10, true, Some(""), None),
+                Err(MemoryError::InvalidArgument(_))
+            ));
+        }
     }
 
     #[test]

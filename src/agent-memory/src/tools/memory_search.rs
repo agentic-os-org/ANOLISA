@@ -50,9 +50,9 @@ fn audit_index_error(
 /// whose mode must stay listed in `audit::SANITIZED_QUERY_MODES` — that list is
 /// how the readers tell a marker apart from a recorded query.
 ///
-/// Returns up to `top_k` ranked snippets. Errors with `NotImplemented` if the
-/// index worker isn't running, or if `mode=vector|hybrid` is requested without
-/// an embedding provider.
+/// An explicit `agent_scope` must be `shared`, `isolated:<id>` or `filter:<id>`.
+/// Omission uses the configured scope. A disabled index still reports
+/// `NotImplemented`. Without embeddings, vector and hybrid fall back to BM25.
 pub fn memory_search(
     svc: &MemoryService,
     query: &str,
@@ -61,7 +61,6 @@ pub fn memory_search(
     category: Option<&str>,
     agent_scope: Option<&str>,
 ) -> Result<Vec<SearchHit>> {
-    let mode = mode.unwrap_or("bm25");
     let index = match svc.index.as_ref() {
         Some(i) => i,
         None => {
@@ -73,6 +72,19 @@ pub fn memory_search(
         }
     };
 
+    // Only validated modes may prefix audit paths, including on scope or health errors.
+    let mode = match mode.unwrap_or("bm25") {
+        mode @ ("bm25" | "vector" | "hybrid") => mode,
+        unknown => {
+            return Err(MemoryError::InvalidArgument(format!(
+                "unknown search mode '{unknown}'; expected bm25, vector, or hybrid"
+            )));
+        }
+    };
+    if let Some(scope) = agent_scope {
+        crate::index::store::validate_agent_scope(scope)
+            .map_err(|e| audit_index_error(svc, mode, query, e))?;
+    }
     index
         .check_search_health()
         .map_err(|e| audit_index_error(svc, mode, query, e))?;
@@ -131,7 +143,7 @@ pub fn memory_search(
             );
             Ok(hits)
         }
-        "vector" | "hybrid" => {
+        _ => {
             // Vector and hybrid paths do not yet apply agent_scope: `files_vec`
             // has no `agent_id` column and `search_vec` is a full-table scan.
             // Rather than silently returning unscoped results (which would
@@ -227,9 +239,6 @@ pub fn memory_search(
             );
             Ok(hits)
         }
-        unknown => Err(MemoryError::InvalidArgument(format!(
-            "unknown search mode '{unknown}'; expected bm25, vector, or hybrid"
-        ))),
     }
 }
 
