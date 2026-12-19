@@ -58,8 +58,9 @@ ktuner check --conservative    # 仅高置信度建议
 ktuner check --only vm.swappiness   # 只报告点名的参数
 ktuner check --exclude vm.dirty_ratio   # 报告其余全部、去掉这一项
 
-# 预览改动但不应用（dry-run）
-sudo ktuner tune --dry-run
+# 预览改动但不应用（无需 root）
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
 
 # 应用建议（需要 root）
 sudo ktuner tune               # 应用全部
@@ -69,7 +70,6 @@ sudo ktuner tune --only vm.swappiness       # 只应用点名的参数
 
 # 修复单个参数
 sudo ktuner fix vm.swappiness
-sudo ktuner fix vm.swappiness --dry-run   # 预览单个参数，不做实际变更
 
 # 解释参数为何应该改 —— 多个参数共用一份诊断
 ktuner why net.core.somaxconn vm.swappiness
@@ -85,7 +85,9 @@ sudo ktuner rollback --category net   # 只恢复账本中该分类的条目
 sudo ktuner rollback --list --category net   # 预览同一集合
 ```
 
-`sudo ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
+运行 `fix` 示例时，请选用本机 `ktuner check` 推荐的参数；`vm.swappiness` 仅作示例。
+
+`ktuner fix <param> --dry-run` 以与 `tune --dry-run` 相同的形态预览这一次
 单参数写入（`dry_run`、`status`、`blocked`、`would_apply`、`would_skip`，
 写入会清零互斥孪生时两者都会多出 `would_clear`），不写入任何东西并以 `0` 退出，
 便于改参数前先看清结果。它不需要 root；参数不在计划里、不可写或运行时危险时，
@@ -193,7 +195,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 | 命令 | Root | 作用 |
 |------|------|------|
 | `check`、`why` | 否 | 只读诊断；绝不写内核 |
-| `tune --dry-run` | 否 | 预览改动，不写入 |
+| `tune --dry-run`、`fix <param> --dry-run` | 否 | 预览改动，不写入 |
 | `tune`、`fix`、`rollback` | 是（`sudo`） | 写 `/proc/sys`；非 root 直接报错。`rollback --list` 只读但同样需要 root（ledger 是 0700 root 目录下的 0600 文件） |
 
 安全保证：
@@ -201,7 +203,7 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 - **代码执行 deny-list**：可能导致代码执行的参数（`kernel.core_pattern`、`kernel.modprobe`、`kernel.hotplug` 等）在所有写入路径上被无条件阻止。匹配基于解析后的文件系统路径，因此拼写变体无法绕过。
 - **并发操作**：tune、fix、库导入和 rollback 通过同一把锁串行执行原值读取、写入、账本更新和持久化。过期诊断值不会被用作新的回滚原值；无法读取账本时阻止新写入。此保证不覆盖外部 sysctl 写入者或崩溃恢复。
 - **回滚安全**：已应用的改动会被记录；部分回滚失败时绝不丢弃其余参数的原始值。
-- **无自主 root**：ktuner 非 root 运行时一律报错。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
+- **无自主 root**：应用或回滚变更需要 root。通过 cosh 调用时，沙箱守卫与权限提示确保任何 `sudo ktuner tune` 都经人工批准才执行。
 
 ---
 

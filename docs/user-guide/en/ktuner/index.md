@@ -60,8 +60,9 @@ ktuner check --conservative    # high-confidence recommendations only
 ktuner check --only vm.swappiness   # report only the named parameters
 ktuner check --exclude vm.dirty_ratio   # report everything but this one
 
-# Preview changes without applying (dry-run)
-sudo ktuner tune --dry-run
+# Preview changes without applying (no root required)
+ktuner tune --dry-run
+ktuner fix vm.swappiness --dry-run
 
 # Apply recommendations (requires root)
 sudo ktuner tune               # apply all
@@ -71,7 +72,6 @@ sudo ktuner tune --only vm.swappiness       # apply only the named parameters
 
 # Fix a single parameter
 sudo ktuner fix vm.swappiness
-sudo ktuner fix vm.swappiness --dry-run   # preview one parameter, no changes
 
 # Explain why parameters should change — several share one diagnosis
 ktuner why net.core.somaxconn vm.swappiness
@@ -87,7 +87,10 @@ sudo ktuner rollback --category net   # restore only the recorded entries of thi
 sudo ktuner rollback --list --category net   # preview that same set
 ```
 
-`sudo ktuner fix <param> --dry-run` previews that one write in the same shape
+For the `fix` examples, choose a parameter recommended by `ktuner check` on
+your host; `vm.swappiness` is only an example.
+
+`ktuner fix <param> --dry-run` previews that one write in the same shape
 as `tune --dry-run` (`dry_run`, `status`, `blocked`, `would_apply`,
 `would_skip`, plus `would_clear` on either preview when a write zeroes a
 mutually exclusive twin) and exits `0` without writing anything, so a
@@ -226,7 +229,7 @@ stderr JSON), and an unknown category is refused with the message `check` and `t
 | Command | Root | Effect |
 |---------|------|--------|
 | `check`, `why` | No | Read-only diagnosis; never writes the kernel |
-| `tune --dry-run` | No | Previews changes, writes nothing |
+| `tune --dry-run`, `fix <param> --dry-run` | No | Previews changes, writes nothing |
 | `tune`, `fix`, `rollback` | Yes (`sudo`) | Writes `/proc/sys`; refuses to run if not root. `rollback --list` is read-only but shares the root gate (the ledger is 0600 under a 0700 root-owned dir) |
 
 Safety guarantees:
@@ -234,7 +237,7 @@ Safety guarantees:
 - **Code-execution deny-list**: parameters that can lead to code execution (`kernel.core_pattern`, `kernel.modprobe`, `kernel.hotplug`, and similar) are unconditionally blocked from every write path. Matching is on the resolved filesystem path, so spelling variants cannot bypass it.
 - **Concurrent operations**: tune, fix, library imports, and rollback serialize original-value reads, writes, ledger updates, and persistence using one lock. A stale diagnosis is never used as a new rollback original; an unreadable ledger blocks new writes. External sysctl writers and crash recovery are outside this guarantee.
 - **Rollback safety**: applied changes are recorded; a partial rollback failure never discards the remaining original values.
-- **No autonomous root**: ktuner errors out unless run as root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
+- **No autonomous root**: applying or rolling back changes requires root. When invoked through cosh, the sandbox guard and permission prompt ensure a human approves before any `sudo ktuner tune` runs.
 
 ---
 
