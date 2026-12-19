@@ -534,13 +534,18 @@ def build_config(args):
     }
 
 
-def anthropic_messages_url(base_url):
-    base = base_url.rstrip("/")
-    if base.endswith("/v1/messages"):
-        return base
-    if base.endswith("/v1"):
-        return f"{base}/messages"
-    return f"{base}/v1/messages"
+def anthropic_messages_url(base_url: str) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"endpoint URL must use http:// or https:// with a host: {base_url}"
+        )
+    path = parsed.path.rstrip("/")
+    if path.endswith("/v1"):
+        path += "/messages"
+    elif not path.endswith("/v1/messages"):
+        path += "/v1/messages"
+    return parsed._replace(path=path, fragment="").geturl()
 
 
 def extract_error_message(body):
@@ -599,21 +604,17 @@ def preflight_model_call(args, metadata):
         return
 
     print("\n--- Model endpoint pre-flight check ---\n")
-    url = anthropic_messages_url(metadata["base_url"])
+    url = metadata["base_url"]
     payload = {
         "model": metadata["model_id"],
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "ping"}],
     }
     body = json.dumps(payload).encode("utf-8")
-    print(f"  endpoint={url}")
-    print(f"  model={metadata['model_id']}")
     try:
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            raise ValueError(
-                f"endpoint URL must use http:// or https:// with a host: {url}"
-            )
+        url = anthropic_messages_url(url)
+        print(f"  endpoint={url}")
+        print(f"  model={metadata['model_id']}")
         request = urllib.request.Request(
             url,
             data=body,
