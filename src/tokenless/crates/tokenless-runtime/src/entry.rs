@@ -1069,19 +1069,12 @@ fn package_command_is_lint_owned(arguments: &[String]) -> bool {
         return true;
     }
     if matches!(action, "exec" | "x" | "dlx") {
-        return arguments
-            .iter()
-            .skip(1)
-            .find(|word| !word.starts_with('-'))
-            .is_some_and(|runner| is_js_linter_name(runner));
+        return first_package_positional(arguments).is_some_and(is_js_linter_name);
     }
     if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
-    arguments
-        .iter()
-        .skip(1)
-        .find(|word| !word.starts_with('-'))
+    first_package_positional(arguments)
         .is_some_and(|script| is_js_linter_name(script) || script.starts_with("lint:"))
 }
 
@@ -1089,24 +1082,35 @@ fn package_command_is_build_log_owned(arguments: &[String]) -> bool {
     let Some(action) = arguments.first().map(String::as_str) else {
         return false;
     };
-    if action == "test" {
+    if matches!(action, "test" | "t" | "tst") {
         return true;
     }
     if matches!(action, "exec" | "x" | "dlx") {
-        return arguments.get(1).is_some_and(|runner| runner == "jest");
+        // `npm exec` takes the `npx` options, so it resolves its runner the
+        // same way: the value of a `--package` selector is not the runner.
+        return first_npx_runner(&arguments[1..]).is_some_and(|runner| runner == "jest");
     }
-    if !matches!(action, "run" | "run-script") {
+    if !matches!(action, "run" | "run-script" | "rum" | "urn") {
         return false;
     }
+    first_package_positional(arguments).is_some_and(|script| {
+        matches!(script, "build" | "jest" | "test")
+            || script.starts_with("build:")
+            || script.starts_with("test:")
+    })
+}
+
+/// First argument after the package manager's action that does not start
+/// with `-`: the script of `npm run`, or the runner the lint check looks
+/// for behind `npm exec`. An option's value is taken as readily as a
+/// positional word, so the BuildLog check resolves the `npm exec` runner
+/// with `first_npx_runner`, which consumes `--package` selectors.
+fn first_package_positional(arguments: &[String]) -> Option<&str> {
     arguments
         .iter()
         .skip(1)
         .find(|word| !word.starts_with('-'))
-        .is_some_and(|script| {
-            matches!(script.as_str(), "build" | "jest" | "test")
-                || script.starts_with("build:")
-                || script.starts_with("test:")
-        })
+        .map(String::as_str)
 }
 
 fn is_environment_assignment(word: &str) -> bool {
