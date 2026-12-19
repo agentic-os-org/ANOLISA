@@ -491,7 +491,7 @@ PYEOF
 
   case "$merge_rc" in
     0) ok "Configuration written to $settings_file" ;;
-    3) warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
+    3) CONFIG_WRITE_FAILED=true; warn "left $settings_file untouched — it is not a JSON document this script can merge into." ;;
     *) CONFIG_WRITE_FAILED=true; err "Failed to update $settings_file (python3 exited $merge_rc)"; return 0 ;;
   esac
 }
