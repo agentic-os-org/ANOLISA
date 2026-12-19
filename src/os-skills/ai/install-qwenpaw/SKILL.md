@@ -139,16 +139,35 @@ chmod 600 ~/.qwenpaw.secret/providers/active_model.json
 
 #### 3d: Markdown 文件
 
-原样复制到 `~/.qwenpaw/`（无占位符）：
+在技能目录中执行以下命令。首次安装时会从 `reference/` 初始化六份笔记。
+重装时保留已有的普通文件，包括空文件。若目标是符号链接（含悬空链接），
+安装器会用模板原子替换链接本身，不会改写或创建链接指向的文件。
+如果笔记路径被目录或其他特殊文件占用，请先移走该条目。
 
+```bash
+(
+  set -eu
+  for name in AGENTS.md SOUL.md PROFILE.md MEMORY.md BOOTSTRAP.md HEARTBEAT.md; do
+    dest="$HOME/.qwenpaw/$name"
+    if [ ! -L "$dest" ] && [ -e "$dest" ]; then
+      if [ ! -f "$dest" ]; then
+        echo "工作区路径不是普通文件: $dest" >&2
+        exit 1
+      fi
+      continue
+    fi
+    tmp=$(mktemp "$HOME/.qwenpaw/.$name.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    cp "reference/$name" "$tmp"
+    chmod 644 "$tmp"
+    python3 -c 'import os,sys; os.replace(sys.argv[1],sys.argv[2])' "$tmp" "$dest"
+    trap - EXIT
+  done
+)
 ```
-reference/AGENTS.md    → ~/.qwenpaw/AGENTS.md
-reference/SOUL.md      → ~/.qwenpaw/SOUL.md
-reference/PROFILE.md   → ~/.qwenpaw/PROFILE.md
-reference/MEMORY.md    → ~/.qwenpaw/MEMORY.md
-reference/BOOTSTRAP.md → ~/.qwenpaw/BOOTSTRAP.md
-reference/HEARTBEAT.md → ~/.qwenpaw/HEARTBEAT.md
-```
+
+如需恢复某一份默认模板，请先将对应笔记移到工作区外备份，再重新执行本步骤。
+重新运行 `setup.sh` 也会补齐缺失的笔记，同时会按传入参数重新生成 JSON 配置。
 
 #### 3e: 验证文件完整性
 
@@ -256,6 +275,8 @@ kill $(pgrep -f "qwenpaw app")
 7. （可选）在「安全设置 → 服务器出口 IP」添加服务器公网 IP（`curl ifconfig.me` 获取），支持图片/文件下载
 
 ## 文件清单
+
+下列 Markdown 文件是初始化模板。重复部署时请遵循步骤 3d 的保留规则。
 
 ```
 install-qwenpaw/
