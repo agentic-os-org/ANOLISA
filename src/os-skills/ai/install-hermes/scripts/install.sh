@@ -1170,6 +1170,7 @@ setup_path() {
     if ! echo "$PATH" | tr ':' '\n' | grep -q "^$command_link_dir$"; then
         SHELL_CONFIGS=()
         IS_FISH=false
+        local bash_login_extra=""
         LOGIN_SHELL="$(basename "${SHELL:-/bin/bash}")"
         case "$LOGIN_SHELL" in
             zsh)
@@ -1183,7 +1184,21 @@ setup_path() {
                 ;;
             bash)
                 [ -f "$HOME/.bashrc" ] && SHELL_CONFIGS+=("$HOME/.bashrc")
-                [ -f "$HOME/.bash_profile" ] && SHELL_CONFIGS+=("$HOME/.bash_profile")
+                if [ -f "$HOME/.bash_profile" ]; then
+                    SHELL_CONFIGS+=("$HOME/.bash_profile")
+                elif [ -f "$HOME/.bash_login" ]; then
+                    if [ -w "$HOME/.bash_login" ]; then
+                        bash_login_extra="$HOME/.bash_login"
+                    else
+                        log_warn "Could not update ~/.bash_login; add ~/.local/bin to PATH there if needed."
+                    fi
+                elif [ ! -f "$HOME/.profile" ]; then
+                    # Use the lowest-precedence login file for a fresh Bash home.
+                    bash_login_extra="$HOME/.profile"
+                fi
+                if [ -n "$bash_login_extra" ]; then
+                    SHELL_CONFIGS+=("$bash_login_extra")
+                fi
                 ;;
             fish)
                 # fish uses ~/.config/fish/config.fish and fish_add_path — not export PATH=
@@ -1207,7 +1222,16 @@ setup_path() {
             if ! grep -v '^[[:space:]]*#' "$SHELL_CONFIG" 2>/dev/null | grep -qE 'PATH=.*\.local/bin'; then
                 echo "" >> "$SHELL_CONFIG"
                 echo "# Hermes Agent — ensure ~/.local/bin is on PATH" >> "$SHELL_CONFIG"
-                echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                if [ "$SHELL_CONFIG" = "$bash_login_extra" ]; then
+                    # An earlier sourced config may already have added this entry.
+                    printf '%s\n' \
+                        'case ":$PATH:" in' \
+                        '    *":$HOME/.local/bin:"*) ;;' \
+                        "    *) $PATH_LINE ;;" \
+                        'esac' >> "$SHELL_CONFIG"
+                else
+                    echo "$PATH_LINE" >> "$SHELL_CONFIG"
+                fi
                 log_success "Added ~/.local/bin to PATH in $SHELL_CONFIG"
             fi
         done
