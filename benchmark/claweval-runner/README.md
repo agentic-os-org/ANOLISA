@@ -288,6 +288,14 @@ Declared task services start even when `health_check` is omitted or empty.
 Without a health URL, readiness is not probed; include one when the evaluation
 must wait for service readiness. Services with a health URL retain health-based reuse.
 
+Both launchers send a bodyless POST to the local `/calendar/events` health URL
+and a probe query to `/contacts/search` and `/kb/search`. These checks use the
+pinned services' request formats and still require HTTP 200 for readiness.
+Because the services log successful probes, `ce-runner run` now resets them
+after startup and before invoking the agent. If a service with a health URL
+returns a non-2xx response or fails to answer its declared reset request,
+the task stops before grading.
+
 Both are registered via `openclaw mcp set` (persisted, stdio transport). The sandbox bridge routes all file/shell operations to an isolated Docker container — even when the agent calls `Bash`, it executes inside the container, not on the host.
 
 Parallel workers use the same port offset for health checks, resets, tool calls,
