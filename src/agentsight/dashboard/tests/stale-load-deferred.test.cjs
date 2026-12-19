@@ -3777,6 +3777,98 @@ function mountAgentHealthSection(sectionName, deferredApiNames) {
   return { calls, driver, intervals, render, peek, unmount };
 }
 
+for (const [section, api] of [
+  ['AgentStatusSection', 'fetchAgentProcessHealth'],
+  ['AgentActivitySection', 'fetchAgentHealth'],
+]) {
+  test(`${section}: slow health reads survive polling ticks`, async (t) => {
+    const ctx = mountAgentHealthSection(section, [api]);
+    t.after(ctx.unmount);
+    ctx.render();
+    const reads = ctx.calls[api];
+    const poll = ctx.intervals.at(-1);
+    poll();
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0].args[0].signal.aborted, false);
+    reads[0].resolve({ agents: [] });
+    await settle();
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'));
+
+    poll();
+    assert.equal(reads.length, 2, 'polling resumes after a slow response');
+    reads[1].reject(new Error('temporary failure'));
+    await settle();
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'), 'keep the last snapshot');
+  });
+
+  test(`${section}: stalled health reads expire and late results cannot replace a retry`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const ctx = mountAgentHealthSection(section, [api]);
+    t.after(ctx.unmount);
+    ctx.render();
+    const reads = ctx.calls[api];
+    // Deliberately ignore the abort signal in the transport.
+    t.mock.timers.tick(60_000);
+    await new Promise(setImmediate);
+    assert.equal(reads[0].args[0].signal.aborted, true);
+    assert.ok(elementText(ctx.render()).includes('ah.requestFailed'));
+
+    ctx.intervals.at(-1)();
+    assert.equal(reads.length, 2);
+    reads[1].resolve({ agents: [] });
+    await new Promise(setImmediate);
+    assert.ok(elementText(ctx.render()).includes('ah.noAgents'));
+    reads[0].resolve({
+      agents: [{ agent_name: 'stale', role: 'gateway', status: 'healthy', pid: 1, source: 'genai_events' }],
+    });
+    await new Promise(setImmediate);
+    assert.ok(elementText(ctx.peek()).includes('ah.noAgents'));
+  });
+}
+
+test('health interruptions: slow initial and background reads survive polling ticks', async (t) => {
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  ctx.render();
+  const reads = ctx.calls.fetchInterruptions;
+  const poll = ctx.intervals.at(-1);
+  poll();
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].args[0].signal.aborted, false);
+  reads[0].resolve([]);
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('ah.noInterruptionEvents'));
+
+  poll();
+  poll();
+  assert.equal(reads.length, 2);
+  assert.equal(reads[1].args[0].signal.aborted, false);
+  reads[1].resolve([{ interruption_id: 'new', resolved: false }]);
+  await settle();
+  assert.ok(elementText(ctx.render()).includes('ah.unresolvedCount:{"n":1}'));
+});
+
+test('health interruptions: a stalled read expires and cannot overwrite the retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
+  t.after(ctx.unmount);
+  ctx.render();
+  const reads = ctx.calls.fetchInterruptions;
+  t.mock.timers.tick(60_000);
+  await new Promise(setImmediate);
+  assert.equal(reads[0].args[0].signal.aborted, true);
+  assert.ok(elementText(ctx.render()).includes('ah.failedToLoad'));
+
+  ctx.intervals.at(-1)();
+  assert.equal(reads.length, 2);
+  reads[1].resolve([]);
+  await new Promise(setImmediate);
+  assert.ok(elementText(ctx.render()).includes('ah.noInterruptionEvents'));
+  reads[0].resolve([{ interruption_id: 'stale', resolved: false }]);
+  await new Promise(setImmediate);
+  assert.ok(elementText(ctx.peek()).includes('ah.noInterruptionEvents'));
+});
+
 test('health interruptions: filter-change error clears stale rows while background poll error preserves them', async () => {
   const ctx = mountAgentHealthSection('InterruptionSection', ['fetchInterruptions']);
   const event = (id) => ({
