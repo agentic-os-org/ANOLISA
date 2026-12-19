@@ -30,7 +30,17 @@ fi
 
 openclaw_config_mutation_ok=0
 unsafe_cleanup_reason=""
-if command -v "$OPENCLAW_BIN" &>/dev/null; then
+openclaw_cli_found=0
+if [[ "$OPENCLAW_BIN" != */* ]]; then
+    resolved_openclaw_bin="$(PATH="${PATH:+$PATH:}${HOME:+$HOME/.local/bin:}${OPENCLAW_STATE_DIR%/}/bin:/usr/local/bin" command -v "$OPENCLAW_BIN" 2>/dev/null || true)"
+    if [ -n "$resolved_openclaw_bin" ]; then
+        OPENCLAW_BIN="$resolved_openclaw_bin"
+        openclaw_cli_found=1
+    fi
+elif command -v "$OPENCLAW_BIN" &>/dev/null; then
+    openclaw_cli_found=1
+fi
+if [ "$openclaw_cli_found" = "1" ]; then
     if ! probe_openclaw_compat "$OPENCLAW_BIN" "$OPENCLAW_STATE_DIR"; then
         unsafe_cleanup_reason="$OPENCLAW_COMPAT_ERROR"
     elif [ "$OPENCLAW_COMPAT_MODE" = "plain-json" ] \

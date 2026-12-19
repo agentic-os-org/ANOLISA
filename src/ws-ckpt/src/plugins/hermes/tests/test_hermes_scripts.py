@@ -8,6 +8,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -152,6 +153,171 @@ class TestHermesScripts(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), original_config)
                 self.assertEqual(self.link.resolve(), self.plugin)
                 self.assertTrue((self.skill / "SKILL.md").is_file())
+
+    def _minimal_non_hermes_path(self) -> str:
+        base_dirs = ["/usr/bin", "/bin"]
+        for tool_path in (sys.executable, shutil.which("timeout") or ""):
+            if tool_path:
+                parent = str(Path(tool_path).parent)
+                if parent not in base_dirs and not (Path(parent) / "hermes").exists():
+                    base_dirs.append(parent)
+        return os.pathsep.join(base_dirs)
+
+    def test_install_and_uninstall_find_hermes_in_detect_fallback_paths(self):
+        hermes_stub = Path(self.env["HERMES_BIN"])
+        minimal_path = self._minimal_non_hermes_path()
+
+        for label, rel_dir in (("local_bin", ".local/bin"), ("hermes_bin", "hermes home/bin")):
+            with self.subTest(location=label):
+                bin_dir = self.root / rel_dir
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                target = bin_dir / "hermes"
+                target.write_bytes(hermes_stub.read_bytes())
+                target.chmod(0o755)
+                self.addCleanup(lambda p=target: p.unlink(missing_ok=True))
+
+                env = {**self.env, "HERMES_BIN": "", "PATH": minimal_path, "TEST_HERMES_MODE": "success"}
+                for action, verb in (("install", "enable"), ("uninstall", "disable")):
+                    self.calls.unlink(missing_ok=True)
+                    if action == "install":
+                        self.skill.mkdir(parents=True, exist_ok=True)
+                        (self.skill / "SKILL.md").touch()
+                        self.config.write_text(
+                            "model: keep-model\nplugins:\n  enabled:\n    - ws-ckpt\n"
+                            "    - keep-plugin\n  ws-ckpt:\n    workspace: /work\n"
+                            "  keep-plugin:\n    option: keep-value\n"
+                        )
+                    proc = subprocess.run(
+                        ["bash", str(SCRIPTS / f"{action}-hermes.sh")],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertTrue(
+                        self.calls.exists(),
+                        f"{action}-hermes.sh did not find hermes in {rel_dir}: {proc.stdout}",
+                    )
+                    self.assertEqual(
+                        json.loads(self.calls.read_text())[:2],
+                        [["plugins", verb, "ws-ckpt"], str(self.home)],
+                    )
+                target.unlink(missing_ok=True)
+
+    def test_fallback_lookup_preserves_precedence_overrides_and_env_guards(self):
+        minimal_path = self._minimal_non_hermes_path()
+        bash_bin = shutil.which("bash") or "/bin/bash"
+
+        local_bin = self.root / ".local/bin"
+        local_bin.mkdir(parents=True, exist_ok=True)
+        local_hermes = local_bin / "hermes"
+        local_hermes.write_text("#!/bin/sh\necho fallback-should-not-run >&2\nexit 99\n")
+        local_hermes.chmod(0o755)
+
+        path_bin = self.root / "path-priority-bin"
+        path_bin.mkdir()
+        path_hermes = path_bin / "hermes"
+        path_hermes.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(os.environ['TEST_HERMES_CALLS']).write_text(\n"
+            "    json.dumps(['path', sys.argv[1:], os.environ.get('PATH', '')]))\n"
+        )
+        path_hermes.chmod(0o755)
+
+        with self.subTest(case="inherited_path_precedence_and_unmodified_child_path"):
+            expected_path = f"{path_bin}{os.pathsep}{minimal_path}"
+            env = {**self.env, "HERMES_BIN": "", "PATH": expected_path}
+            for action, verb in (("install", "enable"), ("uninstall", "disable")):
+                self.calls.unlink(missing_ok=True)
+                proc = subprocess.run(
+                    [bash_bin, str(SCRIPTS / f"{action}-hermes.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(
+                    json.loads(self.calls.read_text()),
+                    ["path", ["plugins", verb, "ws-ckpt"], expected_path],
+                )
+
+        local_hermes.write_bytes(Path(self.env["HERMES_BIN"]).read_bytes())
+        local_hermes.chmod(0o755)
+
+        with self.subTest(case="explicit_missing_hermes_bin_does_not_fallback"):
+            env = {
+                **self.env,
+                "HERMES_BIN": str(self.root / "missing-hermes"),
+                "PATH": minimal_path,
+                "TEST_HERMES_MODE": "success",
+            }
+            for action in ("install", "uninstall"):
+                self.calls.unlink(missing_ok=True)
+                proc = subprocess.run(
+                    [bash_bin, str(SCRIPTS / f"{action}-hermes.sh")],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(self.calls.exists())
+
+        with self.subTest(case="empty_path_ignores_cwd_decoy"):
+            decoy_cwd = self.root / "untrusted-cwd"
+            decoy_cwd.mkdir()
+            decoy = decoy_cwd / "hermes"
+            decoy.write_text("#!/bin/sh\nexit 88\n")
+            decoy.chmod(0o755)
+            proc = subprocess.run(
+                [bash_bin, str(SCRIPTS / "uninstall-hermes.sh")],
+                cwd=str(decoy_cwd),
+                env={**self.env, "HERMES_BIN": "", "PATH": "", "ANOLISA_DRY_RUN": "1"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn(f"{local_hermes} plugins disable ws-ckpt", proc.stdout)
+            self.assertNotIn("./hermes", proc.stdout)
+
+        with self.subTest(case="unset_home_and_unset_path_under_nounset"):
+            local_hermes.unlink(missing_ok=True)
+            state_hermes = self.home / "bin/hermes"
+            state_hermes.parent.mkdir(parents=True, exist_ok=True)
+            state_hermes.write_bytes(Path(self.env["HERMES_BIN"]).read_bytes())
+            state_hermes.chmod(0o755)
+            env_no_home = {
+                k: v for k, v in self.env.items() if k != "HOME"
+            }
+            env_no_home.update({"HERMES_BIN": "", "PATH": minimal_path, "TEST_HERMES_MODE": "success"})
+            self.calls.unlink(missing_ok=True)
+            proc = subprocess.run(
+                [bash_bin, str(SCRIPTS / "uninstall-hermes.sh")],
+                env=env_no_home,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertNotIn("unbound variable", proc.stderr)
+            self.assertEqual(
+                json.loads(self.calls.read_text())[:2],
+                [["plugins", "disable", "ws-ckpt"], str(self.home)],
+            )
+            proc_unset_path = subprocess.run(
+                [bash_bin, "-c", 'unset PATH; source "$1"', "_", str(SCRIPTS / "uninstall-hermes.sh")],
+                env={**env_no_home, "ANOLISA_DRY_RUN": "1"},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc_unset_path.returncode, 0, proc_unset_path.stdout + proc_unset_path.stderr)
+            self.assertIn(f"{state_hermes} plugins disable ws-ckpt", proc_unset_path.stdout)
 
 
 class TestHermesUninstallConfigCleanup(unittest.TestCase):

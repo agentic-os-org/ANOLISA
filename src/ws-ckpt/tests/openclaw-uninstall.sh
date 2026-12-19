@@ -145,6 +145,9 @@ run_case() {
     local allow_mode="$1"
     local allow_json="$2"
     local config_path="${CASE_CONFIG_PATH:-}"
+    local case_home="${CASE_HOME:-$HOME}"
+    local case_openclaw_bin="${CASE_OPENCLAW_BIN:-$FAKE_OPENCLAW}"
+    local case_path="${CASE_PATH:-$PATH}"
     local supports_expect="${CASE_SUPPORTS_EXPECT:-1}"
     local uninstall_fail="${CASE_UNINSTALL_FAIL:-0}"
     local tools_allow_mode="${CASE_TOOLS_ALLOW_MODE:-unset-current}"
@@ -176,7 +179,9 @@ run_case() {
         VERSION_EXIT="$version_exit"
         CONFIG_MODE="$CONFIG_MODE"
         UNINSTALL_FAIL="$uninstall_fail"
-        OPENCLAW_BIN="$FAKE_OPENCLAW"
+        HOME="$case_home"
+        PATH="$case_path"
+        OPENCLAW_BIN="$case_openclaw_bin"
         OPENCLAW_STATE_DIR="$STATE_DIR"
         EMIT_STDERR_WARNING="${CASE_EMIT_STDERR_WARNING:-0}"
     )
@@ -471,5 +476,94 @@ setup_config simple
 run_case value '{not-json'
 grep -Fq "invalid tools allowlist value" "$STDERR_LOG"
 grep -Fq "{not-json" "$STDERR_LOG"
+PATH_HOME="$TMPDIR_TEST/path-home"
+PATH_PRIORITY_DIR="$TMPDIR_TEST/path-priority-bin"
+CHILD_PATH_LOG="$TMPDIR_TEST/uninstall-child-path.log"
+NODE_SHIM_DIR="$TMPDIR_TEST/node-bin"
+mkdir -p "$NODE_SHIM_DIR"
+ln -sf "$(command -v node)" "$NODE_SHIM_DIR/node"
+MIN_PATH="$NODE_SHIM_DIR:/usr/bin:/bin"
+for path_label in local-bin state-bin; do
+    setup_config simple
+    rm -rf "$PATH_HOME" "$STATE_DIR/bin"
+    mkdir -p "$PATH_HOME/.local/bin" "$STATE_DIR/bin"
+    if [ "$path_label" = "local-bin" ]; then
+        cp "$FAKE_OPENCLAW" "$PATH_HOME/.local/bin/openclaw"
+        chmod +x "$PATH_HOME/.local/bin/openclaw"
+    else
+        cp "$FAKE_OPENCLAW" "$STATE_DIR/bin/openclaw"
+        chmod +x "$STATE_DIR/bin/openclaw"
+    fi
+    CASE_HOME="$PATH_HOME" CASE_PATH="$MIN_PATH" CASE_OPENCLAW_BIN="openclaw" \
+        run_case value "$MIXED_JSON"
+    assert_calls "uninstall finds openclaw in $path_label fallback PATH" \
+        "--version" \
+        "plugins uninstall ws-ckpt --force" \
+        "config get tools.allow --json" \
+        "config get tools.alsoAllow --json" \
+        "config set --help" \
+        "config set tools.alsoAllow $FILTERED_JSON --expect-current-json $MIXED_JSON"
+    assert_written "uninstall filters allowlist via $path_label fallback PATH" "$FILTERED_JSON"
+done
+
+# Inherited PATH takes precedence over ~/.local/bin and child PATH is not mutated.
+setup_config simple
+rm -rf "$PATH_HOME" "$PATH_PRIORITY_DIR" "$CHILD_PATH_LOG"
+mkdir -p "$PATH_HOME/.local/bin" "$PATH_PRIORITY_DIR"
+printf '#!/usr/bin/env bash\necho "unexpected fallback CLI" >&2\nexit 99\n' >"$PATH_HOME/.local/bin/openclaw"
+chmod +x "$PATH_HOME/.local/bin/openclaw"
+cat >"$PATH_PRIORITY_DIR/openclaw" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$PATH" >"$CHILD_PATH_LOG"
+exec "$FAKE_OPENCLAW" "\$@"
+EOF
+chmod +x "$PATH_PRIORITY_DIR/openclaw"
+CASE_HOME="$PATH_HOME" CASE_PATH="$PATH_PRIORITY_DIR:$MIN_PATH" CASE_OPENCLAW_BIN="openclaw" \
+    run_case value "$MIXED_JSON"
+assert_written "inherited PATH precedence during uninstall" "$FILTERED_JSON"
+[ "$(<"$CHILD_PATH_LOG")" = "$PATH_PRIORITY_DIR:$MIN_PATH" ]
+
+# Explicit slash-qualified OPENCLAW_BIN must not fall back even when ~/.local/bin and state/bin exist.
+setup_config simple
+mkdir -p "$PATH_HOME/.local/bin" "$STATE_DIR/bin"
+cp "$FAKE_OPENCLAW" "$PATH_HOME/.local/bin/openclaw"
+cp "$FAKE_OPENCLAW" "$STATE_DIR/bin/openclaw"
+chmod +x "$PATH_HOME/.local/bin/openclaw" "$STATE_DIR/bin/openclaw"
+: >"$ARGV_LOG"
+: >"$STDERR_LOG"
+rm -f "$WRITTEN_ALLOW"
+env -u ANOLISA_DRY_RUN -u OPENCLAW_CONFIG_PATH \
+    HOME="$PATH_HOME" PATH="$MIN_PATH" \
+    ARGV_LOG="$ARGV_LOG" WRITTEN_ALLOW="$WRITTEN_ALLOW" CONFIG_MODE=simple \
+    OPENCLAW_BIN="$TMPDIR_TEST/no-such-openclaw" OPENCLAW_STATE_DIR="$STATE_DIR" \
+    "$UNINSTALL_SCRIPT" >/dev/null 2>"$STDERR_LOG"
+[ ! -s "$ARGV_LOG" ] && [ ! -e "$WRITTEN_ALLOW" ]
+grep -Fq "openclaw CLI ('$TMPDIR_TEST/no-such-openclaw') not found" "$STDERR_LOG"
+
+# ANOLISA_DRY_RUN=1 remains side-effect-free, and unset HOME works when OPENCLAW_HOME/STATE_DIR are set.
+mkdir -p "$STATE_DIR/extensions/ws-ckpt" "$STATE_DIR/skills/ws-ckpt"
+: >"$ARGV_LOG"
+env ANOLISA_DRY_RUN=1 HOME="$PATH_HOME" PATH="$MIN_PATH" OPENCLAW_BIN="openclaw" \
+    OPENCLAW_STATE_DIR="$STATE_DIR" ARGV_LOG="$ARGV_LOG" \
+    "$UNINSTALL_SCRIPT" >"$TMPDIR_TEST/dry-stdout.log" 2>"$STDERR_LOG"
+[ ! -s "$ARGV_LOG" ] && [ -d "$STATE_DIR/extensions/ws-ckpt" ] && [ -d "$STATE_DIR/skills/ws-ckpt" ]
+grep -Fq "DRY-RUN:" "$TMPDIR_TEST/dry-stdout.log"
+
+setup_config simple
+mkdir -p "$STATE_DIR/bin"
+cp "$FAKE_OPENCLAW" "$STATE_DIR/bin/openclaw"
+chmod +x "$STATE_DIR/bin/openclaw"
+: >"$ARGV_LOG"
+: >"$STDERR_LOG"
+rm -f "$WRITTEN_ALLOW"
+env -u HOME -u OPENCLAW_BIN -u ANOLISA_DRY_RUN -u OPENCLAW_CONFIG_PATH \
+    PATH="$MIN_PATH" ARGV_LOG="$ARGV_LOG" WRITTEN_ALLOW="$WRITTEN_ALLOW" \
+    ALLOW_MODE=value ALLOW_JSON="$MIXED_JSON" TOOLS_ALLOW_MODE=unset-current TOOLS_ALLOW_JSON='[]' \
+    SUPPORTS_EXPECT=1 VERSION_OUTPUT="OpenClaw 2026.9.4 (abcdefg)" VERSION_EXIT=0 CONFIG_MODE=simple \
+    OPENCLAW_HOME="$STATE_DIR" OPENCLAW_STATE_DIR="$STATE_DIR" \
+    "$UNINSTALL_SCRIPT" >/dev/null 2>"$STDERR_LOG"
+assert_written "uninstall with unset HOME resolves state-dir CLI" "$FILTERED_JSON"
+
+rm -rf "$PATH_HOME" "$PATH_PRIORITY_DIR" "$CHILD_PATH_LOG" "$NODE_SHIM_DIR" "$STATE_DIR/bin"
 
 echo "OpenClaw uninstall script tests passed"

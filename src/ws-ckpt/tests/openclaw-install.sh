@@ -296,6 +296,8 @@ run_case() {
     local allow_json="$3"
     local config_path="${CASE_CONFIG_PATH:-}"
     local case_home="${CASE_HOME:-$HOME}"
+    local case_openclaw_bin="${CASE_OPENCLAW_BIN:-$FAKE_OPENCLAW}"
+    local case_path="${CASE_PATH:-$PATH}"
     local supports_expect="${CASE_SUPPORTS_EXPECT:-1}"
     local tools_allow_mode="${CASE_TOOLS_ALLOW_MODE:-unset-current}"
     local tools_allow_json="${CASE_TOOLS_ALLOW_JSON:-[]}"
@@ -345,7 +347,8 @@ run_case() {
         ENABLE_EXIT="${CASE_ENABLE_EXIT:-0}"
         RESTART_EXIT="${CASE_RESTART_EXIT:-0}"
         HOME="$case_home"
-        OPENCLAW_BIN="$FAKE_OPENCLAW"
+        PATH="$case_path"
+        OPENCLAW_BIN="$case_openclaw_bin"
         OPENCLAW_STATE_DIR="$STATE_DIR"
         EMIT_STDERR_WARNING="${CASE_EMIT_STDERR_WARNING:-0}"
         ANOLISA_PROJECT_ROOT="$FIXTURE_PROJECT_ROOT"
@@ -924,5 +927,70 @@ setup_config simple
 CASE_EXPECTED_RC=1 run_case modern value '{not-json'
 grep -Fq "invalid tools allowlist value" "$STDERR_LOG"
 grep -Fq "{not-json" "$STDERR_LOG"
+PATH_HOME="$TMPDIR_TEST/path-home"
+PATH_PRIORITY_DIR="$TMPDIR_TEST/path-priority-bin"
+CHILD_PATH_LOG="$TMPDIR_TEST/install-child-path.log"
+NODE_SHIM_DIR="$TMPDIR_TEST/node-bin"
+mkdir -p "$NODE_SHIM_DIR"
+ln -sf "$(command -v node)" "$NODE_SHIM_DIR/node"
+MIN_PATH="$NODE_SHIM_DIR:/usr/bin:/bin"
+for path_label in local-bin state-bin; do
+    setup_config simple
+    rm -rf "$PATH_HOME" "$STATE_DIR/bin"
+    mkdir -p "$PATH_HOME/.local/bin" "$STATE_DIR/bin"
+    if [ "$path_label" = "local-bin" ]; then
+        cp "$FAKE_OPENCLAW" "$PATH_HOME/.local/bin/openclaw"
+        chmod +x "$PATH_HOME/.local/bin/openclaw"
+    else
+        cp "$FAKE_OPENCLAW" "$STATE_DIR/bin/openclaw"
+        chmod +x "$STATE_DIR/bin/openclaw"
+    fi
+    CASE_HOME="$PATH_HOME" CASE_PATH="$MIN_PATH" CASE_OPENCLAW_BIN="openclaw" \
+        run_case modern value "$PARTIAL_JSON"
+    assert_calls "find openclaw in $path_label fallback PATH" \
+        "--version" \
+        "plugins install --help" \
+        "config get tools.allow --json" \
+        "config get tools.alsoAllow --json" \
+        "config set --help" \
+        "config set tools.alsoAllow $MERGED_PARTIAL_JSON --expect-current-json $PARTIAL_JSON" \
+        "plugins install $PLUGIN_SRC --force --accept-capabilities" \
+        "plugins enable ws-ckpt" \
+        "${ACCESS_CALLS[@]}"
+done
+
+# Inherited PATH takes precedence over ~/.local/bin and child PATH is not mutated.
+setup_config simple
+rm -rf "$PATH_HOME" "$PATH_PRIORITY_DIR" "$CHILD_PATH_LOG"
+mkdir -p "$PATH_HOME/.local/bin" "$PATH_PRIORITY_DIR"
+printf '#!/usr/bin/env bash\necho "unexpected fallback CLI" >&2\nexit 99\n' >"$PATH_HOME/.local/bin/openclaw"
+chmod +x "$PATH_HOME/.local/bin/openclaw"
+cat >"$PATH_PRIORITY_DIR/openclaw" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$PATH" >"$CHILD_PATH_LOG"
+exec "$FAKE_OPENCLAW" "\$@"
+EOF
+chmod +x "$PATH_PRIORITY_DIR/openclaw"
+CASE_HOME="$PATH_HOME" CASE_PATH="$PATH_PRIORITY_DIR:$MIN_PATH" CASE_OPENCLAW_BIN="openclaw" \
+    run_case modern value "$PARTIAL_JSON"
+[ "$(<"$CHILD_PATH_LOG")" = "$PATH_PRIORITY_DIR:$MIN_PATH" ]
+
+# Explicit slash-qualified OPENCLAW_BIN must not fall back to ~/.local/bin, and DRY_RUN=1 skips lookup.
+setup_config simple
+cp "$FAKE_OPENCLAW" "$PATH_HOME/.local/bin/openclaw"
+chmod +x "$PATH_HOME/.local/bin/openclaw"
+CASE_HOME="$PATH_HOME" CASE_PATH="$MIN_PATH" CASE_OPENCLAW_BIN="$TMPDIR_TEST/no-such-openclaw" \
+    CASE_EXPECTED_RC=1 run_case modern value "$PARTIAL_JSON"
+[ ! -s "$ARGV_LOG" ]
+grep -Fq "ERROR: openclaw is not installed" "$STDOUT_LOG"
+
+: >"$ARGV_LOG"
+env ANOLISA_DRY_RUN=1 HOME="$PATH_HOME" PATH="$MIN_PATH" OPENCLAW_BIN="openclaw" \
+    OPENCLAW_STATE_DIR="$STATE_DIR" ANOLISA_PROJECT_ROOT="$FIXTURE_PROJECT_ROOT" \
+    ARGV_LOG="$ARGV_LOG" "$INSTALL_SCRIPT" >"$STDOUT_LOG" 2>"$STDERR_LOG"
+[ ! -s "$ARGV_LOG" ]
+grep -Fq "DRY-RUN:" "$STDOUT_LOG"
+
+rm -rf "$PATH_HOME" "$PATH_PRIORITY_DIR" "$CHILD_PATH_LOG" "$NODE_SHIM_DIR" "$STATE_DIR/bin"
 
 echo "OpenClaw install script tests passed"
