@@ -89,6 +89,30 @@ def _run_loop(
     return result, commands
 
 
+def test_mirrored_exec_is_relayed_once_per_call_id(runner: Any) -> None:
+    command = "printf x >> result"
+    call = {"name": "exec", "arguments": {"command": command}}
+    first = dict(call, id="call-1", type="toolCall")
+    reply = {
+        "payloads": [{"content": [first]}],
+        "meta": {"tool_calls": [
+            {"id": "call-1", "function": call},
+            {"id": "call-2", "function": call},
+        ]},
+    }
+    result, _ = _run_loop(
+        runner, [(0, json.dumps(reply), ""), _reply("TASK_COMPLETE")],
+    )
+    assert [item["command"] for item in result["harbor_executions"]] == [command, command]
+
+
+def test_missing_or_unusable_call_ids_do_not_suppress_exec(runner: Any) -> None:
+    call = {"name": "exec", "arguments": {"command": "date"}}
+    calls = [call, call, dict(call, id=[]), dict(call, id=" ")]
+    extract = runner.OpenClawExternalAgent._extract_toolcall_commands
+    assert extract({"meta": {"toolCalls": calls}}) == ["date"] * 4
+
+
 def test_successful_retry_establishes_the_session_for_the_next_turn(runner: Any) -> None:
     failure = (-9, "", "no stdout for 1s (likely API hang)")
     result, commands = _run_loop(
