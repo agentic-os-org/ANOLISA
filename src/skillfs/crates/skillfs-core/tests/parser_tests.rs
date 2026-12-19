@@ -98,6 +98,26 @@ fn test_parse_missing_description_fixture() {
 }
 
 #[test]
+fn parse_blank_description_uses_body_fallback() {
+    for description in [r#""""#, r#""   ""#, r#""\t\n""#, r#""\u00a0""#] {
+        let content = format!(
+            "---\nname: demo\ndescription: {description}\n---\n\nDoes a thing.\n\nLater.\n"
+        );
+        let entry = parser::parse_skill_md(&content, "demo");
+        assert_eq!(entry.metadata.description, "Does a thing.", "{description}");
+        assert!(entry.parse_status.is_degraded(), "{description}");
+    }
+}
+
+#[test]
+fn parse_nonblank_description_preserves_whitespace() {
+    let content = "---\nname: demo\ndescription: \"  Explicit text  \"\n---\n\nDoes a thing.\n";
+    let entry = parser::parse_skill_md(content, "demo");
+    assert_eq!(entry.metadata.description, "  Explicit text  ");
+    assert!(entry.parse_status.is_ok());
+}
+
+#[test]
 fn test_parse_long_description_fixture() {
     let content = load_fixture("long_description.md");
     let entry = parser::parse_skill_md(&content, "long-desc");
