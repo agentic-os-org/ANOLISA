@@ -21,7 +21,17 @@ from typing import Any
 
 
 def classification_error(report: dict[str, Any]) -> str | None:
-    classification = report.get("failure_classification") or {}
+    if report.get("status") == "succ":
+        return None
+    # Archived reports may contain arbitrary JSON from a classifier. Keep
+    # malformed values out of table cells and distribution keys.
+    classification = report.get("failure_classification", {})
+    if not isinstance(classification, dict):
+        return "Expected failure_classification to be an object"
+    for field in ("category", "key_reason_zh"):
+        value = classification.get(field)
+        if value is not None and not isinstance(value, str):
+            return f"Expected failure_classification.{field} to be text"
     reason = classification.get("key_reason_zh")
     if (
         classification.get("category") == "other"
