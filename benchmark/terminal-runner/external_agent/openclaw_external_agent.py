@@ -191,19 +191,30 @@ def _write_private_json(path: str, payload: dict[str, Any]) -> None:
                 pass
 
 
-def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+def _kill_process_tree(
+    proc: subprocess.Popen[bytes], *, pgid: int | None = None
+) -> None:
     """Terminate *proc* and, when it leads its own POSIX process group, its descendants."""
+    if os.name == "posix":
+        try:
+            caller_pgid = os.getpgrp()
+            target_pgid = pgid
+            if target_pgid is None:
+                candidate_pgid = os.getpgid(proc.pid)
+                if candidate_pgid == proc.pid:
+                    target_pgid = candidate_pgid
+            if (
+                target_pgid is not None
+                and target_pgid > 0
+                and target_pgid != caller_pgid
+            ):
+                os.killpg(target_pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
     try:
         proc.kill()
     except OSError:
         pass
-    if os.name == "posix":
-        try:
-            pgid = os.getpgid(proc.pid)
-            if pgid > 0 and pgid == proc.pid and pgid != os.getpgrp():
-                os.killpg(pgid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
 
 
 def _has_affirmative_task_complete(text: str) -> bool:
@@ -1229,11 +1240,35 @@ class OpenClawExternalAgent(BaseAgent):
                 "stderr": subprocess.PIPE,
                 "env": run_env,
             }
-            if os.name == "posix" and subprocess.Popen is _STDLIB_POPEN:
+            started_new_session = (
+                os.name == "posix" and subprocess.Popen is _STDLIB_POPEN
+            )
+            if started_new_session:
                 popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(cmd, **popen_kwargs)
         except Exception as e:
             return 1, "", str(e)
+
+        # Capture the owned POSIX process group immediately before proc can
+        # exit, so timeout/cap guards can still signal lingering descendants
+        # even if the leader exits early.
+        owned_pgid: int | None = None
+        if os.name == "posix":
+            caller_pgid = os.getpgrp()
+            if started_new_session:
+                if proc.pid > 0 and proc.pid != caller_pgid:
+                    owned_pgid = proc.pid
+            else:
+                try:
+                    candidate_pgid = os.getpgid(proc.pid)
+                    if (
+                        candidate_pgid > 0
+                        and candidate_pgid == proc.pid
+                        and candidate_pgid != caller_pgid
+                    ):
+                        owned_pgid = candidate_pgid
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
 
         stdout_chunks: list[bytes] = []
         stderr_chunks: list[bytes] = []
@@ -1250,7 +1285,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 1: total timeout.
                 if elapsed >= total_timeout_sec:
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: subprocess timeout after %ds (limit %ds), killing process",
                         _LOG_PREFIX, int(elapsed), total_timeout_sec,
@@ -1259,7 +1294,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2: stdout cap (infinite generation).
                 if total_stdout_bytes > max_stdout_bytes:
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stdout exceeded %dB after %ds, "
                         "killing process (likely infinite generation)",
@@ -1269,7 +1304,7 @@ class OpenClawExternalAgent(BaseAgent):
 
                 # Guard 2b: stderr cap (runaway error/debug loop).
                 if total_stderr_bytes > max_stderr_bytes:
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, pgid=owned_pgid)
                     _log.warning(
                         "%s: stderr exceeded %dB after %ds, "
                         "killing process (runaway stderr)",
@@ -1283,7 +1318,7 @@ class OpenClawExternalAgent(BaseAgent):
                     and (time.monotonic() - last_output_time)
                     >= no_output_timeout_sec
                 ):
-                    _kill_process_tree(proc)
+                    _kill_process_tree(proc, pgid=owned_pgid)
                     # The caller decides whether to retry from the returned stderr, so a log
             # line cannot substitute for the failure reason.
                     stderr_chunks.append(
@@ -1315,7 +1350,10 @@ class OpenClawExternalAgent(BaseAgent):
                         stderr_chunks.append(chunk)
                         total_stderr_bytes += len(chunk)
 
-                if proc.poll() is not None and not open_streams:
+                # Keep proc unreaped while descendants still hold stdout/stderr
+                # open so proc.pid (and owned_pgid) cannot be recycled before
+                # any guard calls _kill_process_tree.
+                if not open_streams and proc.poll() is not None:
                     break
 
                 now = time.monotonic()
@@ -1329,7 +1367,7 @@ class OpenClawExternalAgent(BaseAgent):
 
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            _kill_process_tree(proc)
+            _kill_process_tree(proc, pgid=owned_pgid)
             _log.warning(
                 "%s: process killed after wait timeout", _LOG_PREFIX,
             )
@@ -1337,7 +1375,7 @@ class OpenClawExternalAgent(BaseAgent):
             _log.warning(
                 "%s: error during streaming", _LOG_PREFIX, exc_info=True,
             )
-            _kill_process_tree(proc)
+            _kill_process_tree(proc, pgid=owned_pgid)
         finally:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
