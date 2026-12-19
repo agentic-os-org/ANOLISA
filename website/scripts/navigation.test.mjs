@@ -9,7 +9,7 @@ import {
   documentSidebar, footerLinks, insertNavigation, loadNavigation, navbarItems,
   navigationTranslations, userGuideSidebar, websiteSidebars,
 } from './navigation.mjs';
-import {loadDocumentRedirects, publicDocumentPath} from './document-routes.mjs';
+import {loadDocumentRedirects, publicDocumentPath, redirectDestination} from './document-routes.mjs';
 import redirectPlugin from '../plugins/document-redirects.mjs';
 
 test('navigation requires bilingual sources and descriptions and prevents duplicate component entries', async (t) => {
@@ -203,4 +203,11 @@ test('Pages workflow path filters match every published root Markdown source', a
       );
     }
   }
+});
+
+test('redirect destinations preserve external HTTPS URLs regardless of scheme case', () => {
+  assert.equal(
+    redirectDestination('HTTPS://example.com/{locale}/guide', 'zh'),
+    'HTTPS://example.com/zh/guide',
+  );
 });
