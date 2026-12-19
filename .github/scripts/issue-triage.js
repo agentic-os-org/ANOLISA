@@ -60,7 +60,8 @@ function parsePolicy(rawPolicy) {
 
 function parseDecision(env) {
   const issueNumber = Number(env.INPUT_ISSUE_NUMBER);
-  const confidence = Number(env.INPUT_CONFIDENCE);
+  const confidenceText = String(env.INPUT_CONFIDENCE ?? '').trim();
+  const confidence = Number(confidenceText);
   const component = String(env.INPUT_COMPONENT || '').trim().toLowerCase();
   const summary = String(env.INPUT_SUMMARY || '').trim();
   const evidence = String(env.INPUT_EVIDENCE || '').trim();
@@ -70,7 +71,7 @@ function parseDecision(env) {
   if (!Number.isInteger(issueNumber) || issueNumber <= 0) {
     throw new Error('issue_number must be a positive integer');
   }
-  if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+  if (!confidenceText || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
     throw new Error('confidence must be between 0 and 1');
   }
   if (!component) throw new Error('component must not be empty');
@@ -239,7 +240,7 @@ async function run({ github, context, core, env }) {
   );
   const component = selectComponent(metadata, decision.component);
   const owners = selectTriagers(metadata, component);
-  const minimumConfidence = Number(env.MIN_CONFIDENCE || '0.80');
+  const minimumConfidence = Number(String(env.MIN_CONFIDENCE ?? '').trim() || '0.80');
   if (!Number.isFinite(minimumConfidence) || minimumConfidence < 0 || minimumConfidence > 1) {
     throw new Error('ISSUE_TRIAGE_MIN_CONFIDENCE must be between 0 and 1');
   }
