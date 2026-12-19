@@ -207,6 +207,34 @@ fn pipelined_calls_preserve_each_request_response_and_usage() {
 }
 
 #[test]
+fn pipelined_large_request_body_survives_replay_and_response_pairing() {
+    let mut core = PipelineCore::new(&AgentsightConfig::default(), Analyzer::new());
+    let prompt = "large prompt ".repeat(64 * 1024);
+    let first = common::make_openai_request_bytes("first", "small", false);
+    let second = common::make_openai_request_bytes("large", &prompt, false);
+    assert!(feed(&mut core, 1, [first, second].concat()).is_empty());
+
+    for (model, content) in [("first", "small"), ("large", prompt.as_str())] {
+        let results = feed(
+            &mut core,
+            0,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        );
+        let [AggregatedResult::HttpComplete(pair)] = results.as_slice() else {
+            panic!("expected one completed HTTP exchange, got {results:?}");
+        };
+        let body = pair
+            .request
+            .json_body()
+            .expect("retained JSON request body");
+        assert_eq!(body["model"], model);
+        assert_eq!(body["messages"][0]["content"], content);
+        assert_eq!(pair.response.body(), b"{}");
+    }
+    assert!(core.drain_pending().is_empty());
+}
+
+#[test]
 fn pipelined_request_suffix_can_arrive_after_the_previous_response() {
     let mut core = PipelineCore::new(&AgentsightConfig::default(), Analyzer::new());
     let first = common::make_openai_request_bytes("interleave-a", "first", true);

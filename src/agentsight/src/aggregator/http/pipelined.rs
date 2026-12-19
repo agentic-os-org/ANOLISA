@@ -122,12 +122,20 @@ impl HttpConnectionAggregator {
         let result = if assembly_owns_bytes {
             self.process_raw_body_data(&event)
         } else {
-            match HttpParser::with_max_headers(self.max_headers).parse(Rc::new(event.clone())) {
+            // Parsing retains the source event in the parsed message. Share
+            // that same capture with the raw-data fallback instead of cloning
+            // its potentially large payload buffer.
+            let event = Rc::new(event);
+            match HttpParser::with_max_headers(self.max_headers).parse(Rc::clone(&event)) {
                 Ok(ParsedHttpMessage::Request(request)) => {
+                    drop(event);
                     self.process_request(request);
                     None
                 }
-                Ok(ParsedHttpMessage::Response(response)) => self.process_response(response),
+                Ok(ParsedHttpMessage::Response(response)) => {
+                    drop(event);
+                    self.process_response(response)
+                }
                 Err(_) => self.process_raw_body_data(&event),
             }
         };
@@ -205,5 +213,66 @@ impl HttpConnectionAggregator {
             let Some(tail) = tail else { break };
             source = tail;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replayed_request_keeps_its_capture_for_body_views() {
+        let bytes = b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let event = SslEvent {
+            source: 0,
+            timestamp_ns: 1,
+            delta_ns: 0,
+            pid: 7,
+            tid: 8,
+            uid: 9,
+            len: bytes.len() as u32,
+            rw: 1,
+            comm: "test-agent".into(),
+            buf: bytes.to_vec(),
+            is_handshake: false,
+            ssl_ptr: 10,
+        };
+        let mut aggregator = HttpConnectionAggregator::new();
+        let buffer = event.buf.as_ptr();
+        let comm = event.comm.as_ptr();
+        aggregator.replay_capture(event);
+
+        let id = ConnectionId {
+            pid: 7,
+            ssl_ptr: 10,
+        };
+        let request = aggregator
+            .connections
+            .peek(&id)
+            .and_then(ConnectionState::pending_request)
+            .expect("replayed request should be pending");
+        assert_eq!(request.body(), b"{}");
+        assert_eq!(request.json_body(), Some(serde_json::json!({})));
+        assert_eq!(&request.source_event.buf, bytes);
+        assert_eq!(request.source_event.buf.as_ptr(), buffer);
+        assert_eq!(request.source_event.comm.as_ptr(), comm);
+        assert_eq!(Rc::strong_count(&request.source_event), 1);
+
+        let mut response = request.source_event.metadata_only();
+        response.rw = 0;
+        response.buf = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK".to_vec();
+        response.len = response.buf.len() as u32;
+        let response_buffer = response.buf.as_ptr();
+        aggregator.replay_capture(response);
+        let [AggregatedResult::HttpComplete(pair)] = aggregator.ready.as_slice() else {
+            panic!("replayed response should complete the request");
+        };
+        assert_eq!(pair.request.source_event.buf.as_ptr(), buffer);
+        assert_eq!(pair.response.body(), b"OK");
+        assert_eq!(
+            pair.response.parsed.source_event.buf.as_ptr(),
+            response_buffer
+        );
+        assert_eq!(Rc::strong_count(&pair.response.parsed.source_event), 1);
     }
 }
