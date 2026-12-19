@@ -48,6 +48,10 @@
 下面的命令是相互独立的单条示例，并非需要按顺序执行的完整脚本。
 `snap-001`、`snap-002` 等快照 ID 仅为示意，使用时请替换为实际的快照 ID。
 
+`init` 只接受目录路径。相对路径以调用者当前工作目录为基准，因此 `ws-abc123`
+这样的裸名称仍是路径，不是注册表 ID。对已注册路径再次执行 `init` 会返回
+`AlreadyInitialized`，不会迁移或替换现有工作区。
+
 ```bash
 # 初始化工作区
 ws-ckpt init -w /home/user/projects/my-project
