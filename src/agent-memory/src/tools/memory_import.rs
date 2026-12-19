@@ -68,10 +68,15 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
     let mut out = String::from("---\n");
     let mut keys: Vec<&String> = fm.keys().collect();
     keys.sort();
+    let observation = matches!(
+        fm.get("source").map(String::as_str),
+        Some("manual-observe" | "auto-capture")
+    );
     for key in keys {
         let value = &fm[key];
-        // If value is a JSON array, emit as YAML list items
-        if value.starts_with('[') {
+        // Observation writers always emit hint as text, even for "[]" or "".
+        let text_hint = observation && key == "hint";
+        if !text_hint && value.starts_with('[') {
             if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
                 // The item form is only safe when every item survives the
                 // line-based format verbatim; otherwise re-serialise the
@@ -97,7 +102,7 @@ fn reconstruct_markdown(fm: &HashMap<String, String>, body: &str) -> String {
         }
         let flat_value = sanitize_scalar(value);
         let flat_key = sanitize_scalar(key);
-        if flat_value.is_empty() {
+        if flat_value.is_empty() && !text_hint {
             out.push_str(&format!("{flat_key}:\n"));
         } else {
             out.push_str(&format!("{flat_key}: {flat_value}\n"));
