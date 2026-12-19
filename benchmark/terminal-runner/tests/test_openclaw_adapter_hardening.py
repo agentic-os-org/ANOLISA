@@ -362,6 +362,10 @@ def test_try_parse_json_recovers_response_after_brace_bearing_log_prefix(
     ("text", "expected"),
     [
         ("TASK_COMPLETE", True),
+        ("The expected marker is `TASK_COMPLETE`. Still testing.", False),
+        ("> TASK_COMPLETE", False),
+        ("The literal is ``echo `TASK_COMPLETE` ``.", False),
+        ("Checked `status`. TASK_COMPLETE", True),
         ("All checks passed.\nTASK_COMPLETE.", True),
         ("Do NOT output TASK_COMPLETE yet, still verifying.", False),
         ("I cannot say TASK_COMPLETE before running tests.", False),
@@ -376,8 +380,13 @@ def test_has_affirmative_task_complete_rejects_negated_and_code_mentions(
     assert runner._has_affirmative_task_complete(text) is expected
 
 
+@pytest.mark.parametrize("intermediate", [
+    "Do NOT say TASK_COMPLETE yet; I need to run step 2.",
+    "The log contained `TASK_COMPLETE`. I still need to run step 2.",
+    "> TASK_COMPLETE\nThat was the example. Running step 2 next.",
+])
 def test_negated_task_complete_reprompts_instead_of_exiting_early(
-    runner: Any, monkeypatch: pytest.MonkeyPatch
+    runner: Any, monkeypatch: pytest.MonkeyPatch, intermediate: str
 ) -> None:
     monkeypatch.setenv("OPENCLAW_MAX_ITERATIONS", "5")
     agent = runner.OpenClawExternalAgent()
@@ -385,7 +394,7 @@ def test_negated_task_complete_reprompts_instead_of_exiting_early(
     agent._harbor_container_id = "cid-1"
     replies = [
         _reply("```bash\necho step1\n```"),
-        _reply("Do NOT say TASK_COMPLETE yet; I need to run step 2."),
+        _reply(intermediate),
         _reply("```bash\necho step2\n```"),
         _reply("TASK_COMPLETE"),
     ]

@@ -115,6 +115,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
 _FENCED_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`{1,2})(?!`).*?(?<!`)\1(?!`)")
 _HEREDOC_OP_RE = re.compile(
     r"(?<!<)<<(?!<)(-?)\s*(?:'([A-Za-z0-9_-]+)'|\"([A-Za-z0-9_-]+)\"|\\?([A-Za-z_][A-Za-z0-9_-]*))"
 )
@@ -212,6 +213,11 @@ def _has_affirmative_task_complete(text: str) -> bool:
         return False
     prose = _FENCED_BLOCK_RE.sub("", text)
     for line in prose.splitlines():
+        # A quoted reply or inline example can describe the completion
+        # signal while the agent is still working.
+        if line.lstrip().startswith(">"):
+            continue
+        line = _INLINE_CODE_RE.sub(" ", line)
         if not _TASK_COMPLETE_TOKEN_RE.search(line):
             continue
         if _NEGATED_TASK_COMPLETE_RE.search(line):
