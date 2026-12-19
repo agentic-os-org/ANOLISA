@@ -292,10 +292,11 @@ Hook 校验版本与 Operation，并按宿主 Capability 应用 v2 Result
 
 **JSON 值中的嵌入内容**：`json/embedded.rs` 按节点路由字符串值，判断只看值本身，不看字段
 名。目前识别的唯一内容域是 HTML：值至少 256 个字符，以受支持的 HTML5 或 SVG 标签、注释或
-`<!doctype html` 开头并以 `>` 结尾时，交给 `HtmlExtractor` 的片段模式。片段模式与页面模式
-共用同一 `Renderer`，通过 `FragmentPlan`（`html/fragment/plan.rs`）对整段 HTML 做四分类规
-划，不选择主内容根，只移除纯外观 `<style>` 与注释并在首行计数：富文本子树转写为
-Markdown；携带 `data-*`、`aria-*`、非表现性 `role`、`cite`、被引用 `id` 的容器及 `nav`、
+`<!doctype html` 开头并以 `>` 结尾时，交给 `HtmlExtractor` 的片段模式。文档类型名和
+元素名都可由 `>` 或 ASCII 空白字符（含换页符）终止。只有元素名还可由 `/` 终止。
+片段模式与页面模式共用同一 `Renderer`，通过 `FragmentPlan`（`html/fragment/plan.rs`）
+对整段 HTML 做四分类规划，不选择主内容根，只移除纯外观 `<style>` 与注释并在首行计数：
+富文本子树转写为 Markdown；携带 `data-*`、`aria-*`、非表现性 `role`、`cite`、被引用 `id` 的容器及 `nav`、
 `header`、`footer`、`aside` 等框架容器保留外层 HTML 起止标签（`Shell`）并递归压缩内部富文
 本；无法用 GFM 表达的表格与编号或状态会漂移的列表在含可压缩富文本时保留成套 HTML 表格/列
 表壳，否则原样保留（非结构型 `Shell` 在起止标签与内部正文之间插入空行以结束 CommonMark

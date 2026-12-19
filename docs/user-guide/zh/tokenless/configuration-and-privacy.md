@@ -225,9 +225,10 @@ adapter 分类：文件读取工具的结果透传；shell 工具的结果附带
 
 同一开关也作用于 JSON 结果中携带的 HTML，例如 API 记录的 `content` 或 `body` 字段中的
 富文本或 UI 卡片。判断不依赖字段名：字符串值至少 256 个字符、以受支持的 HTML5 或 SVG
-标签、注释或 `<!doctype html` 开头并以 `>` 结尾时才会考虑。打印本地文件（`file_read`）的
-结果中的 HTML 与上文一样保持原样。结果仍是 JSON，因此不要求文本替换槽位；但要求 Stash
-与受支持的恢复方式可用。
+标签、注释或 `<!doctype html` 开头并以 `>` 结尾时才会考虑。文档类型名后须紧跟 `>` 或
+ASCII 空白字符（包括换页符）。例如，HTML 提取会跳过以 `<!doctype html5>` 开头的字段。
+打印本地文件（`file_read`）的结果中的 HTML 与上文一样保持原样。结果仍是 JSON，因此
+不要求文本替换槽位，但要求 Stash 与受支持的恢复方式可用。
 
 只替换该值。字段名、其他值、JSON 类型、精确数字字面量以及该值在记录中的位置都保持不变。
 新值以类似 `[HTML rendered as Markdown; removed 1 style. If needed, run in shell: tokenless
