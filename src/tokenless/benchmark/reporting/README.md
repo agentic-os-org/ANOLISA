@@ -52,6 +52,14 @@ before writing either report and identifies the zero-based row and field.
 The separate Rust L1 shared-evidence reader uses the referenced input without
 comparing a redundant inline value.
 
+L3 runs now put a `report_sha256` field in `lifecycle.json` for the exact
+`report.json` bytes from the same run. If the files differ, report generation
+exits before writing either report. Copy both files together and preserve the
+JSON bytes, including line endings. New primary reports declare the binding, so
+a stale companion from an earlier release also fails. A primary report can
+still be read alone, and pairs of earlier files without a digest keep their
+existing matching rules.
+
 The reporting PR works independently against the current aggregate producers;
 row-based formats are optional and require the version of the producer that
 emits them. No unpublished branch or external converter is required for

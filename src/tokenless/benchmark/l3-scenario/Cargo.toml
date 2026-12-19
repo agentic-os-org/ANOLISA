@@ -58,6 +58,7 @@ rand = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3

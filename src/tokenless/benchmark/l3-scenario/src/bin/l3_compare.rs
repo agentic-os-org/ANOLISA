@@ -19,11 +19,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 use tokenless_l3_bench::l3::{
     asset::{self, Applicability},
     headroom_side::{self, HeadroomResult, HeadroomWorker, Variant},
     probe::{self, Probe},
-    report::{GroupRow, LifecycleSummary, Report, RunSummary, ScenarioRow, keep, pct},
+    report::{
+        GroupRow, LIFECYCLE_BINDING, LifecycleSummary, Report, RunSummary, ScenarioRow, keep, pct,
+    },
     retention,
     stats::{self, Latency},
     tokenizer::{Tokenizers, compression_rate},
@@ -304,6 +307,7 @@ fn main() -> Result<()> {
 
     let (sha, dirty, untracked) = anolisa_provenance();
     let mut report = Report {
+        lifecycle_binding: LIFECYCLE_BINDING,
         summary: RunSummary {
             date: chrono::Local::now().to_rfc3339(),
             platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
@@ -333,13 +337,16 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&report_dir)
         .with_context(|| format!("creating {}", report_dir.display()))?;
     let json_path = report_dir.join("report.json");
-    std::fs::write(&json_path, serde_json::to_string_pretty(&report)?)
+    let report_json = serde_json::to_vec_pretty(&report)?;
+    let report_sha256 = format!("{:x}", Sha256::digest(&report_json));
+    std::fs::write(&json_path, report_json)
         .with_context(|| format!("writing {}", json_path.display()))?;
     let lifecycle_path = report_dir.join("lifecycle.json");
     std::fs::write(
         &lifecycle_path,
         serde_json::to_string_pretty(&serde_json::json!({
             "schema_version": 2,
+            "report_sha256": report_sha256,
             "mode": if opts.tokenless_only { "tokenless-only" } else { "paired-comparison" },
             "tokenless_mode": mode_id,
             "comparison_status": if opts.tokenless_only { "not_executed" } else { "requested" },
