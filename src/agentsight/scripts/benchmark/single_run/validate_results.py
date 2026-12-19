@@ -683,6 +683,7 @@ def _validation_passed(report: dict[str, Any], minimum: float) -> bool:
         report["completeness_ratio"] >= minimum
         and (report["token_accuracy"] is None or report["token_accuracy"] >= minimum)
         and report.get("conflicts", 0) == 0
+        and not report.get("capture_busy", False)
     )
 
 
@@ -702,6 +703,7 @@ def wait_for_report(
     deadline = time.monotonic() + wait_seconds
     captured: Captured = {}
     while True:
+        read_busy = False
         try:
             captured = (
                 load_ffi_captured(ffi_events, prefix, expected)[0]
@@ -714,8 +716,11 @@ def wait_for_report(
                 sqlite3.SQLITE_LOCKED,
             ):
                 raise
+            read_busy = True
             logging.warning("Capture database busy; retrying within validation deadline: %s", error)
         report = make_report(expected, successful, captured, expected_total_tokens)
+        if read_busy:
+            report["capture_busy"] = True
         if _validation_passed(report, min_completeness):
             return report
         remaining = deadline - time.monotonic()
@@ -745,6 +750,7 @@ def wait_for_streaming_report(
     completion_deadline: float | None = None
     ffi_offset = 0
     while True:
+        read_busy = False
         try:
             if ffi_events is not None:
                 incremental, ffi_offset = load_ffi_captured(ffi_events, prefix, offset=ffi_offset)
@@ -768,6 +774,7 @@ def wait_for_streaming_report(
                 sqlite3.SQLITE_LOCKED,
             ):
                 raise
+            read_busy = True
             logging.warning("Capture database busy; retrying within validation deadline: %s", error)
             incremental = {}
         merge_captured(captured, incremental)
@@ -781,6 +788,8 @@ def wait_for_streaming_report(
             report["validation_mode"] = "streaming_incremental"
             report["retention_safe"] = True
             report["capture_source"] = "ffi_callbacks" if ffi_events is not None else "sqlite"
+            if read_busy:
+                report["capture_busy"] = True
             if _validation_passed(report, min_completeness):
                 return report
             now = time.monotonic()
