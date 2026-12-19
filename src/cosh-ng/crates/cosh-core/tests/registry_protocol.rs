@@ -1065,6 +1065,85 @@ fn registry_extensions_cancel_rejects_committed_and_unknown_operations() {
 }
 
 #[test]
+fn registry_failed_uninstall_keeps_extension_listed() {
+    let home = tempfile::tempdir().expect("temp home");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.keep",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"}
+        }"#,
+    )
+    .unwrap();
+    let request = |action: &str, params: Value| {
+        run_registry_request_with_context("extensions", action, params, home.path(), None)
+    };
+    let listed = |action: &str, params: Value| {
+        request(action, params)["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|extension| extension["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let preflight = request(
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    let committed = request(
+        "commit",
+        serde_json::json!({
+            "operation_id": preflight["data"]["operation_id"],
+            "fingerprint": preflight["data"]["capability_fingerprint"],
+        }),
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+    assert_eq!(listed("list", Value::Null), vec!["example.keep"]);
+
+    // The atomic state save fails while its temporary path is a directory.
+    let state_temp = home
+        .path()
+        .join(".copilot-shell/states/.extensions.json.tmp");
+    std::fs::create_dir_all(&state_temp).unwrap();
+    let failed = request("uninstall", serde_json::json!({"name": "example.keep"}));
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("extension_uninstall_rolled_back:"),
+        "{failed}"
+    );
+
+    let extensions = home.path().join(".copilot-shell/extensions");
+    assert!(extensions
+        .join(".managed/example.keep/payload/cosh-extension.json")
+        .exists());
+    assert!(std::fs::read_dir(extensions.join(".rollback"))
+        .unwrap()
+        .all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".uninstall.json")
+        }));
+    assert_eq!(listed("list", Value::Null), vec!["example.keep"]);
+    let detail = request("detail", serde_json::json!({"name": "example.keep"}));
+    assert_eq!(detail["success"], true, "{detail}");
+    assert_eq!(detail["data"]["source"], "path-copy", "{detail}");
+
+    std::fs::remove_dir(&state_temp).unwrap();
+    let removed = request("uninstall", serde_json::json!({"name": "example.keep"}));
+    assert_eq!(removed["success"], true, "{removed}");
+    assert_eq!(listed("list", Value::Null), Vec::<String>::new());
+}
+
+#[test]
 fn registry_commit_rolls_back_when_required_runtime_health_fails() {
     let home = tempfile::tempdir().expect("temp home");
     let source_root = tempfile::tempdir().expect("temp source");
