@@ -247,3 +247,47 @@ def test_backup_cannot_complete_pending_evaluation(tmp_path: Path, suffix: str) 
     shutil.copytree(backup, current)
     cell = solve_rate_cells(tmp_path, evals, runs)["repeat1-arma"]
     assert (cell["selected"], cell["resolved"], cell["solve_rate_pct"]) == (1, 1, 100)
+
+
+@pytest.mark.parametrize("manifest", ["selection.json", "run/run_metadata.json"])
+@pytest.mark.parametrize(
+    ("document", "reason"),
+    [
+        ('{"instance_ids":["a",null]}', "expected non-empty string IDs"),
+        ('{"instance_ids":[""]}', "expected non-empty string IDs"),
+        ('{"instance_ids":[]}', "expected a non-empty instance_ids list"),
+        ('{"instance_ids":null}', "expected a non-empty instance_ids list"),
+        ('{"instance_ids":["a","a"]}', "duplicate instance IDs"),
+        ('{"instance_ids":["a",', "not readable as JSON"),
+        ('["a","b"]', "expected an object"),
+        pytest.param(None, "not readable as JSON", id="directory"),
+    ],
+)
+def test_invalid_selection_document_aborts_before_the_report(
+    tmp_path: Path, manifest: str, document: str | None, reason: str
+) -> None:
+    arm = tmp_path / "host1/out/repeat-1/arm-a"
+    path = arm / manifest
+    (arm / "run").mkdir(parents=True)
+    if manifest == "selection.json":
+        write_json(arm / "run/run_metadata.json", {"instance_ids": ["old"]})
+    if document is None:
+        path.mkdir()
+    else:
+        path.write_text(document, encoding="utf-8")
+    output = tmp_path / "solve_rate.json"
+
+    result = subprocess.run(
+        [
+            sys.executable, "-X", "utf8", str(SOLVE_RATE),
+            "--evals", str(tmp_path), "--out", str(output),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == f"invalid selected tasks in {path}: {reason}"
+    assert not output.exists()
