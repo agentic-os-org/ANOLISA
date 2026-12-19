@@ -95,7 +95,8 @@ pub(super) fn load_store(path: &Path) -> Result<SettingsStore, SettingsError> {
             ))
         }
     };
-    let store: SettingsStore = serde_json::from_str(&content).map_err(|error| {
+    let trimmed = content.strip_prefix('\u{feff}').unwrap_or(&content);
+    let store: SettingsStore = serde_json::from_str(trimmed).map_err(|error| {
         SettingsError::new(
             "extension_settings_invalid",
             format!("failed to parse {}: {error}", path.display()),
@@ -165,6 +166,35 @@ pub(super) fn mutate_store(
             format!("failed to serialize settings: {error}"),
         )
     })?;
+    write_temp_store_with(
+        path,
+        &bytes,
+        |file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = file;
+                Ok(())
+            }
+        },
+        |file, payload| file.write_all(payload).and_then(|()| file.sync_all()),
+    )
+}
+
+fn write_temp_store_with<F, W>(
+    path: &Path,
+    bytes: &[u8],
+    set_permissions: F,
+    write_and_sync: W,
+) -> Result<(), SettingsError>
+where
+    F: FnOnce(&fs::File) -> std::io::Result<()>,
+    W: FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -176,25 +206,20 @@ pub(super) fn mutate_store(
                 format!("failed to create {}: {error}", temporary.display()),
             )
         })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|error| {
-                SettingsError::new(
-                    "extension_settings_write_failed",
-                    format!("failed to secure {}: {error}", temporary.display()),
-                )
-            })?;
-    }
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            SettingsError::new(
-                "extension_settings_write_failed",
-                format!("failed to write {}: {error}", temporary.display()),
-            )
-        })?;
+    set_permissions(&file).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        SettingsError::new(
+            "extension_settings_write_failed",
+            format!("failed to secure {}: {error}", temporary.display()),
+        )
+    })?;
+    write_and_sync(&mut file, bytes).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        SettingsError::new(
+            "extension_settings_write_failed",
+            format!("failed to write {}: {error}", temporary.display()),
+        )
+    })?;
     fs::rename(&temporary, path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         SettingsError::new(
@@ -229,4 +254,88 @@ pub(super) fn is_workspace_trusted(workspace_root: &Path, home: &Path) -> bool {
         })
         .map(|root| root.canonicalize().unwrap_or(root))
         .any(|root| root == expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_store_strips_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let payload = format!(
+            "\u{feff}{{\"schemaVersion\":{SETTINGS_SCHEMA_VERSION},\"extensions\":{{\"demo\":{{\"flag\":true}}}}}}"
+        );
+        fs::write(&path, payload).unwrap();
+
+        let store = load_store(&path).unwrap();
+        assert_eq!(store.extensions["demo"]["flag"], Value::Bool(true));
+    }
+
+    #[test]
+    fn mutate_store_updates_bom_prefixed_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let payload =
+            format!("\u{feff}{{\"schemaVersion\":{SETTINGS_SCHEMA_VERSION},\"extensions\":{{}}}}");
+        fs::write(&path, payload).unwrap();
+
+        mutate_store(&path, "demo", |entries| {
+            entries.insert("key".to_string(), Value::String("val".to_string()));
+        })
+        .unwrap();
+
+        let store = load_store(&path).unwrap();
+        assert_eq!(
+            store.extensions["demo"]["key"],
+            Value::String("val".to_string())
+        );
+    }
+
+    fn has_temp_settings_files(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        })
+    }
+
+    #[test]
+    fn write_temp_store_cleans_temp_on_permission_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let error = write_temp_store_with(
+            &path,
+            b"{}",
+            |_file| Err(std::io::Error::other("injected chmod error")),
+            |file, payload| file.write_all(payload).and_then(|()| file.sync_all()),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code(), "extension_settings_write_failed");
+        assert!(!has_temp_settings_files(dir.path()));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn write_temp_store_cleans_temp_on_write_sync_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let error = write_temp_store_with(
+            &path,
+            b"{}",
+            |_file| Ok(()),
+            |_file, _payload| Err(std::io::Error::other("injected write/sync error")),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.code(), "extension_settings_write_failed");
+        assert!(!has_temp_settings_files(dir.path()));
+        assert!(!path.exists());
+    }
 }
