@@ -26,6 +26,7 @@ from swe_runner.agents import agent_supports_run_option
 from swe_runner.common.logging_config import setup_logging
 from swe_runner.common.models import AgentConfig, DatasetConfig, OutputConfig, Settings
 from swe_runner.evaluation import run_evaluation as run_patch_evaluation
+from swe_runner.run.io.output_store import RunOutputStore
 from swe_runner.run.io.report import RunReport
 from swe_runner.run.session import RunSession
 from swe_runner.trace_extraction import TraceCollectionPlan, write_trace_analysis_csvs
@@ -125,6 +126,8 @@ def run_instances_command(
         temperature=temperature,
         seed=seed,
     )
+    # File logging truncates the previous log before the batch can check its output.
+    RunOutputStore(settings.output.output_dir).check_resume(settings.agent.name)
     setup_logging(settings.output.output_dir, verbose=verbose, suffix=RUN_OUTPUT_SUBDIR)
     return RunSession(settings, redo=redo, retry_failed=retry_failed).execute()
 
