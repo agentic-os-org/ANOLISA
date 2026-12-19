@@ -145,7 +145,7 @@ agentsight audit --db /backup/agentsight/agentsight.db
 
 Start the HTTP API server and serve the embedded Dashboard UI.
 
-> **macOS**: Reads from `trajectories.db` (populated by `agentsight trace`). The `--db` and `--config` flags are Linux-only.
+> **macOS**: Reads from `trajectories.db` (populated by `agentsight trace`). If you started `trace` with `--config`, pass the same file to `serve`. Only Linux supports `serve --db`.
 
 ```bash
 # Start with default settings (binds to 127.0.0.1:7396)
@@ -455,7 +455,7 @@ agentsight serve --host 0.0.0.0 --port 8080
 
 Open `http://127.0.0.1:7396` to view the Agent Dashboard. `trace` scans local AI agent session files (Claude Code, Qoder, Codex, Cursor) and stores them as ATIF trajectories in `trajectories.db`. `serve` reads from the same database.
 
-> **macOS limitations**: eBPF-dependent commands (`discover`, `token`, `audit`, `metrics`, `interruption`, `skill-metrics`, `summary`) are Linux-only. The `--db` and `--config` flags are also Linux-only. On macOS, `trace` collects trajectories only (no eBPF), and `serve` reads from `trajectories.db`.
+> **macOS limitations**: eBPF-dependent commands (`discover`, `token`, `audit`, `metrics`, `interruption`, `skill-metrics`, `summary`) are Linux-only. To change the trajectory directory on macOS, use [`--config` with both commands](../../docs/user-guide/en/agentsight/deployment.md#macos).
 
 ### Start Tracing
 
@@ -471,7 +471,7 @@ See the [CLI reference](../../docs/user-guide/en/agentsight/cli-reference.md) fo
 
 ## Configuration
 
-AgentSight is configured via `agentsight.json` (default path `/etc/agentsight/config.json`; falls back to embedded defaults if absent).
+On Linux, AgentSight is configured via `agentsight.json` (default path `/etc/agentsight/config.json`; falls back to embedded defaults if absent).
 
 Defaults include Qoder CLI discovery and its legacy `*.qoder.sh` gateway.
 On Linux, the existing TLS probes feed decoded requests, native session IDs,

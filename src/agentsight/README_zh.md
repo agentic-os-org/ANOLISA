@@ -145,7 +145,7 @@ agentsight audit --db /backup/agentsight/agentsight.db
 
 启动 HTTP API 服务器，同时提供嵌入式 Dashboard UI。
 
-> **macOS**：从 `trajectories.db` 读取数据（由 `agentsight trace` 写入）。`--db` 和 `--config` 参数仅 Linux 可用。
+> **macOS**：从 `trajectories.db` 读取数据（由 `agentsight trace` 写入）。如果启动 `trace` 时用了 `--config`，请给 `serve` 传入同一份配置文件。`serve --db` 仅 Linux 可用。
 
 ```bash
 # 使用默认配置启动（绑定到 127.0.0.1:7396）
@@ -446,7 +446,7 @@ agentsight serve --host 0.0.0.0 --port 8080
 
 打开 `http://127.0.0.1:7396` 查看 Dashboard。`trace` 扫描本地 AI Agent 会话文件（Claude Code、Qoder、Codex、Cursor），转换为 ATIF 轨迹存入 `trajectories.db`。`serve` 从同一数据库读取数据展示。
 
-> **macOS 限制**：eBPF 相关命令（`discover`、`token`、`audit`、`metrics`、`interruption`、`skill-metrics`、`summary`）仅 Linux 可用。`--db` 和 `--config` 参数也仅 Linux 可用。macOS 上 `trace` 仅采集轨迹（无 eBPF），`serve` 从 `trajectories.db` 读取数据。
+> **macOS 限制**：eBPF 相关命令（`discover`、`token`、`audit`、`metrics`、`interruption`、`skill-metrics`、`summary`）仅 Linux 可用。如需更换轨迹存储目录，请[给两个命令都传入 `--config`](../../docs/user-guide/zh/agentsight/deployment.md#macos)。
 
 ### 开始追踪
 
@@ -462,7 +462,7 @@ sudo agentsight trace
 
 ## 配置
 
-AgentSight 通过 `agentsight.json` 配置文件进行统一管理（默认路径 `/etc/agentsight/config.json`，若不存在则使用内嵌默认值）。
+在 Linux 上，AgentSight 通过 `agentsight.json` 配置文件进行统一管理（默认路径 `/etc/agentsight/config.json`，若不存在则使用内嵌默认值）。
 
 默认配置包含 Qoder CLI 发现规则和旧版 `*.qoder.sh` 网关。
 在 Linux 上，现有 TLS 探针将解码后的请求、原生 session ID、工具调用及
