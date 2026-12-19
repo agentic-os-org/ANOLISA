@@ -8,7 +8,6 @@
 use serde_json::Value;
 use structopt::StructOpt;
 
-use crate::analyzer::message::ResponsesReasoningReplay;
 use crate::chrome_trace::ChromeTraceEvent;
 use crate::tokenizer::{LlmTokenizer, get_global_tokenizer};
 
@@ -381,41 +380,49 @@ impl AnalyzeChatmlCommand {
         // null, so the content walks above never see it. The message parser
         // and the token extractor both read it as the call's answer.
         let mut message_refusal = String::new();
-        // Responses closing events repeat the finalized answer. Like the
-        // analyzer and the drain merger, use them only when no delta carried
-        // text: a capture that attached after the deltas has them as its only
-        // copy, while a complete capture must not count the answer twice.
-        let mut saw_responses_text_delta = false;
-        let mut responses_closing_content: Option<String> = None;
-        let responses_reasoning_replay =
-            ResponsesReasoningReplay::new(sse_events.iter().filter_map(|event| {
+        // Responses closing events repeat the finalized answer. Track streamed
+        // text/refusal identities per item so a delta for item A never hides a
+        // separate terminal item B, while preserving true output order across
+        // both text and refusal parts.
+        let mut responses_messages = ResponsesMessageTracker::default();
+        let mut responses_reasoning_replay =
+            CliReasoningReplay::new(sse_events.iter().filter_map(|event| {
                 let data = event.get("data")?.as_str()?;
                 serde_json::from_str::<serde_json::Value>(data).ok()
             }));
 
-        /// Answer text of a closing `message` output item, or `None`.
-        ///
-        /// A refusal part keeps the answer in `refusal` rather than `text` —
-        /// the shape the message parser and the token extractor read. Without
-        /// it a capture that attached after the refusal deltas, whose only
-        /// copy of the answer is the closing item, still rendered an empty
-        /// response here.
-        fn closing_message_item_text(chunk: &serde_json::Value) -> Option<String> {
-            let item = chunk.get("item")?;
+        /// Extract ordered `(kind, text)` parts from a closing `message` item.
+        fn closing_message_item_parts(item: &serde_json::Value) -> Vec<(ClosingPartKind, String)> {
             if item.get("type").and_then(|t| t.as_str()) == Some("reasoning") {
-                return None;
+                return Vec::new();
             }
-            let text: String = item
-                .get("content")?
-                .as_array()?
-                .iter()
-                .filter_map(|part| {
-                    part.get("text")
-                        .or_else(|| part.get("refusal"))
+            let mut ordered = Vec::new();
+            if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+                for part in parts {
+                    if part.get("type").and_then(|t| t.as_str()) == Some("refusal") {
+                        if let Some(r) = part
+                            .get("refusal")
+                            .and_then(|r| r.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            ordered.push((ClosingPartKind::Refusal, r.to_string()));
+                        }
+                    } else if let Some(t) = part
+                        .get("text")
                         .and_then(|t| t.as_str())
-                })
-                .collect();
-            (!text.is_empty()).then_some(text)
+                        .filter(|s| !s.is_empty())
+                    {
+                        ordered.push((ClosingPartKind::Text, t.to_string()));
+                    } else if let Some(r) = part
+                        .get("refusal")
+                        .and_then(|r| r.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        ordered.push((ClosingPartKind::Refusal, r.to_string()));
+                    }
+                }
+            }
+            ordered
         }
 
         /// Accumulate cumulative-or-incremental text: a chunk repeating the
@@ -621,22 +628,30 @@ impl AnalyzeChatmlCommand {
                         Some("response.output_text.delta") => {
                             if let Some(delta) = data_json.get("delta").and_then(|v| v.as_str()) {
                                 if !delta.is_empty() {
-                                    saw_responses_text_delta = true;
+                                    responses_messages.note_delta(
+                                        data_json.get("item_id").and_then(|v| v.as_str()),
+                                        data_json.get("output_index").and_then(|v| v.as_u64()),
+                                        ClosingPartKind::Text,
+                                    );
                                     content_parts.push(delta.to_string());
                                 }
                             }
                         }
                         // The closing events carry the finalized answer and
-                        // repeat what the deltas delivered. Read them only
-                        // when no delta was captured, the delta-wins rule the
-                        // analyzer and the drain merger apply.
+                        // repeat what the deltas delivered. Record them by item
+                        // identity so only unstreamed items/channels emit.
                         Some("response.output_text.done") => {
-                            if !saw_responses_text_delta {
-                                if let Some(text) = data_json.get("text").and_then(|v| v.as_str()) {
-                                    if !text.is_empty() {
-                                        responses_closing_content = Some(text.to_string());
-                                    }
-                                }
+                            if let Some(text) = data_json
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                responses_messages.record_part(
+                                    data_json.get("item_id").and_then(|v| v.as_str()),
+                                    data_json.get("output_index").and_then(|v| v.as_u64()),
+                                    ClosingPartKind::Text,
+                                    text.to_string(),
+                                );
                             }
                         }
                         // A refusal is the model's answer for that call and
@@ -648,29 +663,29 @@ impl AnalyzeChatmlCommand {
                         Some("response.refusal.delta") => {
                             if let Some(delta) = data_json.get("delta").and_then(|v| v.as_str()) {
                                 if !delta.is_empty() {
-                                    // A refusal is answer text, so it counts
-                                    // as an answer delta: the closing events
-                                    // repeat it and must not be read again.
-                                    saw_responses_text_delta = true;
+                                    responses_messages.note_delta(
+                                        data_json.get("item_id").and_then(|v| v.as_str()),
+                                        data_json.get("output_index").and_then(|v| v.as_u64()),
+                                        ClosingPartKind::Refusal,
+                                    );
                                     content_parts.push(delta.to_string());
                                 }
                             }
                         }
                         // The closing event repeats the whole refusal and is
-                        // read only when no delta was captured — the same
-                        // delta-wins rule the aggregator applies. Like
-                        // `output_text.done` it is held as the closing answer,
-                        // so a later closing item that repeats it replaces it
-                        // instead of being counted next to it.
+                        // recorded by item identity independently of text deltas.
                         Some("response.refusal.done") => {
-                            if content_parts.is_empty() {
-                                if let Some(refusal) =
-                                    data_json.get("refusal").and_then(|v| v.as_str())
-                                {
-                                    if !refusal.is_empty() {
-                                        responses_closing_content = Some(refusal.to_string());
-                                    }
-                                }
+                            if let Some(refusal) = data_json
+                                .get("refusal")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                responses_messages.record_part(
+                                    data_json.get("item_id").and_then(|v| v.as_str()),
+                                    data_json.get("output_index").and_then(|v| v.as_u64()),
+                                    ClosingPartKind::Refusal,
+                                    refusal.to_string(),
+                                );
                             }
                         }
                         // Reasoning models stream their thinking on the
@@ -692,15 +707,76 @@ impl AnalyzeChatmlCommand {
                         // started after the deltas is left with.
                         Some("response.output_item.done") => {
                             responses_tool_calls.observe(&data_json);
-                            if !saw_responses_text_delta {
-                                if let Some(text) = closing_message_item_text(&data_json) {
-                                    responses_closing_content = Some(text);
+                            if let Some(item) = data_json.get("item") {
+                                let item_id = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|id| !id.is_empty());
+                                let output_index =
+                                    data_json.get("output_index").and_then(|v| v.as_u64());
+                                let parts = closing_message_item_parts(item);
+                                if !parts.is_empty() {
+                                    responses_messages.record_message_parts(
+                                        item_id,
+                                        output_index,
+                                        parts,
+                                    );
+                                }
+                                if let Some(text) =
+                                    responses_reasoning_replay.take_closing_item_text(&data_json)
+                                {
+                                    reasoning_parts.push(text);
                                 }
                             }
-                            if let Some(text) =
-                                responses_reasoning_replay.closing_item_text(&data_json)
+                        }
+                        // Terminal Responses events carry the full `response.output[]`
+                        // array. Recover answer text, refusals, reasoning, and tool
+                        // calls for late-attached or reduced captures while suppressing
+                        // parts already emitted via deltas or `output_item.done`.
+                        Some("response.completed") | Some("response.incomplete") => {
+                            if let Some(output) = data_json
+                                .get("response")
+                                .and_then(|resp| resp.get("output"))
+                                .and_then(|out| out.as_array())
                             {
-                                reasoning_parts.push(text);
+                                for (index, item) in output.iter().enumerate() {
+                                    let output_index = index as u64;
+                                    let item_id = item
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|id| !id.is_empty());
+                                    match item.get("type").and_then(|v| v.as_str()) {
+                                        Some("message") => {
+                                            let parts = closing_message_item_parts(item);
+                                            if !parts.is_empty() {
+                                                responses_messages.record_message_parts(
+                                                    item_id,
+                                                    Some(output_index),
+                                                    parts,
+                                                );
+                                            }
+                                        }
+                                        Some("reasoning") => {
+                                            if let Some(text) = responses_reasoning_replay
+                                                .take_terminal_item_text(item, Some(output_index))
+                                            {
+                                                reasoning_parts.push(text);
+                                            }
+                                        }
+                                        Some(
+                                            "function_call" | "custom_tool_call"
+                                            | "local_shell_call",
+                                        ) => {
+                                            let synthetic = serde_json::json!({
+                                                "type": "response.output_item.done",
+                                                "output_index": output_index,
+                                                "item": item,
+                                            });
+                                            responses_tool_calls.observe(&synthetic);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
                         }
                         // The shared aggregator also treats `output_item.done`
@@ -736,11 +812,30 @@ impl AnalyzeChatmlCommand {
                                             item.get("content").and_then(|v| v.as_array())
                                         {
                                             for part in parts {
-                                                if let Some(text) =
-                                                    part.get("text").and_then(|v| v.as_str())
+                                                if let Some(text) = part
+                                                    .get("text")
+                                                    .or_else(|| part.get("refusal"))
+                                                    .and_then(|v| v.as_str())
                                                 {
                                                     if !text.is_empty() {
                                                         content_parts.push(text.to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some("reasoning") => {
+                                        for field in ["content", "summary"] {
+                                            if let Some(parts) =
+                                                item.get(field).and_then(|v| v.as_array())
+                                            {
+                                                for part in parts {
+                                                    if let Some(text) =
+                                                        part.get("text").and_then(|v| v.as_str())
+                                                    {
+                                                        if !text.is_empty() {
+                                                            reasoning_parts.push(text.to_string());
+                                                        }
                                                     }
                                                 }
                                             }
@@ -760,6 +855,20 @@ impl AnalyzeChatmlCommand {
                                         if !name.is_empty() || !arguments.is_empty() {
                                             let slot = (0, tool_calls.len());
                                             tool_calls.push((slot, name.to_string(), arguments));
+                                        }
+                                    }
+                                    Some("local_shell_call") => {
+                                        if let Some(action) = item.get("action") {
+                                            let name = item
+                                                .get("name")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("shell");
+                                            let slot = (0, tool_calls.len());
+                                            tool_calls.push((
+                                                slot,
+                                                name.to_string(),
+                                                action.to_string(),
+                                            ));
                                         }
                                     }
                                     _ => {}
@@ -1053,14 +1162,11 @@ impl AnalyzeChatmlCommand {
             content_parts.push(message_refusal);
         }
 
-        // A capture that attached after the deltas has the answer only in the
-        // closing events; a complete capture already counted its deltas.
-        if !saw_responses_text_delta {
-            if let Some(text) = responses_closing_content {
-                if !text.is_empty() {
-                    content_parts.push(text);
-                }
-            }
+        // Emit any closing/terminal Responses message parts whose item and
+        // channel did not receive deltas, preserving wire output order.
+        let closing_combined = responses_messages.into_unstreamed_string();
+        if !closing_combined.is_empty() {
+            content_parts.push(closing_combined);
         }
 
         let mut tool_calls: Vec<String> = {
@@ -1103,6 +1209,370 @@ impl AnalyzeChatmlCommand {
             },
             tool_calls,
         }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClosingPartKind {
+    Text,
+    Refusal,
+}
+
+struct ClosingMessageSlot {
+    item_id: Option<String>,
+    output_index: Option<u64>,
+    seq: usize,
+    parts: Vec<(ClosingPartKind, String)>,
+}
+
+/// Tracks Responses message closing/terminal parts with per-item delta
+/// suppression and true output-index ordering across text and refusal parts.
+#[derive(Default)]
+struct ResponsesMessageTracker {
+    streamed_text_ids: std::collections::HashSet<String>,
+    streamed_text_indexes: std::collections::HashSet<u64>,
+    saw_text_delta: bool,
+    saw_unkeyed_text_delta: bool,
+    streamed_refusal_ids: std::collections::HashSet<String>,
+    streamed_refusal_indexes: std::collections::HashSet<u64>,
+    saw_refusal_delta: bool,
+    saw_unkeyed_refusal_delta: bool,
+    slots: Vec<ClosingMessageSlot>,
+    next_seq: usize,
+    unkeyed_parts: Vec<(ClosingPartKind, String)>,
+}
+
+impl ResponsesMessageTracker {
+    fn note_delta(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        kind: ClosingPartKind,
+    ) {
+        let item_id = item_id.filter(|id| !id.is_empty());
+        let (ids, indexes, saw_any, saw_unkeyed) = match kind {
+            ClosingPartKind::Text => (
+                &mut self.streamed_text_ids,
+                &mut self.streamed_text_indexes,
+                &mut self.saw_text_delta,
+                &mut self.saw_unkeyed_text_delta,
+            ),
+            ClosingPartKind::Refusal => (
+                &mut self.streamed_refusal_ids,
+                &mut self.streamed_refusal_indexes,
+                &mut self.saw_refusal_delta,
+                &mut self.saw_unkeyed_refusal_delta,
+            ),
+        };
+        *saw_any = true;
+        if item_id.is_none() && output_index.is_none() {
+            *saw_unkeyed = true;
+            return;
+        }
+        if let Some(id) = item_id {
+            ids.insert(id.to_owned());
+        }
+        if let Some(idx) = output_index {
+            indexes.insert(idx);
+        }
+    }
+
+    fn find_slot_index(&self, item_id: Option<&str>, output_index: Option<u64>) -> Option<usize> {
+        self.slots.iter().position(|slot| {
+            let matches = item_id.is_some_and(|wanted| slot.item_id.as_deref() == Some(wanted))
+                || output_index.is_some_and(|wanted| slot.output_index == Some(wanted));
+            let conflict = item_id
+                .zip(slot.item_id.as_deref())
+                .is_some_and(|(a, b)| a != b)
+                || output_index
+                    .zip(slot.output_index)
+                    .is_some_and(|(a, b)| a != b);
+            matches && !conflict
+        })
+    }
+
+    fn record_part(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        kind: ClosingPartKind,
+        text: String,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let item_id = item_id.filter(|id| !id.is_empty());
+        if item_id.is_some() || output_index.is_some() {
+            if let Some(pos) = self.find_slot_index(item_id, output_index) {
+                let slot = &mut self.slots[pos];
+                if slot.item_id.is_none() {
+                    slot.item_id = item_id.map(str::to_owned);
+                }
+                if slot.output_index.is_none() {
+                    slot.output_index = output_index;
+                }
+                if let Some(existing) = slot.parts.iter_mut().find(|(k, _)| *k == kind) {
+                    existing.1 = text;
+                } else {
+                    slot.parts.push((kind, text));
+                }
+                return;
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.slots.push(ClosingMessageSlot {
+                item_id: item_id.map(str::to_owned),
+                output_index,
+                seq,
+                parts: vec![(kind, text)],
+            });
+        } else if let Some(existing) = self.unkeyed_parts.iter_mut().find(|(k, _)| *k == kind) {
+            existing.1 = text;
+        } else {
+            self.unkeyed_parts.push((kind, text));
+        }
+    }
+
+    fn record_message_parts(
+        &mut self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        parts: Vec<(ClosingPartKind, String)>,
+    ) {
+        if parts.is_empty() {
+            return;
+        }
+        let item_id = item_id.filter(|id| !id.is_empty());
+        if item_id.is_some() || output_index.is_some() {
+            if let Some(pos) = self.find_slot_index(item_id, output_index) {
+                let slot = &mut self.slots[pos];
+                if slot.item_id.is_none() {
+                    slot.item_id = item_id.map(str::to_owned);
+                }
+                if slot.output_index.is_none() {
+                    slot.output_index = output_index;
+                }
+                slot.parts = parts;
+                return;
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            self.slots.push(ClosingMessageSlot {
+                item_id: item_id.map(str::to_owned),
+                output_index,
+                seq,
+                parts,
+            });
+        } else {
+            self.unkeyed_parts = parts;
+        }
+    }
+
+    fn is_part_streamed(
+        &self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        kind: ClosingPartKind,
+    ) -> bool {
+        let (ids, indexes, saw_any, saw_unkeyed) = match kind {
+            ClosingPartKind::Text => (
+                &self.streamed_text_ids,
+                &self.streamed_text_indexes,
+                self.saw_text_delta,
+                self.saw_unkeyed_text_delta,
+            ),
+            ClosingPartKind::Refusal => (
+                &self.streamed_refusal_ids,
+                &self.streamed_refusal_indexes,
+                self.saw_refusal_delta,
+                self.saw_unkeyed_refusal_delta,
+            ),
+        };
+        if saw_unkeyed {
+            return true;
+        }
+        if item_id.is_none() && output_index.is_none() {
+            return saw_any;
+        }
+        item_id.is_some_and(|id| ids.contains(id))
+            || output_index.is_some_and(|idx| indexes.contains(&idx))
+    }
+
+    fn into_unstreamed_string(mut self) -> String {
+        let mut out = String::new();
+        if self.slots.is_empty() {
+            for (kind, text) in &self.unkeyed_parts {
+                if !self.is_part_streamed(None, None, *kind) {
+                    out.push_str(text);
+                }
+            }
+            return out;
+        }
+        self.slots
+            .sort_by_key(|slot| (slot.output_index.unwrap_or(u64::MAX), slot.seq));
+        for slot in &self.slots {
+            for (kind, text) in &slot.parts {
+                if !self.is_part_streamed(slot.item_id.as_deref(), slot.output_index, *kind) {
+                    out.push_str(text);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum CliReasoningPart {
+    Content(u64),
+    Summary(u64),
+}
+
+/// Part-level reasoning replay tracker for `analyze-chatml`.
+///
+/// Tracks seen `(content[i] / summary[i])` parts across reasoning deltas,
+/// `response.output_item.done`, and terminal `response.completed` /
+/// `response.incomplete` snapshots so duplicate closing events never double
+/// emit while later snapshots can still supply newly completed parts under the
+/// same reasoning item ID.
+#[derive(Default)]
+struct CliReasoningReplay {
+    by_item_id: std::collections::HashSet<(String, CliReasoningPart)>,
+    by_output_index: std::collections::HashSet<(u64, CliReasoningPart)>,
+    saw_delta: bool,
+    saw_identity_less_delta: bool,
+    saw_idless_closing: bool,
+}
+
+impl CliReasoningReplay {
+    fn new(chunks: impl IntoIterator<Item = Value>) -> Self {
+        let mut replay = Self::default();
+        for chunk in chunks {
+            replay.index_delta(&chunk);
+        }
+        replay
+    }
+
+    fn index_delta(&mut self, chunk: &Value) {
+        let part = match chunk.get("type").and_then(Value::as_str) {
+            Some("response.reasoning_text.delta") => CliReasoningPart::Content(
+                chunk
+                    .get("content_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ),
+            Some("response.reasoning_summary_text.delta") => CliReasoningPart::Summary(
+                chunk
+                    .get("summary_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            ),
+            _ => return,
+        };
+        if chunk
+            .get("delta")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return;
+        }
+        self.saw_delta = true;
+        let item_id = chunk
+            .get("item_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let output_index = chunk.get("output_index").and_then(Value::as_u64);
+        let mut identified = false;
+        if let Some(id) = item_id {
+            self.by_item_id.insert((id.to_owned(), part));
+            identified = true;
+        }
+        if let Some(index) = output_index {
+            self.by_output_index.insert((index, part));
+            identified = true;
+        }
+        if !identified {
+            self.saw_identity_less_delta = true;
+        }
+    }
+
+    fn take_closing_item_text(&mut self, chunk: &Value) -> Option<String> {
+        let item = chunk.get("item")?;
+        let output_index = chunk.get("output_index").and_then(Value::as_u64);
+        self.take_item_text(item, output_index, false)
+    }
+
+    fn take_terminal_item_text(
+        &mut self,
+        item: &Value,
+        output_index: Option<u64>,
+    ) -> Option<String> {
+        if self.saw_idless_closing {
+            return None;
+        }
+        self.take_item_text(item, output_index, true)
+    }
+
+    fn take_item_text(
+        &mut self,
+        item: &Value,
+        output_index: Option<u64>,
+        terminal: bool,
+    ) -> Option<String> {
+        if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+            return None;
+        }
+        let item_id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty());
+        let mut text = String::new();
+        for (field, summary) in [("content", false), ("summary", true)] {
+            if let Some(parts) = item.get(field).and_then(Value::as_array) {
+                for (position, part) in parts.iter().enumerate() {
+                    let key = if summary {
+                        CliReasoningPart::Summary(position as u64)
+                    } else {
+                        CliReasoningPart::Content(position as u64)
+                    };
+                    if self.is_seen(item_id, output_index, key) {
+                        continue;
+                    }
+                    if let Some(part_text) = part
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        text.push_str(part_text);
+                        if let Some(id) = item_id {
+                            self.by_item_id.insert((id.to_owned(), key));
+                        }
+                        if let Some(index) = output_index {
+                            self.by_output_index.insert((index, key));
+                        }
+                        if !terminal && item_id.is_none() && output_index.is_none() {
+                            self.saw_idless_closing = true;
+                        }
+                    }
+                }
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn is_seen(
+        &self,
+        item_id: Option<&str>,
+        output_index: Option<u64>,
+        part: CliReasoningPart,
+    ) -> bool {
+        if self.saw_identity_less_delta {
+            return true;
+        }
+        if item_id.is_none() && output_index.is_none() {
+            return self.saw_delta;
+        }
+        item_id.is_some_and(|id| self.by_item_id.contains(&(id.to_owned(), part)))
+            || output_index.is_some_and(|index| self.by_output_index.contains(&(index, part)))
     }
 }
 
@@ -2947,5 +3417,242 @@ mod tests {
         )];
         let resp = AnalyzeChatmlCommand::extract_response_from_sse(&only_item);
         assert_eq!(resp.content, vec!["First. I can't help with that."]);
+    }
+
+    #[test]
+    fn sse_responses_terminal_events_recover_output_without_duplicating_complete_stream() {
+        // Late-attached capture with only `response.completed` recovers reasoning,
+        // message text, refusal, and all three tool-call item shapes.
+        let completed_only = vec![sse(&json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "id": "rs_0",
+                        "content": [{"type": "reasoning_text", "text": "Analyze. "}],
+                        "summary": [{"type": "summary_text", "text": "Summary."}]
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "content": [{"type": "output_text", "text": "Part 1. "}]
+                    },
+                    {
+                        "type": "message",
+                        "id": "msg_2",
+                        "content": [{"type": "output_text", "text": "Part 2."}]
+                    },
+                    {
+                        "type": "function_call",
+                        "id": "fc_1",
+                        "call_id": "call_1",
+                        "name": "grep",
+                        "arguments": "{\"q\":\"foo\"}"
+                    },
+                    {
+                        "type": "local_shell_call",
+                        "id": "sh_1",
+                        "call_id": "call_2",
+                        "action": {"type": "exec", "command": ["ls", "-la"]}
+                    }
+                ]
+            }
+        })
+        .to_string())];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&completed_only);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Analyze. Summary."));
+        assert_eq!(resp.content, vec!["Part 1. Part 2."]);
+        assert_eq!(resp.tool_calls.len(), 2);
+        assert_eq!(resp.tool_calls[0], r#"grep: {"q":"foo"}"#);
+        assert!(resp.tool_calls[1].starts_with("shell: "));
+
+        // `response.incomplete` recovers partial output identically.
+        let incomplete_only = vec![sse(&json!({
+            "type": "response.incomplete",
+            "response": {
+                "status": "incomplete",
+                "output": [
+                    {"type": "reasoning", "id": "rs_inc", "summary": [{"type": "summary_text", "text": "Partial thought"}]},
+                    {"type": "message", "id": "msg_inc", "content": [{"type": "refusal", "refusal": "Stopped"}]}
+                ]
+            }
+        })
+        .to_string())];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&incomplete_only);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Partial thought"));
+        assert_eq!(resp.content, vec!["Stopped"]);
+
+        // Complete stream (deltas + output_item.done + response.completed) must not double-count.
+        let full = vec![
+            sse(r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_0","output_index":0,"summary_index":0,"delta":"Step 1"}"#),
+            sse(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_0","summary":[{"type":"summary_text","text":"Step 1"}]}}"#),
+            sse(r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"delta":"Answer"}"#),
+            sse(r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Answer"}]}}"#),
+            sse(r#"{"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"read","arguments":""}}"#),
+            sse(r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"{}"}"#),
+            sse(r#"{"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_1","call_id":"c1","name":"read","arguments":"{}"}}"#),
+            sse(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "id": "rs_0", "summary": [{"type": "summary_text", "text": "Step 1"}]},
+                        {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "Answer"}]},
+                        {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "read", "arguments": "{}"}
+                    ]
+                }
+            })
+            .to_string()),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&full);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Step 1"));
+        assert_eq!(resp.content, vec!["Answer"]);
+        assert_eq!(resp.tool_calls, vec!["read: {}"]);
+    }
+
+    #[test]
+    fn non_streaming_responses_body_extracts_reasoning_refusal_and_local_shell_call() {
+        let body = json!({
+            "id": "resp_ns",
+            "object": "response",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "Step 1. "}],
+                    "summary": [{"type": "summary_text", "text": "Summary."}]
+                },
+                {
+                    "type": "message",
+                    "content": [{"type": "refusal", "refusal": "Cannot comply."}]
+                },
+                {
+                    "type": "local_shell_call",
+                    "call_id": "sh_1",
+                    "action": {"type": "exec", "command": ["ls", "-la"]}
+                }
+            ]
+        });
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&[sse(&body.to_string())]);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Step 1. Summary."));
+        assert_eq!(resp.content, vec!["Cannot comply."]);
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert!(resp.tool_calls[0].starts_with("shell: "));
+        assert!(resp.tool_calls[0].contains("\"ls\""));
+    }
+
+    #[test]
+    fn sse_responses_text_and_refusal_deltas_do_not_cross_suppress_and_keep_multiple_messages() {
+        // Text delta must not suppress a separate `response.refusal.done`.
+        let mixed_text_then_refusal = vec![
+            sse(
+                r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"delta":"Prefix. "}"#,
+            ),
+            sse(
+                r#"{"type":"response.refusal.done","item_id":"msg_2","output_index":1,"refusal":"Declined."}"#,
+            ),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&mixed_text_then_refusal);
+        assert_eq!(resp.content, vec!["Prefix. ", "Declined."]);
+
+        // Refusal delta must not suppress a separate `response.output_text.done`.
+        let mixed_refusal_then_text = vec![
+            sse(
+                r#"{"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"delta":"Declined. "}"#,
+            ),
+            sse(
+                r#"{"type":"response.output_text.done","item_id":"msg_2","output_index":1,"text":"Explanation."}"#,
+            ),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&mixed_refusal_then_text);
+        assert_eq!(resp.content, vec!["Declined. ", "Explanation."]);
+
+        // Two distinct `output_item.done` messages without deltas must concatenate rather than overwrite.
+        let multi_done = vec![
+            sse(
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"One. "}]}}"#,
+            ),
+            sse(
+                r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_2","content":[{"type":"output_text","text":"Two."}]}}"#,
+            ),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&multi_done);
+        assert_eq!(resp.content, vec!["One. Two."]);
+    }
+
+    #[test]
+    fn sse_responses_preserves_output_order_per_item_deltas_and_reasoning_parts() {
+        // Text delta for message A must not hide terminal-only message B.
+        let delta_a_terminal_ab = vec![
+            sse(
+                r#"{"type":"response.output_text.delta","item_id":"msg_a","output_index":0,"delta":"Alpha. "}"#,
+            ),
+            sse(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "message", "id": "msg_a", "content": [{"type": "output_text", "text": "Alpha. "}]},
+                        {"type": "message", "id": "msg_b", "content": [{"type": "output_text", "text": "Beta."}]}
+                    ]
+                }
+            })
+            .to_string()),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&delta_a_terminal_ab);
+        assert_eq!(resp.content, vec!["Alpha. ", "Beta."]);
+
+        // Out-of-order closing (`output_item.done` for B before terminal `[A, B]`)
+        // AND refusal at output_index 0 before text at output_index 1 must render
+        // in true wire output order.
+        let ordered = vec![
+            sse(
+                r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_b","content":[{"type":"output_text","text":"Second."}]}}"#,
+            ),
+            sse(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "message", "id": "msg_a", "content": [{"type": "refusal", "refusal": "First refusal. "}]},
+                        {"type": "message", "id": "msg_b", "content": [{"type": "output_text", "text": "Second."}]}
+                    ]
+                }
+            })
+            .to_string()),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&ordered);
+        assert_eq!(resp.content, vec!["First refusal. Second."]);
+
+        // Repeated `output_item.done` must not duplicate part 0, while a later
+        // terminal snapshot adding summary part 1 under the same ID must keep part 1.
+        let reasoning_parts = vec![
+            sse(
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Part 0."}]}}"#,
+            ),
+            sse(
+                r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Part 0."}]}}"#,
+            ),
+            sse(&json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [
+                                {"type": "summary_text", "text": "Part 0."},
+                                {"type": "summary_text", "text": " Part 1."}
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string()),
+        ];
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&reasoning_parts);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("Part 0. Part 1."));
     }
 }
