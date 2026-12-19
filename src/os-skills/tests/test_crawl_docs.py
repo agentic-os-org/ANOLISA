@@ -457,6 +457,41 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
                 self.assertIn(failure.__name__, report["results"][0]["error"])
 
+    def test_partial_response_preserves_cache_and_continues(self) -> None:
+        # HTML parsers close the open tags, so a cut-off page still has content.
+        partial = VALID_DOC_HTML[:VALID_DOC_HTML.index("ANOLISA is an")]
+        for code, body, reason, saved in (
+            (200, VALID_DOC_HTML, "OK", True),
+            (206, partial, "Partial Content", False),
+            (404, ERROR_404_HTML, "Not Found", False),
+        ):
+            with self.subTest(status_code=code), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cached = root / "faq.md"
+                cached.write_text(CACHED_VALID_MD, encoding="utf-8")
+                exit_code, error = self._run_main(
+                    root,
+                    [("faq", "/faq"), ("next", "/next")],
+                    {
+                        "https://help.aliyun.com/faq": self._response(code, body, reason),
+                        "https://help.aliyun.com/next": self._response(200, VALID_DOC_HTML, "OK"),
+                    },
+                )
+                page = cached.read_text(encoding="utf-8")
+                if saved:
+                    self.assertIn("ANOLISA is an Agentic OS.", page)
+                else:
+                    self.assertEqual(page, CACHED_VALID_MD)
+                    self.assertIn("1/2", error)
+                self.assertEqual(exit_code, 0 if saved else 1)
+                self.assertIn("Agentic OS", (root / "next.md").read_text(encoding="utf-8"))
+                report = json.loads((root / "crawl_summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(report["failed_count"], 0 if saved else 1)
+                self.assertEqual(
+                    [r["status"] for r in report["results"]],
+                    ["success" if saved else "failed", "success"],
+                )
+
     def test_page_write_failure_preserves_target_and_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

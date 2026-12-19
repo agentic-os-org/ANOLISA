@@ -52,7 +52,8 @@ def get_page_content(url):
         if (
             isinstance(status_code, int)
             and not isinstance(status_code, bool)
-            and not (200 <= status_code < 300)
+            # 206 carries only part of the page; saving it would replace a full copy.
+            and (status_code == 206 or not (200 <= status_code < 300))
         ):
             raise requests.HTTPError(
                 f"Unexpected HTTP status {status_code} for {BASE_URL + url}",
