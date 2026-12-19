@@ -114,7 +114,7 @@ _NEGATED_TASK_COMPLETE_RE = re.compile(
     re.IGNORECASE,
 )
 _TASK_COMPLETE_TOKEN_RE = re.compile(r"\bTASK_COMPLETE\b", re.IGNORECASE)
-_INLINE_TRIPLE_BACKTICK_RE = re.compile(r"(?<!`)(`{3,})(?!`).*?(?<!`)\1(?!`)")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\r\n]*)$")
 _SHELL_FENCE_LANGS = frozenset({"bash", "sh", "shell"})
 _HEREDOC_OP_RE = re.compile(
@@ -345,7 +345,10 @@ def _has_affirmative_task_complete(text: str) -> bool:
         if segment.is_fenced:
             continue
         for raw_line in segment.content.splitlines():
-            line = _INLINE_TRIPLE_BACKTICK_RE.sub("", raw_line)
+            # A quoted example may describe the signal mid-task.
+            if raw_line.lstrip().startswith(">"):
+                continue
+            line = _INLINE_CODE_RE.sub(" ", raw_line)
             if not _TASK_COMPLETE_TOKEN_RE.search(line):
                 continue
             if _NEGATED_TASK_COMPLETE_RE.search(line):
