@@ -4,7 +4,7 @@ mod common;
 
 use agentsight::aggregator::{AggregatedResult, Aggregator};
 use agentsight::event::Event;
-use agentsight::parser::Parser;
+use agentsight::parser::{ParsedMessage, Parser};
 use serde_json::json;
 
 const MODEL: &str = "test-model";
@@ -202,4 +202,76 @@ fn header_limit_excludes_body_bytes_from_the_final_capture() {
             ));
         }
     }
+}
+
+#[test]
+fn complete_request_replaces_pending_request_prefix() {
+    let request = request();
+    for (label, prefix) in [
+        ("single-byte method prefix", b"G".as_slice()),
+        (
+            "abandoned partial request headers",
+            b"POST /abandoned HTTP/1.1\r\nHost: stale.example\r\n".as_slice(),
+        ),
+    ] {
+        let mut aggregator = Aggregator::new();
+        assert!(feed(&mut aggregator, 1, prefix, 1).is_empty(), "{label}");
+        assert!(aggregator.http().has_pending(), "{label}");
+        assert!(feed(&mut aggregator, 1, &request, 2).is_empty(), "{label}");
+
+        let results = respond(&mut aggregator, 0);
+        let [AggregatedResult::HttpComplete(pair)] = results.as_slice() else {
+            panic!("{label}: expected HttpComplete, got {results:?}");
+        };
+        assert_eq!(pair.request.source_event.timestamp_ns, 2, "{label}");
+        assert_eq!(pair.request.path, "/v1/chat/completions", "{label}");
+        assert_ne!(
+            pair.request.headers.get("host").map(String::as_str),
+            Some("stale.example"),
+            "{label}"
+        );
+        assert_eq!(
+            pair.request.json_body(),
+            Some(json!({
+                "model": MODEL,
+                "messages": [{"role": "user", "content": PROMPT}],
+                "stream": false
+            })),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn untracked_gzip_matching_http2_frame_heuristic_falls_back_to_raw_data() {
+    // Gzip magic 1f 8b 08 encodes a 24-bit frame length of 0x1f8b08 (2,067,208),
+    // FLG 0x08 matches HTTP/2 WINDOW_UPDATE (ignored by Http2Parser::parse), and
+    // zero MTIME clears the stream-id reserved bit.
+    let payload_len = 0x1f_8b_08_usize;
+    let mut payload = vec![0u8; 9 + payload_len];
+    payload[0] = 0x1f;
+    payload[1] = 0x8b;
+    payload[2] = 0x08;
+    payload[3] = 0x08;
+
+    let parser = Parser::new();
+    let event = common::make_ssl_event(123, 0x123, 0, payload, "fixture");
+    assert!(event.is_http2_frame());
+
+    let parsed = parser.parse_event(Event::Ssl(event));
+    let [ParsedMessage::RawData(raw)] = parsed.messages.as_slice() else {
+        panic!("expected RawData fallback, got {:?}", parsed.messages);
+    };
+    assert_eq!(raw.buf.len(), 9 + payload_len);
+
+    // The heuristic miss must not leave HTTP/2 tracking behind for subsequent reads.
+    let next = common::make_ssl_event(123, 0x123, 0, vec![0xab, 0xcd, 0xef], "fixture");
+    let next_parsed = parser.parse_event(Event::Ssl(next));
+    let [ParsedMessage::RawData(next_raw)] = next_parsed.messages.as_slice() else {
+        panic!(
+            "expected subsequent chunk to stay RawData, got {:?}",
+            next_parsed.messages
+        );
+    };
+    assert_eq!(next_raw.buf, vec![0xab, 0xcd, 0xef]);
 }

@@ -70,10 +70,10 @@ impl Parser {
         let h2_state = self.http2_parser.tracking_state(&ssl_event);
         let is_http = ssl_event.is_http();
         if h2_state == Http2TrackingState::MidFrame
-            || (!is_http && (h2_state == Http2TrackingState::FrameBoundary || ssl_event.is_http2()))
+            || (h2_state == Http2TrackingState::FrameBoundary && !is_http)
         {
             let frames = self.http2_parser.parse(ssl_event);
-            // The HTTP/2 parser owns this capture even before a frame is ready.
+            // The HTTP/2 parser already owns this tracked connection even before a frame is ready.
             let messages = if frames.is_empty() {
                 Vec::new()
             } else {
@@ -103,7 +103,23 @@ impl Parser {
             }
         }
 
-        // 2. Detect HTTP chunked transfer encoding end marker "0\r\n\r\n".
+        // 2. HTTP/2 detection on untracked connections (binary frame protocol).
+        // Fall through when no frames are decoded so non-HTTP/2 binary payloads
+        // that match the frame heuristic (e.g. large gzip reads) are not dropped
+        // and do not leave false FrameBoundary tracking behind for later reads.
+        if ssl_event.is_http2() {
+            let frames = self.http2_parser.parse(ssl_event.clone());
+            if !frames.is_empty() {
+                return ParseResult {
+                    messages: vec![ParsedMessage::Http2Frames(frames)],
+                };
+            }
+            if !ssl_event.is_http2_preface() {
+                self.http2_parser.clear_tracking(&ssl_event);
+            }
+        }
+
+        // 2.5. Detect HTTP chunked transfer encoding end marker "0\r\n\r\n".
         // This signals end of a chunked SSE stream (e.g., OpenAI Responses API).
         // The terminator is often appended to the end of the last SSE data
         // chunk rather than arriving as a standalone 5-byte read, so we check

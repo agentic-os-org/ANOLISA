@@ -74,6 +74,41 @@ fn completing_request_headers_does_not_record_replacement() {
 }
 
 #[test]
+fn complete_request_replaces_pending_request_headers_with_replaced_metric() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let mut http = HttpConnectionAggregator::with_capacity(4);
+    let prefix = event(1, 1, b"POST /stale HTTP/1.1\r\nHost: stale\r\n");
+    let id = ConnectionId::from_ssl_event(&prefix);
+    metrics::with_local_recorder(&recorder, || {
+        assert!(http.accepts_request_header_bytes(&prefix));
+        assert!(http.process_raw_body_data(&prefix).is_none());
+        assert!(matches!(
+            http.connections.peek(&id),
+            Some(ConnectionState::RequestHeadersPending { .. })
+        ));
+
+        let next_event = event(
+            1,
+            1,
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: api.example\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(!http.accepts_request_header_bytes(&next_event));
+        let ParsedHttpMessage::Request(next) = HttpParser::new().parse(next_event).unwrap() else {
+            unreachable!();
+        };
+        http.process_request(next);
+        assert!(http.has_pending_request(&id));
+    });
+    let rendered = recorder.handle().render();
+    assert!(
+        rendered.contains("state=\"request_headers_pending\"")
+            && rendered.contains("reason=\"replaced\""),
+        "expected replaced metric for request_headers_pending, got:\n{rendered}"
+    );
+    assert!(http.take_ready().is_empty());
+}
+
+#[test]
 fn incomplete_request_headers_expire_without_emitting_a_typed_request() {
     for (idle, hard) in [(10, 20), (20, 10)] {
         let mut http = HttpConnectionAggregator::with_limits(1, 8192, Duration::from_secs(idle));
