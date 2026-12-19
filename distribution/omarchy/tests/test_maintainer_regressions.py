@@ -292,7 +292,10 @@ def test_first_install_recovers_after_aw_write(
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert aw.read_bytes() == before
-        assert json.loads(receipt.read_bytes())["sha256"] == hashlib.sha256(before).hexdigest()
+        assert not (config / "aw.demo2.json").exists()
+        record = json.loads(receipt.read_bytes())
+        assert record["sha256"] == hashlib.sha256(before).hexdigest()
+        assert record["previous_sha256"] is None
         assert not journal.exists()
         assert actions.read_text().splitlines() == ["prepare", "recover", "prepare", "commit"]
         current = Path(env["XDG_DATA_HOME"]) / "anolisa-omarchy/current"
@@ -359,9 +362,50 @@ def test_upgrade_recovers_changed_qoder_selection(
         assert result.returncode == 0, result.stdout + result.stderr
         record = json.loads(receipt.read_bytes())
         assert record["sha256"] == hashlib.sha256(aw.read_bytes()).hexdigest()
+        assert record["previous_sha256"] == json.loads(previous_receipt)["sha256"]
         argv = json.loads(aw.read_bytes())["spec"]["agents"]["qoder"]["argv"]
         assert argv == [str(binary)]
         assert (config / "agent.json").read_bytes() == selected
         assert actions.read_text().splitlines()[-3:] == ["recover", "prepare", "commit"]
         assert not journal.exists()
     assert (config / "agent.json").read_bytes() == selected
+
+
+@pytest.mark.parametrize("edited_backup", [False, True])
+def test_legacy_upgrade_recovers_after_aw_write(
+    packaged_install: dict, edited_backup: bool
+) -> None:
+    case = packaged_install
+    first = case["run"](case["a"])
+    assert first.returncode == 0, first.stdout + first.stderr
+    config = Path(case["env"]["XDG_CONFIG_HOME"]) / "anolisa-omarchy"
+    aw, receipt, backup = (
+        config / "aw.json",
+        config / "managed-config.json",
+        config / "aw.demo2.json",
+    )
+    legacy = aw.read_bytes()
+    receipt.unlink()
+    (config / "setup.json").unlink()
+    binary = case["tools"] / "qodercli"
+    binary.write_text("#!/bin/sh\nprintf '1.1.84\\n'\n")
+    binary.chmod(0o755)
+    case["env"]["TEST_QODER"] = str(binary)
+    killed = case["run"](case["b"], crash="config")
+    assert killed.returncode == 77, killed.stdout + killed.stderr
+    assert backup.read_bytes() == legacy
+    assert aw.read_bytes() != legacy and not receipt.exists()
+    if edited_backup:
+        document = json.loads(legacy)
+        document["user_edit"] = True
+        backup.write_text(json.dumps(document, indent=2) + "\n")
+    result = case["run"](case["b"], "--recover")
+    if edited_backup:
+        assert result.returncode != 0 and "Existing configuration differs" in result.stderr
+        assert not receipt.exists()
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert backup.read_bytes() == legacy
+        record = json.loads(receipt.read_bytes())
+        assert record["sha256"] == hashlib.sha256(aw.read_bytes()).hexdigest()
+        assert record["previous_sha256"] == hashlib.sha256(legacy).hexdigest()
