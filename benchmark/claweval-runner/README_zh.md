@@ -450,6 +450,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 报告会写入 `results/run-01/`。使用 `--trace-dir ..` 时，批次名取自父目录。
 文件系统根目录没有批次名，无法用作批次目录。
 
+恢复批次或重试后，`scripts/analyze.py` 会在生成报告前核对 `batch_summary.json`
+和 `batch_results.json`。如果任务总数、出现错误的任务数、至少一次通过或所有试次均通过的
+任务数不一致，命令会指出冲突字段并以状态码 1 退出。请等批次完成，或恢复同一次运行中
+相互匹配的文件后重试。历史批次仍可缺少汇总文件或部分计数。
+
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 

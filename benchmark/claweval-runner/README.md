@@ -504,6 +504,13 @@ named `run-01` writes to `results/run-01/`. With `--trace-dir ..`,
 the name comes from the parent directory. A filesystem root has no batch name
 and is rejected.
 
+After a resume or retry, `scripts/analyze.py` checks `batch_summary.json` against
+`batch_results.json` before generating reports. If the task count, tasks with
+errors, or tasks passing any or all trials disagree, the command exits with
+status 1 and names the conflicting field. Let the batch finish or restore
+matching files from the same run before trying again. Archived batches can
+still omit the summary or individual counters.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.
