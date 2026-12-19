@@ -9,6 +9,7 @@ use agentsight_sqlite_lifecycle::{
 use rusqlite::{Connection, params};
 
 use super::GenAISqliteStore;
+use crate::storage::sqlite::{table_column_names, table_has_column};
 
 /// Percentage of records pruned before retrying a `SQLITE_FULL` write.
 const PRUNE_PERCENT: f64 = 0.05;
@@ -145,12 +146,7 @@ impl GenAISqliteStore {
         // Columns are listed in the order they were added historically.
 
         // Query existing columns once to avoid repeated PRAGMA calls
-        let existing_cols: std::collections::HashSet<String> = {
-            let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('genai_events')")?;
-            stmt.query_map([], |row| row.get::<_, String>(0))?
-                .filter_map(|r| r.ok())
-                .collect()
-        };
+        let existing_cols = table_column_names(&conn, "genai_events")?;
 
         // Helper macro: ALTER TABLE only if column absent, then always ensure index
         macro_rules! ensure_col {
@@ -441,12 +437,7 @@ impl GenAISqliteStore {
                 // A database written before `result_json` existed is a
                 // supported shape — the delete path below guards for it — so
                 // the candidate scan must not query the column blindly.
-                let has_payload: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('evaluation_runs') \
-                     WHERE name = 'result_json')",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let has_payload = table_has_column(&conn, "evaluation_runs", "result_json")?;
                 let sql = if has_payload {
                     "SELECT COUNT(*), COALESCE(SUM(octet_length(result_json)), 0)
                      FROM evaluation_runs"
@@ -539,10 +530,7 @@ impl GenAISqliteStore {
                 expired_before,
             ),
             PruneTable::Evaluations => {
-                let has_payload: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('evaluation_runs') WHERE name = 'result_json')",
-                    [], |row| row.get(0),
-                )?;
+                let has_payload = table_has_column(&conn, "evaluation_runs", "result_json")?;
                 let select = if has_payload {
                     "SELECT id, COALESCE(octet_length(result_json), 0) FROM evaluation_runs
                      WHERE ?1 IS NULL OR CAST(strftime('%s', created_at) AS INTEGER) < ?1

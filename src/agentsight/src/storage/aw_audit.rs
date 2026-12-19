@@ -73,10 +73,10 @@ impl AwAuditStore {
     }
 
     fn probe_last_success_at(conn: &Connection) -> Result<bool> {
-        Ok(conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('aw_ingestion') WHERE lower(name)='last_success_at')",
-            [],
-            |row| row.get(0),
+        Ok(super::sqlite::table_has_column(
+            conn,
+            "aw_ingestion",
+            "last_success_at",
         )?)
     }
 
@@ -405,6 +405,24 @@ mod tests {
         let after = ro.query("src-ok", None, 0, i64::MAX).unwrap();
         assert_eq!(after["ingestion"]["state"], "reachable");
         assert!(after["ingestion"]["last_success_at_ms"].as_i64().is_some());
+    }
+
+    #[test]
+    fn query_and_reopen_survive_a_table_shadowing_the_probe_function() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aw-audit").join(FILE);
+        let rw = Storage::open_aw_audit(dir.path()).unwrap();
+        rw.status("src-ok", "reachable").unwrap();
+        rw.conn
+            .execute_batch("CREATE TABLE pragma_table_info (note TEXT);")
+            .unwrap();
+        drop(rw);
+
+        assert!(AwAuditStore::open(&path).is_ok());
+        let ro = Storage::query_aw_audit(dir.path()).unwrap();
+        let status = ro.query("src-ok", None, 0, i64::MAX).unwrap();
+        assert_eq!(status["ingestion"]["state"], "reachable");
+        assert!(status["ingestion"]["last_success_at_ms"].as_i64().is_some());
     }
 
     #[test]
