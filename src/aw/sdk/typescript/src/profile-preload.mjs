@@ -176,11 +176,10 @@ async function bootstrap(path) {
       if (ready) await receipt(ready);
       process.once("beforeExit", async () => {
         try {
-          await source.teardown();
+          await source.teardown(undefined, { ref: Boolean(ready) });
           if (ready) await receipt(ready, true);
         } catch {
-          process.stderr.write("AW: source_cleanup_unconfirmed\n");
-          process.exitCode = 1;
+          // aw run detects a missing receipt. Preserve the application's exit status.
         }
       });
     }
