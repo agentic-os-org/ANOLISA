@@ -989,6 +989,8 @@ def command_output(cmd):
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return ""
+    if result.returncode == 0:
+        return (result.stdout or "").strip()
     return (result.stdout or result.stderr or "").strip()
 
 
