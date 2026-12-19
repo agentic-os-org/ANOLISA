@@ -62,7 +62,7 @@ native factory readiness/release use the recorded process ancestry. SDK
 registration selects an admitted configuration snapshot. On `io.sock`, any
 supplied configuration bytes must match the daemon's startup snapshot.
 `aw-service/v1alpha7` framing and SDK operation shapes are preserved.
-After an unclean shutdown, restart in the same private state directory to retain the journal.
+After an unclean shutdown, restart in the same private state directory to reopen the journal.
 
 ## Local protocol
 
@@ -253,8 +253,8 @@ Unknown/retired callbacks fail closed while the sequence high-water mark rejects
 old registrations. Slow active calls remain retained. These bindings have no
 cumulative correlation quota. Legacy bindings retain their 1,024-claim boundary.
 See [long sessions](../adapters/resident-sdk.md) for model identity and callback drain.
-Audit disk and SDK conversation history need separate retention; disk/audit failures
-stop admission. Service generation and owner checks remain mandatory.
+[Audit retention](#audit-retention) is independent of SDK conversation history.
+Disk or audit failures stop admission. Service generation and owner checks remain mandatory.
 
 Upgrade CLI and daemon together to `aw-service/v1alpha7` after draining old
 sessions and stopping the old daemon. The configuration and Provider protocols
@@ -439,6 +439,20 @@ records, but cannot resume their events, recover their handles or replay them.
 Journal digests detect corruption; they are not protection against the same
 user rewriting the storage.
 
+### Audit retention
+
+`aw-service` keeps one queue for the last 4,096 released ordinary and observation
+chains. Under the journal lock, each release adds an eligible chain to the queue.
+The service deletes the oldest excess chains and their shadow records.
+Active chains stay outside the queue. Lifecycle claims bypass the queue because
+their files serve as receipts for duplicate detection.
+
+Release times are not stored. On restart, the service rebuilds the queue from
+verified, closed ordinary and observation chains and applies the same limit.
+It sorts by file modification time and uses the chain key to break ties.
+Recovery skips lifecycle receipts, incomplete chains and records it cannot
+identify or verify. See [incremental audit reads](audit-export.md) for the effect on cursors.
+
 ## Endpoint, shutdown and restart
 
 The foreground CLI accepts an absolute `--state-dir`. Its existing parent must
@@ -499,8 +513,8 @@ and `journal/`. After a forced exit, direct and on-demand starts can recover
 `aw.sock` and `io.sock` under an exclusive flock on the pre-existing, same-user,
 singly linked mode-0600 regular lock file. Each existing endpoint must be a
 same-user mode-0600 Unix socket that refuses a connection. The new service
-publishes private endpoints and uses a new generation. Audit history survives
-and interrupted events remain incomplete.
+publishes private endpoints and uses a new generation. It applies the
+[audit retention limit](#audit-retention) and leaves interrupted events incomplete.
 
 ## Source entry points
 
