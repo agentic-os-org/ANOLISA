@@ -140,6 +140,15 @@ test('parses a valid decision', () => {
   assert.equal(decision.source, 'classifier');
 });
 
+test('rejects blank decision confidence', () => {
+  for (const confidence of ['', ' \t ']) {
+    assert.throws(
+      () => triage.parseDecision(inputEnv({ INPUT_CONFIDENCE: confidence })),
+      /confidence must be between 0 and 1/
+    );
+  }
+});
+
 test('rejects an unknown decision source', () => {
   assert.throws(
     () => triage.parseDecision(inputEnv({ INPUT_DECISION_SOURCE: 'manual' })),
@@ -308,6 +317,27 @@ test('does not apply a low-confidence decision', async () => {
   });
   assert.deepEqual(harness.calls, []);
   assert.equal(harness.outputs.mutated, 'false');
+});
+
+test('uses the default threshold for blank minimum confidence', async () => {
+  for (const minimum of [undefined, '', ' \t ']) {
+    const harness = makeHarness();
+    await triage.run({
+      ...harness,
+      env: inputEnv({ INPUT_CONFIDENCE: '0.79', MIN_CONFIDENCE: minimum }),
+    });
+    assert.deepEqual(harness.calls, []);
+    assert.equal(harness.outputs.mutated, 'false');
+  }
+});
+
+test('keeps an explicit zero threshold and decision confidence', async () => {
+  const harness = makeHarness();
+  await triage.run({
+    ...harness,
+    env: inputEnv({ INPUT_CONFIDENCE: '0', MIN_CONFIDENCE: ' 0 ' }),
+  });
+  assert.equal(harness.outputs.mutated, 'true');
 });
 
 test('ignores a forged decision marker from an untrusted commenter', async () => {
