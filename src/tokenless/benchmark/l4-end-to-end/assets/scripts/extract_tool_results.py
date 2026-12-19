@@ -234,6 +234,8 @@ def from_proxy_log(
 ) -> tuple[list[dict], int]:
     out = []
     unpaired = 0
+    unusable_timestamps = 0
+    saw_in_window_timestamp = False
     for line in path.read_text(errors="replace").splitlines():
         try:
             entry = json.loads(line)
@@ -243,15 +245,18 @@ def from_proxy_log(
             continue
         stamp = entry.get("timestamp")
         if not isinstance(stamp, str):
+            unusable_timestamps += 1
             continue
         try:
             when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         except ValueError:
+            unusable_timestamps += 1
             continue
         if when.tzinfo is None:
             when = when.replace(tzinfo=datetime.timezone.utc)
         if when < since:
             continue
+        saw_in_window_timestamp = True
         before = entry.get("request_messages") or []
         after = entry.get("compressed_messages") or []
         if not isinstance(before, list) or not isinstance(after, list):
@@ -280,6 +285,12 @@ def from_proxy_log(
                     "recovery_observation": "unobservable",
                 }
             )
+    if unusable_timestamps and not saw_in_window_timestamp:
+        print(
+            f"[capture] arm {arm}: skipped {unusable_timestamps} proxy records "
+            "without a usable timestamp",
+            file=sys.stderr,
+        )
     return out, unpaired
 
 
