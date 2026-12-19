@@ -472,13 +472,11 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                 handle.write("#!/bin/sh\n")
             os.chmod(tokenless_path, 0o755)
 
-            hook_utils._resolved_cache.clear()
             with (
                 mock.patch.dict(os.environ, {"HOME": home}),
                 mock.patch.object(hook_utils.shutil, "which", return_value=None),
             ):
                 self.assertEqual(hook_utils.resolve_binary("tokenless"), tokenless_path)
-            hook_utils._resolved_cache.clear()
 
     def test_resolver_prefers_user_layout_to_explicit_legacy_fallback(self) -> None:
         hook_utils = self._hook_utils()
@@ -494,7 +492,6 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                     handle.write("#!/bin/sh\n")
                 os.chmod(path, 0o755)
 
-            hook_utils._resolved_cache.clear()
             with (
                 mock.patch.dict(os.environ, {"HOME": home}),
                 mock.patch.object(hook_utils.shutil, "which", return_value=None),
@@ -502,7 +499,6 @@ class TestBinaryFallbackPaths(unittest.TestCase):
                 self.assertEqual(
                     hook_utils.resolve_binary("tokenless", legacy_tokenless), user_tokenless
                 )
-            hook_utils._resolved_cache.clear()
 
 
 class TestSkillFrontmatter(unittest.TestCase):
