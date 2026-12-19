@@ -280,6 +280,7 @@ impl BuiltinDetector {
                 "_BEARER_RE",
                 "_SECRET_FIELD_RE",
                 "_API_KEY_RE",
+                "_URL_USERINFO_RE",
                 "aliyun_assignment",
                 "_JWT_RE",
                 "_CREDIT_CARD_RE",
@@ -305,7 +306,7 @@ impl BuiltinDetector {
 pub(crate) struct Matches<'a> {
     detector: &'a BuiltinDetector,
     text: Text<'a>,
-    cursors: [Cursor<'a>; 10],
+    cursors: [Cursor<'a>; 11],
     deadline: Option<Instant>,
     failed: bool,
 }
@@ -398,6 +399,7 @@ impl<'a> Cursor<'a> {
             .ok_or(ScanError::InvalidBuiltin)?;
         let result = match self.id {
             "_API_KEY_RE" => api_key(text, pattern, &mut self.position, deadline),
+            "_URL_USERINFO_RE" => url_userinfo(text, pattern, &mut self.position, deadline),
             "_CREDIT_CARD_RE" => next_card(text, pattern, self, deadline),
             "_EMAIL_RE" => {
                 let remote = detector
@@ -725,6 +727,31 @@ fn candidate_boundaries(id: &str, input: &str, matched: Match<'_>) -> bool {
         "_PHONE_CN_RE" => !before().is_some_and(decimal) && !after().is_some_and(decimal),
         _ => true,
     }
+}
+
+fn url_userinfo<'a>(
+    text: &Text<'a>,
+    pattern: &Regex,
+    cursor: &mut usize,
+    deadline: Option<Instant>,
+) -> Result<Option<Candidate<'a>>, ScanError> {
+    if let Some(captures) = pattern
+        .captures_from_pos(text.input, *cursor)
+        .map_err(|_| ScanError::Matching)?
+    {
+        check_deadline(deadline)?;
+        let whole = captures.get(0).ok_or(ScanError::Matching)?;
+        let password = captures.name("password").ok_or(ScanError::Matching)?;
+        *cursor = whole.end();
+        return Ok(Some(candidate(
+            text,
+            password.range(),
+            "api_key",
+            0.86,
+            BTreeMap::from([("pattern".into(), json!("url_userinfo"))]),
+        )));
+    }
+    Ok(None)
 }
 
 fn api_key<'a>(

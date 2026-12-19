@@ -99,6 +99,49 @@ def test_credentials_are_deny():
     )
 
 
+@pytest.mark.parametrize(
+    ("url", "password"),
+    (
+        ("https://admin:s3cr3tpassw0rd@db.internal.example/prod", "s3cr3tpassw0rd"),
+        ("http://user:p:ss:word@example.com/path", "p:ss:word"),
+        ("https://user:pa%40ss%2Fword@example.com/path", "pa%40ss%2Fword"),
+    ),
+)
+def test_url_userinfo_credentials_are_detected_and_redacted(url, password):
+    result = _scan(url, raw_evidence=True, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    assert len(result["findings"]) == 1
+    finding = result["findings"][0]
+    assert finding["type"] == "api_key"
+    assert finding["category"] == "credential"
+    assert finding["severity"] == "deny"
+    assert finding["metadata"]["pattern"] == "url_userinfo"
+    assert finding["raw_evidence"] == password
+    start = finding["span"]["start"]
+    end = finding["span"]["end"]
+    assert url[start:end] == password
+    assert password not in result["redacted_text"]
+    assert result["redacted_text"].startswith(url.split("://", maxsplit=1)[0] + "://")
+    assert result["redacted_text"].endswith(url.split("@", maxsplit=1)[1])
+
+
+@pytest.mark.parametrize(
+    "url",
+    (
+        "https://db.internal.example:443/prod",
+        "https://example.com/path?contact=user@example.com",
+        "https://example.com/user@host",
+        "mailto:user@example.com",
+    ),
+)
+def test_urls_without_userinfo_credentials_are_not_flagged(url):
+    result = _scan(url)
+
+    assert result["verdict"] == "pass"
+    assert result["findings"] == []
+
+
 def test_bearer_jwt_preserves_both_types():
     token = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
