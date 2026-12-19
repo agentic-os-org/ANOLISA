@@ -9,6 +9,7 @@ decode error.
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -272,21 +273,31 @@ def call_id_records(call_id: object) -> list[dict]:
     ]
 
 
-def test_invalid_call_ids_keep_turns_and_never_claim_string_ids(tmp_path: Path) -> None:
-    import json
+def test_invalid_call_ids_keep_turns_and_never_claim_string_ids() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        session = Path(tmp) / "session.jsonl"
+        for bad_id in (None, 7, [], {}):
+            lines = [json.dumps(record) for record in call_id_records(bad_id)]
+            session.write_text("\n".join(lines), encoding="utf-8")
+            steps = batch_analyze.jsonl_to_atif(session)["steps"]
+            assert [step["message"] for step in steps] == ["start", "checking", "continue"]
+            call, valid = steps[1]["tool_calls"]
+            assert call["tool_call_id"] == ""
+            assert call["extra"]["invalid_call_id"] is True
+            assert valid["tool_call_id"] == "7"
+            assert [r["content"] for r in steps[1]["observation"]["results"]] == ["second"]
+            unmatched, = steps[2]["observation"]["results"]
+            assert unmatched["content"] == "first"
+            assert unmatched["source_call_id"] is None
+            assert unmatched["extra"]["invalid_call_id"] is True
 
-    session = tmp_path / "session.jsonl"
-    for bad_id in (None, 7, [], {}):
-        lines = [json.dumps(record) for record in call_id_records(bad_id)]
-        session.write_text("\n".join(lines), encoding="utf-8")
-        steps = batch_analyze.jsonl_to_atif(session)["steps"]
-        assert [step["message"] for step in steps] == ["start", "checking", "continue"]
-        call, valid = steps[1]["tool_calls"]
-        assert call["tool_call_id"] == ""
-        assert call["extra"]["invalid_call_id"] is True
-        assert valid["tool_call_id"] == "7"
-        assert [r["content"] for r in steps[1]["observation"]["results"]] == ["second"]
-        unmatched, = steps[2]["observation"]["results"]
-        assert unmatched["content"] == "first"
-        assert unmatched["source_call_id"] is None
-        assert unmatched["extra"]["invalid_call_id"] is True
+
+def test_non_string_tool_names_keep_valid_call_ids():
+    for name in (None, 7, [], {}):
+        calls = batch_analyze.extract_tool_calls([
+            {"type": "tool_use", "id": "7", "name": name},
+            {"type": "tool_use", "id": "8", "name": "read"},
+        ])
+        assert [(c["tool_call_id"], c["function_name"]) for c in calls] == [
+            ("7", ""), ("8", "read")
+        ]

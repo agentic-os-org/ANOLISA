@@ -74,9 +74,10 @@ def extract_tool_calls(content) -> list:
     for block in content:
         if isinstance(block, dict) and block.get("type") == "tool_use":
             call_id = block.get("id")
+            name = block.get("name")
             call = {
                 "tool_call_id": call_id,
-                "function_name": block.get("name", ""),
+                "function_name": name if isinstance(name, str) else "",
                 "arguments": block.get("input", {}),
             }
             # Empty IDs are never indexed. Stringifying a number could steal a real ID.
