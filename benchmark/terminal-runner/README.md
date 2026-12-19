@@ -187,6 +187,12 @@ harbor run \
 5. Feeds the results back to OpenClaw for the next iteration
 6. Stops when OpenClaw outputs `TASK_COMPLETE` or `OPENCLAW_MAX_ITERATIONS` is hit
 
+A zero CLI exit code does not guarantee a successful turn. The external agent
+fails the trial if the reply sets `meta.aborted` to `true`, reports `error` or
+`aborted` in `meta.stopReason`, or supplies a nonempty `meta.error.kind` string.
+It records the reply and earlier command results in the trial metadata without
+running commands from that turn or accepting `TASK_COMPLETE`.
+
 Output collection continues after the direct OpenClaw process exits until both
 stdout and stderr reach EOF, subject to the same timeout and stdout-size guards.
 This also bounds waiting when a descendant keeps a pipe open. Trailing output is

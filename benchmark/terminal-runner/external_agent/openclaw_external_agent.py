@@ -316,6 +316,17 @@ def _dict_or_empty(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _turn_failed(reply: dict[str, Any] | None) -> bool:
+    """The local CLI can exit zero even when the agent reports a failed turn."""
+    meta = _dict_or_empty((reply or {}).get("meta"))
+    kind = _dict_or_empty(meta.get("error")).get("kind")
+    return (
+        meta.get("aborted") is True
+        or meta.get("stopReason") in ("error", "aborted")
+        or (isinstance(kind, str) and bool(kind.strip()))
+    )
+
+
 def _token_count(value: object) -> int | None:
     """Accept whole JSON numbers, excluding booleans and negative counts."""
     if isinstance(value, float) and value.is_integer():
@@ -718,7 +729,7 @@ class OpenClawExternalAgent(BaseAgent):
                 "no stdout for" in stderr_text
                 and "likely API hang" in stderr_text
             )
-            if is_api_hang:
+            if is_api_hang and not _turn_failed(parsed):
                 self.logger.warning(
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
@@ -747,9 +758,9 @@ class OpenClawExternalAgent(BaseAgent):
                         oc_session_id[:12],
                     )
 
-            if returncode != 0:
+            if returncode != 0 or _turn_failed(parsed):
                 final_result = self._build_result(
-                    returncode,
+                    returncode or 1,
                     stdout_text,
                     stderr_text,
                     parsed,
