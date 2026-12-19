@@ -65,6 +65,7 @@ Linux npm 二进制只支持 glibc；Alpine 等 musl 系统需要在 Linux 上�
 | `No input provided` | 未传 `--file`，stdin 也是终端 | 使用 `-f <path>` 或管道 |
 | `Input exceeds 64 MiB limit` | 单次输入超过上限 | 拆分输入，不要提高系统内存限制绕过 |
 | `JSON parse error` | 输入不是合法 JSON | 先运行 `jq . < input.json` |
+| `Failed to save config: ... is not a valid JSON object` | `stats enable` / `stats disable` 发现 `config.json` 非法，未改动文件 | 运行 `jq . ~/.tokenless/config.json` 并修复文件 |
 | `Expected a JSON array for --batch mode` | `--batch` 输入不是数组 | 移除 `--batch` 或修正输入结构 |
 | 输出仍是原文 | 压缩后没有估算收益 | 属正常行为，查看 stderr 提示 |
 
