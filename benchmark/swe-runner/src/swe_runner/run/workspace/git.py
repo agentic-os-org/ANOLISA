@@ -123,6 +123,8 @@ def cached_diff(
         work_dir=work_dir,
         config=(
             ("core.quotepath", "off"),
+            # With zero context, git apply can silently append a mid-file insertion.
+            ("diff.context", "3"),
             # Submitted patches must keep the ``a/`` and ``b/`` prefixes that
             # ``patch -p1`` expects and expand renames/copies into full
             # delete/add hunks. A user's ``diff.noprefix``,

@@ -55,13 +55,17 @@ def repository(tmp_path: Path) -> Path:
         (b"start\nold\r\nend", b"start\nnew\r\nend"),
         (b"a\rb\nold\n", b"a\rb\nnew\n"),
         (b"old\n", b"new\n"),
+        (b"one\ntwo\nthree\nfour\n", b"one\ntwo\ninserted\nthree\nfour\n"),
         (None, b"new\r\nmodule\r\n"),
     ],
-    ids=["crlf", "mixed-without-final-newline", "literal-cr", "lf-control", "new-crlf-file"],
+    ids=["crlf", "mixed-without-final-newline", "literal-cr", "lf-control", "insert-in-middle", "new-crlf-file"],
 )
+@pytest.mark.parametrize("diff_context", [None, "0"], ids=["default", "zero-context"])
 def test_saved_prediction_applies_byte_for_byte(
-    repository: Path, tmp_path: Path, before: bytes | None, after: bytes
+    repository: Path, tmp_path: Path, before: bytes | None, after: bytes, diff_context: str | None
 ) -> None:
+    if diff_context is not None:
+        git(repository, "config", "diff.context", diff_context)
     target = repository / "module.py"
     if before is not None:
         target.write_bytes(before)
