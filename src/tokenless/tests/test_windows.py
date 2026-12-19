@@ -16,6 +16,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import venv
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,35 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "npm/dist/tokenless/adapters/tokenless/qwenwork"
 BIN = Path(os.environ.get("TOKENLESS_TEST_BIN", ROOT / "target/npm-prebuilt/win32-x64"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "requires native Windows")
+class WindowsLifecycleTests(unittest.TestCase):
+    def test_unicode_interpreter_path_survives_ascii_stdout(self):
+        script = ROOT / "adapters/tokenless/qwenwork/scripts/lifecycle.ps1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            environment = root / "Python 中文 '"
+            venv.EnvBuilder(with_pip=False).create(environment)
+            desktop = root / "desktop"
+            result = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script),
+                    "-Action", "uninstall", "-DryRun",
+                    "-Python", str(environment / "Scripts/python.exe"),
+                ],
+                env={
+                    **os.environ,
+                    "HOME": str(root),
+                    "TOKENLESS_QWENWORK_HOME": str(desktop),
+                    "PYTHONIOENCODING": "ascii:backslashreplace",
+                },
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"Already absent:", result.stdout)
+            self.assertFalse(desktop.exists())
 
 
 @unittest.skipUnless(sys.platform == "win32", "requires native Windows")
