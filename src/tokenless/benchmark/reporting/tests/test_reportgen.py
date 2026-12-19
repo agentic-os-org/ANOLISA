@@ -20,6 +20,72 @@ from reportgen.semantic import attach
 from reportgen.statistics import summary
 
 
+@pytest.mark.parametrize("source", ["selection.json", "run/run_metadata.json"])
+def test_l4_rejects_array_manifest(tmp_path: Path, source: str) -> None:
+    from reportgen.l4 import selected_ids
+
+    save(tmp_path / source, ["case"])
+    with pytest.raises(ReportError) as exc:
+        selected_ids(tmp_path)
+    assert str(exc.value) == f"L4 {Path(source).name} 必须是 JSON 对象"
+
+
+@pytest.mark.parametrize("source", ["selection.json", "run/run_metadata.json"])
+@pytest.mark.parametrize("ids", [[], [""], [1], ["a", "a"], "abc", None])
+def test_l4_rejects_malformed_selection_ids(tmp_path: Path, source: str, ids) -> None:
+    from reportgen.l4 import selected_ids
+
+    save(tmp_path / source, {"instance_ids": ids})
+    if source == "selection.json":
+        save(tmp_path / "run/run_metadata.json", {"instance_ids": ["stale"]})
+    with pytest.raises(ReportError, match="选定任务集"):
+        selected_ids(tmp_path)
+
+
+def test_l4_selection_directory_blocks_stale_metadata(tmp_path: Path) -> None:
+    from reportgen.l4 import selected_ids
+
+    (tmp_path / "selection.json").mkdir()
+    save(tmp_path / "run/run_metadata.json", {"instance_ids": ["stale"]})
+    with pytest.raises(ReportError) as exc:
+        selected_ids(tmp_path)
+    assert str(exc.value).startswith("输入文件不可读取：")
+    assert str(tmp_path) not in str(exc.value)
+
+
+@pytest.mark.parametrize("source", ["run/run_metadata.json", "report.json", "tool-results.json"])
+def test_l4_rejects_arrays_after_valid_selection(tmp_path, source):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-a"
+    save(arm / "selection.json", {"instance_ids": ["a"]})
+    save(arm / source, ["case"])
+    with pytest.raises(ReportError, match=Path(source).name + " 必须是 JSON 对象"):
+        load(tmp_path)
+
+
+def test_l4_rejects_array_score(tmp_path):
+    from reportgen.l4 import verified_score
+
+    arm = tmp_path / "out/repeat-1/arm-a"
+    save(arm / "run/preds.json", {})
+    evaluation = tmp_path / "eval/repeat-1-arm-a"
+    save(evaluation / "evaluate/results.case.json", ["case"])
+    (evaluation / ".eval-complete").write_text("hash case")
+    with pytest.raises(ReportError, match="L4 评分报告 必须是 JSON 对象"):
+        verified_score(tmp_path, "1", arm, {"a"}, "hash")
+
+
+def test_l4_metadata_completion_requires_end_time(tmp_path):
+    from reportgen.l4 import selected_ids
+
+    doc = {"instance_ids": ["a"], "attempt_complete": True}
+    save(tmp_path / "run/run_metadata.json", doc)
+    assert selected_ids(tmp_path) == ({"a"}, False)
+    save(tmp_path / "run/run_metadata.json", dict(doc, ended_at="2026-12-01"))
+    assert selected_ids(tmp_path) == ({"a"}, True)
+
+
 def test_source_aggregate_contracts_do_not_invent_row_measurements(tmp_path):
     l1_file = save(
         tmp_path / "legacy-l1.json",
