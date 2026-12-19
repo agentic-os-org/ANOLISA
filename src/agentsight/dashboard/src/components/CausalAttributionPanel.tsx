@@ -502,6 +502,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
   const navigate = useNavigate();
   const [complaint, setComplaint] = useState('');
   const [loading, setLoading] = useState(false);
+  // Setters update the run. Rendering reads only the values gated by matches below.
   const [runError, setError] = useState<CausalError | null>(null);
   const [runCase, setCaseData] = useState<CausalCase | null>(null);
   const [runCached, setCached] = useState(false);
@@ -558,6 +559,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
       setCaseData(null);
       setCached(false);
       setComplaint('');
+      setSubmitted('');
       setSelectedAltIdx(null);
       return retireRun;
     }
@@ -573,6 +575,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
       setCaseData(null);
       setCached(false);
       setComplaint('');
+      setSubmitted('');
     }
     setSelectedAltIdx(null);
     return retireRun;
@@ -681,6 +684,7 @@ export const CausalAttributionPanel: React.FC<CausalAttributionPanelProps> = ({
     setCaseData(null);
     setCached(false);
     setComplaint('');
+    setSubmitted('');
     setSelectedAltIdx(null);
   };
 

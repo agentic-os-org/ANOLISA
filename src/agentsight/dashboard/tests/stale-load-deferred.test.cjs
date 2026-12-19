@@ -1476,9 +1476,10 @@ test('security overview: a failed card must not keep the previous range payload'
 
 // ─── CausalAttributionPanel ──────────────────────────────────────────────────
 //
-// Hook-slot map: 0 complaint · 1 loading · 2 error · 3 caseData · 4 cached
+// Hook-slot map: 0 complaint · 1 loading · 2 runError · 3 runCase · 4 runCached
 // 5 history · 6 selectedAltIdx · 7 stageIdx · 8 elapsed · 9 requestVersion ref
-// 10 runTimer ref. Effect per render: [history load + request-version bump].
+// 10 runTimer ref · 11 submitted. Slots 2-4 hold raw run values. Rendering
+// gates them on the trimmed complaint matching slot 11. Effect per render: [history load + request-version bump].
 
 function findNode(node, predicate) {
   if (node == null || typeof node !== 'object') return null;
@@ -3501,6 +3502,7 @@ for (const navigation of ['clear', 'select']) {
         await pending;
         assert.equal(driver.slots[3].value?.id ?? null, navigation === 'clear' ? null : 'saved');
         assert.equal(driver.slots[0].value, navigation === 'clear' ? '' : saved.complaint);
+        assert.equal(driver.slots[11].value, navigation === 'clear' ? '' : saved.complaint);
         assert.equal(driver.slots[2].value, null);
         assert.equal(driver.slots[1].value, false);
         assert.equal(timers.size, 0);
