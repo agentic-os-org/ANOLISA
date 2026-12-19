@@ -110,6 +110,9 @@ if [ -z "$CLAUDE_BIN" ]; then
     # be distinguished from that settling race, so it spends one retry budget
     # (set TOKENLESS_DETECT_RETRIES=0 to opt out).
     settle find_claude_bin || true
+elif [[ "$CLAUDE_BIN" != */* && "$CLAUDE_BIN" != *\\* ]]; then
+    # Resolve only external commands, excluding shell functions and builtins.
+    CLAUDE_BIN="$(settle type -P -- "$CLAUDE_BIN" 2>/dev/null || true)"
 fi
 
 line "${AGENT} detect"
