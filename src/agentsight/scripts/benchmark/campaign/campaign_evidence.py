@@ -516,6 +516,78 @@ def positive_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def matrix_repetition(run: dict[str, Any]) -> int | None:
+    """Return an exact positive integer repetition, rejecting booleans."""
+    repetition = run.get("repetition")
+    if (
+        isinstance(repetition, bool)
+        or not isinstance(repetition, (int, float))
+        or (isinstance(repetition, float) and not repetition.is_integer())
+        or repetition <= 0
+    ):
+        return None
+    return int(repetition)
+
+
+def frozen_matrix_qps(results: Path | None) -> list[int] | None:
+    """Return matrix levels recorded in campaign-resolution.json when valid."""
+    if results is None:
+        return None
+    try:
+        value = json.loads(
+            (results / "campaign-resolution.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, ValueError):
+        return None
+    schema_version = value.get("schema_version") if isinstance(value, dict) else None
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        return None
+    matrix = value.get("matrix_qps")
+    if (
+        isinstance(matrix, list)
+        and len(matrix) == 5
+        and all(positive_int(qps) for qps in matrix)
+        and len(set(matrix)) == 5
+    ):
+        return matrix
+    return None
+
+
+def matrix_qps_levels(
+    campaign_data: dict[str, Any],
+    capacities: dict[str, dict[str, Any]],
+    results: Path | None = None,
+) -> list[int]:
+    """Resolve the frozen common matrix levels used by audit and reporting.
+
+    Prefer the runner's campaign-resolution.json when present so a later
+    capacity artifact edit cannot silently drop completed matrix runs. Fall
+    back to the explicit plan or capacity-derived levels for partial reports.
+    """
+    frozen = frozen_matrix_qps(results)
+    if frozen is not None:
+        return frozen
+    explicit = campaign_data["matrix"].get("qps")
+    if explicit:
+        return explicit
+    resolution = campaign_data["capacity"]["qps_resolution"]
+    maxima = [
+        capacities.get(version, {}).get("maximum_sustainable_qps")
+        for version in VERSIONS
+    ]
+    if not all(positive_int(value) for value in maxima):
+        return []
+    common = min(maxima)
+    return [
+        max(resolution, int(common * fraction / resolution) * resolution)
+        for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
+    ]
+
+
 def audit_campaign(
     campaign_data: dict[str, Any],
     items: list[tuple[Path, dict[str, Any]]],
@@ -523,6 +595,7 @@ def audit_campaign(
     recovery: dict[tuple[str, int], dict[str, Any]],
     faults: dict[str, dict[str, Any]],
     regression: dict[str, Any],
+    results: Path | None = None,
 ) -> list[str]:
     """Return every reason the formal campaign cannot yet declare PASS."""
     issues = []
@@ -564,12 +637,12 @@ def audit_campaign(
         capacities.get(version, {}).get("maximum_sustainable_qps")
         for version in VERSIONS
     ]
+    # Derive the frozen levels once even when capacity evidence is incomplete,
+    # so diagnostics and matrix_rows agree on the planned labels.
+    resolved_matrix_qps = matrix_qps_levels(campaign_data, capacities, results)
     if all(positive_int(value) for value in maxima):
         common = min(maxima)
-        matrix_qps = campaign_data["matrix"].get("qps") or [
-            max(resolution, int(common * fraction / resolution) * resolution)
-            for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
-        ]
+        matrix_qps = resolved_matrix_qps
         soak_qps = max(resolution, int(common * 0.8 / resolution) * resolution)
         lower_versions = [
             capacities[version]
@@ -590,13 +663,8 @@ def audit_campaign(
         issues.append("five unique common matrix QPS levels are unavailable")
     grouped: dict[tuple[str, str, str, int], list[dict[str, Any]]] = defaultdict(list)
     for _, run in items:
-        repetition = run.get("repetition")
-        if (
-            isinstance(repetition, bool)
-            or not isinstance(repetition, (int, float))
-            or (isinstance(repetition, float) and not repetition.is_integer())
-            or repetition <= 0
-        ):
+        repetition = matrix_repetition(run)
+        if repetition is None:
             continue
         grouped[
             (
@@ -685,6 +753,22 @@ def audit_campaign(
             issues.append(f"{version} fault run is missing or has drifted inputs")
         if faults.get(version, {}).get("verdict") != "PASS":
             issues.append(f"{version} fault run did not pass")
+
+    expected_matrix_labels = {
+        (candidate, f"qps-{qps}")
+        for candidate in VERSIONS
+        for qps in resolved_matrix_qps
+    }
+    if expected_matrix_labels:
+        for path, run in items:
+            if run.get("scenario") != "matrix":
+                continue
+            repetition = matrix_repetition(run)
+            if repetition is None or (
+                (run.get("version"), run.get("label")) not in expected_matrix_labels
+                or repetition > matrix["repetitions"]
+            ):
+                issues.append(f"unexpected matrix run outside the frozen plan: {path}")
 
     checks = regression.get("checks", [])
     checks = checks if isinstance(checks, list) else []

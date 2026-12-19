@@ -4,6 +4,7 @@ import csv
 import json
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -33,9 +34,65 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
     tmp_path: Path, qps_shape: str
 ) -> None:
     settings, items, capacities, _, _, regression = complete_formal_evidence(1)
+
+    def set_qps_shape(index: int, run: dict) -> None:
+        if index == 0 and qps_shape != "valid":
+            if qps_shape == "missing":
+                del run["qps"]
+            else:
+                run["qps"] = {
+                    "null": None,
+                    "text": "bad",
+                    "object": {},
+                    "infinite": float("inf"),
+                    "fractional": 100.75,
+                    "boolean": True,
+                    "zero": 0,
+                    "negative": -100,
+                }[qps_shape]
+
+    config_path = _write_cli_campaign(
+        tmp_path,
+        settings,
+        items,
+        capacities,
+        regression,
+        run_hook=set_qps_shape,
+    )
+    _run_cli_aggregate_report(tmp_path, config_path)
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    verdict = "PASS" if qps_shape == "valid" else "INCONCLUSIVE"
+    assert final["verdict"] == verdict
+    assert f"**总判定：{verdict}**" in (tmp_path / "final-report.md").read_text()
+    inventory = (tmp_path / "run-inventory.csv").read_text()
+    assert "runs/run-0/run-result.json" in inventory
+    if qps_shape != "valid":
+        assert "baseline matrix 100 QPS rep 1 did not pass" in final["issues"]
+        with (tmp_path / "performance-comparison.csv").open(
+            encoding="utf-8", newline=""
+        ) as handle:
+            rows = list(csv.DictReader(handle))
+        assert len(rows) == 9
+        assert not any(
+            row["version"] == "baseline" and row["qps"] == "100" for row in rows
+        )
+
+
+def _write_cli_campaign(
+    tmp_path: Path,
+    settings: dict,
+    items: list,
+    capacities: dict,
+    regression: dict,
+    *,
+    matrix_qps: list[int] | None = None,
+    run_hook: Callable[[int, dict], None] | None = None,
+) -> Path:
     config = json.loads((BENCHMARK / "campaign/campaign.example.json").read_text())
     for section, values in settings.items():
         config[section].update(values)
+    if matrix_qps is not None:
+        config["matrix"]["qps"] = matrix_qps
     config["thresholds"] = thresholds()
     config["recovery"].update(tolerance_ratio=0.1, recovery_window_seconds=2)
     config["fault"]["repetitions_per_case"] = 1
@@ -71,21 +128,13 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
                     }
                 )
             )
-        if index == 0 and qps_shape != "valid":
-            if qps_shape == "missing":
-                del run["qps"]
-            else:
-                run["qps"] = {
-                    "null": None,
-                    "text": "bad",
-                    "object": {},
-                    "infinite": float("inf"),
-                    "fractional": 100.75,
-                    "boolean": True,
-                    "zero": 0,
-                    "negative": -100,
-                }[qps_shape]
+        if run_hook is not None:
+            run_hook(index, run)
         path.write_text(json.dumps(run))
+    return config_path
+
+
+def _run_cli_aggregate_report(tmp_path: Path, config_path: Path) -> None:
     result = subprocess.run(
         [
             sys.executable,
@@ -100,22 +149,225 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_matrix_report_cli_excludes_unplanned_matrix_run(tmp_path: Path) -> None:
+    settings, items, capacities, _, _, regression = complete_formal_evidence(1)
+    config_path = _write_cli_campaign(
+        tmp_path, settings, items, capacities, regression
+    )
+    unplanned = {
+        "scenario": "matrix",
+        "version": "optimized",
+        "label": "qps-500",
+        "qps": 500,
+        "repetition": 2,
+        "duration_seconds": 900,
+        "warmup_seconds": 180,
+        "evaluation": {"verdict": "PASS"},
+        "summary": {**summary(), "latency_ms": {"p99": 90.0}},
+        "started_at_unix": 0,
+    }
+    extra_path = tmp_path / "runs" / "unplanned" / "run-result.json"
+    extra_path.parent.mkdir(parents=True)
+    extra_path.write_text(json.dumps(unplanned))
+    _run_cli_aggregate_report(tmp_path, config_path)
+
     final = json.loads((tmp_path / "final-summary.json").read_text())
-    verdict = "PASS" if qps_shape == "valid" else "INCONCLUSIVE"
-    assert final["verdict"] == verdict
-    assert f"**总判定：{verdict}**" in (tmp_path / "final-report.md").read_text()
-    inventory = (tmp_path / "run-inventory.csv").read_text()
-    assert "runs/run-0/run-result.json" in inventory
-    if qps_shape != "valid":
-        assert "baseline matrix 100 QPS rep 1 did not pass" in final["issues"]
-        with (tmp_path / "performance-comparison.csv").open(
-            encoding="utf-8", newline=""
-        ) as handle:
-            rows = list(csv.DictReader(handle))
-        assert len(rows) == 9
-        assert not any(
-            row["version"] == "baseline" and row["qps"] == "100" for row in rows
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert any(
+        issue.startswith("unexpected matrix run outside the frozen plan")
+        and "unplanned/run-result.json" in issue
+        for issue in final["issues"]
+    )
+    assert final["comparison"]["highest_common_qps"] == 500
+    assert final["comparison"]["metrics"]["latency_p99_ms"]["optimized"] == 10.0
+    with (tmp_path / "performance-comparison.csv").open(
+        encoding="utf-8", newline=""
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 10
+    target = next(
+        row for row in rows if row["version"] == "optimized" and row["qps"] == "500"
+    )
+    assert target["repetitions"] == "1"
+    assert "unplanned/run-result.json" in (tmp_path / "run-inventory.csv").read_text()
+
+
+def test_matrix_report_cli_keeps_frozen_resolution(tmp_path: Path) -> None:
+    settings, items, capacities, _, _, regression = complete_formal_evidence(1)
+    (tmp_path / "campaign-resolution.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_max_qps": 500,
+                "matrix_qps": [100, 200, 300, 400, 500],
+                "soak_qps": 400,
+                "overload_qps": 550,
+            }
         )
+    )
+    capacities["baseline"]["maximum_sustainable_qps"] = 450
+    config_path = _write_cli_campaign(
+        tmp_path, settings, items, capacities, regression, matrix_qps=[]
+    )
+    _run_cli_aggregate_report(tmp_path, config_path)
+
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert "baseline capacity lacks an adjacent failed QPS" in final["issues"]
+    assert not any(
+        issue.startswith("unexpected matrix run outside the frozen plan")
+        for issue in final["issues"]
+    )
+    assert final["comparison"]["highest_common_qps"] == 500
+    with (tmp_path / "performance-comparison.csv").open(
+        encoding="utf-8", newline=""
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 10
+    assert any(row["version"] == "baseline" and row["qps"] == "500" for row in rows)
+
+
+@pytest.mark.parametrize("schema_version", [None, 2, True, "1"])
+def test_frozen_matrix_qps_requires_schema_version_one(
+    tmp_path: Path, schema_version: object
+) -> None:
+    import campaign_evidence
+
+    resolution = {
+        "common_max_qps": 500,
+        "matrix_qps": [100, 200, 300, 400, 500],
+        "soak_qps": 400,
+        "overload_qps": 550,
+    }
+    if schema_version is not None:
+        resolution["schema_version"] = schema_version
+    (tmp_path / "campaign-resolution.json").write_text(json.dumps(resolution))
+    assert campaign_evidence.frozen_matrix_qps(tmp_path) is None
+
+
+def test_frozen_matrix_qps_accepts_schema_version_one(tmp_path: Path) -> None:
+    import campaign_evidence
+
+    (tmp_path / "campaign-resolution.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "matrix_qps": [100, 200, 300, 400, 500],
+            }
+        )
+    )
+    assert campaign_evidence.frozen_matrix_qps(tmp_path) == [100, 200, 300, 400, 500]
+
+
+def test_audit_lists_unplanned_runs_with_incomplete_capacity(tmp_path: Path) -> None:
+    import campaign_evidence
+
+    campaign_data, items, capacities, recovery, faults, regression = (
+        complete_formal_evidence(1)
+    )
+    capacities["baseline"]["maximum_sustainable_qps"] = None
+    items.append(
+        (
+            tmp_path / "unplanned.json",
+            {
+                "scenario": "matrix",
+                "version": "optimized",
+                "label": "qps-800",
+                "qps": 800,
+                "repetition": 1,
+                "evaluation": {"verdict": "PASS"},
+            },
+        )
+    )
+    issues = campaign_evidence.audit_campaign(
+        campaign_data, items, capacities, recovery, faults, regression
+    )
+    assert any(
+        issue.startswith("unexpected matrix run outside the frozen plan")
+        for issue in issues
+    )
+    assert "five unique common matrix QPS levels are unavailable" in issues
+
+
+@pytest.mark.parametrize(
+    "extra_kind", ["repetition", "qps", "duplicate", "invalid_repetition"]
+)
+def test_final_report_excludes_unplanned_matrix_runs(
+    tmp_path: Path, extra_kind: str
+) -> None:
+    import aggregate_report
+
+    campaign_data, items, capacities, recovery, faults, regression = complete_formal_evidence(1)
+    campaign_data["versions"] = {
+        version: {} for version in ("baseline", "optimized")
+    }
+    for _, run in items:
+        if run["scenario"] == "matrix":
+            run["summary"] = {
+                "latency_ms": {"p99": 500 if run["version"] == "baseline" else 120}
+            }
+    if extra_kind in {"repetition", "duplicate", "invalid_repetition"}:
+        extras = [
+            {
+                "scenario": "matrix",
+                "version": "optimized",
+                "label": "qps-500",
+                "qps": 500,
+                "repetition": {
+                    "repetition": 2,
+                    "duplicate": 1,
+                    "invalid_repetition": True,
+                }[extra_kind],
+                "duration_seconds": 900,
+                "warmup_seconds": 180,
+                "evaluation": {"verdict": "PASS"},
+                "summary": {"latency_ms": {"p99": 2}},
+            }
+        ]
+    else:
+        extras = [
+            {
+                "scenario": "matrix",
+                "version": version,
+                "label": "qps-800",
+                "qps": 800,
+                "repetition": 1,
+                "duration_seconds": 900,
+                "warmup_seconds": 180,
+                "evaluation": {"verdict": "FAIL"},
+                "summary": {"latency_ms": {"p99": 500 if version == "baseline" else 120}},
+            }
+            for version in ("baseline", "optimized")
+        ]
+    items = [(tmp_path / path.relative_to("/"), run) for path, run in items]
+    items.extend((tmp_path / f"extra-{index}.json", run) for index, run in enumerate(extras))
+    aggregate_report.write_run_inventory(tmp_path, items)
+    with (tmp_path / "run-inventory.csv").open(encoding="utf-8", newline="") as handle:
+        assert len(list(csv.DictReader(handle))) == 20 + len(extras)
+
+    rows = aggregate_report.matrix_rows(items, campaign_data, capacities)
+    (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
+    final = aggregate_report.write_final(
+        tmp_path, campaign_data, rows, capacities, items, recovery, faults, regression
+    )
+
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert final["optimization_claim_allowed"] is False
+    if extra_kind == "duplicate":
+        assert any("matrix 500 QPS rep 1 is missing" in issue for issue in final["issues"])
+    else:
+        unexpected = [
+            issue for issue in final["issues"] if issue.startswith("unexpected matrix run")
+        ]
+        assert len(unexpected) == len(extras)
+    assert final["comparison"]["highest_common_qps"] == (
+        400 if extra_kind == "duplicate" else 500
+    )
+    latency = final["comparison"]["metrics"]["latency_p99_ms"]
+    assert latency["baseline"] == 500
+    assert latency["optimized"] == 120
 
 
 def test_report_writers_tolerate_partial_run_records(tmp_path: Path) -> None:
@@ -240,62 +492,20 @@ def test_matrix_report_cli_handles_non_object_evaluation_end_to_end(
     tmp_path: Path,
 ) -> None:
     settings, items, capacities, _, _, regression = complete_formal_evidence(1)
-    config = json.loads((BENCHMARK / "campaign/campaign.example.json").read_text())
-    for section, values in settings.items():
-        config[section].update(values)
-    config["thresholds"] = thresholds()
-    config["recovery"].update(tolerance_ratio=0.1, recovery_window_seconds=2)
-    config["fault"]["repetitions_per_case"] = 1
-    config_path = tmp_path / "campaign.json"
-    config_path.write_text(json.dumps(config))
-    (tmp_path / "manifest.json").write_text("{}")
-    (tmp_path / "regression.json").write_text(json.dumps(regression))
-    for version, capacity in capacities.items():
-        (tmp_path / f"capacity-{version}.json").write_text(json.dumps(capacity))
-    for index, (_, run) in enumerate(items):
-        run["summary"] = summary()
-        run.setdefault("evaluation", {"verdict": "PASS"})
-        run["started_at_unix"] = 0
-        path = tmp_path / "runs" / f"run-{index}" / "run-result.json"
-        path.parent.mkdir(parents=True)
-        if run["scenario"] == "recovery" and run["label"] == "recover":
-            write_recovery_artifacts(path)
-        if run["scenario"] == "fault":
-            import campaign_evidence
 
-            measurement = path.parent / "measurement"
-            measurement.mkdir()
-            (measurement / "fault-results.json").write_text(
-                json.dumps(
-                    {
-                        "outcomes": {
-                            name: {"handled": 1} for name in campaign_evidence.FAULT_CASES
-                        },
-                        "server_healthy_after": True,
-                        "sse_truncation_verified": True,
-                        "process_alive_before": True,
-                        "process_alive_after": True,
-                    }
-                )
-            )
+    def set_list_evaluation(index: int, run: dict) -> None:
         if index == 0:
             run["evaluation"] = ["PASS"]
-        path.write_text(json.dumps(run))
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(BENCHMARK / "campaign/aggregate_report.py"),
-            "--campaign",
-            str(config_path),
-            "--results",
-            str(tmp_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    config_path = _write_cli_campaign(
+        tmp_path,
+        settings,
+        items,
+        capacities,
+        regression,
+        run_hook=set_list_evaluation,
     )
-    assert result.returncode == 0, result.stderr
+    _run_cli_aggregate_report(tmp_path, config_path)
     final = json.loads((tmp_path / "final-summary.json").read_text())
     assert final["verdict"] == "INCONCLUSIVE"
     assert "baseline matrix 100 QPS rep 1 did not pass" in final["issues"]
