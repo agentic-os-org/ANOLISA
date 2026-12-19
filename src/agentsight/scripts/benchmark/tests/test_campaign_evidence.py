@@ -4,6 +4,7 @@ import gzip
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 from collections.abc import Callable
@@ -75,6 +76,7 @@ def test_h2load_summary_preserves_protocol_specific_measurements(
         "finished in 1.10s, 90.83 req/s, 10.65KB/s\n"
         "requests: 100 total, 100 started, 100 done, 98 succeeded, 2 failed, "
         "1 errored, 1 timeout\n"
+        "status codes: 98 2xx, 0 3xx, 1 4xx, 0 5xx\n"
         "time for request: 120us 1.20s 12.50ms 2.00ms\n",
         encoding="utf-8",
     )
@@ -88,6 +90,75 @@ def test_h2load_summary_preserves_protocol_specific_measurements(
     assert load["latency"]["max"] == 1200
     assert all(load["latency"][key] is None for key in ("p50", "p95", "p99"))
     assert h2load_stats.duration_ms("bad") is None
+
+
+@pytest.mark.parametrize(
+    ("requests", "statuses", "started", "successes"),
+    [
+        pytest.param(
+            "8 total, 5 started, 5 done, 4 succeeded, 4 failed, 3 errored, 0 timeout",
+            "2 2xx, 2 3xx, 1 4xx, 0 5xx", 5, 2, id="planned-versus-started",
+        ),
+        pytest.param(
+            "4 total, 4 started, 4 done, 4 succeeded, 0 failed, 0 errored, 0 timeout",
+            "0 2xx, 4 3xx, 0 4xx, 0 5xx", 4, 0, id="redirects",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 2 succeeded, 1 failed, 1 errored, 0 timeout",
+            "3 2xx, 0 3xx, 0 4xx, 0 5xx", 3, 2, id="2xx-header-before-reset",
+        ),
+        pytest.param(
+            "5 total, 5 started, 5 done, 3 succeeded, 2 failed, 2 errored, 0 timeout",
+            "2 2xx, 2 3xx, 0 4xx, 0 5xx", 5, None, id="ambiguous-completions",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 3 succeeded, 0 failed, 0 errored, 0 timeout",
+            None, 3, None, id="missing-status-breakdown",
+        ),
+        pytest.param(
+            "6 total, 0 started, 0 done, 0 succeeded, 6 failed, 6 errored, 0 timeout",
+            "0 2xx, 0 3xx, 0 4xx, 0 5xx", 0, 0, id="unstarted",
+        ),
+        pytest.param(
+            "3 total, 3 started, 3 done, 3 succeeded, 0 failed, 0 errored, 0 timeout",
+            "3 2xx, 0 3xx, 0 4xx, 0 5xx", 3, 3, id="all-2xx",
+        ),
+    ],
+)
+def test_h2load_reports_started_requests_and_completed_2xx(
+    tmp_path: Path, requests: str, statuses: str | None, started: int, successes: int | None
+) -> None:
+    output = tmp_path / "h2load.txt"
+    text = f"requests: {requests}\n"
+    if statuses is not None:
+        text += f"status codes: {statuses}\n"
+    output.write_text(text, encoding="utf-8")
+    report = tmp_path / "report.md"
+    summary_path = tmp_path / "summary.json"
+    subprocess.run(
+        [
+            sys.executable, str(BENCHMARK_DIR / "single_run/render_report.py"),
+            "--protocol", "h2", "--qps", "8", "--duration", "1",
+            "--load-log", str(output), "--output", str(report),
+            "--summary-output", str(summary_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    )
+    measured = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert measured["sent_requests"] == started
+    assert measured["successful_http_requests"] == successes
+    rate = successes / started if successes is not None and started else None
+    assert measured["http_success_rate"] == rate
+    errors = started - successes if successes is not None else None
+    assert measured["http_error_rate"] == (errors / started if errors is not None and started else None)
+
+    success_cell = "—" if successes is None else str(successes)
+    error_cell = "—" if errors is None else str(errors)
+    rate_cell = "—" if rate is None else f"{rate * 100:.2f}%"
+    markdown = report.read_text(encoding="utf-8")
+    assert f"| {started} | {success_cell} | {error_cell} | 0 | {rate_cell} |" in markdown
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])

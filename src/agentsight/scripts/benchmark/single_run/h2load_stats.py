@@ -25,7 +25,7 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
     result: dict[str, Any] = {
         "available": False,
         "requests": 0,
-        "http_success": 0,
+        "http_success": None,
         "timeouts": 0,
         "throughput": None,
         "latency": stats([]),
@@ -41,17 +41,33 @@ def summarize_h2load(path: Path | None) -> dict[str, Any]:
     except OSError:
         return result
     requests = re.search(
-        r"requests:\s+(\d+) total,\s+\d+ started,\s+\d+ done,\s+"
-        r"(\d+) succeeded,\s+\d+ failed,\s+\d+ errored,\s+(\d+) timeout",
+        r"^[ \t]*requests:[ \t]+\d+ total,[ \t]+(?P<started>\d+) started,[ \t]+\d+ done,[ \t]+"
+        r"(?P<succeeded>\d+) succeeded,[ \t]+\d+ failed,[ \t]+\d+ errored,[ \t]+"
+        r"(?P<timeouts>\d+) timeout\b"
+        r"(?:[ \t]*\r?\n[ \t]*status codes:[ \t]+(?P<received_2xx>\d+) 2xx,[ \t]+"
+        r"(?P<received_3xx>\d+) 3xx,[ \t]+\d+ 4xx,[ \t]+\d+ 5xx\b)?",
         text,
+        re.MULTILINE,
     )
     finished = re.search(r"finished in\s+\S+,\s+([0-9]+(?:\.[0-9]+)?) req/s", text)
     timing = re.search(r"(?m)^[ \t]*(time for request|request)[ \t]*:[ \t]*([^\r\n]*)", text)
     if requests:
         result["available"] = True
-        result["requests"] = int(requests.group(1))
-        result["http_success"] = int(requests.group(2))
-        result["timeouts"] = int(requests.group(3))
+        started = int(requests["started"])
+        succeeded = int(requests["succeeded"])
+        result["requests"] = started
+        result["timeouts"] = int(requests["timeouts"])
+        if succeeded == 0:
+            result["http_success"] = 0
+        elif requests["received_2xx"] is not None and succeeded <= started:
+            received_2xx = int(requests["received_2xx"])
+            received_3xx = int(requests["received_3xx"])
+            # Status classes are counted at headers. The succeeded total counts
+            # completed 2xx and 3xx responses, so the class counts bound its split.
+            lower = max(0, succeeded - received_3xx)
+            upper = min(succeeded, received_2xx)
+            if lower == upper:
+                result["http_success"] = lower
     if finished:
         throughput = float(finished.group(1))
         if math.isfinite(throughput):
