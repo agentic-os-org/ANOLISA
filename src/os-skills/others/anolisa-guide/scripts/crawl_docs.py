@@ -59,9 +59,10 @@ def get_page_content(url):
                 f"Unexpected HTTP status {status_code} for {BASE_URL + url}",
                 response=response,
             )
-        response.encoding = 'utf-8'
-        html = response.text
-        if not isinstance(html, str) or not html.strip():
+        # Response.text silently replaces invalid bytes. Reject the page before
+        # that lossy text can replace a usable cached copy.
+        html = response.content.decode("utf-8")
+        if not html.strip():
             print("  ❌ 获取失败: 响应内容为空")
             return None
         return html
