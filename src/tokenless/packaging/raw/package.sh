@@ -226,6 +226,8 @@ STAGE="$WORK/stage"
 stage_payload "$STAGE"
 install -d -m 0755 "$OUTPUT_DIR"
 ARTIFACT="tokenless-${VERSION}-${TARGET_OS}-${TARGET_ARCH}.tar.gz"
+DESTINATION="$OUTPUT_DIR/$ARTIFACT"
+[ ! -d "$DESTINATION" ] || die "archive destination resolves to a directory: $DESTINATION"
 TEMP_ARTIFACT="$OUTPUT_DIR/.${ARTIFACT}.tmp.$$"
 LC_ALL=C tar \
     --sort=name \
@@ -237,6 +239,16 @@ LC_ALL=C tar \
     --format=gnu \
     -C "$STAGE" \
     -cf - . | gzip -n -9 > "$TEMP_ARTIFACT"
-mv -f "$TEMP_ARTIFACT" "$OUTPUT_DIR/$ARTIFACT"
+[ ! -d "$DESTINATION" ] || die "archive destination resolves to a directory: $DESTINATION"
+# Replace the exact path even if a directory appears after the check above.
+python3 - "$TEMP_ARTIFACT" "$DESTINATION" <<'PY'
+import os
+import sys
+
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as error:
+    raise SystemExit(f"ERROR: could not publish archive: {error}") from error
+PY
 TEMP_ARTIFACT=""
-printf '%s\n' "$OUTPUT_DIR/$ARTIFACT"
+printf '%s\n' "$DESTINATION"
