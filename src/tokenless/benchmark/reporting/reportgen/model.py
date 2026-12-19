@@ -68,6 +68,8 @@ class Row:
     applicable: bool = True
     source_run: str = ""
     resolved_set_hash: str | None = None
+    evaluation_verified: bool = False
+    evaluation_withheld: bool = False
     # 目录级导入状态不属于任何测量行的成绩或限制。
     unbound_score_directories: list[tuple[str, int]] = field(default_factory=list)
 
@@ -156,11 +158,32 @@ def combine(rows):
                     and row.resolved_set_hash is not None
                     and existing.resolved_set_hash != row.resolved_set_hash
                 )
-                if first is not None and later is not None and (first != later or conflicting_ids):
+                withheld_conflict = (existing.evaluation_withheld and row.evaluation_verified) or (
+                    row.evaluation_withheld and existing.evaluation_verified
+                )
+                if (
+                    first is not None and later is not None and (first != later or conflicting_ids)
+                ) or withheld_conflict:
                     raise ReportError("L4 同一输入窗口的评分证据不一致")
-                if later is not None and (first is None or row.task.get("status") == "scored"):
+                if row.evaluation_withheld and not existing.evaluation_withheld:
+                    existing.task = deepcopy(row.task)
+                    existing.resolved_set_hash = None
+                    existing.evaluation_verified = False
+                    existing.evaluation_withheld = True
+                elif (
+                    not existing.evaluation_withheld
+                    and later is not None
+                    and (
+                        first is None
+                        or row.evaluation_verified
+                        or row.task.get("status") == "scored"
+                    )
+                ):
                     existing.task = deepcopy(row.task)
                     existing.resolved_set_hash = row.resolved_set_hash
+                    existing.evaluation_verified = (
+                        existing.evaluation_verified or row.evaluation_verified
+                    )
                 if existing.task.get("status") != "unscored":
                     existing.notes = [
                         note
