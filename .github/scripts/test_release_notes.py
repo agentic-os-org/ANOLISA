@@ -10,7 +10,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-from generate_release_notes import version_key
+from generate_release_notes import changelog_entry, release_links, version_key
 
 GITHUB = Path(__file__).resolve().parents[1]
 WORKFLOW = GITHUB / "workflows/release.yaml"
@@ -44,6 +44,34 @@ class VersionPrecedenceTest(unittest.TestCase):
         for version in ("1.0", "01.0.0", "1.0.0-01", "1.0.0-rc..1", "1.0.0+"):
             with self.subTest(version=version):
                 self.assertIsNone(version_key(version))
+
+
+class ChangelogFenceTest(unittest.TestCase):
+    def test_leading_code_span_does_not_hide_the_next_release(self) -> None:
+        for ticks in ("```", "````"):
+            with self.subTest(ticks=ticks):
+                example = f"{ticks}use `x` [sample](example.md){ticks}"
+                body = f"{example} and [guide](guide.md)\n\n- Current changes."
+                text = f"## 1.2.3\n\n{body}\n\n## 1.2.2\n\n- Older changes."
+                entry = changelog_entry(text, "1.2.3")
+                self.assertEqual(entry, body)
+                self.assertEqual(changelog_entry(text, "1.2.2"), "- Older changes.")
+                notes = release_links(
+                    entry, SEC_CHANGELOG, "abc", "https://example.org"
+                )
+                self.assertIn(example, notes)
+                self.assertIn(
+                    "[guide](https://example.org/blob/abc/src/agent-sec-core/guide.md)",
+                    notes,
+                )
+
+    def test_tilde_info_with_backticks_still_opens_a_fence(self) -> None:
+        body = "~~~example `x`\n## 1.2.2\n[sample](example.md)\n~~~"
+        text = f"## 1.2.3\n\n{body}\n\n## 1.2.2\n\n- Older changes."
+        self.assertEqual(changelog_entry(text, "1.2.3"), body)
+        self.assertEqual(
+            release_links(body, SEC_CHANGELOG, "abc", "https://example.org"), body
+        )
 
 
 class ReleaseNotesTest(unittest.TestCase):
