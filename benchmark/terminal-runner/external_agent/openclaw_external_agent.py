@@ -1607,9 +1607,27 @@ class OpenClawExternalAgent(BaseAgent):
         return [b.strip() for b in blocks if b.strip()]
 
     @staticmethod
-    def _is_agent_reply(data: dict[str, Any]) -> bool:
-        """Return whether *data* looks like an OpenClaw agent response envelope."""
-        return "payloads" in data or "meta" in data
+    def _select_reply(candidates: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Prefer reply fields over generic log metadata on either stream."""
+        for data in candidates:
+            meta = _dict_or_empty(data.get("meta"))
+            if isinstance(data.get("payloads"), list) or any(
+                key in meta for key in (
+                    "finalAssistantVisibleText", "finalAssistantRawText",
+                    "toolCalls", "tool_calls",
+                )
+            ):
+                return data
+        for data in candidates:
+            if "agentMeta" in _dict_or_empty(data.get("meta")):
+                return data
+        for data in candidates:
+            if "payloads" in data or "meta" in data:
+                return data
+        for data in candidates:
+            if data:
+                return data
+        return candidates[0] if candidates else None
 
     @staticmethod
     def _iter_json_dicts(text: str) -> list[dict[str, Any]]:
@@ -1649,22 +1667,12 @@ class OpenClawExternalAgent(BaseAgent):
             *cls._iter_json_dicts(stdout_text),
             *cls._iter_json_dicts(stderr_text),
         ]
-        for candidate in candidates:
-            if cls._is_agent_reply(candidate):
-                return candidate
-        for candidate in candidates:
-            if candidate:
-                return candidate
-        return candidates[0] if candidates else None
+        return cls._select_reply(candidates)
 
-    @staticmethod
-    def _try_parse_json(text: str) -> dict[str, Any] | None:
+    @classmethod
+    def _try_parse_json(cls, text: str) -> dict[str, Any] | None:
         """Attempt to parse *text* as JSON, preferring OpenClaw reply envelopes."""
-        candidates = OpenClawExternalAgent._iter_json_dicts(text)
-        for candidate in candidates:
-            if OpenClawExternalAgent._is_agent_reply(candidate):
-                return candidate
-        return candidates[0] if candidates else None
+        return cls._select_reply(cls._iter_json_dicts(text))
 
     @staticmethod
     def _extract_final_text(data: dict[str, Any]) -> str | None:

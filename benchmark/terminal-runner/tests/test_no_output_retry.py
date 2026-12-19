@@ -311,3 +311,23 @@ def test_json_warning_on_retry_still_recovers_reply_and_session(runner: Any) -> 
     assert len(result["harbor_executions"]) == 1
     assert len(commands) == 3
     assert commands[2][commands[2].index("--session-id") + 1] == "fixture-session"
+
+
+def test_log_metadata_does_not_hide_commands_or_session(runner: Any) -> None:
+    warning = '{"level":"warn","meta":{"retry":1},"message":"retrying"}'
+    _, reply, _ = _reply("```bash\nprintf done\n```")
+    result, commands = _run_loop(
+        runner, [(0, warning, reply), _reply("TASK_COMPLETE")],
+    )
+    assert result["returncode"] == 0
+    assert len(result["harbor_executions"]) == 1
+    assert commands[1][commands[1].index("--session-id") + 1] == "fixture-session"
+    assert runner.OpenClawExternalAgent._try_parse_json(warning + "\n" + reply) == json.loads(reply)
+
+
+def test_meta_only_assistant_text_outranks_generic_log_metadata(runner: Any) -> None:
+    warning = '{"meta":{"retry":1}}'
+    reply = {"meta": {"finalAssistantVisibleText": "TASK_COMPLETE"}}
+    parse = runner.OpenClawExternalAgent._parse_openclaw_response
+    assert parse(warning, json.dumps(reply)) == reply
+    assert parse(warning, "") == json.loads(warning)
