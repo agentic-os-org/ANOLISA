@@ -158,11 +158,11 @@ if [[ -n "$CODEX_BIN" ]]; then
         DEREGISTER_FAILED=1
     fi
     if market_listing="$(codex_list plugin marketplace list)"; then
-        if printf '%s\n' "$market_listing" | grep -q "^${MARKETPLACE_NAME}[[:space:]]"; then
+        if grep -q "^${MARKETPLACE_NAME}[[:space:]]" <<< "$market_listing"; then
             echo "[tokenless] Removing marketplace '${MARKETPLACE_NAME}'..."
             "$CODEX_BIN" plugin marketplace remove "$MARKETPLACE_NAME" 2>&1 || true
             if after_market="$(codex_list plugin marketplace list)"; then
-                if printf '%s\n' "$after_market" | grep -q "^${MARKETPLACE_NAME}[[:space:]]"; then
+                if grep -q "^${MARKETPLACE_NAME}[[:space:]]" <<< "$after_market"; then
                     echo "[tokenless] ERROR: codex still lists the '${MARKETPLACE_NAME}' marketplace." >&2
                     DEREGISTER_FAILED=1
                 fi

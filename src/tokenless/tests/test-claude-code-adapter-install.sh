@@ -37,7 +37,7 @@ STUB_LOG="$FAKE_HOME/.claude-stub.log"
 rm -f "$MANIFEST"
 
 # A `claude` stand-in: it logs every invocation, answers the version probes and
-# the marketplace listing (empty unless a marker says otherwise), and drops a
+# the marketplace listing (empty by default), and drops a
 # cache marker on `plugin install`.
 CLAUDE_STUB="$SANDBOX/bin/claude"
 cat > "$CLAUDE_STUB" <<'STUBEOF'
@@ -46,7 +46,12 @@ printf '%s\n' "$*" >> "$HOME/.claude-stub.log"
 case "$*" in
     --version|version|--help) echo "1.0.0 (Claude Code)"; exit 0 ;;
     "plugin marketplace list")
-        [ -f "$HOME/.marketplace-registered" ] && echo "anolisa-tokenless"
+        case "${TEST_MARKETPLACE_LIST:-}" in
+            large)
+                echo "anolisa-tokenless local"
+                exec awk 'BEGIN { for (i = 0; i < 200000; i++) print "other", i }' ;;
+            failed) echo "anolisa-tokenless local"; exit 1 ;;
+        esac
         exit 0 ;;
     "plugin install"*) mkdir -p "$HOME/.claude/plugins/cache/anolisa-tokenless"; exit 0 ;;
     *) exit 0 ;;
@@ -118,7 +123,7 @@ if [ -f "$MANIFEST" ]; then
 else
     fail "install did not stamp the manifest"
 fi
-if [ "$(calls 'plugin marketplace add')" -ge 1 ] && \
+if [ "$(calls 'plugin marketplace add')" -eq 1 ] && \
         [ "$(calls 'plugin install tokenless@anolisa-tokenless')" -ge 1 ]; then
     pass "install registers the marketplace and the plugin through the CLI"
 else
@@ -128,6 +133,23 @@ if [ "$(log_size)" -gt 0 ]; then
     pass "the CLI log is a usable snapshot"
 else
     fail "the CLI log is empty, so the snapshots below prove nothing"
+fi
+
+# A match on the first line must survive a listing larger than a pipe buffer.
+: > "$STUB_LOG"
+if env_for env TEST_MARKETPLACE_LIST=large bash "$INSTALL_SH" >/dev/null 2>&1 &&
+        [ "$(calls 'plugin marketplace add')" -eq 0 ] &&
+        [ "$(calls 'plugin install tokenless@anolisa-tokenless')" -eq 1 ]; then
+    pass "a long listing skips duplicate marketplace registration"
+else
+    fail "a long listing lost the registered marketplace"
+fi
+: > "$STUB_LOG"
+if env_for env TEST_MARKETPLACE_LIST=failed bash "$INSTALL_SH" >/dev/null 2>&1 &&
+        [ "$(calls 'plugin marketplace add')" -eq 1 ]; then
+    pass "partial output from a failed listing does not suppress registration"
+else
+    fail "trusted a failed marketplace listing"
 fi
 
 # ── An already-stamped host does not get a stamp preview ────────────────────

@@ -203,7 +203,9 @@ cat > "$AGENTS_DIR/marketplace.json" <<JSON
 JSON
 
 # 2c. Register marketplace (idempotent — remove first if exists)
-if "$CODEX_BIN" plugin marketplace list 2>/dev/null | grep -q "^${MARKETPLACE_NAME}[[:space:]]"; then
+# Let the CLI finish before grep can stop at an early match under pipefail.
+if market_listing="$("$CODEX_BIN" plugin marketplace list 2>/dev/null)" &&
+        grep -q "^${MARKETPLACE_NAME}[[:space:]]" <<< "$market_listing"; then
     "$CODEX_BIN" plugin marketplace remove "$MARKETPLACE_NAME" 2>/dev/null || true
 fi
 echo "[tokenless] Registering marketplace '${MARKETPLACE_NAME}'..."

@@ -73,12 +73,19 @@ done
 
 write_tokenless_stub
 
-# The codex CLI stand-in: it logs every call and answers both listings with an
-# empty inventory, so only the file operations under test are observable.
+# The codex CLI stand-in logs every call and defaults to an empty inventory.
 CODEX_STUB="$SANDBOX/bin/codex"
 cat > "$CODEX_STUB" <<'STUBEOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$HOME/.codex-stub.log"
+if [[ "$*" == "plugin marketplace list" ]]; then
+    case "${TEST_MARKETPLACE_LIST:-}" in
+        large)
+            echo "anolisa-tokenless local"
+            exec awk 'BEGIN { for (i = 0; i < 200000; i++) print "other", i }' ;;
+        failed) echo "anolisa-tokenless local"; exit 1 ;;
+    esac
+fi
 exit 0
 STUBEOF
 chmod +x "$CODEX_STUB"
@@ -206,7 +213,8 @@ if [ -L "$PLUGIN_LINK" ] && [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SRC" ] && 
 else
     fail "install did not create the marketplace layout"
 fi
-if [ "$(calls 'plugin marketplace add')" -ge 1 ] && \
+if [ "$(calls 'plugin marketplace add')" -eq 1 ] && \
+        [ "$(calls 'plugin marketplace remove')" -eq 0 ] && \
         [ "$(calls 'plugin add tokenless@anolisa-tokenless')" -ge 1 ]; then
     pass "install registers the marketplace and the plugin through the CLI"
 else
@@ -305,6 +313,35 @@ if [ ! -e "$MARKETPLACE_DIR" ] && [ ! -e "$TOKENLESS_BIN" ]; then
 else
     fail "uninstall left the marketplace directory or the binary behind"
 fi
+
+# Keep returning the same listing after removal to exercise the verification.
+write_tokenless_stub
+for listing in large failed; do
+    data="$SANDBOX/$listing"
+    market="$data/anolisa/codex-marketplace"
+    expected=0
+    if [ "$listing" = large ]; then expected=1; fi
+    : > "$STUB_LOG"
+    if env_for env TEST_MARKETPLACE_LIST="$listing" XDG_DATA_HOME="$data" \
+            bash "$INSTALL_SH" >/dev/null 2>&1 &&
+            [ "$(calls 'plugin marketplace remove anolisa-tokenless')" -eq "$expected" ] &&
+            [ "$(calls 'plugin marketplace add')" -eq 1 ]; then
+        pass "install handles a $listing marketplace listing"
+    else
+        fail "unexpected registration calls for a $listing marketplace listing"
+    fi
+    : > "$STUB_LOG"
+    env_for env TEST_MARKETPLACE_LIST="$listing" XDG_DATA_HOME="$data" \
+        TOKENLESS_DEREGISTER_ONLY=1 bash "$UNINSTALL_SH" --non-interactive >/dev/null 2>&1
+    uninstall_rc=$?
+    if [ "$uninstall_rc" -eq 1 ] && [ -d "$market" ] &&
+            [ "$(calls 'plugin marketplace remove anolisa-tokenless')" -eq "$expected" ] &&
+            [ "$(calls 'plugin marketplace list')" -eq "$((expected + 1))" ]; then
+        pass "uninstall keeps the marketplace when removal is unconfirmed ($listing listing)"
+    else
+        fail "uninstall lost track of the marketplace with a $listing listing"
+    fi
+done
 
 echo ""
 # HOME-derived discovery must never select a working-directory-relative CLI.
