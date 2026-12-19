@@ -157,6 +157,13 @@ count per category — `network`, `memory`, `io` and `cpu` — each the number o
 recommendations `check --category` with that name keeps (security findings
 are counted once, under `security`). Like the other counts they follow the
 report that is left after `--category`, `--only` and `--exclude`.
+On a hybrid cgroup host, `check` reads v2 limits under
+`/sys/fs/cgroup/unified` and v1 limits from the controller mounts alongside
+it. For example, if v1 limits memory to 1 GiB and the v2 cpuset grants
+one CPU, `system.memory_gb` and `system.cpu_cores` both report 1.
+When v2 is mounted directly at `/sys/fs/cgroup`, a child named `unified`
+is an ordinary cgroup.
+
 The report's `system` object describes the machine itself: `kernel`,
 `cpu_cores`, `memory_gb` and `numa_nodes` as before, plus `os_distro`,
 `cpu_model`, the `disks` inventory (one entry per disk, carrying the fields

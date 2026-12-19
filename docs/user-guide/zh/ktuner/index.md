@@ -137,6 +137,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 `network`、`memory`、`io`、`cpu`——各自等于以同名分类运行 `check --category`
 时保留的建议条数（安全类建议只计入 `security` 一次）。与其他计数一样，它们跟随
 `--category`、`--only`、`--exclude` 过滤后剩下的报告。
+在混合使用 cgroup v1 和 v2 的主机上，`check` 从
+`/sys/fs/cgroup/unified` 读取 v2 限制，从同级的控制器挂载目录读取 v1 限制。
+例如，若 v1 将内存限制为 1 GiB，v2 的 cpuset 只允许使用一个 CPU，
+`system.memory_gb` 和 `system.cpu_cores` 就都会显示 1。
+若 v2 直接挂载在 `/sys/fs/cgroup`，名为 `unified` 的子组按普通 cgroup 处理。
+
 报告中的 `system` 对象描述这台机器本身：原有的 `kernel`、`cpu_cores`、
 `memory_gb`、`numa_nodes` 之外，新增 `os_distro`、`cpu_model`、`disks`
 清单（每块磁盘一条，携带磁盘规则的门槛字段 `hidden`、`holders`、
