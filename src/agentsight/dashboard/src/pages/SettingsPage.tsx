@@ -163,10 +163,8 @@ export const SettingsPage: React.FC = () => {
       storageRef.current?.save() ?? Promise.resolve(true),
       llmRef.current?.save() ?? Promise.resolve(true),
     ]);
-    if (!storageOk || !llmOk) {
-      setResult('failed');
-    } else if (revision.current === submitted) {
-      setResult('saved');
+    if (revision.current === submitted) {
+      setResult(storageOk && llmOk ? 'saved' : 'failed');
     }
     setSaving(false);
   };

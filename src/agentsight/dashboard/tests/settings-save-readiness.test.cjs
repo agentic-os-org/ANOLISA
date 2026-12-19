@@ -220,6 +220,25 @@ test('settings: a completed write does not confirm an edit made while saving', a
   assert.doesNotMatch(page.text(), /comp\.settings\.(saved|saving)/);
 });
 
+for (const edited of [false, true]) {
+  test(`settings: failed write reports only the submitted revision (edited: ${edited})`, async () => {
+    let failWrite;
+    const write = new Promise((_, reject) => { failWrite = reject; });
+    const page = await card('page', { persistLimit: () => write });
+    await page.load({ max_total_size_mb: 512, total_physical_bytes: 1024 });
+    page.input('128');
+    page.clickSave();
+    if (edited) page.input('256');
+    failWrite(new Error('read-only'));
+    await page.settle();
+    assert.deepEqual(page.submitted, [128]);
+    assert.equal(page.value(), edited ? '256' : '128');
+    assert.equal(page.text().includes('comp.settings.saveFailed'), !edited);
+    assert.doesNotMatch(page.text(), /comp\.settings\.saving/);
+    assert.match(page.text(), /read-only/, 'keep the card-level error available');
+  });
+}
+
 test('settings: a new edit clears a successful save message', async () => {
   const page = await card('page');
   await page.load({ max_total_size_mb: 512, total_physical_bytes: 1024 });
