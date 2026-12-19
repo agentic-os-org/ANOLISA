@@ -10,7 +10,9 @@ const HOOK_POLICY_ALIASES: Record<string, HookPolicy> = {
 
 /** Keep approval text within its UTF-16 budget without splitting a surrogate pair. */
 export function truncateApprovalText(text: string, maxLength = 256): string {
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return "";
   if (text.length <= maxLength) return text;
+  if (maxLength === 1) return "…";
   let end = maxLength - 1;
   const lastUnit = text.charCodeAt(end - 1);
   if (lastUnit >= 0xd800 && lastUnit <= 0xdbff) end -= 1;
@@ -198,8 +200,11 @@ export async function callAgentSecCli(
         // Fail-open: Never reject. Always resolve with error status.
         // Capabilities check exitCode !== 0 to handle CLI failures gracefully.
 
-        // Timeout: execFile sets error.killed = true
-        if (error && error.killed) {
+        // Timeout: execFile sets error.killed = true (or ETIMEDOUT), whereas
+        // maxBuffer overflow also kills the child with ERR_CHILD_PROCESS_STDIO_MAXBUFFER.
+        const errorCode = (error as NodeJS.ErrnoException | null)?.code;
+        const isMaxBufferError = errorCode === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER";
+        if (error && !isMaxBufferError && (error.killed || errorCode === "ETIMEDOUT")) {
           resolve({
             stdout: "",
             stderr: `agent-sec-cli timed out after ${timeout}ms`,
@@ -303,6 +308,82 @@ function redactTextForObservability(
   return pending;
 }
 
+function assignSafeProperty(
+  target: Record<string, unknown>,
+  key: string,
+  value: unknown,
+): void {
+  if (key === "__proto__") {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  } else {
+    target[key] = value;
+  }
+}
+
+function normalizeJsonLeaf(value: unknown): unknown {
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (value instanceof Error) {
+    const normalized: Record<string, unknown> = {
+      name: value.name || "Error",
+      message: value.message,
+    };
+    if (typeof value.stack === "string") {
+      normalized.stack = value.stack;
+    }
+    return normalized;
+  }
+  return value;
+}
+
+function sanitizeForJson(value: unknown, ancestors: WeakSet<object>): unknown {
+  const leaf = normalizeJsonLeaf(value);
+  if (leaf !== value) {
+    return leaf;
+  }
+  if (value && typeof value === "object") {
+    if (ancestors.has(value)) {
+      return "[Circular]";
+    }
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeForJson(item, ancestors));
+      }
+      const normalized: Record<string, unknown> = {};
+      for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+        assignSafeProperty(normalized, key, sanitizeForJson(item, ancestors));
+      }
+      return normalized;
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+  return value;
+}
+
+function stringifySensitiveValue(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(value, (_key, item) => normalizeJsonLeaf(item));
+  } catch {
+    return undefined;
+  }
+}
+
+function safeJsonStringify(value: unknown): string | undefined {
+  try {
+    return JSON.stringify(sanitizeForJson(value, new WeakSet()));
+  } catch {
+    return undefined;
+  }
+}
+
 async function redactSensitiveValue(
   value: unknown,
   timeout: number,
@@ -319,12 +400,7 @@ async function redactSensitiveValue(
     return redacted === undefined ? DROP : redacted;
   }
 
-  let encoded: string | undefined;
-  try {
-    encoded = JSON.stringify(value);
-  } catch {
-    encoded = undefined;
-  }
+  const encoded = stringifySensitiveValue(value);
   let serialized: string;
   if (typeof encoded === "string") {
     serialized = encoded;
@@ -350,26 +426,41 @@ async function redactObservabilityValue(
   value: unknown,
   timeout: number,
   cache: RedactionCache,
+  ancestors: ReadonlySet<object> = new Set(),
 ): Promise<unknown | typeof DROP> {
+  const leaf = normalizeJsonLeaf(value);
+  if (leaf !== value) {
+    return leaf;
+  }
   if (Array.isArray(value)) {
+    if (ancestors.has(value)) {
+      return "[Circular]";
+    }
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(value);
     const redactedItems = await Promise.all(
-      value.map((item) => redactObservabilityValue(item, timeout, cache)),
+      value.map((item) => redactObservabilityValue(item, timeout, cache, nextAncestors)),
     );
     return redactedItems.filter((item) => item !== DROP);
   }
   if (value && typeof value === "object") {
+    if (ancestors.has(value)) {
+      return "[Circular]";
+    }
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(value);
     const entries = await Promise.all(
       Object.entries(value as Record<string, unknown>).map(async ([key, item]) => {
         const safeItem = OBSERVABILITY_SENSITIVE_KEYS.has(key)
           ? await redactSensitiveValue(item, timeout, cache)
-          : await redactObservabilityValue(item, timeout, cache);
+          : await redactObservabilityValue(item, timeout, cache, nextAncestors);
         return [key, safeItem] as const;
       }),
     );
     const redacted: Record<string, unknown> = {};
     for (const [key, item] of entries) {
       if (item !== DROP) {
-        redacted[key] = item;
+        assignSafeProperty(redacted, key, item);
       }
     }
     return redacted;
@@ -405,10 +496,18 @@ export async function recordOpenClawObservability(
 ): Promise<CliResult> {
   const timeout = observabilityTimeoutMs();
   const safeEvent = await redactObservabilityRecord(event, timeout);
+  const serialized = safeJsonStringify(safeEvent);
+  if (serialized === undefined) {
+    return {
+      stdout: "",
+      stderr: "failed to serialize observability payload",
+      exitCode: 1,
+    };
+  }
   return callAgentSecCli(
     ["observability", "record", "--format", "json", "--stdin"],
     {
-      stdin: JSON.stringify(safeEvent),
+      stdin: serialized,
       timeout,
     },
   );
