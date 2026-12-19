@@ -1,15 +1,12 @@
 //! Inline interpreter-call extraction for Bash commands.
 //!
-//! A direct port of V1's `code_extractor.py`. A Bash command may carry a nested
-//! snippet in a different language, as in `python3 -c '...'`. Extraction pulls
-//! that snippet out and reports the language it is written in, so the scanner
-//! can load the right rule set before matching. The pattern, its group layout
-//! and the interpreter tables are those of V1.
+//! Recognise quoted interpreter arguments without evaluating shell input.
+//! Keep the Python shell-call extractor independent of shell tokenisation.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use fancy_regex::Regex;
-
+use crate::errors::CodeScanError;
 use crate::rules::Language;
 
 const PYTHON_SHELL_COMMAND_ARGUMENTS: &[(&str, &str, &str)] = &[
@@ -424,76 +421,162 @@ pub(crate) fn extract_python_shell_commands(code: &str) -> Vec<&str> {
     commands
 }
 
-/// Interpreters whose inline code is Bash.
-const SHELL_INTERPRETERS: &[&str] = &["bash", "sh", "zsh"];
-/// Interpreters whose inline code is Python.
-const PYTHON_INTERPRETERS: &[&str] = &["python", "python3"];
-
-/// Matches `[uv run [options]] <interpreter> -c '<code>'`.
-///
-/// Group 1 is the interpreter name, group 2 the opening quote, group 3 the
-/// escape-aware quoted code. The `(?s)` prefix is V1's `re.DOTALL`, letting the
-/// snippet span newlines. The pattern is a fixed literal, so compilation cannot
-/// fail.
-fn inline_regex() -> &'static Regex {
-    static INLINE: OnceLock<Regex> = OnceLock::new();
-    INLINE.get_or_init(|| {
-        Regex::new(concat!(
-            r"(?s)",
-            r"(?:^|\s)",
-            r"(?:uv\s+run\s+(?:--\w[\w-]*(?:\s+\S+)?\s+)*)?",
-            r"(bash|sh|zsh|python3?)\s+",
-            r"-c\s+",
-            r#"(["'])((?:\\.|(?!\2).)*)\2"#,
-        ))
-        .expect("inline extraction pattern is a valid regex")
-    })
+/// Byte offsets in the original UTF-8 input, excluding the quotes.
+struct Payload {
+    start: usize,
+    end: usize,
+    language: Language,
 }
 
-/// Extracts inline code from a shell command string.
-///
-/// Returns the snippet and the language it should be scanned as, or `None` when
-/// the command carries no recognised interpreter call. A match whose
-/// interpreter is outside both tables also yields `None`, exactly as V1: the
-/// pattern can only capture the listed interpreters, so this is unreachable
-/// today and stays defensive rather than becoming an error.
-///
-/// Returns the first matching payload; the scanner also scans the complete Bash input.
-pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
-    // The pattern is a fixed literal; a backtracking failure here would be a
-    // catastrophic-input problem, and returning `None` degrades to scanning the
-    // original command rather than propagating an error the caller cannot act on.
-    let captures = inline_regex().captures(command).ok().flatten()?;
-    let interpreter = captures.get(1)?.as_str();
-    let code = captures.get(3)?.as_str().to_owned();
-    if SHELL_INTERPRETERS.contains(&interpreter) {
-        Some((code, Language::Bash))
-    } else if PYTHON_INTERPRETERS.contains(&interpreter) {
-        // Shell double quotes consume these escapes before Python receives the source.
-        let code = if captures.get(2)?.as_str() == "\"" {
-            let mut decoded = String::with_capacity(code.len());
-            let mut chars = code.chars().peekable();
-            while let Some(ch) = chars.next() {
-                if ch == '\\'
-                    && let Some(&escaped) = chars.peek()
-                    && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
-                {
-                    chars.next();
-                    if escaped != '\n' {
-                        decoded.push(escaped);
-                    }
-                } else {
-                    decoded.push(ch);
-                }
-            }
-            decoded
-        } else {
-            code
-        };
-        Some((code, Language::Python))
+/// A double quote can enclose an interpreter payload or an ordinary argument.
+/// Substitutions open fresh shell contexts with their own quotes and comments.
+enum ShellFrame {
+    Double(Option<usize>),
+    Paren,
+    Backtick,
+}
+
+/// Match only the command prefix. An interpreter following `uv run` and its
+/// flags already starts at a word boundary. The shell walk owns the quotes.
+fn inline_prefix(input: &str) -> Option<(Language, usize)> {
+    static PREFIX: OnceLock<regex::Regex> = OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        regex::Regex::new(r#"^(?:bash|sh|zsh|python3?)[ \t\x0b\x0c]+-c\s+["']"#)
+            .expect("valid inline interpreter prefix")
+    });
+    let quote = prefix.find(input)?.end() - 1;
+    let language = if input.starts_with('p') {
+        Language::Python
     } else {
-        None
+        Language::Bash
+    };
+    Some((language, quote))
+}
+
+fn inline_payloads(command: &str) -> Vec<Payload> {
+    let bytes = command.as_bytes();
+    let mut stack = Vec::new();
+    let mut payloads: Vec<Payload> = Vec::new();
+    let mut boundary = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        // Only ASCII syntax is significant. Slice the string only at ASCII bytes.
+        let ch = bytes[i];
+        let quoted = matches!(stack.last(), Some(ShellFrame::Double(_)));
+        if ch == b'\\' {
+            // Escaped newlines do not start a new word or end an existing one.
+            boundary &= bytes.get(i + 1) == Some(&b'\n');
+            i += 2;
+            continue;
+        }
+        if ch == b'"' && quoted {
+            if let Some(ShellFrame::Double(Some(index))) = stack.pop() {
+                payloads[index].end = i;
+            }
+        } else if ch == b'`' {
+            if matches!(stack.last(), Some(ShellFrame::Backtick)) {
+                stack.pop();
+            } else {
+                stack.push(ShellFrame::Backtick);
+            }
+        } else if ch == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            stack.push(ShellFrame::Paren);
+            i += 1;
+        } else if !quoted {
+            if boundary && ch == b'#' {
+                i += command[i..].find('\n').unwrap_or(bytes.len() - i);
+                continue;
+            }
+            let mut slot = None;
+            if boundary
+                && matches!(ch, b'b' | b's' | b'z' | b'p')
+                && let Some((language, offset)) = inline_prefix(&command[i..])
+            {
+                i += offset;
+                // Reserve the slot now so nested substitutions retain source order.
+                slot = Some(payloads.len());
+                payloads.push(Payload {
+                    start: i + 1,
+                    end: 0,
+                    language,
+                });
+            }
+            match bytes[i] {
+                b'\'' => {
+                    // A backslash inside single quotes is just a backslash.
+                    let Some(end) = command[i + 1..].find('\'') else {
+                        break;
+                    };
+                    i += end + 1;
+                    if let Some(index) = slot {
+                        payloads[index].end = i;
+                    }
+                }
+                b'"' => stack.push(ShellFrame::Double(slot)),
+                b'(' => stack.push(ShellFrame::Paren),
+                b')' if matches!(stack.last(), Some(ShellFrame::Paren)) => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        boundary = bytes[i].is_ascii_whitespace() || b";|&(){}`".contains(&bytes[i]);
+        i += 1;
     }
+    payloads.retain(|p| p.end != 0);
+    payloads
+}
+
+impl Payload {
+    fn decode(self, command: &str) -> (Cow<'_, str>, Language) {
+        let code = &command[self.start..self.end];
+        if self.language != Language::Python
+            || command.as_bytes()[self.start - 1] != b'"'
+            || !code.contains('\\')
+        {
+            return (Cow::Borrowed(code), self.language);
+        }
+        // Shell double quotes consume these escapes before Python receives the source.
+        let mut decoded = String::with_capacity(code.len());
+        let mut chars = code.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\\'
+                && let Some(&escaped) = chars.peek()
+                && matches!(escaped, '"' | '\\' | '$' | '`' | '\n')
+            {
+                chars.next();
+                if escaped != '\n' {
+                    decoded.push(escaped);
+                }
+            } else {
+                decoded.push(ch);
+            }
+        }
+        (Cow::Owned(decoded), self.language)
+    }
+}
+
+/// Return the first payload for existing callers of the public extractor.
+pub fn extract_inline_code(command: &str) -> Option<(String, Language)> {
+    let (code, language) = inline_payloads(command).into_iter().next()?.decode(command);
+    Some((code.into_owned(), language))
+}
+
+pub(crate) fn extract_inline_blocks(
+    command: &str,
+) -> Result<Vec<(Cow<'_, str>, Language)>, CodeScanError> {
+    // Nested substitutions can make payloads overlap. Bound aggregate work
+    // before decoding, allowing at least one full RPC frame of payload text.
+    let mut remaining = command.len().max(4 * 1024 * 1024);
+    inline_payloads(command)
+        .into_iter()
+        .map(|payload| {
+            remaining = remaining
+                .checked_sub(payload.end - payload.start)
+                .ok_or(CodeScanError::EngineResource)?;
+            Ok(payload.decode(command))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -759,6 +842,73 @@ mod tests {
     }
 
     #[test]
+    fn inline_blocks_keep_source_order_across_shell_contexts() {
+        let code = r#"echo "literal python -c 'no' $(sh -c 'echo ok')";python3 -c "print(\"é\")"|zsh -c 'echo done'"#;
+        let blocks = extract_inline_blocks(code).unwrap();
+        let actual: Vec<_> = blocks
+            .iter()
+            .map(|(code, lang)| (code.as_ref(), *lang))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                ("echo ok", Language::Bash),
+                ("print(\"é\")", Language::Python),
+                ("echo done", Language::Bash)
+            ]
+        );
+        assert_eq!(
+            extract_inline_code(code),
+            Some(("echo ok".to_owned(), Language::Bash))
+        );
+        assert!(
+            extract_inline_blocks(r"echo \;python -c 'ignored'")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn inline_overlapping_payloads_cannot_multiply_the_scan_budget() {
+        let nested = format!(
+            "{}{}{}",
+            "python -c \"$(".repeat(128),
+            "x".repeat(32768),
+            ")\"".repeat(128)
+        );
+        assert!(matches!(
+            extract_inline_blocks(&nested),
+            Err(CodeScanError::EngineResource)
+        ));
+    }
+
+    #[test]
+    fn inline_nested_quotes_do_not_recurse_or_end_a_payload_early() {
+        let code = r#"python3 -c "$(python -c "print(1)")""#;
+        let blocks = extract_inline_blocks(code).unwrap();
+        assert_eq!(blocks[0].0, r#"$(python -c "print(1)")"#);
+        assert_eq!(blocks[1].0, "print(1)");
+        let prefix = "\"$(".repeat(1_200);
+        assert!(extract_inline_blocks(&prefix).unwrap().is_empty());
+        let deep = format!("echo {prefix}python3 -c 'print(1)'{}", ")\"".repeat(1_200));
+        assert_eq!(
+            extract_inline_code(&deep),
+            Some(("print(1)".to_owned(), Language::Python))
+        );
+    }
+
+    #[test]
+    fn later_inline_python_preserves_reordered_command_keywords() {
+        let blocks = extract_inline_blocks(
+            r#"sh -c 'echo first';python3 -c 'subprocess.run(check=True, args="echo second")'"#,
+        )
+        .unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[1].1, Language::Python);
+        assert_eq!(extract_python_shell_commands(&blocks[1].0), ["echo second"]);
+    }
+
+    #[test]
     fn bash_dash_c_reports_bash() {
         assert_eq!(
             extract_inline_code(r#"bash -c "rm -rf /""#),
@@ -815,7 +965,6 @@ mod tests {
 
     #[test]
     fn newline_in_snippet_is_captured() {
-        // `re.DOTALL` lets `.` cross newlines, so a multi-line snippet is one match.
         assert_eq!(
             extract_inline_code("python3 -c 'import os\nos.getcwd()'"),
             Some(("import os\nos.getcwd()".to_owned(), Language::Python))
@@ -830,8 +979,6 @@ mod tests {
 
     #[test]
     fn interpreter_must_be_a_whole_token() {
-        // The leading `(?:^|\s)` anchor keeps `notpython` from matching as
-        // `python`, so a longer command name is not mistaken for an interpreter.
         assert_eq!(extract_inline_code(r#"notpython -c "x""#), None);
     }
 
