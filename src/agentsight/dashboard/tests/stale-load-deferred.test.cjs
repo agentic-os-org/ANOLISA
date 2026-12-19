@@ -1257,24 +1257,21 @@ test('skill metrics: a failed reload must not keep the previous report', async (
   calls.fetchSkillMetrics[0].resolve({ event_count: 7, loads: { total_loads: 1, loads: {} } });
   await firstLoad;
   await settle();
-  assert.ok(driver.slots[5].value, 'sanity: the first report must be stored');
+  const eventCount = (node) => node.props?.labelKey === 'skill.summary.eventCount';
+  assert.equal(findElement(driver.render(page).element, eventCount).props.value, '7');
 
-  // The agent filter changes (slot 2 is agentName); React re-runs the loader
-  // effect and the new request fails.
-  driver.slots[2].setter('alpha');
+  // The agent filter changes and the new request fails.
+  const select = findElement(driver.render(page).element, (node) => node.type === 'select');
+  select.props.onChange({ target: { value: 'alpha' } });
   rendered = driver.render(page);
   const secondLoad = rendered.effects[0]();
   assert.equal(calls.fetchSkillMetrics.length, 2, 'the filter change must re-issue the load');
   calls.fetchSkillMetrics[1].reject(new Error('boom'));
   await secondLoad;
-  await settle();
 
-  assert.equal(
-    driver.slots[5].value,
-    null,
-    "a failed reload must not keep the previous agent's/range's report under the new controls",
-  );
-  assert.equal(driver.slots[7].value, 'boom', 'the error banner must explain the newest failure');
+  const failed = driver.render(page).element;
+  assert.equal(findElement(failed, eventCount), null);
+  assert.ok(elementText(failed).includes('boom'), 'the error banner must explain the newest failure');
 });
 
 function renderSkillMetricsPage() {
@@ -1297,6 +1294,94 @@ function renderSkillMetricsPage() {
   assert.deepEqual(driver.slots[3].value, [], 'slot 3 must be agents');
   return { calls, driver, page, rendered };
 }
+
+for (const { name, change, request } of [
+  {
+    name: 'start time',
+    change: (tree) => {
+      const picker = findElement(tree, (node) => node.props?.label === 'common.startTime');
+      const picked = picker.props.value + 3_600_000;
+      picker.props.onChange(picked);
+      return picked;
+    },
+    request: (args, picked) => assert.equal(args[0], picked * 1_000_000),
+  },
+  {
+    name: 'end time',
+    change: (tree) => {
+      const picker = findElement(tree, (node) => node.props?.label === 'common.endTime');
+      const picked = picker.props.value - 3_600_000;
+      picker.props.onChange(picked);
+      return picked;
+    },
+    request: (args, picked) => assert.equal(args[1], picked * 1_000_000),
+  },
+  {
+    name: 'agent',
+    change: (tree) => findElement(tree, (node) => node.type === 'select')
+      .props.onChange({ target: { value: 'alpha' } }),
+    request: (args) => assert.equal(args[2], 'alpha'),
+  },
+  {
+    name: 'granularity',
+    change: (tree) => findElement(tree, (node) => node.type === 'button'
+      && node.children.includes('skill.hotness.week')).props.onClick(),
+    request: (args) => assert.equal(args[3], 'week'),
+  },
+]) {
+  test(`skill metrics: changing ${name} hides results for the previous selection`, async () => {
+    const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
+    const firstLoad = initial.effects[0]();
+    initial.effects[1]();
+    calls.fetchAgentNames[0].resolve(['alpha']);
+    calls.fetchSkillMetrics[0].resolve({
+      event_count: 7,
+      hotness: { rankings: [{ skill_name: 'previous-skill', total_rank: 1, total_loads: 2 }] },
+    });
+    await firstLoad;
+
+    const eventCount = (tree) => findElement(tree, (node) => node.props?.labelKey === 'skill.summary.eventCount');
+    const completed = driver.render(page).element;
+    assert.equal(eventCount(completed).props.value, '7');
+    assert.ok(elementText(completed).includes('previous-skill'));
+
+    const picked = change(completed);
+    const changed = driver.render(page);
+    assert.equal(eventCount(changed.element), null, 'hide unmatched results before the effect runs');
+    assert.ok(!elementText(changed.element).includes('previous-skill'));
+    const nextLoad = changed.effects[0]();
+    request(calls.fetchSkillMetrics[1].args, picked);
+
+    const pending = driver.render(page).element;
+    assert.equal(eventCount(pending), null);
+    assert.ok(elementText(pending).includes('common.querying'));
+    assert.ok(!elementText(pending).includes('common.noData'));
+    if (name === 'granularity') {
+      assert.ok(elementText(pending).includes('skill.hotness.day'), 'day stays selectable while loading');
+    }
+
+    calls.fetchSkillMetrics[1].resolve({ event_count: 11 });
+    await nextLoad;
+    assert.equal(eventCount(driver.render(page).element).props.value, '11');
+  });
+}
+
+test('skill metrics: Query for the same selection can show the last matching report', async () => {
+  const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
+  const firstLoad = initial.effects[0]();
+  calls.fetchSkillMetrics[0].resolve({ event_count: 7 });
+  await firstLoad;
+
+  const completed = driver.render(page).element;
+  const query = findElement(completed, (node) => node.type === 'button'
+    && node.children.includes('common.query'));
+  const refresh = query.props.onClick();
+  assert.deepEqual(calls.fetchSkillMetrics[1].args, calls.fetchSkillMetrics[0].args);
+  const pending = driver.render(page).element;
+  assert.equal(findElement(pending, (node) => node.props?.labelKey === 'skill.summary.eventCount').props.value, '7');
+  calls.fetchSkillMetrics[1].resolve({ event_count: 11 });
+  await refresh;
+});
 
 test('skill metrics: switching to a range without the selected agent resets to all agents', async () => {
   const { calls, driver, page, rendered: initial } = renderSkillMetricsPage();
