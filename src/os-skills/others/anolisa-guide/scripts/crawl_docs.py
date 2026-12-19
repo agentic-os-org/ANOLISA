@@ -10,7 +10,7 @@ import stat
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Tuple
 from urllib.parse import urljoin
@@ -408,7 +408,9 @@ def save_markdown_file(data, output_path):
     if not data or not isinstance(data.get('content'), str) or not data['content'].strip():
         raise ValueError("Markdown content is empty")
 
-    crawl_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Keep the offset: hosts and containers in other zones may read this cache.
+    # Starting from UTC also keeps a repeated daylight-saving hour unambiguous.
+    crawl_time = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     
     # 构建文件内容
     file_content = f"""# {data['title']}
