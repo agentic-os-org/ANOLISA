@@ -228,3 +228,11 @@ def test_rss_slope_none_renders_dash(
     rendered = output.read_text(encoding="utf-8")
     assert "斜率 —" in rendered
     assert "样本不足，无法计算滚动斜率" in rendered
+
+
+def test_utf8_signature_preserves_plot_time_axis(tmp_path):
+    from plot_metrics import read_metrics
+
+    path = tmp_path / "metrics.csv"
+    path.write_text("timestamp,rss_mb\n100,10\n103,15\n", encoding="utf-8-sig")
+    assert read_metrics(path)[1] == [0.0, 3.0]
