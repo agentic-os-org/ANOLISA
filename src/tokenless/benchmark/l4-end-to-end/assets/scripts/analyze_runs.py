@@ -572,6 +572,9 @@ def run_integrity(runs, hosts_map):
     every host: some arms survive from an earlier attempt that was re-run."""
 
     def ts(s):
+        # Only the report date must be host-independent (#12458).
+        # Using parse_report_instant here would change the gap and overlap
+        # verdicts of legacy runs with local, offset-free timestamps.
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
     out, durations = {}, []
@@ -1014,6 +1017,15 @@ def provenance(runs, hosts_map, aliases):
     return prov
 
 
+def parse_report_instant(value: str) -> datetime:
+    """Interpret offset-free metadata as UTC on every analysis host."""
+    # See also the timestamp filter in extract_tool_results.py.
+    instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if instant.tzinfo is None:
+        instant = instant.replace(tzinfo=timezone.utc)
+    return instant.astimezone(timezone.utc)
+
+
 def report_date(runs, hosts_map):
     """The run's own date (UTC, YYYY-MM-DD) from the latest arm run_metadata.
 
@@ -1026,12 +1038,16 @@ def report_date(runs, hosts_map):
             f"{runs}/{hdir}/out/repeat-{REPEAT}", "arm-[a-z]/run/run_metadata.json"
         ):
             try:
-                ended = json.load(open(mf)).get("ended_at")
-            except Exception:  # noqa: BLE001
+                with open(mf, encoding="utf-8") as metadata:
+                    ended = json.load(metadata).get("ended_at")
+                if not isinstance(ended, str):
+                    continue
+                instant = parse_report_instant(ended)
+            except (OSError, ValueError, AttributeError, OverflowError, RecursionError):
                 continue
-            if ended and (latest is None or ended > latest):
-                latest = ended
-    return latest[:10] if latest else datetime.now(timezone.utc).date().isoformat()
+            if latest is None or instant > latest:
+                latest = instant
+    return (latest or datetime.now(timezone.utc)).date().isoformat()
 
 
 def instance_count(runs, hosts_map):
