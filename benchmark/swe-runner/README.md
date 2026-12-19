@@ -419,6 +419,13 @@ SHA-256 of the current normalized predictions. If the file has changed,
 published `predictions.normalized.json`. Use a fresh `--output` directory to
 continue while you inspect the old snapshot.
 
+When reusing `--run-id`, keep the same patch for each completed instance.
+SWE-bench skips instances with a saved `report.json`. Before publishing new
+predictions, the runner compares each such instance's `patch.diff` with the
+requested patch byte for byte. If the file differs or cannot be verified,
+use a new `--run-id` to grade the patch without overwriting the old run.
+Instances without a report can still run.
+
 Default evaluation:
 
 ```bash

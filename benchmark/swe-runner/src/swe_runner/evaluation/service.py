@@ -126,6 +126,41 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     return normalized
 
 
+def _verify_completed_patches(output_dir: Path, run_id: str, predictions: dict[str, dict]) -> None:
+    """SWE-bench skips completed instances by path, without checking the patch."""
+    from swebench.harness.constants import LOG_REPORT, RUN_EVALUATION_LOG_DIR
+
+    logs = output_dir / RUN_EVALUATION_LOG_DIR
+    for prediction in predictions.values():
+        model = prediction.get("model_name_or_path")
+        instance = prediction.get("instance_id")
+        if not isinstance(model, str) or not isinstance(instance, str):
+            # Leave malformed harness metadata to the prediction loader.
+            continue
+        directory = logs / run_id / model.replace("/", "__") / instance
+        message = f"Cannot verify the completed patch for {instance} in run {run_id}. Use a fresh --run-id."
+        try:
+            (directory / LOG_REPORT).stat()
+        except FileNotFoundError:
+            continue  # An interrupted instance may have a patch but no result yet.
+        except OSError as exc:
+            raise PredictionInputError(message) from exc
+
+        patch = directory / "patch.diff"
+        try:
+            info = patch.lstat()
+            if not stat.S_ISREG(info.st_mode) or not directory.resolve().is_relative_to(logs.resolve()):
+                raise PredictionInputError(message)
+            # Text mode would silently equate LF and CRLF patches.
+            expected = prediction["model_patch"].encode("utf-8")
+            if info.st_size != len(expected) or patch.read_bytes() != expected:
+                raise PredictionInputError(
+                    f"The patch for {instance} differs from the one graded in run {run_id}. Use a fresh --run-id."
+                )
+        except OSError as exc:
+            raise PredictionInputError(message) from exc
+
+
 def _verified_snapshot_exists(snapshot: Path, digest: str) -> bool:
     """Keep a conflicting snapshot for inspection instead of grading or replacing it."""
     message = f"Cannot verify prediction snapshot {snapshot}. Use a fresh --output directory."
@@ -257,13 +292,14 @@ def run_evaluation(
     if not predictions:
         raise PredictionInputError(f"No usable model_patch in {preds_path}. Generate predictions before evaluating.")
     instance_ids = list(predictions)
+    output_dir = output_dir.resolve()
+    _verify_completed_patches(output_dir, run_id, predictions)
 
     from swebench import run_evaluation as swebench_run_evaluation
 
     _install_swebench_rootless_copy_patch()
     _ensure_docker_host_for_rootless_context()
 
-    output_dir = output_dir.resolve()
     # Use the validated in-memory data once; the content-addressed snapshot
     # keeps concurrent evaluations from changing the harness input.
     normalized_path = _save_normalized_predictions(output_dir, predictions)
