@@ -759,14 +759,20 @@ fn skill_ledger_latest_statuses(events: &[Value]) -> std::collections::BTreeMap<
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     for event in events {
-        if str_of(event, "result") != "succeeded" {
-            continue;
-        }
         if skill_ledger_command(event) != "check" {
             continue;
         }
         let skill_dir = request_str(event, "skill_dir");
-        if skill_dir.is_empty() || !seen.insert(skill_dir) {
+        if skill_dir.is_empty() {
+            // V2 audit projections carry no skill path, and a deny or tampered
+            // check exits 1 and is recorded as failed: count its verdict.
+            let verdict = result_str(event, "verdict");
+            if !verdict.is_empty() && verdict != "error" {
+                *counts.entry(verdict).or_insert(0) += 1;
+            }
+            continue;
+        }
+        if str_of(event, "result") != "succeeded" || !seen.insert(skill_dir) {
             continue;
         }
         let status = {
@@ -1034,6 +1040,30 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Skills tracked"), "{text}");
+    }
+
+    #[test]
+    fn v2_deny_and_drifted_checks_need_attention() {
+        let denied = scan_event(
+            "skill_ledger",
+            "failed",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": false, "exitCode": 1, "status": "deny", "verdict": "deny"},
+            }),
+        );
+        let drifted = scan_event(
+            "skill_ledger",
+            "succeeded",
+            &json!({
+                "request": {"command": "check", "skillCount": 1},
+                "result": {"success": true, "exitCode": 0, "status": "drifted", "verdict": "drifted"},
+            }),
+        );
+        let text = format_summary(&[denied], "last 24 hours");
+        assert!(text.contains("System Status: Needs attention"), "{text}");
+        let text = format_summary(&[drifted], "last 24 hours");
+        assert!(text.contains("Re-scan drifted skills"), "{text}");
     }
 
     #[test]
