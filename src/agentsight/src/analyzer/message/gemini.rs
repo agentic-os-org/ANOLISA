@@ -31,6 +31,14 @@
 
 use serde::{Deserialize, Serialize};
 
+fn deserialize_stop_sequences<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// Deserialize an optional JSON array without rejecting the enclosing request
 /// if an unexpected non-array wire value appears.
 fn deserialize_optional_array<'de, D>(
@@ -368,6 +376,7 @@ pub struct GeminiGenerationConfig {
         default,
         rename = "stopSequences",
         alias = "stop_sequences",
+        deserialize_with = "deserialize_stop_sequences",
         skip_serializing_if = "Option::is_none"
     )]
     pub stop_sequences: Option<Vec<String>>,
@@ -1179,6 +1188,32 @@ mod tests {
             config.stop_sequences.as_deref(),
             Some(&["END".to_string()][..])
         );
+    }
+
+    #[test]
+    fn malformed_stop_hints_do_not_hide_gemini_requests() {
+        for key in ["stopSequences", "stop_sequences"] {
+            for value in [
+                serde_json::json!("END"),
+                serde_json::json!(["END", 1]),
+                serde_json::json!(null),
+                serde_json::json!(["END"]),
+            ] {
+                let body = serde_json::json!({
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "tools": [{"googleSearch": {}}],
+                    "generationConfig": {"temperature": 0.4, (key): value}
+                });
+                let request = GeminiParser::parse_request(&body, "gemini-2.5-pro", false)
+                    .expect("optional hints must not invalidate the request");
+                assert_eq!(request.contents[0].parts[0].text.as_deref(), Some("hi"));
+                assert_eq!(request.tools.as_ref().map(Vec::len), Some(1));
+                let config = request.generation_config.expect("sampling config");
+                assert_eq!(config.temperature, Some(0.4));
+                let expected = serde_json::from_value::<Vec<String>>(value).ok();
+                assert_eq!(config.stop_sequences, expected);
+            }
+        }
     }
 
     #[test]
