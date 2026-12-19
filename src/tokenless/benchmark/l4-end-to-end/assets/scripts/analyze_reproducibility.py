@@ -96,9 +96,11 @@ def read_cell(runs, hdir, repeat, arm):
     excluded = set()
     with open(summary_path, encoding="utf-8") as summary:
         for line in summary:
-            start = re.search(r"sweep repeat=\d+ arms=([^ ]+)", line)
+            start = re.search(r"sweep repeat=(\d+) arms=([^ ]+)", line)
             if start:
-                active = arm in start.group(1).split(",")
+                if (start.group(1).lstrip("0") or "0") != str(repeat):
+                    return None
+                active = arm in start.group(2).split(",")
                 if active:
                     completed = in_arm = failed = False
                     excluded.clear()
