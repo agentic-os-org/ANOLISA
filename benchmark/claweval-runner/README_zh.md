@@ -165,6 +165,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 └── batch_summary.json     # 聚合汇总
 ```
 
+同一 trace 目录一次只能由一个批量评测写入。如果首次运行或另一次续跑仍在
+使用该目录，`--resume-from DIR` 会在读取检查点或启动 worker 之前以状态码 1
+退出。请等待当前评测退出后再重试，并使用支持加锁的文件系统。
+
 运行器在最终检查点、结果、会话映射和汇总都写入成功后才显示 `BATCH COMPLETE`。
 每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
 可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。

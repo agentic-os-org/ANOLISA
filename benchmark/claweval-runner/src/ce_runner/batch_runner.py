@@ -28,6 +28,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -116,8 +117,55 @@ def pass_at_k(n: int, c: int, k: int) -> float:
     return 1.0 - math.comb(n - c, k) / math.comb(n, k)
 
 
-def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
-              discover_tasks):
+def _reserve_trace_dir(directory: str, lifetime: ExitStack) -> None:
+    """Hold one writer from before checkpoint loading through final publication."""
+    try:
+        if os.name == "nt":
+            # A delete-on-close reservation also disappears on process exit.
+            flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+            fd = os.open(Path(directory) / ".batch.lock", flags, 0o600)
+            lifetime.callback(os.close, fd)
+        else:
+            import fcntl
+
+            # Every checkpoint is replaced, so lock the stable directory inode.
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            lifetime.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, FileExistsError):
+        log(
+            f"[ERROR] Batch directory already in use: {directory}. "
+            "Retry after the active batch exits."
+        )
+        sys.exit(1)
+    except OSError as error:
+        log(f"[ERROR] Cannot lock batch directory {directory}: {error}")
+        sys.exit(1)
+
+
+def run_batch(
+    args, get_judge_config, get_model_config, get_user_agent_config, discover_tasks
+):
+    """Run one batch with exclusive access to its output directory."""
+    with ExitStack() as lifetime:
+        _run_batch(
+            args,
+            get_judge_config,
+            get_model_config,
+            get_user_agent_config,
+            discover_tasks,
+            lifetime,
+        )
+
+
+def _run_batch(
+    args,
+    get_judge_config,
+    get_model_config,
+    get_user_agent_config,
+    discover_tasks,
+    lifetime: ExitStack,
+):
     """Execute batch of tasks with chunked parallel agent execution.
 
     Architecture (always-sandbox, chunked):
@@ -230,6 +278,7 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     yaml_to_task_id = dict(zip(task_yamls_unique, ordered_task_ids))
 
     if resume_dir:
+        _reserve_trace_dir(resume_dir, lifetime)
         try:
             retained_entries, pending_trials_by_task = load_resume_state(
                 resume_dir,
@@ -260,11 +309,15 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
             sys.exit(1)
 
     total_runs = len(task_yamls_unique) * trials
-    trace_dir = resume_dir or make_trace_dir(getattr(args, 'trace_prefix', 'openclaw'))
+    trace_dir = resume_dir
+    if not trace_dir:
+        trace_dir = make_trace_dir(getattr(args, "trace_prefix", "openclaw"))
+        _reserve_trace_dir(trace_dir, lifetime)
 
     # Mirror every log() call to <trace_dir>/batch.log for postmortem debug.
     batch_log_path = os.path.join(trace_dir, "batch.log")
     attach_log_file(batch_log_path)
+    lifetime.callback(detach_log_file)
     log(f"Batch log: {batch_log_path}")
 
     n_with_files = sum(1 for td in task_dirs if is_sandbox_task(os.path.join(td, "task.yaml")))
@@ -394,9 +447,12 @@ def run_batch(args, get_judge_config, get_model_config, get_user_agent_config,
     _current_setup_info = {"ref": None}
     _cleanup_done = {"done": False}
 
+    # Never let a deferred checkpoint write outlive the directory lock.
+    @lifetime.callback
     def _emergency_cleanup():
         if _cleanup_done["done"]:
             return
+        atexit.unregister(_emergency_cleanup)
         _cleanup_done["done"] = True
         try:
             _save_checkpoint()
