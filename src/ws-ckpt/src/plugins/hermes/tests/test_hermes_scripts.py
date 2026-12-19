@@ -8,6 +8,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -152,6 +153,55 @@ class TestHermesScripts(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), original_config)
                 self.assertEqual(self.link.resolve(), self.plugin)
                 self.assertTrue((self.skill / "SKILL.md").is_file())
+
+    def test_install_and_uninstall_find_hermes_in_detect_fallback_paths(self):
+        hermes_stub = Path(self.env["HERMES_BIN"])
+        # Preserve standard tools and GNU timeout without exposing a PATH hermes binary.
+        base_dirs = ["/usr/bin", "/bin"]
+        for tool_path in (sys.executable, shutil.which("timeout") or ""):
+            if tool_path:
+                parent = str(Path(tool_path).parent)
+                if parent not in base_dirs and not (Path(parent) / "hermes").exists():
+                    base_dirs.append(parent)
+        minimal_path = os.pathsep.join(base_dirs)
+
+        for label, rel_dir in (("local_bin", ".local/bin"), ("hermes_bin", "hermes home/bin")):
+            with self.subTest(location=label):
+                bin_dir = self.root / rel_dir
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                target = bin_dir / "hermes"
+                target.write_bytes(hermes_stub.read_bytes())
+                target.chmod(0o755)
+                self.addCleanup(lambda p=target: p.unlink(missing_ok=True))
+
+                env = {**self.env, "HERMES_BIN": "", "PATH": minimal_path, "TEST_HERMES_MODE": "success"}
+                for action, verb in (("install", "enable"), ("uninstall", "disable")):
+                    self.calls.unlink(missing_ok=True)
+                    if action == "install":
+                        self.skill.mkdir(parents=True, exist_ok=True)
+                        (self.skill / "SKILL.md").touch()
+                        self.config.write_text(
+                            "model: keep-model\nplugins:\n  enabled:\n    - ws-ckpt\n"
+                            "    - keep-plugin\n  ws-ckpt:\n    workspace: /work\n"
+                            "  keep-plugin:\n    option: keep-value\n"
+                        )
+                    proc = subprocess.run(
+                        ["bash", str(SCRIPTS / f"{action}-hermes.sh")],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertTrue(
+                        self.calls.exists(),
+                        f"{action}-hermes.sh did not find hermes in {rel_dir}: {proc.stdout}",
+                    )
+                    self.assertEqual(
+                        json.loads(self.calls.read_text())[:2],
+                        [["plugins", verb, "ws-ckpt"], str(self.home)],
+                    )
+                target.unlink(missing_ok=True)
 
 
 class TestHermesUninstallConfigCleanup(unittest.TestCase):
