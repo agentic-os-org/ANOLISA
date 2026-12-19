@@ -507,6 +507,29 @@ fn detects_html_documents_but_not_fragments() {
 }
 
 #[test]
+fn recognizes_complete_html_name_boundaries() {
+    for fragment in [
+        "<html-widget>partial</html-widget>",
+        "<html:div>partial</html:div>",
+        "<!doctype html5><div>partial</div>",
+        "<html",
+        "<!doctype html",
+        "<!doctype html/>",
+    ] {
+        assert_eq!(detect(fragment), ContentType::PlainText, "{fragment}");
+    }
+    for document in [
+        "<!DOCTYPE html><html><body>hi</body></html>",
+        "<!DOCTYPE HTML SYSTEM \"about:legacy-compat\"><html></html>",
+        "<html lang=\"en\"><body>hi</body></html>",
+        "<html/>",
+        "\u{feff}<HTML\n><body>hi</body></HTML>",
+    ] {
+        assert_eq!(detect(document), ContentType::Html, "{document}");
+    }
+}
+
+#[test]
 fn a_leading_mark_does_not_hide_the_other_domains() {
     // The mark is format, not content, for every domain's reader — the
     // HTML tokenizer just already had it fixed. Each of these is the
