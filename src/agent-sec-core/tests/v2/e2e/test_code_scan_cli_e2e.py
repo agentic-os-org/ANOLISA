@@ -1,6 +1,10 @@
 """Installed V2 CLI coverage for the daemon-backed code scanner."""
 
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -126,6 +130,105 @@ def test_python_commands_reuse_native_shell_findings(daemon, code, language, com
     assert result["verdict"] == native["verdict"]
     assert result["findings"] == native["findings"]
     assert result["summary"] == native["summary"].replace("bash code", "python code")
+
+
+@pytest.mark.parametrize(
+    "command, expected_evidence",
+    [
+        ("rm -f -r /home/user", ["rm -f -r"]),
+        (
+            "rm --interactive=never --force --recursive /home/user",
+            ["rm --interactive=never --force --recursive"],
+        ),
+        ("sudo rm --force -r /tmp/build", ["rm --force -r"]),
+        ("rm -rf /a; rm -r /b", ["rm -rf", "rm -r"]),
+        ("printf %s 'rm -f -r example-directory'", []),
+        ("printf '%s' \"rm --force --recursive example-directory\"", []),
+        ("printf '%s\\n' 'ls && rm -rf /tmp'", []),
+        ("rm -- -r file.txt", []),
+    ],
+)
+def test_recursive_delete_matches_command_invocations_only(
+    daemon, command, expected_evidence
+):
+    result = daemon.request("scan-code", "--code", command, "--language", "bash")
+    assert result["ok"] is True
+    findings = [
+        finding
+        for finding in result["findings"]
+        if finding["rule_id"] == "shell-recursive-delete"
+    ]
+    if expected_evidence:
+        assert len(findings) == 1
+        assert findings[0]["evidence"] == expected_evidence
+    else:
+        assert findings == []
+
+
+def test_qwen_hook_blocks_recursive_delete_invocations(daemon, tmp_path):
+    """Send input only to the Qwen hook, backed by the isolated V2 daemon."""
+    if os.environ.get("CODE_SCANNER_E2E_RUNTIME") == "v2":
+        # RPM and source builds expose /opt assets. Raw uses the adapter tree.
+        roots = [
+            Path("/opt/agent-sec/qwen-code-extension"),
+            Path("/usr/local/share/anolisa/adapters/sec-core/qwencode"),
+        ]
+        installed = [root for root in roots if (root / "qwen-extension.json").is_file()]
+        assert len(installed) == 1, f"unexpected Qwen roots: {installed}"
+        extension = installed[0]
+    else:
+        extension = Path(__file__).resolve().parents[3] / "qwen-code-extension"
+
+    hook = extension / "hooks" / "code_scanner_hook.py"
+    env = dict(
+        os.environ,
+        AGENT_SEC_DAEMON_SOCKET=str(daemon.socket_path),
+        CODE_SCANNER_HOOK_ENABLED="true",
+        CODE_SCANNER_MODE="block",
+    )
+    env.pop("PYTHONPATH", None)
+
+    def run_code_scan(command):
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": "qwen-e2e-session",
+            "tool_name": "run_shell_command",
+            "tool_input": {"command": command},
+            "tool_call_id": "call-code-scan",
+        }
+        proc = subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd=tmp_path,
+            timeout=15,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout)
+
+    for command in (
+        "rm -rf /home/user",
+        "rm --force --recursive /home/user",
+        "rm -f -r /home/user",
+        "rm --interactive=never --force --recursive /home/user",
+        "sudo rm --force -r /tmp/build",
+    ):
+        output = run_code_scan(command)
+        assert "hookSpecificOutput" in output, (command, output)
+        decision = output["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        assert "shell-recursive-delete" in decision["permissionDecisionReason"]
+
+    for command in (
+        "printf %s 'rm -f -r example-directory'",
+        "printf '%s' \"rm --force --recursive example-directory\"",
+        "echo 'rm -rf /tmp/build'",
+    ):
+        assert run_code_scan(command) == {}
 
 
 @pytest.mark.parametrize(
