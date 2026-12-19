@@ -1,9 +1,10 @@
 //! Schema input/output examples; use `-- --nocapture` to display comparisons.
 //! Regenerate intentional changes with `REGEN_GOLDENS=1`, then review the diff.
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use serde_json::Value;
+use tokenless_ccr::InMemoryStore;
 use tokenless_schema::SchemaCompressor;
 
 fn print_case(category: &str, name: &str, input: &str, output: &str) {
@@ -42,9 +43,18 @@ fn schema_goldens() {
         let input = fs::read_to_string(&input_path)
             .unwrap_or_else(|error| panic!("read {}: {error}", input_path.display()));
         let value: Value = serde_json::from_str(&input).unwrap();
-        let compressor = SchemaCompressor::new();
+        let compressor = if name == "github_create_issue" {
+            // This fixture fits the public limits and would overflow limits
+            // reduced in advance to reserve recovery text.
+            SchemaCompressor::new().with_stash_store(Arc::new(InMemoryStore::new()))
+        } else {
+            SchemaCompressor::new()
+        };
         let mut compressed = compressor.compress(&value);
         assert_eq!(compressed, compressor.compress(&value));
+        if name == "github_create_issue" {
+            assert_eq!(compressor.stash_writes(), 0, "{name}");
+        }
         // Dependency feature unification can change map insertion order.
         compressed.sort_all_objects();
         let output = serde_json::to_string_pretty(&compressed).unwrap() + "\n";

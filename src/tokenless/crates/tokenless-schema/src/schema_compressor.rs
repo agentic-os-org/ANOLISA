@@ -461,13 +461,13 @@ impl SchemaCompressor {
         }
     }
 
-    /// Intelligently truncate a description string. When a stash store is
-    /// attached, the verbatim original `desc` (including markdown, before
-    /// stripping) is stashed and a recovery instruction is appended so
-    /// the LLM can retrieve the full original; the stash suffix length is
-    /// reserved from `max_len` so the result still honors the limit. On stash
-    /// failure the suffix is dropped (lossy truncation, the pre-stash
-    /// behavior).
+    /// Clean a description and return the cleaned text unchanged and without
+    /// stashing if it fits within the `max_len` character ceiling.
+    ///
+    /// When truncation is necessary and recovery is available, reserve space
+    /// for the recovery instruction within `max_len`. If a stash store is
+    /// attached and the instruction fits, stash the verbatim original `desc`
+    /// and append the instruction. If the write fails, omit the instruction.
     pub fn truncate_description(&self, desc: &str, max_len: usize) -> String {
         // Trim whitespace
         let mut text = desc.trim().to_string();
@@ -479,6 +479,13 @@ impl SchemaCompressor {
 
         text = WHITESPACE_RE.replace_all(&text, " ").to_string();
         text = text.trim().to_string();
+
+        // Count characters so multibyte text such as CJK can use the full
+        // limit. Markdown stripping is lossy and outside the reversible
+        // truncation path, so cleaning alone does not write to the stash.
+        if text.chars().count() <= max_len {
+            return text;
+        }
 
         // When stash is attached, reserve room for the retrievable suffix so
         // the final string still fits `max_len`. Fit is checked before any
@@ -494,13 +501,6 @@ impl SchemaCompressor {
         } else {
             max_len
         };
-
-        // If already within limit, return as-is (use char count, not byte length).
-        // No truncation → nothing stashed (markdown stripping's loss is
-        // pre-existing behavior, out of scope for the reversible-truncation path).
-        if text.chars().count() <= effective_max {
-            return text;
-        }
 
         // Truncation will happen. Stash the ORIGINAL desc (verbatim, with
         // markdown) so retrieval yields the unredacted original verbatim.
@@ -528,7 +528,7 @@ impl SchemaCompressor {
         // correct byte offsets even for multi-byte text (CJK, emoji, etc.).
         let min_target = (effective_max as f64 * 0.5) as usize;
         let min_pos = char_index(&text, min_target);
-        let max_pos = char_index(&text, effective_max.min(text.chars().count()));
+        let max_pos = char_index(&text, effective_max);
         let search_range = &text[min_pos..max_pos];
 
         // Look for sentence endings: . 。 ！ ？
@@ -546,8 +546,7 @@ impl SchemaCompressor {
             text[..pos].trim().to_string()
         } else {
             // No sentence boundary found, hard truncate at effective_max.
-            let truncate_pos = char_index(&text, effective_max);
-            text[..truncate_pos].trim().to_string()
+            text[..max_pos].trim().to_string()
         };
 
         match stash_key {

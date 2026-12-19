@@ -250,7 +250,8 @@ CLI's same-user trust boundary.
 Schema description truncation **is** stashed when a store is attached (CLI
 default): `SchemaCompressor::truncate_description` writes the verbatim
 original and appends the declared recovery instruction. It stays lossy only when
-stash is off or the stash write fails.
+stash is off or the stash write fails. Descriptions whose cleaned form already
+fits the configured character limit are neither truncated nor stashed.
 
 ## Mapping to Headroom CCR
 
