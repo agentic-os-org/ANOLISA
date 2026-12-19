@@ -3,6 +3,7 @@
 //! Preserve diagnostics and unknown content while compacting recognized layout and retrievable progress.
 
 mod build_steps;
+mod buildkit;
 mod classify;
 mod ctest;
 mod gradle;
@@ -414,6 +415,7 @@ fn render_marker(
 
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
+    Buildkit,
     Pnpm,
     Maven,
     Gradle,
@@ -457,6 +459,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
     scope::is_any_compacted(
         lines,
         &[
+            buildkit::HEADER,
             gradle::HEADER,
             ctest::HEADER,
             build_steps::CMAKE_HEADER,
@@ -476,6 +479,10 @@ fn plan_stage1(
     mode: BuildLogMode,
 ) -> Stage1Plan {
     match route {
+        DetectedRoute::Stage1(Stage1Selection::Buildkit) => Stage1Plan {
+            layouts: buildkit::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
             let mut layouts = plan.layouts;
@@ -701,6 +708,7 @@ fn detect_log(input: &str) -> DetectedLog {
 
 fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let mut sample = sample_lines(input);
+    let buildkit = buildkit::detect(&sample);
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
     let ctest = ctest::detect(&sample);
@@ -713,7 +721,9 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
             line.pop();
         }
     }
-    let route = if pnpm::detect(&sample) {
+    let route = if buildkit {
+        Some(DetectedRoute::Stage1(Stage1Selection::Buildkit))
+    } else if pnpm::detect(&sample) {
         Some(DetectedRoute::Stage1(Stage1Selection::Pnpm))
     } else if maven {
         Some(DetectedRoute::Stage1(Stage1Selection::Maven))
