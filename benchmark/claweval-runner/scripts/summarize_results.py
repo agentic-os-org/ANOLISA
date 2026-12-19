@@ -62,6 +62,7 @@ except ImportError:
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
 DEFAULT_BASE_DIR = REPO_DIR
+_ASCII_FS = os.name == "posix" and sys.getfilesystemencoding() == "ascii"
 
 
 def find_latest_trace_dir(base: Path) -> Path | None:
@@ -83,7 +84,11 @@ def resolve_input(args) -> Path:
         with open(config_path, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
         defaults = cfg.get("defaults", {})
-        traces = config_path.parent / defaults.get("trace_dir", "traces")
+        trace_dir = defaults.get("trace_dir", "traces")
+        if _ASCII_FS:
+            # Represent the UTF-8 filename bytes the same way Python decodes argv.
+            trace_dir = os.fsdecode(trace_dir.encode("utf-8"))
+        traces = config_path.parent / trace_dir
 
     latest = find_latest_batch_dir(traces)
     if latest:
@@ -196,7 +201,11 @@ def main():
                         parser.error(f"--output would overwrite input file {source}")
                 f.truncate(0)
             f.write(output)
-        print(f"Written to {args.output}")
+        display_path = args.output
+        if _ASCII_FS:
+            # Recover the original bytes for display only, after the file is closed.
+            display_path = os.fsencode(display_path).decode("utf-8", "backslashreplace")
+        print(f"Written to {display_path}")
     else:
         print(output)
 
