@@ -71,6 +71,7 @@ fn claude_usage_snapshots_are_scoped_to_each_request() {
     for (first, second, expected) in [
         (Some("req-A"), "req-B", 140),
         (Some("req-A"), "req-A", 40),
+        (None, "req-B", 140),
         (None, "", 40),
     ] {
         let mut a = record(Some("msg-1"), json!({"input_tokens":100}));

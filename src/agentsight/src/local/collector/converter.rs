@@ -15,6 +15,7 @@ use agentsight_atif::{
     ATIF_SCHEMA_VERSION, Agent, AtifTrajectory, FinalMetrics, Metrics, Observation,
     ObservationResult, Step, StepSource, ToolCall, declared_tool_failure, is_error_extra,
 };
+use agentsight_trajectory_collector::atif::superseded_claude_usage;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
@@ -343,23 +344,11 @@ fn convert_content_with_source(content: &str, claude_path: bool) -> anyhow::Resu
                     prompt_token_ids: None,
                     extra: None,
                 });
-                // Only a valid snapshot from the same Claude request can
-                // supersede usage for a split assistant message.
                 if claude_snapshots
-                    && metrics.is_some()
-                    && let Some(id) = event
-                        .pointer("/message/id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty())
+                    && let Some(previous) =
+                        superseded_claude_usage(&mut usage_owners, &event, steps.len())
                 {
-                    let request = event["requestId"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map(String::from);
-                    let key = (id.to_string(), request);
-                    if let Some(previous) = usage_owners.insert(key, steps.len()) {
-                        steps[previous].metrics = None;
-                    }
+                    steps[previous].metrics = None;
                 }
 
                 step_id += 1;
