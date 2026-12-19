@@ -328,11 +328,7 @@ fn render_approval_journal_panel(
             ),
         ]));
         if let Some(assessment) = entry.assessment {
-            for row in approval_assessment_summary_rows(
-                i18n,
-                assessment,
-                inner.width.saturating_sub(2) as usize,
-            ) {
+            for row in approval_assessment_summary_rows(i18n, assessment, inner.width as usize) {
                 lines.push(Line::from(row));
             }
         }
@@ -418,7 +414,7 @@ fn render_approval_journal_panel(
                 approval_journal_preview_label(i18n, entry.subject),
                 entry.preview
             ),
-            inner.width.saturating_sub(2) as usize,
+            inner.width as usize,
             2,
         ) {
             lines.push(Line::from(row));
