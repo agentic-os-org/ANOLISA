@@ -3280,11 +3280,11 @@ mod tests {
         let reg_link = dir.path().join("user-ws");
         std::os::unix::fs::symlink(&live, &reg_link).unwrap();
 
-        // Block `index_store::save(&snap_dir, &index)` by placing a directory at
-        // `<INDEX_FILE>.tmp` (works identically for both root and non-root).
+        // Block `index_store::save(&snap_dir, &index)` using the shared
+        // atomic rename failure hook (works identically for root and non-root).
         let snap_dir = state.index_dir(ws_id);
-        std::fs::create_dir_all(snap_dir.join(format!("{}.tmp", ws_ckpt_common::INDEX_FILE)))
-            .unwrap();
+        let index_path = snap_dir.join(ws_ckpt_common::INDEX_FILE);
+        ws_ckpt_common::persist::test_support::fail_next_atomic_rename(&index_path);
 
         let err = adopt_existing_subvol(&state, ws_id, reg_link)
             .await
