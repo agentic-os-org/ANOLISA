@@ -92,6 +92,15 @@ python3 -m pip install /absolute/artifacts/anolisa_aw_sdk_claude-0.3.1-py3-none-
 收到取消信号后，请让回调尽快返回。回调返回前会一直占用名额，即使调用
 `stop()` 和 `start()` 重启实例或实例自动重连也是如此。4 个名额都被占用时，新审批请求会等待空闲名额。
 
+### 标记同步工具的执行线程
+
+对已准入的 `call: "sync"` 工具，调用
+`ProfileSource.probe(profile, thread_carrier=carrier, session_epoch=epoch)`。
+宿主持有 `SessionCarrier` 或 `TidCarrier`。将 `epoch` 设为派发时的会话代次，或传入按会话 ID
+查询代次的同步函数。请让工具返回已完成的结果。若返回可等待对象或迭代器，Python 会在恢复线程标记后
+抛出 `source_target_call_shape_mismatch`。原生回退、异步目标和迭代器目标均跳过标记。
+详见[同步工具的线程标记约定](native-sdk.md#标记同步工具的执行线程)。
+
 ### 在专用 Python 线程执行文件操作
 
 将 [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py) 复制到应用。

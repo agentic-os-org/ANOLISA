@@ -307,6 +307,20 @@ sha256sum /opt/app/profiles/tools.json
 将其复制到已安装 AW SDK 的应用目录，按实际入口调整包名、版本与参数映射（示例假设 `app-tools@1.0.0`
 导出同步 `run(input)`），在无同名 `tools.json` 的目录执行 `node custom-profile.mjs && sha256sum tools.json`。
 
+### 标记同步工具的执行线程
+
+线程标记默认关闭。启用时，向 `ProfileSource.probe()` 同时传入两个参数。
+Python 使用 `thread_carrier` 和 `session_epoch`，TypeScript 使用 `threadCarrier` 和 `sessionEpoch`。
+宿主持有 `SessionCarrier` 或 [`TidCarrier`](../providers/sec-core.md#自定义-sdk-工具的线程归属)，
+并保持载体可用，直至所有调用结束。传入派发时的非空白 epoch 字符串，或提供按已准入会话 ID
+返回该字符串的同步函数。
+
+SDK 仅在已准入的 `call: "sync"` 工具执行期间标记调用线程。工具返回或抛出异常时，SDK 恢复原标记。
+调用被拒绝、进入 `native_fallback` 或目标为 `async`、`sync_iter`、`async_iter` 时，
+SDK 跳过 epoch 查询和标记发布。请让工具返回已完成的结果。若已标记的工具返回可等待对象、
+Promise 或迭代器，SDK 会在工具执行后报错。若异常的 `tool_executed`（Python）
+或 `toolExecuted`（TypeScript）为 true，请勿重试该工具。
+
 ### 验证顺序与边界事项
 
 - **固定阶段顺序**：双语言 SDK 均按 `probe()`（检查声明与已加载目标）-> `install()`（安装导入钩子）->

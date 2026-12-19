@@ -106,6 +106,16 @@ A cancelled callback keeps its slot until it returns, even after a restart
 with `stop()` and `start()` or a reconnect. If all four slots are in use,
 new prompts wait for a free slot.
 
+### Mark a synchronous profile tool
+
+For an admitted `call: "sync"` tool, use
+`ProfileSource.probe(profile, thread_carrier=carrier, session_epoch=epoch)`.
+The host owns the `SessionCarrier` or `TidCarrier`. Set `epoch` to the dispatch
+epoch or a synchronous function of the session ID. Return a completed result.
+Python rejects awaitables and iterators with `source_target_call_shape_mismatch`
+after it restores the thread marker. Native fallback and asynchronous or
+iterator targets skip marking. See the [profile tool contract](native-sdk.md#mark-synchronous-profile-tools).
+
 ### Run file operations on a dedicated Python thread
 
 Copy [tool_worker.py](../../../../../src/aw/sdk/python/examples/tool_worker.py)

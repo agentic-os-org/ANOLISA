@@ -71,6 +71,13 @@ the `session_id`. Keep that epoch through `session.end`. Call the carrier inside
 the tool body after `tool.before`. Keep the Task, session and map available
 until all attributed children finish.
 
+If [`ProfileSource`](../deployment/native-sdk.md#mark-synchronous-profile-tools)
+wraps the admitted `call: "sync"` tool, pass the host's `TidCarrier` and dispatch
+epoch to `probe()` as `thread_carrier` and `session_epoch` (Python) or
+`threadCarrier` and `sessionEpoch` (TypeScript). Omit the manual carrier call
+shown below for that tool. Return a completed result. Native fallback and
+asynchronous or iterator targets skip publication.
+
 The SDK writes the process and thread IDs visible to the worker. Use the host
 PID namespace for consumers that compare host IDs. To use a different PID
 namespace, the launcher must supply a separate, zeroed map for each process
