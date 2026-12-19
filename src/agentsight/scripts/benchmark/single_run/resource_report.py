@@ -160,23 +160,29 @@ def drops_require_failure(probe_drop_phases: dict[str, dict[str, float]]) -> boo
 
 
 def _counts_agree(capture: dict[str, Any], sent: int) -> bool:
-    # Older artifacts only carry ratios. make_report divides each count by sent.
+    if type(sent) is not int or sent <= 0:
+        return False
+    # make_report uses len(expected) or 1, which equals sent for positive loads.
     previous = sent
     for field, ratio in (
         ("matched", "match_ratio"),
         ("complete", "completeness_ratio"),
         ("token_correct", "token_accuracy"),
     ):
+        value = capture.get(ratio)
+        check_ratio = ratio != "match_ratio" or (field in capture and ratio in capture)
+        if check_ratio and type(value) not in (int, float):
+            return False
         if field in capture:
             count = capture[field]
             if type(count) is not int or not 0 <= count <= previous:
                 return False
-            if ratio in capture and (
-                type(capture[ratio]) not in (int, float) or capture[ratio] != count / sent
-            ):
+            # make_report uses the same division and Python JSON preserves the float.
+            if check_ratio and value != count / sent:
                 return False
             previous = count
-        elif ratio != "match_ratio" and capture[ratio] > previous / sent:
+        # Older artifacts can carry ratios without the corresponding counts.
+        elif check_ratio and not 0 <= value <= previous / sent:
             return False
     return True
 
