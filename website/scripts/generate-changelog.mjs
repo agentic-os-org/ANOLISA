@@ -7,7 +7,8 @@ for (const sourceRoot of ['src', 'distribution']) {
   const root = path.join(repoRoot, sourceRoot);
   if (!(await exists(root))) continue;
   componentChangelogs.push(
-    ...(await walkFiles(root, (file) => path.basename(file) === 'CHANGELOG.md'))
+    // Only component roots publish changelogs, so never read below them.
+    ...(await walkFiles(root, (file) => path.basename(file) === 'CHANGELOG.md', {maxDepth: 2}))
       .filter((file) => path.relative(root, file).split(path.sep).length === 2),
   );
 }

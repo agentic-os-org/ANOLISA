@@ -25,13 +25,15 @@ export async function writeGenerated(relativePath, content) {
   await writeFile(outputPath, content);
 }
 
-export async function walkFiles(root, predicate = () => true) {
+// maxDepth counts directory levels whose entries are listed; 1 lists only root.
+export async function walkFiles(root, predicate = () => true, {maxDepth = Infinity} = {}) {
   const entries = await readdir(root, {withFileTypes: true});
   const files = [];
   for (const entry of entries) {
     const entryPath = path.join(root, entry.name);
-    if (entry.isDirectory()) files.push(...(await walkFiles(entryPath, predicate)));
-    else if (predicate(entryPath)) files.push(entryPath);
+    if (entry.isDirectory()) {
+      if (maxDepth > 1) files.push(...(await walkFiles(entryPath, predicate, {maxDepth: maxDepth - 1})));
+    } else if (predicate(entryPath)) files.push(entryPath);
   }
   return files.sort();
 }
