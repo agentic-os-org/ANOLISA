@@ -24,6 +24,8 @@ pub(super) struct Instance {
 enum Action {
     /// Install native startup wiring or configured SDK profile bootstrap files
     Setup(Setup),
+    /// Replace AW with the configured application and connect its SDK profiles directly
+    Exec(Exec),
     /// Prepare bridge assets for the calling application's native factory
     Prepare(PrepareCommand),
     /// Release the calling application's registration and staged bridge assets
@@ -45,7 +47,7 @@ struct PrepareCommand {
 }
 
 #[derive(Args, Debug, PartialEq)]
-struct Prepare {
+struct Target {
     /// Shared configuration
     #[arg(long, default_value = "aw.yaml", value_name = "FILE")]
     config: String,
@@ -55,6 +57,24 @@ struct Prepare {
     /// Generated target and Provider binding for an aw/v1alpha2 policy
     #[arg(long, value_name = "FILE")]
     binding: Option<String>,
+}
+
+#[derive(Args, Debug, PartialEq)]
+struct Exec {
+    #[command(flatten)]
+    target: Target,
+    /// Private startup directory (0700). Use a fresh directory for each launch
+    #[arg(long, value_name = "ABS_DIR")]
+    directory: String,
+    /// Append literal arguments to the configured application command
+    #[arg(last = true, value_name = "ARGS")]
+    arguments: Vec<String>,
+}
+
+#[derive(Args, Debug, PartialEq)]
+struct Prepare {
+    #[command(flatten)]
+    target: Target,
     /// Existing native settings file
     #[arg(long)]
     native_settings: Option<String>,
@@ -100,12 +120,22 @@ struct SdkList {
 
 pub(super) fn run(value: Instance) -> Result<Exit> {
     match value.action {
+        Some(Action::Exec(value)) => {
+            let mut args = options([
+                ("config", Some(value.target.config)),
+                ("agent", Some(value.target.agent)),
+                ("binding", value.target.binding),
+                ("directory", Some(value.directory)),
+            ]);
+            args.native = value.arguments;
+            crate::cli::dispatch("native-exec", &args)
+        }
         Some(Action::Setup(value)) => crate::runtime(
             "native-setup",
             &options([
-                ("config", Some(value.prepare.config)),
-                ("agent", Some(value.prepare.agent)),
-                ("binding", value.prepare.binding),
+                ("config", Some(value.prepare.target.config)),
+                ("agent", Some(value.prepare.target.agent)),
+                ("binding", value.prepare.target.binding),
                 ("directory", Some(value.directory)),
                 ("remove", value.remove.then(|| "true".into())),
                 ("native-settings", value.prepare.native_settings),
@@ -116,9 +146,9 @@ pub(super) fn run(value: Instance) -> Result<Exit> {
         Some(Action::Prepare(value)) => crate::runtime(
             "native-prepare",
             &options([
-                ("config", Some(value.native.config)),
-                ("agent", Some(value.native.agent)),
-                ("binding", value.native.binding),
+                ("config", Some(value.native.target.config)),
+                ("agent", Some(value.native.target.agent)),
+                ("binding", value.native.target.binding),
                 ("native-settings", value.native.native_settings),
                 ("native-profile", value.native.native_profile),
                 ("native-state-dir", value.native.native_state_dir),
@@ -181,8 +211,47 @@ mod tests {
         let Some(Action::Setup(value)) = value.action else {
             panic!("expected setup")
         };
-        assert_eq!(value.prepare.config, "aw.yaml");
+        assert_eq!(value.prepare.target.config, "aw.yaml");
         assert_eq!(value.directory, "/private");
+    }
+
+    #[test]
+    fn exec_accepts_only_profile_options_and_preserves_literal_arguments() {
+        let base = [
+            "aw",
+            "instance",
+            "exec",
+            "--agent",
+            "app",
+            "--directory",
+            "/private",
+        ];
+        let mut argv = base.to_vec();
+        argv.extend([
+            "--binding",
+            "binding.json",
+            "--",
+            "--help",
+            "--agent",
+            "two words",
+            "--",
+        ]);
+        let Some(Action::Exec(value)) = parse(&argv).unwrap().action else {
+            panic!("expected exec")
+        };
+        assert_eq!(value.target.config, "aw.yaml");
+        assert_eq!(value.target.agent, "app");
+        assert_eq!(value.target.binding.as_deref(), Some("binding.json"));
+        assert_eq!(value.directory, "/private");
+        assert_eq!(value.arguments, ["--help", "--agent", "two words", "--"]);
+        assert!(parse(&base).is_ok());
+        assert!(parse(&base[..5]).is_err());
+        assert!(parse(&["aw", "instance", "exec", "--directory", "/private"]).is_err());
+        for option in ["--remove", "--native-profile", "--reloadable", "literal"] {
+            let mut argv = base.to_vec();
+            argv.push(option);
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
     }
 
     #[test]

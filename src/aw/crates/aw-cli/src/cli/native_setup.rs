@@ -1,7 +1,13 @@
 //! Explicit startup installation creates only caller-selected, privately owned assets.
 
-use super::{Arguments, Exit, Result};
+use super::{
+    profile_launch::{self, Deployment, Startup},
+    Arguments, Exit, Result,
+};
 use aw_adapter::attachment::bootstrap;
+use aw_contracts::deployment::Availability;
+use aw_core::admission::{AdmissionEngine, AdmissionInput};
+use aw_exec::{CommandSpec, PackageLeases};
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
@@ -10,9 +16,13 @@ use std::{
     io::Write,
     os::{
         fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            process::CommandExt,
+        },
     },
     path::{Path, PathBuf},
+    process::Command,
 };
 
 struct Installation {
@@ -166,6 +176,79 @@ fn selected_path(args: &Arguments, flag: &str) -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
+fn load(args: &Arguments, target: &str) -> Result<(PathBuf, Vec<u8>, AdmissionInput)> {
+    let configuration = Path::new(args.required("--config")?).canonicalize()?;
+    let bytes =
+        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
+            .bytes;
+    let input = AdmissionEngine::new()?.load(&bytes, target)?;
+    Ok((configuration, bytes, input))
+}
+
+fn prepare_profiles(
+    args: &Arguments,
+    input: AdmissionInput,
+    permission_mask: u32,
+) -> Result<(Installation, Deployment)> {
+    let requirements =
+        aw_config::requirements::project(input.configuration(), args.required("--agent")?)?;
+    let availability = aw_core::descriptor::availability(&requirements, true);
+    let deployment = profile_launch::compile(input, availability)?;
+    let installation = Installation::open(Path::new(args.required("--directory")?), false)?;
+    if installation.directory.metadata()?.mode() & permission_mask != 0o700 {
+        return Err("instrumentation startup directory must be private (0700)".into());
+    }
+    Ok((installation, deployment))
+}
+
+pub(super) fn exec(args: &Arguments) -> Result<Exit> {
+    args.check(&["--config", "--agent", "--binding", "--directory"], true)?;
+    let target = args.required("--agent")?;
+    let (configuration, bytes, input) = load(args, target)?;
+    if input.profiles().is_empty() {
+        return Err("aw instance exec requires an SDK target with instrumentation profiles".into());
+    }
+    let agent = &input.configuration().as_value()["spec"]["agents"][target];
+    let argv: Vec<String> = serde_json::from_value(agent["argv"].clone())?;
+    let (program, configured) = argv.split_first().ok_or("Agent argv missing")?;
+    let mut command = CommandSpec {
+        program: program.into(),
+        args: configured
+            .iter()
+            .chain(&args.native)
+            .map(Into::into)
+            .collect(),
+        cwd: std::env::current_dir()?,
+        environment: std::env::vars_os().collect(),
+    };
+    let _leases = PackageLeases::acquire([&mut command])?;
+    let (mut installation, deployment) = prepare_profiles(args, input, 0o7777)?;
+    let service = match deployment.service(&configuration, &bytes) {
+        Ok(service) => Some(service),
+        Err(_) if deployment.descriptor.availability() == Availability::NativeFallback => None,
+        Err(error) => return Err(format!("required AW service unavailable: {error}").into()),
+    };
+    let (runtime, files) = deployment.files(&bytes, Startup::Direct, |name, bytes| {
+        installation.write_mode(name, bytes, 0o400)
+    })?;
+    let mut application = Command::new(command.program);
+    application.arg0(program).args(command.args);
+    // A failed startup can leave an unusable socket path (e.g. ENOTDIR).
+    // Retrying it in the preload can abort even a best-effort application.
+    if service.is_some() {
+        let bootstrap = files.last().ok_or("missing profile bootstrap")?;
+        application.envs(profile_launch::environment(
+            runtime,
+            bootstrap,
+            &command.environment,
+        )?);
+    }
+    installation.verify()?;
+    // Successful exec skips Drop and retains the assets. A failed exec rolls them back.
+    let error = application.exec();
+    Err(format!("could not execute {program}: {error}").into())
+}
+
 pub(super) fn setup(args: &Arguments) -> Result<Exit> {
     args.check(
         &[
@@ -180,12 +263,8 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
         ],
         false,
     )?;
-    let configuration = Path::new(args.required("--config")?).canonicalize()?;
-    let bytes =
-        crate::configuration::load(&configuration, args.flags.get("--binding").map(Path::new))?
-            .bytes;
     let target = args.required("--agent")?;
-    let input = aw_core::admission::AdmissionEngine::new()?.load(&bytes, target)?;
+    let (configuration, bytes, input) = load(args, target)?;
     let config = input.configuration();
     let name = config.as_value()["spec"]["agents"][target]["adapter"]
         .as_str()
@@ -198,17 +277,11 @@ pub(super) fn setup(args: &Arguments) -> Result<Exit> {
     }
     if !input.profiles().is_empty() {
         args.check(&["--config", "--agent", "--binding", "--directory"], false)?;
-        let requirements = aw_config::requirements::project(input.configuration(), target)?;
-        let availability = aw_core::descriptor::availability(&requirements, true);
-        let deployment = super::profile_launch::compile(input, availability)?;
-        let mut installation = Installation::open(Path::new(args.required("--directory")?), false)?;
-        if installation.directory.metadata()?.mode() & 0o777 != 0o700 {
-            return Err("instrumentation startup directory must be private (0700)".into());
-        }
-        let (runtime, files) = deployment.files(&bytes, None, |name, bytes| {
+        let (mut installation, deployment) = prepare_profiles(args, input, 0o777)?;
+        let (runtime, files) = deployment.files(&bytes, Startup::Cooperative, |name, bytes| {
             installation.write_mode(name, bytes, 0o400)
         })?;
-        let guidance = super::profile_launch::guidance(runtime, files)?;
+        let guidance = profile_launch::guidance(runtime, files)?;
         installation.verify()?;
         let mut output = std::io::stdout().lock();
         serde_json::to_writer(&mut output, &guidance)?;

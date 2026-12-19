@@ -1,4 +1,4 @@
-//! Materialize trusted SDK bootstrap inputs and supervise the foreground owner.
+//! Prepare SDK profile startup for managed and application-owned processes.
 
 use super::{readiness, run, Exit, Result};
 use aw_adapter::Readiness;
@@ -60,11 +60,35 @@ pub(crate) fn compile_for_service(
     )?)
 }
 
+pub(super) enum Startup<'a> {
+    Cooperative,
+    Direct,
+    Managed(&'a Readiness),
+}
+
 impl Deployment {
+    pub(super) fn service(
+        &self,
+        configuration: &Path,
+        bytes: &[u8],
+    ) -> Result<aw_service::launch_service::EnsuredService> {
+        let service = super::connection::launch(
+            configuration,
+            bytes,
+            &std::env::current_exe()?,
+            false,
+            Instant::now() + Duration::from_secs(30),
+        )?;
+        if service.paths.semantic_socket() != Path::new(self.descriptor.endpoint()) {
+            return Err("selected service differs from the profile endpoint".into());
+        }
+        Ok(service)
+    }
+
     pub(super) fn files(
         &self,
         config: &[u8],
-        ready: Option<&Readiness>,
+        startup: Startup<'_>,
         mut write: impl FnMut(&'static str, &[u8]) -> Result<PathBuf>,
     ) -> Result<(Runtime, Vec<PathBuf>)> {
         let descriptor = &self.descriptor;
@@ -81,9 +105,13 @@ impl Deployment {
             "configFile": files[0],
             "descriptorFile": files[1],
             "profiles": self.candidate.profiles().documents(),
-            "cooperative": ready.is_none(),
+            "cooperative": matches!(startup, Startup::Cooperative),
         });
-        if let Some(ready) = ready {
+        if matches!(startup, Startup::Direct) {
+            // Both preloads check the service requirement before loading the descriptor.
+            bootstrap["availability"] = json!(descriptor.availability());
+        }
+        if let Startup::Managed(ready) = startup {
             bootstrap["ready"] =
                 json!({"path": ready.path, "token": ready.token, "hooks": ready.hooks});
         }
@@ -148,21 +176,11 @@ pub(super) fn launch(
     let deployment = compile(input, Availability::Required)?;
     let descriptor = &deployment.descriptor;
     let configuration = Path::new(args.required("--config")?);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let service = super::connection::launch(
-        configuration,
-        bytes,
-        &std::env::current_exe()?,
-        false,
-        deadline,
-    );
+    let service = deployment.service(configuration, bytes);
     if let Some(exit) = run::interrupted() {
         return Ok(exit);
     }
     let service = service?;
-    if service.paths.semantic_socket() != Path::new(descriptor.endpoint()) {
-        return Err("selected service differs from the profile endpoint".into());
-    }
     let artifacts = run::Artifacts::create(&service.paths.state_dir)?;
     let dir = artifacts.0.canonicalize()?;
     let ready = Readiness {
@@ -176,7 +194,7 @@ pub(super) fn launch(
             .map_or(0, |binding| binding.events.len()),
         timeout: STARTUP_TIMEOUT,
     };
-    let (runtime, files) = deployment.files(bytes, Some(&ready), |name, bytes| {
+    let (runtime, files) = deployment.files(bytes, Startup::Managed(&ready), |name, bytes| {
         let path = dir.join(name);
         let mut file = OpenOptions::new()
             .write(true)
