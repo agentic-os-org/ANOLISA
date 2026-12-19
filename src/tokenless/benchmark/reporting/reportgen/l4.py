@@ -8,7 +8,15 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, number, read_json
+from .model import (
+    ReportError,
+    Row,
+    count,
+    digest,
+    harness_error_note,
+    number,
+    read_json,
+)
 
 
 def selected_ids(arm):
@@ -43,33 +51,56 @@ def read_predictions(path):
     return doc, hashlib.sha256(raw).hexdigest()
 
 
+def submitted_instance_ids(predictions):
+    if isinstance(predictions, dict):
+        return set(predictions)
+    return {
+        item if isinstance(item, str) else item.get("instance_id")
+        for item in predictions
+        if isinstance(item, str)
+        or (isinstance(item, dict) and isinstance(item.get("instance_id"), str))
+    }
+
+
 def verified_score(root, repeat, arm, selected, predictions_hash=None):
     evaluation = root / "eval" / f"repeat-{repeat}-arm-{arm.name.split('-', 1)[1]}"
     marker = evaluation / ".eval-complete"
     predictions = arm / "run" / "preds.json"
     if not marker.is_file() or not predictions.is_file():
-        return None
+        return None, None
     completed = marker.read_text(encoding="utf-8").split()
     if (
         len(completed) != 2
         or not re.fullmatch(r"[A-Za-z0-9_-]+", completed[1])
         or completed[0] != (predictions_hash or read_predictions(predictions)[1])
     ):
-        return None
+        return None, None
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
     report = read_json(matches[0])
     resolved = report.get("resolved_ids")
+    errors = report.get("error_ids") or []
+    empty_patches = report.get("empty_patch_ids") or []
     if (
         not isinstance(resolved, list)
         or not all(isinstance(iid, str) and iid for iid in resolved)
         or len(set(resolved)) != len(resolved)
+        or not isinstance(errors, list)
+        or not all(isinstance(iid, str) and iid for iid in errors)
+        or len(set(errors)) != len(errors)
+        or not isinstance(empty_patches, list)
+        or not all(isinstance(iid, str) and iid for iid in empty_patches)
+        or len(set(empty_patches)) != len(empty_patches)
         or selected is None
         or not set(resolved) <= selected
+        or not set(errors) <= selected
+        or not set(empty_patches) <= selected
+        or set(resolved) & set(errors)
+        or set(empty_patches) & set(errors)
     ):
         raise ReportError("L4 评分任务与选定任务集不一致")
-    return sorted(resolved)
+    return sorted(resolved), sorted(errors)
 
 
 def usage(arm, selected=None):
@@ -171,7 +202,13 @@ def load(path, input_index=1):
                 selected, finished = selected_ids(arm)
                 preds = arm / "run" / "preds.json"
                 prediction_doc, predictions_hash = read_predictions(preds)
-                resolved_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                resolved_ids, error_ids = verified_score(root, repeat, arm, selected, predictions_hash)
+                if error_ids and not set(error_ids) <= submitted_instance_ids(prediction_doc):
+                    raise ReportError("L4 harness error 任务没有对应已提交补丁")
+                # 评分报告的 resolved 集合仍是冲突证据；harness error 只阻止发布解决率。
+                scored_ids = resolved_ids
+                if error_ids:
+                    resolved_ids = None
                 resolved = len(resolved_ids) if resolved_ids is not None else None
                 submitted = len(prediction_doc) if preds.is_file() or finished else None
                 no_predictions = finished and submitted == 0
@@ -227,12 +264,13 @@ def load(path, input_index=1):
                 )
                 row.source_run = digest(run_id) if identified else window_hash
                 row.input_hash = window_hash
-                if resolved_ids is not None:
-                    row.resolved_set_hash = digest(json.dumps(resolved_ids))
+                if scored_ids is not None:
+                    row.resolved_set_hash = digest(json.dumps(scored_ids))
                 row.task = {
                     "selected": len(selected) if selected is not None else None,
                     "resolved": resolved,
                     "submitted": submitted,
+                    "harness_errors": len(error_ids or ()),
                     "status": "completed_no_predictions"
                     if no_predictions
                     else "scored"
@@ -254,6 +292,10 @@ def load(path, input_index=1):
                 if count(meta.get("run_count")) is not None and meta["run_count"] > 1:
                     row.notes.append("该输入目录合并了多次运行；本行是累计窗口，不是单次运行")
                 if row.task["status"] == "unscored":
-                    row.notes.append("选定任务保留在分母清单中；未完成评分不发布解决率")
+                    row.notes.append(
+                        harness_error_note(len(error_ids))
+                        if error_ids
+                        else "选定任务保留在分母清单中；未完成评分不发布解决率"
+                    )
                 rows.append(row)
     return rows

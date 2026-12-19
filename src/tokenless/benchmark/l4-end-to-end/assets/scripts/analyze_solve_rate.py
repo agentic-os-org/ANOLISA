@@ -5,8 +5,10 @@
 
 Solve rate is the only end-to-end correctness metric here: an instance is resolved
 only when its FAIL_TO_PASS tests go from failing to passing and its PASS_TO_PASS
-tests stay passing. Everything else in the report -- tokens, requests, wall-clock --
-is economics, and economics without correctness cannot say whether an arm is better.
+tests stay passing. Graded non-resolves are model failures; instances without a
+harness verdict are unscored and suppress the rate. Everything else in the report
+-- tokens, requests, wall-clock -- is economics, and economics without correctness
+cannot say whether an arm is better.
 
 Emits per-arm rates pooled over hosts for each repeat, plus the instances that
 failed. A failure list matters more than the rate on this corpus: the prompts hand
@@ -55,6 +57,17 @@ def selected_tasks(run_dir):
             ):
                 return set(ids), finished
     return None, False
+
+
+def submitted_instance_ids(predictions):
+    if isinstance(predictions, dict):
+        return set(predictions)
+    return {
+        item if isinstance(item, str) else item.get("instance_id")
+        for item in predictions
+        if isinstance(item, str)
+        or (isinstance(item, dict) and isinstance(item.get("instance_id"), str))
+    }
 
 
 def unscored_cells(evals, runs, seen_runs):
@@ -160,17 +173,22 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             run_root, "out", f"repeat-{m.group(1)}", f"arm-{m.group(2)}", "run"
         )
         verified = False
+        submitted_ids = None
+        predictions_digest = None
+        raw_predictions = None
+        preds_path = os.path.join(run_dir, "preds.json")
+        if os.path.isfile(preds_path):
+            with open(preds_path, "rb") as predictions:
+                raw_predictions = predictions.read()
+            predictions_digest = hashlib.sha256(raw_predictions).hexdigest()
         if marker:
             completed = marker.split()
             if len(completed) != 2 or not re.fullmatch(r"[0-9a-f]{64}", completed[0]):
                 raise SystemExit(f"invalid evaluation completion marker: {marker_path}")
             if not os.path.basename(path).endswith(f".{completed[1]}.json"):
                 continue
-            preds_path = os.path.join(run_dir, "preds.json")
-            if os.path.isfile(preds_path):
-                with open(preds_path, "rb") as predictions:
-                    digest = hashlib.sha256(predictions.read()).hexdigest()
-                if digest != completed[0]:
+            if predictions_digest is not None:
+                if predictions_digest != completed[0]:
                     continue
                 verified = True
         if not verified and not allow_legacy:
@@ -189,14 +207,44 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
         resolved = set(doc.get("resolved_ids") or [])
+        errors = set(doc.get("error_ids") or [])
+        empty_patches = set(doc.get("empty_patch_ids") or [])
         if selected is not None and not resolved <= selected:
             raise SystemExit(
                 f"evaluation resolved IDs are outside the selected task set: {path}"
             )
+        if selected is not None and not errors <= selected:
+            raise SystemExit(
+                f"evaluation error IDs are outside the selected task set: {path}"
+            )
+        if selected is not None and not empty_patches <= selected:
+            raise SystemExit(
+                f"evaluation empty patch IDs are outside the selected task set: {path}"
+            )
+        if resolved & errors:
+            raise SystemExit(
+                f"evaluation report marks an instance both resolved and errored: {path}"
+            )
+        if empty_patches & errors:
+            raise SystemExit(
+                f"evaluation report marks an empty patch as errored: {path}"
+            )
+        if errors and raw_predictions is not None:
+            try:
+                prediction_doc = json.loads(raw_predictions)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise SystemExit(f"invalid predictions document: {preds_path}") from None
+            if not isinstance(prediction_doc, (dict, list)):
+                raise SystemExit(f"invalid predictions document: {preds_path}")
+            submitted_ids = submitted_instance_ids(prediction_doc)
+        if errors and submitted_ids is not None and not errors <= submitted_ids:
+            raise SystemExit(
+                f"evaluation error IDs are outside the submitted task set: {path}"
+            )
         unresolved = (
-            selected - resolved
+            selected - resolved - errors
             if selected is not None
-            else set(doc.get("unresolved_ids") or [])
+            else (set(doc.get("unresolved_ids") or []) - errors)
         )
         run_key = os.path.abspath(run_dir)
         if run_key in seen_runs:
@@ -208,7 +256,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
             {
                 "host": os.path.basename(host_dir),
                 "evaluation_status": "scored",
-                "unscored": [],
+                "unscored": sorted(errors),
                 "selected": len(selected) if selected is not None else None,
                 "prediction_verification": "current"
                 if verified
@@ -219,8 +267,8 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 "completed": doc.get("completed_instances"),
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
-                "empty_patch": sorted(doc.get("empty_patch_ids") or []),
-                "error": sorted(doc.get("error_ids") or []),
+                "empty_patch": sorted(empty_patches),
+                "error": sorted(errors),
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
@@ -281,6 +329,7 @@ def main():
         }
     )
     fail_counter = collections.Counter()
+    error_counter = collections.Counter()
     seen_cells = collections.Counter()
     for r in reports:
         k = (r["repeat"], r["arm"])
@@ -300,6 +349,8 @@ def main():
         seen_cells[k] += 1
         for iid in r["unresolved"]:
             fail_counter[iid] += 1
+        for iid in r["error"]:
+            error_counter[iid] += 1
 
     per_arm = {}
     for (rep, arm), acc in sorted(by_repeat_arm.items()):
@@ -350,22 +401,31 @@ def main():
 
     doc = {
         "metric": "SWE-bench resolved: FAIL_TO_PASS must flip to passing and "
-        "PASS_TO_PASS must stay passing; anything less is unresolved",
+        "PASS_TO_PASS must stay passing; graded non-resolves are unresolved, "
+        "while harness error_ids are unscored and suppress the rate",
         "caveat": "the corpus is guided -- prompts name the file to edit and often "
         "reproduce gold-patch lines -- so this rate characterises the "
         "corpus as much as the agent and is not comparable to published "
         "SWE-bench numbers",
-        "prediction_verification": "legacy_unverified"
-        if any(row["prediction_verification"] == "legacy_unverified" for row in reports)
-        else "incomplete"
-        if any(row["evaluation_status"] == "unscored" for row in reports)
-        else "current",
+        "prediction_verification": (
+            "legacy_unverified"
+            if any(
+                row["prediction_verification"] == "legacy_unverified" for row in reports
+            )
+            else "incomplete"
+            if any(row["evaluation_status"] == "unscored" for row in reports)
+            else "current"
+        ),
         "cells": reports,
         "per_repeat_arm": per_arm,
         "pooled_by_arm_over_repeats": arm_totals,
         "instances_failing_most_often": [
             {"instance_id": iid, "failed_cells": n}
             for iid, n in fail_counter.most_common(20)
+        ],
+        "instances_erroring_most_often": [
+            {"instance_id": iid, "errored_cells": n}
+            for iid, n in error_counter.most_common(20)
         ],
     }
     os.makedirs(os.path.dirname(args.out) or os.curdir, exist_ok=True)
@@ -376,6 +436,14 @@ def main():
         print(
             f"  arm {arm}: {v['resolved']}/{v['selected']} selected tasks = {v['solve_rate_pct']}%"
         )
+    print(
+        "  most frequent harness errors:",
+        ", ".join(
+            f"{i['instance_id']}({i['errored_cells']})"
+            for i in doc["instances_erroring_most_often"][:6]
+        )
+        or "none",
+    )
     print(
         "  most frequent failures:",
         ", ".join(

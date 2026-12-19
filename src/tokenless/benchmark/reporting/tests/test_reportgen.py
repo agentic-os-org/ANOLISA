@@ -830,13 +830,75 @@ def l4_snapshot(tmp_path, run_id=None):
     return root
 
 
-def score_l4_snapshot(root, resolved):
+def score_l4_snapshot(root, resolved, errors=None, empty_patches=None):
     arm = root / "out/repeat-1/arm-b"
     evaluation = root / "eval/repeat-1-arm-b"
-    save(evaluation / "evaluate/model.run.json", {"resolved_ids": resolved})
+    save(
+        evaluation / "evaluate/model.run.json",
+        {
+            "resolved_ids": resolved,
+            "error_ids": errors or [],
+            "empty_patch_ids": empty_patches or [],
+        },
+    )
     (evaluation / ".eval-complete").write_text(
         digest((arm / "run/preds.json").read_text()) + " run\n"
     )
+
+
+def test_l4_harness_errors_render_as_unscored(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    arm = root / "out/repeat-1/arm-b"
+    ids = ["fixture", "graded-failure", "harness-error"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    score_l4_snapshot(root, ["fixture"], ["harness-error"])
+
+    row = load(root)[0]
+    assert row.task["selected"] == 3
+    assert row.task["resolved"] is None
+    assert row.task["status"] == "unscored"
+    assert row.task["harness_errors"] == 1
+    text = generate(
+        parser().parse_args(["--l4", str(root), "--out", str(tmp_path / "generated")])
+    )["tokenless-report_zh.md"]
+    assert "官方已评分" not in text
+    assert "未评分" in text
+    assert "33.3%" not in text
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" in text
+    assert "未完成评分不发布解决率" not in text
+
+
+def test_l4_rejects_harness_error_without_submitted_patch(tmp_path):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    arm = root / "out/repeat-1/arm-b"
+    save(arm / "selection.json", {"instance_ids": ["x", "y"], "attempt_complete": True})
+    save(arm / "run/preds.json", {})
+    score_l4_snapshot(root, [], ["x"])
+
+    with pytest.raises(ReportError, match="没有对应已提交补丁"):
+        load(root)
+
+
+@pytest.mark.parametrize(
+    ("resolved", "errors", "empty_patches", "message"),
+    [
+        (["fixture"], ["outsider"], [], "评分任务与选定任务集不一致"),
+        (["fixture"], ["fixture"], [], "评分任务与选定任务集不一致"),
+        ([], ["fixture"], ["fixture"], "评分任务与选定任务集不一致"),
+    ],
+)
+def test_l4_rejects_invalid_error_ids(tmp_path, resolved, errors, empty_patches, message):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path / "run")
+    score_l4_snapshot(root, resolved, errors, empty_patches)
+    with pytest.raises(ReportError, match=message):
+        load(root)
 
 
 def test_copied_l4_windows_count_usage_once_and_keep_changed_evidence(tmp_path):
@@ -900,6 +962,108 @@ def test_conflicting_l4_scores_are_not_order_dependent(tmp_path):
     for paths in ((first, second), (second, first)):
         with pytest.raises(ReportError, match="评分.*不一致"):
             combine(load(paths[0]) + load(paths[1]))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_matching_harness_error_snapshot_stays_unscored(tmp_path, reverse):
+    import shutil
+
+    from reportgen.l4 import load
+
+    errored = l4_snapshot(tmp_path / "errored", run_id="shared-run")
+    arm = errored / "out/repeat-1/arm-b"
+    ids = ["fixture", "harness-error"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    scored = tmp_path / "scored"
+    shutil.copytree(errored, scored)
+    score_l4_snapshot(errored, ["fixture"], ["harness-error"])
+    score_l4_snapshot(scored, ["fixture"])
+    paths = [errored, scored] if reverse else [scored, errored]
+
+    rows = combine(load(paths[0]) + load(paths[1]))
+    assert len(rows) == 1 and rows[0].observations == 2
+    assert rows[0].task["resolved"] is None and rows[0].task["status"] == "unscored"
+    assert rows[0].task["harness_errors"] == 1
+    text = generate(
+        parser().parse_args(
+            ["--l4", str(paths[0]), "--l4", str(paths[1]), "--out", str(tmp_path / "generated")]
+        )
+    )["tokenless-report_zh.md"]
+    assert "官方已评分" not in text and "未评分" in text
+    assert "50.0%" not in text
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" in text
+    assert "未完成评分不发布解决率" not in text
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_harness_error_score_conflicts_with_scored_copy(tmp_path, reverse):
+    import shutil
+
+    from reportgen.l4 import load
+
+    first = l4_snapshot(tmp_path / "first", run_id="shared-run")
+    arm = first / "out/repeat-1/arm-b"
+    ids = ["r", "g", "e"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    second = tmp_path / "second"
+    shutil.copytree(first, second)
+    score_l4_snapshot(first, ["r"])
+    score_l4_snapshot(second, [], ["r"])
+    paths = [second, first] if reverse else [first, second]
+
+    with pytest.raises(ReportError, match="评分.*不一致"):
+        combine(load(paths[0]) + load(paths[1]))
+
+
+def test_duplicate_windows_render_one_canonical_error_note_in_any_order(tmp_path):
+    import shutil
+
+    from reportgen.l4 import load
+
+    base = l4_snapshot(tmp_path / "base", run_id="shared-run")
+    arm = base / "out/repeat-1/arm-b"
+    ids = ["fixture", "harness-error", "harness-error-2"]
+    save(arm / "selection.json", {"instance_ids": ids, "attempt_complete": True})
+    save(arm / "run/preds.json", {iid: {"model_patch": "patch"} for iid in ids})
+    snapshots = [base]
+    for name in ("errored-one", "errored-two"):
+        copy = tmp_path / name
+        shutil.copytree(base, copy)
+        snapshots.append(copy)
+    score_l4_snapshot(base, ["fixture"])
+    score_l4_snapshot(snapshots[1], ["fixture"], ["harness-error"])
+    score_l4_snapshot(snapshots[2], ["fixture"], ["harness-error", "harness-error-2"])
+
+    rendered = []
+    for index, order in enumerate(
+        ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+    ):
+        paths = [snapshots[i] for i in order]
+        rows = combine(load(paths[0]) + load(paths[1]) + load(paths[2]))
+        assert len(rows) == 1 and rows[0].observations == 3
+        assert rows[0].task["resolved"] is None and rows[0].task["status"] == "unscored"
+        assert rows[0].task["harness_errors"] == 2
+        documents = generate(
+            parser().parse_args(
+                [
+                    "--l4",
+                    str(paths[0]),
+                    "--l4",
+                    str(paths[1]),
+                    "--l4",
+                    str(paths[2]),
+                    "--out",
+                    str(tmp_path / f"generated-{index}"),
+                ]
+            )
+        )
+        rendered.append(documents["tokenless-report_zh.md"])
+    assert all(text == rendered[0] for text in rendered)
+    assert rendered[0].count("个已提交任务缺少 harness 判定；不发布解决率") == 1
+    assert "2 个已提交任务缺少 harness 判定；不发布解决率" in rendered[0]
+    assert "1 个已提交任务缺少 harness 判定；不发布解决率" not in rendered[0]
 
 
 def test_l3_source_document_is_fingerprinted_once(tmp_path, monkeypatch):

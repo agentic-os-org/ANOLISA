@@ -5,9 +5,17 @@
 import hashlib
 import json
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+
+HARNESS_ERROR_NOTE_SUFFIX = " 个已提交任务缺少 harness 判定；不发布解决率"
+HARNESS_ERROR_NOTE_RE = re.compile(r"\d+" + re.escape(HARNESS_ERROR_NOTE_SUFFIX))
+
+
+def harness_error_note(total):
+    return f"{total}{HARNESS_ERROR_NOTE_SUFFIX}"
 
 
 class ReportError(ValueError):
@@ -156,17 +164,43 @@ def combine(rows):
                     and row.resolved_set_hash is not None
                     and existing.resolved_set_hash != row.resolved_set_hash
                 )
-                if first is not None and later is not None and (first != later or conflicting_ids):
+                if conflicting_ids or (first is not None and later is not None and first != later):
                     raise ReportError("L4 同一输入窗口的评分证据不一致")
-                if later is not None and (first is None or row.task.get("status") == "scored"):
+                if existing.resolved_set_hash is None:
+                    existing.resolved_set_hash = row.resolved_set_hash
+                first_errors = count(existing.task.get("harness_errors")) or 0
+                later_errors = count(row.task.get("harness_errors")) or 0
+                if first_errors or later_errors:
+                    # 任一观察含 harness 错误时整窗保持未评分，与 analyze_solve_rate 同口径。
+                    if not first_errors and later_errors:
+                        existing.task = deepcopy(row.task)
+                        existing.resolved_set_hash = row.resolved_set_hash
+                    else:
+                        existing.task["resolved"] = None
+                        existing.task["status"] = "unscored"
+                        existing.task["harness_errors"] = max(first_errors, later_errors)
+                elif later is not None and (first is None or row.task.get("status") == "scored"):
                     existing.task = deepcopy(row.task)
                     existing.resolved_set_hash = row.resolved_set_hash
-                if existing.task.get("status") != "unscored":
+                if existing.task.get("status") != "unscored" or (
+                    count(existing.task.get("harness_errors")) or 0
+                ) > 0:
                     existing.notes = [
                         note
                         for note in existing.notes
                         if note != "选定任务保留在分母清单中；未完成评分不发布解决率"
                     ]
+                final_errors = count(existing.task.get("harness_errors")) or 0
+                if final_errors > 0:
+                    existing.notes = [
+                        note
+                        for note in existing.notes
+                        if not (
+                            isinstance(note, str)
+                            and HARNESS_ERROR_NOTE_RE.fullmatch(note)
+                        )
+                    ]
+                    existing.notes.append(harness_error_note(final_errors))
     windows = {}
     for row in grouped.values():
         if row.layer == "l4":
