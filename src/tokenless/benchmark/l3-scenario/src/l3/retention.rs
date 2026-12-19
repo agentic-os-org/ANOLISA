@@ -174,17 +174,47 @@ fn scan_numbers(text: &str) -> Vec<f64> {
         if bytes[i] == b'-' {
             i += 1;
         }
-        while i < bytes.len()
-            && (bytes[i].is_ascii_digit()
-                || bytes[i] == b'.'
-                || bytes[i] == b'e'
-                || bytes[i] == b'E'
-                || ((bytes[i] == b'+' || bytes[i] == b'-') && matches!(bytes[i - 1], b'e' | b'E')))
-        {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
             i += 1;
         }
-        if let Ok(value) = text[start..i].parse::<f64>() {
-            out.push(value);
+        // Optional fraction: a '.' only joins the number when a digit
+        // follows it, so a sentence-ending period stays outside.
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        // Optional exponent, only when well-formed.
+        let mut malformed = false;
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            let mut j = i + 1;
+            if j < bytes.len() && matches!(bytes[j], b'+' | b'-') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j].is_ascii_digit() {
+                i = j;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                malformed = true;
+                i = j;
+            }
+        }
+        // A dotted version (1.2.3) is not a number: skip the whole token.
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            malformed = true;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+        }
+        if !malformed {
+            if let Ok(value) = text[start..i].parse::<f64>() {
+                out.push(value);
+            }
         }
     }
     out
@@ -713,6 +743,17 @@ mod tests {
             found.iter().any(|v| (v + 0.02).abs() < 1e-12),
             "got {found:?}"
         );
+    }
+
+    #[test]
+    fn number_scan_keeps_sentence_periods_outside_numbers() {
+        let found = scan_numbers("Minimum is -500.0. Maximum is 999.9.");
+        assert_eq!(found, vec![-500.0, 999.9]);
+        let found = scan_numbers("Minimum is -5e2. Maximum is 9.999e2.");
+        assert_eq!(found, vec![-500.0, 999.9]);
+        // Dotted versions and malformed exponents stay unmatched.
+        assert!(scan_numbers("version 1.2.3").is_empty());
+        assert!(scan_numbers("value 1e and 2e+").is_empty());
     }
 
     #[test]
