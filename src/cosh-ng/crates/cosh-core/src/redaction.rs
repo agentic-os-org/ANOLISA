@@ -565,7 +565,7 @@ fn sensitive_assignment_pattern() -> &'static Regex {
                    access[_-]?token|github[_-]?token|id[_-]?token|
                    password|passphrase|passwd|api[_-]?key|apikey|token|secret)
                 ["']?
-                \s*(?:=|:)\s*
+                \s*(?:\+?=|:)\s*
             )
             (?:
                 "(?:\\(?:\r?\n|[^\r\n])|[^"\\])*(?:"|$)|
@@ -630,7 +630,7 @@ fn alibaba_access_key_pattern() -> &'static Regex {
 mod tests {
     use serde_json::json;
 
-    use super::{redact_text, redact_value};
+    use super::{contains_sensitive_text, redact_text, redact_value};
 
     #[test]
     fn redacts_common_secret_shapes() {
@@ -706,5 +706,25 @@ mod tests {
         let redacted = redact_text(input);
 
         assert_eq!(redacted, "<redacted private key block>' --token <redacted>");
+    }
+
+    library_tests! {
+        #[test]
+        fn redact_text_redacts_append_assignments() {
+            assert_eq!(
+                redact_text("API_KEY+=my-secret-value"),
+                "API_KEY+=<redacted>"
+            );
+            assert_eq!(
+                redact_text(r#"TOKEN+="my-secret""#),
+                "TOKEN+=<redacted>"
+            );
+            assert_eq!(
+                redact_text("SECRET+='single-secret' keep=true"),
+                "SECRET+=<redacted> keep=true"
+            );
+            assert!(contains_sensitive_text("API_KEY+=my-secret-value"));
+            assert_eq!(redact_text("PATH+=/usr/local/bin"), "PATH+=/usr/local/bin");
+        }
     }
 }
