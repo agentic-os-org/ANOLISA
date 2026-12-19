@@ -1481,3 +1481,15 @@ def test_valid_regression_evidence_writes_pass_reports(tmp_path: Path) -> None:
     assert "| 通过命令 | 4/4 |" in (tmp_path / "final-report.md").read_text(
         encoding="utf-8"
     )
+
+
+def test_negative_latency_cannot_hide_slow_request_in_bucket(tmp_path):
+    directory = tmp_path / "measurement"
+    directory.mkdir()
+    points = [
+        {"metric": "benchmark_latency", "data": {"time": 1, "value": latency}}
+        for latency in [-1] * 100 + [0, 500]
+    ]
+    (directory / "k6.jsonl").write_text("\n".join(map(json.dumps, points)), encoding="utf-8")
+    samples = campaign_evidence.load_samples(tmp_path / "run-result.json")
+    assert samples["latency_p99_ms"] == [(1.0, 500.0)]
