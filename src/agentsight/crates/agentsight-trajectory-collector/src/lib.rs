@@ -112,6 +112,12 @@ pub fn scan_once(store: &TrajectoryStore, config: &CollectorConfig) {
     }
 }
 
+/// V2 sets the sign bit to refresh both raw sizes and v1 complemented
+/// sizes now that unmatched tool results contribute to last activity.
+fn atif_scan_fingerprint_v2(file_size: i64) -> i64 {
+    file_size | i64::MIN
+}
+
 /// Ingest a single session file. Returns `Ok(true)` when the row was
 /// (re)written, `Ok(false)` when the file is unchanged.
 fn process_session(
@@ -139,9 +145,7 @@ fn process_session(
         session.source.as_str(),
         "claude-code" | "qoder" | "qoderwork" | "cursor"
     ) {
-        // Recollect raw-size and complemented-size snapshots that did not
-        // account for both grouped assistant activity and unmatched results.
-        file_size | i64::MIN
+        atif_scan_fingerprint_v2(file_size)
     } else {
         file_size
     };
