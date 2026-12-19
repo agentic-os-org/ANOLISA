@@ -1,0 +1,32 @@
+[Diff context reduced; all changes retained. Retrieve original for full context.]
+diff --git a/first.txt b/first.txt
+index 8881b46..b938d30 100644
+--- a/first.txt
++++ b/first.txt
+@@ -5,5 +5,5 @@
+ unchanged sample row 05 for checking context boundaries
+ unchanged sample row 06 for checking context boundaries
+-old alpha
++new alpha
+ unchanged sample row 08 for checking context boundaries
+ unchanged sample row 09 for checking context boundaries
+@@ -24,5 +24,5 @@ unchanged sample row 19 for checking context boundaries
+ unchanged sample row 24 for checking context boundaries
+ unchanged sample row 25 for checking context boundaries
+-old beta
++new beta
+ unchanged sample row 27 for checking context boundaries
+ unchanged sample row 28 for checking context boundaries
+diff --git a/two words.txt b/two words.txt
+index dea82b4..6ee6d09 100644
+--- a/two words.txt
++++ b/two words.txt
+@@ -5,5 +5,5 @@
+ unchanged sample row 05 for checking context boundaries
+ unchanged sample row 06 for checking context boundaries
+-old gamma
++new gamma
+ unchanged sample row 08 for checking context boundaries
+ unchanged sample row 09 for checking context boundaries
+
+[End diff]
