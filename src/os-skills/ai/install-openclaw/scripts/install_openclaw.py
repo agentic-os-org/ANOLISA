@@ -1365,7 +1365,29 @@ def clear_openclaw_gateway_port(args):
         else:
             stopped_any = True
     if stopped_any:
-        time.sleep(1)
+        deadline = time.monotonic() + min(5, max(1, getattr(args, "gateway_status_timeout", 5)))
+        remaining = [pid for pid, _ in openclaw_listeners]
+        while remaining and time.monotonic() < deadline:
+            still_alive = []
+            for pid in remaining:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    still_alive.append(pid)
+                else:
+                    still_alive.append(pid)
+            remaining = still_alive
+            if not remaining:
+                break
+            time.sleep(0.1)
+        leftover_pids = [pid for pid in gateway_port_listeners(args) if pid in set(remaining)]
+        if leftover_pids:
+            raise SystemExit(
+                f"Timed out waiting for stale OpenClaw listener pid(s) {', '.join(leftover_pids)} "
+                f"to release port {args.gateway_port}. Stop them manually or rerun with --gateway-port."
+            )
 
 
 def print_gateway_logs(args):

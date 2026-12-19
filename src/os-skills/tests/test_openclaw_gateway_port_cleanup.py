@@ -277,8 +277,15 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
         def fake_command(pid: str) -> str:
             return "" if pid == "4242" else "openclaw-gateway --port 18789"
 
+        stopped: set[int] = set()
+
         def fake_kill(pid: int, sig: int) -> None:
             if pid == 4242 and sig == 0:
+                raise ProcessLookupError(3, "No such process")
+            if sig == 15:
+                stopped.add(pid)
+                return
+            if sig == 0 and pid in stopped:
                 raise ProcessLookupError(3, "No such process")
 
         with (
@@ -294,8 +301,11 @@ class ClearOpenClawGatewayPortTest(unittest.TestCase):
         ):
             self.module.clear_openclaw_gateway_port(self.args)
 
-        self.assertEqual(kill_mock.call_args_list, [mock.call(4242, 0), mock.call(5353, 15)])
-        sleep_mock.assert_called_once_with(1)
+        self.assertEqual(
+            kill_mock.call_args_list,
+            [mock.call(4242, 0), mock.call(5353, 15), mock.call(5353, 0)],
+        )
+        sleep_mock.assert_not_called()
 
     def test_live_unknown_pid_still_aborts_cleanly(self) -> None:
         buf = io.StringIO()
