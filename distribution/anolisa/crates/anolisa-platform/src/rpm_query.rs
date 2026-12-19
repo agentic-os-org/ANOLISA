@@ -294,6 +294,19 @@ fn is_expected_miss(out: &CommandOutput, expected: &[&str]) -> bool {
     out.code == Some(1) && out.stderr.trim().is_empty() && expected.contains(&out.stdout.trim())
 }
 
+/// Whether rpm searched for the owner of `path`, found none, and only then
+/// reported that the file is not on disk.
+///
+/// rpm names the owner of a registered file even when that file is missing,
+/// so this notice means the path is unowned. It must be the whole output: a
+/// database error printed next to it leaves ownership unknown.
+fn is_missing_unowned_file(out: &CommandOutput, path: &str) -> bool {
+    path.starts_with('/')
+        && out.code == Some(1)
+        && out.stdout.trim().is_empty()
+        && out.stderr.trim() == format!("error: file {path}: No such file or directory")
+}
+
 impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
     /// Presence does not require a single installed version or parsed metadata.
     fn is_installed(&self, package: &str) -> Result<bool, PackageQueryError> {
@@ -381,7 +394,8 @@ impl<R: CommandRunner> PackageQuery for RpmPackageQuery<R> {
                 &format!("no package provides {capability}"),
                 &format!("file {capability} is not owned by any package"),
             ],
-        ) {
+        ) || is_missing_unowned_file(&out, capability)
+        {
             return Ok(Vec::new());
         }
 
@@ -1196,6 +1210,58 @@ mod tests {
                 ..
             } if command == RPM
         ));
+    }
+
+    #[test]
+    fn what_provides_missing_unowned_file_is_empty() {
+        // For a path that no package owns and that is not on disk, rpm
+        // reports the failed access on stderr and prints nothing to stdout.
+        let path = "/opt/anolisa/share/anolisa/components/ws-ckpt/component.toml";
+        let missing = format!("error: file {path}: No such file or directory\n");
+        let q = query_with_rpm(path, ok_out(Some(1), "", &missing));
+        assert_eq!(
+            q.what_provides_installed(path).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn what_provides_missing_file_keeps_owner_and_real_errors() {
+        let path = "/opt/a.toml";
+        // rpm still names the owner of a registered file that was deleted.
+        let owned = query_with_rpm(path, ok_out(Some(0), "ws-ckpt\n", ""));
+        assert_eq!(owned.what_provides_installed(path).unwrap(), ["ws-ckpt"]);
+
+        let missing = format!("error: file {path}: No such file or directory\n");
+        for (code, stdout, stderr) in [
+            (Some(2), "", missing.clone()),
+            (None, "", missing.clone()),
+            (Some(1), "unexpected\n", missing.clone()),
+            (
+                Some(1),
+                "",
+                format!("error: cannot open Packages database in /var/lib/rpm\n{missing}"),
+            ),
+            (
+                Some(1),
+                "",
+                "error: file /opt/b.toml: No such file or directory\n".to_string(),
+            ),
+            (
+                Some(1),
+                "",
+                format!("error: file {path}: Permission denied\n"),
+            ),
+        ] {
+            let q = query_with_rpm(path, ok_out(code, stdout, &stderr));
+            assert!(
+                matches!(
+                    q.what_provides_installed(path),
+                    Err(PackageQueryError::QueryFailed { .. })
+                ),
+                "{code:?} {stdout:?} {stderr:?}"
+            );
+        }
     }
 
     #[test]
