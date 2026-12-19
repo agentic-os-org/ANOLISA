@@ -200,3 +200,79 @@ def test_missing_configuration_retains_file_error(reporter, tmp_path):
     _, module = reporter
     with pytest.raises(FileNotFoundError):
         module.load_config(str(tmp_path / "missing.yaml"), overrides())
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_judge_key"),
+    [
+        ("judge:\n", ""),
+        ("judge:\ndefaults:\n", ""),
+        ("judge:\n  api_key: x\ndefaults:\n", "x"),
+        ("defaults:\n  trace_dir:\n  tasks_dir:\n", ""),
+        ("defaults:\n  trace_dir: ''\n  tasks_dir: ''\n", ""),
+    ],
+    ids=["judge-null", "both-null", "defaults-null", "paths-null", "paths-empty"],
+)
+def test_null_sections_and_defaults_use_fallbacks(
+    reporter, tmp_path, content, expected_judge_key
+):
+    kind, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    result = module.load_config(str(path), overrides())
+    assert_shape(kind, result)
+    assert result["judge_api_key"] == expected_judge_key
+    assert result["judge_base_url"] == ""
+    assert result["judge_model_id"] == ""
+    assert result["trace_dir"] == str(tmp_path / "traces")
+    assert result["tasks_dir"] == str(tmp_path / "tasks")
+
+
+def test_null_judge_fields_fall_back_to_empty_strings(reporter, tmp_path):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text("judge:\n  api_key:\n  base_url:\n  model_id:\n", encoding="utf-8")
+    result = module.load_config(str(path), overrides())
+    assert result["judge_api_key"] == ""
+    assert result["judge_base_url"] == ""
+    assert result["judge_model_id"] == ""
+
+
+@pytest.mark.parametrize("content", ["[]", "- item", "false", "0", "a string"])
+def test_nonmapping_root_is_rejected_with_filename(reporter, tmp_path, content):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping") as error:
+        module.load_config(str(path), overrides())
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["judge: []", "judge: value\n", "defaults: [a]\n", "defaults: value\n"],
+    ids=["judge-list", "judge-scalar", "defaults-list", "defaults-scalar"],
+)
+def test_nonmapping_sections_are_rejected_with_filename(reporter, tmp_path, content):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(TypeError, match="mapping") as error:
+        module.load_config(str(path), overrides())
+    assert str(path) in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["defaults:\n  trace_dir: 12\n", "defaults:\n  tasks_dir:\n    - a\n"],
+    ids=["trace-dir-number", "tasks-dir-list"],
+)
+def test_nonstring_default_directories_are_rejected_with_filename(
+    reporter, tmp_path, content
+):
+    _, module = reporter
+    path = tmp_path / "config.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(TypeError, match="string or null") as error:
+        module.load_config(str(path), overrides())
+    assert str(path) in str(error.value)
