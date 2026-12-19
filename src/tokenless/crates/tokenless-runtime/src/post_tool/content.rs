@@ -26,7 +26,7 @@ mod tabular;
 mod vcs_log;
 mod vcs_status;
 
-use tokenless_compressors::SearchResultsCompressor;
+use tokenless_compressors::{BuildLogCompressor, SearchResultsCompressor};
 use tokenless_protocol::ContentType;
 
 /// Detection inspects at most this many leading bytes.
@@ -41,7 +41,7 @@ pub const MAX_SCAN_LINES: usize = 200;
 /// build log that merely *contains* a traceback stays [`ContentType::BuildLog`]
 /// while content that *starts as* a traceback is [`ContentType::StackTrace`].
 #[must_use]
-pub fn detect(content: &str) -> ContentType {
+pub fn detect(input: &str) -> ContentType {
     // One leading byte-order mark is format, not content, for every domain's
     // reader — the HTML tokenizer ignores it, JSON parsers skip it, and a
     // spreadsheet exports its CSV with one. `trim_start` cannot strip it
@@ -50,7 +50,7 @@ pub fn detect(content: &str) -> ContentType {
     // to plain text in every domain except HTML, whose detector had learned
     // to skip the mark itself. Strip it once here, for all of them; a second
     // mark is content and stays.
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let content = input.strip_prefix('\u{feff}').unwrap_or(input);
     let scan = scan_prefix(content);
     if scan.trim().is_empty() {
         return ContentType::Unknown;
@@ -72,6 +72,11 @@ pub fn detect(content: &str) -> ContentType {
     }
     if vcs_log::is_vcs_log(content) {
         return ContentType::VcsLog;
+    }
+    // Confirm complete native events before interpreting diagnostic text
+    // or JSON brackets. The bounded detector handles its own leading BOM.
+    if BuildLogCompressor::detect_cargo_jsonl(input) {
+        return ContentType::BuildLog;
     }
     if stack_trace::is_stack_trace(scan) {
         return ContentType::StackTrace;
