@@ -139,7 +139,7 @@ ID 的会话时也遵循这一规则。后续轮次的会话记录缺失时，�
 | `--trace-prefix` | `openclaw` | trace 目录名前缀 |
 | `--skip-preflight` | false | 跳过 openclaw 插件 + docker 预检 |
 | `--dry-run` | false | 预览批量任务选择及请求的试验次数 |
-| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中所有已选任务，包括尚未执行的任务。可以调整顺序或增加任务。 |
+| `--resume-from DIR` | — | 在已有 trace 目录上续跑未完成的任务/试验（读取 `batch_checkpoint.json` 或回退读取 `batch_results.json`）。须包含检查点中已选的全部任务，或旧版结果中列出的全部任务，即使工作进程在首次试验前就已失败。可以调整顺序或增加任务。 |
 | `--retry-failed` | false | 需配合 `--resume-from DIR` 使用；保留无 `error` 的试验，重跑报错及未执行的试验 |
 
 执行限制参数（`--timeout`、`--parallel`、`--chunk-size` 和 `--trials`）必须
