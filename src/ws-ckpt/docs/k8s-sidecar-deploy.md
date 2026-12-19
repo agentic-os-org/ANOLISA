@@ -157,8 +157,13 @@ Losing the `ws-state` volume loses the loop image and its data.
 
 ## SIGTERM and loop device cleanup
 
-The daemon exits on `SIGTERM` without running `umount` or
-`losetup -d`. Without cleanup, the host-level btrfs mount and loop device
+On `SIGTERM`, the daemon waits for active cleanup and outstanding metadata
+writes before saving the final indexes and manifest. If a connection times
+out during a policy write or reset, the daemon still applies the change
+in memory after the disk operation succeeds. Unregister can also finish
+once it starts archiving an index. Allow time for slow storage in the
+Pod termination grace period. The daemon does not run `umount`
+or `losetup -d`. Without cleanup, the host-level btrfs mount and loop device
 can outlive the container. Repeated Pod recreation can then accumulate stacked
 mounts and exhaust `/dev/loop*` devices.
 

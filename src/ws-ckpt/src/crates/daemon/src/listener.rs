@@ -92,13 +92,13 @@ async fn run_listener_with_config(
                 match result {
                     Ok((stream, _addr)) => {
                         retry_delay = Duration::from_millis(50);
-                        let state = Arc::clone(&state);
-                        join_set.spawn(async move {
+                        let connection_state = Arc::clone(&state);
+                        join_set.spawn(state.pending_writes.track(async move {
                             let _permit = permit;
-                            if let Err(e) = handle_connection_with_config(stream, state, config).await {
+                            if let Err(e) = handle_connection_with_config(stream, connection_state, config).await {
                                 error!("Connection error: {:#}", e);
                             }
-                        });
+                        }));
                     }
                     Err(e) => {
                         drop(permit);

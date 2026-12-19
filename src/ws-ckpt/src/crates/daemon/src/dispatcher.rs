@@ -785,14 +785,12 @@ async fn handle_get_workspace_policy(state: &Arc<DaemonState>, workspace: &str) 
     }
 }
 
-/// Save the per-ws `policy.toml` on a blocking worker so a slow fsync doesn't
-/// pin a tokio thread; the write lock spans the spawn_blocking so
-/// concurrent patchers serialize.
+/// Persist the file on a blocking worker without holding the workspace RwLock.
 async fn save_policy_blocking(
     index_dir: std::path::PathBuf,
     new_policy: WorkspacePolicy,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    crate::pending_writes::spawn_blocking(move || {
         save_workspace_policy(&index_dir, &new_policy)
             .map_err(|e| format!("save policy.toml: {}", e))
     })
@@ -802,7 +800,7 @@ async fn save_policy_blocking(
 
 /// Delete the per-ws `policy.toml`; same spawn_blocking discipline as [`save_policy_blocking`].
 async fn delete_policy_blocking(index_dir: std::path::PathBuf) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
+    crate::pending_writes::spawn_blocking(move || {
         delete_workspace_policy(&index_dir).map_err(|e| format!("delete policy.toml: {}", e))
     })
     .await
@@ -822,36 +820,8 @@ async fn handle_reset_workspace_policy(state: &Arc<DaemonState>, workspace: &str
         Err(resp) => return resp,
     };
 
-    // (1) Serialize policy persistence after acquiring the lifecycle mutex;
-    //     readers remain independent of the workspace RwLock.
-    let _io_guard = ctx.policy_io_mu.lock().await;
-
-    // (2) Slow fs op runs WITHOUT the ws lock.
-    if let Err(e) = delete_policy_blocking(ctx.index_dir).await {
-        return Response::Error {
-            code: ErrorCode::InternalError,
-            message: format!("Failed to delete policy.toml: {}", e),
-        };
-    }
-
-    // (3) Tiny write lock to commit the in-memory result. Disk is the source
-    //     of truth — this just brings memory in sync with the post-unlink state.
-    let local = WorkspacePolicy::default();
-    {
-        let mut ws = ctx.arc.write().await;
-        ws.policy = local.clone();
-        // Reset puts ws into a known-clean inherit-global state — drop any prior fail-safe marker.
-        ws.policy_failsafe = false;
-    }
-
-    let (effective, global) = render_views(state, &local);
-    state.config_notify.notify_waiters();
-    Response::WorkspacePolicyOk {
-        ws_id: ctx.ws_id,
-        effective,
-        local,
-        global,
-    }
+    let io_guard = ctx.policy_io_mu.clone().lock_owned().await;
+    commit_policy(state, ctx, io_guard, None).await
 }
 
 /// Handle `PatchWorkspacePolicy`: server-side read-modify-write per field
@@ -877,7 +847,7 @@ async fn handle_patch_workspace_policy(
 
     // (1) Serialize PATCH/RESET on this ws via the narrow mutex; concurrent
     //     readers/checkpoint on the ws RwLock are NOT blocked by this.
-    let _io_guard = ctx.policy_io_mu.lock().await;
+    let io_guard = ctx.policy_io_mu.clone().lock_owned().await;
 
     // (2) Tiny read lock: failsafe gate + snapshot for read-modify-write.
     //     Held under io_guard, so two PATCHes can't both observe stale state
@@ -907,31 +877,60 @@ async fn handle_patch_workspace_policy(
     new_policy.auto_cleanup = auto_cleanup.apply(new_policy.auto_cleanup);
     new_policy.auto_cleanup_keep = auto_cleanup_keep.apply(new_policy.auto_cleanup_keep);
 
-    // (3) Slow fs save WITHOUT the ws lock. Always save + notify even if mem-equal:
-    //     corrects on-disk drift and re-arms parked schedulers. Patch edits only;
-    //     all-None still writes empty TOML so loads see Loaded(default), not Missing.
-    if let Err(e) = save_policy_blocking(ctx.index_dir, new_policy.clone()).await {
-        // fs-first ordering: memory was not touched, so no rollback needed.
-        return Response::Error {
-            code: ErrorCode::InternalError,
-            message: format!("Failed to persist policy.toml: {}", e),
+    commit_policy(state, ctx, io_guard, Some(new_policy)).await
+}
+
+/// Keep both locks through publication. Otherwise cancelling the handler
+/// after the disk update lets an active cleanup pass use the previous policy.
+async fn commit_policy(
+    state: &Arc<DaemonState>,
+    ctx: PolicyCtx,
+    io_guard: tokio::sync::OwnedMutexGuard<()>,
+    update: Option<WorkspacePolicy>,
+) -> Response {
+    let daemon = state.clone();
+    let commit = state.pending_writes.track(async move {
+        let _guards = (ctx._mutation_guard, io_guard);
+        // An empty patch still writes TOML. Only a reset removes the file.
+        let result = match &update {
+            Some(policy) => save_policy_blocking(ctx.index_dir, policy.clone())
+                .await
+                .map_err(|e| format!("Failed to persist policy.toml: {}", e)),
+            None => delete_policy_blocking(ctx.index_dir)
+                .await
+                .map_err(|e| format!("Failed to delete policy.toml: {}", e)),
         };
-    }
+        if let Err(message) = result {
+            return Response::Error {
+                code: ErrorCode::InternalError,
+                message,
+            };
+        }
 
-    // (4) Tiny write lock to commit the in-memory result.
-    {
-        let mut ws = ctx.arc.write().await;
-        ws.policy = new_policy.clone();
-    }
-
-    let (effective, global) = render_views(state, &new_policy);
-    state.config_notify.notify_waiters();
-    Response::WorkspacePolicyOk {
-        ws_id: ctx.ws_id,
-        effective,
-        local: new_policy,
-        global,
-    }
+        let reset = update.is_none();
+        let local = update.unwrap_or_default();
+        {
+            let mut ws = ctx.arc.write().await;
+            ws.policy = local.clone();
+            if reset {
+                ws.policy_failsafe = false;
+            }
+        }
+        let (effective, global) = render_views(&daemon, &local);
+        daemon.config_notify.notify_waiters();
+        Response::WorkspacePolicyOk {
+            ws_id: ctx.ws_id,
+            effective,
+            local,
+            global,
+        }
+    });
+    tokio::spawn(commit)
+        .await
+        .unwrap_or_else(|e| Response::Error {
+            code: ErrorCode::InternalError,
+            message: format!("policy commit task failed: {}", e),
+        })
 }
 
 /// Return the most recent complete daemon-side sample without waiting on workspace locks.
@@ -2783,6 +2782,65 @@ mod tests {
             dispatch(&state, patch_after_reset).await,
             Response::WorkspacePolicyOk { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelled_policy_write_keeps_memory_in_sync() {
+        use tokio::time::{timeout, Duration};
+
+        for reset in [false, true] {
+            let (state, id, _, _temp) = live_topology("ws-policy-drain");
+            let workspace = state.resolve_workspace(&id).await.unwrap();
+            let patch = Request::PatchWorkspacePolicy {
+                workspace: id.clone(),
+                auto_cleanup: PolicyFieldOp::Set(false),
+                auto_cleanup_keep: PolicyFieldOp::Unchanged,
+            };
+            let request = if reset {
+                assert!(matches!(
+                    dispatch(&state, patch).await,
+                    Response::WorkspacePolicyOk { .. }
+                ));
+                Request::ResetWorkspacePolicy {
+                    workspace: id.clone(),
+                }
+            } else {
+                patch
+            };
+
+            // Hold the final in-memory commit after the file has changed. A
+            // queued writer prevents new readers from passing this guard.
+            let reader = workspace.read().await;
+            let daemon = state.clone();
+            let handler = tokio::spawn(
+                state
+                    .pending_writes
+                    .track(async move { dispatch(&daemon, request).await }),
+            );
+            timeout(Duration::from_secs(5), async {
+                while workspace.try_read().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let dir = state.index_dir(&id);
+            let on_disk = ws_ckpt_common::load_workspace_policy_or_default(&dir).unwrap();
+            assert_eq!(on_disk.auto_cleanup, (!reset).then_some(false));
+            assert_ne!(reader.policy.auto_cleanup, on_disk.auto_cleanup);
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            tokio::select! {
+                biased;
+                _ = state.pending_writes.wait() => panic!("drain missed the policy commit"),
+                _ = std::future::ready(()) => {}
+            }
+            drop(reader);
+            timeout(Duration::from_secs(5), state.pending_writes.wait())
+                .await
+                .unwrap();
+            assert_eq!(workspace.read().await.policy, on_disk);
+        }
     }
 
     #[tokio::test]

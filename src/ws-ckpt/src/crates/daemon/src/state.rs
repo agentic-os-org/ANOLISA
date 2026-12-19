@@ -158,9 +158,10 @@ pub struct DaemonState {
     /// that recover may unregister). Held across `await`.
     wsid_locks: DashMap<String, Arc<Mutex<()>>>,
     /// Serializes init and recovery before a workspace ID can be resolved.
-    pub(crate) init_lock: Mutex<()>,
+    pub(crate) init_lock: Arc<Mutex<()>>,
     /// Serializes manifest snapshots and writes across different workspaces.
     manifest_save_lock: Mutex<()>,
+    pub(crate) pending_writes: crate::pending_writes::WriteDrain,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -289,8 +290,9 @@ impl DaemonState {
             state_dir,
             selection_method,
             wsid_locks: DashMap::new(),
-            init_lock: Mutex::new(()),
+            init_lock: Arc::new(Mutex::new(())),
             manifest_save_lock: Mutex::new(()),
+            pending_writes: crate::pending_writes::WriteDrain::new(),
         }
     }
 
@@ -658,7 +660,7 @@ impl DaemonState {
 
         // Perform sync IO in a blocking thread
         let state_dir = self.state_dir.clone();
-        tokio::task::spawn_blocking(move || persist::save_state(&state_dir, &state_file))
+        crate::pending_writes::spawn_blocking(move || persist::save_state(&state_dir, &state_file))
             .await
             .map_err(|e| anyhow::anyhow!("spawn_blocking failed: {}", e))??;
 
@@ -1948,6 +1950,49 @@ mod tests {
                 .join("ws-restart/retained-snapshot")
                 .exists());
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_unregister_drains_the_archive_and_manifest_together() {
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(unregister_restart_fixture(temp.path()).await);
+        let active = state.index_dir("ws-restart");
+        let archive = active.with_file_name("ws-restart.unregistered");
+
+        // Stop the real unregister between the directory rename and manifest commit.
+        let barrier = state.manifest_save_lock.lock().await;
+        let caller = state.clone();
+        let handler = tokio::spawn(state.pending_writes.track(async move {
+            crate::workspace_mgr::unregister_missing_workspace(&caller, "ws-restart").await
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !tokio::fs::try_exists(&archive).await.unwrap() {
+                assert!(!handler.is_finished(), "unregister exited before archiving");
+            }
+        })
+        .await
+        .unwrap();
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        assert!(state.init_lock.try_lock().is_err());
+        tokio::select! {
+            biased;
+            _ = state.pending_writes.wait() => panic!("shutdown overtook unregister"),
+            _ = std::future::ready(()) => {}
+        }
+
+        drop(barrier);
+        tokio::time::timeout(Duration::from_secs(5), state.pending_writes.wait())
+            .await
+            .unwrap();
+        let manifest = persist::load_state(&state.state_dir).unwrap().unwrap();
+        assert!(manifest.workspaces.is_empty());
+        assert!(state.get_by_wsid("ws-restart").is_none());
+        assert!(!active.exists());
+        assert!(archive.join(INDEX_FILE).exists());
+        assert!(archive.join("policy.toml").exists());
     }
 
     #[tokio::test]
