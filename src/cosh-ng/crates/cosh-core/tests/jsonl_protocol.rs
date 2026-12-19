@@ -720,6 +720,49 @@ fn one_shot_success_omits_placeholder_result() {
 }
 
 #[test]
+fn one_shot_session_start_respects_transport_ownership() {
+    let home = tempfile::tempdir().expect("temp home");
+    let config_dir = home.path().join(".copilot-shell");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        r#"
+[ai]
+active_provider = "mock"
+
+[ai.providers.mock]
+type = "mock"
+
+[hooks]
+enabled = true
+
+[[hooks.SessionStart]]
+command = "echo '{\"system_message\":\"session-start-ran\"}'"
+name = "session-start"
+"#,
+    )
+    .unwrap();
+
+    let generic = run_with_input_at_home_args(home.path(), &["--headless", "hello"], &[]);
+    assert!(generic.iter().any(|message| {
+        message["type"] == "system"
+            && message["subtype"] == "hook_notification"
+            && message["hook_name"] == "session-start"
+    }));
+
+    let shell_owned = run_with_input_at_home_args(
+        home.path(),
+        &["--headless", "--cosh-shell-transport", "hello"],
+        &[],
+    );
+    assert!(!shell_owned.iter().any(|message| {
+        message["type"] == "system"
+            && message["subtype"] == "hook_notification"
+            && message["hook_name"] == "session-start"
+    }));
+}
+
+#[test]
 fn user_message_cannot_replace_initialized_session_id() {
     let msgs = run_with_input(&[
         r#"{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}"#,
