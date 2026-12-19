@@ -1,10 +1,12 @@
 use anyhow::{Context, Result};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Removes the wrapped path when dropped, so a mid-run write/sync failure
 /// cannot leak the bench temp file. Unlink-while-open is fine on Linux: the
 /// kernel keeps the inode alive until the file handle closes.
-struct RemoveOnDrop<'a>(&'a str);
+struct RemoveOnDrop<'a>(&'a Path);
 impl Drop for RemoveOnDrop<'_> {
     fn drop(&mut self) {
         std::fs::remove_file(self.0).ok();
@@ -25,8 +27,8 @@ impl BenchResult {
 }
 
 /// True if `dir` lives on tmpfs/ramfs (i.e. RAM, not a real disk).
-fn is_tmpfs(dir: &str) -> bool {
-    let Ok(c) = std::ffi::CString::new(dir) else {
+fn is_tmpfs(dir: &Path) -> bool {
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;
     };
     unsafe {
@@ -43,19 +45,12 @@ fn is_tmpfs(dir: &str) -> bool {
 /// frequently tmpfs (RAM), which would make the IO benchmark measure memory
 /// speed and silently invalidate tune's before/after disk comparison. Prefer
 /// the working directory, then /var/tmp, and only fall back to /tmp.
-fn bench_io_dir() -> String {
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.to_string_lossy().to_string());
-    }
-    candidates.push("/var/tmp".to_string());
-    candidates.push("/tmp".to_string());
-    for dir in &candidates {
-        if std::path::Path::new(dir).is_dir() && !is_tmpfs(dir) {
-            return dir.clone();
-        }
-    }
-    "/tmp".to_string()
+fn bench_io_dir() -> PathBuf {
+    std::env::current_dir()
+        .into_iter()
+        .chain([PathBuf::from("/var/tmp"), PathBuf::from("/tmp")])
+        .find(|dir| dir.is_dir() && !is_tmpfs(dir))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 pub fn run_all_verbose() -> Result<Vec<BenchResult>> {
@@ -259,8 +254,8 @@ fn bench_mem_latency() -> Result<BenchResult> {
 /// measured while the other process was rewriting the file underneath them.
 /// `bench_io_dir` prefers the current working directory, so the collision is
 /// between two shells in the same project rather than an exotic setup.
-fn bench_io_path(dir: &str, name: &str) -> String {
-    format!("{dir}/.{name}.{}", std::process::id())
+fn bench_io_path(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!(".{name}.{}", std::process::id()))
 }
 
 fn bench_io_latency() -> Result<BenchResult> {
@@ -269,19 +264,18 @@ fn bench_io_latency() -> Result<BenchResult> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = bench_io_path(&bench_io_dir(), "ktuner_io_bench");
-    let path = path.as_str();
     let iterations = 1000u64;
 
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_SYNC)
-        .open(path)
-        .with_context(|| format!("create benchmark scratch file {path}"))?;
+        .open(&path)
+        .with_context(|| format!("create benchmark scratch file {}", path.display()))?;
 
     let data = [0u8; 4096];
 
-    let _cleanup = RemoveOnDrop(path);
+    let _cleanup = RemoveOnDrop(&path);
 
     // Warm up
     file.write_all(&data)?;
@@ -308,7 +302,6 @@ fn bench_io_throughput() -> Result<BenchResult> {
     use std::io::Write;
 
     let path = bench_io_path(&bench_io_dir(), "ktuner_io_tput_bench");
-    let path = path.as_str();
     let block_size = 1024 * 1024; // 1MB blocks
     let total_size = 128 * 1024 * 1024; // 128MB total
     let blocks = total_size / block_size;
@@ -318,10 +311,10 @@ fn bench_io_throughput() -> Result<BenchResult> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .with_context(|| format!("create benchmark scratch file {path}"))?;
+        .open(&path)
+        .with_context(|| format!("create benchmark scratch file {}", path.display()))?;
 
-    let _cleanup = RemoveOnDrop(path);
+    let _cleanup = RemoveOnDrop(&path);
 
     let start = Instant::now();
     for _ in 0..blocks {
@@ -406,7 +399,7 @@ mod tests {
             std::env::temp_dir().join(format!("ktuner-bench-guard-{}.tmp", std::process::id()));
         std::fs::write(&path, b"x").expect("write guard test file");
         {
-            let _guard = RemoveOnDrop(path.to_str().expect("utf-8 temp path"));
+            let _guard = RemoveOnDrop(&path);
             assert!(path.exists(), "file must exist while the guard is live");
         }
         assert!(!path.exists(), "guard must remove the file on drop");
@@ -501,7 +494,6 @@ mod tests {
     #[test]
     fn io_benchmark_paths_are_unique_per_process() {
         let dir = std::env::temp_dir();
-        let dir = dir.to_string_lossy().to_string();
 
         let latency = bench_io_path(&dir, "ktuner_io_bench");
         let throughput = bench_io_path(&dir, "ktuner_io_tput_bench");
@@ -510,8 +502,10 @@ mod tests {
         // The process id is what keeps two concurrent runs apart, and a second
         // call from this process must still produce the same path so the guard
         // removes the file the benchmark actually wrote.
-        assert!(latency.contains(&std::process::id().to_string()));
+        assert_eq!(
+            latency,
+            dir.join(format!(".ktuner_io_bench.{}", std::process::id()))
+        );
         assert_eq!(latency, bench_io_path(&dir, "ktuner_io_bench"));
-        assert!(std::path::Path::new(&latency).parent() == Some(std::path::Path::new(&dir)));
     }
 }

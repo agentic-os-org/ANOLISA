@@ -9,14 +9,15 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
     if let Ok(mode) = std::env::var(CHILD) {
         let cwd = std::env::current_dir().unwrap();
         // Never run the fixture against a fallback directory outside this sandbox.
-        assert_eq!(bench_io_dir(), cwd.to_string_lossy());
+        assert_eq!(bench_io_dir(), cwd);
         let throughput = mode.starts_with("throughput");
         let name = if throughput {
             "ktuner_io_tput_bench"
         } else {
             "ktuner_io_bench"
         };
-        let path = bench_io_path(cwd.to_str().unwrap(), name);
+        let path = bench_io_path(&cwd, name);
+        assert_eq!(path.parent(), Some(cwd.as_path()));
         if mode.ends_with("fresh") {
             let result = if throughput {
                 bench_io_throughput()
@@ -26,7 +27,7 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
             .unwrap();
             assert!(result.value.is_finite());
             assert!(result.value > 0.0);
-            assert!(!std::path::Path::new(&path).exists());
+            assert!(!path.exists());
             return;
         }
         let original = b"existing file must survive a scratch-name collision";
@@ -67,8 +68,7 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
         eprintln!("skipping scratch fixtures: no disk-backed benchmark directory");
         return;
     }
-    let root = std::path::Path::new(&base)
-        .join(format!(".scratch-fixture-{}-{unique}", std::process::id()));
+    let root = base.join(format!(".scratch-fixture-{}-{unique}", std::process::id()));
     fs::create_dir(&root).unwrap();
     let mut failures = Vec::new();
     for mode in [
@@ -78,8 +78,15 @@ fn scratch_collisions_leave_existing_files_and_links_untouched() {
         "throughput-link",
         "latency-fresh",
         "throughput-fresh",
+        "latency-non-utf8-fresh",
+        "throughput-non-utf8-fresh",
     ] {
-        let dir = root.join(mode);
+        let mut dir = root.join(mode);
+        if mode.contains("non-utf8") {
+            // A lossy conversion would silently select this sibling.
+            dir.set_extension(std::ffi::OsStr::from_bytes(b"\xff"));
+            fs::create_dir(dir.with_extension("\u{fffd}")).unwrap();
+        }
         fs::create_dir(&dir).unwrap();
         let result = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "bench::collision_tests::scratch_collisions_leave_existing_files_and_links_untouched", "--nocapture"])
