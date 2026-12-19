@@ -94,11 +94,13 @@ sudo agentsight trace
 # Trajectory collection only — no root, no CAP_BPF required
 agentsight trace --no-ebpf
 
-# Daemon mode with SLS export
-sudo agentsight trace --daemon \
-  --sls-endpoint <endpoint> \
-  --sls-project <project> \
-  --sls-logstore <logstore>
+# Daemon mode with SLS export: `trace` has no SLS flags. GenAI records are
+# written to a Logtail file that iLogtail ships to SLS; set the file with the
+# SLS_LOGTAIL_FILE environment variable or `runtime.sls_logtail_path` in the
+# config file. Requires the ECS metadata service (owner-account-id): without
+# it startup aborts with "Cannot upload logs without uid". A path under
+# /var/sysom/ also skips the local GenAI SQLite store
+sudo env SLS_LOGTAIL_FILE=/var/sysom/ilog/agentsight agentsight trace --daemon
 ```
 
 > With `--no-ebpf`, `trajectories.db` is written to the shared data directory when it is writable, otherwise to `$HOME/.local/share/agentsight/`. The startup output prints the resolved path and the matching `serve --db` command.
@@ -510,7 +512,7 @@ Feature defaults are listed below. Disable optional features via the `features` 
 | Interruption Detection | `features.interruption_detection.enabled` | `true` | Dead loop / crash / context overflow detection |
 | Audit | `features.audit` | `true` | LLM call audit event persistence |
 | Token Consumption | `features.token_consumption` | `false` | Aggregated token consumption records |
-| SLS Logtail | `features.sls_logtail` | `false` | Write to SLS log file |
+| SLS Logtail | `features.sls_logtail` | `false` | Does not turn on export by itself; the Logtail file is enabled by `SLS_LOGTAIL_FILE` or `runtime.sls_logtail_path` (see the trace example above) |
 | Trajectory Collection | `features.trajectory_collection.enabled` | `false` | Periodically scan Qoder/QoderWork session JSONL, convert to ATIF v1.7 and store in `trajectories.db` (trace mode only; `scan_interval_secs` default 30, `scan_dirs` overrides scan roots) |
 
 ### Runtime Resource Limits (`runtime_limits`)
