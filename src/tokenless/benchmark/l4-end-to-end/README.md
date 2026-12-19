@@ -128,6 +128,12 @@ including a sign, underscore, word, non-ASCII digit or empty item, stops
 analysis before the report is written. Only Python's integer conversion limit
 applies after leading zeros are stripped.
 
+`remote_run.sh`, `run_pilot.sh` and the `dryrun`, `run` and `status` phases of
+`remote_fleet.sh` strip leading zeros from `L4_REPEAT` so the sweep, budget
+ledger and status checks use the same directory. An unset or empty value
+defaults to 1. A nonempty value containing anything other than ASCII decimal
+digits exits with status 2 before any sweep directory is created.
+
 `repeats_requested` preserves duplicates. `repeats_present_by_arm_host` lists
 each present repeat once per host and arm. Repeating an index can produce
 duplicate entries in `excluded_cells`.
