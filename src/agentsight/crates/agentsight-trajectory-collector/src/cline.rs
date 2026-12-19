@@ -40,8 +40,8 @@ pub(crate) fn scan_fingerprint(
     api_mtime_ns: i64,
 ) -> Result<i64> {
     let mut digest = Sha256::new();
-    // Revisit v2 rows that may have dropped retried request usage on shared indexes.
-    digest.update(b"agentsight-cline-files-v3\0");
+    // Revisit cached cost-only trajectories with incorrect zero token totals.
+    digest.update(b"agentsight-cline-files-v4\0");
     digest.update(api_size.to_le_bytes());
     digest.update(api_mtime_ns.to_le_bytes());
     digest.update((project.len() as u64).to_le_bytes());
@@ -476,9 +476,9 @@ pub fn convert_cline_events(
         let metrics = trajectory
             .final_metrics
             .get_or_insert_with(|| FinalMetrics {
-                total_prompt_tokens: Some(0),
-                total_completion_tokens: Some(0),
-                total_cached_tokens: Some(0),
+                total_prompt_tokens: None,
+                total_completion_tokens: None,
+                total_cached_tokens: None,
                 total_cost_usd: None,
                 total_steps: Some(trajectory.steps.len()),
                 extra: None,
@@ -1183,9 +1183,9 @@ mod tests {
     }
 
     #[test]
-    fn test_scan_fingerprint_v3_is_negative_and_differs_from_v2() {
+    fn test_scan_fingerprint_v4_is_negative_and_differs_from_v3() {
         let dir =
-            std::env::temp_dir().join(format!("agentsight_cline_fp_v3_{}", std::process::id()));
+            std::env::temp_dir().join(format!("agentsight_cline_fp_v4_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let api_path = dir.join(API_HISTORY_FILENAME);
@@ -1207,10 +1207,10 @@ mod tests {
             bytes.copy_from_slice(&hash[..8]);
             i64::from_le_bytes(bytes) | i64::MIN
         };
-        let v2_fp = compute_expected(b"agentsight-cline-files-v2\0");
         let v3_fp = compute_expected(b"agentsight-cline-files-v3\0");
-        assert_eq!(fp, v3_fp, "fingerprint must match v3 production formula");
-        assert_ne!(fp, v2_fp, "v3 fingerprint must invalidate cached v2 rows");
+        let v4_fp = compute_expected(b"agentsight-cline-files-v4\0");
+        assert_eq!(fp, v4_fp, "fingerprint must match v4 production formula");
+        assert_ne!(fp, v3_fp, "v4 fingerprint must invalidate cached v3 rows");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
