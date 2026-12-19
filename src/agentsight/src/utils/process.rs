@@ -39,8 +39,24 @@ pub(crate) struct LibcProcessKiller;
 
 impl ProcessKiller for LibcProcessKiller {
     fn kill(&self, pid: i32, signal: Signal) -> io::Result<()> {
-        // SAFETY: libc::kill is a thin syscall wrapper; pid/signal are plain
-        // ints. The only place an unsafe signal send lives in agentsight.
+        if pid <= 1 || pid == std::process::id() as i32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to signal unsafe pid {pid}"),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+            let comm = comm.trim();
+            if comm == "agentsight" || comm == "agentsight-enforcer" {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing to signal protected process {comm} (pid {pid})"),
+                ));
+            }
+        }
+        // SAFETY: libc::kill is a thin syscall wrapper; pid > 1 and != self pid,
+        // and signal is a valid POSIX signal constant.
         let ret = unsafe { libc::kill(pid, signal.as_raw()) };
         if ret != 0 {
             // Capture errno immediately, before any allocation/logging.
@@ -117,5 +133,21 @@ pub(crate) mod tests {
             .kill(i32::MAX, Signal::Term)
             .expect_err("signalling a nonexistent pid must error");
         assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn libc_killer_rejects_unsafe_pids() {
+        let killer = LibcProcessKiller;
+        let self_pid = std::process::id() as i32;
+        for pid in [-42, -1, 0, 1, self_pid] {
+            let err = killer
+                .kill(pid, Signal::Kill)
+                .expect_err("unsafe pid must be rejected before libc::kill");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "expected InvalidInput for pid {pid}, got {err:?}"
+            );
+        }
     }
 }
