@@ -47,8 +47,8 @@ def read_sidecar(path: Path, filename: str) -> str:
     return match.group(1).lower()
 
 
-def cargo_sbom_tool_present(metadata: dict[str, Any]) -> bool:
-    """Accept both CycloneDX list and object representations of metadata.tools."""
+def metadata_tool_entries(metadata: dict[str, Any]) -> list[Any]:
+    """Flatten both CycloneDX list and object representations of metadata.tools."""
     tools = metadata.get("tools")
     candidates: list[Any] = []
     if isinstance(tools, list):
@@ -57,21 +57,26 @@ def cargo_sbom_tool_present(metadata: dict[str, Any]) -> bool:
         for value in tools.values():
             if isinstance(value, list):
                 candidates.extend(value)
+    return candidates
+
+
+def cargo_sbom_tool_present(metadata: dict[str, Any]) -> bool:
+    """Accept both CycloneDX list and object representations of metadata.tools."""
     return any(
         isinstance(tool, dict)
         and tool.get("name") == "cargo-sbom"
         and tool.get("version") == "0.10.0"
-        for tool in candidates
+        for tool in metadata_tool_entries(metadata)
     )
 
 
 def skills_packager_present(metadata: dict[str, Any]) -> bool:
-    """Recognize the static OS Skills SBOM generator."""
+    """Recognize the static OS Skills SBOM generator in either tools form."""
     return any(
         isinstance(tool, dict)
         and tool.get("name") == "os-skills-packager"
         and tool.get("version") == "1"
-        for tool in metadata.get("tools", [])
+        for tool in metadata_tool_entries(metadata)
     )
 
 
