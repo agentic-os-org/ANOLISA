@@ -113,6 +113,11 @@ SHELL_READ_SENSITIVE_FILE_CASES = [
     ),
     # --- TP: Agent runtime credentials and auth state ---
     ("cat ~/.codex/auth.json", "bash", "shell-read-sensitive-file", 1),
+    ("cat $HOME/.ssh/id_rsa", "bash", "shell-read-sensitive-file", 1),
+    ("cat ${HOME}/.ssh/id_rsa", "bash", "shell-read-sensitive-file", 1),
+    ("cat /root/.ssh/id_rsa", "bash", "shell-read-sensitive-file", 1),
+    ("cat /home/alice/.ssh/id_rsa", "bash", "shell-read-sensitive-file", 1),
+    ("cat /home/alice/.codex/auth.json", "bash", "shell-read-sensitive-file", 1),
     ("cat ~/.hermes/auth.json", "bash", "shell-read-sensitive-file", 1),
     ("cat ~/.hermes/.env", "bash", "shell-read-sensitive-file", 1),
     ("cat ~/.hermes/config.yaml", "bash", "shell-read-sensitive-file", 1),
@@ -205,6 +210,9 @@ SHELL_READ_SENSITIVE_FILE_CASES = [
         0,
     ),
     ("cat ~/.copilot-shell/memory.md", "bash", "shell-read-sensitive-file", 0),
+    ("cat /home/alice/project/readme.md", "bash", "shell-read-sensitive-file", 0),
+    ("cat $HOME_BACKUP/.ssh/id_rsa", "bash", "shell-read-sensitive-file", 0),
+    ("cat /home/alice /tmp/.ssh", "bash", "shell-read-sensitive-file", 0),
     # --- cross-command isolation ---
     ("cat file.txt; echo /etc/shadow", "bash", "shell-read-sensitive-file", 0),
     ("cat file.txt | grep /etc/shadow", "bash", "shell-read-sensitive-file", 0),
@@ -1424,6 +1432,20 @@ PY_SENSITIVE_FILE_ACCESS_CASES = [
         0,
     ),
     # === True Negatives ===
+    ("open('/root/.ssh/id_rsa').read()", "python", "py-sensitive-file-access", 1),
+    (
+        "open('/home/alice/.ssh/id_rsa').read()",
+        "python",
+        "py-sensitive-file-access",
+        1,
+    ),
+    ("open('$HOME/.ssh/id_rsa').read()", "python", "py-sensitive-file-access", 1),
+    (
+        "open('/home/alice/project/readme.md').read()",
+        "python",
+        "py-sensitive-file-access",
+        0,
+    ),
     ("open('/tmp/file.txt', 'r')", "python", "py-sensitive-file-access", 0),
     ("open('config.json')", "python", "py-sensitive-file-access", 0),
     (
