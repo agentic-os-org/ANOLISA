@@ -572,8 +572,20 @@ def test_clean_trailing_newline_and_whitespace_canonicalization() -> None:
     assert clean_model_patch_diff(trailing_stripped) == _VALID_FOO_DIFF
 
 
-@pytest.mark.skipif(shutil.which("patch") is None, reason="GNU patch binary not available on PATH")
-def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Path) -> None:
+@pytest.fixture
+def gnu_patch() -> str:
+    # macOS ships a non-GNU patch and Homebrew installs GNU patch as gpatch.
+    for name in ("patch", "gpatch"):
+        binary = shutil.which(name)
+        if binary is None:
+            continue
+        version = subprocess.run([binary, "--version"], capture_output=True, timeout=5)
+        if version.returncode == 0 and version.stdout.startswith(b"GNU patch "):
+            return binary
+    pytest.skip("GNU patch not available as patch or gpatch on PATH")
+
+
+def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Path, gnu_patch: str) -> None:
     repo = tmp_path / "work"
     pure_move_content = "".join(f"pure_{idx} = {idx}\n" for idx in range(12))
     move_edit_content = "".join(f"edit_{idx} = {idx}\n" for idx in range(12))
@@ -639,7 +651,7 @@ def test_end_to_end_extract_patch_applies_cleanly_with_gnu_patch_p1(tmp_path: Pa
     patch_file.write_text(extracted, encoding="utf-8", newline="\n")
 
     patch_proc = subprocess.run(
-        ["patch", "-p1", "--batch", "--forward", "-i", str(patch_file)],
+        [gnu_patch, "-p1", "--batch", "--forward", "-i", str(patch_file)],
         cwd=str(clean_checkout),
         capture_output=True,
         text=True,
