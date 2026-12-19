@@ -25,7 +25,7 @@ def read_json(path: Path) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise ValueError("expected a JSON object")
         return value
-    except (OSError, UnicodeError, ValueError) as error:
+    except (OSError, UnicodeError, ValueError, RecursionError) as error:
         print(f"Cannot read campaign artifact {path}: {error}", file=sys.stderr)
         return {"_artifact_error": str(path)}
 
