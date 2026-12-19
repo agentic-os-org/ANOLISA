@@ -236,11 +236,20 @@ fn capabilities(args: &[String], version: &str, startup: bool, reloadable: bool)
 }
 
 pub(super) fn check_args(args: &[String]) -> Result<()> {
-    for arg in args {
+    for (index, arg) in args.iter().enumerate() {
         if arg == "--" {
             break;
         }
-        let name = arg.split('=').next().unwrap_or(arg);
+        let mut parts = arg.splitn(2, '=');
+        let name = parts.next().unwrap_or(arg);
+        if name == "--resume" {
+            let id = parts
+                .next()
+                .or_else(|| args.get(index + 1).map(String::as_str));
+            if id.is_none_or(|id| id.trim().is_empty() || id.starts_with('-')) {
+                return Err("Qoder --resume requires an explicit session ID".into());
+            }
+        }
         if matches!(
             name,
             "--settings"
@@ -256,7 +265,6 @@ pub(super) fn check_args(args: &[String]) -> Result<()> {
                 | "--remote-control"
                 | "remote-control"
                 | "--config-dir"
-                | "--resume"
                 | "-r"
                 | "--continue"
                 | "-c"

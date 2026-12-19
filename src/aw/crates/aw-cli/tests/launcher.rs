@@ -374,6 +374,38 @@ fn fake_host_can_schedule_generated_steps_in_parallel_or_serially() {
 }
 
 #[test]
+fn qoder_resume_requires_an_explicit_session_id() {
+    let fixture = Fixture::new();
+    let mut document = fixture.document();
+    fixture.provider(&mut document);
+    let service = Service::start(&fixture, &document);
+    for native in [
+        &["--resume"][..],
+        &["--resume", ""],
+        &["--resume=", "session"],
+        &["--resume=  "],
+        &["--resume=-p"],
+        &["--resume", "--"],
+        &["--resume", "-p"],
+    ] {
+        let output = fixture.run(fixture.launch(native, None));
+        assert!(!output.status.success(), "accepted {native:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("explicit session ID"));
+        assert!(!fixture.root.join("started-one").exists());
+        assert_eq!(service.status()["bindings"], 0);
+    }
+    for native in [&["--resume", "session"][..], &["--resume=session"]] {
+        let report = fixture.successful(fixture.launch(native, None));
+        assert_eq!(&report["arguments"].as_array().unwrap()[2..], native);
+        assert_eq!(report["tool_executed"], true);
+        for event in ["PreToolUse", "PostToolUse"] {
+            assert_eq!(hooks(&report, event)[0]["status"], 0);
+        }
+        service.released(&fixture);
+    }
+}
+
+#[test]
 fn unsafe_native_launch_options_and_disabled_hooks_are_rejected_before_binding() {
     let fixture = Fixture::new();
     let mut document = fixture.document();
@@ -381,7 +413,11 @@ fn unsafe_native_launch_options_and_disabled_hooks_are_rejected_before_binding()
     let service = Service::start(&fixture, &document);
     for native in [
         vec!["--settings=override.json"],
-        vec!["--resume", "session"],
+        vec!["--resume", "session", "--remote"],
+        vec!["--resume=session", "--settings=file"],
+        vec!["-r", "session"],
+        vec!["--continue"],
+        vec!["-c"],
         vec!["--bare"],
         vec!["-dw", "/tmp"],
         vec!["-pc"],
