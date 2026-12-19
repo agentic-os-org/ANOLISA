@@ -365,6 +365,13 @@ and preserves its metadata/grouping/order.
 | `scripts/check_api_key.py` | Test API key connectivity |
 | `scripts/check_openclaw_env.py` | Inspect openclaw environment (`--fix` to cleanup) |
 
+The interactive `debug_task.py` and `prompt_task.py` scripts accept an existing
+task file (`.yaml` or `.yml`) or a directory containing `task.yaml`. Existing local
+paths take precedence over names beneath `claw-eval/tasks`; missing task files
+fail before infrastructure setup. Resolution follows actual files/directories,
+including directories whose names end in `.yaml`. The runner retains its
+explicit file/directory path interface.
+
 For example, from `benchmark/claweval-runner`, the following runs a turn against
 the configured model. Use a dedicated evaluation gateway: the helper requires a
 running OpenClaw gateway, starts a Docker sandbox, configures task tools and
