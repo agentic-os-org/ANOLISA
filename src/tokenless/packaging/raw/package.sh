@@ -117,6 +117,7 @@ stage_payload() {
         qwenpaw/plugin.py \
         qwenpaw/requirements.txt \
         common/cosh-extension.json \
+        common/lifecycle-paths.sh \
         common/tool-ready-spec.json \
         common/tokenless-env-fix.sh; do
         require_file "$adapters/$relative"
