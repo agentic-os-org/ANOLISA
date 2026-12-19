@@ -154,13 +154,23 @@ sleep 15
 # ========== 步骤 4: OS 内重新扫描设备 ==========
 echo -e "\n🔍 OS 内重新扫描设备..."
 
-# 从设备名称提取基本设备名（如 /dev/vdb -> vdb）
-BASE_DEVICE=$(basename $DEVICE_NAME | sed 's/p[0-9]*$//')
+# 从设备名称提取整盘设备名（若已带分区后缀则同步保留 PART_DEV）
+DEV_BASENAME=$(basename "$DEVICE_NAME")
+PART_DEV=""
+if [[ "$DEV_BASENAME" =~ ^(nvme[0-9]+n[0-9]+|mmcblk[0-9]+)p([0-9]+)$ ]]; then
+    BASE_DEVICE="${BASH_REMATCH[1]}"
+    PART_DEV="/dev/$DEV_BASENAME"
+elif [[ "$DEV_BASENAME" =~ ^([a-zA-Z]+)([0-9]+)$ && "$DEV_BASENAME" != nvme* && "$DEV_BASENAME" != mmcblk* ]]; then
+    BASE_DEVICE="${BASH_REMATCH[1]}"
+    PART_DEV="/dev/$DEV_BASENAME"
+else
+    BASE_DEVICE="$DEV_BASENAME"
+fi
 
 if [[ "$BASE_DEVICE" == nvme* ]]; then
-    echo 1 > /sys/block/$BASE_DEVICE/device/rescan_controller
+    echo 1 > "/sys/block/$BASE_DEVICE/device/rescan_controller"
 else
-    blockdev --rereadpt /dev/$BASE_DEVICE 2>/dev/null || true
+    blockdev --rereadpt "/dev/$BASE_DEVICE" 2>/dev/null || true
 fi
 
 sleep 2
@@ -168,20 +178,40 @@ sleep 2
 # ========== 步骤 5: 扩容分区 ==========
 echo -e "\n📀 扩容分区..."
 
-# 获取分区号
-PARTITION_NUM=$(lsblk /dev/$BASE_DEVICE --noheadings --output NAME | grep -o "${BASE_DEVICE}p[0-9]*" | head -1 | sed "s/${BASE_DEVICE}p//")
+# 仅按挂载点或唯一分区定位目标分区，并在扩分区前校验文件系统支持
+if [ -z "$PART_DEV" ]; then
+    PART_DEV=$(lsblk -lnpo NAME,TYPE,MOUNTPOINT "/dev/$BASE_DEVICE" | awk -v mp="$MOUNTPOINT" '$2 == "part" && $3 == mp {print $1; exit}')
+fi
+if [ -z "$PART_DEV" ]; then
+    PART_COUNT=$(lsblk -lnpo NAME,TYPE "/dev/$BASE_DEVICE" | awk '$2 == "part" {c++} END{print c+0}')
+    if [ "$PART_COUNT" -eq 1 ]; then
+        PART_DEV=$(lsblk -lnpo NAME,TYPE "/dev/$BASE_DEVICE" | awk '$2 == "part" {print $1; exit}')
+    fi
+fi
+if [ -z "$PART_DEV" ]; then
+    echo "❌ 未能在 /dev/$BASE_DEVICE 上唯一确定目标分区（MOUNTPOINT=$MOUNTPOINT）" >&2
+    exit 1
+fi
 
-growpart /dev/$BASE_DEVICE $PARTITION_NUM
+FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
+case "$FS_TYPE" in
+    xfs|ext4) ;;
+    *)
+        echo "❌ 不支持或无法识别的文件系统类型：$FS_TYPE ($PART_DEV)" >&2
+        exit 1
+        ;;
+esac
+
+PARTITION_NUM=$(printf '%s\n' "$PART_DEV" | grep -o '[0-9]*$')
+growpart "/dev/$BASE_DEVICE" "$PARTITION_NUM"
 
 # ========== 步骤 6: 扩容文件系统 ==========
 echo -e "\n📁 扩容文件系统..."
 
-FS_TYPE=$(lsblk -f /dev/${BASE_DEVICE}p${PARTITION_NUM} --noheadings --output FSTYPE | tr -d ' ')
-
 if [ "$FS_TYPE" = "xfs" ]; then
-    xfs_growfs $MOUNTPOINT
-elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/${BASE_DEVICE}p${PARTITION_NUM}
+    xfs_growfs "$MOUNTPOINT"
+else
+    resize2fs "$PART_DEV"
 fi
 
 # ========== 步骤 7: 验证结果 ==========
