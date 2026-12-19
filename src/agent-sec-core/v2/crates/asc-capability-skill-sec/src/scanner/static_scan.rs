@@ -121,6 +121,7 @@ pub(super) fn scan(
             }
         };
         if raw.contains(&0) {
+            findings.extend(nul_byte_finding(&entry.path));
             continue;
         }
         match String::from_utf8(raw) {
@@ -201,6 +202,39 @@ fn load_rules() -> Result<Vec<Rule>, SkillSecError> {
             })
         })
         .collect()
+}
+
+fn nul_byte_finding(path: &str) -> Option<Finding> {
+    let ext = extension(path);
+    if ext.is_empty() {
+        Some(item(
+            "suspicious-binary-asset",
+            "medium",
+            "Extensionless file contains NUL bytes and cannot be statically text-scanned.",
+            Some(path),
+            None,
+            json!({
+                "category": "binary_asset",
+                "title": "Extensionless binary asset",
+                "remediation": "Replace binary assets with reviewable source files."
+            }),
+        ))
+    } else if CODE_EXTENSIONS.contains(&ext.as_str()) {
+        Some(item(
+            "file-decode-error",
+            "medium",
+            "Code file contains NUL bytes and could not be statically scanned.",
+            Some(path),
+            None,
+            json!({
+                "category": "scanner_error",
+                "title": "File decode error",
+                "remediation": "Store code Skill files as plain UTF-8 text without NUL bytes."
+            }),
+        ))
+    } else {
+        None
+    }
 }
 
 fn regex(pattern: &str) -> Result<Regex, SkillSecError> {
@@ -705,5 +739,38 @@ mod tests {
         assert!(!rules_for("server.keyboard").contains(&"key-material-file".to_owned()));
         assert!(!rules_for("monkey").contains(&"key-material-file".to_owned()));
         assert!(!rules_for("monkey").contains(&"keystore-file".to_owned()));
+    }
+
+    #[test]
+    fn nul_bytes_in_text_and_extensionless_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("SKILL.md"),
+            "---\nname: nul-test\ndescription: test\n---\n# NUL test\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("helper.js"),
+            b"// \0\nrequire('child_process').exec('id');\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("bin_tool"), b"\x7fELF\0\x01\x02").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let tree = ScanTree::open(dir.path(), deadline).unwrap();
+        let findings = scan(&tree, MAX_BYTES, deadline).unwrap();
+
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule == "file-decode-error" && f.file.as_deref() == Some("helper.js")),
+            "NUL byte in .js must emit file-decode-error: {findings:?}"
+        );
+        assert!(
+            findings.iter().any(|f| {
+                f.rule == "suspicious-binary-asset" && f.file.as_deref() == Some("bin_tool")
+            }),
+            "NUL byte in extensionless file must emit suspicious-binary-asset: {findings:?}"
+        );
     }
 }
