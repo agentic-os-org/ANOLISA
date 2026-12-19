@@ -111,7 +111,13 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
 
 def get_venv_python() -> Path:
     """获取虚拟环境的 Python 路径"""
-    return VENV_DIR / "bin" / "python"
+    # File-based imports and isolated interpreters may omit the script directory.
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from venv_paths import python_path
+
+    return python_path(VENV_DIR)
 
 
 def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
