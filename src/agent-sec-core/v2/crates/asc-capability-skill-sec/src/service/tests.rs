@@ -10,12 +10,18 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) 
 }
 
 pub(crate) fn uninitialized_fixture() -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) {
-    let temporary = tempfile::tempdir().unwrap();
+    uninitialized_fixture_in(tempfile::tempdir().unwrap(), "skill")
+}
+
+fn uninitialized_fixture_in(
+    temporary: tempfile::TempDir,
+    skill_dir: &str,
+) -> (tempfile::TempDir, Arc<SkillSecService>, SkillRoot) {
     let base = temporary.path().canonicalize().unwrap();
     let state = base.join("state");
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
-    let path = base.join("skill");
+    let path = base.join(skill_dir);
     fs::create_dir(&path).unwrap();
     fs::write(
         path.join("SKILL.md"),
@@ -695,8 +701,11 @@ fn scan_reports_special_files_instead_of_skipping_them() {
             .flat_map(|scan| scan["findings"].as_array().cloned().unwrap_or_default())
             .collect::<Vec<_>>()
     };
-    let (_temporary, service, root) = fixture();
-    let listener = std::os::unix::net::UnixListener::bind(root.io_dir.join("agent.sock")).unwrap();
+    // Keep the socket pathname within sun_path even with a deep TMPDIR.
+    let temporary = tempfile::Builder::new().prefix("").tempdir().unwrap();
+    let (_temporary, service, root) = uninitialized_fixture_in(temporary, "s");
+    service.initialize().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(root.io_dir.join("u")).unwrap();
     service
         .scan(&root, &ScanOptions::default(), deadline())
         .unwrap();

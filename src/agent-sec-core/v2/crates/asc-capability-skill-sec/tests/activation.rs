@@ -311,8 +311,11 @@ fn publication_matches_real_xattr_and_hides_blocked_skills() {
 #[test]
 fn rollback_retains_backup_and_restores_selected_snapshot() {
     let f = Fixture::new(true);
+    let script = f.root.io_dir.join("main.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
     f.certify("fixture", &json!([]));
-    fs::write(f.root.io_dir.join("main.sh"), "echo changed\n").unwrap();
+    fs::write(&script, "echo changed\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o640)).unwrap();
     f.certify("fixture", &json!([]));
     let result = f
         .service
@@ -320,18 +323,21 @@ fn rollback_retains_backup_and_restores_selected_snapshot() {
         .unwrap();
     assert_eq!(result["versionId"], "v000003");
     assert_eq!(result["activation"]["activeVersionId"], "v000003");
-    assert_eq!(
-        fs::read_to_string(f.root.io_dir.join("main.sh")).unwrap(),
-        "echo safe\n"
-    );
+    assert_eq!(fs::read_to_string(&script).unwrap(), "echo safe\n");
+    assert_eq!(fs::metadata(&script).unwrap().mode() & 0o7777, 0o600);
     // rollbackBackup documents which recovery copy the rollback ran with;
     // the copy is deliberately retained — it can be the only copy of the
     // replaced tree's unrecorded changes, so the returned path must still
     // name an inspectable directory.
     let backup = Path::new(result["rollbackBackup"].as_str().unwrap());
+    let backed_up_script = backup.join("main.sh");
     assert_eq!(
-        fs::read_to_string(backup.join("main.sh")).unwrap(),
+        fs::read_to_string(&backed_up_script).unwrap(),
         "echo changed\n"
+    );
+    assert_eq!(
+        fs::metadata(&backed_up_script).unwrap().mode() & 0o7777,
+        0o640
     );
     assert_eq!(
         f.manifest()
@@ -347,7 +353,9 @@ fn rollback_retains_backup_and_restores_selected_snapshot() {
 fn failed_rollback_commit_restores_original_content() {
     let f = Fixture::new(true);
     f.certify("fixture", &json!([]));
-    fs::write(f.root.io_dir.join("main.sh"), "echo preserve\n").unwrap();
+    let script = f.root.io_dir.join("main.sh");
+    fs::write(&script, "echo preserve\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
     f.certify("fixture", &json!([]));
     let before = fs::read(f.meta("latest.json")).unwrap();
     // Fail Ledger publication after source replacement, regardless of the runner's DAC capabilities.
@@ -362,10 +370,8 @@ fn failed_rollback_commit_restores_original_content() {
         outcome,
         Err(SkillSecError::Invalid(message)) if message == "signed record exceeds 8 MiB"
     ));
-    assert_eq!(
-        fs::read_to_string(f.root.io_dir.join("main.sh")).unwrap(),
-        "echo preserve\n"
-    );
+    assert_eq!(fs::read_to_string(&script).unwrap(), "echo preserve\n");
+    assert_eq!(fs::metadata(&script).unwrap().mode() & 0o7777, 0o600);
     assert_eq!(fs::read(f.meta("latest.json")).unwrap(), before);
 }
 
