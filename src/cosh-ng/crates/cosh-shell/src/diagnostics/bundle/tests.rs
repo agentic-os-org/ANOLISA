@@ -160,6 +160,24 @@ fn temporary_file_collision_preserves_existing_file() {
     cleanup(&directory);
 }
 
+library_tests! {
+#[test]
+fn redact_quoted_secret_ignores_non_ascii_low_byte_quote_collisions() {
+    // U+4E22 ('\u{4e22}') has low byte 0x22 ('"'); U+4E27 ('\u{4e27}') has low byte 0x27 ('\'').
+    let double_quoted = "secret=\"a\u{4e22}b\" keep=true";
+    let single_quoted = "token='x\u{4e27}y' keep=true";
+
+    assert_eq!(
+        redact_key_value(double_quoted, "secret"),
+        "secret=\"<redacted>\" keep=true"
+    );
+    assert_eq!(
+        redact_key_value(single_quoted, "token"),
+        "token='<redacted>' keep=true"
+    );
+}
+}
+
 fn test_directory(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "cosh-diagnostic-{label}-test-{}-{}",

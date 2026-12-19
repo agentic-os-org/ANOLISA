@@ -534,7 +534,7 @@ fn redact_key_value(input: &str, key: &str) -> String {
         let value_end = input[content_start..]
             .find(|ch: char| {
                 quote.map_or(ch.is_whitespace() || ch == ',' || ch == '}', |q| {
-                    ch as u8 == q
+                    ch == char::from(q)
                 })
             })
             .map(|end| content_start + end)
