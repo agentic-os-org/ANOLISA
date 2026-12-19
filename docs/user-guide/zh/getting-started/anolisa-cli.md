@@ -372,10 +372,10 @@ sudo anolisa telemetry unlink
 查看组件日志或生成诊断包：
 
 ```bash
-anolisa logs <component>
-anolisa logs <component> --limit 50
-anolisa logs <component> --severity warn
-anolisa logs <component> --since '2026-10-01T00:30:00Z'
+anolisa logs agentsight
+anolisa logs agentsight --limit 50
+anolisa logs agentsight --severity warn
+anolisa logs agentsight --since '2026-10-01T00:30:00Z'
 anolisa bug
 ```
 
