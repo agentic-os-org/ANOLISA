@@ -177,6 +177,8 @@ harbor run \
 5. 将结果反馈给 OpenClaw 进入下一轮迭代
 6. 当 OpenClaw 输出 `TASK_COMPLETE` 或达到 `OPENCLAW_MAX_ITERATIONS` 时停止
 
+即使 CLI 退出码为 0，当前轮次也可能失败。如果响应中的 `meta.aborted` 为 `true`、`meta.stopReason` 为 `error` 或 `aborted`，或 `meta.error.kind` 为非空字符串，外部 Agent 会将试验标为失败。试验元数据会保留该轮响应和此前的命令结果。Agent 不会执行该轮响应中的命令，也不会接受其中的 `TASK_COMPLETE`。
+
 OpenClaw 直接子进程退出后，runner 会继续收集输出，直到 stdout 和 stderr 均到达 EOF，并始终检查原有超时和 stdout 大小守卫。因此，后代进程保持管道打开时，等待仍受限制；限制允许范围内的尾部输出会被保留。总超时守卫为 `max(OPENCLAW_TIMEOUT, 600)` 秒；无输出守卫仅在从未收到 stdout 时生效。
 
 守卫触发时，runner 停止收集输出、关闭自身的管道读端，并在直接子进程仍运行时终止它；它不会终止整个后代进程组。守卫会记录到 runner 日志中；直接子进程若已经退出，即使剩余输出被截断，也保留其原有退出码。
