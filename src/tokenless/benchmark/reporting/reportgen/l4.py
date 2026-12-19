@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
-from .model import ReportError, Row, count, digest, number, read_json
+from .model import ReportError, Row, count, digest, number, read_json_object
 
 
 def valid_end_time(value: object) -> bool:
@@ -31,8 +31,8 @@ def valid_end_time(value: object) -> bool:
 
 def selected_ids(arm):
     for path in (arm / "selection.json", arm / "run" / "run_metadata.json"):
-        if path.is_file():
-            doc = read_json(path)
+        if path.exists():
+            doc = read_json_object(path, "L4 " + path.name)
             ids = doc.get("instance_ids")
             if (
                 not isinstance(ids, list)
@@ -78,7 +78,7 @@ def verified_score(root, repeat, arm, selected, predictions_hash=None):
     matches = list((evaluation / "evaluate").glob(f"*.{completed[1]}.json"))
     if len(matches) != 1:
         raise ReportError("L4 完成标记没有唯一对应的评分报告")
-    report = read_json(matches[0])
+    report = read_json_object(matches[0], "L4 评分报告")
     resolved = report.get("resolved_ids")
     if (
         not isinstance(resolved, list)
@@ -95,7 +95,7 @@ def usage(arm, selected=None):
     path = arm / "report.json"
     if not path.is_file():
         return None, None, "未记录模型计量"
-    report = read_json(path)
+    report = read_json_object(path, "L4 report.json")
     instances = report.get("instances")
     if (
         not isinstance(instances, dict)
@@ -201,7 +201,11 @@ def load(path, input_index=1):
                     resolved_ids = []
                 prompt, requests, meter_note = usage(arm, selected)
                 metadata_path = arm / "run" / "run_metadata.json"
-                meta = read_json(metadata_path) if metadata_path.is_file() else {}
+                meta = (
+                    read_json_object(metadata_path, "L4 run_metadata.json")
+                    if metadata_path.is_file()
+                    else {}
+                )
                 duration = None
                 if meta.get("started_at") and meta.get("ended_at"):
                     try:
@@ -214,7 +218,11 @@ def load(path, input_index=1):
                     if duration < 0:
                         duration = None
                 capture_path = arm / "tool-results.json"
-                capture = read_json(capture_path) if capture_path.is_file() else {}
+                capture = (
+                    read_json_object(capture_path, "L4 tool-results.json")
+                    if capture_path.is_file()
+                    else {}
+                )
                 run_id = meta.get("run_id")
                 if run_id is None:
                     run_id = meta.get("id")

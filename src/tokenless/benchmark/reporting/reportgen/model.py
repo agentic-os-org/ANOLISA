@@ -23,6 +23,14 @@ def read_json(path):
         raise ReportError(f"输入文件不可读取：{type(error).__name__}") from error
 
 
+def read_json_object(path, what):
+    # what 会出现在错误信息中，不得包含绝对路径或文件内容。
+    doc = read_json(path)
+    if not isinstance(doc, dict):
+        raise ReportError(f"{what} 必须是 JSON 对象")
+    return doc
+
+
 def number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
