@@ -303,7 +303,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             os.chmod(staging, keep_mode)
         os.replace(staging, target)
         staging = None
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
     finally:
@@ -314,6 +314,8 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
                 pass
         if staging and os.path.exists(staging):
             try:
+                if os.name == "nt":
+                    os.chmod(staging, stat.S_IWRITE)
                 os.remove(staging)
             except OSError:
                 pass
