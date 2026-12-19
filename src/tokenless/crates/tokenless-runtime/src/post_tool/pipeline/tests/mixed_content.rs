@@ -211,6 +211,143 @@ fn malformed_and_unsupported_regions_stay_byte_for_byte() {
 }
 
 #[test]
+fn html_text_bodies_keep_their_original_bytes_in_a_fragment() {
+    let json = record_array(16);
+    let mut config = mixed_config();
+    config.allow_toon = true;
+    config.min_toon_chars = 0;
+    let concrete = Arc::new(CountingStore::default());
+    let store: Arc<dyn StashStore> = concrete.clone();
+    for input in [
+        format!("Excerpt <div data-products='\n{json}\n' hidden>Details</div>"),
+        format!("Excerpt <button @click=\"show\" data-products='\n{json}\n'>Show</button>"),
+        format!("<script type=\"application/ld+json\">\n {json}\n</script>"),
+        format!(
+            "<!-- preview -->\n<html><script\n data-example='> </script>'>\n{json}\n</SCRIPT >"
+        ),
+        format!("[excerpt] <script>\n</scripture>\n{json}\n"),
+        format!("Report\n<style>\n/*\n{json}\n*/\n</style>"),
+        format!("Field <textarea>\r\n~~~json\r\n{json}\r\n~~~\r\n</textarea>"),
+        format!("Document <title>\n{json}\n</title>"),
+        format!("Fallback <NoScript>\n{json}\n</NOSCRIPT>"),
+        format!("Archive <xmp data-note='>'>\n{json}\n</xmp>"),
+        format!("Literal <plaintext>\n</plaintext>\n{json}\n"),
+    ] {
+        assert_eq!(detect(&input), ContentType::PlainText);
+        let run = PostToolPipeline::run(&request(&input), &config, Some(&store));
+        assert_eq!(run.response.disposition, Disposition::Passthrough);
+        assert_eq!(run.response.output, input);
+        assert!(run.response.applied_operations.is_empty());
+    }
+    assert_eq!(concrete.stash_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn html_text_bodies_do_not_hide_independent_regions() {
+    let before = mixed_json_region(12);
+    let after = mixed_json_region(14);
+    let fragment = format!(
+        "Excerpt <script></script><ScRiPt type=\"application/json\">\n{}\n</script>",
+        mixed_json_region(10)
+    );
+    let input = format!("Before\n{before}\n{fragment}\nAfter\n{after}\nEnd");
+    let run = PostToolPipeline::run(&request(&input), &mixed_config(), None);
+    assert_eq!(run.response.disposition, Disposition::Applied);
+    assert!(run.response.output.contains(&fragment));
+    assert!(!run.response.output.contains(&before));
+    assert!(!run.response.output.contains(&after));
+
+    // Tag-like text in an explicit block or JSON string is data.
+    let control = "~~~html\n<script>\n~~~\n<scripture>\n{\"tag\":\"<style>\"}\n[1]";
+    assert_eq!(
+        mixed::regions(control),
+        [
+            (r#"{"tag":"<style>"}"#, mixed::RegionKind::Json),
+            ("[1]", mixed::RegionKind::Json),
+        ]
+    );
+}
+
+#[test]
+fn html_text_bodies_ignore_apparent_tags_inside_comments_and_cdata() {
+    for block in [
+        "<!-- <script> -->",
+        "<!--\r\n<script>\r\n[0]\r\n-->",
+        "<![CDATA[ <style> ]]>",
+        "<!-- <title> --><![CDATA[\n[0]\n]]><script>\n[1]\n</script>",
+        "<!--\n<script>\n--><textarea>\n[0]\n</textarea>",
+        "<xMp>\n[0]\n</XMP><noscript>\n[1]\n</noscript>",
+    ] {
+        let input = format!("[2]\n{block}\n[3]\n");
+        assert_eq!(
+            mixed::regions(&input),
+            [
+                ("[2]", mixed::RegionKind::Json),
+                ("[3]", mixed::RegionKind::Json)
+            ],
+            "{block:?}"
+        );
+    }
+}
+
+#[test]
+fn html_text_bodies_protect_unclosed_spans_and_plaintext_to_the_end() {
+    for opener in ["<!--", "<![CDATA[", "<xmp>", "<plaintext></plaintext>"] {
+        let input = format!("[1]\n{opener}\n[2]\n");
+        assert_eq!(mixed::regions(&input), [("[1]", mixed::RegionKind::Json)]);
+    }
+    for tag in ["<plaintext-id>", "<xmp2>", "<noscripture>"] {
+        let input = format!("{tag}\n[1]\n");
+        assert_eq!(mixed::regions(&input), [("[1]", mixed::RegionKind::Json)]);
+    }
+}
+
+#[test]
+fn html_text_bodies_protect_quoted_attributes_without_hiding_later_data() {
+    for tag in [
+        "<div id=stock data-stock='\n[0]\n' hidden>",
+        "<product-list\r\n data-x =\r\n '\r\n[0]\r\n'>",
+        "<aside title='a > b' data-rows=\"\n[0]\n\">",
+        "<a title='<script>'>help</a>",
+        "<button [hidden]='busy' title='<script>'>Details</button>",
+        "<section #default data-分类='旅行' data-stock='\n[0]\n'>",
+        "<input (change)=\"show\" data-stock='\r\n[0]\r\n'>",
+        "<div hidden><button @click='show' data-stock='\n[0]\n'>",
+        "<p title=\"<!--\"><script>\n[0]\n</script>",
+        "<span title='<plaintext>' data-kind='<![CDATA['>",
+        "if size<limit then log",
+        "Vec<T> with values",
+    ] {
+        let input = format!("[1]\nExcerpt {tag}\n[2]\n");
+        assert_eq!(
+            mixed::regions(&input),
+            [
+                ("[1]", mixed::RegionKind::Json),
+                ("[2]", mixed::RegionKind::Json)
+            ],
+            "{tag:?}"
+        );
+    }
+    assert!(mixed::regions("<p data-json='\n[0]\n").is_empty());
+}
+
+#[test]
+fn html_text_bodies_count_toward_the_scan_limits() {
+    // The first region starts on the last eligible physical line.
+    let block = format!("<script>\n{}</script>\n", "x\n".repeat(MAX_SCAN_LINES - 3));
+    assert_eq!(
+        mixed::regions(&format!("{block}[1]\n[2]\n")),
+        [("[1]", mixed::RegionKind::Json)]
+    );
+    // The byte window ends inside a multibyte character before the close.
+    let long = format!(
+        "<style>\n[1]\n{}\n</style>\n[2]",
+        "界".repeat(MAX_SCAN_BYTES / 3)
+    );
+    assert!(mixed::regions(&long).is_empty());
+}
+
+#[test]
 fn protected_code_blocks_are_never_extracted_from() {
     // A ```json fence that contains a fenced csv block: the outer block is
     // one region whose body is not valid JSON — nothing inside it may be

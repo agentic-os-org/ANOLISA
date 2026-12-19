@@ -1,4 +1,5 @@
 //! Typed-region recognition for mixed-content tool outputs.
+//! The walk skips HTML text elements, quoted attributes, comments and CDATA.
 //!
 //! A mixed output is prose, headers, or logs surrounding structured
 //! regions: fenced code blocks and bracket-delimited JSON documents embedded
@@ -10,7 +11,8 @@
 
 use tokenless_ccr::{RecoveryMethod, StashStore};
 use tokenless_compressors::{
-    JsonCompressionContext, JsonCompressor, Recoverability, TabularCompressor, TabularOperation,
+    HTML_TEXT_ELEMENTS, JsonCompressionContext, JsonCompressor, Recoverability, TabularCompressor,
+    TabularOperation,
 };
 use tokenless_protocol::AppliedOperation;
 
@@ -347,6 +349,8 @@ struct Boundary<'a> {
 }
 
 /// Walks the content once, yielding one [`Boundary`] per recognized region.
+/// Outside those regions, skip protected HTML spans through their closing
+/// line. An unclosed span protects the rest of the scan window.
 ///
 /// The walk is a single left-to-right pass over the bounded scan window with
 /// a persistent bracket state: a bare-JSON opener keeps its depth state across
@@ -381,7 +385,7 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
                     fence_indent: 0,
                     fence_marker_run: 0,
                 });
-                cursor = after;
+                cursor = after_html_text(prefix, state.scan, after);
             } else {
                 doc = Some(state);
                 cursor = line_end;
@@ -441,14 +445,14 @@ fn boundaries(content: &str) -> Vec<Boundary<'_>> {
                     fence_indent: 0,
                     fence_marker_run: 0,
                 });
-                cursor = after;
+                cursor = after_html_text(prefix, state.scan, after);
             } else {
                 doc = Some(state);
                 cursor = line_end;
             }
             continue;
         }
-        cursor = line_end;
+        cursor = after_html_text(prefix, cursor, line_end);
     }
     boundaries
 }
@@ -461,6 +465,111 @@ pub(crate) fn regions(content: &str) -> Vec<(&str, RegionKind)> {
         .into_iter()
         .map(|boundary| (boundary.body, boundary.kind))
         .collect()
+}
+
+/// An HTML span can follow a log label, and its closing line can open
+/// another span. Resume region recognition only at a physical line boundary.
+fn after_html_text(prefix: &str, mut start: usize, mut end: usize) -> usize {
+    while let Some(offset) = prefix[start..end].find('<') {
+        let Some(after) = skip_html_span(prefix, start + offset + 1) else {
+            return prefix.len();
+        };
+        start = after;
+        if start > end {
+            end = next_line_end(prefix.as_bytes(), start).unwrap_or(prefix.len());
+        }
+    }
+    end
+}
+
+/// Start just after '<'. Return that offset for ordinary text, the first
+/// byte after a protected span, or None if the scan must stop here.
+fn skip_html_span(prefix: &str, start: usize) -> Option<usize> {
+    let rest = &prefix[start..];
+    for (open, close) in [("!--", "-->"), ("![CDATA[", "]]>")] {
+        if let Some(body) = rest.strip_prefix(open) {
+            let (_, tail) = body.split_once(close)?;
+            return Some(prefix.len() - tail.len());
+        }
+    }
+    let Some(name) = HTML_TEXT_ELEMENTS
+        .iter()
+        .copied()
+        .find(|name| tag_name_matches(rest.as_bytes(), name))
+    else {
+        return after_attributes(prefix, start);
+    };
+    // Even a literal </plaintext> is text once this element has opened.
+    if name == "plaintext" {
+        return None;
+    }
+    // A quoted attribute can itself contain '>' or even '</script>'.
+    let bytes = prefix.as_bytes();
+    let body = tag_end(bytes, start + name.len())?;
+    let (close, _) = prefix[body..]
+        .match_indices("</")
+        .find(|(at, _)| tag_name_matches(&bytes[body + at + 2..], name))?;
+    tag_end(bytes, body + close + 2 + name.len())
+}
+
+/// Ordinary start tags can carry JSON across lines or quote a literal
+/// `<script>`. Only advance past quoted values. A comparison like "n<limit"
+/// without a closing '>' must not hide the rest of a report.
+fn after_attributes(prefix: &str, start: usize) -> Option<usize> {
+    let rest = &prefix[start..];
+    if !rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return Some(start);
+    }
+    let tag_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.');
+    let mut tail = rest.trim_start_matches(tag_name);
+    let mut resume = start;
+    loop {
+        let attr = tail.trim_ascii_start();
+        if attr.len() == tail.len() {
+            break;
+        }
+        // Template bindings such as @click and [hidden] can precede a
+        // quoted JSON attribute. Stop at markup delimiters, not punctuation.
+        tail = attr.trim_start_matches(|c: char| {
+            !c.is_ascii_whitespace() && !matches!(c, '\0' | '"' | '\'' | '<' | '>' | '/' | '=')
+        });
+        if tail.len() == attr.len() {
+            break;
+        }
+        let Some(value) = tail.trim_ascii_start().strip_prefix('=') else {
+            continue;
+        };
+        let value = value.trim_ascii_start();
+        if let Some(q @ ('\'' | '"')) = value.chars().next() {
+            tail = value[1..].split_once(q)?.1;
+            resume = prefix.len() - tail.len();
+        } else {
+            // Stop at a new tag even if the current one is malformed.
+            tail = value
+                .trim_start_matches(|c: char| !c.is_ascii_whitespace() && c != '<' && c != '>');
+        }
+    }
+    Some(resume)
+}
+
+fn tag_name_matches(bytes: &[u8], name: &str) -> bool {
+    bytes.get(name.len()).is_some_and(|b| {
+        (b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+            && bytes[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+    })
+}
+
+fn tag_end(bytes: &[u8], from: usize) -> Option<usize> {
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate().skip(from) {
+        match (quote, b) {
+            (Some(q), _) if b == q => quote = None,
+            (None, b'\'' | b'"') => quote = Some(b),
+            (None, b'>') => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn next_line_end(bytes: &[u8], from: usize) -> Option<usize> {

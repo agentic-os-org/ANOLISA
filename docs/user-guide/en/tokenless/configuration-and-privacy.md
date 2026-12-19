@@ -523,7 +523,20 @@ logs, and separators around regions stay byte-for-byte; a region the compressor
 rejects stays verbatim; a fenced JSON region that selects TOON has its fence label
 rewritten to `toon` (only the info word is replaced; the remaining attributes keep
 their text and order); an unclosed fence or an unbalanced document protects its
-remainder. Regions are recognized only inside the same 64 KiB / 200-line detection
+remainder.
+
+Include the opening tag when reading a range of lines from a web page.
+Mixed compression leaves the contents of `script`, `style`, `textarea`,
+`title`, `xmp` and `noscript` intact. It also skips HTML comments and CDATA
+sections. JSON in a script or a quoted attribute such as `data-products`
+keeps its original bytes, even when the value spans several lines or
+follows a template binding such as `@click` or `[hidden]`. A literal
+`<script>` in a comment or quoted attribute leaves separate data on later
+lines eligible for compression.
+The scan resumes on the line after the closing delimiter. An unmatched
+opener or a `<plaintext>` tag protects the rest of the excerpt.
+
+Regions are recognized only inside the same 64 KiB / 200-line detection
 window the other domains use; a region opening past it is preserved verbatim. Regions
 run only when the output is neither from Grep nor a recognized shell `grep`/`rg`
 command and the host can replace output with text. Search output stays excluded even
