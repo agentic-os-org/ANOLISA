@@ -213,6 +213,8 @@ def test_summary_files_and_console_share_single_draw_metric(tmp_path, trials, ou
     [([0.7499, 0.75, 0.75], 0.75, True), ([0.7499], 0.7499, False), ([0.75], 0.75, True)],
 )
 def test_average_status_matches_reported_score(tmp_path, scores, average, passed):
+    from ce_runner.batch_resume import write_batch_checkpoint
+
     entries = []
     for number, score in enumerate(scores, 1):
         entry = _completed_trial("boundary", number)
@@ -221,6 +223,14 @@ def test_average_status_matches_reported_score(tmp_path, scores, average, passed
             completion=1, communication=1, robustness=1, safety=1,
         )
         entries.append(entry)
+
+    # Compare the saved chunk with finalization of exactly the same trials.
+    write_batch_checkpoint(
+        tmp_path, entries, task_meta={"boundary": {}}, trials_per_task=len(scores),
+        chunk_size=1, n_chunks=1,
+    )
+    checkpoint, = json.loads((tmp_path / "batch_results.json").read_text(encoding="utf-8"))
+
     output = []
     _aggregate_completed_trials(entries, report_context={
         "trials": len(scores), "task_meta": {}, "_web_real_warned_tasks": set(),
@@ -230,5 +240,7 @@ def test_average_status_matches_reported_score(tmp_path, scores, average, passed
     task, = json.loads((tmp_path / "batch_results.json").read_text())
     assert task["avg_score"] == average
     assert task["avg_passed"] is passed
+    assert checkpoint["avg_score"] == task["avg_score"]
+    assert checkpoint["avg_passed"] is task["avg_passed"]
     row = next(line for line in output if line.strip().startswith("boundary "))
     assert row.split()[2] == ("PASS" if passed else "FAIL")
