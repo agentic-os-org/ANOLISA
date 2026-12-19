@@ -81,6 +81,14 @@ class ExtractOffsetsTests(unittest.TestCase):
         self.assertFalse(offsets["write_is_ex"])
         self.assertFalse(offsets["read_is_ex"])
 
+    def test_codex_version_is_found_across_chunk_boundary(self):
+        marker = b"codex-cli 1.2.3"
+        with tempfile.TemporaryDirectory() as directory:
+            binary = pathlib.Path(directory) / "codex"
+            prefix = b"x" * ((1 << 20) - len(marker) + 3)
+            binary.write_bytes(prefix + marker + b"\0")
+            self.assertEqual(TOOL.detect_codex_version(str(binary)), "1.2.3")
+
     def test_debuglink_crc_validates_symbol_files_without_build_ids(self):
         with tempfile.TemporaryDirectory() as directory:
             binary = pathlib.Path(directory) / "codex"
