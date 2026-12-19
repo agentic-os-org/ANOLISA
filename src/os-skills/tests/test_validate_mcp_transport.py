@@ -59,6 +59,29 @@ class TransportValidationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_invalid_stdio_args_preserve_working_server_and_reject_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"mcpServers":{"demo":{"command":"node","args":["ok.js"]}}}\n'
+            path.write_bytes(original)
+            for args in ("private.js", ["private.js", 2], None):
+                with self.subTest(args=args):
+                    servers = {
+                        "extra": {"command": "local"},
+                        "demo": {"command": "node", "args": args},
+                    }
+                    result = self.run_cli(
+                        json.dumps({"mcpServers": servers}), "--merge", str(path)
+                    )
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(
+                        "ERROR: [demo] args must be an array of strings", result.stderr
+                    )
+                    self.assertNotIn("private.js", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_invalid_merge_precedes_directory_creation_and_backup(self) -> None:
         payload = '{"mcpServers":{"demo":{"url":""}}}'
         with tempfile.TemporaryDirectory() as directory:
@@ -86,8 +109,8 @@ class TransportValidationTests(unittest.TestCase):
                 encoding="utf-8",
             )
             servers = {
-                "demo": {"command": "local"},
-                "remote": {"httpUrl": "https://example.com/mcp"},
+                "demo": {"command": "local", "args": ["", "two words"]},
+                "remote": {"httpUrl": "https://example.com/mcp", "args": None},
                 "events": {"url": "https://example.com/sse"},
             }
             result = self.run_cli(
