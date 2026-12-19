@@ -320,8 +320,9 @@ def post_process_markdown(content):
     fence_len = 0
 
     for line in lines:
-        stripped = line.lstrip()
-        fence_match = re.match(r'^(`{3,}|~{3,})', stripped)
+        leading_spaces = len(line) - len(line.lstrip(' '))
+        stripped = line[leading_spaces:]
+        fence_match = re.match(r'^(`{3,}|~{3,})', stripped) if leading_spaces <= 3 else None
         if fence_match:
             marker = fence_match.group(1)
             if not in_fence:
