@@ -78,7 +78,9 @@ def _metadata(base_url: str) -> dict[str, str]:
     }
 
 
-def _serve_raw_once(response_bytes: bytes | None) -> tuple[int, threading.Thread]:
+def _serve_raw_once(
+    response_bytes: bytes | None, request_lines: list[bytes] | None = None
+) -> tuple[int, threading.Thread]:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
@@ -91,7 +93,14 @@ def _serve_raw_once(response_bytes: bytes | None) -> tuple[int, threading.Thread
             with conn:
                 conn.settimeout(2.0)
                 try:
-                    conn.recv(65536)
+                    # Headers and the POST body may arrive separately. Closing with
+                    # unread bytes can reset the connection before the client reads.
+                    with conn.makefile("rb") as stream:
+                        line = stream.readline()
+                        headers = http.client.parse_headers(stream)
+                        stream.read(int(headers.get("Content-Length", "0")))
+                        if request_lines is not None:
+                            request_lines.append(line)
                 except OSError:
                     pass
                 if response_bytes is not None:
@@ -127,6 +136,29 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
             except SystemExit as exc:
                 caught = exc
         return caught, buf.getvalue()
+
+    def test_preflight_appends_messages_to_the_path_only(self) -> None:
+        cases = (
+            ("/apps/anthropic", "/apps/anthropic/v1/messages"),
+            ("/proxy/?region=sg", "/proxy/v1/messages?region=sg"),
+            ("/v1?tag=a%2Fb&tag=b/", "/v1/messages?tag=a%2Fb&tag=b/"),
+            ("/v1/messages/?route=1#docs", "/v1/messages?route=1"),
+            ("/proxy?next=/v1/messages", "/proxy/v1/messages?next=/v1/messages"),
+            ("#overview", "/v1/messages"),
+        )
+        for suffix, expected in cases:
+            with self.subTest(suffix=suffix):
+                lines: list[bytes] = []
+                port, thread = _serve_raw_once(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", lines
+                )
+                try:
+                    caught, _ = self._run_preflight(f"http://127.0.0.1:{port}{suffix}")
+                finally:
+                    thread.join(timeout=5)
+                self.assertIsNone(caught)
+                self.assertEqual(len(lines), 1)
+                self.assertEqual(lines[0].split()[:2], [b"POST", expected.encode()])
 
     def test_remote_disconnect_exits_cleanly_without_traceback(self) -> None:
         port, thread = _serve_raw_once(None)
