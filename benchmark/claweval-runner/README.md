@@ -453,6 +453,11 @@ batch results. A configured `defaults.trace_dir` can name a batch directory or i
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 
+In table and CSV summaries, the Trial column uses the recorded trial numbers
+when each trial in a task has a distinct positive integer number. With
+`--retry-failed`, a task can therefore start at #2 while trial 1 is pending.
+Otherwise both scripts number that task's rows from #1 in file order.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.
