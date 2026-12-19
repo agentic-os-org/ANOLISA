@@ -35,8 +35,6 @@ struct iov_iter___ubuf {
     u8 iter_type;
 };
 
-#define ITER_UBUF_TYPE 5
-
 struct dns_buf_info {
     void *buf;
     __u64 len;
@@ -50,7 +48,7 @@ static __always_inline struct dns_buf_info get_dns_buf_info(struct msghdr *msg)
     struct iov_iter___ubuf *ubuf_iter = (void *)iter;
     if (bpf_core_field_exists(ubuf_iter->ubuf)) {
         u8 type = BPF_CORE_READ(ubuf_iter, iter_type);
-        if (type == ITER_UBUF_TYPE) {
+        if (iov_iter_type_is_ubuf(type)) {
             info.buf = BPF_CORE_READ(ubuf_iter, ubuf);
             info.len = BPF_CORE_READ(iter, count);
             return info;
