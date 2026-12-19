@@ -463,6 +463,21 @@ export const ReuseLabelsPage: React.FC = () => {
     setSelected((current) => (sameMembers(current, ids) ? new Set() : ids));
   };
 
+  const stopJudgeButton = (sizeClass: string) =>
+    busy === 'judge' && judgeProgress && (
+      <button
+        type="button"
+        disabled={stoppingJudge}
+        onClick={() => {
+          stopJudgeRef.current = true;
+          setStoppingJudge(true);
+        }}
+        className={`rounded border border-amber-600 ${sizeClass} text-amber-800 disabled:opacity-50`}
+      >
+        {stoppingJudge ? t('reuse.stoppingJudge') : t('reuse.stopJudge')}
+      </button>
+    );
+
   return (
     <div className="p-6 space-y-4">
       <header className="space-y-1">
@@ -504,19 +519,7 @@ export const ReuseLabelsPage: React.FC = () => {
               ? t('reuse.runJudgeSelected', { count: selected.size })
               : t('reuse.runJudge')}
         </button>
-        {busy === 'judge' && judgeProgress && (
-          <button
-            type="button"
-            disabled={stoppingJudge}
-            onClick={() => {
-              stopJudgeRef.current = true;
-              setStoppingJudge(true);
-            }}
-            className="rounded border border-amber-600 px-3 py-1.5 text-sm text-amber-800 disabled:opacity-50"
-          >
-            {stoppingJudge ? t('reuse.stoppingJudge') : t('reuse.stopJudge')}
-          </button>
-        )}
+        {stopJudgeButton('px-3 py-1.5 text-sm')}
         <button
           type="button"
           onClick={onStats}
@@ -676,6 +679,7 @@ export const ReuseLabelsPage: React.FC = () => {
                 : t('reuse.runJudgeSelected', { count: selected.size })}
             </button>
           )}
+          {selected.size > 0 && stopJudgeButton('px-2 py-1 text-xs')}
           <span className="ml-auto text-gray-500">
             {Object.entries(counts)
               .map(([label, n]) => `${label}=${n}`)

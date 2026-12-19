@@ -447,9 +447,14 @@ test('reuse judge stops after the submitted row and allows another run', async (
   calls.runReuseJudgements[0].resolve(result);
   await settle();
   assert.equal(calls.runReuseJudgements.length, 2);
-  const stop = action('reuse.stopJudge');
-  assert.ok(stop, 'stop control must be available during the second request');
-  stop.props.onClick();
+  const buttons = (key) => collectElements(driver.render(page).element)
+    .filter(node => node.type === 'button' && elementText(node).join('').includes(key));
+  const stops = buttons('reuse.stopJudge');
+  assert.equal(stops.length, 2, 'toolbar and selection bar both offer Stop');
+  assert.match(stops[0].props.className, /\bpx-3 py-1\.5 text-sm\b/);
+  assert.match(stops[1].props.className, /\bpx-2 py-1 text-xs\b/);
+  stops[1].props.onClick();
+  assert.deepEqual(buttons('reuse.stoppingJudge').map(node => node.props.disabled), [true, true]);
   assert.equal(calls.runReuseJudgements[1].args[1].signal.aborted, false);
   calls.runReuseJudgements[1].resolve(result);
   await settle();
