@@ -192,7 +192,7 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
             }
             let mut code_lines = Vec::new();
             idx += 1;
-            while idx < raw_lines.len() && code_fence_language(raw_lines[idx]).is_none() {
+            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx]) {
                 code_lines.push(raw_lines[idx].trim_end().to_string());
                 idx += 1;
             }
@@ -496,4 +496,10 @@ fn code_fence_language(line: &str) -> Option<String> {
     line.trim_start()
         .strip_prefix("```")
         .map(|language| language.trim().to_string())
+}
+
+fn is_closing_code_fence(line: &str) -> bool {
+    line.trim_start()
+        .strip_prefix("```")
+        .is_some_and(|rest| rest.trim().is_empty())
 }
