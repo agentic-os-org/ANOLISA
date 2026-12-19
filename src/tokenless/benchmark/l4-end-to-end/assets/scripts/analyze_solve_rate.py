@@ -120,6 +120,53 @@ def unscored_cells(evals, runs, seen_runs):
         }
 
 
+_DUPLICATE = object()
+
+
+def _report_object(pairs):
+    # The default decoder keeps only the last value. Mark repeats so only
+    # fields consumed by this analyzer can invalidate the report.
+    fields = {}
+    for name, value in pairs:
+        fields[name] = _DUPLICATE if name in fields else value
+    return fields
+
+
+def _report_field(doc, field, path):
+    value = doc.get(field)
+    if value is _DUPLICATE:
+        raise SystemExit(f"invalid {field} in {path} (duplicate field)")
+    return value
+
+
+def _verdict_ids(doc, field, path, selected):
+    """Only resolved_ids is required. Validate other lists when supplied."""
+    if field not in doc and field != "resolved_ids":
+        return set()
+    values = _report_field(doc, field, path)
+    if not isinstance(values, list) or not all(
+        isinstance(iid, str) and iid for iid in values
+    ):
+        raise SystemExit(
+            f"invalid {field} in {path} (expected an array of nonempty task IDs)"
+        )
+    ids = set(values)
+    if len(ids) != len(values):
+        raise SystemExit(f"invalid {field} in {path} (duplicate task IDs)")
+    if selected is not None and not ids <= selected:
+        raise SystemExit(f"invalid {field} in {path} (IDs outside the selected task set)")
+    return ids
+
+
+def _instance_count(doc, field, path):
+    if field not in doc:
+        return None
+    count = _report_field(doc, field, path)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        raise SystemExit(f"invalid {field} in {path} (expected a nonnegative integer)")
+    return count
+
+
 def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False):
     """Read every per-arm SWE-bench report under a collected eval tree.
 
@@ -182,22 +229,22 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         if os.path.basename(host_dir) == "eval":
             host_dir = os.path.dirname(host_dir)
         try:
-            doc = json.load(open(path))
-        except (OSError, json.JSONDecodeError):
-            continue
+            with open(path, encoding="utf-8") as report:
+                doc = json.load(report, object_pairs_hook=_report_object)
+        except (OSError, ValueError, RecursionError) as exc:
+            # This report passed the marker checks. Skipping it would replace
+            # the previous score with an unscored cell.
+            raise SystemExit(f"cannot read evaluation report {path}: {exc}") from None
+        if not isinstance(doc, dict):
+            raise SystemExit(f"invalid evaluation report object: {path}")
         selected, _ = selected_tasks(run_dir)
         if selected is None and not allow_legacy:
             raise SystemExit(f"selected task denominator is missing: {run_dir}")
-        resolved = set(doc.get("resolved_ids") or [])
-        if selected is not None and not resolved <= selected:
-            raise SystemExit(
-                f"evaluation resolved IDs are outside the selected task set: {path}"
-            )
-        unresolved = (
-            selected - resolved
-            if selected is not None
-            else set(doc.get("unresolved_ids") or [])
-        )
+        resolved = _verdict_ids(doc, "resolved_ids", path, selected)
+        unresolved = _verdict_ids(doc, "unresolved_ids", path, selected)
+        if selected is not None:
+            # Keep the selection as the denominator even for partial verdicts.
+            unresolved = selected - resolved
         run_key = os.path.abspath(run_dir)
         if run_key in seen_runs:
             raise SystemExit(
@@ -215,12 +262,12 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
                 else "legacy_unverified",
                 "repeat": int(m.group(1)),
                 "arm": m.group(2),
-                "submitted": doc.get("submitted_instances"),
-                "completed": doc.get("completed_instances"),
+                "submitted": _instance_count(doc, "submitted_instances", path),
+                "completed": _instance_count(doc, "completed_instances", path),
                 "resolved": sorted(resolved),
                 "unresolved": sorted(unresolved),
-                "empty_patch": sorted(doc.get("empty_patch_ids") or []),
-                "error": sorted(doc.get("error_ids") or []),
+                "empty_patch": sorted(_verdict_ids(doc, "empty_patch_ids", path, selected)),
+                "error": sorted(_verdict_ids(doc, "error_ids", path, selected)),
             }
         )
     out.extend(unscored_cells(evals, runs, seen_runs))
