@@ -109,20 +109,95 @@ fn ansi_c_quote_body_start(chars: &[char], dollar_idx: usize) -> Option<usize> {
     (j < chars.len() && chars[j] == '\'').then_some(j + 1)
 }
 
+/// Decodes the body of a bash `$'...'` string, or `None` when it uses an escape
+/// this normalizer does not model (`\cX`, malformed numeric escapes).
+fn decode_ansi_c_body(body: &[char]) -> Option<String> {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < body.len() {
+        let c = body[i];
+        i += 1;
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let esc = *body.get(i)?;
+        i += 1;
+        let digits = |start: usize, max: usize, radix: u32| {
+            let mut end = start;
+            while end < body.len() && end - start < max && body[end].is_digit(radix) {
+                end += 1;
+            }
+            (end > start).then(|| {
+                let text: String = body[start..end].iter().collect();
+                (u32::from_str_radix(&text, radix).ok(), end)
+            })
+        };
+        match esc {
+            'a' => out.push('\u{07}'),
+            'b' => out.push('\u{08}'),
+            'e' | 'E' => out.push('\u{1b}'),
+            'f' => out.push('\u{0c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\u{0b}'),
+            '\\' | '\'' | '"' | '?' => out.push(esc),
+            '0'..='7' => {
+                let (value, end) = digits(i - 1, 3, 8)?;
+                out.push(char::from_u32(value? & 0xff)?);
+                i = end;
+            }
+            'x' | 'u' | 'U' => {
+                let max = match esc {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let (value, end) = digits(i, max, 16)?;
+                out.push(char::from_u32(value?)?);
+                i = end;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn consume_ansi_c_quoted(chars: &[char], body_start: usize, out: &mut String) -> usize {
-    out.push('$');
-    out.push('\'');
     let mut i = body_start;
+    let mut body = Vec::new();
+    let mut closed = false;
     while i < chars.len() {
         let c = chars[i];
-        out.push(c);
         i += 1;
         if c == '\\' && i < chars.len() {
-            out.push(chars[i]);
+            body.push(c);
+            body.push(chars[i]);
             i += 1;
         } else if c == '\'' {
+            closed = true;
             break;
+        } else {
+            body.push(c);
         }
+    }
+    // Only a fully decoded, metacharacter-free word can safely collapse to its
+    // plain spelling (`$'\x63at'` -> `cat`); anything else keeps the raw form.
+    if closed
+        && let Some(decoded) = decode_ansi_c_body(&body)
+        && !decoded
+            .chars()
+            .any(|ch| is_shell_special_or_whitespace(ch) || ch.is_control())
+    {
+        out.push_str(&decoded);
+        return i;
+    }
+    out.push('$');
+    out.push('\'');
+    out.extend(body);
+    if closed {
+        out.push('\'');
     }
     i
 }
