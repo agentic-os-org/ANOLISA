@@ -1665,3 +1665,23 @@ fn rendered_user_step_keeps_authored_request_after_long_context() {
     let rendered = render_steps(std::slice::from_ref(step));
     assert!(rendered.contains(&truncate(&"问".repeat(2100), 2000)));
 }
+
+#[test]
+fn rendered_user_step_joins_authored_text_in_long_content_parts() {
+    let mut doc = partial_move_trajectory();
+    let step = &mut doc.steps[0];
+    step.message_is_content_parts = true;
+    step.message = serde_json::json!([
+        {"type": "text", "text": format!("<system-reminder>{}</system-reminder>Explain", "文".repeat(2100))},
+        {"type": "image", "url": "example.png"},
+        {"type": "text", "text": "these logs"},
+    ])
+    .to_string();
+    let steps = std::slice::from_ref(step);
+    assert_eq!(extract_task(steps), "Explain\nthese logs");
+    assert!(render_steps(steps).starts_with("step1 [user] Explain\nthese logs\n"));
+
+    step.message = serde_json::json!([{"type": "image", "url": "a".repeat(2100)}]).to_string();
+    let rendered = render_steps(std::slice::from_ref(step));
+    assert!(rendered.contains(&truncate(&step.message, 2000)));
+}
