@@ -1167,7 +1167,7 @@ setup_path() {
     # Check if ~/.local/bin is on PATH; if not, add it to shell config.
     # Detect the user's actual login shell (not the shell running this script,
     # which is always bash when piped from curl).
-    if ! echo "$PATH" | tr ':' '\n' | grep -q "^$command_link_dir$"; then
+    if ! printf '%s\n' "$PATH" | tr ':' '\n' | grep -qxF -- "$command_link_dir"; then
         SHELL_CONFIGS=()
         IS_FISH=false
         local bash_login_extra=""
