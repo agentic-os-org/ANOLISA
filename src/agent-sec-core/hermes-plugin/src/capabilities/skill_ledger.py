@@ -13,6 +13,7 @@ from ..hook_config import (  # noqa: TID252 - Hermes loads this as a standalone 
     env_flag_enabled,
     normalize_hermes_native_policy,
     normalize_hook_policy,
+    parse_bool_config,
 )
 from .base import AgentSecCoreCapability
 
@@ -125,11 +126,12 @@ class SkillLedgerCapability(AgentSecCoreCapability):
             return None
         if summary.get("managed") is False:
             return None
-        status = summary.get("latestStatus")
+        raw_status = summary.get("latestStatus")
+        status = raw_status.strip().lower() if isinstance(raw_status, str) else ""
         if (
             summary.get("managed") is not None
             and summary["managed"] is not True
-            or not isinstance(status, str)
+            or not isinstance(raw_status, str)
             or status not in {"pass", "none", "drifted", "warn", "deny", "tampered"}
             or "message" not in summary
             or (
@@ -145,20 +147,21 @@ class SkillLedgerCapability(AgentSecCoreCapability):
         if not isinstance(message, str) or not message.strip():
             return None
 
-        skill_name = str(summary.get("skillName") or skill_dir.name)
+        raw_skill_name = summary.get("skillName")
+        skill_name = (
+            raw_skill_name.strip()
+            if isinstance(raw_skill_name, str) and raw_skill_name.strip()
+            else skill_dir.name
+        )
         message = f"Skill '{skill_name}': {message}"
         if self._policy == _POLICY_DEBUG:
-            latest_status = summary.get("latestStatus")
-            normalized_status = (
-                latest_status.strip().lower() if isinstance(latest_status, str) else ""
-            )
             reason_code = summary.get("reasonCode")
             normalized_reason_code = (
                 reason_code.strip().lower() if isinstance(reason_code, str) else ""
             )
             log = (
                 logger.warning
-                if normalized_status in _WARNING_LOG_STATUSES
+                if status in _WARNING_LOG_STATUSES
                 or normalized_reason_code in _WARNING_LOG_REASON_CODES
                 else logger.info
             )
@@ -210,12 +213,19 @@ class SkillLedgerCapability(AgentSecCoreCapability):
 
         def record(skill_dir: Path, skill_file: Path) -> None:
             try:
+                resolved_dir = skill_dir.resolve()
                 resolved_file = skill_file.resolve()
             except OSError as exc:
                 raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
             except ValueError:
                 return
-            if not self._is_under_root(resolved_file, resolved_root):
+            if not self._is_under_root(
+                resolved_dir, resolved_root
+            ) or not self._is_under_root(resolved_file, resolved_root):
+                return
+            if self._is_ignored_path(
+                resolved_dir, resolved_root
+            ) or self._is_ignored_path(resolved_file, resolved_root):
                 return
             if resolved_file in seen:
                 return
@@ -230,9 +240,23 @@ class SkillLedgerCapability(AgentSecCoreCapability):
                     resolved_direct_path = direct_path.resolve(strict=False)
                 except (OSError, ValueError) as exc:
                     raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
-                if self._is_ignored_path(direct_path, root):
+                if self._is_ignored_path(direct_path, root) or self._is_ignored_path(
+                    resolved_direct_path, resolved_root
+                ):
                     return None
                 if not self._is_under_root(resolved_direct_path, resolved_root):
+                    return None
+                direct_manifest = direct_path / _SKILL_MANIFEST
+                try:
+                    if direct_manifest.exists() or direct_manifest.is_symlink():
+                        resolved_manifest = direct_manifest.resolve(strict=False)
+                        if not self._is_under_root(
+                            resolved_manifest, resolved_root
+                        ) or self._is_ignored_path(resolved_manifest, resolved_root):
+                            return None
+                except OSError as exc:
+                    raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
+                except ValueError:
                     return None
                 return direct_path
             direct_skill_file = direct_path / _SKILL_MANIFEST
@@ -240,10 +264,12 @@ class SkillLedgerCapability(AgentSecCoreCapability):
                 is_direct_skill = direct_path.is_dir() and direct_skill_file.is_file()
             except OSError as exc:
                 raise _UnsupportedHermesSkillRoot(root, str(exc)) from exc
+            except ValueError:
+                return None
             if is_direct_skill:
                 record(direct_path, direct_skill_file)
 
-        if "/" not in wanted:
+        if "/" not in wanted and relative_name is not None:
             for skill_file in self._iter_skill_files(root):
                 if skill_file.parent.name == wanted:
                     record(skill_file.parent, skill_file)
@@ -299,15 +325,23 @@ class SkillLedgerCapability(AgentSecCoreCapability):
     @staticmethod
     def _is_under_root(path: Path, root: Path) -> bool:
         try:
-            path.relative_to(root)
+            rel = path.relative_to(root)
         except ValueError:
             return False
-        return True
+        return bool(rel.parts)
 
     @staticmethod
     def _safe_relative_name(skill_name: str) -> Path | None:
+        if "\x00" in skill_name or "\\" in skill_name:
+            return None
         path = Path(skill_name)
-        if path.is_absolute() or ".." in path.parts:
+        if (
+            path.is_absolute()
+            or path.drive
+            or ".." in path.parts
+            or not path.parts
+            or all(part == "." for part in path.parts)
+        ):
             return None
         return path
 
@@ -327,14 +361,18 @@ class SkillLedgerCapability(AgentSecCoreCapability):
                 raw_policy, source="SKILL_LEDGER_MODE"
             )
 
-        raw_policy = config.get("policy")
-        if isinstance(raw_policy, str) and raw_policy.strip():
+        if "policy" in config and config["policy"] is not None:
+            raw_policy = config["policy"]
             return SkillLedgerCapability._native_policy(
                 raw_policy, source="capability policy"
             )
 
         if "enable_block" in config:
-            return _POLICY_BLOCK if bool(config.get("enable_block")) else _POLICY_DEBUG
+            return (
+                _POLICY_BLOCK
+                if parse_bool_config(config.get("enable_block"), False)
+                else _POLICY_DEBUG
+            )
 
         return _DEFAULT_POLICY
 

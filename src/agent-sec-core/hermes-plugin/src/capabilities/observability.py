@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from collections.abc import Callable
@@ -19,7 +20,15 @@ _MAX_OBSERVABILITY_TIMEOUT_SECONDS = 5.0
 
 
 def _read_observability_timeout(default: float) -> float:
-    bounded_default = min(default, _MAX_OBSERVABILITY_TIMEOUT_SECONDS)
+    if (
+        isinstance(default, bool)
+        or not isinstance(default, (int, float))
+        or not math.isfinite(default)
+        or default <= 0
+    ):
+        bounded_default = _MAX_OBSERVABILITY_TIMEOUT_SECONDS
+    else:
+        bounded_default = min(float(default), _MAX_OBSERVABILITY_TIMEOUT_SECONDS)
     raw_timeout = os.environ.get("OBSERVABILITY_TIMEOUT")
     if raw_timeout is None:
         return bounded_default
@@ -29,7 +38,7 @@ def _read_observability_timeout(default: float) -> float:
         return bounded_default
     if timeout <= 0:
         return bounded_default
-    return min(timeout, _MAX_OBSERVABILITY_TIMEOUT_SECONDS)
+    return float(min(timeout, _MAX_OBSERVABILITY_TIMEOUT_SECONDS))
 
 
 def _log_detail(value: Any) -> str:

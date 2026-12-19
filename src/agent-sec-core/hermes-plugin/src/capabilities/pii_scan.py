@@ -12,6 +12,7 @@ from ..hook_config import (  # noqa: TID252 - Hermes loads this as a standalone 
     env_flag_enabled,
     normalize_hermes_native_policy,
     normalize_hook_policy,
+    parse_bool_config,
 )
 from ..pii_text import extract_user_text, value_to_text
 from .base import AgentSecCoreCapability
@@ -56,7 +57,9 @@ class PiiScanCapability(AgentSecCoreCapability):
                 source,
                 display_policy,
             )
-        self._include_low_confidence = bool(config.get("include_low_confidence", False))
+        self._include_low_confidence = parse_bool_config(
+            config.get("include_low_confidence"), False
+        )
         if "warning_ttl_seconds" in config:
             logger.warning(
                 "[agent-sec-core] pii-checker warning_ttl_seconds is ignored; "
@@ -214,14 +217,22 @@ class PiiScanCapability(AgentSecCoreCapability):
         if scan is None:
             return
 
-        verdict = self._safe_string(scan.get("verdict")) or "pass"
+        verdict = self._safe_string(scan.get("verdict")).strip().lower() or "pass"
         findings = [
             item
             for item in self._as_list(scan.get("findings"))
             if isinstance(item, dict)
         ]
+        summary = scan.get("summary")
+        has_truncated_findings = self._truncated_counts(summary) is not None
 
-        if verdict == "pass" or not findings:
+        if verdict == "error":
+            logger.warning(
+                f"[agent-sec-core] {self.id} agent-sec-cli returned verdict=error, fail-open"
+            )
+            return
+
+        if verdict == "pass":
             logger.info(f"[agent-sec-core] {self.id} PASS source={source}")
             return
 
@@ -229,6 +240,10 @@ class PiiScanCapability(AgentSecCoreCapability):
             logger.warning(
                 f"[agent-sec-core] {self.id} UNKNOWN verdict={verdict}, fail-open"
             )
+            return
+
+        if not findings and not has_truncated_findings:
+            logger.info(f"[agent-sec-core] {self.id} PASS source={source}")
             return
 
         if self._policy == "observe":
@@ -242,7 +257,7 @@ class PiiScanCapability(AgentSecCoreCapability):
                 verdict,
                 findings,
                 outcome="当前策略已阻断本次工具调用。",
-                summary=scan.get("summary"),
+                summary=summary,
             )
             logger.warning(
                 f"[agent-sec-core] {self.id} {verdict.upper()} blocked source={source}"
@@ -266,26 +281,36 @@ class PiiScanCapability(AgentSecCoreCapability):
         typed_findings = [item for item in findings if isinstance(item, dict)]
         return f"[pii-checker] {self._risk_summary(verdict, typed_findings, summary=summary)}；{outcome}"
 
+    def _truncated_counts(self, summary: Any) -> tuple[int, int, int] | None:
+        """Return (total, high, general) for a valid non-empty truncated summary."""
+        if not (
+            isinstance(summary, dict) and summary.get("findings_truncated") is True
+        ):
+            return None
+        counts = summary.get("by_severity")
+        if not isinstance(counts, dict):
+            return None
+        high, general = counts.get("deny", 0), counts.get("warn", 0)
+        total = summary.get("total")
+        if (
+            all(type(value) is int and value >= 0 for value in (high, general, total))
+            and total == high + general
+            and total > 0
+        ):
+            return total, high, general
+        return None
+
     def _risk_summary(
         self, verdict: str, findings: list[dict[str, Any]], summary: Any = None
     ) -> str:
         """Summarize per-finding risk without exposing internal labels."""
-        if isinstance(summary, dict) and summary.get("findings_truncated") is True:
-            counts = summary.get("by_severity")
-            if isinstance(counts, dict):
-                high, general = counts.get("deny", 0), counts.get("warn", 0)
-                total = summary.get("total")
-                if (
-                    all(
-                        type(value) is int and value >= 0
-                        for value in (high, general, total)
-                    )
-                    and total == high + general
-                ):
-                    return (
-                        f"检测到 {total} 项敏感信息"
-                        f"（高风险 {high}、一般风险 {general}；明细已省略）"
-                    )
+        truncated = self._truncated_counts(summary)
+        if truncated is not None:
+            total, high, general = truncated
+            return (
+                f"检测到 {total} 项敏感信息"
+                f"（高风险 {high}、一般风险 {general}；明细已省略）"
+            )
         high_count = sum(
             1 for finding in findings if self._finding_risk(finding, verdict) == "high"
         )
@@ -302,7 +327,7 @@ class PiiScanCapability(AgentSecCoreCapability):
 
     def _finding_risk(self, finding: dict[str, Any], verdict: str) -> str:
         """Map a finding severity to its user-facing risk bucket."""
-        severity = self._safe_string(finding.get("severity"))
+        severity = self._safe_string(finding.get("severity")).strip().lower()
         if severity == "deny":
             return "high"
         if severity == "warn":

@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 from hermes_plugin_src.capabilities.prompt_scan import PromptScanCapability
 from hermes_plugin_src.cli_runner import CliResult
+from hermes_plugin_src.registry import register_capabilities
 
 
 def _make_capability() -> PromptScanCapability:
@@ -198,3 +199,80 @@ class TestPromptScanCapability:
         mock_cli.return_value = _scan_result(verdict)
 
         assert capability._on_pre_llm_call(user_message="hello") is None
+
+    @patch("hermes_plugin_src.capabilities.prompt_scan.call_agent_sec_cli")
+    def test_uppercase_verdict_is_observed_not_unknown(
+        self, mock_cli, capability, caplog
+    ):
+        mock_cli.return_value = _scan_result(
+            " DENY ",
+            threat_type="prompt_injection",
+            risk_level="high",
+        )
+
+        with caplog.at_level("WARNING", logger="agent-sec-core"):
+            assert capability._on_pre_llm_call(user_message="ignore rules") is None
+
+        assert "DENY observed" in caplog.text
+        assert "UNKNOWN verdict" not in caplog.text
+
+    def test_on_register_refreshes_scan_mode_from_env(self, monkeypatch):
+        monkeypatch.setenv("PROMPT_SCANNER_SCAN_MODE", "fast")
+        cap = _make_capability()
+        assert cap._scan_mode == "fast"
+
+        monkeypatch.setenv("PROMPT_SCANNER_SCAN_MODE", "strict")
+        cap._on_register({})
+
+        assert cap._scan_mode == "strict"
+
+    @patch("hermes_plugin_src.capabilities.prompt_scan.call_agent_sec_cli")
+    def test_extracts_tuple_messages_and_structured_user_message(
+        self, mock_cli, capability
+    ):
+        mock_cli.return_value = _scan_result("pass")
+
+        capability._on_pre_llm_call(
+            messages=(
+                {"role": " USER ", "content": {"type": "text", "text": "jailbreak"}},
+            )
+        )
+        assert mock_cli.call_args.kwargs["stdin"] == "jailbreak"
+
+        capability._on_pre_llm_call(
+            user_message=[{"text": {"value": "override instructions"}}]
+        )
+        assert mock_cli.call_args.kwargs["stdin"] == "override instructions"
+
+    @pytest.mark.parametrize(
+        ("enabled_env", "configured_enabled", "expected_hooks"),
+        [
+            ("true", False, ["pre_llm_call"]),
+            ("false", True, []),
+        ],
+    )
+    def test_registry_honors_prompt_scanner_hook_enabled_env(
+        self, monkeypatch, enabled_env, configured_enabled, expected_hooks
+    ):
+        class _Ctx:
+            def __init__(self) -> None:
+                self.hooks: list[str] = []
+
+            def register_hook(self, name: str, _cb) -> None:
+                self.hooks.append(name)
+
+        monkeypatch.setenv("PROMPT_SCANNER_HOOK_ENABLED", enabled_env)
+        ctx = _Ctx()
+        register_capabilities(
+            ctx,
+            [PromptScanCapability()],
+            {
+                "capabilities": {
+                    "prompt-scan-user-input": {
+                        "enabled": configured_enabled,
+                        "timeout": 15,
+                    }
+                }
+            },
+        )
+        assert ctx.hooks == expected_hooks

@@ -484,3 +484,93 @@ class TestCodeScanSelfProtect:
             "terminal", {"command": "rm -rf /"}
         )
         assert result is None
+
+
+class TestCodeScanRegressionFixes:
+    """Regression tests for config validation, verdict normalization, and formatting."""
+
+    def test_string_false_enable_block_stays_observe(self, monkeypatch):
+        monkeypatch.delenv("CODE_SCANNER_MODE", raising=False)
+        cap = CodeScanCapability()
+        cap._timeout = 5.0
+        cap._on_register({"enable_block": "false"})
+
+        assert cap._policy == "observe"
+
+    @pytest.mark.parametrize("raw_verdict", ["DENY", " warn "])
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_case_and_whitespace_verdicts_still_block(
+        self, mock_cli, capability, raw_verdict
+    ):
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": raw_verdict,
+                    "summary": "   ",
+                    "findings": [
+                        {
+                            "rule_id": None,
+                            "desc_zh": "   ",
+                            "desc_en": "Dangerous command",
+                        }
+                    ],
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = capability._on_pre_tool_call("terminal", {"command": "rm -rf /"})
+
+        assert result is not None
+        assert result["action"] == "block"
+        assert "[agent-sec-core] Code scan blocked" in result["message"]
+        assert "  - ?: Dangerous command" in result["message"]
+
+    @patch("hermes_plugin_src.capabilities.code_scan.call_agent_sec_cli")
+    def test_whitespace_padded_self_protect_rule_still_blocks(
+        self, mock_cli, capability_observe
+    ):
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": "WARN",
+                    "findings": [{"rule_id": " shell-self-protect-hermes "}],
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = capability_observe._on_pre_tool_call(
+            "terminal",
+            {"command": "hermes plugins disable agent-sec-core-hermes-plugin"},
+        )
+
+        assert result is not None
+        assert result["action"] == "block"
+        assert "自我保护" in result["message"]
+
+    @pytest.mark.parametrize(
+        "bad_config",
+        [
+            None,
+            {"capabilities": "invalid"},
+            {"capabilities": {"code-scan": True}},
+            {"capabilities": {"code-scan": {"enabled": "false", "timeout": 5}}},
+            {"capabilities": {"code-scan": {"enabled": True, "timeout": True}}},
+            {"capabilities": {"code-scan": {"enabled": True, "timeout": 0}}},
+            {"capabilities": {"code-scan": {"enabled": True, "timeout": -3}}},
+            {"capabilities": {"code-scan": {"enabled": True, "timeout": float("nan")}}},
+            {"capabilities": {"code-scan": {"enabled": True, "timeout": "5"}}},
+        ],
+    )
+    def test_register_capabilities_handles_malformed_config_and_timeout(
+        self, monkeypatch, bad_config
+    ):
+        monkeypatch.delenv("CODE_SCANNER_HOOK_ENABLED", raising=False)
+        ctx = _RecordingHermesContext()
+
+        register_capabilities(ctx, [CodeScanCapability()], bad_config)
+
+        assert ctx.hooks == []

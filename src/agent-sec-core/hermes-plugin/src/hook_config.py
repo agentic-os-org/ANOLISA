@@ -9,17 +9,25 @@ _HOOK_POLICY_ALIASES = {"debug": "observe", "deny": "block"}
 _HERMES_NATIVE_POLICIES = frozenset({"observe", "block"})
 
 
+def parse_bool_config(value: object, default: bool) -> bool:
+    """Parse a strict boolean config value without coercing arbitrary strings to True."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized == "true":
+            return True
+        if normalized == "false":
+            return False
+    return default
+
+
 def env_flag_enabled(name: str, default: bool = True) -> bool:
     """Read a strict true/false environment flag."""
     value = os.environ.get(name)
     if value is None:
         return default
-    normalized = value.strip().lower()
-    if normalized == "true":
-        return True
-    if normalized == "false":
-        return False
-    return default
+    return parse_bool_config(value, default)
 
 
 def normalize_hook_policy(value: object, default: str) -> str:

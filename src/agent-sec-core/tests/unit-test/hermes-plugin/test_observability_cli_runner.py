@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from hermes_plugin_src.cli_runner import (
@@ -269,3 +270,61 @@ def test_record_hermes_observability_caches_failed_scan_across_duplicate_fields(
     assert "prompt" not in payload["metrics"]
     assert "user_input" not in payload["metrics"]
     assert payload["metrics"]["model_id"] == "gpt-test"
+
+
+@patch("hermes_plugin_src.cli_runner.subprocess.run")
+def test_call_agent_sec_cli_forces_utf8_with_replace(mock_run):
+    mock_run.return_value = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout='{"verdict":"pass"}', stderr=""
+    )
+    result = call_agent_sec_cli(["scan-prompt"], timeout=5.0, stdin="你好世界")
+    assert result.exit_code == 0
+    assert mock_run.call_args.kwargs["encoding"] == "utf-8"
+    assert mock_run.call_args.kwargs["errors"] == "replace"
+
+
+def test_call_agent_sec_cli_and_trace_context_fail_open_on_bad_inputs():
+    result = call_agent_sec_cli(
+        ["scan-code"], timeout=5.0, trace_context={"session_id": object()}  # type: ignore[dict-item]
+    )
+    assert result.exit_code == 1
+    assert result.stdout == "" and result.stderr
+    assert trace_context(None) == {"agent_name": "hermes"}  # type: ignore[arg-type]
+
+
+@patch("hermes_plugin_src.cli_runner.call_agent_sec_cli")
+def test_record_hermes_observability_redacts_tuples_cycles_and_non_json(
+    mock_cli: MagicMock,
+) -> None:
+    def fake_cli(args: list[str], **_kwargs: object) -> CliResult:
+        if args[0] == "scan-pii":
+            return CliResult(
+                stdout=json.dumps({"redacted_text": "[REDACTED]"}),
+                stderr="",
+                exit_code=0,
+            )
+        return CliResult(stdout="", stderr="", exit_code=0)
+
+    mock_cli.side_effect = fake_cli
+    cyclic_params: dict = {}
+    cyclic_params["self"] = cyclic_params
+    cyclic_extra: dict = {}
+    cyclic_extra["loop"] = cyclic_extra
+
+    record = _record()
+    record["metrics"] = {
+        "items": ({"prompt": "secret-token-123"},),
+        "parameters": cyclic_params,
+        "extra": cyclic_extra,
+        "workdir": Path("workspace/demo"),
+        "raw_bytes": b"hello-\xff",
+    }
+
+    result = record_hermes_observability(record, timeout=5.0)
+    assert result.exit_code == 0
+    payload = json.loads(mock_cli.call_args_list[-1].kwargs["stdin"])
+    assert payload["metrics"]["items"] == [{"prompt": "[REDACTED]"}]
+    assert payload["metrics"]["parameters"] == "[REDACTED]"
+    assert payload["metrics"]["extra"]["loop"] == "<circular>"
+    assert "demo" in payload["metrics"]["workdir"]
+    assert payload["metrics"]["raw_bytes"] == "hello-\ufffd"

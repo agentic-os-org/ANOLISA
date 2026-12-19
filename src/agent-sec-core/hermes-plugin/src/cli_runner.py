@@ -7,7 +7,12 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
-from .pii_text import json_dumps as _json_dumps
+from .pii_text import (  # noqa: TID252 - standalone plugin package
+    _break_cycles,
+)
+from .pii_text import (  # noqa: TID252 - standalone plugin package
+    json_dumps as _json_dumps,
+)
 
 _OBSERVABILITY_SENSITIVE_KEYS = {
     "prompt",
@@ -44,13 +49,15 @@ def call_agent_sec_cli(
     - On timeout → CliResult("", "timed out", 124)
     - On other errors → CliResult("", str(e), 1)
     """
-    final_args = _with_trace_context(args, trace_context)
     try:
+        final_args = _with_trace_context(args, trace_context)
         proc = subprocess.run(
             ["agent-sec-cli", *final_args],
             input=stdin,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -77,6 +84,8 @@ _TRACE_FIELD_SPECS = (
 def trace_context(data: dict[str, Any]) -> dict[str, str]:
     """Build agent-sec-cli trace context from Hermes hook kwargs."""
     context: dict[str, str] = {"agent_name": "hermes"}
+    if not isinstance(data, dict):
+        return context
     for output_key, input_keys in _TRACE_FIELD_SPECS:
         for input_key in input_keys:
             value = data.get(input_key)
@@ -120,7 +129,10 @@ def _redact_sensitive_value(
     if value is None:
         return None
 
-    serialized = value if isinstance(value, str) else _json_dumps(value)
+    try:
+        serialized = value if isinstance(value, str) else _json_dumps(value)
+    except (TypeError, ValueError):
+        return _DROP
     cache_key = f"{type(value).__name__}:{serialized}"
     if cache is not None and cache_key in cache:
         return cache[cache_key]
@@ -145,25 +157,43 @@ def _redact_observability_value(
     value: Any,
     timeout: float,
     cache: dict[str, Any] | None = None,
+    seen: set[int] | None = None,
 ) -> Any:
+    if seen is None:
+        seen = set()
     if isinstance(value, dict):
-        redacted: dict[str, Any] = {}
-        for key, item in value.items():
-            if key in _OBSERVABILITY_SENSITIVE_KEYS:
-                safe_item = _redact_sensitive_value(item, timeout, cache)
-            else:
-                safe_item = _redact_observability_value(item, timeout, cache)
-            if safe_item is not _DROP:
-                redacted[key] = safe_item
-        return redacted
-    if isinstance(value, list):
-        return [
-            item
-            for item in (
-                _redact_observability_value(item, timeout, cache) for item in value
-            )
-            if item is not _DROP
-        ]
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            redacted: dict[str, Any] = {}
+            for key, item in value.items():
+                if key in _OBSERVABILITY_SENSITIVE_KEYS:
+                    safe_item = _redact_sensitive_value(item, timeout, cache)
+                else:
+                    safe_item = _redact_observability_value(item, timeout, cache, seen)
+                if safe_item is not _DROP:
+                    redacted[key] = safe_item
+            return redacted
+        finally:
+            seen.remove(obj_id)
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<circular>"
+        seen.add(obj_id)
+        try:
+            return [
+                item
+                for item in (
+                    _redact_observability_value(item, timeout, cache, seen)
+                    for item in value
+                )
+                if item is not _DROP
+            ]
+        finally:
+            seen.remove(obj_id)
     return value
 
 
@@ -175,8 +205,33 @@ def _redact_observability_record(
     metrics = safe_record.get("metrics")
     if isinstance(metrics, dict):
         cache: dict[str, Any] = {}
-        safe_record["metrics"] = _redact_observability_value(metrics, timeout, cache)
+        safe_record["metrics"] = _redact_observability_value(
+            metrics, timeout, cache, set()
+        )
     return safe_record
+
+
+def _json_default(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _serialize_observability_record(record: dict[str, Any]) -> str:
+    try:
+        return json.dumps(
+            record,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=_json_default,
+        )
+    except ValueError:
+        return json.dumps(
+            _break_cycles(record, set()),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=_json_default,
+        )
 
 
 def _with_trace_context(
@@ -201,5 +256,5 @@ def record_hermes_observability(
     return call_agent_sec_cli(
         ["observability", "record", "--format", "json", "--stdin"],
         timeout=timeout,
-        stdin=json.dumps(safe_record, ensure_ascii=False, separators=(",", ":")),
+        stdin=_serialize_observability_record(safe_record),
     )

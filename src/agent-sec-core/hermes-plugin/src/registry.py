@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from .hook_config import (  # noqa: TID252 - standalone plugin package
     env_flag_enabled,
+    parse_bool_config,
 )
 
 if TYPE_CHECKING:
@@ -20,7 +21,9 @@ logger = logging.getLogger("agent-sec-core")
 
 _CAPABILITY_ENABLED_ENV = {
     "code-scan": "CODE_SCANNER_HOOK_ENABLED",
+    "observability": "OBSERVABILITY_HOOK_ENABLED",
     "pii-scan-user-input": "PII_CHECKER_HOOK_ENABLED",
+    "prompt-scan-user-input": "PROMPT_SCANNER_HOOK_ENABLED",
     "skill-ledger": "SKILL_LEDGER_HOOK_ENABLED",
 }
 
@@ -67,15 +70,20 @@ def safe_hook_wrapper(callback, capability_id: str):
 
 
 def register_capabilities(
-    ctx, capabilities: list[AgentSecCoreCapability], config: dict
+    ctx: Any, capabilities: list[AgentSecCoreCapability], config: Any
 ) -> None:
     """Register all enabled capabilities with the Hermes plugin context."""
-    if "capabilities" not in config:
+    if not isinstance(config, dict) or "capabilities" not in config:
         logger.error(
-            f"[agent-sec-core] config missing [capabilities] section, no capabilities registered"
+            "[agent-sec-core] config missing [capabilities] section, no capabilities registered"
         )
         return
     caps_config = config["capabilities"]
+    if not isinstance(caps_config, dict):
+        logger.error(
+            "[agent-sec-core] config [capabilities] section must be a table, no capabilities registered"
+        )
+        return
 
     for cap in capabilities:
         if cap.id not in caps_config:
@@ -84,12 +92,25 @@ def register_capabilities(
             )
             continue
         cap_config = caps_config[cap.id]
+        if not isinstance(cap_config, dict):
+            logger.error(
+                f"[agent-sec-core] {cap.id} config section [capabilities.{cap.id}] must be a table, skipping"
+            )
+            continue
         if "enabled" not in cap_config:
             logger.error(
                 f"[agent-sec-core] {cap.id} config missing required key 'enabled', skipping"
             )
             continue
-        enabled = bool(cap_config["enabled"])
+        raw_enabled_cfg = cap_config["enabled"]
+        enabled = parse_bool_config(raw_enabled_cfg, False)
+        if not isinstance(raw_enabled_cfg, bool) and not (
+            isinstance(raw_enabled_cfg, str)
+            and raw_enabled_cfg.strip().lower() in {"true", "false"}
+        ):
+            logger.warning(
+                f"[agent-sec-core] {cap.id} config has invalid 'enabled'={raw_enabled_cfg!r}, treating as disabled"
+            )
         enabled_env = _CAPABILITY_ENABLED_ENV.get(cap.id)
         if enabled_env is not None:
             raw_enabled = os.environ.get(enabled_env, "").strip().lower()

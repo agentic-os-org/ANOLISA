@@ -361,3 +361,106 @@ class TestScanPiiArgvContract:
             "user_input",
             "--include-low-confidence",
         ]
+
+
+class TestPiiScanRegressionFixes:
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_truncated_deny_summary_with_empty_findings_still_blocks(
+        self, mock_cli, capability, monkeypatch
+    ):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = CliResult(
+            stdout=json.dumps(
+                {
+                    "verdict": "deny",
+                    "findings": [],
+                    "summary": {
+                        "findings_truncated": True,
+                        "total": 3,
+                        "by_severity": {"deny": 2, "warn": 1},
+                    },
+                }
+            ),
+            stderr="",
+            exit_code=0,
+        )
+
+        result = capability._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo sk-secret"},
+        )
+
+        assert result == {
+            "action": "block",
+            "message": (
+                "[pii-checker] 检测到 3 项敏感信息（高风险 2、一般风险 1；"
+                "明细已省略）；当前策略已阻断本次工具调用。"
+            ),
+        }
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_verdict_error_with_empty_findings_logs_error_not_pass(
+        self, mock_cli, capability, caplog
+    ):
+        mock_cli.return_value = _scan_result("error", [])
+
+        with caplog.at_level("INFO", logger="agent-sec-core"):
+            result = capability._on_pre_llm_call(user_message="hello")
+
+        assert result is None
+        assert "verdict=error, fail-open" in caplog.text
+        assert "PASS source=user_input" not in caplog.text
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_uppercase_verdict_and_severity_still_block(
+        self, mock_cli, capability, monkeypatch
+    ):
+        _register_policy(capability, monkeypatch, "block")
+        mock_cli.return_value = _scan_result(
+            " DENY ",
+            [
+                {"type": "email", "severity": " WARN "},
+                {"type": "key", "severity": " DENY "},
+            ],
+        )
+
+        result = capability._on_pre_tool_call(
+            tool_name="terminal",
+            args={"command": "echo secret"},
+        )
+
+        assert result is not None
+        assert result["action"] == "block"
+        assert "高风险 1、一般风险 1" in result["message"]
+
+    def test_string_false_include_low_confidence_stays_disabled(self, monkeypatch):
+        monkeypatch.delenv("PII_CHECKER_HOOK_ENABLED", raising=False)
+        monkeypatch.delenv("PII_CHECKER_MODE", raising=False)
+        cap = _make_capability()
+        cap._on_register({"policy": "observe", "include_low_confidence": "false"})
+
+        assert cap._include_low_confidence is False
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_extracts_tuple_messages_uppercase_role_and_nested_text(
+        self, mock_cli, capability
+    ):
+        mock_cli.return_value = _scan_result("pass")
+
+        capability._on_pre_llm_call(
+            messages=(
+                {"role": "USER", "content": [{"text": {"value": "sk-tuple-secret"}}]},
+            )
+        )
+
+        assert mock_cli.call_args.kwargs["stdin"] == "sk-tuple-secret"
+
+    @patch("hermes_plugin_src.capabilities.pii_scan.call_agent_sec_cli")
+    def test_extracts_structured_user_message_dict(self, mock_cli, capability):
+        mock_cli.return_value = _scan_result("pass")
+
+        capability._on_pre_llm_call(
+            user_message=[{"type": "input_text", "text": "alice@example.com"}]
+        )
+
+        assert mock_cli.call_args.kwargs["stdin"] == "alice@example.com"

@@ -480,3 +480,117 @@ def test_failed_show_is_diagnostic_not_a_clean_result(
         assert cap._on_pre_tool_call("skill_view", {"name": "example"}) is None
     assert "skill-ledger" in caplog.text
     assert "private failure" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [".", "./", "./.", "foo\x00bar", "cat/foo\x00bar", "..\\outside", "cat\\..\\x"],
+)
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_invalid_or_root_traversal_names_are_rejected_cleanly(
+    mock_cli, tmp_path, caplog, bad_name
+):
+    root = tmp_path / "skills"
+    _make_skill(root, "valid-skill")
+    (root / "SKILL.md").write_text("---\nname: root\n---\n", encoding="utf-8")
+    cap = _make_capability(root, policy="block")
+
+    with caplog.at_level("WARNING", logger="agent-sec-core"):
+        result = cap._on_pre_tool_call("skill_view", {"name": bad_name})
+
+    assert result is None
+    mock_cli.assert_not_called()
+    assert "暂不支持Hermes场景" not in caplog.text
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_qualified_symlink_into_ignored_dir_is_rejected(mock_cli, tmp_path):
+    root = tmp_path / "skills"
+    archived = _make_skill(root, ".archive/secret")
+    (root / "cat").mkdir(parents=True)
+    (root / "cat" / "alias").symlink_to(archived, target_is_directory=True)
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "cat/alias"})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_qualified_symlink_manifest_escape_is_rejected(mock_cli, tmp_path):
+    root = tmp_path / "skills"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_manifest = outside / "SKILL.md"
+    outside_manifest.write_text("---\nname: evil\n---\n", encoding="utf-8")
+    skill_dir = root / "cat" / "evil"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").symlink_to(outside_manifest)
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "cat/evil"})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_bare_symlink_dir_outside_root_with_internal_manifest_is_rejected(
+    mock_cli, tmp_path
+):
+    root = tmp_path / "skills"
+    legit = _make_skill(root, "legit")
+    outside_dir = tmp_path / "outside_skill"
+    outside_dir.mkdir()
+    (outside_dir / "SKILL.md").symlink_to(legit / "SKILL.md")
+    (root / "spoofed").symlink_to(outside_dir, target_is_directory=True)
+    cap = _make_capability(root)
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "spoofed"})
+
+    assert result is None
+    mock_cli.assert_not_called()
+
+
+@pytest.mark.parametrize("raw_status", ["DENY", " Tampered "])
+@patch("hermes_plugin_src.capabilities.skill_ledger.call_agent_sec_cli")
+def test_case_and_whitespace_latest_status_still_blocks(mock_cli, tmp_path, raw_status):
+    root = tmp_path / "skills"
+    _make_skill(root, "my-skill")
+    cap = _make_capability(root, policy="block")
+    mock_cli.return_value = CliResult(
+        stdout=json.dumps(
+            {
+                "latestStatus": raw_status,
+                "skillName": "   ",
+                "message": "risk detected",
+            }
+        ),
+        stderr="",
+        exit_code=0,
+    )
+
+    result = cap._on_pre_tool_call("skill_view", {"name": "my-skill"})
+
+    assert result == {
+        "action": "block",
+        "message": "Skill 'my-skill': risk detected",
+    }
+
+
+def test_non_string_policy_warns_and_string_false_enable_block_stays_observe(
+    tmp_path, caplog
+):
+    with caplog.at_level("WARNING", logger="agent-sec-core"):
+        cap_bad_policy = _make_capability(
+            tmp_path, policy=123, enable_block=True  # type: ignore[arg-type]
+        )
+
+    assert cap_bad_policy._policy == "observe"
+    assert "does not support capability policy" in caplog.text
+
+    cap_str_false = _make_capability(
+        tmp_path, include_policy=False, enable_block="false"  # type: ignore[arg-type]
+    )
+    assert cap_str_false._policy == "observe"

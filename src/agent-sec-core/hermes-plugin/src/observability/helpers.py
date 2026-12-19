@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,8 +16,14 @@ def now_iso() -> str:
 def non_empty_string(value: Any) -> str | None:
     if isinstance(value, str) and value.strip():
         return value.strip()
-    if value is not None and not isinstance(value, (dict, list, tuple, set)):
-        text = str(value).strip()
-        if text:
-            return text
+    if value is None or isinstance(
+        value,
+        (bool, bytes, bytearray, memoryview, dict, list, tuple, set, frozenset),
+    ):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    text = str(value).strip()
+    if text:
+        return text
     return None

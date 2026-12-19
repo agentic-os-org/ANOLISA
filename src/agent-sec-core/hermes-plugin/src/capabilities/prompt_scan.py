@@ -7,6 +7,10 @@ from typing import Any, Callable
 
 from ..cli_runner import call_agent_sec_cli, trace_context
 from ..hook_config import env_flag_enabled
+from ..pii_text import (  # noqa: TID252 - standalone plugin package
+    _content_to_text,
+    extract_user_text,
+)
 from .base import AgentSecCoreCapability
 
 logger = logging.getLogger("agent-sec-core")
@@ -46,6 +50,8 @@ class PromptScanCapability(AgentSecCoreCapability):
     def _on_register(self, config: dict[str, Any]) -> None:
         """Read prompt-scan specific config."""
         self._hook_enabled = env_flag_enabled("PROMPT_SCANNER_HOOK_ENABLED", True)
+        raw_scan_mode = os.environ.get("PROMPT_SCANNER_SCAN_MODE")
+        self._scan_mode = _normalize_scan_mode(raw_scan_mode)
         if "warning_ttl_seconds" in config:
             logger.warning(
                 "[agent-sec-core] prompt-scan warning_ttl_seconds is ignored; "
@@ -72,7 +78,7 @@ class PromptScanCapability(AgentSecCoreCapability):
         if scan is None:
             return None
 
-        verdict = self._safe_string(scan.get("verdict")) or "pass"
+        verdict = self._safe_string(scan.get("verdict")).strip().lower() or "pass"
 
         if verdict == "pass":
             logger.info(f"[agent-sec-core] {self.id} PASS")
@@ -159,36 +165,11 @@ class PromptScanCapability(AgentSecCoreCapability):
 
     def _extract_user_text(self, messages: Any, kwargs: dict[str, Any]) -> str:
         """Extract only the current user input from Hermes hook payloads."""
-        for key in ("user_message", "user_input", "prompt"):
-            value = kwargs.get(key)
-            if isinstance(value, str) and value.strip():
-                return value
-
-        if not isinstance(messages, list):
-            return ""
-
-        for message in reversed(messages):
-            role = self._message_value(message, "role")
-            if role != "user":
-                continue
-            return self._content_to_text(self._message_value(message, "content"))
-        return ""
+        return extract_user_text(messages, kwargs)
 
     def _content_to_text(self, content: Any) -> str:
         """Convert common message content shapes to text."""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            parts: list[str] = []
-            for item in content:
-                if isinstance(item, str):
-                    parts.append(item)
-                    continue
-                text = self._message_value(item, "text")
-                if isinstance(text, str):
-                    parts.append(text)
-            return "\n".join(parts)
-        return ""
+        return _content_to_text(content)
 
     # ------------------------------------------------------------------
     # Misc helpers

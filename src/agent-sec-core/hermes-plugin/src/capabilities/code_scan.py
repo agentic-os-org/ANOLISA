@@ -10,6 +10,7 @@ from ..cli_runner import call_agent_sec_cli, trace_context
 from ..hook_config import (  # noqa: TID252 - standalone plugin package
     env_flag_enabled,
     normalize_hook_policy,
+    parse_bool_config,
 )
 from .base import AgentSecCoreCapability
 
@@ -34,7 +35,11 @@ class CodeScanCapability(AgentSecCoreCapability):
 
     def _on_register(self, config: dict) -> None:
         """Read code-scan specific config."""
-        fallback_policy = "block" if config.get("enable_block", False) else "observe"
+        fallback_policy = (
+            "block"
+            if parse_bool_config(config.get("enable_block"), False)
+            else "observe"
+        )
         raw_policy = os.environ.get("CODE_SCANNER_MODE")
         policy = normalize_hook_policy(raw_policy, "")
         if raw_policy is not None and policy not in {"observe", "block"}:
@@ -109,7 +114,12 @@ class CodeScanCapability(AgentSecCoreCapability):
             else []
         )
         self_protect = next(
-            (f for f in findings if f.get("rule_id") == "shell-self-protect-hermes"),
+            (
+                f
+                for f in findings
+                if isinstance(f.get("rule_id"), str)
+                and f.get("rule_id").strip() == "shell-self-protect-hermes"
+            ),
             None,
         )
         if self_protect:
@@ -124,7 +134,10 @@ class CodeScanCapability(AgentSecCoreCapability):
             )
             return {"action": "block", "message": msg}
 
-        verdict = scan.get("verdict", "pass")
+        raw_verdict = scan.get("verdict", "pass")
+        verdict = (
+            raw_verdict.strip().lower() if isinstance(raw_verdict, str) else raw_verdict
+        )
 
         # warn and deny are separate branches (coding convention), same behavior
         if verdict == "deny":
@@ -166,7 +179,8 @@ class CodeScanCapability(AgentSecCoreCapability):
 
     def _format_message(self, scan: dict) -> str:
         """Format scan-code result into a human-readable block message."""
-        summary = scan.get("summary")
+        raw_summary = scan.get("summary")
+        summary = raw_summary.strip() if isinstance(raw_summary, str) else ""
         raw_findings = scan.get("findings")
         findings = (
             [f for f in raw_findings if isinstance(f, dict)]
@@ -176,12 +190,27 @@ class CodeScanCapability(AgentSecCoreCapability):
         lines = [
             (
                 f"[agent-sec-core] {summary}"
-                if isinstance(summary, str) and summary
+                if summary
                 else "[agent-sec-core] Code scan blocked"
             )
         ]
         for f in findings:
-            rule_id = f.get("rule_id", "?")
-            desc = f.get("desc_zh") or f.get("desc_en", "")
+            raw_rule_id = f.get("rule_id")
+            rule_id = (
+                raw_rule_id.strip()
+                if isinstance(raw_rule_id, str) and raw_rule_id.strip()
+                else "?"
+            )
+            raw_desc_zh = f.get("desc_zh")
+            raw_desc_en = f.get("desc_en")
+            desc = (
+                raw_desc_zh.strip()
+                if isinstance(raw_desc_zh, str) and raw_desc_zh.strip()
+                else (
+                    raw_desc_en.strip()
+                    if isinstance(raw_desc_en, str) and raw_desc_en.strip()
+                    else ""
+                )
+            )
             lines.append(f"  - {rule_id}: {desc}")
         return "\n".join(lines)

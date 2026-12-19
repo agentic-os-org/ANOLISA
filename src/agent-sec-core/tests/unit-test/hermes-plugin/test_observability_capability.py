@@ -9,6 +9,7 @@ from hermes_plugin_src.capabilities import ALL_CAPABILITIES
 from hermes_plugin_src.capabilities.observability import ObservabilityCapability
 from hermes_plugin_src.cli_runner import CliResult
 from hermes_plugin_src.pii_text import text_sha256
+from hermes_plugin_src.registry import register_capabilities
 
 
 class InlineThread:
@@ -375,3 +376,48 @@ def test_record_logs_unexpected_cli_exception(caplog):
     assert "observability record error" in caplog.text
     assert "hook=before_agent_run" in caplog.text
     assert "RuntimeError: spawn failed" in caplog.text
+
+
+def test_observability_timeout_rejects_non_integer_env_and_invalid_defaults(
+    monkeypatch,
+):
+    for invalid in ("1.5", "nan", "inf", "-2.5"):
+        monkeypatch.setenv("OBSERVABILITY_TIMEOUT", invalid)
+        cap = ObservabilityCapability()
+        cap._timeout = float("nan")
+        cap._on_register({})
+        assert cap._timeout == 5.0
+
+    monkeypatch.delenv("OBSERVABILITY_TIMEOUT", raising=False)
+    for bad_default in (True, False, 0, -1, float("nan"), float("inf")):
+        cap = ObservabilityCapability()
+        cap._timeout = bad_default
+        cap._on_register({})
+        assert cap._timeout == 5.0
+
+
+def test_registry_honors_observability_hook_enabled_env(monkeypatch):
+    class _Ctx:
+        def __init__(self) -> None:
+            self.hooks: list[str] = []
+
+        def register_hook(self, name: str, _cb) -> None:
+            self.hooks.append(name)
+
+    monkeypatch.setenv("OBSERVABILITY_HOOK_ENABLED", "true")
+    ctx_enabled = _Ctx()
+    register_capabilities(
+        ctx_enabled,
+        [ObservabilityCapability()],
+        {"capabilities": {"observability": {"enabled": False, "timeout": 5}}},
+    )
+    assert "pre_llm_call" in ctx_enabled.hooks
+
+    monkeypatch.setenv("OBSERVABILITY_HOOK_ENABLED", "false")
+    ctx_disabled = _Ctx()
+    register_capabilities(
+        ctx_disabled,
+        [ObservabilityCapability()],
+        {"capabilities": {"observability": {"enabled": True, "timeout": 5}}},
+    )
+    assert ctx_disabled.hooks == []

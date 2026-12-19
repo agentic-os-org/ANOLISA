@@ -13,6 +13,8 @@ def build_record(
     data: dict[str, Any],
     observed_at: str | None = None,
 ) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
     observed = observed_at or now_iso()
     builders = {
         "pre_llm_call": _build_pre_llm_call,
@@ -46,12 +48,20 @@ def _base_record(
     }
 
 
+def _first_non_empty(data: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = non_empty_string(data.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def _metadata(
     data: dict[str, Any],
     *,
     require_tool_call_id: bool = False,
 ) -> dict[str, Any] | None:
-    session_id = non_empty_string(data.get("session_id"))
+    session_id = _first_non_empty(data, "session_id", "sessionId")
     if session_id is None:
         return None
 
@@ -65,7 +75,9 @@ def _metadata(
         metadata["callId"] = call_id
 
     if require_tool_call_id:
-        tool_call_id = non_empty_string(data.get("tool_call_id"))
+        tool_call_id = _first_non_empty(
+            data, "tool_call_id", "toolCallId", "tool_use_id", "toolUseId"
+        )
         if tool_call_id is None:
             return None
         metadata["toolCallId"] = tool_call_id
@@ -74,11 +86,19 @@ def _metadata(
 
 
 def _call_id(data: dict[str, Any]) -> str | None:
-    call_id = non_empty_string(data.get("call_id"))
+    call_id = _first_non_empty(data, "call_id", "callId")
     if call_id is not None:
         return call_id
-    api_call_count = non_empty_string(data.get("api_call_count"))
+    raw_count = data.get("api_call_count")
+    if raw_count is None:
+        raw_count = data.get("apiCallCount")
+    if isinstance(raw_count, (int, float)) and not isinstance(raw_count, bool):
+        if raw_count < 0:
+            return None
+    api_call_count = non_empty_string(raw_count)
     if api_call_count is None:
+        return None
+    if api_call_count.startswith("-"):
         return None
     return f"{ZERO_RUN_ID}:llm:{api_call_count}"
 
@@ -163,10 +183,10 @@ def _build_pre_tool_call(
 
 def _extract_exit_code(result: Any) -> Any:
     if isinstance(result, dict):
-        if "exit_code" in result:
-            return result["exit_code"]
-        if "exitCode" in result:
-            return result["exitCode"]
+        for key in ("exit_code", "exitCode"):
+            value = result.get(key)
+            if value is not None and not isinstance(value, bool):
+                return value
     return None
 
 

@@ -224,3 +224,64 @@ def test_record_is_skipped_without_current_session_id():
     )
 
     assert record is None
+
+
+def test_build_record_rejects_bool_non_finite_and_bytes_identifiers():
+    assert build_record("pre_llm_call", None) is None  # type: ignore[arg-type]
+    assert build_record("pre_llm_call", {"session_id": True}) is None
+    assert build_record("pre_llm_call", {"session_id": float("nan")}) is None
+    assert build_record("pre_llm_call", {"session_id": b"s1"}) is None
+    assert (
+        build_record(
+            "pre_tool_call",
+            {"session_id": "s1", "tool_call_id": False, "tool_name": "terminal"},
+        )
+        is None
+    )
+
+    record = build_record(
+        "pre_api_request",
+        {"session_id": "s1", "api_call_count": -1, "model": "gpt-test"},
+        observed_at="2026-05-18T00:00:07Z",
+    )
+    assert record is not None
+    assert "callId" not in record["metadata"]
+    _assert_schema_valid(record)
+
+
+def test_build_record_supports_camelcase_ids_exit_code_fallback_and_surrogates():
+    record = build_record(
+        "post_tool_call",
+        {
+            "sessionId": "session-camel",
+            "callId": "call-camel",
+            "toolUseId": "tool-camel",
+            "result": {"exit_code": None, "exitCode": 0, "stdout": "bad-\ud800-utf"},
+        },
+        observed_at="2026-05-18T00:00:08Z",
+    )
+
+    assert record is not None
+    assert record["metadata"] == {
+        "sessionId": "session-camel",
+        "runId": ZERO_RUN_ID,
+        "callId": "call-camel",
+        "toolCallId": "tool-camel",
+    }
+    assert record["metrics"]["exit_code"] == 0
+    assert record["metrics"]["pii_scan_input_sha256"] == text_sha256(
+        value_to_text({"exit_code": None, "exitCode": 0, "stdout": "bad-\ud800-utf"})
+    )
+    _assert_schema_valid(record)
+
+    bool_exit = build_record(
+        "post_tool_call",
+        {
+            "session_id": "s1",
+            "tool_call_id": "t1",
+            "result": {"exit_code": True},
+        },
+        observed_at="2026-05-18T00:00:09Z",
+    )
+    assert bool_exit is not None
+    assert bool_exit["metrics"]["exit_code"] is None
