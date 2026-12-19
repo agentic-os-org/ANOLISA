@@ -378,6 +378,18 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
             print(f"ERROR: [{name}] has multiple transport fields ({', '.join(has)}); "
                   f"use exactly one of command/httpUrl/url", file=sys.stderr)
             ok = False
+        elif has == ["command"]:
+            # JSON can represent NUL, but process launchers cannot pass it in argv.
+            command = cfg["command"]
+            if isinstance(command, str) and "\x00" in command:
+                print(f"ERROR: [{name}] command must not contain NUL", file=sys.stderr)
+                ok = False
+            args = cfg.get("args")
+            if isinstance(args, list) and any(
+                isinstance(arg, str) and "\x00" in arg for arg in args
+            ):
+                print(f"ERROR: [{name}] args must not contain NUL", file=sys.stderr)
+                ok = False
         for field in has:
             value = cfg[field]
             if not isinstance(value, str) or not value.strip():
