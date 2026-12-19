@@ -276,7 +276,7 @@ phase_dryrun() {
         # workspace root reaches remote_run.sh, matching sync/setup/verify_one.
         rsh "$host" bash -s <<REMOTE 2>&1 | sed "s/^/  [$host] /"
 DASHSCOPE_API_KEY='$key' L4_DRY_RUN=1 L4_REMOTE_WORK=$L4_REMOTE_WORK \\
-    L4_REPEAT=${L4_REPEAT:-1} ${L4_ARMS:+L4_ARMS=$L4_ARMS} \\
+    L4_REPEAT=$L4_REPEAT ${L4_ARMS:+L4_ARMS=$L4_ARMS} \\
     bash $REMOTE_SCRIPTS/remote_run.sh
 REMOTE
         [ "${PIPESTATUS[0]}" -eq 0 ] || { say "dryrun FAILED on $host"; rc=1; }
@@ -304,10 +304,10 @@ mkdir -p $L4_REMOTE_WORK/logs || { echo MKDIR_FAILED; exit 1; }
 # setsid so the sweep survives this ssh session; the key travels in the
 # environment and is never written to the host's disk.
 DASHSCOPE_API_KEY='$key' L4_REMOTE_WORK=$L4_REMOTE_WORK \
-    L4_REPEAT=${L4_REPEAT:-1} ${L4_ARMS:+L4_ARMS=$L4_ARMS} \
+    L4_REPEAT=$L4_REPEAT ${L4_ARMS:+L4_ARMS=$L4_ARMS} \
     ${L4_TIMEOUT:+L4_TIMEOUT=$L4_TIMEOUT} \
     setsid nohup bash $REMOTE_SCRIPTS/remote_run.sh \
-    > $L4_REMOTE_WORK/logs/sweep.repeat${L4_REPEAT:-1}.log 2>&1 < /dev/null &
+    > $L4_REMOTE_WORK/logs/sweep.repeat$L4_REPEAT.log 2>&1 < /dev/null &
 echo LAUNCHED
 REMOTE
 }
@@ -355,11 +355,11 @@ W=$L4_REMOTE_WORK
 # grep -c prints 0 and exits 1 when nothing matches, so only the status is dropped.
 count() { grep -c "\$1" "\$2" 2>/dev/null || true; }
 alive=no; pgrep -f remote_run.sh >/dev/null 2>&1 && alive=yes
-sum=\$W/out/repeat-${L4_REPEAT:-1}/sweep-summary.txt
+sum=\$W/out/repeat-$L4_REPEAT/sweep-summary.txt
 arms=\$(count '^\[sweep\] --- arm ' "\$sum")
 done_arms=\$(count 'runner rc=' "\$sum")
 guards=\$(count 'GUARD FAILED' "\$sum")
-res=\$(ls \$W/out/repeat-${L4_REPEAT:-1}/arm-*/run/results/*.json 2>/dev/null | wc -l | tr -d ' ')
+res=\$(ls \$W/out/repeat-$L4_REPEAT/arm-*/run/results/*.json 2>/dev/null | wc -l | tr -d ' ')
 echo "alive=\$alive arms_started=\${arms:-0} arms_finished=\${done_arms:-0} instances_done=\${res:-0} guard_failures=\${guards:-0}"
 REMOTE
 )
@@ -408,6 +408,12 @@ phase_collect() {
 }
 
 # ---------------------------------------------------------------------------
+case "${1:-}" in
+    dryrun|run|status)
+        # shellcheck source=l4_repeat.sh
+        . "$SCRIPT_DIR/l4_repeat.sh" || exit 2 ;;
+esac
+
 case "${1:-}" in
     sync)    check_shards; check_partition; phase_sync ;;
     setup)   phase_setup ;;
