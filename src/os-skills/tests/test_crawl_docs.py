@@ -205,6 +205,50 @@ CACHED_VALID_MD = (
 
 
 class CrawlDocsDestinationTests(unittest.TestCase):
+    def test_parentheses_in_link_and_image_targets(self) -> None:
+        crawler = _load_crawl_docs()
+        html = (
+            '<div class="markdown-body">'
+            '<a href="part).html?q=a%20b#notes">Read</a>'
+            '<img src="/fig( 1.png" alt="Figure"></div>'
+        )
+        with mock.patch.object(
+            crawler.markdownify, "markdownify", return_value="ok"
+        ) as md:
+            crawler.extract_markdown(html, "/docs/index.html")
+        body = _simple_soup(md.call_args.args[0])
+        self.assertEqual(
+            body.find("a").get("href"),
+            f"<{crawler.BASE_URL}/docs/part).html?q=a%20b#notes>",
+        )
+        self.assertEqual(
+            body.find("img").get("src"), f"<{crawler.BASE_URL}/fig(%201.png>"
+        )
+
+    def test_rendered_targets_keep_unpaired_parentheses(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+        try:
+            from markdown_it import MarkdownIt
+        except ImportError:
+            self.skipTest("requires markdown-it-py")
+
+        html = (
+            '<div class="markdown-body">'
+            '<a href="?q=)#notes" title="More">Read</a>'
+            '<img src="fig(1.png" alt="Figure"></div>'
+        )
+        content = crawler.extract_markdown(html, "/docs/index.html")["content"]
+        body = _simple_soup(MarkdownIt().render(content))
+        self.assertEqual(
+            body.find("a").get("href"), crawler.BASE_URL + "/docs/index.html?q=)#notes"
+        )
+        self.assertEqual(body.find("a").get("title"), "More")
+        self.assertEqual(
+            body.find("img").get("src"), crawler.BASE_URL + "/docs/fig(1.png"
+        )
+
     def test_spaces_in_link_and_image_targets(self) -> None:
         crawler = _load_crawl_docs()
         html = (
