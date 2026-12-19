@@ -1567,21 +1567,133 @@ run_setup_wizard() {
     fi
 }
 
+_read_env_value() {
+    local env_file="$1"
+    local target_key="$2"
+    local value=""
+    local line key raw_val rest parsed i ch next_ch closed
+
+    if [ ! -f "$env_file" ] || [ ! -r "$env_file" ]; then
+        return 0
+    fi
+
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            ''|'#'*) continue ;;
+            export[[:space:]]*)
+                line="${line#export}"
+                line="${line#"${line%%[![:space:]]*}"}"
+                ;;
+        esac
+        case "$line" in
+            *=*) ;;
+            *) continue ;;
+        esac
+
+        key="${line%%=*}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [ "$key" != "$target_key" ]; then
+            continue
+        fi
+
+        raw_val="${line#*=}"
+        raw_val="${raw_val#"${raw_val%%[![:space:]]*}"}"
+
+        case "$raw_val" in
+            \"*)
+                parsed=""
+                closed=false
+                rest="${raw_val#\"}"
+                i=0
+                while [ "$i" -lt "${#rest}" ]; do
+                    ch="${rest:i:1}"
+                    if [ "$ch" = "\\" ] && [ $((i + 1)) -lt "${#rest}" ]; then
+                        next_ch="${rest:$((i + 1)):1}"
+                        if [ "$next_ch" = "\"" ] || [ "$next_ch" = "\\" ]; then
+                            parsed="${parsed}${next_ch}"
+                            i=$((i + 2))
+                            continue
+                        fi
+                    fi
+                    if [ "$ch" = "\"" ]; then
+                        rest="${rest:$((i + 1))}"
+                        rest="${rest#"${rest%%[![:space:]]*}"}"
+                        case "$rest" in
+                            ''|'#'*) closed=true ;;
+                        esac
+                        break
+                    fi
+                    parsed="${parsed}${ch}"
+                    i=$((i + 1))
+                done
+                if [ "$closed" = true ]; then
+                    value="$parsed"
+                else
+                    value="${raw_val%"${raw_val##*[![:space:]]}"}"
+                fi
+                ;;
+            \'*)
+                rest="${raw_val#\'}"
+                case "$rest" in
+                    *\'*)
+                        parsed="${rest%%\'*}"
+                        rest="${rest#*\'}"
+                        rest="${rest#"${rest%%[![:space:]]*}"}"
+                        case "$rest" in
+                            ''|'#'*) value="$parsed" ;;
+                            *) value="${raw_val%"${raw_val##*[![:space:]]}"}" ;;
+                        esac
+                        ;;
+                    *)
+                        value="${raw_val%"${raw_val##*[![:space:]]}"}"
+                        ;;
+                esac
+                ;;
+            \#*)
+                value=""
+                ;;
+            *)
+                parsed="${raw_val%%[[:space:]]#*}"
+                value="${parsed%"${parsed##*[![:space:]]}"}"
+                ;;
+        esac
+    done < "$env_file"
+
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+_is_env_enabled() {
+    # Use case patterns (not ${var,,}) so this works on bash 3.2 (macOS /bin/bash).
+    case "${1:-}" in
+        [tT][rR][uU][eE]|1|[yY][eE][sS]|[oO][nN]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 maybe_start_gateway() {
-    # Check if any messaging platform tokens were configured
+    # Check if any messaging platform tokens or WhatsApp were configured
     ENV_FILE="$HERMES_HOME/.env"
     if [ ! -f "$ENV_FILE" ]; then
         return 0
     fi
 
     HAS_MESSAGING=false
-    for VAR in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN WHATSAPP_ENABLED; do
-        VAL=$(grep "^${VAR}=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2-)
+    for VAR in TELEGRAM_BOT_TOKEN DISCORD_BOT_TOKEN SLACK_BOT_TOKEN SLACK_APP_TOKEN; do
+        VAL="$(_read_env_value "$ENV_FILE" "$VAR")"
         if [ -n "$VAL" ] && [ "$VAL" != "your-token-here" ]; then
             HAS_MESSAGING=true
             break
         fi
     done
+
+    WHATSAPP_VAL="$(_read_env_value "$ENV_FILE" "WHATSAPP_ENABLED")"
+    if _is_env_enabled "$WHATSAPP_VAL"; then
+        HAS_MESSAGING=true
+    fi
 
     if [ "$HAS_MESSAGING" = false ]; then
         return 0
@@ -1592,9 +1704,8 @@ maybe_start_gateway() {
     log_info "The gateway needs to be running for Hermes to send/receive messages."
 
     # If WhatsApp is enabled and no session exists yet, run foreground first for QR scan
-    WHATSAPP_VAL=$(grep "^WHATSAPP_ENABLED=" "$ENV_FILE" 2>/dev/null | cut -d'=' -f2-)
     WHATSAPP_SESSION="$HERMES_HOME/whatsapp/session/creds.json"
-    if [ "$WHATSAPP_VAL" = "true" ] && [ ! -f "$WHATSAPP_SESSION" ]; then
+    if _is_env_enabled "$WHATSAPP_VAL" && [ ! -f "$WHATSAPP_SESSION" ]; then
         if [ "$IS_INTERACTIVE" = true ]; then
             echo ""
             log_info "WhatsApp is enabled but not yet paired."
