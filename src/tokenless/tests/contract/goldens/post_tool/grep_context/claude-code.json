@@ -1,0 +1,16 @@
+{
+  "envelope": {
+    "hookSpecificOutput": {
+      "hookEventName": "PostToolUse",
+      "updatedToolOutput": {
+        "content": "[Search results with context; all received rows retained; File= prefixes : matches and - context rows; -- group break]\nFile=\"workspace/src/very_long_module_name_with_extra_words_for_fidelity/feature_需求.rs\"\n-3-before 3  \n-4-before 4  \n:5:MATCH 5: 修复 - detail\n-6-before 6  \n-7-before 7  \n--\n-15-before 15  \n-16-before 16  \n:17:MATCH 17: 修复 - detail\n-18-before 18  \n-19-before 19  \n--\n-29-before 29  \n-30-before 30  \n:31:MATCH 31: 修复 - detail\n-32-before 32  \n-33-before 33  \n--\n-43-before 43  \n-44-before 44  \n:45:MATCH 45: 修复 - detail\n-46-before 46  \n-47-before 47  \n--\n-57-before 57  \n-58-before 58  \n:59:MATCH 59: 修复 - detail\n-60-before 60  \n-61-before 61  ",
+        "filenames": [],
+        "mode": "content",
+        "numFiles": 0,
+        "numLines": 29,
+        "totalLines": 29
+      }
+    },
+    "suppressOutput": true
+  }
+}
