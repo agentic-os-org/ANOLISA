@@ -1122,6 +1122,202 @@ fn registry_commit_rolls_back_when_required_runtime_health_fails() {
 }
 
 #[test]
+fn registry_required_setting_install_recovers_after_staged_settings() {
+    let home = tempfile::tempdir().expect("temp home");
+    let project = tempfile::tempdir().expect("temp project");
+    let source_root = tempfile::tempdir().expect("temp source");
+    std::fs::write(
+        source_root.path().join("cosh-extension.json"),
+        r#"{
+            "schemaVersion":1,
+            "name":"example.required",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"},
+            "settings":[{
+                "key":"apiKey",
+                "type":"string",
+                "description":"required key",
+                "required":true
+            }]
+        }"#,
+    )
+    .unwrap();
+    let preflight = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(preflight["success"], true, "{preflight}");
+    let commit_params = serde_json::json!({
+        "operation_id": preflight["data"]["operation_id"],
+        "fingerprint": preflight["data"]["capability_fingerprint"],
+    });
+
+    let rejected = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        commit_params.clone(),
+        home.path(),
+        None,
+    );
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("extension_candidate_validation_failed"));
+    assert!(rejected["error"]
+        .as_str()
+        .unwrap()
+        .contains("extension_setting_required_missing"));
+
+    let set = run_registry_request_with_context(
+        "extensions",
+        "settings-set",
+        serde_json::json!({
+            "name":"example.required",
+            "key":"apiKey",
+            "value":"configured-key",
+            "scope":"user"
+        }),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(set["success"], true, "{set}");
+    assert_eq!(set["data"]["setting"]["value"], "configured-key");
+
+    let listed_before =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert!(
+        listed_before["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|extension| extension["name"] != "example.required"),
+        "{listed_before}"
+    );
+
+    let committed =
+        run_registry_request_with_context("extensions", "commit", commit_params, home.path(), None);
+    assert_eq!(committed["success"], true, "{committed}");
+
+    let listed_after =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert_eq!(listed_after["data"][0]["name"], "example.required");
+    assert_eq!(listed_after["data"][0]["health"], "healthy");
+}
+
+#[test]
+fn registry_staged_settings_follow_the_most_recent_preflight() {
+    let home = tempfile::tempdir().expect("temp home");
+    let project = tempfile::tempdir().expect("temp project");
+    let source_root = tempfile::tempdir().expect("temp source");
+    let manifest = source_root.path().join("cosh-extension.json");
+    std::fs::write(
+        &manifest,
+        r#"{
+            "schemaVersion":1,
+            "name":"example.required",
+            "version":"1.0.0",
+            "compatibility":{"cosh":">=0.12.0"},
+            "settings":[{
+                "key":"apiKey",
+                "type":"string",
+                "description":"old key",
+                "required":true
+            }]
+        }"#,
+    )
+    .unwrap();
+    let older = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(older["success"], true, "{older}");
+
+    std::fs::write(
+        &manifest,
+        r#"{
+            "schemaVersion":1,
+            "name":"example.required",
+            "version":"1.1.0",
+            "compatibility":{"cosh":">=0.12.0"},
+            "settings":[{
+                "key":"token",
+                "type":"string",
+                "description":"new key",
+                "required":true
+            }]
+        }"#,
+    )
+    .unwrap();
+    let newer = run_registry_request_with_context(
+        "extensions",
+        "install-preflight",
+        serde_json::json!({"source": source_root.path()}),
+        home.path(),
+        None,
+    );
+    assert_eq!(newer["success"], true, "{newer}");
+    assert_ne!(older["data"]["operation_id"], newer["data"]["operation_id"]);
+
+    let set_new_key = run_registry_request_with_context(
+        "extensions",
+        "settings-set",
+        serde_json::json!({
+            "name":"example.required",
+            "key":"token",
+            "value":"configured-token",
+            "scope":"user"
+        }),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(set_new_key["success"], true, "{set_new_key}");
+    assert_eq!(set_new_key["data"]["setting"]["value"], "configured-token");
+
+    let set_old_key = run_registry_request_with_context(
+        "extensions",
+        "settings-set",
+        serde_json::json!({
+            "name":"example.required",
+            "key":"apiKey",
+            "value":"configured-key",
+            "scope":"user"
+        }),
+        home.path(),
+        Some(project.path()),
+    );
+    assert_eq!(set_old_key["success"], false, "{set_old_key}");
+    assert!(set_old_key["error"]
+        .as_str()
+        .unwrap()
+        .contains("extension_setting_unknown"));
+
+    let committed = run_registry_request_with_context(
+        "extensions",
+        "commit",
+        serde_json::json!({
+            "operation_id": newer["data"]["operation_id"],
+            "fingerprint": newer["data"]["capability_fingerprint"],
+        }),
+        home.path(),
+        None,
+    );
+    assert_eq!(committed["success"], true, "{committed}");
+
+    let listed =
+        run_registry_request_with_context("extensions", "list", Value::Null, home.path(), None);
+    assert_eq!(listed["data"][0]["name"], "example.required");
+    assert_eq!(listed["data"][0]["version"], "1.1.0");
+    assert_eq!(listed["data"][0]["health"], "healthy");
+}
+
+#[test]
 fn registry_extensions_new_creates_valid_scaffold_without_installing_it() {
     let home = tempfile::tempdir().expect("temp home");
     let project = tempfile::tempdir().expect("temp project");

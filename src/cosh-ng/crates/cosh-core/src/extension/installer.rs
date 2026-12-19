@@ -35,6 +35,7 @@ mod transaction;
 use support::read_installation_metadata;
 pub use support::InstallerError;
 use support::{validate_operation_id, write_json_atomic};
+pub(in crate::extension) use transaction::read_operation;
 
 /// Lifecycle action represented by a prepared operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
