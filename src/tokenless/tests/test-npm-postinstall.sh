@@ -415,9 +415,14 @@ leftovers=0
 for entry in "$CLEANUP_PARENT"/tokenless.tokenless-new-*; do
   [ -d "$entry" ] || continue
   assert_file "retains the incomplete staging payload for recovery" "$entry/partial"
+  FAILED_STAGE="$entry"
   leftovers=$((leftovers + 1))
 done
 assert_eq "only the failed staging tree remains" "$leftovers" "1"
+run_postinstall cleanup-fails
+assert_eq "reinstall after staging cleanup failure succeeds" "$STATUS" "0"
+assert_no_file "retries the failed staging cleanup" "$FAILED_STAGE"
+assert_no_file "retires the staging cleanup marker" "$FAILED_STAGE.retry"
 
 # chmod cannot model an inaccessible directory for root; the injected case above
 # always runs so elevated CI still rejects an escaping cleanup exception.
@@ -524,5 +529,69 @@ assert_no_file "blocked cleanup skips adapters" "$(adapters_of blocked-cleanup)"
 run_postinstall non-file-payload-restored
 assert_eq "restoring the payload relinks the launcher" "$STATUS" "0"
 assert_eq "the relinked launcher executes" "$("$PKG/bin/tokenless")" "tokenless"
+
+# A committed swap remains usable even if the backup cannot be removed.
+run_postinstall backup-busy
+assert_eq "backup fixture installs" "$STATUS" "0"
+BACKUP_DEST="$(adapters_of backup-busy)"
+printf '{"old":true}\n' > "$BACKUP_DEST/manifest.json"
+CLAUDE_INSTALL="$PKG/adapters/tokenless/claude-code/scripts/install.sh"
+cp -p "$CLAUDE_INSTALL" "$TEST_DIR/claude-install.saved"
+printf 'touch "$HOME/claude-enabled"\n' >> "$CLAUDE_INSTALL"
+BACKUP_PRELOAD="$TEST_DIR/backup-busy.cjs"
+cat > "$BACKUP_PRELOAD" <<'JS'
+const fs = require('node:fs');
+const { syncBuiltinESMExports } = require('node:module');
+const { homedir } = require('node:os');
+const { join } = require('node:path');
+const backupPrefix = join(homedir(), '.local/share/anolisa/adapters/tokenless.tokenless-old-');
+const remove = fs.rmSync;
+fs.rmSync = (path, ...args) => {
+  // Skip the pre-swap rmSync(previous) while the backup does not exist yet.
+  if (String(path).startsWith(backupPrefix) && fs.existsSync(path)) {
+    throw Object.assign(new Error('fixture backup busy'), { code: 'EBUSY' });
+  }
+  return remove(path, ...args);
+};
+syncBuiltinESMExports();
+JS
+OLDER_BACKUP="$BACKUP_DEST.tokenless-old-111-222"
+mkdir "$OLDER_BACKUP"
+touch "$OLDER_BACKUP.retry"
+run_postinstall backup-busy "NODE_OPTIONS=--require=\"$BACKUP_PRELOAD\""
+mv "$TEST_DIR/claude-install.saved" "$CLAUDE_INSTALL"
+assert_eq "backup cleanup failure is nonfatal" "$STATUS" "0"
+assert_eq "the new manifest is active" "$(cat "$BACKUP_DEST/manifest.json")" \
+  "{\"component\":\"tokenless\",\"version\":\"$FAKE_VERSION\"}"
+assert_contains "reports the backup error" "$OUT" "fixture backup busy"
+assert_contains "names the retained backup" "$OUT" "$BACKUP_DEST.tokenless-old-"
+assert_contains "explains manual cleanup" "$OUT" "manually once nothing is holding it"
+assert_contains "reports the successful swap" "$OUT" "Installed Agent adapters to $BACKUP_DEST"
+case "$OUT" in
+  *"were left in place"*) fail "reports an unchanged tree after a successful swap" ;;
+  *"Could not install adapters"*) fail "reports an adapter failure after a successful swap" ;;
+  *"Installed Agent adapters to"*"Enabled claude-code adapter"*) pass "reports success before Claude setup" ;;
+  *) fail "expected Claude setup after the install message" ;;
+esac
+assert_file "Claude setup still runs" "$TEST_DIR/backup-busy/home/claude-enabled"
+
+assert_file "a failed sweep keeps its retry marker" "$OLDER_BACKUP.retry"
+BUSY_BACKUP=""
+for marker in "$BACKUP_DEST".tokenless-old-*.retry; do
+  [ "$marker" != "$OLDER_BACKUP.retry" ] || continue
+  assert_file "queues the locked backup for cleanup" "$marker"
+  BUSY_BACKUP="${marker%.retry}"
+  assert_file "keeps the locked backup" "$BUSY_BACKUP/manifest.json"
+done
+[ -n "$BUSY_BACKUP" ] || fail "missing cleanup marker for the latest backup"
+# A matching stamp alone cannot distinguish a rollback copy or a concurrent install.
+mkdir "$BACKUP_DEST.tokenless-old-123-456" "$BACKUP_DEST.tokenless-new-123-456"
+run_postinstall backup-busy
+assert_eq "reinstall after the lock clears succeeds" "$STATUS" "0"
+assert_no_file "removes the unlocked backup" "$BUSY_BACKUP"
+assert_no_file "also retries the older busy backup" "$OLDER_BACKUP"
+assert_no_file "retires the backup cleanup marker" "$BUSY_BACKUP.retry"
+assert_file "preserves an unmarked rollback copy" "$BACKUP_DEST.tokenless-old-123-456"
+assert_file "preserves an unmarked staging tree" "$BACKUP_DEST.tokenless-new-123-456"
 
 echo "npm-postinstall test passed"
