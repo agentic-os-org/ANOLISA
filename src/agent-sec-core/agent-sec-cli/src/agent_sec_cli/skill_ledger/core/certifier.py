@@ -184,13 +184,8 @@ def _resolve_parser_and_normalise(
     registry: ScannerRegistry,
 ) -> list[NormalizedFinding]:
     """Look up the parser for *scanner_name* and normalise raw findings."""
-    canonical_name = validate_scanner_name(scanner_name)
-    parser_info = registry.get_parser_for_scanner(canonical_name)
-    if parser_info is None:
-        logger.debug(
-            "Scanner %r not in registry; falling back to findings-array parser",
-            canonical_name,
-        )
+    scanner_info = registry.require_scanner(scanner_name)
+    parser_info = registry.get_parser(scanner_info.parser)
     return parse_findings(raw_findings, parser_info)
 
 
@@ -564,12 +559,12 @@ def scan_skill(
         )
     io_skill_dir = str(root.io_dir)
 
-    current_hashes = compute_file_hashes(io_skill_dir)
     registry = ScannerRegistry.from_config()
     requested = [
-        validate_scanner_name(name)
+        registry.require_scanner(name).name
         for name in (scanner_names or DEFAULT_BUILTIN_SCANNERS)
     ]
+    current_hashes = compute_file_hashes(io_skill_dir)
 
     manifest, state, new_version_created = _prepare_manifest_for_update(
         io_skill_dir,
@@ -654,6 +649,9 @@ def scan_batch(
     force: bool = False,
 ) -> list[dict[str, Any]]:
     """Run ``scan`` over multiple skill directories."""
+    if scanner_names is not None:
+        registry = ScannerRegistry.from_config()
+        scanner_names = [registry.require_scanner(name).name for name in scanner_names]
     results: list[dict[str, Any]] = []
     for skill_dir in skill_dirs:
         try:
@@ -695,7 +693,8 @@ def certify(
     delete_findings: bool = False,
 ) -> dict[str, Any]:
     """Import external scanner findings and record them in a signed manifest."""
-    validate_scanner_name(scanner)
+    registry = ScannerRegistry.from_config()
+    scanner = registry.require_scanner(scanner).name
     if findings_path is None:
         raise FindingsFileError(
             "<missing>",
@@ -705,7 +704,6 @@ def certify(
     root = resolve_skill_root(skill_dir)
     validate_resolved_skill_root(root)
     io_skill_dir = str(root.io_dir)
-    registry = ScannerRegistry.from_config()
 
     current_hashes = compute_file_hashes(io_skill_dir)
     manifest, state, new_version_created = _prepare_manifest_for_update(
@@ -765,6 +763,8 @@ def certify_batch(
     scanner_version: str | None = None,
 ) -> list[dict[str, Any]]:
     """Deprecated compatibility helper for callers that still import certify_batch."""
+    registry = ScannerRegistry.from_config()
+    scanner = registry.require_scanner(scanner).name
     results: list[dict[str, Any]] = []
     for skill_dir in skill_dirs:
         try:

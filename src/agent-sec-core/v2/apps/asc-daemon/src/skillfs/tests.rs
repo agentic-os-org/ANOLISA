@@ -317,7 +317,7 @@ fn resolver_aliases_share_identity_and_reject_false_mappings_without_fallback() 
     assert_eq!(root.io_dir, live.io_dir);
     service.initialize().unwrap();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     assert_eq!(service.check(&live, deadline()).unwrap()["status"], "pass");
     for mode in 1..=3 {

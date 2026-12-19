@@ -729,3 +729,44 @@ def test_backend_rejects_invalid_policy_before_dispatch(monkeypatch):
     assert result.error_type == "ValueError"
     assert "invalid" in result.error and "pass_warn_only" in result.error
     assert calls == []
+
+
+def test_backend_rejects_unregistered_scanners_before_dispatch(monkeypatch):
+    monkeypatch.setattr(
+        backend_module,
+        "load_config",
+        lambda: {
+            "scanners": [
+                {"name": "skill-vetter", "type": "skill"},
+                {"name": "code-scanner", "type": "builtin"},
+                {"name": "static-scanner", "type": "builtin"},
+            ],
+            "parsers": {"findings-array": {"type": "findings-array"}},
+        },
+    )
+    backend = SkillLedgerBackend()
+    calls = []
+    for handler_name in ("_do_scan", "_do_init", "_do_certify"):
+        monkeypatch.setattr(
+            backend,
+            handler_name,
+            lambda *args, _name=handler_name, **kwargs: calls.append(_name),
+        )
+
+    for kwargs in (
+        {"command": "scan", "scanner_names": ["code-scanner", "no-such-scanner"]},
+        {
+            "command": "scan",
+            "force": True,
+            "scanner_names": ["no-such-scanner"],
+        },
+        {"command": "init", "scanner_names": ["no-such-scanner"]},
+        {"command": "certify", "scanner": "no-such-scanner"},
+    ):
+        result = backend.execute(RequestContext(action="skill_ledger"), **kwargs)
+        assert result.success is False
+        assert result.exit_code == 1
+        assert result.error_type == "ValueError"
+        assert "no-such-scanner" in result.error
+
+    assert calls == []

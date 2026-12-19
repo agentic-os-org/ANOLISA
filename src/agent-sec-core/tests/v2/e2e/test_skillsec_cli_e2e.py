@@ -160,3 +160,59 @@ def test_skillsec_and_both_scanners_share_the_configured_daemon(
     assert all(event["uid"] == os.getuid() for event in events)
     assert len({event["event_id"] for event in events}) == 4
     assert "REF-1234" not in json.dumps(events)
+
+
+def test_skillsec_rejects_unregistered_scanners_before_keys_and_certify(
+    daemon: Any, tmp_path: Path
+) -> None:
+    skill = tmp_path / "demo"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: Unregistered scanner test\n---\nSafe content\n"
+    )
+    findings = tmp_path / "findings.json"
+    findings.write_text("[]")
+    path = str(skill)
+    key_path = daemon.socket_path.with_suffix(".state") / "signing-key.pk8"
+
+    # Before key creation: unregistered scanners fail non-zero with no key or ledger writes.
+    for args in (
+        ("scan", path, "--scanners", "code-scanner,no-such-scanner"),
+        ("scan", path, "--force", "--scanners", "no-such-scanner"),
+        ("certify", path, "--findings", str(findings), "--scanner", "no-such-scanner"),
+    ):
+        rejected = daemon.cli("skillsec", *args)
+        assert rejected.returncode != 0, (args, rejected.stdout, rejected.stderr)
+        assert "no-such-scanner" in rejected.stderr
+        assert not key_path.exists()
+        assert not (skill / ".skill-meta").exists()
+
+    # Initialize ledger via default scan.
+    scanned = daemon.request("skillsec", "scan", path)
+    assert scanned["versionId"] == "v000001"
+    latest_path = skill / ".skill-meta/latest.json"
+    latest_before = latest_path.read_bytes()
+
+    # After initialization: mixed, forced, and certify unregistered names fail without mutation.
+    for args in (
+        ("scan", path, "--scanners", "code-scanner,no-such-scanner"),
+        ("scan", path, "--force", "--scanners", "no-such-scanner"),
+        ("certify", path, "--findings", str(findings), "--scanner", "no-such-scanner"),
+    ):
+        rejected = daemon.cli("skillsec", *args)
+        assert rejected.returncode != 0, (args, rejected.stdout, rejected.stderr)
+        assert "no-such-scanner" in rejected.stderr
+        assert latest_path.read_bytes() == latest_before
+
+    # Control: registered scanner succeeds on certify and records authentic provenance.
+    certified = daemon.request(
+        "skillsec",
+        "certify",
+        path,
+        "--findings",
+        str(findings),
+        "--scanner",
+        "skill-vetter",
+    )
+    assert certified["status"] == "scanned"
+    assert certified["scannersRun"] == ["skill-vetter"]
