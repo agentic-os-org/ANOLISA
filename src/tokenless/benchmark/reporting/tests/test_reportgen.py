@@ -1262,6 +1262,26 @@ def test_same_input_aliases_preserve_rows_but_count_once():
     assert result["latency_ms"]["median"] == 2
 
 
+@pytest.mark.parametrize("rate", [-(2**1020), -(2.0**1020)], ids=["integer", "float"])
+def test_reports_preserve_large_finite_aggregate_percentages(tmp_path, rate):
+    source = save(
+        tmp_path / "aggregate.json",
+        {
+            "summary": {},
+            "categories": [{"category": "json", "tokenless": {"n": 3, "compression_mean": rate}}],
+            "tasks": [],
+            "quality_gate": [],
+        },
+    )
+    output = tmp_path / "report"
+    generate(parser().parse_args(["--l2", str(source), "--out", str(output)]))
+
+    # The two JSON numbers represent the same exact power of two.
+    for name in ("tokenless-report_zh.md", "comparison-report_zh.md"):
+        text = (output / name).read_text(encoding="utf-8")
+        assert f"| {-100 * 2**1020}.0% | 3 |" in text
+
+
 def test_report_keeps_finite_latency_aggregates(tmp_path):
     source = save(
         tmp_path / "large-latencies.json",

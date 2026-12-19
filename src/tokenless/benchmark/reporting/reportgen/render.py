@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0.
 """两份独立结果报告：四项指标、优势不足与未测范围同时呈现。"""
 
+import math
 import re
 from collections import defaultdict
 
@@ -19,7 +20,15 @@ from .terms import (
 
 
 def pct(value):
-    return "未测/不适用" if value is None else f"{value * 100:.1f}%"
+    if value is None:
+        return "未测/不适用"
+    scaled = value * 100
+    if isinstance(scaled, int):
+        return f"{scaled}.0%"
+    if math.isinf(scaled) and math.isfinite(value):
+        # At this magnitude a finite float has no fractional bits left.
+        return f"{int(value) * 100}.0%"
+    return f"{scaled:.1f}%"
 
 
 def fixed(value, unit=""):
