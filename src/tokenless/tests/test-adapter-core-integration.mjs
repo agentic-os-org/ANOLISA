@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, test } from "node:test";
@@ -23,6 +23,39 @@ delete process.env.TOKENLESS_STASH_DB;
 delete process.env.TOKENLESS_STATS_DB;
 process.env.RTK_DB_PATH = join(sandbox, "rtk.db");
 after(() => rmSync(sandbox, { recursive: true, force: true }));
+
+// Give the reader a separate view of the writer's Stash, including SQLite's
+// WAL and shared memory. An unavailable statistics store must not block it.
+async function withReadOnlyStash(recover) {
+  const writer = process.env.TOKENLESS_DATA_DIR;
+  const statsEnabled = process.env.TOKENLESS_STATS_ENABLED;
+  const reader = mkdtempSync(join(sandbox, "reader-"));
+  try {
+    process.env.TOKENLESS_DATA_DIR = reader;
+    // A missing Stash must not be created or silently read from the writer.
+    await assert.rejects(async () => recover(), /recovery failed|stash database not found/i);
+    assert.deepEqual(readdirSync(reader), []);
+
+    for (const name of ["stash.db", "stash.db-wal", "stash.db-shm"]) {
+      cpSync(join(writer, name), join(reader, name));
+      chmodSync(join(reader, name), 0o400);
+    }
+    mkdirSync(join(reader, "stats.db"));
+    chmodSync(reader, 0o500);
+    process.env.TOKENLESS_STATS_ENABLED = "1";
+    const modes = () => readdirSync(reader).sort()
+      .map(name => [name, statSync(join(reader, name)).mode]);
+    const before = modes();
+    const result = await recover();
+    assert.deepEqual(modes(), before);
+    assert.equal(statSync(reader).mode & 0o777, 0o500);
+    return result;
+  } finally {
+    process.env.TOKENLESS_DATA_DIR = writer;
+    process.env.TOKENLESS_STATS_ENABLED = statsEnabled;
+    chmodSync(reader, 0o700);
+  }
+}
 
 const { default: plugin } = await import("../adapters/tokenless/openclaw/dist/index.js");
 const hooks = new Map();
@@ -134,6 +167,12 @@ test("real Core restores HTML exactly with conversation and history authorizatio
   const recovered = await retrieveA.execute("read-a", { hash_or_marker: hash });
   assert.equal(recovered.content[0].text, original);
   assert.equal(middleware({ ...event, toolName: "tokenless_retrieve", result: recovered }, a), undefined);
+  if (process.platform !== "win32") {
+    const result = await withReadOnlyStash(() =>
+      retrieveA.execute("read-only-a", { hash_or_marker: hash }));
+    assert.equal(result.content[0].text, original);
+    assert.equal(middleware({ ...event, toolName: "tokenless_retrieve", result }, a), undefined);
+  }
 
   hooks.get("after_compaction")({ messageCount: 1, compactedCount: 1 }, { sessionKey: a.sessionKey });
   await assert.rejects(retrieveA.execute("after-compaction", { hash_or_marker: hash }));
@@ -315,6 +354,17 @@ test("DSH compresses replaceable failing build logs and restores exact output", 
   const hash = view.match(/tokenless retrieve ([a-f0-9]{24})/)?.[1];
   assert.ok(hash, "Core should emit a shell recovery command for the failing build log");
   const recovered = execFileSync("tokenless", ["retrieve", hash], { encoding: "utf8" });
+  if (process.platform !== "win32") {
+    const output = await withReadOnlyStash(() =>
+      execFileSync("tokenless", ["retrieve", hash], { cwd: workspace }));
+    assert.deepEqual(output, Buffer.from(recovered));
+    const decision = await postExecute(
+      { ...exec, callId: "dsh-retrieve", arguments: { command: `tokenless retrieve ${hash}` } },
+      { isError: false, content: [{ type: "text", text: recovered }] },
+      async () => accepted,
+    );
+    assert.strictEqual(decision, accepted);
+  }
   assert.ok(recovered.includes("Compiling package-010"));
   assert.equal(
     view.replace(/^\d+ compilation progress lines omitted\.[^\n]*\n/m, () => recovered),
