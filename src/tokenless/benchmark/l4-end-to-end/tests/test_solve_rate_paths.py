@@ -87,6 +87,48 @@ def assert_target_cells(cells: dict[str, dict[str, object]]) -> None:
     assert pending["solve_rate_pct"] is None
 
 
+@pytest.mark.parametrize("layout", ["collected", "runs", "evals"])
+def test_missing_host_archive_preserves_solve_rate(
+    tmp_path: Path, layout: str, link_host_archive
+) -> None:
+    evals = tmp_path / "evals [ab]"
+    runs = evals if layout == "collected" else tmp_path / "runs [ab]"
+    seed_run_tree(evals, runs, "current")
+    pending = runs / "host12-west"
+    write_json(
+        pending / "out/repeat-1/arm-a/selection.json",
+        {"instance_ids": ["pending"]},
+    )
+    link = evals / "host1" if layout == "evals" else pending
+    archive = link.rename(tmp_path / "archive")
+    link_host_archive(link, archive)
+    # A stale backup link is not a numbered fleet slot.
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    link_host_archive(runs / "host2backup", backup)
+    backup.rmdir()
+
+    report = tmp_path / "solve.json"
+    command = [sys.executable, str(SOLVE_RATE), "--evals", str(evals), "--out", str(report)]
+    if runs != evals:
+        command.extend(("--runs", str(runs)))
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    original = report.read_bytes()
+    arm = json.loads(original)["per_repeat_arm"]["repeat1-arma"]
+    assert (arm["hosts_attempted"], arm["hosts_scored"]) == (2, 1)
+    assert arm["unscored_ids"] == ["pending"]
+    assert arm["solve_rate_pct"] is None
+
+    # Losing the pending host must not turn a partial run into a scored one.
+    archive.rename(tmp_path / "offline")
+    result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+    assert result.returncode == 1, result.stderr
+    assert link.name in result.stderr and "symlink" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert report.read_bytes() == original
+
+
 @pytest.mark.parametrize(
     ("evals", "runs"),
     [

@@ -128,6 +128,16 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     repeat-1-arm-a.backup so they cannot complete a pending evaluation.
     The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
     """
+    # Recursive globs silently omit a dangling host link, which can remove
+    # a whole shard from the denominator or hide an outstanding evaluation.
+    for root in sorted({evals, runs or evals}):
+        for path in glob.iglob(os.path.join(glob.escape(root), "host*")):
+            slot = os.path.normcase(os.path.basename(path).split("-", 1)[0])
+            if not re.fullmatch(r"host[0-9]+", slot):
+                continue
+            if not os.path.exists(path) and os.path.lexists(path):
+                raise SystemExit(f"broken host symlink or junction {path!r}: restore its target")
+
     out = []
     seen_runs = set()
     for path in sorted(
@@ -229,7 +239,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     machines = collections.defaultdict(set)
     for cell in out:
         name = cell["host"]
-        slot = name.split("-", 1)[0]
+        slot = os.path.normcase(name.split("-", 1)[0])
         # Keep numbered slots in sync with analyze_runs and analyze_reproducibility.
         if re.fullmatch(r"host[0-9]+", slot):
             machines[slot].add(name)
