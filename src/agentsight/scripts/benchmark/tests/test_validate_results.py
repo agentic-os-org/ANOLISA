@@ -374,6 +374,33 @@ def test_apply_capacity_rejected_metrics_defaults_missing_request_id_count() -> 
     assert report["unexplained_loss"] == 0
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_legacy_load_prefix_scopes_expected_and_successful_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    load = tmp_path / "k6.jsonl"
+    load.write_text(
+        '{"request_id":"other-1","data":{"status":200}}\n'
+        '{"data":{"tags":{"request_id":"run-1"},"status":200}}\n',
+        encoding="utf-8",
+    )
+    receipts = tmp_path / "ffi.log"
+    receipts.write_bytes(b"T\trun-1\t200\t42\t1\n")
+    output = tmp_path / "report.json"
+    argv = [
+        "validate_results.py", "--load-results", str(load), "--ffi-events", str(receipts),
+        "--prefix", "run-", "--wait-seconds", "0", "--output", str(output),
+    ]
+    if streaming:
+        argv.extend(["--completion-marker", str(receipts)])
+    monkeypatch.setattr(sys, "argv", argv)
+    assert validate_results.main() == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["sent"] == report["http_success"] == report["complete"] == 1
+    assert report["missing_ids"] == []
+    assert validate_results.load_expected(load)[0] == {"other-1", "run-1"}
+
+
 def test_resolve_metrics_path_prefers_cli_then_env_then_sibling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
