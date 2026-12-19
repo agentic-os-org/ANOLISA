@@ -162,6 +162,7 @@ fn configure(args: Arguments, output: crate::output::Options) -> Result<Exit> {
 
 fn config(command: Config) -> Result<Exit> {
     let (action, flags, output): (_, BTreeMap<_, _>, _) = match command {
+        Config::Profile(value) => return super::profile::run(*value),
         Config::Descriptor(value) => return super::descriptor::run(value),
         Config::Validate(value) => return super::validation::run(value),
         Config::Init(value) => {
