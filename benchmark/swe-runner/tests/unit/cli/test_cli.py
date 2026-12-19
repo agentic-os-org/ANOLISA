@@ -59,6 +59,17 @@ def test_run_requires_agent():
     assert result.exit_code != 0
 
 
+@pytest.mark.parametrize(("option", "value"), [("--slice", "0:1:2"), ("--slice", "0:end"), ("--filter", "[")])
+def test_run_rejects_invalid_selection_before_session(option: str, value: str) -> None:
+    with patch("swe_runner.cli_commands.RunSession") as session:
+        result = runner.invoke(app, ["run", "--agent", "cosh", option, value])
+
+    assert result.exit_code == 1
+    assert "Error:" in result.output
+    assert "slice_range" in result.output or "filter_regex" in result.output
+    session.assert_not_called()
+
+
 def test_run_invalid_agent():
     with patch(
         "swe_runner.cli_commands.RunSession.execute",

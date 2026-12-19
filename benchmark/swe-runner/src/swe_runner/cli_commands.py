@@ -169,6 +169,16 @@ def build_run_settings(
         instance_ids = [item.strip() for item in instance_id.split(",")] if instance_id else None
     else:
         instance_ids = _read_instance_list(instances_file)
+    try:
+        dataset = DatasetConfig(
+            subset=subset,
+            split=split,
+            filter_regex=filter_regex,
+            slice_range=slice_range,
+            instance_ids=instance_ids,
+        )
+    except ValueError as exc:
+        raise CommandUsageError(str(exc)) from exc
     return Settings(
         agent=AgentConfig(
             name=agent,
@@ -186,13 +196,7 @@ def build_run_settings(
             temperature=temperature,
             seed=seed,
         ),
-        dataset=DatasetConfig(
-            subset=subset,
-            split=split,
-            filter_regex=filter_regex,
-            slice_range=slice_range,
-            instance_ids=instance_ids,
-        ),
+        dataset=dataset,
         output=OutputConfig(output_dir=command_output_dir(output, RUN_OUTPUT_SUBDIR)),
     )
 
