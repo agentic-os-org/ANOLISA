@@ -321,6 +321,7 @@ test-integration: test-hook-parity test-claude-code-detect test-stale-helper-cle
 		'python3 tests/test_hook_result_status.py' \
 		'python3 tests/test_hermes_plugin_import.py' \
 		'python3 tests/test_hook_utils_categories.py' \
+		'python3 tests/test_hook_tool_name_type.py' \
 		'python3 tests/test_agentscope_middleware.py' \
 		'python3 tests/test_agentscope_v1.py' \
 		'python3 tests/test_cosh_extension_matcher.py' \
