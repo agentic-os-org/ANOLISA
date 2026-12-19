@@ -306,9 +306,9 @@ impl SessionLogService {
         String::from_utf8(window[start..].to_vec()).map_err(|e| MemoryError::Other(e.to_string()))
     }
 
-    /// Copy a file from `<scratch>/<src_in_scratch>` to `<mount.root>/<dst_in_store>`.
-    /// Both paths are sandbox-checked; destination must not already exist.
-    /// `max_bytes` caps the source file size to prevent unbounded memory allocation.
+    /// Copy a file from `<scratch>/<src_in_scratch>` to `<mount.root>/<dst_in_store>`
+    /// through anchored directory descriptors (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`),
+    /// non-blocking bounded reads (`max_bytes`), and atomic `O_CREAT | O_EXCL` creation.
     /// Returns the number of bytes copied.
     pub fn promote(
         &self,
@@ -317,48 +317,7 @@ impl SessionLogService {
         mount: &MountPoint,
         max_bytes: u64,
     ) -> Result<u64> {
-        use std::os::fd::AsFd;
-        use std::path::Path;
-
-        let src = super::paths::resolve_in_scratch(self, src_in_scratch)?;
-        if !src.exists() {
-            return Err(MemoryError::NotFound(src_in_scratch.into()));
-        }
-        if !src.is_file() {
-            return Err(MemoryError::InvalidArgument(format!(
-                "scratch path '{src_in_scratch}' is not a file"
-            )));
-        }
-        let src_size = std::fs::metadata(&src)?.len();
-        if src_size > max_bytes {
-            return Err(MemoryError::InvalidArgument(format!(
-                "scratch file '{src_in_scratch}' is {} bytes, exceeds promote limit of {} bytes",
-                src_size, max_bytes
-            )));
-        }
-
-        let dst = crate::ns::paths::resolve_for_create(mount, dst_in_store)?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Route the destination through safe_fs: openat2(O_CREAT|O_EXCL)
-        // gives us atomic "create new under sandbox" semantics, closing
-        // both the symlink-TOCTOU and the exists()-then-write race.
-        let rel = crate::ns::paths::relative_to_mount(mount, &dst);
-        let content = std::fs::read(&src)?;
-        // Defense-in-depth: re-check size after read. The file may have grown
-        // between the metadata check and this read (TOCTOU window).
-        if content.len() as u64 > max_bytes {
-            return Err(MemoryError::InvalidArgument(format!(
-                "scratch file '{src_in_scratch}' grew to {} bytes during read, exceeds promote limit of {} bytes",
-                content.len(),
-                max_bytes
-            )));
-        }
-        let bytes =
-            crate::safe_fs::write_create_new(mount.root_fd.as_fd(), Path::new(&rel), &content)?;
-        Ok(bytes)
+        crate::tools::promote::promote_in_root(self, src_in_scratch, dst_in_store, mount, max_bytes)
     }
 
     /// Tear down the session directory.

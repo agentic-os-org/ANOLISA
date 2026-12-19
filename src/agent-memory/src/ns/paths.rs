@@ -1,7 +1,9 @@
+use std::os::fd::AsFd;
 use std::path::{Component, Path, PathBuf};
 
 use super::{MountPoint, is_reserved_first_segment, validate_segment};
 use crate::error::{MemoryError, Result};
+use crate::safe_fs;
 
 /// Resolve a user-supplied relative path against the namespace mount.
 ///
@@ -10,9 +12,10 @@ use crate::error::{MemoryError, Result};
 /// 2. No `.` / `..` components are allowed; no null bytes.
 /// 3. The first segment must NOT be a reserved name (.anolisa or any .git* prefix).
 /// 4. The resolved path must lie under `mount.root`.
-/// 5. We do NOT canonicalize unconditionally (the path may not exist yet on
-///    write). Symlink escape is prevented at IO-time by canonicalizing
-///    already-existing paths and re-checking they still lie under the root.
+/// 5. Walk every existing relative prefix through `mount.root_fd`-anchored
+///    `safe_fs::metadata` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`), so any
+///    external, ancestor, intra-mount, or dangling symlink is uniformly
+///    rejected as `PathOutsideMount` without leaking host path existence.
 pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
     if raw.is_empty() {
         return Err(MemoryError::InvalidArgument("empty path".into()));
@@ -23,6 +26,7 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
     }
 
     let mut first = true;
+    let mut segments = Vec::new();
     for comp in p.components() {
         match comp {
             Component::Normal(seg) => {
@@ -34,6 +38,7 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
                     return Err(MemoryError::TargetIsReserved(raw.into()));
                 }
                 first = false;
+                segments.push(seg);
             }
             Component::CurDir => {
                 return Err(MemoryError::InvalidArgument(format!(
@@ -47,34 +52,36 @@ pub fn resolve_path(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
         }
     }
 
-    let joined = mount.root.join(p);
-
-    if joined.exists() {
-        let canon = joined.canonicalize()?;
-        let root_canon = mount.root.canonicalize()?;
-        if !canon.starts_with(&root_canon) {
-            return Err(MemoryError::PathOutsideMount(raw.into()));
-        }
-    }
-
-    Ok(joined)
-}
-
-/// Same as `resolve_path` but additionally requires the parent directory (if it
-/// exists) to lie under the mount root. Used by tools that need to create a
-/// new file.
-pub fn resolve_for_create(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
-    let target = resolve_path(mount, raw)?;
-    if let Some(parent) = target.parent() {
-        if parent.exists() {
-            let canon = parent.canonicalize()?;
-            let root_canon = mount.root.canonicalize()?;
-            if !canon.starts_with(&root_canon) {
+    let mut probe = PathBuf::new();
+    for seg in segments {
+        probe.push(seg);
+        match safe_fs::metadata(mount.root_fd.as_fd(), &probe) {
+            Ok(meta) => {
+                // Stop once a verified non-symlink, non-directory entry is
+                // reached; probing deeper would fail with ENOTDIR instead of
+                // letting callers (such as overwrite-import) handle file
+                // ancestors under their own policy.
+                if !meta.is_dir() {
+                    break;
+                }
+            }
+            Err(MemoryError::NotFound(_)) => break,
+            Err(MemoryError::PathOutsideMount(_)) => {
                 return Err(MemoryError::PathOutsideMount(raw.into()));
             }
+            Err(e) => return Err(e),
         }
     }
-    Ok(target)
+
+    Ok(mount.root.join(p))
+}
+
+/// Same as `resolve_path`; every existing prefix (including ancestors and the
+/// target itself) is already checked against `mount.root_fd` with
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Used by tools that need to create
+/// a new file.
+pub fn resolve_for_create(mount: &MountPoint, raw: &str) -> Result<PathBuf> {
+    resolve_path(mount, raw)
 }
 
 /// Compute the relative path of `target` under `mount.root`, for display/audit.

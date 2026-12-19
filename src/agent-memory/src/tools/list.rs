@@ -1,3 +1,4 @@
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use globset::{Glob, GlobMatcher};
@@ -6,7 +7,9 @@ use walkdir::WalkDir;
 
 use crate::audit::AuditEntry;
 use crate::error::{MemoryError, Result};
+use crate::ns::is_reserved_mount_entry;
 use crate::ns::paths::{relative_to_mount, resolve_path};
+use crate::safe_fs;
 use crate::service::MemoryService;
 
 const TOOL: &str = "mem_list";
@@ -57,15 +60,30 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
 
     let rel = relative_to_mount(&svc.mount, &resolved);
 
-    if !resolved.exists() {
-        let err = MemoryError::NotFound(rel.clone());
-        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
-        return Err(err);
-    }
-    if !resolved.is_dir() {
-        let err = MemoryError::InvalidArgument(format!("'{rel}' is not a directory"));
-        svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
-        return Err(err);
+    if rel.is_empty() {
+        if !resolved.exists() {
+            let err = MemoryError::NotFound(rel.clone());
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+            return Err(err);
+        }
+        if !resolved.is_dir() {
+            let err = MemoryError::InvalidArgument(format!("'{rel}' is not a directory"));
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+            return Err(err);
+        }
+    } else {
+        let meta = match safe_fs::metadata(svc.mount.root_fd.as_fd(), Path::new(&rel)) {
+            Ok(m) => m,
+            Err(e) => {
+                svc.audit_log(AuditEntry::new(TOOL).path(rel).error(e.to_string()));
+                return Err(e);
+            }
+        };
+        if !meta.is_dir() {
+            let err = MemoryError::InvalidArgument(format!("'{rel}' is not a directory"));
+            svc.audit_log(AuditEntry::new(TOOL).path(rel).error(err.to_string()));
+            return Err(err);
+        }
     }
 
     let matcher: Option<GlobMatcher> = match opts.glob.as_deref() {
@@ -79,20 +97,22 @@ pub fn list(svc: &MemoryService, dir: &str, opts: ListOptions) -> Result<Vec<Lis
         DEFAULT_MAX_DEPTH
     };
     let mut out = Vec::new();
-    let meta_dir = svc.mount.root.join(svc.mount.meta_dir_name());
+    let root = &svc.mount.root;
 
     for entry in WalkDir::new(&resolved)
         .min_depth(1)
         .max_depth(max_depth)
-        // Explicit: never follow symlinks. The path sandbox already
-        // rejects symlink escapes, but a benign symlink inside the mount
-        // (e.g. a user's own `latest -> notes/2026-04`) must not be
-        // traversed twice or expose external trees if planted.
+        // Explicit: never follow symlinks so WalkDir cannot traverse outside
+        // the mount or loop over intra-mount links. `mem_list` still reports
+        // direct symlink entries as `EntryKind::Symlink` for visibility, while
+        // `resolve_path` and `safe_fs` reject symlinks uniformly across every
+        // other tool so listed symlinks cannot be opened or traversed.
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
-            // Always hide the .anolisa meta dir
-            !e.path().starts_with(&meta_dir)
+            // Always hide OS-managed metadata (.anolisa) and all reserved git
+            // infrastructure (.git, .gitignore, .gitattributes, .gitmodules, ...).
+            !is_reserved_mount_entry(e.path(), root)
         })
     {
         let entry = match entry {

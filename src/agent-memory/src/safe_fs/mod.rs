@@ -231,9 +231,9 @@ pub fn exists(root: BorrowedFd<'_>, rel: &Path) -> bool {
 
 /// Reject paths under a `.git/` directory at the mount root. Git internal
 /// files (HEAD, refs, COMMIT_EDITMSG, logs/) are OS-managed, not user
-/// memory, and must be excluded from indexing and context assembly just
-/// like the `.anolisa/` meta dir. Shared by the index worker and
-/// `memory_get_context` so the reserved-path set stays consistent.
+/// memory. Tools and the index worker use [`crate::ns::is_reserved_mount_entry`]
+/// to exclude both `.anolisa/` and the full reserved `.git*` set
+/// (`.git/`, `.gitignore`, `.gitattributes`, `.gitmodules`, ...).
 pub fn is_under_git(path: &Path, root: &Path) -> bool {
     path.strip_prefix(root)
         .ok()
@@ -274,6 +274,64 @@ pub fn assert_no_symlink_traversal(root: BorrowedFd<'_>, rel: &Path) -> Result<(
             Err(e) => return Err(translate_open_error(&probe, e)),
         }
     }
+    Ok(())
+}
+
+/// Walk `rel` component by component under `root`, creating missing
+/// directories with `mkdirat` and opening each step through [`open_in_root`]
+/// (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) so a concurrent symlink swap
+/// cannot redirect creation outside the mount.
+pub(crate) fn mkdir_all_in_root(root: BorrowedFd<'_>, rel: &Path, display: &str) -> Result<()> {
+    use std::path::{Component, PathBuf};
+
+    use nix::errno::Errno;
+
+    let mut cur: Option<File> = None;
+    let mut walked = PathBuf::new();
+
+    for comp in rel.components() {
+        let seg = match comp {
+            Component::Normal(s) => s,
+            _ => return Err(MemoryError::PathOutsideMount(display.to_string())),
+        };
+        walked.push(seg);
+
+        let dir_fd = match cur.as_ref() {
+            Some(f) => f.as_fd(),
+            None => root,
+        };
+
+        match nix::sys::stat::mkdirat(
+            Some(dir_fd.as_raw_fd()),
+            seg,
+            Mode::from_bits_truncate(0o755),
+        ) {
+            Ok(()) | Err(Errno::EEXIST) => {}
+            Err(e) => return Err(std::io::Error::from_raw_os_error(e as i32).into()),
+        }
+
+        let next = open_in_root(dir_fd, Path::new(seg), OFlag::O_PATH, Mode::empty()).map_err(
+            |e| match e {
+                MemoryError::PathOutsideMount(_) => {
+                    MemoryError::PathOutsideMount(display.to_string())
+                }
+                other => other,
+            },
+        )?;
+
+        let meta = next.metadata()?;
+        if !meta.is_dir() {
+            let msg = if meta.is_file() {
+                format!("'{}' is a regular file", walked.display())
+            } else {
+                format!("'{}' is not a directory", walked.display())
+            };
+            return Err(MemoryError::InvalidArgument(msg));
+        }
+
+        cur = Some(next);
+    }
+
     Ok(())
 }
 

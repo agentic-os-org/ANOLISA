@@ -87,6 +87,17 @@ pub(crate) fn is_reserved_first_segment(seg: &str) -> bool {
         || (seg.starts_with(".git") && !seg.starts_with(".github"))
 }
 
+/// Returns true when `path` sits at or under a reserved top-level entry of
+/// `root` (`.anolisa` or any reserved `.git*` entry such as `.git/`,
+/// `.gitignore`, `.gitattributes`, `.gitmodules`), while keeping non-VCS
+/// user directories like `.github` visible.
+pub fn is_reserved_mount_entry(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|rel| rel.components().next())
+        .is_some_and(|comp| is_reserved_first_segment(&comp.as_os_str().to_string_lossy()))
+}
+
 pub(crate) const README_TEXT: &str = r#"# Agent Memory Store
 
 This directory is your persistent memory, mounted by Anolisa.
@@ -233,5 +244,38 @@ mod tests {
             Namespace::user("a\nb"),
             Err(MemoryError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn reserved_mount_entry_matches_meta_and_git_only() {
+        let root = Path::new("/tmp/agent-memory-root");
+        for reserved in [
+            ".anolisa",
+            ".anolisa/audit.log",
+            ".git",
+            ".git/config",
+            ".git/logs/HEAD",
+            ".gitignore",
+            ".gitattributes",
+            ".gitmodules",
+        ] {
+            assert!(
+                is_reserved_mount_entry(&root.join(reserved), root),
+                "expected reserved: {reserved}"
+            );
+        }
+        for allowed in [
+            ".github",
+            ".github/workflows/ci.yml",
+            "notes/visible.md",
+            "notes/.gitignore",
+            "README.md",
+        ] {
+            assert!(
+                !is_reserved_mount_entry(&root.join(allowed), root),
+                "expected allowed: {allowed}"
+            );
+        }
+        assert!(!is_reserved_mount_entry(Path::new("/elsewhere/.git"), root));
     }
 }
