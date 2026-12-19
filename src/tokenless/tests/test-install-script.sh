@@ -1046,6 +1046,59 @@ assert_contains "reports the mkdir failure" "$RUN_OUTPUT" "Cannot create the ins
 assert_no_file "uncreatable install dir writes no receipt" "$(receipt_of blocked-dir)"
 
 # =============================================================================
+# Scenario 8b — a relative install directory is refused before anything is written
+# =============================================================================
+# The receipt and the rc PATH entry would otherwise record the relative value,
+# and an uninstall from another directory would skip the file, drop the receipt,
+# and still report success.
+run_script "$INSTALL_SH" relative-install-dir \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "TOKENLESS_INSTALL_DIR=relbin"
+[ "$RUN_STATUS" -ne 0 ] || fail "relative install dir: expected a non-zero exit"
+pass "a relative install directory fails the run"
+assert_contains "names the offending variable" "$RUN_OUTPUT" "TOKENLESS_INSTALL_DIR must be an absolute path"
+assert_no_file "relative install dir writes no receipt" "$(receipt_of relative-install-dir)"
+
+run_script "$INSTALL_SH" dot-segment-install-dir \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "TOKENLESS_INSTALL_DIR=$TEST_DIR/relative/../bin"
+[ "$RUN_STATUS" -ne 0 ] || fail "dot-segment install dir: expected a non-zero exit"
+pass "an install directory with dot segments fails the run"
+assert_contains "rejects dot segments" "$RUN_OUTPUT" "must not contain '.' or '..' segments"
+assert_no_file "dot-segment install dir writes no receipt" "$(receipt_of dot-segment-install-dir)"
+
+# The default path is derived from HOME, so a relative HOME must be refused even
+# when no TOKENLESS_* override is set.
+run_script "$INSTALL_SH" relative-home \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "HOME=relhome"
+[ "$RUN_STATUS" -ne 0 ] || fail "relative HOME: expected a non-zero exit"
+pass "a relative HOME fails the run"
+assert_contains "names HOME" "$RUN_OUTPUT" "HOME must be an absolute path"
+
+run_script "$INSTALL_SH" empty-home \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "HOME="
+[ "$RUN_STATUS" -ne 0 ] || fail "empty HOME: expected a non-zero exit"
+pass "an empty HOME fails the run"
+assert_contains "names HOME" "$RUN_OUTPUT" "HOME is not set"
+assert_not_contains "never claims a successful install" "$RUN_OUTPUT" "installed successfully"
+
+run_script "$INSTALL_SH" relative-receipt \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "TOKENLESS_RECEIPT=rel/receipt"
+[ "$RUN_STATUS" -ne 0 ] || fail "relative receipt: expected a non-zero exit"
+pass "a relative receipt path fails the run"
+assert_contains "names TOKENLESS_RECEIPT" "$RUN_OUTPUT" "TOKENLESS_RECEIPT must be an absolute path"
+
+run_script "$INSTALL_SH" relative-xdg \
+  "TOKENLESS_VERSION=$FAKE_VERSION" \
+  "XDG_DATA_HOME=relshare"
+[ "$RUN_STATUS" -ne 0 ] || fail "relative XDG_DATA_HOME: expected a non-zero exit"
+pass "a relative XDG_DATA_HOME fails the run"
+assert_contains "names XDG_DATA_HOME" "$RUN_OUTPUT" "XDG_DATA_HOME must be an absolute path"
+
+# =============================================================================
 # Scenario 9 — a failed ln must not adopt a pre-existing foreign binary
 # =============================================================================
 S9_DIR="$TEST_DIR/stale-link/home/.local/bin"
