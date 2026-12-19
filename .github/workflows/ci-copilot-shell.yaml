@@ -16,6 +16,8 @@ jobs:
     runs-on: anolisa-k8s-general-ci-x64
     steps:
       - uses: actions/checkout@v4
+        with: &checkout
+          sparse-checkout: deprecated/copilot-shell
 
       - uses: actions/setup-node@v4
         with:
@@ -56,6 +58,7 @@ jobs:
     runs-on: anolisa-k8s-general-ci-x64
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
 
       - uses: actions/setup-node@v4
         with:
@@ -85,6 +88,7 @@ jobs:
     runs-on: anolisa-k8s-general-ci-x64
     steps:
       - uses: actions/checkout@v4
+        with: *checkout
 
       - uses: actions/setup-node@v4
         with:
