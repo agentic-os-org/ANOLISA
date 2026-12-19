@@ -249,6 +249,14 @@ WAL/SHM sidecar 受私有目录保护。绑定 UDS 前必须实际打开 JSONL�
 可搜索（Linux 用 `O_PATH` 描述符），不要求可读。解析成功后缓存已验证目录，之后路径被
 替换不会把追加引向别处；备份枚举在目录不可读时只影响 best-effort 的保留与权限收紧。
 
+**[TARGET V2] DPROC-025 审计写连接页缓存。** daemon 启动时读取
+`AGENT_SEC_AUDIT_CACHE_KIB`，接受 1 到 65535 的整数，单位 KiB。未设置时沿用 SQLite
+默认值，非法值额外产生诊断。配置有效时，每次打开安全事件写连接均按负 KiB 设置
+`cache_size`，包括关闭后重连与损坏恢复。只读连接、策略库、可观测库及双写约定保持不变。
+验证见 `asc-daemon` 的 `audit_cache_accepts_only_positive_bounded_kib`、
+`asc-sqlite-kernel` 的 `a_corrupt_database_is_rebuilt_on_open` 和
+`asc-event-sink` 的 `cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone`。
+
 Policy 存储独立执行 DPROC-023 路径选择：显式非空 `AGENT_SEC_DATA_DIR` 为固定路径，
 否则候选 A 为 `/var/log/agent-sec/policy-state.db`，B 为
 `/var/lib/agent-sec/policy/policy-state.db`。先检查两处已有状态，再按目录安全性优先选择 A，
@@ -723,11 +731,15 @@ CLI/进程均支持显式 --socket 和非空 AGENT_SEC_DAEMON_SOCKET 覆盖；�
 
 领域状态默认 `/var/lib/agent-sec/skillsec`，root 所有、0700，当前 signing-key.pk8 为 0600。
 `/etc/agent-sec/skillsec.json` 或 --skillsec-config 可注入 stateDir、精确 managedSkillDirs、
-scanners 和 parsers，以及默认开启的 enableDefaultSkillDirs；配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+scanners、parsers 和 enableDefaultSkillDirs。配置要求 root 所有、不可被普通用户写入，不接受 HOME 配置覆盖。
+新装 V2 RPM 和首次创建 unit 与配置的核心源码安装显式关闭默认发现。升级保留已有配置。
+源码重装时，只有识别到沿用隐式默认路径的旧 unit 且默认文件缺失，才补写开启配置。
+显式配置丢失、仅有屏蔽链接或失效链接时，新生成的配置关闭默认发现。
+未指定配置且无默认文件、配置未写该字段时仍开启发现，兼容旧部署和 raw 包。
 公开 file-only `make install` / `make install-core` 生成的 system unit 使用
 `--skillsec-config CONFIGDIR/skillsec.json`，读取本次安装的配置；`DESTDIR` 只用于暂存，
 不进入服务参数。RPM/raw 原有 unit 继续使用 native 配置默认值，配置和状态的安全校验不变。
-默认授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
+开启默认发现后，授权包含系统目录及本地 `/etc/passwd` 的所有有效账户 HOME 下标准 Skill 目录，不按 UID 或
 登录 shell 排除账户，不采信客户端环境。禁用默认目录不影响显式配置或 SkillFS；账户变化重启后生效。
 DPROC-SG-007 的可执行边界为 `apps/asc-daemon/src/skill_sec/defaults.rs` 及 capability 的 `tests/scope.rs`。
 配置、状态与 runtime 路径校验不跟随符号链接。客户端有业务访问权限不意味着有密钥或配置权限。

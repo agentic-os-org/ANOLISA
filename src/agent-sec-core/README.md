@@ -83,11 +83,12 @@ capability IDs, environment variables and stored data are unchanged.
 The Rust V2 core exposes **SkillSec** through `agent-sec-cli skillsec`: local scanners,
 system-key signing, version history, decisions, rollback and SkillFS activation share one root
 daemon. All local users may manage all Skills within the enabled defaults, administrator-configured
-directories or authenticated SkillFS mounts. Default system directories and standard Skill directories
-for all local account homes are authorized and scanned in the background after daemon startup.
-No directory configuration is needed for these locations. Set `enableDefaultSkillDirs: false` to disable
-this scope; `managedSkillDirs` remains available for additional absolute paths, direct children (`/*`)
-and recursive trees (`/**`). Homes come from `/etc/passwd`, not caller environment variables.
+directories or authenticated SkillFS mounts. Fresh V2 RPM and core source installs disable
+automatic discovery of system and user Skill directories. Before relying on Hooks, set
+`managedSkillDirs` or enable `enableDefaultSkillDirs` in the
+[system configuration](../../docs/user-guide/en/agent-sec-core/skillsec-v2.md#system-configuration-and-trust).
+Upgrades retain existing settings. Raw deployments without a configuration retain discovery.
+When enabled, discovery uses home directories from `/etc/passwd`.
 Account/configuration changes require a daemon restart. Read-only packaged system Skills remain
 visibly skipped, not certified.
 Successful scan/certify operations remember canonical Skill paths in that same configuration;
@@ -642,6 +643,8 @@ Details: [Observability User Guide](../../docs/user-guide/en/agent-sec-core/inde
 ## Security Events
 
 Security events are written both as JSONL and into a SQLite store.
+The V2 daemon uses the SQLite default page cache budget for the security event writer.
+Operators can override it with [`AGENT_SEC_AUDIT_CACHE_KIB`](../../docs/user-guide/en/agent-sec-core/index.md#security-events).
 
 If a JSONL file ends without a newline after an interrupted append, the writer
 preserves those bytes and separates the next record with a newline. It does not
@@ -669,6 +672,14 @@ source for environment variables and host-specific mode semantics:
 [Agent Hook Environment Variables](../../docs/user-guide/en/agent-sec-core/index.md#agent-hook-environment-variables).
 
 ## Development
+
+`make build-cli-v2` uses the `daemon-release` Cargo profile for the daemon
+and its dependencies (`opt-level = "z"`, Fat LTO and one codegen unit).
+This prioritizes a smaller resident footprint and can increase authorization
+latency. The CLI and helpers keep the standard release profile.
+Install from `target/v2/bin`. The portable raw archive keeps its glibc 2.28
+baseline. Native ALinux 4 x86_64 RPM builds probe the linker and loader
+before enabling RELR. The build needs `readelf` to check the resulting ELF.
 
 ```bash
 # Build everything (sandbox, V2 Rust CLI/daemon, all adapters, skills, component manifest)

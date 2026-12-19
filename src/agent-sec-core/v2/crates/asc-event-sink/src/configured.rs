@@ -1,5 +1,6 @@
 //! Explicit-path security-event and observability sinks for daemon composition roots.
 
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -55,6 +56,7 @@ impl<T> Slot<T> {
 #[derive(Debug)]
 pub struct ConfiguredSecurityEventSinks {
     sqlite_path: PathBuf,
+    cache_kib: Option<NonZeroU16>,
     jsonl: SecurityEventWriter,
     sqlite: Slot<SqliteEventWriter>,
 }
@@ -63,8 +65,19 @@ impl ConfiguredSecurityEventSinks {
     /// Creates explicit-path sinks without touching the filesystem.
     #[must_use]
     pub fn new(jsonl_path: PathBuf, sqlite_path: PathBuf) -> Self {
+        Self::with_cache_kib(jsonl_path, sqlite_path, None)
+    }
+
+    /// Configures the security-event writer's optional `SQLite` page cache budget.
+    #[must_use]
+    pub fn with_cache_kib(
+        jsonl_path: PathBuf,
+        sqlite_path: PathBuf,
+        cache_kib: Option<NonZeroU16>,
+    ) -> Self {
         Self {
             sqlite_path,
+            cache_kib,
             jsonl: SecurityEventWriter::new(jsonl_path),
             sqlite: Slot::new(),
         }
@@ -165,8 +178,12 @@ impl ConfiguredSecurityEventSinks {
     }
 
     fn sqlite_writer(&self) -> Result<Arc<SqliteEventWriter>, SinkError> {
-        self.sqlite
-            .get_or_try_init(|| Ok(SqliteEventWriter::new(&self.sqlite_path)?))
+        self.sqlite.get_or_try_init(|| {
+            Ok(SqliteEventWriter::with_cache_kib(
+                &self.sqlite_path,
+                self.cache_kib,
+            )?)
+        })
     }
 }
 
@@ -264,6 +281,42 @@ mod tests {
     use serde_json::Map;
 
     use super::*;
+
+    #[test]
+    fn cache_budget_follows_the_writer_across_reopens_and_leaves_other_connections_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("events.jsonl");
+        let db = dir.path().join("custom.db");
+        let sinks =
+            ConfiguredSecurityEventSinks::with_cache_kib(log, db.clone(), NonZeroU16::new(512));
+        sinks.warm_sqlite().unwrap();
+        let writer = sinks.sqlite_writer().unwrap();
+        let store = writer.sink().store();
+        let cache = |conn: &rusqlite::Connection| {
+            conn.query_row("PRAGMA main.cache_size", [], |row| row.get::<_, i32>(0))
+        };
+        let reader =
+            rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let default = cache(&reader).unwrap();
+        for _ in 0..2 {
+            let budget = store
+                .with_connection(true, |conn| Ok(cache(conn)?))
+                .unwrap();
+            assert_eq!(budget, Some(-512));
+            store.dispose();
+        }
+        assert_eq!(cache(&reader).unwrap(), default);
+        let other = SqliteEventWriter::new(&db).unwrap();
+        assert_eq!(
+            other
+                .sink()
+                .store()
+                .with_connection(true, |conn| Ok(cache(conn)?))
+                .unwrap(),
+            Some(default)
+        );
+    }
 
     #[test]
     fn checked_security_record_requires_both_destinations() {

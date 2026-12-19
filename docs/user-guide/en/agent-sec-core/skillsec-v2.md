@@ -160,10 +160,16 @@ host limitations are recorded in the [migration document](../../../../src/agent-
 
 ## System configuration and trust
 
-The daemon reads root-owned `/etc/agent-sec/skillsec.json`; `--skillsec-config` selects another
-absolute file. Parent directories must be trusted, the file must not be group/world writable,
-and symlinks or multiply linked configuration files are rejected. A missing default file uses
-the following defaults; a malformed or unsafe file fails startup.
+Run `systemctl show agent-sec-core.service -p ExecStart` and check the path after
+`--skillsec-config`. The daemon uses `/etc/agent-sec/skillsec.json` when the option
+is absent. This is the usual path for RPM and `install-core-v2`. The public source
+targets `make install` and `make install-core` select `/usr/local/etc/agent-sec/skillsec.json`
+by default. For a custom layout, run `make layout` with the same install arguments
+to locate `CONFIGDIR/skillsec.json`. A service override can change the active path.
+
+The file must be root-owned with trusted parent directories and no group or world write
+access. The daemon rejects symlinks and multiply linked files. Malformed or unsafe
+configuration fails startup. When the default file is missing, the daemon uses these values.
 
 ```json
 {
@@ -174,8 +180,20 @@ the following defaults; a malformed or unsafe file fails startup.
 }
 ```
 
-Default directories are enabled even when an existing configuration omits
-`enableDefaultSkillDirs`. The daemon authorizes these locations at startup:
+Fresh V2 RPM and source installs that create a new system unit and configuration set
+`enableDefaultSkillDirs` to `false`. Upgrades preserve configured values. Omitting the
+key or starting without the default file (including a raw install) retains the
+legacy value `true`. A missing file explicitly selected by `--skillsec-config` is an error.
+Restore it before reinstalling. When a source reinstall recreates a missing
+explicit configuration, discovery starts disabled. A legacy daemon unit using
+the missing default file retains implicit discovery.
+
+Before relying on a blocking Hook, register the required paths in `managedSkillDirs`
+or set `enableDefaultSkillDirs` to `true`, then restart the daemon. Check each protected
+path with `agent-sec-cli skillsec show /path/to/skill`. A scope error can cause the
+Hook to warn and allow execution even under the `block` policy.
+
+With discovery enabled the daemon authorizes these locations at startup:
 
 | Location | Discovery |
 | --- | --- |
@@ -200,8 +218,8 @@ or authenticated SkillFS integration; caller environment variables cannot extend
 | `/srv/skills/*` | Direct, non-hidden Skill children |
 | `/srv/skills/**` | Recursive Skills, including the root if it has `SKILL.md` |
 
-Edit the existing file with `sudoedit /etc/agent-sec/skillsec.json`, preserving other settings,
-and apply changes with `sudo systemctl restart agent-sec-core.service`. Setting
+Use `sudoedit` on the active file identified above, preserve other settings and run
+`sudo systemctl restart agent-sec-core.service`. Setting
 `enableDefaultSkillDirs` to `false` disables only default directories; explicit configuration
 and authenticated SkillFS mounts retain their scope. An empty explicit list does not disable
 enabled defaults. Disabling scope does not remove existing Skill metadata or reset trust.
