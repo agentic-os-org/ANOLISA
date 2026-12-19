@@ -49,16 +49,21 @@ echo "[${COMPONENT}] qwen CLI not found — falling back to manual cleanup."
 QWEN_HOME="${HOME}/.qwen"
 EXTENSION_DIR="$QWEN_HOME/extensions/$EXTENSION_NAME"
 
-# A nested author or hook can have the same name as the extension. Check
-# every record before unlinking anything and leave payloads to the Qwen CLI.
+ENABLEMENT_FILE="$QWEN_HOME/extension-enablement.json"
+
+# Validate the registration first, then publish the shared mapping before
+# unlinking legacy files. Report each completed step so retries are clear.
 remove_legacy_registration() {
     if ! command -v python3 >/dev/null; then
         echo "[${COMPONENT}] Python 3 is required to verify legacy registrations without the Qwen CLI." >&2
         return 1
     fi
-    python3 -I - "$EXTENSION_DIR" "$EXTENSION_NAME" <<'PY'
+    python3 -I - "$EXTENSION_DIR" "$EXTENSION_NAME" "$ENABLEMENT_FILE" <<'PY'
 import json
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -69,11 +74,74 @@ def unique_keys(pairs):
     return record
 
 
+def enablement_without(text, name):
+    # Validate the entire document before walking the root members. Copy
+    # other extensions verbatim, including nested keys and numeric precision.
+    def invalid_constant(value):
+        raise ValueError(f"invalid JSON number {value}")
+
+    decoder = json.JSONDecoder(parse_constant=invalid_constant)
+    if not isinstance(decoder.decode(text), dict):
+        raise ValueError("expected an extension mapping")
+    seen = set()
+    kept = []
+    pos = text.index("{") + 1
+    while True:
+        while text[pos].isspace():
+            pos += 1
+        if text[pos] == "}":
+            break
+        start = pos
+        key, pos = decoder.raw_decode(text, pos)
+        if key in seen:
+            raise ValueError(f"duplicate extension key {key!r}")
+        seen.add(key)
+        pos = text.index(":", pos) + 1
+        while text[pos].isspace():
+            pos += 1
+        _, pos = decoder.raw_decode(text, pos)
+        if key != name:
+            kept.append(text[start:pos])
+        while text[pos].isspace():
+            pos += 1
+        if text[pos] == "}":
+            break
+        pos += 1  # comma
+    if name not in seen:
+        return None
+    return "{\n  " + ",\n  ".join(kept) + "\n}\n" if kept else "{}\n"
+
+
+def clean_enablement(path, name):
+    if path.is_symlink():
+        sys.exit(f"Refusing to replace symlink at {path}")
+    if not path.exists():
+        return
+    if not path.is_file():
+        sys.exit(f"Expected a regular file at {path}")
+    try:
+        updated = enablement_without(path.read_text(encoding="utf-8"), name)
+    except ValueError as error:
+        sys.exit(f"Invalid enablement mapping at {path}: {error}")
+    if updated is None:
+        return
+    mode = stat.S_IMODE(path.stat().st_mode)
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(updated)
+        os.chmod(tmp.name, mode)
+        os.replace(tmp.name, path)
+        print(f"updated {path}", flush=True)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 directory = Path(sys.argv[1])
 try:
-    if directory.is_symlink() or not directory.is_dir():
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
         sys.exit("Expected a regular extension directory")
-    files = list(directory.iterdir())
+    files = list(directory.iterdir()) if directory.exists() else []
     for path in files:
         if path.name not in {"qwen-extension.json", ".qwen-extension-install.json"}:
             sys.exit(f"Preserving additional extension data at {path}")
@@ -87,29 +155,24 @@ try:
         if not isinstance(record, dict) or record.get("name") != sys.argv[2]:
             sys.exit(f"Cannot verify extension identity in {path}")
 
+    clean_enablement(Path(sys.argv[3]), sys.argv[2])
     for path in files:
         path.unlink()
-    directory.rmdir()
+    if directory.exists():
+        directory.rmdir()
+        print(f"removed {directory}", flush=True)
 except (OSError, ValueError) as error:
     sys.exit(str(error))
 PY
 }
 
-if [ -e "$EXTENSION_DIR" ] || [ -L "$EXTENSION_DIR" ]; then
+if [ -e "$EXTENSION_DIR" ] || [ -L "$EXTENSION_DIR" ] ||
+    [ -e "$ENABLEMENT_FILE" ] || [ -L "$ENABLEMENT_FILE" ]; then
     if ! remove_legacy_registration; then
-        echo "[${COMPONENT}] ERROR: could not clean up $EXTENSION_DIR safely." >&2
+        echo "[${COMPONENT}] ERROR: could not clean up $EXTENSION_DIR or $ENABLEMENT_FILE safely." >&2
         echo "[${COMPONENT}] ${AGENT} plugin removal is incomplete; restore the qwen CLI and re-run this script." >&2
         exit 1
     fi
-    echo "[${COMPONENT}] removed $EXTENSION_DIR"
-fi
-
-# Remove from extension-enablement.json if present.
-ENABLEMENT_FILE="${QWEN_HOME}/extension-enablement.json"
-if [ -f "$ENABLEMENT_FILE" ] && command -v jq &>/dev/null; then
-    tmp="$(mktemp "${ENABLEMENT_FILE}.XXXXXX")"
-    jq 'del(.tokenless)' "$ENABLEMENT_FILE" > "$tmp" && mv "$tmp" "$ENABLEMENT_FILE"
-    echo "[${COMPONENT}] cleaned $ENABLEMENT_FILE"
 fi
 
 echo "[${COMPONENT}] manual cleanup complete."
