@@ -1737,6 +1737,24 @@ PY_OBFUSCATION_CASES = [
     ("eval(base64.b64decode(encoded_str))", "python", "py-obfuscation", 1),
     ("exec(b64decode(payload))", "python", "py-obfuscation", 1),
     (
+        "exec(__import__('base64').b64decode(x))",
+        "python",
+        "py-obfuscation",
+        1,
+    ),
+    (
+        "exec(__import__('zlib').decompress(__import__('base64').b64decode(x)))",
+        "python",
+        "py-obfuscation",
+        1,
+    ),
+    (
+        "eval(__import__('base64').b64decode(x).decode())",
+        "python",
+        "py-obfuscation",
+        1,
+    ),
+    (
         'eval(codecs.decode("vzcbeg bf", "rot_13"))',
         "python",
         "py-obfuscation",
@@ -1769,6 +1787,9 @@ PY_OBFUSCATION_CASES = [
     ("decoded = b64decode(token)", "python", "py-obfuscation", 0),
     ('compile(source, "<string>", "exec")', "python", "py-obfuscation", 0),
     ("exec(open('script.py').read())", "python", "py-obfuscation", 0),
+    ("eval(a); base64.b64decode(b)", "python", "py-obfuscation", 0),
+    ("eval(f(a)); base64.b64decode(b)", "python", "py-obfuscation", 0),
+    ("eval(f(a)) + base64.b64decode(b)", "python", "py-obfuscation", 0),
 ]
 
 SHELL_SELF_PROTECT_OPENCLAW_CASES = [
