@@ -52,22 +52,34 @@ die() {
 	exit "$code"
 }
 
+# Options that take a value must reject a missing one. `shift 2` fails without
+# consuming an argument, so without this guard `--mode` as the last argument
+# would spin forever in the loop below instead of reporting a configuration
+# error the kubelet can act on.
+require_value() {
+	(($# >= 2)) || die "$EX_CONFIG" "option '$1' requires a value"
+}
+
 while (($# > 0)); do
 	case "$1" in
 	--mode)
-		MODE="${2:-}"
+		require_value "$@"
+		MODE="$2"
 		shift 2
 		;;
 	--timeout)
-		PROBE_TIMEOUT="${2:-}"
+		require_value "$@"
+		PROBE_TIMEOUT="$2"
 		shift 2
 		;;
 	--mountpoint)
-		MOUNTPOINT="${2:-}"
+		require_value "$@"
+		MOUNTPOINT="$2"
 		shift 2
 		;;
 	--file)
-		PROBE_FILE="${2:-}"
+		require_value "$@"
+		PROBE_FILE="$2"
 		shift 2
 		;;
 	--startup | --readiness | --liveness)
@@ -89,7 +101,9 @@ esac
 	die "$EX_CONFIG" "no mountpoint: set SKILLFS_MOUNTPOINT or pass --mountpoint"
 [[ -n "$PROBE_FILE" ]] ||
 	die "$EX_CONFIG" "no probe file: set SKILLFS_PROBE_FILE or pass --file (a path relative to the mountpoint)"
-[[ "$PROBE_TIMEOUT" =~ ^[0-9]+$ && "$PROBE_TIMEOUT" -gt 0 ]] ||
+# `10#` keeps a zero-padded value such as `08` a valid decimal timeout instead
+# of failing the arithmetic as an invalid octal literal.
+[[ "$PROBE_TIMEOUT" =~ ^[0-9]+$ ]] && ((10#$PROBE_TIMEOUT > 0)) ||
 	die "$EX_CONFIG" "invalid timeout '$PROBE_TIMEOUT' (expected a positive integer number of seconds)"
 
 # --- 1. the mountpoint must be a live fuse mount -----------------------------
