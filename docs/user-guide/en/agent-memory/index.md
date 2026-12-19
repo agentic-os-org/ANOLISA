@@ -782,17 +782,26 @@ later sweeps once it ages past the guard.
 
 ### Environment variables
 
-Every config key has a matching `MEMORY_*` env var. Priority: **env > config.toml > default**.
+Environment variables override `config.toml`, which overrides built-in defaults.
+For a valid mount configuration, `--mount-strategy` takes precedence over
+`MEMORY_MOUNT_STRATEGY`. Configuration loads before the flag is applied, so
+the flag cannot override an invalid environment value.
+
+For `MEMORY_PROFILE`, `MEMORY_SESSION_END` and `MEMORY_MOUNT_STRATEGY`,
+agent-memory trims surrounding whitespace and ignores case. Empty or
+whitespace-only values act like unset variables and keep the file setting
+or default. Any other unrecognized value or non-UTF-8 input stops startup
+with exit code 1 before creating a mount or opening a session.
 
 | Variable | Description | Default |
 |----------|------|------|
 | `USER_ID` | user identity (validated; invalid values warn-and-ignore) | — |
-| `MEMORY_PROFILE` | profile (basic/advanced/expert) | advanced |
+| `MEMORY_PROFILE` | Tool profile (`basic`, `advanced` or `expert`) | advanced |
 | `MEMORY_BASE_DIR` | memory store root | `~/.anolisa/memory` |
 | `MEMORY_SESSION_DIR` | session root | `/run/anolisa/sessions` |
 | `MEMORY_SESSION_ID` | fixed session id (required for `mem_promote`) | new `ses_<random>` |
-| `MEMORY_SESSION_END` | session end action (discard/keep) | discard |
-| `MEMORY_MOUNT_STRATEGY` | mount strategy (auto/userland/userns) | auto |
+| `MEMORY_SESSION_END` | Action on session close (`discard` or `keep`) | discard |
+| `MEMORY_MOUNT_STRATEGY` | `auto` (alias `default`), `userland` (alias `home`) or `userns` (aliases `user-ns` and `namespace`) | auto |
 | `MEMORY_MAX_READ_BYTES` | per-read cap | 1 MiB |
 | `MEMORY_MAX_WRITE_BYTES` | per-write cap | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | per-append cap | 4 MiB |
@@ -1060,6 +1069,7 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` fails on `libsystemd`/`nix` | non-Linux host | `make remote-build` / `remote-test` |
 | `tools/call memory_search` returns `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` hides Tier B | switch to `advanced`, or use Tier A directly |
 | config typos silently ignored | — | now hard-fail; check startup stderr |
+| Startup exits with code 1 or the supervisor repeatedly restarts the process | Invalid `MEMORY_PROFILE`, `MEMORY_SESSION_END` or `MEMORY_MOUNT_STRATEGY` | Check stderr for the variable, its value and the accepted choices. Correct or unset it in the launcher, then restart. |
 | `mem_log` reports that Git versioning is disabled | Git versioning is disabled | Set `MEMORY_GIT_ENABLED=true` |
 | `mem_log` returns `[]` after a write | No commits match the query | Check the path filter and whether the write was committed |
 | search misses just-written content | inside the 200 ms debounce window | retry, or use `mem_grep` (regex on the filesystem, no index) |

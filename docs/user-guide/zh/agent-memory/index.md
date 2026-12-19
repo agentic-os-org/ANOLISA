@@ -681,17 +681,24 @@ min_artifact_age_secs = 86400
 
 ### 环境变量
 
-每个配置项都有对应 `MEMORY_*` 环境变量，优先级：**env > config.toml > default**。
+环境变量优先于 `config.toml`，配置文件优先于内置默认值。
+挂载配置合法时，`--mount-strategy` 优先于 `MEMORY_MOUNT_STRATEGY`。
+程序先加载配置，再应用命令行参数，因此该参数无法覆盖非法的环境变量值。
+
+对于 `MEMORY_PROFILE`、`MEMORY_SESSION_END` 和 `MEMORY_MOUNT_STRATEGY`，
+agent-memory 会去除首尾空白并忽略大小写。空值或纯空白值视为未设置，
+沿用配置文件中的值或默认值。其他无法识别的非空值或非 UTF-8 输入会使程序
+在创建挂载或打开会话前终止启动，退出码为 1。
 
 | 环境变量 | 说明 | 默认 |
 |----------|------|------|
 | `USER_ID` | 用户标识（校验；非法值 warn 后忽略） | — |
-| `MEMORY_PROFILE` | 配置档位（basic/advanced/expert） | advanced |
+| `MEMORY_PROFILE` | 工具档位（`basic`、`advanced` 或 `expert`） | advanced |
 | `MEMORY_BASE_DIR` | 记忆仓根目录 | `~/.anolisa/memory` |
 | `MEMORY_SESSION_DIR` | 会话根目录 | `/run/anolisa/sessions` |
 | `MEMORY_SESSION_ID` | 固定当前会话 id（`mem_promote` 必须设） | 新生成 `ses_<random>` |
-| `MEMORY_SESSION_END` | 会话结束动作（discard/keep） | discard |
-| `MEMORY_MOUNT_STRATEGY` | mount 策略（auto/userland/userns） | auto |
+| `MEMORY_SESSION_END` | 会话结束动作（`discard` 或 `keep`） | discard |
+| `MEMORY_MOUNT_STRATEGY` | `auto`（别名 `default`）、`userland`（别名 `home`）或 `userns`（别名 `user-ns` 和 `namespace`） | auto |
 | `MEMORY_MAX_READ_BYTES` | 单次读取上限 | 1 MiB |
 | `MEMORY_MAX_WRITE_BYTES` | 单次写入上限 | 16 MiB |
 | `MEMORY_MAX_APPEND_BYTES` | 单次追加上限 | 4 MiB |
@@ -947,6 +954,7 @@ RUST_LOG=agent_memory=debug agent-memory
 | macOS / Windows `cargo build` 报 `libsystemd`/`nix` 错 | 宿主非 Linux | `make remote-build` / `remote-test` |
 | `tools/call memory_search` 返 `METHOD_NOT_FOUND` | `MEMORY_PROFILE=expert` 隐藏 Tier B | 切回 `advanced`，或直接用 Tier A |
 | 配置项 typo 被悄悄忽略 | — | 现已硬失败，看启动 stderr 报错并修正 |
+| 启动时退出码为 1，或进程管理器反复重启服务 | `MEMORY_PROFILE`、`MEMORY_SESSION_END` 或 `MEMORY_MOUNT_STRATEGY` 值非法 | 查看 stderr 中的变量名、实际值和允许值。在启动配置中修正或取消设置该变量，再重启服务。 |
 | `mem_log` 报告 Git 版本控制已禁用 | Git 版本控制已禁用 | 设置 `MEMORY_GIT_ENABLED=true` |
 | 写入后 `mem_log` 返回 `[]` | 没有符合查询条件的提交 | 检查路径过滤条件，以及写入内容是否已提交 |
 | 索引检索对刚写入的内容查不到 | 还在 200 ms debounce 窗口内 | 重试，或用 `mem_grep`（直接走文件系统正则，不依赖索引） |
