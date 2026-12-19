@@ -164,8 +164,11 @@ PostTool 在搜索路径共享已开启且支持文本替换时，将识别为 `
 不要求内容检测先判为搜索结果。其他工具保留按内容派发：带行号记录要求 `api_response`
 来源，纯路径列表也接受命令输出。
 成功的 `path:line:text` 列表至少包含三条记录，连续记录可以共享完整文件路径。
-行号、正文、顺序和换行保持字节可逆。输入契约不包含路径内的冒号和上下文列表；
-任意不支持的记录都会拒绝整份候选。字节数与估算 Token 均减少后，再经过现有 Runtime 仲裁。
+行号、正文、顺序和换行保持字节可逆。编号记录的路径仅允许 Windows 绝对路径盘符前缀中的冒号，
+即单个 ASCII 字母、冒号，再接斜杠或反斜杠。PreTool 和 PostTool 使用相同的 Shell 语法和程序名
+归一化规则。PowerShell 下识别 `rg.exe` 和 `grep.exe` 时忽略 ASCII 大小写，支持调用运算符后跟带引号的路径。
+即使关闭路径共享，搜索结果也不会进入表格压缩器。上下文列表或 NTFS 数据流等额外冒号
+会使整份候选被拒绝。字节数与估算 Token 均减少后，再经过现有 Runtime 仲裁。
 实际采用时操作为 `search_path_sharing`，Python SDK 对应 `AppliedOperation.SEARCH_PATH_SHARING`；
 恢复等级为 `lossless`，不写入 Stash。
 

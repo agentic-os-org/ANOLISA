@@ -5,7 +5,8 @@
 use std::borrow::Cow;
 
 use super::{
-    command_basename, is_environment_assignment, normalized_exclude_executable, npx_runner_index,
+    ShellSyntax, command_basename, is_environment_assignment, normalized_exclude_executable,
+    npx_runner_index,
 };
 
 struct ProcessWrapper {
@@ -79,6 +80,20 @@ impl<'a> UnwrappedCommand<'a> {
         command_basename(&self.words[self.index])
     }
 
+    pub(super) fn normalized_executable(&self, syntax: ShellSyntax) -> Cow<'_, str> {
+        let raw = self.raw_executable();
+        let executable = self.executable();
+        let normalized = normalized_exclude_executable(raw);
+        if syntax == ShellSyntax::PowerShell
+            || raw.contains('\\')
+            || normalized.len() != executable.len()
+        {
+            Cow::Owned(normalized.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(executable)
+        }
+    }
+
     pub(super) fn args(&self) -> &[String] {
         &self.words[(self.index + 1).min(self.words.len())..]
     }
@@ -102,8 +117,9 @@ fn is_npx_wrapper(word: &str) -> bool {
 }
 
 /// Identifies native search executables through the same transparent wrappers.
-pub(super) fn is_search(words: &[String]) -> bool {
-    unwrap_transparent_prefix(words).is_some_and(|cmd| matches!(cmd.executable(), "grep" | "rg"))
+pub(super) fn is_search(words: &[String], syntax: ShellSyntax) -> bool {
+    unwrap_transparent_prefix(words)
+        .is_some_and(|cmd| matches!(cmd.normalized_executable(syntax).as_ref(), "grep" | "rg"))
 }
 
 /// Invokes `predicate` at each command position reached while stripping
