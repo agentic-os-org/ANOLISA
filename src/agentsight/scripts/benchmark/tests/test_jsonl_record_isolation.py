@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import gzip
 import json
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -124,3 +126,30 @@ def test_corrupt_compression_container_is_not_silently_accepted(tmp_path: Path) 
     path.write_bytes(b"this is not gzip")
     with pytest.raises(gzip.BadGzipFile):
         list(validate_results.json_lines(path))
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_initial_utf8_bom_cannot_hide_a_missing_capture(tmp_path: Path, compressed: bool) -> None:
+    path = artifact(tmp_path / "k6.jsonl", compressed, b"\xef\xbb\xbf" + point(0) + point(1))
+    db = tmp_path / "capture.db"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute("CREATE TABLE genai_events (call_id TEXT, status TEXT)")
+        connection.execute("INSERT INTO genai_events VALUES ('bench-1', 'complete')")
+        connection.commit()
+    result = subprocess.run(
+        [sys.executable, validate_results.__file__, "--load-results", str(path), "--db", str(db)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["sent"] == 2
+    assert report["missing_count"] == 1
+    assert report["completeness_ratio"] == 0.5
+    assert render_report.summarize_load(path)["requests"] == 2
+
+
+def test_bom_inside_a_stream_is_still_malformed(tmp_path: Path) -> None:
+    path = artifact(tmp_path / "k6.jsonl", False, point(0) + b"\xef\xbb\xbf" + point(1) + point(2))
+    assert validate_results.load_expected(path)[0] == {"bench-0", "bench-2"}
