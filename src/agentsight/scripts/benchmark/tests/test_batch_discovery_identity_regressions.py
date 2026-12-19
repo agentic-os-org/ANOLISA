@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fixture_launcher import PYTHON_LAUNCHER
 from test_batch_analyze import batch_analyze
 
 
@@ -102,7 +103,7 @@ class BatchDiscoveryIdentityTests(unittest.TestCase):
         counter = self.root / "calls.txt"
         executable = self.root / "analyzer"
         executable.write_text(
-            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\na=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\nwith Path({str(counter)!r}).open('a') as f: f.write(a['session_id']+'\\n')\nprint(json.dumps({{'ok': True}}))\n",
+            f"{PYTHON_LAUNCHER}import json, sys\nfrom pathlib import Path\na=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\nwith Path({str(counter)!r}).open('a') as f: f.write(a['session_id']+'\\n')\nprint(json.dumps({{'ok': True}}))\n",
             encoding="utf-8",
         )
         executable.chmod(0o700)

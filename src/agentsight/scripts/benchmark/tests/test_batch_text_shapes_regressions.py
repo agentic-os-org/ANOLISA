@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from fixture_launcher import PYTHON_LAUNCHER
 from test_batch_analyze import batch_analyze
 
 
@@ -133,7 +134,7 @@ class BatchTextShapeTests(unittest.TestCase):
         os.utime(valid, (100, 100))
         executable = self.root / "analyzer"
         executable.write_text(
-            f"#!{sys.executable}\nimport json, sys\nfrom pathlib import Path\na=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\nprint(json.dumps({{'message': a['steps'][0]['message']}}))\n",
+            f"{PYTHON_LAUNCHER}import json, sys\nfrom pathlib import Path\na=json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))\nprint(json.dumps({{'message': a['steps'][0]['message']}}))\n",
             encoding="utf-8",
         )
         executable.chmod(0o700)
