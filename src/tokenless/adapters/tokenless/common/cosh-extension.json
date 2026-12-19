@@ -1,6 +1,6 @@
 {
   "name": "tokenless",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "contextFileName": "COPILOT.md",
   "hooks": {
     "PreToolUse": [

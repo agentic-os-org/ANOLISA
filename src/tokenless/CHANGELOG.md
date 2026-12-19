@@ -9,6 +9,29 @@ Releases from 0.7.2 onward follow
 
 ## [Unreleased]
 
+## [0.9.10] - 2026-12-19
+
+### Added
+
+- PostTool compacts standard English `git status` output losslessly and shortens `git log` and `git show --stat` by default. Large logs can fold commit prose when recovery is available. Set `TOKENLESS_VCS_STATUS_ENABLED=0` or `TOKENLESS_VCS_LOG_ENABLED=0` to turn off the corresponding format ([#12050](https://github.com/agentic-os-org/ANOLISA/pull/12050), [#12246](https://github.com/agentic-os-org/ANOLISA/pull/12246)).
+- Git diff compression recognizes `--no-prefix` patches. With Stash and a supported recovery path, agents can retrieve folded lockfiles, generated files, binary patches and large deletions one file at a time ([#12083](https://github.com/agentic-os-org/ANOLISA/pull/12083), [#12053](https://github.com/agentic-os-org/ANOLISA/pull/12053), [#12516](https://github.com/agentic-os-org/ANOLISA/pull/12516)).
+- Vitest logs can fold runs of passing or skipped tests while keeping failure details and summaries visible. Search compression recognizes Windows drive paths and leaves compiler diagnostics to the build log compressor ([#11574](https://github.com/agentic-os-org/ANOLISA/pull/11574), [#13570](https://github.com/agentic-os-org/ANOLISA/pull/13570)).
+
+### Changed
+
+- The Tokenless plugin now loads in DSH 0.3 profiles starting with `0.3.0-rc.3`. DSH, Cosh-NG and Claude Code handle the host's shell output framing more precisely. Claude Code can compress a Playwright snapshot inside a single MCP text block while retaining the block structure ([#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771), [#13470](https://github.com/agentic-os-org/ANOLISA/pull/13470), [#11095](https://github.com/agentic-os-org/ANOLISA/pull/11095)).
+- Protocol v2 retrieval can read an existing read-only Stash without creating a missing database. Opening a large Stash avoids a full scan of cached payloads. On Unix, RTK restricts access to its statistics and command receipt databases to the owner ([#13832](https://github.com/agentic-os-org/ANOLISA/pull/13832), [#9921](https://github.com/agentic-os-org/ANOLISA/pull/9921), [#13387](https://github.com/agentic-os-org/ANOLISA/pull/13387), [#13879](https://github.com/agentic-os-org/ANOLISA/pull/13879)).
+- L1 reports measure individual compression domains and L2 reports show quality gate coverage. L3 separates scenario groups. L4 excludes evaluation backups and disputed usage from comparisons ([#10236](https://github.com/agentic-os-org/ANOLISA/pull/10236), [#12129](https://github.com/agentic-os-org/ANOLISA/pull/12129), [#12144](https://github.com/agentic-os-org/ANOLISA/pull/12144), [#12453](https://github.com/agentic-os-org/ANOLISA/pull/12453), [#11821](https://github.com/agentic-os-org/ANOLISA/pull/11821)).
+
+### Fixed
+
+- JSON compression preserves inputs with duplicate object keys. TOON skips integers outside the supported 64-bit range. Schema compression preserves the original input when parsing would round numeric constraints ([#12180](https://github.com/agentic-os-org/ANOLISA/pull/12180), [#13617](https://github.com/agentic-os-org/ANOLISA/pull/13617), [#12535](https://github.com/agentic-os-org/ANOLISA/pull/12535)).
+- `tokenless stats enable` and `tokenless stats disable` change only `stats_enabled`, preserve symbolic links and leave invalid configuration files intact. `tokenless stats diff` reports unreadable records instead of comparing incomplete sessions. SLS distinguishes estimated dry-run savings ([#12502](https://github.com/agentic-os-org/ANOLISA/pull/12502), [#13490](https://github.com/agentic-os-org/ANOLISA/pull/13490), [#12542](https://github.com/agentic-os-org/ANOLISA/pull/12542), [#12291](https://github.com/agentic-os-org/ANOLISA/pull/12291)).
+- Shared hooks honor explicit host errors. Qwen Code recognizes errors in serialized tool responses, QwenPaw reads shell failure headers, and QwenWork can process shell results that carry additional metadata ([#10152](https://github.com/agentic-os-org/ANOLISA/pull/10152), [#11782](https://github.com/agentic-os-org/ANOLISA/pull/11782), [#13012](https://github.com/agentic-os-org/ANOLISA/pull/13012), [#13093](https://github.com/agentic-os-org/ANOLISA/pull/13093)).
+- Codex checks marketplace conflicts before installation and preserves local files during cleanup. Qwen Code protects existing settings if saving fails and preserves unrelated extensions during manual removal ([#12885](https://github.com/agentic-os-org/ANOLISA/pull/12885), [#11353](https://github.com/agentic-os-org/ANOLISA/pull/11353), [#12839](https://github.com/agentic-os-org/ANOLISA/pull/12839)).
+- Hermes and OpenClaw cleanup now preserves local plugin files when removal cannot be verified. The QwenPaw uninstall script checks the installed bundle before removing it and leaves unrelated plugins in place ([#12168](https://github.com/agentic-os-org/ANOLISA/pull/12168), [#12883](https://github.com/agentic-os-org/ANOLISA/pull/12883), [#10931](https://github.com/agentic-os-org/ANOLISA/pull/10931)).
+- Selective Claw keeps published recall windows stable after cache loss, aligns archived turns with the conversation and retries provisional summaries ([#9277](https://github.com/agentic-os-org/ANOLISA/pull/9277), [#11820](https://github.com/agentic-os-org/ANOLISA/pull/11820), [#11833](https://github.com/agentic-os-org/ANOLISA/pull/11833)).
+
 ## [0.9.9] - 2026-12-06
 
 ### Added
