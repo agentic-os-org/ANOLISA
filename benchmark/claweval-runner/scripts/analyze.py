@@ -311,7 +311,7 @@ def load_reports(report_dir: str) -> dict:
         return reports
     for rp in rd.glob("*.json"):
         try:
-            with open(rp) as f:
+            with open(rp, encoding="utf-8") as f:
                 report = json.load(f)
             if not isinstance(report, dict):
                 continue
@@ -322,6 +322,9 @@ def load_reports(report_dir: str) -> dict:
                 print(f"Skipping {rp}: invalid trace_file", file=sys.stderr)
                 continue
             reports[trace_file] = report
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
+            continue
         except (json.JSONDecodeError, KeyError):
             continue
     return reports

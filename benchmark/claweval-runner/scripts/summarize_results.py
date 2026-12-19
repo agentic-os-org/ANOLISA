@@ -127,6 +127,9 @@ def load_reports(report_dir: str | None, *, sources: list[Path] | None = None) -
             reports[trace_file] = report
             if sources is not None:
                 sources.append(rp)
+        except (OSError, UnicodeDecodeError) as error:
+            print(f"Skipping {rp}: {error}", file=sys.stderr)
+            continue
         except (json.JSONDecodeError, KeyError):
             continue
     return reports
