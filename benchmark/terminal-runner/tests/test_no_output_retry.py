@@ -24,6 +24,7 @@ import sys
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -266,6 +267,92 @@ def test_failed_trial_uses_the_session_in_its_response(runner: Any) -> None:
     assert len(commands) == 1
     assert result["session_tokens"]["session_file"] == "fixture-session.jsonl"
     assert result["session_tokens"]["total_tokens"] == 6
+
+
+@pytest.mark.parametrize(
+    ("failure", "text"),
+    [
+        ({"aborted": True, "livenessState": "blocked"}, "Request timed out"),
+        ({"stopReason": "error"}, "TASK_COMPLETE"),
+        ({"stopReason": "aborted"}, "```bash\nprintf stale\n```"),
+        ({"error": {"kind": "context_overflow"}}, "Context exceeded"),
+    ],
+)
+def test_failed_turn_stops_before_routing(
+    runner: Any, failure: dict[str, Any], text: str
+) -> None:
+    agent = runner.OpenClawExternalAgent()
+    agent._profile_name = "fixture"
+    meta = {**failure, "agentMeta": {"sessionId": "fixture-session"}}
+    reply = json.dumps({"meta": meta, "payloads": [{"text": text}]})
+    agent._sync_run_openclaw = Mock(
+        side_effect=[
+            _reply("```bash\nprintf first\n```"),
+            (0, reply, "provider diagnostic"),
+            _reply("TASK_COMPLETE"),
+        ]
+    )
+    execute = AsyncMock(return_value=types.SimpleNamespace(return_code=0))
+    context = types.SimpleNamespace()
+    with pytest.raises(RuntimeError, match="OpenClaw execution failed"):
+        asyncio.run(
+            agent.run("fixture task", types.SimpleNamespace(exec=execute), context)
+        )
+
+    execute.assert_awaited_once_with("printf first")
+    assert agent._sync_run_openclaw.call_count == 2
+    assert context.metadata["exit_code"] != 0
+    assert context.metadata["iterations"] == 2
+    assert context.metadata["stdout"] == reply
+    assert context.metadata["stderr"] == "provider diagnostic"
+    assert context.metadata["openclaw"]["session_id"] == "fixture-session"
+    assert context.metadata["harbor_executions"][0]["command"] == "printf first"
+
+
+def test_failed_turn_on_no_output_retry_keeps_session(runner: Any) -> None:
+    _, text, _ = _reply("```bash\nprintf stale\n```")
+    reply = json.loads(text)
+    reply["meta"]["aborted"] = True
+    result, commands = _run_loop(
+        runner,
+        [
+            (-9, "", "no stdout for 1s (likely API hang)"),
+            (0, "", json.dumps(reply)),
+            _reply("TASK_COMPLETE"),
+        ],
+        session_files={"fixture-session.jsonl": 6, "unrelated.jsonl": 91},
+    )
+    assert len(commands) == 2
+    assert result["returncode"] != 0
+    assert result["parsed_json"] == reply
+    assert result["harbor_executions"] == []
+    assert result["session_tokens"]["total_tokens"] == 6
+
+
+def test_explicit_error_takes_precedence_over_hang_diagnostic(runner: Any) -> None:
+    reply = {"meta": {"stopReason": "error"}}
+    failure = (7, json.dumps(reply), "no stdout for 1s (likely API hang)")
+    result, commands = _run_loop(runner, [failure])
+    assert len(commands) == 1
+    assert result["returncode"] == 7
+    assert result["parsed_json"] == reply
+
+
+def test_commandless_warning_can_still_reprompt(runner: Any) -> None:
+    warning = {
+        "meta": {"aborted": False, "stopReason": "stop", "error": None},
+        "payloads": [{"isError": True, "text": "A tool was unavailable"}],
+    }
+    result, commands = _run_loop(
+        runner,
+        [
+            (0, json.dumps(warning), ""),
+            _reply("```bash\nprintf ok\n```"),
+            _reply("TASK_COMPLETE"),
+        ],
+    )
+    assert len(commands) == 3
+    assert result["returncode"] == 0
 
 
 @pytest.mark.parametrize("meta", [
