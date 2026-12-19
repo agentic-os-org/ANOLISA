@@ -5,6 +5,7 @@
 mod build_steps;
 mod classify;
 mod ctest;
+mod go_jsonl;
 mod gradle;
 mod maven;
 mod pnpm;
@@ -115,6 +116,12 @@ impl BuildLogCompressor {
         detect_log(input).route.is_some()
     }
 
+    /// Recognizes a native Go test event stream before generic JSON dispatch.
+    #[must_use]
+    pub fn detect_go_test_jsonl(input: &str) -> bool {
+        go_jsonl::detect(input)
+    }
+
     /// Builds the smallest valid build-log candidate under the recovery policy.
     #[must_use]
     pub fn compress(&self, input: &str, stash: Option<&dyn StashStore>) -> BuildLogOutcome {
@@ -141,14 +148,76 @@ impl BuildLogCompressor {
         recovery: &RecoveryMethod,
         mode: BuildLogMode,
     ) -> BuildLogOutcome {
-        let cleaned = clean_terminal(input);
+        self.compress_for_host(input, stash, recovery, mode, true)
+            .unwrap_or_else(|| lossless_outcome(input.to_owned(), Vec::new(), Vec::new(), 0))
+    }
+
+    /// Compresses using the host's output capabilities.
+    ///
+    /// Returns `None` when the selected build-log route needs a text replacement
+    /// the host cannot accept. The caller can then pass through the original output.
+    #[must_use]
+    pub fn compress_for_host(
+        &self,
+        input: &str,
+        stash: Option<&dyn StashStore>,
+        recovery: &RecoveryMethod,
+        mode: BuildLogMode,
+        replace_with_text: bool,
+    ) -> Option<BuildLogOutcome> {
+        let mut cleaned = clean_terminal(input);
+        let detected = detect_log_with_mode(&cleaned, mode);
+        let is_go_jsonl = matches!(
+            detected.route,
+            Some(DetectedRoute::Stage1(Stage1Selection::GoJsonl))
+        );
+        if is_go_jsonl && !replace_with_text {
+            return None;
+        }
+        if cleaned != input {
+            // A Go dictionary must expand back to the byte stream, including
+            // terminal text outside the records and on a repeated pass.
+            if input.contains(go_jsonl::HEADER)
+                && scope::is_compacted(
+                    &input.split_inclusive('\n').collect::<Vec<_>>(),
+                    go_jsonl::HEADER,
+                )
+            {
+                return Some(lossless_outcome(
+                    input.to_owned(),
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                ));
+            }
+            if is_go_jsonl {
+                cleaned = input.to_owned();
+            }
+        }
         let cleanup_changed = cleaned != input;
+        Some(Self::compress_detected(
+            cleaned,
+            cleanup_changed,
+            detected,
+            stash,
+            recovery,
+            mode,
+        ))
+    }
+
+    fn compress_detected(
+        cleaned: String,
+        cleanup_changed: bool,
+        detected: DetectedLog,
+        stash: Option<&dyn StashStore>,
+        recovery: &RecoveryMethod,
+        mode: BuildLogMode,
+    ) -> BuildLogOutcome {
         let mut lossless_operations = cleanup_changed
             .then_some(BuildLogOperation::TerminalCleanup)
             .into_iter()
             .collect::<Vec<_>>();
         let store = stash.filter(|_| recovery.is_available());
-        let detected = detect_log_with_mode(&cleaned, mode);
         let Some(route) = detected.route else {
             return lossless_outcome(cleaned, lossless_operations, Vec::new(), 0);
         };
@@ -418,6 +487,7 @@ enum Stage1Selection {
     Maven,
     Gradle,
     Ctest,
+    GoJsonl,
     BuildSteps,
     Vitest,
 }
@@ -459,6 +529,7 @@ fn has_scoped_compacted_header(lines: &[&str]) -> bool {
         &[
             gradle::HEADER,
             ctest::HEADER,
+            go_jsonl::HEADER,
             build_steps::CMAKE_HEADER,
             build_steps::COMPILE_HEADER,
         ],
@@ -542,6 +613,10 @@ fn plan_stage1(
             };
             Stage1Plan { layouts, residual }
         }
+        DetectedRoute::Stage1(Stage1Selection::GoJsonl) => Stage1Plan {
+            layouts: go_jsonl::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Vitest) => {
             let plan = vitest::plan(lines, mode);
             Stage1Plan {
@@ -713,7 +788,12 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
             line.pop();
         }
     }
-    let route = if pnpm::detect(&sample) {
+    // A native Go prefix identifies the whole stream. Incidental text after
+    // that prefix must not select a dialect that normalizes terminal bytes.
+    let input_without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let route = if go_jsonl::detect(input_without_bom) {
+        Some(DetectedRoute::Stage1(Stage1Selection::GoJsonl))
+    } else if pnpm::detect(&sample) {
         Some(DetectedRoute::Stage1(Stage1Selection::Pnpm))
     } else if maven {
         Some(DetectedRoute::Stage1(Stage1Selection::Maven))
