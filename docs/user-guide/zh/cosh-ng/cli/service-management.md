@@ -27,6 +27,10 @@ cosh-cli svc list --state failed
 
 `status` 和 `list` 会在系统能够提供时返回 active/enabled 状态、PID、运行时长、内存、描述和最近日志等字段。响应封装见[输出格式](../output-format.md)。
 
+`--state` 按运行时单元的加载状态、活动状态或子状态筛选。查询已启用的服务单元文件可使用
+`systemctl list-unit-files --type=service --state=enabled`。筛选值超出支持范围时，Cosh 会在
+查询 systemd 前返回 `InvalidInput`。
+
 ## 修改服务
 
 先预览状态变更：
