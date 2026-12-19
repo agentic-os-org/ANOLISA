@@ -268,6 +268,8 @@ def test_load_resume_state_deduplicates_keeping_latest_entry(tmp_path: Path) -> 
         ("bool_trial_num", "invalid trial number"),
         ("out_of_range_trial", "invalid trial number"),
         ("omitted_prior_task", "omits previously recorded task"),
+        ("non_bool_passed", "boolean 'passed'"),
+        ("null_task_score", "numeric 'task_score'"),
     ],
 )
 def test_load_resume_state_rejects_invalid_or_incompatible_state(
@@ -312,9 +314,46 @@ def test_load_resume_state_rejects_invalid_or_incompatible_state(
             }),
             encoding="utf-8",
         )
+    elif setup_kind == "non_bool_passed":
+        # A malformed string "false" is truthy and would inflate pass@k.
+        bad_entry = _trial_entry("T001", 1, score=0.0, passed=False)
+        bad_entry["trial"]["passed"] = "false"
+        (tmp_path / batch_resume.CHECKPOINT_FILENAME).write_text(
+            json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [bad_entry]}),
+            encoding="utf-8",
+        )
+    elif setup_kind == "null_task_score":
+        # A null task_score crashed average-score aggregation after a resume.
+        bad_entry = _trial_entry("T001", 1, score=0.0, passed=False)
+        bad_entry["trial"]["task_score"] = None
+        (tmp_path / batch_resume.CHECKPOINT_FILENAME).write_text(
+            json.dumps({"schema_version": 1, "trials_per_task": 1, "entries": [bad_entry]}),
+            encoding="utf-8",
+        )
 
     with pytest.raises(ValueError, match=match):
         batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+
+
+def test_load_resume_state_rejects_malformed_outcome_does_not_overreject(tmp_path: Path) -> None:
+    """A well-formed failing trial still loads and scores as a failure.
+
+    Guards the new outcome validation against rejecting legitimate records whose
+    ``passed`` is simply ``False`` and whose ``task_score`` is ``0.0``: such a
+    trial must remain resumable and must publish ``pass_at_1 == 0.0`` rather
+    than an inflated pass.
+    """
+    trial = _trial_entry("T001", 1, score=0.0, passed=False)["trial"]
+    results = tmp_path / "batch_results.json"
+    results.write_text(json.dumps([{"task_id": "T001", "trials": [trial]}]), encoding="utf-8")
+
+    entries, pending = batch_resume.load_resume_state(tmp_path, ["T001"], trials=1)
+    assert pending == {"T001": []}
+    batch_resume.write_batch_checkpoint(
+        tmp_path, entries, task_meta={"T001": {}}, trials_per_task=1, chunk_size=1, n_chunks=1
+    )
+    published = json.loads(results.read_text(encoding="utf-8"))
+    assert published[0]["pass_at_1"] == 0.0
 
 
 # ---------------------------------------------------------------------------
