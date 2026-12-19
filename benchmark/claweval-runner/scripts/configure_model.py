@@ -29,7 +29,9 @@ Usage:
 
 import argparse
 import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -56,16 +58,65 @@ CONFIG_FILES = [
 ]
 
 
+def _expand_path(path: str | Path) -> Path:
+    raw = os.fspath(path)
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        home_env = os.environ.get("HOME", "").strip()
+        if home_env and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            suffix = raw[2:] if len(raw) > 1 else ""
+            return Path(home_env) / suffix if suffix else Path(home_env)
+        return Path(raw)
+
+
 def load_yaml(path: Path) -> dict:
-    if not path.exists():
+    target = _expand_path(path)
+    if not target.exists():
         return {}
-    with open(path) as f:
-        return yaml.safe_load(f) or {}
+    with open(target, encoding="utf-8") as f:
+        loaded = yaml.safe_load(f)
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ValueError(
+            f"YAML config {target} must contain a mapping, got {type(loaded).__name__}"
+        )
+    return loaded
 
 
-def save_yaml(path: Path, data: dict):
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+def save_yaml(path: Path, data: dict) -> None:
+    """Atomically write YAML config in UTF-8, preserving symlinks and permissions."""
+    expanded = _expand_path(path)
+    target = expanded.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = 0o600
+
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=target.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as temporary_file:
+            yaml.dump(
+                data,
+                temporary_file,
+                default_flow_style=False,
+                allow_unicode=True,
+                sort_keys=False,
+            )
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.chmod(temporary_path, mode)
+        os.replace(temporary_path, target)
+    except BaseException:
+        try:
+            os.unlink(temporary_path)
+        except OSError:
+            pass
+        raise
 
 
 def prompt_input(label: str, default: str = "", hide_default: bool = False) -> str:
@@ -128,6 +179,7 @@ def update_config_file(path: Path, model: dict, judge: dict,
 
 def run_interactive(config_dir: Path, api_key: str = None):
     """Run interactive configuration."""
+    config_dir = _expand_path(config_dir)
     print("=" * 60)
     print(" claw-eval Model Configuration")
     print("=" * 60)
@@ -187,7 +239,7 @@ def run_interactive(config_dir: Path, api_key: str = None):
 
 def run_cli(args):
     """Run CLI-based configuration."""
-    config_dir = Path(args.config_dir)
+    config_dir = _expand_path(args.config_dir)
 
     if not args.api_key:
         print("Error: --api-key is required in CLI mode", file=sys.stderr)
@@ -267,7 +319,7 @@ Examples:
     if has_cli_args:
         run_cli(args)
     else:
-        run_interactive(Path(args.config_dir), api_key=args.api_key)
+        run_interactive(_expand_path(args.config_dir), api_key=args.api_key)
 
 
 if __name__ == "__main__":
