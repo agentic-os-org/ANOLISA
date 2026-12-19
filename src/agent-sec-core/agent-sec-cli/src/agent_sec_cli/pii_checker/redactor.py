@@ -11,7 +11,9 @@ from agent_sec_cli.pii_checker.models import (
 
 def _mask_middle(value: str, *, prefix: int = 4, suffix: int = 4) -> str:
     """Keep a short safe prefix/suffix and mask the middle."""
-    if len(value) <= prefix + suffix:
+    # Only keep a prefix/suffix when the masked middle is at least as long as
+    # the clear-text ends; otherwise a short secret would be mostly exposed.
+    if len(value) <= 2 * (prefix + suffix):
         return "[REDACTED]"
     return f"{value[:prefix]}...[REDACTED]...{value[-suffix:]}"
 
