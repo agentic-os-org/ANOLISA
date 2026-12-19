@@ -59,6 +59,34 @@ class TransportValidationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_nul_in_stdio_command_or_argument_prevents_the_whole_merge(self) -> None:
+        for field, config in (
+            ("command", {"command": "node\x00extra"}),
+            ("args", {"command": "node", "args": ["ok.js", "bad\x00arg"]}),
+        ):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as directory:
+                servers = {"extra": {"command": "local"}, "demo": config}
+                check = self.run_check(servers)
+                self.assertEqual(check.returncode, 1)
+                self.assertIn(f"[demo] {field}", check.stderr)
+                self.assertIn("NUL", check.stderr)
+
+                path = Path(directory) / "settings.json"
+                original = b'{"mcpServers":{"demo":{"command":"working"}}}\n'
+                path.write_bytes(original)
+                result = self.run_cli(
+                    json.dumps({"mcpServers": servers}), "--merge", str(path)
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stderr, check.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_empty_arguments_and_literal_backslashes_are_valid(self) -> None:
+        result = self.run_check({"demo": {"command": "node", "args": ["", r"\u0000"]}})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_invalid_merge_precedes_directory_creation_and_backup(self) -> None:
         payload = '{"mcpServers":{"demo":{"url":""}}}'
         with tempfile.TemporaryDirectory() as directory:
