@@ -21,7 +21,7 @@
 | `sqlite3 <db_path> "SELECT ..."` | 验证 SSE 解析与 msg_id 关联落库（目标 3、4） |
 | 日志 grep 关键行 | 验证 BoringSSL attach、inode 去重、进程退出清理（目标 1、2、5） |
 
-数据库默认路径：`/var/log/sysak/.agentsight/agentsight.db`
+`genai_events` 表默认位于 `/var/log/sysak/.agentsight/genai_events.db`。
 
 ## 测试配置
 
@@ -67,7 +67,7 @@
 3. 等待响应完成（SSE 流终结）
 4. 查询 SQLite 验证 SSE 解析与落库：
    ```bash
-   sqlite3 /var/log/sysak/.agentsight/agentsight.db \
+   sqlite3 /var/log/sysak/.agentsight/genai_events.db \
      "SELECT pid, provider, model, call_id FROM genai_events \
       WHERE pid=<claude_pid> AND provider='anthropic' \
       ORDER BY start_timestamp_ns DESC LIMIT 5"
@@ -75,9 +75,9 @@
    预期：返回 ≥1 条记录，`model` 以 `claude-` 开头（如 `claude-sonnet-4-*`、`claude-opus-*`）
 5. 验证 msg_* 格式 ID 被提取并写入 call_id：
    ```bash
-   sqlite3 /var/log/sysak/.agentsight/agentsight.db \
+   sqlite3 /var/log/sysak/.agentsight/genai_events.db \
      "SELECT call_id FROM genai_events \
-      WHERE pid=<claude_pid> AND call_id LIKE 'msg_%' LIMIT 5"
+      WHERE pid=<claude_pid> AND call_id GLOB 'msg_*' LIMIT 5"
    ```
    预期：返回 ≥1 条以 `msg_` 开头的 call_id
 
