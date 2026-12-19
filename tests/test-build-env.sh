@@ -228,6 +228,27 @@ test_agentsight_only_old_stable_is_checked_then_updated() {
     [[ ! -e "$HOME" && ! -e "$XDG_CACHE_HOME" ]] || fail 'fixture performed a real installation'
 }
 
+test_debian_packages_use_current_state_instead_of_selection() {
+    BUILD_ENV_PACKAGE_KIND=deb
+    BUILD_ENV_PACKAGES=(make git held-unpacked broken removed absent partial multiple)
+    dpkg-query() {
+        case "${!#}" in
+            make) printf '%s\n' 'install ok installed' ;;
+            git) printf '%s\n' 'hold ok installed' ;;
+            held-unpacked) printf '%s\n' 'hold ok unpacked' ;;
+            broken) printf '%s\n' 'hold reinstreq installed' ;;
+            removed) printf '%s\n' 'deinstall ok config-files' ;;
+            absent) return 1 ;;
+            multiple) printf '%s\n' 'hold ok installed' 'install ok installed' ;;
+            partial) printf '%s\n' 'install ok installed'; return 2 ;;
+        esac
+    }
+
+    build_env_missing_packages
+    [[ "${BUILD_ENV_MISSING_PACKAGES[*]}" == 'held-unpacked broken removed absent partial multiple' ]] ||
+        fail "unexpected missing Debian packages: ${BUILD_ENV_MISSING_PACKAGES[*]}"
+}
+
 test_rpm_package_mapping_has_no_debian_packages() {
     TEST_PACKAGE_MANAGER=dnf
     COMPONENTS=(skillfs agentsight agent-sec-core)

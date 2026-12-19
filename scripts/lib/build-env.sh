@@ -216,7 +216,10 @@ resolve_build_environment() {
 
 build_env_package_present() {
     if [[ "$BUILD_ENV_PACKAGE_KIND" == deb ]]; then
-        [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" == 'install ok installed' ]]
+        local status
+        status="$(dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null)" || return 1
+        # The first word is the requested selection (e.g. hold), not the current state.
+        [[ "$status" =~ ^[^[:space:]]+" ok installed"$ ]]
     else
         rpm -q "$1" >/dev/null 2>&1 || rpm -q --whatprovides "$1" >/dev/null 2>&1
     fi
