@@ -7880,7 +7880,11 @@ fn eval_dirty_background_bytes_at(
     } else {
         0
     };
-    let dirty_bytes = read_sysctl_u64(dirty_bytes_path);
+    // A zero selects the planned dirty limit. Guessing it on a failed read
+    // can put the background target above an existing byte limit.
+    let Some(dirty_bytes) = read_switch(dirty_bytes_path) else {
+        return 1;
+    };
     dirty_background_bytes_recommendation(info.memory_total_gb, bytes, ratio, dirty_bytes, recs);
     1
 }
@@ -15834,6 +15838,36 @@ mod tests {
             !has_ratio,
             "large-RAM host should use dirty_bytes, not dirty_ratio"
         );
+    }
+
+    #[test]
+    fn dirty_background_bytes_requires_a_known_dirty_limit() {
+        let (zero, capped, unreadable) = zero_switch_paths("dirty_limit", b"67108864\n");
+        let ratio = zero.with_file_name("dirty_background_ratio");
+        std::fs::write(&ratio, b"10\n").unwrap();
+        let info = make_test_info();
+        let advice = |limit: &std::path::Path| {
+            let mut recs = Vec::new();
+            eval_dirty_background_bytes_at(
+                &info,
+                &mut recs,
+                zero.to_str().unwrap(),
+                ratio.to_str().unwrap(),
+                limit.to_str().unwrap(),
+            );
+            recs
+        };
+
+        // Only the foreground limit varies. The background setting stays readable.
+        assert_eq!(advice(&zero)[0].recommended_value, "134217728");
+        assert_eq!(advice(&capped)[0].recommended_value, "33554432");
+        for limit in unreadable {
+            assert!(
+                advice(&limit).is_empty(),
+                "unknown limit {}",
+                limit.display()
+            );
+        }
     }
 
     #[test]
