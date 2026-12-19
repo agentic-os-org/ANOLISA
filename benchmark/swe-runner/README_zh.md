@@ -205,6 +205,12 @@ swe-runner run --agent cosh --instances-file selected-instances.txt
 
 ### 续跑与重跑
 
+请为每个 agent 单独指定 `--output` 目录。如果已有的运行元数据、预测、
+结果或输入清单中记录了其他 agent，runner 会在打开运行日志前停止。
+使用 `--redo` 或 `--retry-failed` 时也会检查。未记录 agent 的旧结果仍按原有规则
+检查实例 ID 和成功状态。续跑时，runner 可读取带或不带字节顺序标记（BOM）的
+UTF-8 JSON 文件。
+
 默认情况下，runner 会检查 `<output>/run/results/*.json`，跳过已经有
 result 文件的实例。需要重新运行时使用：
 
