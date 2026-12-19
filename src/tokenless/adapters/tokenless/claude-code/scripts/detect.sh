@@ -99,8 +99,12 @@ INSTALL_MISSING=()
 note_prereq_missing()  { PREREQ_MISSING+=("$1"); }
 note_install_missing() { INSTALL_MISSING+=("$1"); }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=find-claude.sh
+. "$SCRIPT_DIR/find-claude.sh"
+
 find_claude_bin() {
-    CLAUDE_BIN="$(command -v claude 2>/dev/null || true)"
+    CLAUDE_BIN="$(resolve_claude_bin claude || true)"
     [ -n "$CLAUDE_BIN" ]
 }
 

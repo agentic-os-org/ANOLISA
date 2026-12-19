@@ -14,6 +14,10 @@ PLUGIN_ID="${COMPONENT}@${MARKETPLACE_NAME}"
 CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 SETTINGS="$HOME/.claude/settings.json"
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=find-claude.sh
+. "$SCRIPT_DIR/find-claude.sh"
+RESOLVED_CLAUDE_BIN="$(resolve_claude_bin "$CLAUDE_BIN" || true)"
 
 echo "[${COMPONENT}] Uninstalling ${AGENT} plugin..."
 
@@ -23,7 +27,8 @@ if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
     # of the real path differ - the CLI one deregisters and then only verifies
     # settings.json, while the fallback rewrites it and deletes the cache - so
     # the preview names the branch the host is actually on.
-    if command -v "$CLAUDE_BIN" &>/dev/null; then
+    if [ -n "$RESOLVED_CLAUDE_BIN" ]; then
+        CLAUDE_BIN="$RESOLVED_CLAUDE_BIN"
         echo "DRY-RUN: ${CLAUDE_BIN} plugin uninstall ${PLUGIN_ID}"
         echo "DRY-RUN: ${CLAUDE_BIN} plugin marketplace remove ${MARKETPLACE_NAME}"
         echo "DRY-RUN: verify that ${PLUGIN_ID} and ${MARKETPLACE_NAME} are gone from ${SETTINGS}"
@@ -46,7 +51,8 @@ claude_cli_usable() {
     return 1
 }
 
-if command -v "$CLAUDE_BIN" &>/dev/null; then
+if [ -n "$RESOLVED_CLAUDE_BIN" ]; then
+    CLAUDE_BIN="$RESOLVED_CLAUDE_BIN"
     "$CLAUDE_BIN" plugin uninstall "$PLUGIN_ID" 2>&1 || true
     "$CLAUDE_BIN" plugin marketplace remove "$MARKETPLACE_NAME" 2>&1 || true
     # Verify rather than trust: both statuses above are swallowed because "was not
