@@ -751,7 +751,7 @@ export const TokenSavingsPage: React.FC = () => {
       {hasQueried && !loading ? (
       <>
       {/* ── Summary cards ── */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      {summary && <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {/* Card 1: Total consumption */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-5">
           <p className="text-sm text-gray-500 flex items-center">
@@ -929,7 +929,7 @@ export const TokenSavingsPage: React.FC = () => {
             </div>
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* ── Baseline comparison bar ── */}
       {baselineTokens > 0 && totalCompoundedSaved > 0 && (() => {
