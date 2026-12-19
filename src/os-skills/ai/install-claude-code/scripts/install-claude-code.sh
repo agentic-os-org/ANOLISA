@@ -180,7 +180,7 @@ try_npm_install() {
 
   # Fix prefix if needed to avoid EACCES
   local npm_prefix
-  npm_prefix=$(npm config get prefix 2>/dev/null)
+  npm_prefix=$(npm config get prefix 2>/dev/null || true)
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
     info "Fixing npm global prefix to avoid permission issues..."
     mkdir -p "$HOME/.npm-global"
