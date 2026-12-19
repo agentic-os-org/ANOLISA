@@ -453,6 +453,13 @@ batch results. A configured `defaults.trace_dir` can name a batch directory or i
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 
+After a resume or retry, `scripts/analyze.py` checks `batch_summary.json` against
+`batch_results.json` before generating reports. If the task count, tasks with
+errors, or tasks passing any or all trials disagree, the command exits with
+status 1 and names the conflicting field. Let the batch finish or restore
+matching files from the same run before trying again. Archived batches can
+still omit the summary or individual counters.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.
