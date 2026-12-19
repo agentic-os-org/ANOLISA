@@ -8,7 +8,7 @@ desc_zh: >-
   代码通过 open()、pathlib 或权限修改函数访问包含凭据、密钥或关键配置的敏感系统文件。
 regex: |-
   \bopen\s*\(
-  |\bPath\s*\([^)]*\)\.(read_text|read_bytes|write_text|write_bytes)\s*\(
+  |\bPath\s*\([^()\n]*(?:\([^()\n]*\)[^()\n]*)*\)(?:\s*\.\s*(?:resolve|expanduser|absolute)\s*\([^()\n]*\))*\s*\.\s*(read_text|read_bytes|write_text|write_bytes|open|chmod|lchmod)\s*\(
   |\bos\.(chmod|chown)\s*\(
 severity: warn
 target_regexes_ref: sensitive_file_paths

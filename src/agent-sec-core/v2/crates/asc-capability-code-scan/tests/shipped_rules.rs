@@ -901,3 +901,55 @@ fn indented_persistence_boundaries_remain_exact() {
         assert_eq!(finding.evidence, [expected_evidence], "{code:?}");
     }
 }
+
+#[test]
+fn py_sensitive_file_access_covers_pathlib_open_chmod_chains_and_nested_calls() {
+    let cases = [
+        ("Path('/etc/shadow').read_text()", true),
+        ("Path('/etc/shadow').open().read()", true),
+        (
+            "Path(os.path.expanduser('~/.ssh/id_rsa')).read_text()",
+            true,
+        ),
+        ("Path('/etc/shadow').chmod(0o777)", true),
+        ("Path('/etc/shadow').lchmod(0o644)", true),
+        ("Path('~/.ssh/id_rsa').expanduser().read_text()", true),
+        (
+            "Path('~/.ssh/id_rsa').expanduser().resolve().open('r')",
+            true,
+        ),
+        (
+            "Path('/etc/shadow').resolve(strict=True).read_bytes()",
+            true,
+        ),
+        ("Path('/etc/shadow').absolute().write_text('x')", true),
+        ("Path('/tmp/notes.txt').open().read()", false),
+        ("Path('/tmp/notes.txt').chmod(0o644)", false),
+        ("Path('/etc/shadow').exists()", false),
+        ("Path('/etc/shadow'); other.open()", false),
+        ("Path('/tmp/a').read_text(); print('/etc/shadow')", false),
+    ];
+
+    for (code, expected) in cases {
+        let result = scan(code, Language::Python, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        let matched = result
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "py-sensitive-file-access");
+        assert_eq!(matched, expected, "{code:?}: {:?}", result.findings);
+    }
+
+    let adversarial = format!("Path({}).exists()", "(x)".repeat(5_000));
+    let adv_res = scan(&adversarial, Language::Python, None, "regex");
+    assert!(adv_res.ok, "{}", adv_res.summary);
+    assert!(
+        !adv_res
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "py-sensitive-file-access"),
+        "{:?}",
+        adv_res.findings
+    );
+    assert!(adv_res.elapsed_ms < 2_000, "{} ms", adv_res.elapsed_ms);
+}
