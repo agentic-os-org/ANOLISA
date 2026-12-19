@@ -9,7 +9,7 @@ import type {
   IngestResult,
 } from "./openclaw-bridge.js";
 import type { SelectiveClawConfig } from "./types.js";
-import { MAX_PARALLEL_SUMMARIES, SessionSummaryRequests, type SummarizeFn } from "./summarize.js";
+import { SessionSummaryRequests, type SummarizeFn } from "./summarize.js";
 import { runMigrations } from "./db/migration.js";
 import { MessageStore } from "./store/message-store.js";
 import type { MessageRecord, RecallAlias } from "./store/message-store.js";
@@ -20,6 +20,8 @@ import { normalizeMessageRole } from "./openclaw-bridge.js";
 
 const MAX_CACHED_SESSIONS = 10;
 const DEFAULT_TOKEN_BUDGET = 128_000;
+const MAX_CONCURRENT_SUMMARIES = 4;
+const MAX_SUMMARIES_PER_BATCH = 2;
 
 type ReconcileMessage = { role: string; content: string; toolIdentity: string | null };
 
@@ -81,6 +83,8 @@ export class SelectiveContextEngine implements ContextEngine {
   private migrated = false;
   private config: SelectiveClawConfig;
   private summarizeFn: SummarizeFn | null = null;
+  private activeSummaries = 0;
+  private summaryWaiters: Array<() => void> = [];
 
   constructor(
     private db: DatabaseSync,
@@ -451,6 +455,24 @@ export class SelectiveContextEngine implements ContextEngine {
     return bindings;
   }
 
+  private async withSummarySlot(run: () => ReturnType<SummarizeFn>): ReturnType<SummarizeFn> {
+    // Share capacity across sessions and lifecycle calls; the host owns request deadlines.
+    if (this.activeSummaries >= MAX_CONCURRENT_SUMMARIES) {
+      await new Promise<void>((resolve) => this.summaryWaiters.push(resolve));
+    } else {
+      this.activeSummaries++;
+    }
+
+    try {
+      return await run();
+    } finally {
+      const next = this.summaryWaiters.shift();
+      // Hand off the occupied slot directly so new calls cannot bypass queued work.
+      if (next) next();
+      else this.activeSummaries--;
+    }
+  }
+
   private async generateMissingSummaries(
     sessionId: string,
     turns: Array<{ turnSeq: number; messages: AgentMessage[] }>,
@@ -468,34 +490,41 @@ export class SelectiveContextEngine implements ContextEngine {
     if (!summarizeFn || olderTurns.length === 0) return summaries;
     const needSummary = olderTurns.filter((turn) => !summaries.has(turn.turnSeq));
     if (needSummary.length === 0) return summaries;
-    const requests = this.summaryRequests.get(sessionId) ?? new SessionSummaryRequests();
+    const requests = this.summaryRequests.get(sessionId) ??
+      new SessionSummaryRequests((run) => this.withSummarySlot(run));
     this.summaryRequests.set(sessionId, requests);
 
-    for (let offset = 0; offset < needSummary.length; offset += MAX_PARALLEL_SUMMARIES) {
-      if (this.summaryRequests.get(sessionId) !== requests) break;
-      const batch = needSummary.slice(offset, offset + MAX_PARALLEL_SUMMARIES);
-      await Promise.all(batch.map(async (turn) => {
+    const invocation = Symbol();
+    let nextTurn = 0;
+    const summarizeNext = async (): Promise<void> => {
+      while (nextTurn < needSummary.length && this.summaryRequests.get(sessionId) === requests) {
+        const turn = needSummary[nextTurn++];
         const archiveTurn = bindings.get(turn.turnSeq);
         const ready = archiveTurn === undefined ? undefined : archived.get(archiveTurn);
         if (ready !== undefined) {
           summaries.set(turn.turnSeq, ready);
-          return;
+          continue;
         }
         const text = turn.messages
           .map((message) => `${message.role}: ${this.extractContent(message)}`)
           .join("\n");
-        const summary = await requests.request(text, summarizeFn);
+        const summary = await requests.request(text, summarizeFn, invocation);
         summaries.set(turn.turnSeq, typeof summary === "string" ? summary : summary.preview);
-        if (typeof summary !== "string" || archiveTurn === undefined || archived.has(archiveTurn)) return;
-        if (this.summaryRequests.get(sessionId) !== requests) return;
+        if (typeof summary !== "string" || archiveTurn === undefined || archived.has(archiveTurn)) continue;
+        if (this.summaryRequests.get(sessionId) !== requests) continue;
         archived.set(archiveTurn, summary);
         try {
           this.store.setTurnSummary(sessionId, archiveTurn, summary);
         } catch {
           // best-effort persist
         }
-      }));
-    }
+      }
+    };
+    // Keep each invocation's share small so other sessions can make progress.
+    await Promise.all(Array.from(
+      { length: Math.min(MAX_SUMMARIES_PER_BATCH, needSummary.length) },
+      summarizeNext,
+    ));
     return summaries;
   }
 
@@ -524,6 +553,7 @@ export class SelectiveContextEngine implements ContextEngine {
     while (this.sessionAccessOrder.length > MAX_CACHED_SESSIONS) {
       const evicted = this.sessionAccessOrder.shift()!;
       this.turnSummaryCache.delete(evicted);
+      this.summaryRequests.get(evicted)?.retire();
       this.summaryRequests.delete(evicted);
       this.turnMessagesCache.delete(evicted);
     }

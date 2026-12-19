@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { setImmediate } from "node:timers/promises";
 import { closeConnection, createConnection } from "../src/db/connection.js";
 import { SelectiveContextEngine } from "../src/engine.js";
-import { createSummarizer } from "../src/summarize.js";
+import { createSummarizer, SessionSummaryRequests } from "../src/summarize.js";
 
 const start = Date.UTC(2026, 0, 1);
 const retryInterval = 60_000;
@@ -213,4 +213,112 @@ it("keeps the cooldown local to a resident session and forgets it on eviction", 
   } finally {
     closeConnection(db);
   }
+});
+
+it.each(["cooldown", "retired"] as const)(
+  "skips the provider for queued work after session %s",
+  async (state) => {
+    let allowFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { allowFirst = resolve; });
+    let allowSecond!: () => void;
+    const secondGate = new Promise<void>((resolve) => { allowSecond = resolve; });
+    let submissions = 0;
+    const requests = new SessionSummaryRequests(async (run) => {
+      if (submissions++ > 0) await secondGate;
+      return run();
+    });
+    const model = vi.fn(async (text: string) => {
+      if (text === "first") {
+        await firstGate;
+        if (state === "cooldown") throw new Error("provider failed");
+      }
+      return "complete";
+    });
+    const invocation = Symbol();
+    const first = requests.request("first", model, invocation);
+    const second = requests.request("second", model, invocation);
+    await setImmediate();
+    expect(model.mock.calls).toEqual([["first"]]);
+    if (state === "retired") requests.retire();
+    allowFirst();
+    await first;
+    allowSecond();
+    expect(await second).toEqual({ preview: "second" });
+    expect(model.mock.calls).toEqual([["first"]]);
+  },
+);
+
+it("continues summarizing the same history after its recovery probe succeeds", async () => {
+  const db = createConnection(":memory:");
+  try {
+    const engine = new SelectiveContextEngine(db, memoryConfig);
+    const sessionId = "recovering";
+    engine.setSummarizeFn(async () => { throw new Error("outage"); });
+    const messages = history(8);
+    await engine.assemble({ sessionId, messages });
+    expect(engine.getStore().getTurnSummaries(sessionId)).toHaveLength(0);
+
+    vi.setSystemTime(start + retryInterval);
+    let release!: () => void;
+    const probeGate = new Promise<void>((resolve) => { release = resolve; });
+    const model = vi.fn(async (text: string) => {
+      await probeGate;
+      return "Recovered " + text;
+    });
+    engine.setSummarizeFn(model);
+    const recovered = engine.assemble({ sessionId, messages });
+    await setImmediate();
+    expect(model).toHaveBeenCalledTimes(1);
+    release();
+    await recovered;
+
+    const archived = engine.getStore().getTurnSummaries(sessionId);
+    expect(archived.map((turn) => turn.turnSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(model).toHaveBeenCalledTimes(archived.length);
+  } finally {
+    closeConnection(db);
+  }
+});
+
+it("keeps previews immediate in a different invocation while sharing identical probe work", async () => {
+  const requests = new SessionSummaryRequests((run) => run());
+  const recovering = Symbol();
+  const other = Symbol();
+  await requests.request("first", async () => { throw new Error("outage"); }, recovering);
+  vi.setSystemTime(start + retryInterval);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const model = vi.fn(async () => { await gate; return "ready"; });
+
+  const pending = requests.request("probe", model, recovering);
+  const same = requests.request("probe", model, other);
+  let sameBatchSettled = false;
+  const sameBatch = requests.request("same batch", model, recovering)
+    .then((value) => { sameBatchSettled = true; return value; });
+  try {
+    await expect(requests.request("different batch", model, other)).resolves
+      .toEqual({ preview: "different batch" });
+    expect(sameBatchSettled).toBe(false);
+    expect(same).toBe(pending);
+  } finally {
+    release();
+  }
+  expect(await same).toBe("ready");
+  expect(await sameBatch).toBe("ready");
+  expect(model.mock.calls).toEqual([["probe"], ["same batch"]]);
+});
+
+it("keeps the waiting turn as a preview if its recovery probe fails", async () => {
+  const requests = new SessionSummaryRequests((run) => run());
+  const invocation = Symbol();
+  const model = vi.fn(async () => { throw new Error("outage"); });
+  await requests.request("initial", model, invocation);
+  vi.setSystemTime(start + retryInterval);
+
+  const probe = requests.request("probe", model, invocation);
+  const waiting = requests.request("waiting", model, invocation);
+
+  await expect(probe).resolves.toEqual({ preview: "probe" });
+  await expect(waiting).resolves.toEqual({ preview: "waiting" });
+  expect(model.mock.calls).toEqual([["initial"], ["probe"]]);
 });
