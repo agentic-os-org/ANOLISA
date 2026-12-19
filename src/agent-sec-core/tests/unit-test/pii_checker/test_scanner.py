@@ -99,6 +99,29 @@ def test_credentials_are_deny():
     )
 
 
+@pytest.mark.parametrize(
+    "token",
+    (
+        "glpat-A1b2C3d4E5f6G7h8I9j0",
+        "npm_A1b2C3d4E5f6G7h8I9j0",
+        "pypi-A1b2C3d4E5f6G7h8I9j0",
+    ),
+)
+def test_ci_cd_token_prefixes_are_detected_and_redacted(token):
+    result = _scan(token, raw_evidence=True, redact_output=True)
+
+    assert result["verdict"] == "deny"
+    assert len(result["findings"]) == 1
+    assert result["findings"][0]["type"] == "api_key"
+    assert result["findings"][0]["raw_evidence"] == token
+    assert token not in result["redacted_text"]
+
+
+@pytest.mark.parametrize("token", ("glpat-short", "npm_short", "pypi-short"))
+def test_ci_cd_token_prefixes_keep_the_existing_length_floor(token):
+    assert _scan(token)["verdict"] == "pass"
+
+
 def test_bearer_jwt_preserves_both_types():
     token = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
