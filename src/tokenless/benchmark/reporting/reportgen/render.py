@@ -2,12 +2,12 @@
 # Licensed under the Apache License, Version 2.0.
 """两份独立结果报告：四项指标、优势不足与未测范围同时呈现。"""
 
+import math
 import re
 from collections import defaultdict
-from statistics import median
 
 from .privacy import anonymous, safe_choice
-from .statistics import describe, independent, percentile, summary
+from .statistics import describe, finite_median, independent, percentile, summary
 from .terms import (
     CATEGORIES,
     DISPOSITIONS,
@@ -21,7 +21,15 @@ from .terms import (
 
 
 def pct(value):
-    return "未测/不适用" if value is None else f"{value * 100:.1f}%"
+    if value is None:
+        return "未测/不适用"
+    scaled = value * 100
+    if isinstance(scaled, int):
+        return f"{scaled}.0%"
+    if math.isinf(scaled) and math.isfinite(value):
+        # At this magnitude a finite float has no fractional bits left.
+        return f"{int(value) * 100}.0%"
+    return f"{scaled:.1f}%"
 
 
 def fixed(value, unit=""):
@@ -163,7 +171,7 @@ def data_rows(rows):
                     pct(semantic.get("task_original")) if row.applicable else "不适用",
                     pct(semantic.get("task_processed")) if row.applicable else "不适用",
                     pct(semantic.get("task_retained")) if row.applicable else "不适用",
-                    fixed(median(row.latency_ms) if row.latency_ms else None, " ms"),
+                    fixed(finite_median(row.latency_ms) if row.latency_ms else None, " ms"),
                     fixed(
                         percentile(row.latency_ms, 0.95) if len(row.latency_ms) > 1 else None, " ms"
                     ),
