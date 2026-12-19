@@ -474,6 +474,10 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+使用 run metadata 时，显式 `--openclaw-profiles-dir` 优先于记录中的逐 profile
+目录路径。可用它收集迁移或替换后的 profile，并保留已记录的会话身份选择。
+不显式覆盖时，仍以记录中的 profile 目录为准。
+
 显式指定 OpenClaw profiles：
 
 ```bash

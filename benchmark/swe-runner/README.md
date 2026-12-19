@@ -497,6 +497,11 @@ swe-runner analyze-traces \
   --output ./output
 ```
 
+When using run metadata, an explicit `--openclaw-profiles-dir` takes precedence
+over recorded per-profile directory paths. Use it to collect relocated or
+replacement profiles while retaining the recorded session identity selection.
+Without the override, recorded profile directories remain authoritative.
+
 Specify OpenClaw profiles explicitly:
 
 ```bash
