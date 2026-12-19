@@ -1936,7 +1936,7 @@ def main():
 
     if not args.skip_install_openclaw:
         install_openclaw(args)
-        install_tokenless_plugin(args)
+    install_tokenless_plugin(args)
 
     apply_config(config, resolved_config_path(args), dry_run=args.dry_run)
 
