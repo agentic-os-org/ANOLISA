@@ -228,7 +228,7 @@ pub fn memory_import(
             ))
         })?;
         tracing::info!("overwrite backup saved to {}", path.display());
-        let removed = remove_all_memories(svc)?;
+        let removed = remove_all_memories(svc, &path)?;
         tracing::info!("overwrite strategy: removed {removed} existing memories");
         Some(path)
     } else {
@@ -448,9 +448,28 @@ fn import_single(
 
 /// Remove all .md files under the mount root (for overwrite strategy).
 /// Respects reserved paths (.anolisa, .git*, etc.)
-fn remove_all_memories(svc: &MemoryService) -> Result<usize> {
-    let meta_dir = svc.mount.meta_dir.clone();
+fn remove_all_memories(svc: &MemoryService, backup: &Path) -> Result<usize> {
     let mut removed = 0;
+
+    let cleanup_error = |path: &Path, removed: usize, detail: String| {
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+        let message = format!(
+            "overwrite cleanup failed at '{}': {detail}. Existing files removed: {removed}. \
+             No archive entries were imported.",
+            relative.display()
+        );
+        svc.audit_log(
+            AuditEntry::new("mem_import")
+                .path(relative.to_string_lossy())
+                .error(&message),
+        );
+        MemoryError::Other(format!("{message}\nBackup: {}", backup.display()))
+    };
 
     for entry in walkdir::WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -458,7 +477,7 @@ fn remove_all_memories(svc: &MemoryService) -> Result<usize> {
         .filter_entry(|e| {
             // Skip meta directory and reserved paths
             let path = e.path();
-            if path.starts_with(&meta_dir) {
+            if path.starts_with(&svc.mount.meta_dir) {
                 return false;
             }
             // Check for reserved segments (.git*, etc.)
@@ -475,10 +494,14 @@ fn remove_all_memories(svc: &MemoryService) -> Result<usize> {
             true
         })
     {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let entry = entry.map_err(|e| {
+            // WalkDir's Display includes the absolute host path.
+            let detail = e.io_error().map_or_else(
+                || "cannot scan directory".to_owned(),
+                |cause| format!("cannot scan directory: {cause}"),
+            );
+            cleanup_error(e.path().unwrap_or(&svc.mount.root), removed, detail)
+        })?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -487,19 +510,12 @@ fn remove_all_memories(svc: &MemoryService) -> Result<usize> {
             continue;
         }
         // Validate path is within sandbox and no symlink traversal
-        let rel_path = crate::ns::paths::relative_to_mount(&svc.mount, path);
-        if crate::safe_fs::assert_no_symlink_traversal(
-            svc.mount.root_fd.as_fd(),
-            Path::new(&rel_path),
-        )
-        .is_err()
-        {
-            tracing::warn!("skipping unsafe path during overwrite: {}", path.display());
-            continue;
-        }
-        if std::fs::remove_file(path).is_ok() {
-            removed += 1;
-        }
+        let rel_path = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        crate::safe_fs::assert_no_symlink_traversal(svc.mount.root_fd.as_fd(), rel_path)
+            .map_err(|e| cleanup_error(path, removed, format!("path safety check failed: {e}")))?;
+        std::fs::remove_file(path)
+            .map_err(|e| cleanup_error(path, removed, format!("cannot remove file: {e}")))?;
+        removed += 1;
     }
 
     Ok(removed)
