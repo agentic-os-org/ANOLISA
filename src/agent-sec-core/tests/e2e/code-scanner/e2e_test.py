@@ -499,12 +499,14 @@ class TestOutputFormat:
             "language",
             "engine_version",
             "elapsed_ms",
+            "extraction_incomplete",
         ):
             assert field in result, f"Missing field: {field}"
         assert result["ok"] is True
         assert result["verdict"] == "pass"
         assert isinstance(result["findings"], list)
         assert isinstance(result["elapsed_ms"], int)
+        assert result["extraction_incomplete"] is False
 
     def test_field_order_is_stable(self) -> None:
         """Key order is part of the contract: it comes from the model definition."""
@@ -517,6 +519,7 @@ class TestOutputFormat:
             "language",
             "engine_version",
             "elapsed_ms",
+            "extraction_incomplete",
         ]
 
     def test_finding_field_order_is_stable(self) -> None:
@@ -903,6 +906,7 @@ class TestLlmMode:
             "language",
             "engine_version",
             "elapsed_ms",
+            "extraction_incomplete",
         ]
         assert result["language"] == "bash"
         assert result["verdict"] in ("pass", "warn", "deny")

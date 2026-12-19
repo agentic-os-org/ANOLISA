@@ -18,7 +18,7 @@ pub use audit::CodeScanAuditProjector;
 pub use engine::run_regex_rules;
 pub use errors::CodeScanError;
 pub use executor::{CodeScanExecutor, CodeScanRequest};
-pub use extractor::extract_inline_code;
+pub use extractor::{InlineExtraction, extract_inline_code, extract_inline_report};
 pub use findings::{Finding, Verdict, build_summary, compute_verdict};
 pub use rules::{Language, RuleDefinition, Severity, load_rules};
 pub use scanner::{ScanResult, scan};

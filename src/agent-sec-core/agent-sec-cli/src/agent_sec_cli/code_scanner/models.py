@@ -48,3 +48,4 @@ class ScanResult(BaseModel):
     language: Language
     engine_version: str = __version__
     elapsed_ms: int
+    extraction_incomplete: bool = False

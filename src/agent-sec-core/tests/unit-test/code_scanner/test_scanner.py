@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import pytest
 from agent_sec_cli.code_scanner.errors import (
     ErrRegexCompile,
     ErrRuleFileNotFound,
@@ -164,7 +165,12 @@ def test_scan_inline_bash_keeps_language() -> None:
 
 
 def test_scan_inline_python_no_bash_rules() -> None:
-    """After language switch, Bash rules must NOT be applied to Python code."""
+    """The Python payload is scanned as Python, not as Bash.
+
+    The complete original Bash command is additionally scanned as Bash, but a
+    plain `python3 -c "..."` line carries no shell-rule evidence, so no
+    shell-* finding is expected from either pass.
+    """
     result = scan("python3 -c \"exec(base64.b64decode('cHJpbnQ='))\"", Language.BASH)
     assert result.ok is True
     assert result.language == Language.PYTHON
@@ -200,6 +206,292 @@ def test_scan_python_input_no_extraction() -> None:
     assert result.language == Language.PYTHON
     # No Python rules should match raw bash text
     assert result.findings == []
+
+
+def test_scan_path_operand_preserves_outer_bash_finding() -> None:
+    """A path operand must not replace the command or hide its Bash finding."""
+    result = scan('rm -rf -- /tmp/python3 -c "print(1)"', Language.BASH)
+    assert result.ok is True
+    assert result.verdict == Verdict.WARN
+    assert [f.rule_id for f in result.findings] == ["shell-recursive-delete"]
+
+
+def test_scan_inline_payload_keeps_outer_bash_finding() -> None:
+    """The outer Bash scan survives a recognised inline payload."""
+    result = scan('rm -rf /tmp/x && /usr/bin/python3 -c "print(1)"', Language.BASH)
+    assert result.ok is True
+    shell = [f for f in result.findings if f.rule_id == "shell-recursive-delete"]
+    assert len(shell) == 1
+
+
+def test_scan_mixed_call_keeps_later_python_finding() -> None:
+    """An earlier path-qualified call must not hide a later Python payload."""
+    for code in (
+        '/bin/bash -c "echo hi"; python3 -c "pickle.loads(data)"',
+        '/bin/bash -c "echo hi"; /usr/bin/python3 -c "pickle.loads(data)"',
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        # The reported language stays that of the first payload (here the
+        # earlier Bash call); aggregated findings may cover several languages.
+        assert result.language == Language.BASH
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+        narrowed = scan(code, Language.BASH, rules=["py-unsafe-deserialization"])
+        assert narrowed.ok is True
+        assert [f.rule_id for f in narrowed.findings] == ["py-unsafe-deserialization"]
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'if true; then /usr/bin/python3 -c "pickle.loads(data)"; fi',
+        'sudo -u root /usr/bin/python3 -c "pickle.loads(data)"',
+        'if false; then :; else /usr/bin/python3 -c "pickle.loads(data)"; fi',
+        'true && /usr/bin/python3 -c "pickle.loads(data)"',
+        'false || /usr/bin/python3 -c "pickle.loads(data)"',
+        'case x in a) /usr/bin/python3 -c "pickle.loads(data)" ;; esac',
+        "env -u FOO /usr/bin/python3 -c 'pickle.loads(data)'",
+        "command /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo -k /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo -K /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo --reset-timestamp /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo --remove-timestamp /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo --no-update /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo FOO=bar /usr/bin/python3 -c 'pickle.loads(data)'",
+        "sudo -- FOO=bar /usr/bin/python3 -c 'pickle.loads(data)'",
+        "env -- FOO=bar /usr/bin/python3 -c 'pickle.loads(data)'",
+        "/usr/bin/python3 -c 'pickle.loads(data)' # don't run",
+        "echo hi # comment\n/usr/bin/python3 -c 'pickle.loads(data)'",
+    ],
+)
+def test_scan_valid_command_positions_keep_python_finding(code: str) -> None:
+    """Control-flow bodies, branches and wrapper option values execute."""
+    result = scan(code, Language.BASH)
+    assert result.ok is True
+    assert result.verdict == Verdict.WARN
+    matched = [f for f in result.findings if f.rule_id == "py-unsafe-deserialization"]
+    assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'sudo -l /usr/bin/python3 -c "pickle.loads(data)"',
+        'sudo -l python3 -c "pickle.loads(data)"',
+        'sudo --help python3 -c "pickle.loads(data)"',
+        'sudo -v /usr/bin/python3 -c "pickle.loads(data)"',
+        'sudo --validate /usr/bin/python3 -c "pickle.loads(data)"',
+        'command -v python3 -c "pickle.loads(data)"',
+        "sudo -k",
+        "sudo -K",
+    ],
+)
+def test_scan_query_modes_do_not_reach_rule_packs(code: str) -> None:
+    """A query wrapper prints its operands; it never executes them, so the
+    inner Python text must not be scanned as Python. An option-only sudo
+    invocation has no command to execute either."""
+    result = scan(code, Language.BASH, rules=["py-unsafe-deserialization"])
+    assert result.ok is True
+    assert result.findings == [], f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_surfaces_incomplete_extraction() -> None:
+    """An unparsable tail is reported without discarding completed findings."""
+    complete = scan("/usr/bin/python3 -c 'pickle.loads(data)'", Language.BASH)
+    assert complete.extraction_incomplete is False
+    result = scan(
+        "/usr/bin/python3 -c 'pickle.loads(data)'; "
+        "/usr/bin/python3 -c 'pickle.loads(data)",
+        Language.BASH,
+    )
+    assert result.ok is True
+    assert result.verdict == Verdict.WARN
+    assert result.extraction_incomplete is True
+    matched = [f for f in result.findings if f.rule_id == "py-unsafe-deserialization"]
+    assert len(matched) == 1
+    assert scan("pickle.loads(data)", Language.PYTHON).extraction_incomplete is False
+
+
+def test_scan_parameter_expansion_keeps_python_finding() -> None:
+    """A `${#...}` length expansion is not a comment; the call after it runs."""
+    for code in (
+        "echo ${#HOME}; /usr/bin/python3 -c 'pickle.loads(data)'",
+        "echo ${#HOME}; python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_comment_quote_does_not_swallow_next_line_call() -> None:
+    """An unmatched quote inside a comment must not consume the next call."""
+    for code in (
+        "# python3 -c '\npython3 -c 'pickle.loads(data)'",
+        "# /usr/bin/python3 -c '\n/usr/bin/python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_quoted_expansion_keeps_python_finding() -> None:
+    """Quoted braces and ``#`` inside ``${...}`` are literal; the call runs."""
+    for code in (
+        "echo ${VAR:-\"{\"}; /usr/bin/python3 -c 'pickle.loads(data)'",
+        "echo ${VAR:-\"{\"}; python3 -c 'pickle.loads(data)'",
+        "echo ${VAR:-\"}\"}; /usr/bin/python3 -c 'pickle.loads(data)'",
+        "echo ${VAR:-\"}\"}; python3 -c 'pickle.loads(data)'",
+        "echo ${V:-'} # note'}; python3 -c 'pickle.loads(data)'",
+        "echo ${V:-'} # note'}; /usr/bin/python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_expansion_command_substitution_keeps_python_finding() -> None:
+    """A ``$(...)`` inside an expansion word remains an executable position."""
+    for code in (
+        "unset V; echo ${V:-$(/usr/bin/python3 -c 'pickle.loads(data)')}",
+        "unset V; echo ${V:=$(/usr/bin/python3 -c 'pickle.loads(data)')}",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_substitution_comment_quote_keeps_python_finding() -> None:
+    """A quote inside a ``$(...)`` comment stays local; the call after the
+    closing ``)`` still runs and is scanned."""
+    for code in (
+        "unset V; echo ${V:-$(echo hi # don't\n)}; "
+        "/usr/bin/python3 -c 'pickle.loads(data)'",
+        "unset V; echo ${V:-$(echo hi # don't\n)}; python3 -c 'pickle.loads(data)'",
+        'unset V; echo ${V:-$(echo hi # "quote\n)}; '
+        "/usr/bin/python3 -c 'pickle.loads(data)'",
+        "unset V; echo ${V:=$(echo hi # \"quote\n)}; python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_literal_expansion_parenthesis_has_no_invocation() -> None:
+    """Literal parentheses in an expansion word are not a substitution, so an
+    interpreter spelled inside them produces no finding even when its payload
+    matches a rule."""
+    for code in (
+        "echo ${V:-(/usr/bin/python3 -c 'pickle.loads(data)')}",
+        'echo ${V:-(python3 -c "pickle.loads(data)")}',
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert matched == [], f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_nested_substitution_and_subshell_keep_python_finding() -> None:
+    """A nested ``$(...)`` or a subshell inside a substitution body keeps the
+    enclosed interpreter call, so its payload still reaches the rule pack."""
+    for code in (
+        "unset V; echo ${V:-$(echo $(/usr/bin/python3 -c " "'pickle.loads(data)'))}",
+        "unset V; echo ${V:-$( (/usr/bin/python3 -c 'pickle.loads(data)') )}",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_operator_adjacent_and_arithmetic_groups_keep_python_finding() -> None:
+    """A grouping parenthesis without its own executable context must not let
+    its closer end the enclosing substitution, so the later call is scanned."""
+    for code in (
+        "unset V; echo ${V:-$(if(true); then /usr/bin/python3 -c "
+        "'pickle.loads(data)'; fi)}",
+        "unset V; echo ${V:-$(echo $((1+(2))); "
+        "/usr/bin/python3 -c 'pickle.loads(data)')}",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_expansion_hash_inside_substitution_keeps_python_finding() -> None:
+    """A ``#`` inside a ``${...}`` word nested in a substitution is data, not
+    a comment, so the call after the substitution still runs and is scanned."""
+    for code in (
+        "unset V W; echo ${V:-$(echo ${W:- # marker})}; "
+        "/usr/bin/python3 -c 'pickle.loads(data)'",
+        "unset V W; echo ${V:-$(echo ${W:- # marker})}; "
+        "python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
+
+
+def test_scan_plain_path_interpreter_accepts_literal_characters() -> None:
+    """``@`` and non-ASCII directory names are literal pathname characters,
+    so such interpreter paths are still recognized and scanned."""
+    for code in (
+        "/opt/venv@3/bin/python3 -c 'pickle.loads(data)'",
+        "/home/用户/python3 -c 'pickle.loads(data)'",
+    ):
+        result = scan(code, Language.BASH)
+        assert result.ok is True
+        assert result.verdict == Verdict.WARN
+        assert result.extraction_incomplete is False
+        matched = [
+            f for f in result.findings if f.rule_id == "py-unsafe-deserialization"
+        ]
+        assert len(matched) == 1, f"{code}: {[f.rule_id for f in result.findings]}"
 
 
 # -- DENY verdict path (no real DENY-severity rules exist yet) --
