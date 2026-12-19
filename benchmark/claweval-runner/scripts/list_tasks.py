@@ -58,7 +58,7 @@ def _load_yaml_simple(path: Path) -> dict:
     import re
 
     result = {}
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.rstrip()
             if not line or line.startswith("#"):
