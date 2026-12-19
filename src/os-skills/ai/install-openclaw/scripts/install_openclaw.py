@@ -10,6 +10,7 @@ and starts the local gateway service.
 import argparse
 import http.client
 import json
+import math
 import os
 import shlex
 import socket
@@ -721,11 +722,11 @@ def write_private_bytes(target_path, payload):
     _write_private_file(target_path, "wb", lambda fh: fh.write(payload))
 
 
-def write_private_json(target_path, data, *, before_replace=None):
+def write_private_json(target_path, data, *, before_replace=None, allow_nan=True):
     """Atomically serialize ``data`` as UTF-8 JSON to ``target_path`` with mode 0600."""
 
     def _dump(fh):
-        json.dump(data, fh, indent=2, ensure_ascii=False)
+        json.dump(data, fh, indent=2, ensure_ascii=False, allow_nan=allow_nan)
         fh.write("\n")
 
     _write_private_file(target_path, "w", _dump, before_replace=before_replace)
@@ -768,6 +769,24 @@ def _lock_config(config_path: Path) -> int:
         raise SystemExit(f"Cannot lock OpenClaw config {config_path}: {exc}") from exc
 
 
+def _unique_object(pairs: list) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate object key")
+    return obj
+
+
+def _reject_nonfinite(_token: str) -> None:
+    raise ValueError("number is not finite")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
+
+
 def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]":
     """Read only after acquiring the lock and publish before releasing it."""
     existing = {}
@@ -775,9 +794,21 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
     if config_path.exists():
         try:
             raw_existing = config_path.read_bytes()
-            existing = json.loads(raw_existing.decode("utf-8-sig"))
+            existing = json.loads(
+                raw_existing.decode("utf-8-sig"),
+                object_pairs_hook=_unique_object,
+                parse_constant=_reject_nonfinite,
+                parse_float=_finite_float,
+            )
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
+        except ValueError as exc:
+            # Rewriting would lose or corrupt a value. The reason names no
+            # keys or values, since the file can hold credentials.
+            raise SystemExit(
+                f"Cannot safely update OpenClaw config {config_path}: {exc}. "
+                "Fix the file, then rerun the installer."
+            ) from exc
         if not isinstance(existing, dict):
             raise SystemExit(
                 f"Invalid OpenClaw config in {config_path}: top-level JSON "
@@ -808,10 +839,16 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
             write_private_bytes(backup_path, raw_existing)
 
     try:
-        write_private_json(config_path, merged, before_replace=backup_existing)
+        write_private_json(
+            config_path, merged, before_replace=backup_existing, allow_nan=False
+        )
     except UnicodeEncodeError:
         raise SystemExit(
             f"Cannot write OpenClaw config {config_path}: unpaired Unicode surrogate"
+        ) from None
+    except ValueError:
+        raise SystemExit(
+            f"Cannot write OpenClaw config {config_path}: number is not finite"
         ) from None
     return existing, merged
 
