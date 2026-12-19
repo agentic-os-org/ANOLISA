@@ -1895,3 +1895,18 @@ fn checklist_json_schema_covers_all_categories() {
     assert_eq!(value["summary"]["unknown"], 0);
     assert_eq!(value["summary"]["total"], 3);
 }
+
+#[test]
+fn version_re_extracts_two_and_three_segment_versions() {
+    let cases = [
+        ("jq-1.6", Some("1.6")),
+        ("rtk 0.35", Some("0.35")),
+        ("curl 8.1.2 (x86_64-pc-linux-gnu)", Some("8.1.2")),
+        ("node v22.1.0", Some("22.1.0")),
+        ("tool 2026", None),
+    ];
+    for (input, expected) in cases {
+        let got = VERSION_RE.find(input).map(|m| m.as_str());
+        assert_eq!(got, expected, "unexpected VERSION_RE match for {input:?}");
+    }
+}
