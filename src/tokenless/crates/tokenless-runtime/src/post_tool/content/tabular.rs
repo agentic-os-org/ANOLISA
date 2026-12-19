@@ -46,7 +46,7 @@ pub(super) fn is_tabular(scan: &str) -> bool {
 /// Protect leading Markdown table syntax from CSV/TSV quote handling.
 ///
 /// After leading blank rows, require a complete header and adjacent delimiter
-/// within the scan prefix. Accept indentation, matching blockquote prefixes,
+/// within the scan prefix. Accept indentation, nested lists and blockquotes,
 /// and CR, LF, or CRLF line endings.
 pub(in crate::post_tool) fn starts_with_markdown_table(input: &str) -> bool {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -61,31 +61,46 @@ pub(in crate::post_tool) fn starts_with_markdown_table(input: &str) -> bool {
     let mut rows = prefix
         .lines()
         .flat_map(|line| line.split('\r'))
-        .map(strip_blockquote_prefix)
-        .skip_while(|(_, row)| row.is_empty());
-    let (Some((header_depth, header)), Some((delimiter_depth, delimiter))) =
-        (rows.next(), rows.next())
-    else {
+        .map(str::trim_end)
+        .skip_while(|row| row.chars().all(|c| c == '>' || c.is_whitespace()));
+    let (Some(header), Some(delimiter)) = (rows.next(), rows.next()) else {
         return false;
     };
-    if header_depth != delimiter_depth
-        || starts_block_interrupt(header)
-        || starts_block_interrupt(delimiter)
-    {
+    let Some((header, delimiter)) = table_rows(header, delimiter) else {
+        return false;
+    };
+    if starts_block_interrupt(header) || starts_block_interrupt(delimiter) {
         return false;
     }
     gfm_header_col_count(&split_gfm_row(header))
         .is_some_and(|cols| is_matching_gfm_delimiter(delimiter, &split_gfm_row(delimiter), cols))
 }
 
-fn strip_blockquote_prefix(line: &str) -> (usize, &str) {
-    let mut row = line.trim();
-    let mut depth = 0;
-    while let Some(rest) = row.strip_prefix('>') {
-        depth += 1;
-        row = rest.trim_start();
+// A list marker belongs to the first line only. At each quote depth, require
+// at least the marker widths and one padding column per marker on the next
+// line. This guard protects ambiguous tables without parsing the whole list.
+fn table_rows<'a>(mut header: &'a str, mut delimiter: &'a str) -> Option<(&'a str, &'a str)> {
+    loop {
+        header = header.trim_start();
+        let mut indent = 0;
+        while let Some(width) = list_marker_width(header.as_bytes()) {
+            indent += width + 1;
+            header = header[width..].trim_start();
+        }
+        if leading_indent_cols(delimiter) < indent {
+            return None;
+        }
+        delimiter = delimiter.trim_start();
+        match (header.strip_prefix('>'), delimiter.strip_prefix('>')) {
+            (Some(h), Some(d)) => {
+                header = h;
+                // One optional space belongs to the blockquote marker.
+                delimiter = d.strip_prefix(' ').unwrap_or(d);
+            }
+            (None, None) => return Some((header, delimiter)),
+            _ => return None,
+        }
     }
-    (depth, row)
 }
 
 fn is_delimited_prefix(scan: &str) -> bool {
@@ -319,13 +334,18 @@ fn starts_block_interrupt(trimmed: &str) -> bool {
     if (1..=6).contains(&hashes) && matches!(bytes.get(hashes), None | Some(b' ' | b'\t')) {
         return true;
     }
+    list_marker_width(bytes).is_some()
+}
+
+fn list_marker_width(bytes: &[u8]) -> Option<usize> {
     if matches!(bytes, [b'-' | b'*' | b'+', b' ' | b'\t', ..]) {
-        return true;
+        return Some(1);
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
+    ((1..=9).contains(&digits)
         && matches!(bytes.get(digits), Some(b'.' | b')'))
-        && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+        && matches!(bytes.get(digits + 1), Some(b' ' | b'\t')))
+    .then_some(digits + 1)
 }
 
 /// Matches CommonMark §4.9 thematic breaks: 3+ matching `-`, `_`, or `*`

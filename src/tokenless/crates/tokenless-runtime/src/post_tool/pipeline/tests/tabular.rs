@@ -35,18 +35,23 @@ fn tabular_pipeline_preserves_all_rows_without_storing_originals() {
 
 #[test]
 fn tab_padded_markdown_tables_keep_their_literal_cell_quotes() {
-    for (prefix, bom, line_ending, rows) in [
-        ("", "", "\n", 64),
-        ("", "\u{feff}", "\r\n", 64),
-        ("", "", "\n", 240),
-        ("    ", "", "\n", 64),
-        ("\t", "", "\n", 64),
-        ("> ", "", "\n", 64),
-        ("> > ", "", "\r\n", 64),
-        ("", "", "\r", 64),
+    for (header, prefix, bom, line_ending, rows) in [
+        ("", "", "", "\n", 64),
+        ("", "", "\u{feff}", "\r\n", 64),
+        ("", "", "", "\n", 240),
+        ("    ", "    ", "", "\n", 64),
+        ("\t", "\t", "", "\n", 64),
+        ("> ", "> ", "", "\n", 64),
+        ("> > ", "> > ", "", "\r\n", 64),
+        ("", "", "", "\r", 64),
+        ("- ", "  ", "", "\n", 64),
+        ("+\t", "\t", "", "\n", 64),
+        ("12) ", "    ", "", "\r", 64),
+        ("> 1. ", ">    ", "", "\r\n", 64),
+        ("- > * ", "  >   ", "\u{feff}", "\n", 64),
     ] {
         let mut input = format!(
-            "{bom}{prefix}|\t\"check\"\t|\t\"message\"\t|{line_ending}{prefix}|\t:-------\t|\t-------:\t|{line_ending}"
+            "{bom}{header}|\t\"check\"\t|\t\"message\"\t|{line_ending}{prefix}|\t:-------\t|\t-------:\t|{line_ending}"
         );
         for row in 0..rows {
             input.push_str(&format!(
@@ -59,7 +64,7 @@ fn tab_padded_markdown_tables_keep_their_literal_cell_quotes() {
         assert_eq!(
             run.response.disposition,
             Disposition::Passthrough,
-            "{rows} rows with prefix {prefix:?} and line ending {line_ending:?}"
+            "{rows} rows with header prefix {header:?} and continuation {prefix:?} and line ending {line_ending:?}"
         );
         assert_eq!(run.response.output, input);
         assert!(run.response.applied_operations.is_empty());

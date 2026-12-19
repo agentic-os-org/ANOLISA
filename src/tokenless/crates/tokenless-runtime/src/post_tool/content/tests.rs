@@ -614,6 +614,31 @@ fn markdown_table_guard_requires_adjacent_matching_rows() {
 }
 
 #[test]
+fn markdown_table_guard_checks_list_continuations_at_each_quote_depth() {
+    for (header, delimiter) in [
+        ("- - ", "    "),
+        ("1. > + ", "   >   "),
+        ("123456789) ", "           "),
+    ] {
+        let table = format!("{header}| x | y |\n{delimiter}| - | - |\n");
+        assert!(starts_with_markdown_table(&table), "{table:?}");
+    }
+    for (header, delimiter) in [
+        ("- ", ""),
+        ("12. ", "   "),
+        ("123456789) ", "          "),
+        ("- - ", "  "),
+        ("1. > + ", "  >    "),
+        ("1. > + ", "    >  "),
+        ("1. > ", "   "),
+        ("- ", "- "),
+    ] {
+        let table = format!("{header}| x | y |\n{delimiter}| - | - |\n");
+        assert!(!starts_with_markdown_table(&table), "{table:?}");
+    }
+}
+
+#[test]
 fn markdown_table_guard_uses_only_complete_rows_within_the_scan() {
     let header = "| id | status |\r";
     let delimiter = "| --- | --- |";
