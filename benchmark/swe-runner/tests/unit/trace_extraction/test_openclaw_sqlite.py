@@ -23,10 +23,12 @@ is spelled ``total`` rather than ``totalTokens``.
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
+from swe_runner.trace_extraction import openclaw_sqlite
 from swe_runner.trace_extraction.openclaw_sqlite import (
     SqliteUsageError,
     build_usage_report,
@@ -121,6 +123,44 @@ def test_read_store_usage_sums_turns_and_defines_prompt_tokens_as_input_plus_cac
     assert usage.prompt_tokens == 4300
     assert usage.session_id == "session-1"
     assert usage.aggregate_agrees is True
+
+
+@pytest.mark.parametrize(("before", "after", "agrees"), [(11, 23, True), (23, 11, False)])
+def test_read_store_usage_compares_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: int, after: int, agrees: bool
+) -> None:
+    """A commit between queries must neither invent nor hide a disagreement."""
+    store = _write_store(
+        tmp_path / "store.sqlite",
+        turns=[{"input": 11, "output": 2, "cacheRead": 3}],
+        aggregate={"input": before, "output": 2, "cacheRead": 3, "total": before + 5},
+    )
+    read_turns = openclaw_sqlite._read_turns
+    with closing(sqlite3.connect(store)) as writer, monkeypatch.context() as patch:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+
+        def commit_after_turns(
+            connection: sqlite3.Connection, store_path: Path
+        ) -> tuple[str, list[openclaw_sqlite.TurnUsage]]:
+            result = read_turns(connection, store_path)
+            turn = _turn_event(input_tokens=23, output_tokens=2, cache_read=3)
+            aggregate = {"input": after, "output": 2, "cacheRead": 3, "total": after + 5}
+            event = json.dumps({"type": "model.completed", "data": {"usage": aggregate}})
+            with writer:
+                writer.execute("UPDATE transcript_events SET event_json = ? WHERE seq = 1", (turn,))
+                writer.execute("UPDATE trajectory_runtime_events SET event_json = ?", (event,))
+            return result
+
+        patch.setattr(openclaw_sqlite, "_read_turns", commit_after_turns)
+        usage = read_store_usage(store)
+
+    assert usage.input_tokens == 11
+    assert usage.aggregate_agrees is agrees
+    assert usage.reported is not None and usage.reported["input"] == before
+    latest = read_store_usage(store)
+    assert latest.input_tokens == 23
+    assert latest.aggregate_agrees is agrees
+    assert latest.reported is not None and latest.reported["input"] == after
 
 
 def test_read_store_usage_flags_a_disagreeing_aggregate_loudly(tmp_path: Path, caplog) -> None:
