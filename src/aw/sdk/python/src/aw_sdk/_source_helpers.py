@@ -231,6 +231,28 @@ def snapshot_input_arg(value: Any, snapshot_arg: Callable[[Any], Any] | None) ->
     raise AwError("source_input_snapshot_required")
 
 
+def capture_tool_args(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    snapshot_arg: Callable[[Any], Any] | None,
+) -> tuple[tuple[Any, ...], dict[str, Any], Exception | None]:
+    """Keep opaque arguments for a possible selector miss and isolate the rest."""
+    failure = None
+
+    def capture(value: Any) -> Any:
+        nonlocal failure
+        try:
+            return snapshot_input_arg(value, snapshot_arg)
+        except Exception as error:
+            if failure is None:
+                failure = error
+            return value
+
+    call_args = tuple(capture(arg) for arg in args)
+    call_kwargs = {key: capture(value) for key, value in kwargs.items()}
+    return call_args, call_kwargs, failure
+
+
 def snapshot_stream_chunk(value: Any) -> Any:
     """Deep-copy plain JSON chunks while preserving native objects for extract_result."""
     return deepcopy(value) if is_plain_json(value) else value

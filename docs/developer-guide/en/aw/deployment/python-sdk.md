@@ -323,6 +323,84 @@ finally:
   failures, and stop cleanly when the Task closes. The configured QwenPaw plugin
   uses this capability.
 
+### Share a tool between native and Python callbacks
+
+When both callbacks see the same tool, let the Service choose one owner for
+each phase. Use matching SDK and Service builds with a fixed, required
+`sdk/application` registration.
+Use explicit calls for these tools. In this mode, `wrap_tool` (including
+streams) and `instrument` with tool methods raise `sdk_tool_sources_unsupported`
+before installing a wrapper, even when the policy checks only results.
+Input-only instrumentation remains available. Keep automatic tool wrapping,
+reloadable sessions and optional fallback on the single-source path.
+
+Use a target without instrumentation profiles. The declaration describes
+capabilities. The application installs and verifies the actual callbacks.
+After admission, the SDK skips a tool phase locally when no step selects
+the tool. An implicit observer still requires a callback. If both phases
+are empty, a single-source wrapper passes the original arguments through.
+
+For a local skip, `before_tool` and `after_tool` report `coverage="checked"`
+when the phase has a Hook and the caller owns that phase. The SDK checked
+the tool selector locally. An absent phase or an unassigned caller gets
+`coverage="not_configured"`. If a step matches, the SDK rejects a missing
+or incorrect source ID before dispatch.
+
+This example models a native input check around a Python wrapper. Both
+phases are configured. Native code can block, and only Python can adopt input
+changes or filter the result. Pass your Service endpoint to `connect_tools`.
+Inside `async with connect_tools(endpoint) as source` and
+`async with source.session() as session`, call `await invoke(session, run, data, call_id)`
+with the async tool, its input dictionary and a unique call ID.
+
+```python
+from aw_sdk.sources import LanguageSource
+
+
+def connect_tools(endpoint):
+    return LanguageSource.create(
+        endpoint=endpoint, target="app", availability="required",
+        replace_input=True, replace_result=True, withhold_result=True,
+        native_tool_hooks={
+            "tool.before": {
+                "mode": "control", "effects": ["observe", "block"], "failure_actions": [],
+            },
+        },
+    )
+
+
+async def invoke(session, run, data, call_id):
+    owners = session.tool_owners
+
+    async def wrapped(args):
+        if owners["tool.before"] == "python":
+            _, args, _ = await session.before_tool(
+                "run", args, call_id=call_id, tool_source="python"
+            )
+        result = await run(args)
+        reply = await session.after_tool(
+            "run", args, result, call_id=call_id, tool_source="python"
+        )
+        return reply.get("replaced_result", result)
+
+    if owners["tool.before"] == "native":
+        _, data, _ = await session.before_tool(
+            "run", data, call_id=call_id, tool_source="native"
+        )
+    return await wrapped(data)
+```
+
+Read `session.tool_owners` on entry, or after `await session.prepare()` outside
+a context manager. The mapping is read-only. A blocking check selects
+`native` here. An input rewrite selects `python` for the entire before phase.
+Only Python declares the after phase. Pass each callback's own fixed ID and
+carry the same call ID and effective input across phases. Propagate every
+denial or failure without retrying the tool. Missing assignments prevent
+session entry, and a missing or wrong callback ID prevents dispatch.
+
+To restore single-source use, drain and close the source, remove
+`native_tool_hooks` and `tool_source`, then reconnect with one callback path.
+
 ## Cooperative control
 
 1. Install native callbacks first, then call `instance.listen(automatic=False)`

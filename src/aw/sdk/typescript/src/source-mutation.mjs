@@ -1,7 +1,9 @@
 /** Errors, input/result rewrites and strict stream helpers for sources.mjs. */
+import { randomUUID } from "node:crypto";
 import { admittedTaskId, runToolExecution } from "./execution-context.mjs";
 import {
   UNCLONEABLE,
+  captureToolArgs,
   cloneStrictPlainJson,
   defaultExtractInput,
   isAsyncGeneratorFunction,
@@ -30,18 +32,6 @@ export class SourceResultWithheld extends AwError {
     this.toolName = toolName;
     this.toolExecuted = true;
   }
-}
-
-export function routeHasStrictAfter(routes) {
-  const hooks = routes?.hooks;
-  if (!Array.isArray(hooks)) return false;
-  return hooks.some(
-    (hook) =>
-      hook &&
-      hook.event === "tool.after" &&
-      (hook.on_error === "withhold_result" ||
-        (hook.replace_result && hook.assurance !== "best_effort")),
-  );
 }
 
 export function isSyncGeneratorFunction(fn) {
@@ -295,9 +285,10 @@ async function deliverBufferedSync(
 }
 
 export async function deliverToolResult(session, result, opts) {
-  if (session._strictAfter())
+  const { toolName } = opts;
+  if (session._strictAfter(toolName))
     return deliverStrictToolResult(result, { ...opts, session });
-  if (!session._observeAfter()) return result;
+  if (!session._observeAfter(toolName)) return result;
   if (
     opts.bufferStream &&
     isLazyResult(result) &&
@@ -441,6 +432,7 @@ export function streamCollector({
 
 export async function* runToolStream({
   session,
+  toolName,
   receiver,
   fn,
   callArgs,
@@ -458,8 +450,8 @@ export async function* runToolStream({
   bufferStream,
 }) {
   const collector = streamCollector({
-    observeAfter: session._observeAfter(),
-    strictAfter: session._strictAfter(),
+    observeAfter: session._observeAfter(toolName),
+    strictAfter: session._strictAfter(toolName),
     bufferStream,
     maxStreamItems,
     maxStreamBytes: bufferStream ? maxStreamBytes : undefined,
@@ -473,7 +465,7 @@ export async function* runToolStream({
     return session._runAdmittedCall(async () => {
       await close();
       collector.finish();
-      if (session._observeAfter()) {
+      if (session._observeAfter(toolName)) {
         afterDecision = await observeResult(
           items,
           callId,
@@ -504,7 +496,7 @@ export async function* runToolStream({
   );
   try {
     for await (const item of stream) {
-      if (buffered || (items && session._observeAfter()))
+      if (buffered || (items && session._observeAfter(toolName)))
         collector.collect(item);
       if (!buffered) yield item;
     }
@@ -556,16 +548,42 @@ export function buildToolWrapper(
   const syncGen = isSyncGeneratorFunction(fn);
 
   function requireCheckedInput(callArgs, snapshot) {
-    if (!jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
+    if (snapshot !== undefined && !jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
       throw new AwError("source_input_mutated");
+  }
+
+  function unselected() {
+    const tools = session._tools;
+    return tools && !tools.before(toolName) && !tools.after(toolName);
   }
 
   async function admitCall(args) {
     const signal = extractSignal?.(...args);
-    let callArgs = args.map((arg) => snapshotInputArg(arg, snapshotArg));
-    const rawInput = inputOf(...callArgs);
-    const originalSnapshot = snapshotToolInput(rawInput);
-    const callId = extractCallId?.(...callArgs);
+    let { callArgs, failure } = captureToolArgs(args, snapshotArg);
+    let rawInput, originalSnapshot, callId, idFailure;
+    const skipAtEntry = unselected();
+    if (!skipAtEntry && !failure) {
+      try {
+        rawInput = inputOf(...callArgs);
+        originalSnapshot = snapshotToolInput(rawInput);
+      } catch (error) {
+        failure = { error };
+      }
+    }
+    if (failure && session._tools && !skipAtEntry) throw failure.error;
+    try {
+      callId = extractCallId?.(...callArgs);
+    } catch (error) {
+      idFailure = { error };
+    }
+    await session.prepare(signal);
+    const skip = unselected();
+    if (!skip && failure) throw failure.error;
+    if (idFailure) throw idFailure.error;
+    if (skip) {
+      const resolvedCall = validateIdentity(callId ?? randomUUID());
+      return { resolvedCall, signal, callArgs, runNative: nativeStep(resolvedCall) };
+    }
     const {
       callId: resolvedCall,
       input: snapshot,
@@ -583,14 +601,17 @@ export function buildToolWrapper(
       if (!jsonEqual(snapshotToolInput(inputOf(...callArgs)), snapshot))
         throw new AwError("source_input_replace_mismatch");
     }
+    return { resolvedCall, snapshot, signal, callArgs, runNative: nativeStep(resolvedCall) };
+  }
+
+  function nativeStep(resolvedCall) {
     const identity = {
       taskId: admittedTaskId(session.task),
       sessionId,
       callId: resolvedCall,
       toolName,
     };
-    const runNative = (action) => runToolExecution(identity, action);
-    return { resolvedCall, snapshot, signal, callArgs, runNative };
+    return (action) => runToolExecution(identity, action);
   }
 
   async function observeResult(
@@ -624,6 +645,7 @@ export function buildToolWrapper(
         await admitCall(args);
       yield* runToolStream({
         session,
+        toolName,
         receiver: this,
         fn,
         callArgs,
@@ -649,11 +671,12 @@ export function buildToolWrapper(
     session._requireOpen();
     signal?.throwIfAborted();
     requireCheckedInput(callArgs, snapshot);
-    if (syncGen && session._strictAfter() && !bufferStream)
+    if (syncGen && session._strictAfter(toolName) && !bufferStream)
       throw new AwError("source_stream_withhold_requires_buffering");
     return session._runAdmittedCall(async () => {
       const result = await runNative(() => nativeAwaitable(fn.apply(this, callArgs)));
       return deliverToolResult(session, result, {
+        toolName,
         runNative,
         observeResult,
         callId: resolvedCall,
