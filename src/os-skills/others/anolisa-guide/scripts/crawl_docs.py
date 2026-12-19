@@ -136,10 +136,14 @@ def extract_markdown(html, url):
             target = tag.get(attribute)
             if isinstance(target, str) and target:
                 try:
-                    tag[attribute] = urljoin(BASE_URL + url, target).replace(" ", "%20")
+                    resolved = urljoin(BASE_URL + url, target).replace(" ", "%20")
                 except ValueError:
                     # Keep malformed source targets rather than aborting the page.
                     continue
+                # In Markdown's <...> form, parentheses are literal even when unpaired.
+                if "(" in resolved or ")" in resolved:
+                    resolved = f"<{resolved}>"
+                tag[attribute] = resolved
 
     _separate_cell_paragraphs(markdown_body)
 
