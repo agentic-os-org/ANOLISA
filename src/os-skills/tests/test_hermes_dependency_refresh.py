@@ -109,6 +109,17 @@ install_deps
         self.assertEqual(self.rerun(), ["."])
         self.assertEqual(self.rerun(), [])
 
+    def test_manifest_change_leaves_unrecognized_venv_untouched(self) -> None:
+        occupied = self.checkout / "venv"
+        (occupied / "bin/python").unlink()
+        notes = occupied / "notes"
+        notes.write_text("keep me")
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+
+        self.assertEqual(self.rerun(interrupted=True), [])
+        self.assertEqual(notes.read_text(), "keep me")
+        self.assertFalse((occupied / ".hermes-deps-pending").exists())
+
     def test_retry_failed_refresh_after_the_pull_already_succeeded(self) -> None:
         local = self.checkout / "local.txt"
         local.write_text("user changes\n")
