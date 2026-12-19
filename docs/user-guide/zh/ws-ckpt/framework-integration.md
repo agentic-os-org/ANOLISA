@@ -56,6 +56,14 @@ OpenClaw 插件要求 OpenClaw >= 2026.4.24。在 2026.2.13 到 <2026.4.24 的�
 
 若授权保存后重启失败，安装器会再次检查 gateway 状态。服务已停止或被移除，且没有 gateway 监听时，安装仍会成功退出并提示下次启动生效。配置非法、健康检查超时或 gateway 状态无法核实仍会导致非零退出；插件保持启用，权限也保留在磁盘上。恢复 gateway 服务后，请在空闲时使用相同的 `OPENCLAW_STATE_DIR` 和 `OPENCLAW_CONFIG_PATH` 设置，重新运行 `ws-ckpt plugin install --runtime openclaw`。重装会读取已保存的权限并重试重启。
 
+配置好工作区后，如果 OpenClaw CLI 支持运行时检查，可在同一配置环境下执行以下命令核对工具注册情况。此操作会加载插件，可能触发工作区初始化。
+
+```bash
+openclaw plugins inspect ws-ckpt --runtime --json
+```
+
+确认 `plugin.toolNames` 列出了全部 7 个 `ws-ckpt-*` 工具，其中应包含 `ws-ckpt-status`。即使工具注册失败，插件状态也可能显示为 `loaded`。若诊断信息提到 `contracts.tools`，请检查已安装的 `openclaw.plugin.json` 是否声明了这些工具。仅修改允许列表无法补齐缺失的声明。
+
 ## 自然语言用法（Agent 驱动）
 
 安装 ws-ckpt skill 后，Agent 可通过自然语言操作检查点：
