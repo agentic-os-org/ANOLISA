@@ -1,5 +1,7 @@
 """Built-in regex and validator based PII detector."""
 
+import base64
+import binascii
 import re
 
 from agent_sec_cli.pii_checker.detectors.base import PiiCandidate
@@ -197,7 +199,20 @@ _JWT_RE = re.compile(
 _API_KEY_RE = re.compile(
     r"\b(?:sk|pk|rk|gh[pousr]|xox[baprs])[-_][A-Za-z0-9_=-]{16,}\b"
 )
-_BEARER_RE = re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\b(Bearer)\s+([A-Za-z0-9._~+/=-]{16,})", re.IGNORECASE)
+_AUTH_HEADER = r"(?<![\w.-])(?:Proxy-)?Authorization[ \t]*:[ \t]*"
+_AUTH_TOKEN_RE = re.compile(
+    _AUTH_HEADER + r"(Basic|Negotiate)[ \t]+([A-Za-z0-9+/]++={0,2})(?![\w+/=-])",
+    re.IGNORECASE | re.ASCII,
+)
+# Digest values can contain quoted commas and escaped quotes. Keep the entire
+# parameter list in one span without backtracking through earlier parameters.
+_DIGEST_PARAM = r'[\w*-]+[ \t]*=[ \t]*(?:"(?:[^"\\\r\n]++|\\[^\r\n])*+"|[^\s,"]++)'
+_DIGEST_RE = re.compile(
+    _AUTH_HEADER
+    + rf"(Digest)[ \t]+({_DIGEST_PARAM}(?:[ \t]*,[ \t]*{_DIGEST_PARAM})*+)",
+    re.IGNORECASE | re.ASCII,
+)
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]+?-----END \1-----"
 )
@@ -210,6 +225,15 @@ _SECRET_FIELD_RE = re.compile(
     r"'(?P<single_value>[^\s\"',;，；：]{8,})'|"
     r"(?P<bare_value>[^\s\"',;，；：]{8,}))"
 )
+
+
+def _is_basic_credential(value: str) -> bool:
+    """Distinguish base64 user:password pairs from prose like Basic auth."""
+    try:
+        padded = value + "=" * (-len(value) % 4)
+        return b":" in base64.b64decode(padded, validate=True)
+    except binascii.Error:
+        return False
 
 
 def _context_window(
@@ -432,19 +456,26 @@ class RegexPiiDetector:
             )
 
     def _detect_bearer_tokens(self, text: str, candidates: list[PiiCandidate]) -> None:
-        for match in _BEARER_RE.finditer(text):
-            value = match.group(1)
-            span = match.span(1)
-            self._add_candidate(
-                candidates,
-                pii_type="bearer_token",
-                value=value,
-                span=span,
-                confidence=_score_with_context(
-                    text, *span, _BASE_CONFIDENCE["bearer_token"]
-                ),
-                metadata={"context": "bearer"},
-            )
+        for pattern in (_BEARER_RE, _AUTH_TOKEN_RE, _DIGEST_RE):
+            for match in pattern.finditer(text):
+                scheme = match.group(1).lower()
+                value = match.group(2)
+                if scheme == "basic" and not _is_basic_credential(value):
+                    continue
+                # A single short word in "Negotiate with ..." is not a ticket.
+                if scheme == "negotiate" and len(value) < 8:
+                    continue
+                span = match.span(2)
+                self._add_candidate(
+                    candidates,
+                    pii_type="bearer_token",
+                    value=value,
+                    span=span,
+                    confidence=_score_with_context(
+                        text, *span, _BASE_CONFIDENCE["bearer_token"]
+                    ),
+                    metadata={"context": scheme},
+                )
 
     def _detect_secret_fields(self, text: str, candidates: list[PiiCandidate]) -> None:
         for match in _SECRET_FIELD_RE.finditer(text):
@@ -606,7 +637,7 @@ class RegexPiiDetector:
                 continue
 
             base = _BASE_CONFIDENCE["email"]
-            metadata = {"validator": "email_syntax"}
+            metadata: dict[str, object] = {"validator": "email_syntax"}
             if _is_remote_identity_context(text, *match.span(), command_start):
                 base = _BASE_CONFIDENCE["email_low_confidence_context"]
                 metadata["context"] = "remote_identity"
