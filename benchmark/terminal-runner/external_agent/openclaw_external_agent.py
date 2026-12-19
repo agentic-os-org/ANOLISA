@@ -93,9 +93,9 @@ import select
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
-from functools import partial
 from typing import Any
 
 from harbor.agents.base import BaseAgent
@@ -686,12 +686,7 @@ class OpenClawExternalAgent(BaseAgent):
                 "new" if not oc_session_id else oc_session_id[:8],
             )
 
-            # Run OpenClaw via subprocess in thread pool (avoids asyncio pipe
-            # issues).
-            loop = asyncio.get_event_loop()
-            returncode, stdout_text, stderr_text = await loop.run_in_executor(
-                None, partial(self._sync_run_openclaw, cmd, self._extra_env)
-            )
+            returncode, stdout_text, stderr_text = await self._run_openclaw(cmd)
 
             parsed = self._parse_openclaw_response(stdout_text, stderr_text)
             parsed_label = "dict" if isinstance(parsed, dict) else type(parsed).__name__
@@ -723,9 +718,7 @@ class OpenClawExternalAgent(BaseAgent):
                     "%s: iteration %d | API hang detected, retrying",
                     _LOG_PREFIX, iteration,
                 )
-                returncode, stdout_text, stderr_text = await loop.run_in_executor(
-                    None, partial(self._sync_run_openclaw, cmd, self._extra_env)
-                )
+                returncode, stdout_text, stderr_text = await self._run_openclaw(cmd)
                 parsed = self._parse_openclaw_response(stdout_text, stderr_text)
                 is_api_hang = (
                     "no stdout for" in stderr_text
@@ -1187,9 +1180,43 @@ class OpenClawExternalAgent(BaseAgent):
     # OpenClaw subprocess runner
     # ==================================================================
 
+    async def _run_openclaw(self, cmd: list[str]) -> tuple[int, str, str]:
+        """Keep cancellation scoped to one invocation, including a retry."""
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def invoke() -> tuple[int, str, str]:
+            started.set()
+            if cancelled.is_set():
+                return -1, "", ""
+            return self._sync_run_openclaw(cmd, self._extra_env, cancelled)
+
+        worker = asyncio.get_running_loop().run_in_executor(None, invoke)
+        try:
+            # Cancelling the asyncio future alone leaves a running thread alive.
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            if not started.is_set():
+                # Do not wait for a free executor slot. A racing start sees
+                # the cancellation before launching OpenClaw.
+                worker.cancel()
+            else:
+                # A second cancellation during shutdown must not detach the
+                # worker. Keep the original cancellation as the trial outcome.
+                cleanup = asyncio.gather(worker, return_exceptions=True)
+                while not cleanup.done():
+                    try:
+                        await asyncio.shield(cleanup)
+                    except asyncio.CancelledError:
+                        continue
+            raise
+
     @staticmethod
     def _sync_run_openclaw(
-        cmd: list[str], extra_env: dict[str, str] | None = None,
+        cmd: list[str],
+        extra_env: dict[str, str] | None = None,
+        cancelled: threading.Event | None = None,
     ) -> tuple[int, str, str]:
         """Run OpenClaw with real-time output streaming and safety guards.
 
@@ -1247,6 +1274,10 @@ class OpenClawExternalAgent(BaseAgent):
             start = time.monotonic()
             while True:
                 elapsed = time.monotonic() - start
+
+                if cancelled is not None and cancelled.is_set():
+                    _kill_process_tree(proc)
+                    break
 
                 # Guard 1: total timeout.
                 if elapsed >= total_timeout_sec:
