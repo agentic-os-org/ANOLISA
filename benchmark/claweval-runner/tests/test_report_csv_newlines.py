@@ -261,6 +261,69 @@ class TestReportCsvNewlines(unittest.TestCase):
         self.run_cached_analyze()
         self.assert_csv_records(self.run_output / "summary.csv")
 
+    def test_analyze_rejects_stale_counts_before_replacing_reports(self) -> None:
+        summary = self.trace_dir / "batch_summary.json"
+        counts = {
+            "tasks": 1,
+            "trials_per_task": 2,
+            "pass_at_2": 1,
+            "pass_hat_2": 0,
+            "errored": 0,
+        }
+        self.run_output.mkdir(parents=True)
+        previous = self.run_output / "report.json"
+        previous.write_bytes(b"previous")
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        for field, stale in (
+            ("tasks", 2),
+            ("trials_per_task", 3),
+            ("pass_at_2", 0),
+            ("pass_hat_2", 1),
+            ("errored", 1),
+        ):
+            with self.subTest(field=field):
+                original = json.dumps({**counts, field: stale}).encode()
+                summary.write_bytes(original)
+                result = self.run_cli("analyze.py", *args, expected_returncode=1)
+                self.assertIn(field.encode(), result.stderr)
+                self.assertEqual(summary.read_bytes(), original)
+                self.assertEqual(previous.read_bytes(), b"previous")
+                self.assertEqual(list(self.run_output.iterdir()), [previous])
+
+        summary.write_text(json.dumps(counts), encoding="utf-8")
+        self.run_cli("analyze.py", *args)
+        self.assertEqual(json.loads(previous.read_bytes())["summary"]["passed_trials"], 1)
+        self.assertEqual(
+            (self.run_output / summary.name).read_bytes(), summary.read_bytes()
+        )
+
+    def test_analyze_counts_partial_trial_errors_once_per_task(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data[0]["trials"][1]["error"] = "timeout"
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        summary.write_bytes(b'{"errored": 1, "trials_per_task": 2, "pass_at_2": 1}')
+        self.run_cli(
+            "analyze.py", "-t", str(self.trace_dir), "-o", str(self.trace_dir.parent)
+        )
+        self.assertEqual(json.loads(summary.read_bytes())["errored"], 1)
+
+    def test_empty_worker_does_not_hide_known_counts(self) -> None:
+        data = json.loads(self.input_file.read_bytes())
+        data[0]["trials"][1]["error"] = "timeout"
+        data.append({"task_id": "T002", "error": "worker unavailable", "trials": []})
+        self.input_file.write_text(json.dumps(data), encoding="utf-8")
+        summary = self.trace_dir / "batch_summary.json"
+        args = ("-t", str(self.trace_dir), "-o", str(self.output_base))
+        for key, value in (("errored", 0), ("pass_at_2", 0), ("pass_hat_2", 2)):
+            with self.subTest(key=key):
+                summary.write_text(json.dumps({"trials_per_task": 2, key: value}))
+                result = self.run_cli("analyze.py", *args, expected_returncode=1)
+                self.assertIn(key.encode(), result.stderr)
+                self.assertFalse(self.run_output.exists())
+        summary.write_bytes(b'{"errored": 2, "trials_per_task": 2, "pass_at_2": 1}')
+        self.run_cli("analyze.py", *args)
+
     def test_analyze_keeps_the_batch_summary_when_reporting_in_place(self) -> None:
         self.output_base = self.trace_dir.parent
         self.run_output = self.trace_dir

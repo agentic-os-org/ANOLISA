@@ -43,6 +43,7 @@ import hashlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from report_formatting import (
@@ -330,6 +331,46 @@ def load_reports(report_dir: str) -> dict:
     return reports
 
 
+def checked_batch_summary(path: Path, data: list) -> bytes | None:
+    """Check only counters supported by the recorded trial evidence."""
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    summary = json.loads(payload)
+    if not isinstance(summary, dict):
+        raise ValueError("expected a JSON object")
+
+    def check(key: str, count: int, unknown: int = 0) -> None:
+        if key not in summary:
+            return
+        value = summary[key]
+        if type(value) is not int or not count <= value <= count + unknown:
+            raise ValueError(f"{key} disagrees with batch_results.json")
+
+    check("tasks", len(data))
+    check("total_tasks", len(data))
+    # A legacy worker failure can have no trials. It cannot erase the
+    # lower bound established by other tasks or prove an exact total.
+    groups = [task["trials"] for task in data if task.get("trials")]
+    errors = sum(any(t.get("error") for t in group) for group in groups)
+    check("errored", errors, len(data) - len(groups))
+
+    k = summary.get("trials_per_task")
+    if type(k) is int and k > 0:
+        if any(len(group) != k for group in groups):
+            raise ValueError("trials_per_task disagrees with batch_results.json")
+        passes = [
+            sum(t["passed"] for t in group)
+            for group in groups
+            if all(isinstance(t.get("passed"), bool) for t in group)
+        ]
+        unknown = len(data) - len(passes)
+        check(f"pass_at_{k}", sum(n > 0 for n in passes), unknown)
+        check(f"pass_hat_{k}", passes.count(k), unknown)
+    return payload
+
+
 def build_structured_data(data: list, reports: dict, trace_name: str) -> dict:
     """Build structured JSON for AI consumption."""
     sorted_data = sorted(data, key=lambda t: t["task_id"])
@@ -512,6 +553,21 @@ Examples:
             )
             sys.exit(1)
 
+    batch_results_path = os.path.join(trace_dir, "batch_results.json")
+    if not os.path.exists(batch_results_path):
+        print(f"Error: batch_results.json not found in: {trace_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
+    with open(batch_results_path) as f:
+        data = json.load(f)
+
+    batch_summary_src = Path(trace_dir) / "batch_summary.json"
+    try:
+        summary_bytes = checked_batch_summary(batch_summary_src, data)
+    except (OSError, ValueError) as error:
+        sys.exit(f"Error: batch_summary.json: {error}. Check the batch before exporting.")
+
     # Setup output directory: use trace directory name under output_base
     output_base = args.output_dir or "results"
     output_dir = os.path.join(output_base, trace_name)
@@ -530,16 +586,6 @@ Examples:
     elif any(report_dir.glob("*.json")):
         # Archived batches can retain their own reports after removing raw traces.
         print("Found existing reports, skipping generation.", file=sys.stderr)
-
-    # Step 2: Load batch results
-    batch_results_path = os.path.join(trace_dir, "batch_results.json")
-    if not os.path.exists(batch_results_path):
-        print(f"Error: batch_results.json not found in: {trace_dir}", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"Step 2: Reading {batch_results_path}", file=sys.stderr)
-    with open(batch_results_path) as f:
-        data = json.load(f)
 
     # Step 3: Load reports and build summary
     print(f"Step 3: Building summary table...", file=sys.stderr)
@@ -582,15 +628,20 @@ Examples:
         json.dump(structured, f, indent=2, ensure_ascii=False)
 
     # The output base can be the parent of the trace directory.
-    batch_summary_src = Path(trace_dir) / "batch_summary.json"
     batch_summary_dst = Path(output_dir) / "batch_summary.json"
-    if batch_summary_src.exists() and (
+    if summary_bytes is not None and (
         not batch_summary_dst.exists()
         or not batch_summary_src.samefile(batch_summary_dst)
     ):
-        import shutil
-
-        shutil.copy2(batch_summary_src, batch_summary_dst)
+        # A resumed run can replace the source while the judge is running.
+        stream = tempfile.NamedTemporaryFile(dir=output_dir, delete=False)
+        temporary = Path(stream.name)
+        try:
+            with stream:
+                stream.write(summary_bytes)
+            temporary.replace(batch_summary_dst)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     print(f"\nResults saved to: {output_dir}/")
     print(f"  Summary:  {txt_path}")
