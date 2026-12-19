@@ -17,6 +17,7 @@ mod hermes_convert;
 #[cfg(test)]
 mod hermes_tests;
 pub mod qoder;
+pub mod qwen;
 pub mod store;
 
 pub use store::{
@@ -199,6 +200,12 @@ fn process_session(
     let is_gemini =
         !is_codex && (session.source == "gemini-cli" || gemini::is_gemini_chat(&events));
     let is_cline = !is_codex && !is_gemini && cline::is_cline_task(&events);
+    let is_qwen = !is_codex && !is_gemini && !is_cline && qwen::is_qwen_chat(&events);
+    if session.source == qwen::SOURCE && !is_qwen {
+        // Qwen Code can create the transcript before the first conversation record.
+        let _ = store.set_file_state(&file_path, file_size, file_mtime_ns);
+        return Ok(false);
+    }
     if is_cline {
         cline::try_append_ui_records(&session.path, &mut events)?;
     }
@@ -208,6 +215,8 @@ fn process_session(
         gemini::convert_gemini_events(&events, &session.source)?
     } else if is_cline {
         cline::convert_cline_events(&events, &session.source)?
+    } else if is_qwen {
+        qwen::convert_qwen_events(&events, &session.project)?
     } else {
         atif::convert_qoder_events(&events, &session.source)?
     };
@@ -221,10 +230,10 @@ fn process_session(
         .and_then(serde_json::Value::as_array)
         .is_some_and(|results| !results.is_empty());
     if trajectory.steps.is_empty() && !has_unmatched_results {
-        if is_gemini
-            && complete
+        if complete
             && matches!(content, std::borrow::Cow::Borrowed(_))
-            && gemini::explicitly_cleared(&events)
+            && ((is_gemini && gemini::explicitly_cleared(&events))
+                || (is_qwen && qwen::explicitly_rewound(&events)))
         {
             // A successful rewind can remove every turn. The previous
             // snapshot must not survive under the new file fingerprint.
@@ -248,6 +257,8 @@ fn process_session(
         gemini::extract_private_metadata(&events, &session.project)
     } else if is_cline {
         cline::extract_private_metadata(&events, &session.project)
+    } else if is_qwen {
+        Default::default()
     } else {
         qoder::extract_private_metadata(&events, &session.project)
     };
@@ -287,7 +298,11 @@ fn process_session(
         last_user_message,
         atif_json,
         project,
-        source: session.source.clone(),
+        source: if is_qwen {
+            qwen::SOURCE.into()
+        } else {
+            session.source.clone()
+        },
         is_subagent: session.is_subagent
             || (session.source == "codex" && codex::is_subagent(&events)),
         file_path,

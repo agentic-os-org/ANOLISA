@@ -250,6 +250,9 @@ macOS 构建不含 eBPF，只有两个命令：
 | `agentsight trace` | 仅轨迹采集：扫描本地 Agent JSONL 会话文件，转换为 ATIF v1.7 存入 `trajectories.db` |
 | `agentsight serve` | 基于该数据库提供 Dashboard 与轨迹查看 |
 
+[Qwen Code](integrations.md) 的默认轨迹采集和本地预览都使用 `~/.qwen/projects`。
+可以通过 `QWEN_RUNTIME_DIR` 或 `QWEN_HOME` 指定其他位置。
+
 ```bash
 cd src/agentsight && make build-mac
 ./target/release/agentsight trace     # 终端 1
