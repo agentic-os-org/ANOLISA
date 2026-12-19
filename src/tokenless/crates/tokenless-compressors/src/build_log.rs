@@ -7,6 +7,7 @@ mod classify;
 mod ctest;
 mod gradle;
 mod maven;
+mod node_tap;
 mod pnpm;
 mod scope;
 mod template;
@@ -414,6 +415,7 @@ fn render_marker(
 
 #[derive(Debug, Clone, Copy)]
 enum Stage1Selection {
+    NodeTap,
     Pnpm,
     Maven,
     Gradle,
@@ -476,6 +478,10 @@ fn plan_stage1(
     mode: BuildLogMode,
 ) -> Stage1Plan {
     match route {
+        DetectedRoute::Stage1(Stage1Selection::NodeTap) => Stage1Plan {
+            layouts: node_tap::plan(lines, diagnostic_mask),
+            residual: ResidualPolicy::KeepResidual,
+        },
         DetectedRoute::Stage1(Stage1Selection::Pnpm) => {
             let plan = pnpm::plan(lines);
             let mut layouts = plan.layouts;
@@ -701,6 +707,14 @@ fn detect_log(input: &str) -> DetectedLog {
 
 fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
     let mut sample = sample_lines(input);
+    // The complete TAP envelope takes precedence over package-manager
+    // progress printed by a test. The reporter can use either LF or CRLF.
+    if node_tap::detect(&sample) {
+        return DetectedLog {
+            route: Some(DetectedRoute::Stage1(Stage1Selection::NodeTap)),
+            sample,
+        };
+    }
     let maven = maven::detect(&sample);
     let gradle = gradle::detect(&sample);
     let ctest = ctest::detect(&sample);
