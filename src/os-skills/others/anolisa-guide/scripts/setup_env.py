@@ -14,10 +14,20 @@ SKILL.md 指导:
     在执行 check_docs.py 前，AI 应先调用此脚本确保环境就绪
 """
 
+from __future__ import annotations
+
+import os
 import subprocess
 import sys
 import shutil
+import time
 from pathlib import Path
+from typing import Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 
 
 # 用户缓存目录
@@ -35,6 +45,50 @@ DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify"]
 # 子进程超时配置（秒）
 VENV_CREATE_TIMEOUT = 60
 PIP_INSTALL_TIMEOUT = 120
+VENV_LOCK_TIMEOUT = 120.0
+INHERITED_LOCK_FD_ENV = "ANOLISA_GUIDE_LOCK_FD"
+
+
+def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[Optional[int], bool]:
+    if fcntl is None:
+        return -1, False
+    deadline = time.monotonic() + max(0.0, VENV_LOCK_TIMEOUT if timeout is None else timeout)
+    waited = False
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    while True:
+        fd = os.open(str(lock_dir), flags)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd, waited
+        except BlockingIOError:
+            os.close(fd)
+        except Exception:
+            os.close(fd)
+            raise
+        if time.monotonic() >= deadline:
+            return None, True
+        waited = True
+        time.sleep(0.05)
+
+
+def inherited_dir_lock_matches(lock_dir: Path, env_var: str = INHERITED_LOCK_FD_ENV) -> bool:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw.isdigit():
+        return False
+    try:
+        fs, ds = os.fstat(int(raw)), os.lstat(str(lock_dir))
+    except OSError:
+        return False
+    return fs.st_dev == ds.st_dev and fs.st_ino == ds.st_ino
+
+
+def release_dir_lock(fd) -> None:
+    if fd is not None and fd >= 0:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def _has_safe_venv_dirs() -> bool:
@@ -163,6 +217,28 @@ def main():
             print("NOT_READY")
             sys.exit(1)
     
+    if not args.force and check_venv():
+        print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
+        sys.exit(0)
+    if VENV_DIR.parent.is_symlink() or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()):
+        print(f"[失败] 虚拟环境父目录不安全: {VENV_DIR.parent}")
+        sys.exit(1)
+    try:
+        VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd, _ = acquire_dir_lock(VENV_DIR.parent)
+    except OSError as e:
+        print(f"[失败] 无法锁定或创建虚拟环境父目录: {e}")
+        sys.exit(1)
+    if lock_fd is None:
+        print(f"[失败] 虚拟环境正被其他进程更新，等待超时: {VENV_DIR}")
+        sys.exit(1)
+    try:
+        _run_locked_setup(args)
+    finally:
+        release_dir_lock(lock_fd)
+
+
+def _run_locked_setup(args):
     # 强制重建
     if args.force:
         if VENV_DIR.parent.is_symlink() or (
