@@ -539,7 +539,14 @@ def frozen_matrix_qps(results: Path | None) -> list[int] | None:
         )
     except (OSError, UnicodeError, ValueError):
         return None
-    matrix = value.get("matrix_qps") if isinstance(value, dict) else None
+    schema_version = value.get("schema_version") if isinstance(value, dict) else None
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != 1
+    ):
+        return None
+    matrix = value.get("matrix_qps")
     if (
         isinstance(matrix, list)
         and len(matrix) == 5
@@ -630,9 +637,12 @@ def audit_campaign(
         capacities.get(version, {}).get("maximum_sustainable_qps")
         for version in VERSIONS
     ]
+    # Derive the frozen levels once even when capacity evidence is incomplete,
+    # so diagnostics and matrix_rows agree on the planned labels.
+    resolved_matrix_qps = matrix_qps_levels(campaign_data, capacities, results)
     if all(positive_int(value) for value in maxima):
         common = min(maxima)
-        matrix_qps = matrix_qps_levels(campaign_data, capacities, results)
+        matrix_qps = resolved_matrix_qps
         soak_qps = max(resolution, int(common * 0.8 / resolution) * resolution)
         lower_versions = [
             capacities[version]
@@ -747,7 +757,7 @@ def audit_campaign(
     expected_matrix_labels = {
         (candidate, f"qps-{qps}")
         for candidate in VERSIONS
-        for qps in matrix_qps
+        for qps in resolved_matrix_qps
     }
     if expected_matrix_labels:
         for path, run in items:
