@@ -48,7 +48,7 @@ Choose your integration path from this table:
 | Scenario | Packages | Workflow |
 | --- | --- | --- |
 | Custom Python or Node.js Agent (no Rust Adapter) | Core package only | Instrument input and tool methods with `LanguageSource` ([Framework-free integration](#framework-free-integration)). |
-| Existing MCP client without editing call sites | Core package only | Enable a builtin profile and launch with `aw run` or `aw instance setup` ([Builtin instrumentation profiles](#builtin-instrumentation-profiles)). |
+| Existing MCP client without editing call sites | Core package only | Enable a builtin profile and launch with `aw run`, `aw instance exec`, or `aw instance setup` ([Builtin instrumentation profiles](#builtin-instrumentation-profiles)). |
 | Resident framework application | Core + matching adapter | Compile a Descriptor with `aw config descriptor`, start natively, and run `aw connect --sdk-pid` ([Deployment Descriptor](#deployment-descriptor)). |
 
 If your policy uses `aw/v1alpha2`, pass `--write-config /absolute/aw-effective.json`
@@ -293,14 +293,18 @@ spec:
       sdk: {profiles: [mcp.client.ts]}
 ```
 
-2. Choose managed launch or application-owned startup:
+2. Set `config` to the absolute configuration path and `target` to the SDK target.
+   Choose a launch method.
 
-   - **Managed launch (`aw run`)**: Set `config` to the absolute configuration
-     path and `target` to the SDK target, then run
+   - **Managed launch**. Run
      `aw run --config "$config" --agent "$target"`. AW launches the application
      in `required` mode, owns the preload files and process group, and deletes
      preload files on exit. If the process exits without confirming SDK drain,
      `aw run` reports `source_cleanup_unconfirmed` and exits nonzero.
+   - **Direct launch**. Set `directory` to the absolute path of a new private directory.
+     Run [`aw instance exec --config "$config" --agent "$target" --directory "$directory"`](../../../../user-guide/en/aw/cli-reference.md#aw-instance-exec).
+     The application keeps the supervised PID. The SDK connects automatically.
+     AW does not check readiness or cleanup receipts. Remove the directory after the application exits.
    - **Application-owned startup (`aw instance setup`)**: Set `directory` to an
      absolute private directory and generate bootstrap entries:
 
@@ -388,7 +392,7 @@ sha256sum /opt/app/profiles/tools.json
 
 3. Reference the file path and SHA-256 digest in
    [`sdk.profile_files`](../../../../user-guide/en/aw/configuration.md#pin-application-tool-functions),
-   then launch with `aw run` or `aw instance setup` as shown above.
+   then launch with `aw run`, `aw instance exec`, or `aw instance setup` as shown above.
 4. Trigger a denied call through the application entrypoint and verify that the
    wrapped tool produces no side effects.
 

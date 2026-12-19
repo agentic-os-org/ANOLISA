@@ -272,15 +272,21 @@ fn startup_lock_obeys_deadline_and_rejects_symlink_replacement() {
     let fixture = Fixture::new();
     let cancelled = AtomicBool::new(false);
     let lock = |deadline| files::lock(&fixture.0, deadline, &cancelled);
+    let probe = || files::lock_existing(&fixture.0, Instant::now() + Duration::from_millis(30));
+    assert!(probe().unwrap().is_none());
+    assert!(!fixture.0.join("launch.lock").exists());
     let held = lock(Instant::now() + Duration::from_secs(1)).unwrap();
+    assert!(probe().is_err());
     let started = Instant::now();
     assert!(lock(started + Duration::from_millis(30)).is_err());
     assert!(started.elapsed() < Duration::from_secs(1));
     drop(held);
+    assert!(probe().unwrap().is_some());
     fs::remove_file(fixture.0.join("launch.lock")).unwrap();
     let target = fixture.0.join("target");
     fs::write(&target, b"do not change").unwrap();
     symlink(&target, fixture.0.join("launch.lock")).unwrap();
+    assert!(probe().is_err());
     assert!(lock(Instant::now() + Duration::from_secs(1)).is_err());
     assert_eq!(fs::read(target).unwrap(), b"do not change");
 }

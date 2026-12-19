@@ -54,6 +54,7 @@ aw config init --help
 | `aw commands` | Enumerate public commands and optional machine-readable metadata |
 | `aw completion` | Print a shell completion script |
 | `aw instance setup` | Install startup assets in a selected private directory |
+| `aw instance exec` | Replace AW with the configured SDK application in the same process |
 | `aw instance prepare` | Prepare the calling application's native factory and registration |
 | `aw instance release` | Release the owner's registration and staged assets |
 | `aw instance list` | Discover applications with installed cooperative SDK support |
@@ -353,6 +354,35 @@ Removed legacy commands (update scripts before upgrading AW):
 | `aw instance update` | `aw update` |
 
 Hidden internal commands (`aw hook`, `aw bridge`, `aw scope`) are invoked only by Adapters with version-matched private bindings and are omitted from `aw commands` and shell completion. Never handcraft calls or share bindings between workers; use the managed factories in [Agent guides](../../../developer-guide/en/aw/native-agents.md).
+
+## `aw instance exec`
+
+```text
+aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
+```
+
+Select an SDK target with instrumentation profiles. The default configuration is `./aw.yaml`.
+For Python profiles, set `argv` to start `python`, `python3`, or a versioned interpreter such as `python3.12`.
+You can specify a path or use a plain `env` prefix, as in `[/usr/bin/env, python3, app.py]`.
+AW rejects other launchers, `env` options, and variable assignments.
+The preload uses `PYTHONPATH` to load `sitecustomize.py`. AW rejects `-I`, `-E`, and `-S` as interpreter options.
+After the script, module, or command, these values pass to the application unchanged.
+Use `--binding` to specify a deployment binding for an `aw/v1alpha2` short policy.
+For each launch, specify a fresh directory that you own with mode `0700`.
+AW creates the directory if necessary. After the application exits, remove the directory and its files manually.
+
+The application replaces AW and keeps its PID and current working directory.
+AW appends the arguments after `--` to the configured `argv` as literal values.
+The SDK preload connects directly to the service. No launcher remains to check readiness or a `.closed` cleanup receipt.
+
+Run the service and the application as the same user in the same PID namespace.
+For `on_demand` startup, run `aw instance exec` under an init process that runs as PID 1 and reaps orphaned processes.
+If `aw instance exec` runs as PID 1, it has no ancestor reaper in that namespace and cannot use a service.
+If `aw instance exec` is a child subreaper (`PR_SET_CHILD_SUBREAPER`), it can only reuse a service outside its process subtree.
+For this subreaper, start a matching service separately with `aw service serve` in either `on_demand` or `external` mode.
+AW rejects direct children and indirect descendants.
+If AW cannot use a service, a `required` policy stops the launch before `exec`.
+With `native_fallback`, the application starts without the profile preload.
 
 ## `aw instance setup`, `prepare`, and `release`
 

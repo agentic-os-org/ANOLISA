@@ -40,7 +40,7 @@ AW 与 Provider 需单独安装；这些候选语言包不会升级 AW。
 | 场景 | 安装包 | 操作流程 |
 | --- | --- | --- |
 | 自研 Python 或 Node.js Agent（零 Rust Adapter） | 仅核心包 | 用 `LanguageSource` 插桩输入与工具方法（见[通用应用接入](#通用应用接入)）。 |
-| 现有 MCP 客户端，不改业务调用点 | 仅核心包 | 启用内置 Profile，通过 `aw run` 或 `aw instance setup` 启动（见[内置插桩 Profile](#内置插桩-profile)）。 |
+| 现有 MCP 客户端，不改业务调用点 | 仅核心包 | 启用内置 Profile，通过 `aw run`、`aw instance exec` 或 `aw instance setup` 启动（见[内置插桩 Profile](#内置插桩-profile)）。 |
 | 常驻框架应用 | 核心包 + 对应适配包 | 用 `aw config descriptor` 编译 Descriptor，原生启动后运行 `aw connect --sdk-pid`（见[部署 Descriptor](#部署-descriptor)）。 |
 
 如果策略使用 `aw/v1alpha2`，请在 `aw config descriptor` 中加上
@@ -230,12 +230,15 @@ spec:
       sdk: {profiles: [mcp.client.ts]}
 ```
 
-2. 选择托管启动或应用自主启动：
+2. 将 `config` 设为配置文件的绝对路径，将 `target` 设为 SDK 目标。选择启动方式。
 
-   - **托管启动（`aw run`）**：将 `config` 设为配置绝对路径、`target` 设为 SDK 目标，执行
+   - **托管启动**。执行
      `aw run --config "$config" --agent "$target"`。AW 以 `required` 模式启动应用，管理预加载文件与进程组，
      并在进程组退出后清理文件。如果进程退出时未确认 SDK 排空，`aw run` 报告
      `source_cleanup_unconfirmed` 并以非零退出。
+   - **直接启动**。将 `directory` 设为新私有目录的绝对路径。
+     执行 [`aw instance exec --config "$config" --agent "$target" --directory "$directory"`](../../../../user-guide/zh/aw/cli-reference.md#aw-instance-exec)。
+     应用保留受监管的 PID。SDK 自动连接服务。AW 不检查就绪或清理回执。应用退出后，删除该目录。
    - **应用自主启动（`aw instance setup`）**：将 `directory` 设为私有绝对目录并生成启动环境：
 
 ```bash
@@ -298,7 +301,7 @@ sha256sum /opt/app/profiles/tools.json
    （使用与应用一致的包导出入口）。
 
 3. 将文件绝对路径与摘要填入
-   [`sdk.profile_files`](../../../../user-guide/zh/aw/configuration.md)，再按上文执行 `aw run` 或
+   [`sdk.profile_files`](../../../../user-guide/zh/aw/configuration.md)，再按上文执行 `aw run`、`aw instance exec` 或
    `aw instance setup`。
 4. 通过应用实际入口触发一次拒绝调用，确认被包装工具未产生任何副作用。
 
