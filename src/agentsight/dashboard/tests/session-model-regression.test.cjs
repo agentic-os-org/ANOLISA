@@ -118,6 +118,49 @@ test('explicit collected parent IDs fold Hermes children into the parent', () =>
   assert.equal(orphan[0].session_id, child.session_id);
 });
 
+test('a captured child is folded only when its collected parent is present', () => {
+  const parent = logged('hermes:parent', { source: 'hermes' });
+  const child = logged('hermes:child', {
+    source: 'hermes', is_subagent: true, parent_session_id: parent.session_id,
+  });
+  const capturedChild = captured(child.session_id);
+  const captures = [captured(parent.session_id), capturedChild];
+  for (const logs of [[parent, child], [child, parent]]) {
+    const result = merge(captures, logs);
+    assert.deepEqual(result.map((row) => row.session_id), [parent.session_id]);
+    assert.deepEqual(result[0].sources, ['ebpf', 'log']);
+    assert.equal(result[0].subagent_count, 1);
+  }
+
+  const orphan = merge([capturedChild], [child]);
+  assert.deepEqual(orphan.map((row) => row.session_id), [child.session_id]);
+  assert.deepEqual(orphan[0].sources, ['ebpf', 'log']);
+
+  const captureOnly = merge(captures, [parent]);
+  const visibleChild = captureOnly.find((row) => row.session_id === child.session_id);
+  assert.equal(captureOnly.length, 2);
+  assert.deepEqual(visibleChild.sources, ['ebpf']);
+});
+
+test('a capture stays selectable when its direct parent is folded', () => {
+  const a = logged('A', { source: 'hermes' });
+  const b = logged('B', { source: 'hermes', is_subagent: true, parent_session_id: 'A' });
+  const c = logged('C', { source: 'hermes', is_subagent: true, parent_session_id: 'B' });
+  const captures = [captured('C')];
+  for (const logs of [[a, b, c], [c, b, a]]) {
+    const rows = merge(captures, logs);
+    assert.deepEqual(new Set(rows.map((row) => row.session_id)), new Set(['A', 'C']));
+    assert.equal(rows.find((row) => row.session_id === 'A').subagent_count, 1);
+    assert.deepEqual(rows.find((row) => row.session_id === 'C').sources, ['ebpf']);
+  }
+
+  const withoutRoot = merge(captures, [b, c]);
+  assert.deepEqual(withoutRoot.map((row) => row.session_id), ['B']);
+  assert.equal(withoutRoot[0].subagent_count, 1);
+  const orphan = merge(captures, [a, c]).find((row) => row.session_id === 'C');
+  assert.deepEqual(orphan.sources, ['ebpf', 'log']);
+});
+
 test('last activity precedence, invalid timestamp fallback and stable ties are unchanged', () => {
   const result = merge([captured('older'), captured('tie')], [
     logged('fallback', { end_time: 'invalid', collected_at_ns: 4_000_000 }),
@@ -221,7 +264,7 @@ test('ambiguous Codex rollout parents are not combined into the captured UUID ro
   assert.equal(byId.get(second).subagent_count, 1);
   assert.equal(byId.get(second).first_message, 'second rollout');
 
-  const withoutParents = merge([captured(uuid)], [
+  const withoutParents = merge([captured(uuid), captured(`${first}:subagent:c1`)], [
     logged(`${first}:subagent:c1`, { source: 'codex', is_subagent: true }),
     logged(`${second}:subagent:c2`, { source: 'codex', is_subagent: true }),
   ]);
@@ -230,6 +273,7 @@ test('ambiguous Codex rollout parents are not combined into the captured UUID ro
   assert.equal(withoutById.get(uuid).subagent_count, 0);
   assert.ok(withoutById.has(`${first}:subagent:c1`));
   assert.ok(withoutById.has(`${second}:subagent:c2`));
+  assert.deepEqual(withoutById.get(`${first}:subagent:c1`).sources, ['ebpf', 'log']);
 });
 
 test('non-Codex rollout-prefixed trajectories do not alias or block a unique Codex rollout', () => {

@@ -87,6 +87,8 @@ export function mergeSessions(
 
   const byId = new Map<string, MergedSession>();
   const lastPreviewMsById = new Map<string, number | null>();
+  const parentByChild = new Map<string, string>();
+  const mergedIds = new Map<string, string>();
 
   // Count subagents per parent session. A subagent's session_id follows the
   // composite form "<parent>:subagent:<child>"; tally by the parent prefix.
@@ -127,23 +129,16 @@ export function mergeSessions(
   }
 
   for (const t of logRows) {
-    // Subagent trajectories belong to their parent task — don't show them as
-    // independent rows. They remain reachable via the parent's ATIF viewer
-    // (breadcrumb navigation). Only keep orphaned subagents whose parent is
-    // absent from both sources (e.g. parent outside the selected time range).
     if (t.is_subagent) {
-      const parentId = collectedParentId(t);
-      // Resolve the parent through the unique Codex rollout UUID alias as well:
-      // a Codex parent captured only by eBPF sits in `byId` under the bare UUID
-      // while the child's composite id carries the full rollout stem.
-      const parentUuid = parentId ? aliasUuidForStem(parentId, t) : undefined;
-      const parentKnown =
-        !!parentId &&
-        (byId.has(parentId) ||
-          logSessionIds.has(parentId) ||
-          (!!parentUuid && (byId.has(parentUuid) || logSessionIds.has(parentUuid))));
-      if (parentKnown) {
-        continue;
+      const parent = collectedParentId(t);
+      if (parent) {
+        const id = byId.has(parent) || logSessionIds.has(parent)
+          ? parent
+          : aliasUuidForStem(parent, t);
+        if (id && (byId.has(id) || logSessionIds.has(id))) {
+          parentByChild.set(t.session_id, id);
+          continue;
+        }
       }
     }
     const parsedEnd = Date.parse(t.end_time ?? '');
@@ -155,6 +150,7 @@ export function mergeSessions(
     const uuid = aliasUuidForStem(t.session_id, t);
     const existing = byId.get(t.session_id) ?? (uuid ? byId.get(uuid) : undefined);
     if (existing) {
+      if (existing.session_id !== t.session_id) mergedIds.set(t.session_id, existing.session_id);
       if (!existing.sources.includes('log')) {
         existing.sources.push('log');
       }
@@ -202,7 +198,24 @@ export function mergeSessions(
     }
   }
 
-  return Array.from(byId.values()).sort(
-    (a, b) => (b.last_active_ms ?? 0) - (a.last_active_ms ?? 0),
-  );
+  // The viewer exposes only direct children. Walk from visible roots so a
+  // folded parent cannot hide its child's only remaining capture. Leave
+  // captures in malformed cycles alone since they have no known root.
+  const children = new Map<string, string[]>();
+  for (const [child, parent] of parentByChild) {
+    const id = mergedIds.get(parent) ?? parent;
+    const group = children.get(id) ?? [];
+    group.push(child);
+    children.set(id, group);
+  }
+  const queue = Array.from(children.keys()).filter((id) => !parentByChild.has(id));
+  for (const parent of queue) {
+    for (const child of children.get(parent) ?? []) {
+      if (byId.has(parent)) byId.delete(child);
+      queue.push(child);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => (b.last_active_ms ?? 0) - (a.last_active_ms ?? 0));
 }
