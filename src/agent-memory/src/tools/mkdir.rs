@@ -42,7 +42,7 @@ pub fn mkdir(svc: &MemoryService, path: &str) -> Result<()> {
         }
     }
 
-    std::fs::create_dir_all(&resolved)?;
+    safe_fs::create_dir_all_safe(svc.mount.root_fd.as_fd(), rel_path)?;
     svc.audit_log(AuditEntry::new(TOOL).path(rel));
     Ok(())
 }
