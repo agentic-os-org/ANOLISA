@@ -1009,8 +1009,12 @@ class OpenClawExternalAgent(BaseAgent):
         skill_path = os.path.join(task_dir, "skill.md")
         if os.path.isfile(skill_path):
             try:
-                with open(skill_path) as f:
+                with open(skill_path, encoding="utf-8") as f:
                     content = f.read().strip()
+                if "\x00" in content:
+                    # The hint becomes part of the --message argument.
+                    self.logger.warning("%s: ignoring NUL in skill file %s", _LOG_PREFIX, skill_path)
+                    return ""
                 if content:
                     if len(content) > self._MAX_SKILL_HINT_CHARS:
                         content = (
@@ -1022,6 +1026,9 @@ class OpenClawExternalAgent(BaseAgent):
                         _LOG_PREFIX, skill_path, len(content),
                     )
                     return content
+            except UnicodeDecodeError:
+                self.logger.warning("%s: ignoring non-UTF-8 skill file %s", _LOG_PREFIX, skill_path)
+                return ""
             except OSError:
                 pass
 
