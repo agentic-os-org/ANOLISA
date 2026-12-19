@@ -313,6 +313,7 @@ it.each([1, 5])("evicts %i recall windows published after eviction during pendin
     await engine.bootstrap({ sessionId, messages });
     pending.push(engine.assemble({ sessionId, messages: messages.slice(4) }));
   }
+  await new Promise<void>((resolve) => setImmediate(resolve));
   expect(summarize).toHaveBeenCalled();
   // Evict every pending session while its real registered engine is awaiting a summary.
   for (let index = 0; index < 10; index++) {

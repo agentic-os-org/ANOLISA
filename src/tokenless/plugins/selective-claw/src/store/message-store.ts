@@ -113,6 +113,11 @@ export class MessageStore {
     return rows.map(toMessageRecord);
   }
 
+  getDataVersion(): number {
+    const row = this.prepare("PRAGMA main.data_version").get() as { data_version: number };
+    return row.data_version;
+  }
+
   getMessageCount(sessionId: string): number {
     const row = this.prepare(
       `SELECT COUNT(*) as count FROM messages WHERE session_id = ?`
