@@ -626,12 +626,26 @@ fn select_numeric_outliers(values: &[ExactValue<'_>], selected: &mut BTreeSet<us
         .values()
         .filter(|values| values.len() >= NUMERIC_MIN_SAMPLES)
     {
-        let mean = values.iter().map(|(_, value)| value).sum::<f64>() / values.len() as f64;
-        let variance = values
+        // Normalize before computing moments: finite JSON numbers can still
+        // overflow a direct sum or squared deviation, producing NaN and
+        // silently disabling outlier retention for the entire field.
+        let scale = values
             .iter()
-            .map(|(_, value)| (value - mean).powi(2))
+            .map(|(_, value)| value.abs())
+            .fold(0.0_f64, f64::max);
+        if scale == 0.0 {
+            continue;
+        }
+        let normalized = values
+            .iter()
+            .map(|(_, value)| value / scale)
+            .collect::<Vec<_>>();
+        let mean = normalized.iter().sum::<f64>() / normalized.len() as f64;
+        let variance = normalized
+            .iter()
+            .map(|value| (value - mean).powi(2))
             .sum::<f64>()
-            / values.len() as f64;
+            / normalized.len() as f64;
         let threshold = NUMERIC_OUTLIER_SIGMA * variance.sqrt();
         if threshold == 0.0 {
             continue;
@@ -639,8 +653,9 @@ fn select_numeric_outliers(values: &[ExactValue<'_>], selected: &mut BTreeSet<us
         selected.extend(
             values
                 .iter()
-                .filter(|(_, value)| (value - mean).abs() > threshold)
-                .map(|(index, _)| *index),
+                .zip(&normalized)
+                .filter(|((_, _), value)| (*value - mean).abs() > threshold)
+                .map(|((index, _), _)| *index),
         );
     }
 }
