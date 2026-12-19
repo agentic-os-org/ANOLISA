@@ -23,7 +23,10 @@ def _load_shared_defs(lang_dir: pathlib.Path) -> Dict[str, Any]:
     if not shared_file.is_file():
         return {}
     with open(shared_file, "r", encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+        try:
+            data = yaml.safe_load(fh)
+        except yaml.YAMLError as exc:
+            raise ErrRuleYamlParse(shared_file.stem) from exc
     return data if isinstance(data, dict) else {}
 
 
