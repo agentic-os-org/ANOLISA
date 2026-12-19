@@ -771,7 +771,9 @@ export const AtifViewerPage: React.FC = () => {
 
   const tree = React.useMemo(() => buildTrajectoryTree(doc), [doc]);
   const selectedNode = tree ? findNodeByPath(tree, nodePath) : null;
-  const activeDoc = selectedNode?.doc ?? doc;
+  // External nodes have no embedded document. Their displayed steps belong to the root.
+  const activeNode = selectedNode?.doc ? selectedNode : tree;
+  const activeDoc = activeNode?.doc ?? doc;
 
   useEffect(() => {
     setRoundFilter('');
@@ -795,7 +797,7 @@ export const AtifViewerPage: React.FC = () => {
 
   /** Step-level "🤖 Subagent trajectory" button: select the node in the graph above. */
   const navigateToSubagent = useCallback((ref: SubagentTrajectoryRef) => {
-    const target = tree ? findNodeByRef(tree, ref) : null;
+    const target = activeNode ? findNodeByRef(activeNode, ref) : null;
     if (target) {
       selectNode(target);
       graphRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -808,7 +810,7 @@ export const AtifViewerPage: React.FC = () => {
     } else {
       setError(t('atif.cannotResolveSub'));
     }
-  }, [tree, selectNode, t]);
+  }, [activeNode, selectNode, t]);
 
   const toggleSection = useCallback((key: string) => {
     setExpandedSections(prev => {
@@ -1325,8 +1327,8 @@ export const AtifViewerPage: React.FC = () => {
             {/* Round master-detail: left = round list, right = round detail */}
             <div>
               <h2 className="text-lg font-semibold text-gray-900 mb-4">
-                {selectedNode && selectedNode.depth > 0 && (
-                  <span className="text-indigo-600">{selectedNode.label} · </span>
+                {activeNode && activeNode.depth > 0 && (
+                  <span className="text-indigo-600">{activeNode.label} · </span>
                 )}
                 {t('atif.interactionTrajectory')}
                 {hasSnapshots && <span className="ml-3 inline-block max-w-full truncate align-middle rounded-md bg-green-50 px-2 py-1 font-mono text-xs font-normal text-green-700" title={activeSnapshots!.scope!.path}>
