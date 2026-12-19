@@ -282,24 +282,40 @@ resize2fs /dev/nvme0n1p3  # 或 xfs_growfs /
 #!/bin/bash
 # auto-expand-disk.sh
 
-set -e
+set -euo pipefail
 
 DEVICE=$1
 PARTITION=$2
 NEW_SIZE=$3
 
-# 自动检测文件系统类型
-FS_TYPE=$(lsblk -f /dev/${DEVICE}${PARTITION} --noheadings --output FSTYPE | tr -d ' ')
+case "$DEVICE" in
+    nvme*|mmcblk*) PART_DEV="/dev/${DEVICE}p${PARTITION}" ;;
+    *) PART_DEV="/dev/${DEVICE}${PARTITION}" ;;
+esac
+
+# 自动检测并校验文件系统类型（在修改分区表前先确认支持）
+FS_TYPE=$(lsblk -f "$PART_DEV" --noheadings --output FSTYPE | tr -d ' ')
+case "$FS_TYPE" in
+    xfs|ext4) ;;
+    "")
+        echo "❌ 无法识别 $PART_DEV 的文件系统类型" >&2
+        exit 1
+        ;;
+    *)
+        echo "❌ 不支持的文件系统类型：$FS_TYPE" >&2
+        exit 1
+        ;;
+esac
 
 # 扩容分区
-growpart /dev/$DEVICE $PARTITION
+growpart "/dev/$DEVICE" "$PARTITION"
 
 # 扩容文件系统
 if [ "$FS_TYPE" = "xfs" ]; then
-    MOUNTPOINT=$(df /dev/${DEVICE}${PARTITION} | tail -1 | awk '{print $6}')
-    xfs_growfs $MOUNTPOINT
-elif [ "$FS_TYPE" = "ext4" ]; then
-    resize2fs /dev/${DEVICE}${PARTITION}
+    MOUNTPOINT=$(df "$PART_DEV" | tail -1 | awk '{print $6}')
+    xfs_growfs "$MOUNTPOINT"
+else
+    resize2fs "$PART_DEV"
 fi
 
 echo "✅ 扩容完成！"
