@@ -189,6 +189,11 @@ try_npm_install() {
   fi
 
   if npm install -g @anthropic-ai/claude-code; then
+    # A rerun in a non-interactive shell may not have sourced .bashrc.
+    if [[ "$npm_prefix" == "$HOME/.npm-global" && -x "$npm_prefix/bin/claude" ]] &&
+       ! command_exists claude; then
+      export PATH="$npm_prefix/bin:$PATH"
+    fi
     ok "Claude Code installed via npm."
     return 0
   fi
