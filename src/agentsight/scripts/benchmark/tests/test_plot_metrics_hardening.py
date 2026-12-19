@@ -228,3 +228,15 @@ def test_rss_slope_none_renders_dash(
     rendered = output.read_text(encoding="utf-8")
     assert "斜率 —" in rendered
     assert "样本不足，无法计算滚动斜率" in rendered
+
+
+@pytest.mark.parametrize("case", ["invalid_json", "custom"])
+@pytest.mark.parametrize("bad", ["1e400", "true", "-1", "0.5"])
+def test_invalid_fault_count_does_not_claim_a_total(tmp_path, case, bad):
+    from plot_metrics import fault_section
+
+    payload = '{"outcomes":{"%s":{"ok":2,"failed":%s},"valid":{"ok":3}}}' % (case, bad)
+    (tmp_path / "fault-results.json").write_text(payload, encoding="utf-8")
+    report = fault_section(tmp_path)
+    assert f"<code>{case}</code></td><td>—</td>" in report
+    assert "<code>valid</code></td><td>3</td>" in report
