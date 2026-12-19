@@ -1015,3 +1015,61 @@ fn curl_file_uploads_are_reported_in_every_option_spelling() {
         );
     }
 }
+
+/// Bash ANSI-C quoting (`$'...'`) that spells out a sensitive command or path
+/// via hex, octal, or `\u` escapes must be decoded before matching, so the
+/// plain spelling reaches the rules.
+#[test]
+fn ansi_c_quoted_escapes_decode_to_the_plain_spelling() {
+    for code in [
+        "cat /etc/shadow",
+        "$'\\x63at' /etc/shadow",
+        "cat $'\\x2fetc/shadow'",
+        "$'\\143at' /etc/shadow",
+        "$'\\u0063at' /etc/shadow",
+        "$'\\U00000063at' /etc/shadow",
+    ] {
+        let result = scan(code, Language::Bash, None, "regex");
+        assert!(result.ok, "{code:?}: {}", result.summary);
+        assert!(
+            result
+                .findings
+                .iter()
+                .any(|f| f.rule_id == "shell-read-sensitive-file"),
+            "{code:?} must be reported by shell-read-sensitive-file: {:?}",
+            result.findings
+        );
+    }
+
+    // A body that would decode to text containing whitespace (here, a literal
+    // space sitting next to the `\x2f` escape) must keep its raw, un-decoded
+    // form: `/etc/shadow` must not appear to the rules unless it is really
+    // contiguous in the decoded word.
+    let quiet = scan("cat $'\\x2f etc/shadow'", Language::Bash, None, "regex");
+    assert!(quiet.ok, "{}", quiet.summary);
+    assert!(
+        quiet
+            .findings
+            .iter()
+            .all(|f| f.rule_id != "shell-read-sensitive-file"),
+        "a decoded body with whitespace must not match as a plain path: {:?}",
+        quiet.findings
+    );
+
+    // The guard must also stop decoded text from forming rule-visible syntax:
+    // `\x20` decodes to a space, which would turn `rm$'\x20'-rf /` into
+    // `rm -rf /` and hit shell-recursive-delete if the guard were removed.
+    let control = scan("rm -rf /", Language::Bash, None, "regex");
+    assert!(
+        control.findings.iter().any(|f| f.rule_id == "shell-recursive-delete"),
+        "control must hit shell-recursive-delete: {:?}",
+        control.findings
+    );
+    let guarded = scan("rm$'\\x20'-rf /", Language::Bash, None, "regex");
+    assert!(guarded.ok, "{}", guarded.summary);
+    assert!(
+        guarded.findings.iter().all(|f| f.rule_id != "shell-recursive-delete"),
+        "a decoded space must not form rule-visible syntax: {:?}",
+        guarded.findings
+    );
+}
