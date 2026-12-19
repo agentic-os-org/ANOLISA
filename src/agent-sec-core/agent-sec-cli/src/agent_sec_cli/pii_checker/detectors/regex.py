@@ -219,6 +219,23 @@ def _context_window(
     return text[max(0, start - radius) : min(len(text), end + radius)].lower()
 
 
+def _has_negative_context(compact_context: str) -> bool:
+    """Whether the context really denotes example/sample data.
+
+    Plain substring matching let ``test`` match inside ``latest``/``fastest``
+    and silently drop real findings below the confidence threshold. Match
+    word-like markers on word boundaries; dotted suffixes such as
+    ``.invalid`` remain plain substrings.
+    """
+    for marker in _NEGATIVE_CONTEXT:
+        if marker.startswith("."):
+            if marker in compact_context:
+                return True
+        elif re.search(rf"(?<!\w){re.escape(marker)}(?!\w)", compact_context):
+            return True
+    return False
+
+
 def _score_with_context(text: str, start: int, end: int, base: float) -> float:
     """Adjust confidence up/down based on surrounding context."""
     context = _context_window(text, start, end)
@@ -226,7 +243,7 @@ def _score_with_context(text: str, start: int, end: int, base: float) -> float:
     compact_context = context.replace("-", "_")
     if any(marker in compact_context for marker in _POSITIVE_CONTEXT):
         score += _CONTEXT_POSITIVE_DELTA
-    if any(marker in compact_context for marker in _NEGATIVE_CONTEXT):
+    if _has_negative_context(compact_context):
         score += _CONTEXT_NEGATIVE_DELTA
     return max(0.0, min(1.0, score))
 
