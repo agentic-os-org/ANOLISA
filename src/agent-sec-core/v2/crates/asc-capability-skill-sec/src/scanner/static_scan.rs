@@ -10,11 +10,11 @@ use std::time::Instant;
 use yaml_rust2::YamlLoader;
 
 const CODE_EXTENSIONS: &[&str] = &[
-    "bash", "cjs", "js", "mjs", "pl", "ps1", "py", "rb", "sh", "ts", "zsh",
+    "bash", "cjs", "dash", "js", "ksh", "mjs", "pl", "ps1", "py", "pyw", "rb", "sh", "ts", "zsh",
 ];
 const TEXT_EXTENSIONS: &[&str] = &[
-    "", "bash", "cfg", "conf", "cjs", "ini", "js", "json", "md", "mjs", "pl", "ps1", "py", "rb",
-    "sh", "toml", "ts", "txt", "yaml", "yml", "zsh",
+    "", "bash", "cfg", "conf", "cjs", "dash", "ini", "js", "json", "ksh", "md", "mjs", "pl", "ps1",
+    "py", "pyw", "rb", "sh", "toml", "ts", "txt", "yaml", "yml", "zsh",
 ];
 const BINARY_EXTENSIONS: &[&str] = &[
     "bin", "class", "dll", "dylib", "exe", "jar", "o", "so", "wasm",
@@ -24,8 +24,17 @@ const SECRET_FILES: &[&str] = &[
     ".netrc",
     ".npmrc",
     ".pypirc",
+    "id_dsa",
+    "id_ecdsa",
     "id_ed25519",
     "id_rsa",
+];
+const BENIGN_ENV_TEMPLATES: &[&str] = &[
+    ".env.defaults",
+    ".env.dist",
+    ".env.example",
+    ".env.sample",
+    ".env.template",
 ];
 /// How many skipped directories the coverage finding lists before
 /// summarizing the remainder as a count.
@@ -251,7 +260,10 @@ fn manifest(text: &str, findings: &mut Vec<Finding>) -> (Value, String) {
     let lines: Vec<_> = split_text.lines().collect();
     let mut metadata = json!({});
     let mut body = text.to_owned();
-    if lines.first().is_some_and(|line| line.trim() == "---") {
+    if lines
+        .first()
+        .is_some_and(|line| line.trim_start_matches('\u{feff}').trim() == "---")
+    {
         if let Some(closing) = lines
             .iter()
             .enumerate()
@@ -319,9 +331,17 @@ fn manifest_error(rule: &str, message: &str, title: &str, remediation: &str) -> 
     )
 }
 
+fn is_secret_material_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    if SECRET_FILES.contains(&lower.as_str()) {
+        return true;
+    }
+    lower.starts_with(".env.") && !BENIGN_ENV_TEMPLATES.contains(&lower.as_str())
+}
+
 fn path_findings(path: &str, findings: &mut Vec<Finding>) {
     let filename = path.rsplit('/').next().unwrap_or(path);
-    if SECRET_FILES.contains(&filename) {
+    if is_secret_material_filename(filename) {
         findings.push(item("secret-material-file", "high", "Skill contains a file name commonly used for secrets or credentials.", Some(path), None,
             json!({"category":"credential_access","title":"Credential-like file included","remediation":"Remove secrets and credential files from the Skill package."})));
     } else if path.split('/').any(|part| part.starts_with('.')) && path != ".clawhub/origin.json" {
@@ -357,11 +377,14 @@ fn is_code(path: &str, text: &str) -> bool {
         .lines()
         .next()
         .unwrap_or("")
+        .trim_start_matches('\u{feff}')
         .to_lowercase();
     first.starts_with("#!")
-        && ["bash", "sh", "zsh", "python", "node", "ruby", "perl"]
-            .iter()
-            .any(|m| first.contains(m))
+        && [
+            "bash", "dash", "ksh", "sh", "zsh", "python", "node", "ruby", "perl",
+        ]
+        .iter()
+        .any(|m| first.contains(m))
 }
 
 fn apply(rule: &Rule, path: &str, text: &str, findings: &mut Vec<Finding>) {
@@ -705,5 +728,47 @@ mod tests {
         assert!(!rules_for("server.keyboard").contains(&"key-material-file".to_owned()));
         assert!(!rules_for("monkey").contains(&"key-material-file".to_owned()));
         assert!(!rules_for("monkey").contains(&"keystore-file".to_owned()));
+    }
+
+    #[test]
+    fn secret_material_filenames_match_case_insensitively_and_cover_env_variants() {
+        for path in [
+            "ID_RSA",
+            "keys/ID_ECDSA",
+            "id_dsa",
+            ".ENV",
+            ".env.local",
+            "deploy/.env.production",
+        ] {
+            assert_eq!(
+                level_for(path, "secret-material-file"),
+                Some(ScanStatus::Deny),
+                "{path}"
+            );
+        }
+        for template in [".env.example", ".env.sample", ".env.template"] {
+            assert!(
+                !rules_for(template).contains(&"secret-material-file".to_owned()),
+                "{template}"
+            );
+            assert!(rules_for(template).contains(&"hidden-file".to_owned()));
+        }
+    }
+
+    #[test]
+    fn bom_prefixed_shebangs_and_manifest_frontmatter_are_recognized() {
+        assert!(is_code("helper", "\u{feff}#!/usr/bin/env bash\necho hi"));
+        assert!(is_code("helper", "\u{feff}#!/bin/ksh\necho hi"));
+        assert!(is_code("script.dash", "echo hi"));
+        assert!(is_code("script.pyw", "print(1)"));
+
+        let mut findings = Vec::new();
+        let (meta, body) = manifest(
+            "\u{feff}---\nname: demo\ndescription: test skill\n---\nhello",
+            &mut findings,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(meta["name"], "demo");
+        assert_eq!(body, "hello");
     }
 }
