@@ -7,6 +7,7 @@ export class Scope {
   constructor(config, adapter = "pi") {
     this.config = config ?? JSON.parse(readFileSync(process.env.AW_NATIVE_CONFIG, "utf8"));
     this.adapter = adapter;
+    this.sessionScoped = false;
     this.pid = process.pid;
     this.handle = null;
     this.reservation = null;
@@ -110,7 +111,12 @@ export class Scope {
       this.invocationLimit = activation.invocations.invocations_per_binding;
       await this.watch(activation.watch);
     } catch (error) {
-      await this.close();
+      try {
+        await this.close();
+      } catch (closeError) {
+        if (!this.sessionScoped) throw closeError;
+        throw new AggregateError([error, closeError], "AW task handoff and cleanup failed");
+      }
       throw error;
     }
   }
@@ -240,7 +246,9 @@ export class Scope {
     if (this.handle) {
       try {
         const reply = await this.command("close", this.handle, 6000);
-        if (reply.code !== 0) throw new Error("AW task release failed; worker restart required");
+        if (reply.code !== 0) throw new Error(this.sessionScoped
+          ? "AW task release failed; session retired and worker remains usable for new sessions"
+          : "AW task release failed; worker restart required");
       } catch (error) { this.releaseError = error; throw error; }
       finally { this.environment = undefined; }
     }
