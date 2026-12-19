@@ -128,7 +128,7 @@ pub fn parse_index(content: &str) -> Vec<IndexEntry> {
 /// Build a complete index by scanning all .md files in the mount.
 pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
     let meta_dir = svc.mount.meta_dir.clone();
-    let mut entries = Vec::new();
+    let mut paths = Vec::new();
 
     for dir_entry in WalkDir::new(&svc.mount.root)
         .follow_links(false)
@@ -146,22 +146,28 @@ pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        // Skip the index file itself
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
-        if rel_path == INDEX_FILE {
-            continue;
+        let relative = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        if relative != std::path::Path::new(INDEX_FILE) {
+            paths.push(relative.as_os_str().to_owned());
         }
+    }
 
-        let content = match std::fs::read_to_string(path) {
+    // Sort whole names so "a.md" comes before "a/b.md".
+    // Fall back to the original stable display order for non-UTF-8 names.
+    if paths.iter().all(|path| path.to_str().is_some()) {
+        paths.sort_unstable();
+    } else {
+        paths.sort_by(|a, b| a.to_string_lossy().cmp(&b.to_string_lossy()));
+    }
+
+    let mut entries = Vec::with_capacity(paths.len().min(MAX_LINES));
+    for path in paths {
+        let content = match std::fs::read_to_string(svc.mount.root.join(&path)) {
             Ok(c) => c,
             Err(_) => continue,
         };
 
-        // Extract title and description from frontmatter
+        let rel_path = path.to_string_lossy().into_owned();
         let (title, description) = extract_title_and_description(&content, &rel_path);
 
         entries.push(IndexEntry {
@@ -169,25 +175,31 @@ pub fn build_index(svc: &MemoryService) -> Result<Vec<IndexEntry>> {
             path: rel_path,
             description,
         });
+        // Only readable UTF-8 files consume slots in the index.
+        if entries.len() == MAX_LINES {
+            break;
+        }
     }
-
-    // Sort by path for deterministic output
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-
-    // Truncate to MAX_LINES
-    entries.truncate(MAX_LINES);
 
     Ok(entries)
 }
 
 /// Write the index to MEMORY.md with capacity protection.
 pub fn write_index(svc: &MemoryService, entries: &[IndexEntry]) -> Result<()> {
-    let mut content = String::new();
-    content.push_str("# Memory Index\n\n");
-    content.push_str(&format!(
-        "_Auto-generated index of {} memories. Do not edit manually — use `mem_index_refresh`._\n\n",
-        entries.len()
-    ));
+    write_index_with_count(svc, entries).map(|_| ())
+}
+
+fn write_index_with_count(svc: &MemoryService, entries: &[IndexEntry]) -> Result<usize> {
+    let header = |count: usize| {
+        format!(
+            "# Memory Index\n\n\
+             _Auto-generated index of {count} memories. Do not edit manually — use `mem_index_refresh`._\n\n"
+        )
+    };
+    // Reserve the original header budget so the same entries still fit.
+    let mut content = header(entries.len());
+    let header_len = content.len();
+    let mut written = 0;
 
     for entry in entries {
         let line = entry.to_line();
@@ -197,6 +209,10 @@ pub fn write_index(svc: &MemoryService, entries: &[IndexEntry]) -> Result<()> {
         }
         content.push_str(&line);
         content.push('\n');
+        written += 1;
+    }
+    if written != entries.len() {
+        content.replace_range(..header_len, &header(written));
     }
 
     let index_path = svc.mount.root.join(INDEX_FILE);
@@ -208,15 +224,13 @@ pub fn write_index(svc: &MemoryService, entries: &[IndexEntry]) -> Result<()> {
             .bytes(content.len() as u64),
     );
 
-    Ok(())
+    Ok(written)
 }
 
-/// Refresh the MEMORY.md index: scan all files and rebuild.
+/// Refresh MEMORY.md and return the number of entries written.
 pub fn refresh_index(svc: &MemoryService) -> Result<usize> {
     let entries = build_index(svc)?;
-    let count = entries.len();
-    write_index(svc, &entries)?;
-    Ok(count)
+    write_index_with_count(svc, &entries)
 }
 
 /// Update a single entry in the index (upsert).
@@ -461,6 +475,57 @@ mod tests {
     }
 
     #[test]
+    fn index_limit_applies_to_readable_files_in_display_path_order() {
+        let (_temporary, service) = setup_index_service();
+        for i in (1..=MAX_LINES).rev() {
+            service
+                .write(&format!("1-{i:03}.md"), "Body", false)
+                .unwrap();
+        }
+        std::fs::write(service.mount.root.join("0-bad.md"), [0xff]).unwrap();
+        service.write("0/tree.md", "Nested", false).unwrap();
+        service.write("0.md", "Flat", false).unwrap();
+
+        let entries = build_index(&service).unwrap();
+        let mut expected = vec!["0.md".to_string(), "0/tree.md".to_string()];
+        expected.extend((1..=MAX_LINES - 2).map(|i| format!("1-{i:03}.md")));
+        let paths: Vec<_> = entries.into_iter().map(|entry| entry.path).collect();
+        assert_eq!(paths, expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn index_orders_non_utf8_names_by_display_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (_temporary, service) = setup_index_service();
+        let raw = std::ffi::OsStr::from_bytes(b"0-\x80.md");
+        std::fs::write(service.mount.root.join(raw), "Raw name").unwrap();
+        service.write("0-é.md", "UTF-8 name", false).unwrap();
+
+        let entries = build_index(&service).unwrap();
+        assert_eq!(entries[0].path, "0-é.md");
+        assert_eq!(entries[1].path, "0-\u{fffd}.md");
+        assert_eq!(entries[1].description, "Raw name");
+    }
+
+    #[test]
+    fn refresh_counts_only_entries_that_fit() {
+        let (_temporary, service) = setup_index_service();
+        let note = format!("---\ntitle: {}\n---\n\nDetails\n", "A".repeat(200));
+        for i in 0..MAX_LINES {
+            service.write(&format!("{i:03}.md"), &note, false).unwrap();
+        }
+
+        let reported = refresh_index(&service).unwrap();
+        let content = service.read(INDEX_FILE).unwrap();
+        let written = parse_index(&content).len();
+        assert!(written > 0 && written < MAX_LINES);
+        assert_eq!(reported, written);
+        assert!(content.contains(&format!("index of {written} memories.")));
+    }
+
+    #[test]
     fn long_link_entries_still_obey_global_byte_cap() {
         let (_temporary, service) = setup_index_service();
         let segment = "p".repeat(200);
@@ -510,6 +575,7 @@ mod tests {
             "all long entries unexpectedly fit"
         );
         assert!(parsed.iter().any(|entry| entry.path == short.path));
+        assert!(content.contains(&format!("index of {} memories.", parsed.len())));
     }
 
     #[test]
