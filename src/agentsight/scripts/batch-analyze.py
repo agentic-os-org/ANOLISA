@@ -475,7 +475,8 @@ def export_files(args: argparse.Namespace) -> None:
                     "_steps": len(atif["steps"]),
                     "_atif_file": str(target),
                 },
-                ensure_ascii=False,
+                # stdout may use a legacy encoding even when ATIF is UTF-8.
+                ensure_ascii=True,
             )
         )
         print(f"  EXPORTED: {target}", file=sys.stderr)
@@ -705,7 +706,7 @@ def main():
         print(f"File: {filepath}", file=sys.stderr)
         status, output, diagnostics = next(results)
         if output is not None:
-            print(json.dumps(output, ensure_ascii=False, indent=2))
+            print(json.dumps(output, ensure_ascii=True, indent=2))
         print(diagnostics, end="", file=sys.stderr)
         counts[status] += 1
 

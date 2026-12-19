@@ -32,18 +32,18 @@ class BatchExportTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def cli(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def cli(self, *arguments: str, io_encoding: str = "utf-8") -> subprocess.CompletedProcess[str]:
         environment = {key: value for key, value in os.environ.items() if key != "OPENAI_API_KEY"}
         return subprocess.run(
             [sys.executable, batch_analyze.__file__, *arguments],
-            env={**environment, "PYTHONIOENCODING": "utf-8"},
+            env={**environment, "PYTHONIOENCODING": io_encoding},
             capture_output=True,
             text=True,
             encoding="utf-8",
             timeout=20,
         )
 
-    def export(self, *arguments: str) -> subprocess.CompletedProcess[str]:
+    def export(self, *arguments: str, io_encoding: str = "utf-8") -> subprocess.CompletedProcess[str]:
         return self.cli(
             "--file",
             str(self.source),
@@ -51,8 +51,21 @@ class BatchExportTests(unittest.TestCase):
             "1",
             "--export-atif",
             str(self.output),
-            *arguments
+            *arguments,
+            io_encoding=io_encoding,
         )
+
+    def test_manifest_round_trips_through_ascii_stdout(self) -> None:
+        session_id = "run-\u9879\u76ee-\U0001f680"
+        event = {"type": "user", "sessionId": session_id, "message": {"content": "hello"}}
+        self.source.write_text(json.dumps(event) + "\n", encoding="utf-8")
+        result = self.export(io_encoding="ascii")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertEqual(record["_session_id"], session_id)
+        artifact = Path(record["_atif_file"]).read_text(encoding="utf-8")
+        self.assertIn(session_id, artifact)
+        self.assertIn("Done: 1 exported, 0 skipped, 0 failed", result.stderr)
 
     def test_real_cli_exports_utf8_without_credentials_or_analyzer(self) -> None:
         original = self.source.read_bytes()
