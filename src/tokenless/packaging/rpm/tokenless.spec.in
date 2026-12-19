@@ -412,7 +412,14 @@ if [ $1 -eq 0 ]; then
 fi
 
 %changelog
-* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+* Sat Dec 19 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - @VERSION@-1
+- Compact Git status, history, large patches and Vitest logs
+- Preserve duplicate JSON keys and exact numeric constraints
+- Support DSH 0.3 profiles and retain host error status
+- Protect local plugin files and settings during installation and removal
+- Preserve configuration during stats changes and restrict RTK database access
+
+* Sun Dec 06 2026 爱鲲 <jiawa.syx@alibaba-inc.com> - 0.9.9-1
 - Expand diff and Playwright browser_find compression
 - Compress structured results from additional QwenPaw tools
 - Preserve original data when Stash storage fails
