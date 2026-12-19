@@ -463,6 +463,7 @@ Shows which Agent processes are running and which rules exist.
 ```
 FLAGS:
         --list-known    List all known agents and show currently matched PIDs
+        --json          Output discovery results as a JSON array (includes matched numeric `pids`)
     -v, --verbose       Show detailed output including executable path
 
 OPTIONS:
@@ -494,6 +495,21 @@ $ sudo agentsight discover --list-known | head -12
 `/etc/agentsight/config.json`), so `--list-known` reflects the rules actually in effect — including
 ones you added. If the file is missing or unparseable, it prints a hint and falls back to the
 built-in rules. See [Agent discovery rules](configuration.md#agent-discovery-rules).
+
+### JSON output (`--json`)
+
+Both `agentsight discover --json` and `agentsight discover --list-known --json` output a JSON array, letting scripts read numeric PIDs directly instead of parsing localized text:
+
+- `agentsight discover --json`: returns one entry per running matched process (`pid`, `agent_info` with `name`/`process_names`/`description`/`category`, `cmdline_args`, and `exe_path`; no `matched_pids`). Rules with no running process are omitted.
+- `agentsight discover --list-known --json`: returns one entry per known rule (`name`, `process_names`, `description`, `category`, and `matched_pids`, which is `[]` when no process matches; no `pid`).
+
+```bash
+# List running agents and their PIDs
+$ sudo agentsight discover --json | jq '.[] | {name: .agent_info.name, pid}'
+
+# Inspect all known rules and any currently matched PIDs
+$ sudo agentsight discover --list-known --json | jq '.[] | {name, category, matched_pids}'
+```
 
 ## agentsight metrics
 
