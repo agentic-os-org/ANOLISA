@@ -246,6 +246,14 @@ impl StorageBackend for BtrfsBaseBackend {
         &self.snapshots_dir
     }
 
+    fn snapshot_uuid(&self, ws_id: &str, snapshot_id: &str) -> anyhow::Result<[u8; 16]> {
+        btrfs_common::ensure_snapshot_id_is_single_component(snapshot_id)?;
+        Ok(
+            btrfs_identity::subvolume_lineage(&self.snapshots_dir.join(ws_id).join(snapshot_id))?
+                .uuid,
+        )
+    }
+
     async fn live_generation(&self, ws_id: &str) -> anyhow::Result<WorkspaceGenerationTokenV2> {
         btrfs_identity::live_generation(&self.data_root, ws_id)
     }
