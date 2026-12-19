@@ -473,6 +473,11 @@ and OpenClaw profiles to collect traces from session JSONL files. Collection
 checks each selected profile. A profile with only a SQLite transcript raises an
 error pointing to the SQLite reader, even when other profiles contain JSONL.
 
+If an OpenClaw JSONL record exceeds Python's integer conversion or JSON
+nesting limit, the reader logs the file and record number, skips that record,
+and continues. Check these warnings before comparing token totals because
+skipped turns do not contribute to the report.
+
 Concurrent recorders publish each completed session under a distinct `traceN.json` name.
 Analysis can run during recording and reads only numbered traces whose contents have
 been written and closed. On filesystems without hard links, run the same version of
