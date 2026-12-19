@@ -124,15 +124,16 @@ systemctl is-active mysqld mysql mariadb 2>/dev/null
 mysql --batch --raw -e "
 SELECT @@version, @@version_comment, @@hostname, @@port, @@socket;
 SELECT @@datadir, @@tmpdir;
-SELECT @@read_only, @@super_read_only;
+SHOW GLOBAL VARIABLES WHERE Variable_name IN ('read_only', 'super_read_only');
 "
 ```
 
 If the user provides a defaults file, use it explicitly:
 `mysql --defaults-extra-file=/path/extra.cnf --batch --raw -e "..."`.
-`@@read_only` matters immediately: on a read-only primary or a replica,
-write attempts fail by design - report it instead of working around it with
-`SUPER`-style escalation.
+Use the returned `read_only` value when describing write behavior; do not
+try to work around it through elevated privileges. Some servers do not
+expose `super_read_only` (for example, MariaDB 10.8). A missing row means
+the variable is not exposed, not that its value is `OFF`.
 
 **Privilege probe** - several core diagnostics silently degrade without the
 right privileges; probe before concluding anything:
