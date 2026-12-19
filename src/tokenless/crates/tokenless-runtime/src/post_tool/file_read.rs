@@ -36,22 +36,7 @@ pub(crate) fn prints_local_files(command: &str) -> bool {
     let Some(words) = split_words(command) else {
         return false;
     };
-    let mut groups: Vec<Vec<&str>> = vec![Vec::new()];
-    for word in &words {
-        if word == "&&" {
-            groups.push(Vec::new());
-        } else if word.contains(['|', ';', '&', '<', '>', '`']) || word.contains("$(") {
-            return false;
-        } else if let Some(group) = groups.last_mut() {
-            group.push(word);
-        }
-    }
-    let Some((last, prefixes)) = groups.split_last() else {
-        return false;
-    };
-    if prefixes.iter().any(|group| group.first() != Some(&"cd")) {
-        return false;
-    }
+    let last: Vec<_> = words.iter().map(String::as_str).collect();
     let Some((program, rest)) = last.split_first() else {
         return false;
     };
@@ -178,15 +163,32 @@ fn is_print_script(script: &str) -> bool {
     })
 }
 
-/// Splits `command` into words with POSIX shell quoting, like Python's
-/// `shlex.split`; `None` on an unterminated quote or trailing backslash.
+/// Split the last command into shell words, accepting only plain `cd` prefixes.
+/// Recognize `&&` before quote removal so literal ampersands cannot start a command.
 fn split_words(command: &str) -> Option<Vec<String>> {
+    let unsupported = |words: &[String]| {
+        words
+            .iter()
+            .any(|word| word.contains(['|', ';', '&', '<', '>', '`']) || word.contains("$("))
+    };
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
-    let mut chars = command.chars();
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            // An unquoted comment can itself contain apparent commands.
+            '#' if !in_word => break,
+            '&' if chars.next_if_eq(&'&').is_some() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+                if words.first().map(String::as_str) != Some("cd") || unsupported(&words) {
+                    return None;
+                }
+                words.clear();
+            }
             ' ' | '\t' | '\r' | '\n' => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
@@ -233,7 +235,7 @@ fn split_words(command: &str) -> Option<Vec<String>> {
     if in_word {
         words.push(word);
     }
-    Some(words)
+    (!unsupported(&words)).then_some(words)
 }
 
 #[cfg(test)]
@@ -259,6 +261,42 @@ mod tests {
             "\ncat page.html\n",
         ] {
             assert!(prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cd_prefixes_do_not_require_spaces_around_the_operator() {
+        for command in [
+            "cd site&&cat index.html",
+            "cd site&& head -n 80 index.html",
+            "cd site &&tail -n 20 index.html",
+            "cd 'help site'&&sed -n '1,80p' index.html",
+            "cd site&&cd \"release notes\"&&cat index.html",
+            "cd site&&cat '# input.html'",
+            "cd site&&cat my#file.html",
+            "cd site&&cat index.html # notes",
+        ] {
+            assert!(prints_local_files(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_ampersands_and_other_commands_do_not_create_cd_prefixes() {
+        for command in [
+            "cd 'site&&cat' index.html",
+            "cd \"site&&cat\" index.html",
+            r"cd site\&\&cat index.html",
+            "cd site '&&' cat index.html",
+            "cd site # docs&&cat page.html",
+            "cd site&&cat # input.html",
+            "cd site&cat index.html",
+            "cd site&&&cat index.html",
+            "cd site&&cat index.html|head",
+            "cd site&&cat index.html&&echo done",
+            "ls&&cat index.html",
+            "cd $(pwd)&&cat index.html",
+        ] {
+            assert!(!prints_local_files(command), "{command:?}");
         }
     }
 
