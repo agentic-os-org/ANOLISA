@@ -79,6 +79,47 @@ def test_invalid_campaign_configuration_is_still_an_error(tmp_path: Path) -> Non
     assert result.returncode != 0
 
 
+def test_malformed_manifest_sections_keep_final_reports(tmp_path: Path) -> None:
+    configuration = campaign_data(tmp_path)
+    config_path = tmp_path / "campaign.json"
+    config_path.write_text(json.dumps(configuration))
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"host": [], "frozen": [], "tools": []})
+    )
+    run = tmp_path / "runs" / "good" / "run-result.json"
+    run.parent.mkdir(parents=True)
+    run.write_text(
+        json.dumps(
+            {
+                "scenario": "matrix",
+                "version": "baseline",
+                "qps": 100,
+                "repetition": 1,
+                "summary": complete_summary(),
+                "evaluation": {"verdict": "PASS"},
+            }
+        )
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            aggregate_report.__file__,
+            "--campaign",
+            str(config_path),
+            "--results",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    assert (tmp_path / "final-report.md").is_file()
+    summary = json.loads((tmp_path / "final-summary.json").read_text())
+    assert summary["verdict"] == "INCONCLUSIVE"
+
+
 @pytest.mark.parametrize("content", [b'{"incomplete":', b"\xff\xfe"])
 def test_corrupt_fault_evidence_keeps_reports_and_healthy_runs(
     tmp_path: Path, content: bytes
