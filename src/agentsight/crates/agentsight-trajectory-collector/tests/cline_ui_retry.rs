@@ -1,5 +1,6 @@
 //! A transient UI read failure must leave a Cline task eligible for the next scan.
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::PathBuf;
 
@@ -119,8 +120,17 @@ fn cached_cost_only_ui_is_recollected_with_unchanged_files() {
     let store = task.store();
     task.scan(&store);
     let mut old = store.get("task").unwrap().unwrap();
-    // v3 fingerprint for these fixture bytes, mtimes and default project.
-    old.file_size = -7_889_082_170_348_234_972;
+    // Recreate the v3 cache key from the same files the scanner saw.
+    let mut digest = Sha256::new();
+    digest.update(b"agentsight-cline-files-v3\0");
+    digest.update(fs::metadata(&api).unwrap().len().to_le_bytes());
+    digest.update(old.file_mtime_ns.to_le_bytes());
+    digest.update((old.project.len() as u64).to_le_bytes());
+    digest.update(old.project.as_bytes());
+    digest.update([1]); // UI file present
+    digest.update(fs::metadata(&ui).unwrap().len().to_le_bytes());
+    digest.update(old.file_mtime_ns.to_le_bytes()); // Both mtimes are fixed above.
+    old.file_size = i64::from_le_bytes(digest.finalize()[..8].try_into().unwrap()) | i64::MIN;
     old.total_prompt_tokens = Some(0);
     store.upsert_trajectory(&old).unwrap();
     task.scan(&store);
