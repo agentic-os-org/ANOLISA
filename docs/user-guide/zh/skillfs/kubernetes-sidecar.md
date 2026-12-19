@@ -240,12 +240,16 @@ kubectl -n "$NS" exec "$POD" -c agent -- \
 
 ## 验证 Sidecar 重启
 
+刚发送信号时，Pod 可能仍显示重启前的 `Ready` 状态。先等待名为 `skillfs`
+的 init container 的重启次数增加一次，再等待 Pod 恢复就绪：
+
 ```bash
-kubectl -n "$NS" exec "$POD" -c skillfs -- \
-  /bin/bash -c 'kill -TERM 1'
-kubectl -n "$NS" wait \
-  --for=condition=Ready pod/skillfs-sidecar-example \
-  --timeout=300s
+count='{.status.initContainerStatuses[?(@.name=="skillfs")].restartCount}'
+before=$(kubectl -n "$NS" get pod "$POD" -o "jsonpath=$count") &&
+  [[ $before =~ ^[0-9]+$ ]] &&
+  kubectl -n "$NS" exec "$POD" -c skillfs -- /bin/bash -c 'kill -TERM 1' &&
+  kubectl -n "$NS" wait "pod/$POD" --for="jsonpath=$count=$((before + 1))" --timeout=300s &&
+  kubectl -n "$NS" wait "pod/$POD" --for=condition=Ready --timeout=300s
 ```
 
 Pod 恢复 Ready 后，重新执行挂载视图验证命令。
