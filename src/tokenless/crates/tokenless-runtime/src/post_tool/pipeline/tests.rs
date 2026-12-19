@@ -2263,6 +2263,51 @@ fn error_fact_guard_rolls_back_stash_when_truncation_drops_diagnostic_code() {
 }
 
 #[test]
+fn error_fact_guard_preserves_diagnostics_in_wrapped_json() {
+    let padding = "x".repeat(70_000);
+    let diagnostic = "ValueError: missing input";
+    let tail = serde_json::json!({"log": format!("{padding}\n{diagnostic}")}).to_string();
+    let separate = serde_json::json!({"log": padding, "error": diagnostic}).to_string();
+    let mut cfg = config(Duration::from_secs(1), 100);
+    cfg.force_json = false;
+    cfg.json.truncate_strings_at = 65_536;
+    for (case, input, should_apply) in [
+        ("wrapped tail", serde_json::to_string(&tail).unwrap(), false),
+        ("plain tail", tail, false),
+        (
+            "wrapped separate diagnostic",
+            serde_json::to_string(&separate).unwrap(),
+            true,
+        ),
+    ] {
+        let concrete = Arc::new(CountingStore::default());
+        let store: Arc<dyn StashStore> = concrete.clone();
+        let mut req = request(&input);
+        req.command = Some("python run.py".into());
+        req.capabilities.replace_with_text = false;
+        req.status = ToolResultStatus::Error;
+        req.exit_code = Some(1);
+        let run = PostToolPipeline::run(&req, &cfg, Some(&store));
+        assert!(concrete.stash_calls.load(Ordering::Relaxed) > 0, "{case}");
+        if should_apply {
+            assert_eq!(run.response.disposition, Disposition::Applied, "{case}");
+            assert!(run.response.output.contains(diagnostic), "{case}");
+            assert_eq!(run.fact_guard_violation, None, "{case}");
+        } else {
+            assert_eq!(run.response.disposition, Disposition::NoSavings, "{case}");
+            assert_eq!(
+                run.fact_guard_violation,
+                Some(super::super::FactViolation::DiagnosticSignal),
+                "{case}"
+            );
+            assert_eq!(run.response.output, input, "{case}");
+            assert!(run.response.stash_keys.is_empty(), "{case}");
+            assert_eq!(concrete.len(), 0, "{case}");
+        }
+    }
+}
+
+#[test]
 fn error_fact_guard_blocks_json_record_reduction_when_failing_test_or_assertion_drops() {
     let mut records = (0..182)
         .map(|i| {
