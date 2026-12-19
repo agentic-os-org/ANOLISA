@@ -145,6 +145,12 @@ sudo ktuner rollback --list --category net   # 预览同一集合
 用于缩放的生效值，会被约束进程的 cgroup 限额夹紧；`cpu_cores_host` 与
 `memory_gb_host` 是宿主本身的值——没有限额约束时两者相等，有限额时宿主值
 更大。
+
+例如，所有 cgroup v1 控制器可以共同挂载在 `/sys/fs/cgroup`。若宿主有 64 个
+CPU 和 128 GiB 内存，作业的 cpuset 只允许使用 2 个 CPU，内存上限为 4 GiB，
+则 `ktuner check` 会报告 `cpu_cores: 2` 和 `memory_gb: 4`，同时保留
+`cpu_cores_host: 64` 和 `memory_gb_host: 128`。
+
 `ktuner why <param>…` 解释一个或多个参数。单个参数保持原有的平铺形态：推荐项携带
 `check` 对同一参数发布的字段（没有任何写路径会采纳时带 `skip_reason`），已达推荐值的
 参数输出 `{"param": …, "current": …, "status": "optimal"}`。两个及以上参数在一次运行里

@@ -167,6 +167,13 @@ the `network` inventory (`name`/`speed_mbps` per interface, where
 cgroup limits binding the process; `cpu_cores_host` and `memory_gb_host` are
 the host's own readings — equal unless a limit binds, and larger when one
 does.
+
+For example, all cgroup v1 controllers can share one mount at
+`/sys/fs/cgroup`. On a 64-CPU, 128 GiB host, a job limited to a two-CPU
+cpuset and 4 GiB of memory sees `cpu_cores: 2` and `memory_gb: 4` in
+`ktuner check`. The host fields remain `cpu_cores_host: 64` and
+`memory_gb_host: 128`.
+
 `ktuner why <param>…` explains one or several parameters. A single parameter keeps
 its flat body: a recommendation with the fields `check` publishes for it (`skip_reason`
 when no write path would take it), or `{"param": …, "current": …, "status": "optimal"}`
