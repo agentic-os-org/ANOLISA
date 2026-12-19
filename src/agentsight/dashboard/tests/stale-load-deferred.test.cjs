@@ -168,7 +168,7 @@ const componentStub = (name) => ({ [name]: () => null });
 async function renderReuseReview(label = '', state = '') {
   const driver = createHooksDriver();
   const { calls, stubs } = deferredFetchStubs([
-    'fetchReuseSessions', 'decideReuseLabel', 'runReuseJudgements',
+    'fetchReuseSessions', 'decideReuseLabel', 'runReuseJudgements', 'runReuseTriage',
   ]);
   const page = loadPageModule('src/pages/ReuseLabelsPage.tsx', {
     '../i18n': { useI18n: () => ({ t: (key) => key }) },
@@ -197,6 +197,92 @@ async function renderReuseReview(label = '', state = '') {
   }
   return { driver, page, calls, original, button, unmount };
 }
+
+for (const { field, option, key, expected } of [
+  { field: 'label', option: 'reuse.filterAllLabels', key: 'label', expected: 'good' },
+  { field: 'state', option: 'reuse.filterAllStates', key: 'confirmState', expected: 'confirmed' },
+]) {
+  test(`reuse changing the ${field} filter hides and deselects rows from the previous list`, async () => {
+    const { driver, page, calls } = await renderReuseReview('unknown', 'unconfirmed');
+    const action = (tree, label) => findElement(tree,
+      (node) => node.type === 'button' && elementText(node).join('') === label);
+    const pickFilter = (tree) => findElement(tree,
+      (node) => node.type === 'select' && elementText(node).includes(option));
+    const row = (tree, id) => findElement(tree, (node) => node.type === 'li' && node.props.key === id);
+    const initial = driver.render(page).element;
+    action(initial, 'reuse.selectPending').props.onClick();
+    const selected = driver.render(page).element;
+    assert.equal(action(selected, 'reuse.confirmSelected').props.disabled, false);
+    assert.ok(action(selected, 'reuse.runJudgeSelected'));
+
+    pickFilter(selected).props.onChange({ target: { value: expected } });
+    const changed = driver.render(page);
+    assert.equal(row(changed.element, 'target'), null, 'hide old results before the filter effect');
+    changed.effects[1]();
+    assert.equal(calls.fetchReuseSessions[1].args[0][key], expected);
+    const pending = driver.render(page).element;
+    assert.equal(action(pending, 'reuse.confirmSelected').props.disabled, true);
+    assert.equal(action(pending, 'reuse.runJudgeSelected'), null);
+    assert.equal(action(pending, 'reuse.runJudge').props.disabled, true);
+    calls.fetchReuseSessions[1].reject(new Error('cannot load filter'));
+    await settle();
+
+    const failed = driver.render(page).element;
+    assert.ok(elementText(failed).includes('cannot load filter'));
+    assert.ok(!elementText(failed).includes('reuse.empty'));
+    assert.equal(action(failed, 'reuse.runJudge').props.disabled, true);
+    assert.equal(row(failed, 'target'), null);
+    assert.equal(action(failed, 'reuse.confirmSelected').props.disabled, true);
+    assert.equal(action(failed, 'reuse.runJudgeSelected'), null);
+  });
+}
+
+for (const listFails of [false, true]) {
+  test(`reuse triage failure preserves a ${listFails ? 'failed' : 'successful empty'} list result`, async () => {
+    const { driver, page, calls } = await renderReuseReview('unknown');
+    const labelFilter = findElement(driver.render(page).element,
+      (node) => node.type === 'select' && elementText(node).includes('reuse.filterAllLabels'));
+    labelFilter.props.onChange({ target: { value: 'good' } });
+    driver.render(page).effects[1]();
+    if (listFails) {
+      calls.fetchReuseSessions[1].reject(new Error('cannot load filter'));
+    } else {
+      calls.fetchReuseSessions[1].resolve({ sessions: [] });
+    }
+    await settle();
+    const triage = findElement(driver.render(page).element,
+      (node) => node.type === 'button' && elementText(node).join('') === 'reuse.runTriage');
+    const pending = triage.props.onClick();
+    calls.runReuseTriage[0].reject(new Error('triage unavailable'));
+    await pending;
+
+    const texts = elementText(driver.render(page).element);
+    assert.ok(texts.includes('triage unavailable'));
+    assert.equal(texts.includes('cannot load filter'), listFails);
+    assert.equal(texts.includes('reuse.empty'), !listFails);
+  });
+}
+
+test('reuse switching filters retires an old list response before the new effect', async () => {
+  const { driver, page, calls, original } = await renderReuseReview('unknown', 'unconfirmed');
+  const initial = driver.render(page);
+  initial.effects[1]();
+  const labelFilter = findElement(driver.render(page).element,
+    (node) => node.type === 'select' && elementText(node).includes('reuse.filterAllLabels'));
+  labelFilter.props.onChange({ target: { value: 'good' } });
+  const changed = driver.render(page);
+
+  assert.equal(calls.fetchReuseSessions[1].args[1].signal.aborted, true);
+  // A refresh of the old filter can settle before the new effect runs.
+  calls.fetchReuseSessions[1].resolve({ sessions: [{ ...original, session_id: 'old-refresh' }] });
+  await settle();
+  const interim = driver.render(page).element;
+  assert.equal(findElement(interim, (node) => node.type === 'li' && node.props.key === 'old-refresh'), null);
+  changed.effects[1]();
+  calls.fetchReuseSessions[2].resolve({ sessions: [{ ...original, effective_label: 'good', session_id: 'new-filter' }] });
+  await settle();
+  assert.ok(findElement(driver.render(page).element, (node) => node.type === 'li' && node.props.key === 'new-filter'));
+});
 
 for (const scenario of [
   { name: 'confirm-state filter', label: '', state: 'unconfirmed', action: 'reuse.confirm',
@@ -301,7 +387,7 @@ test('reuse confirm suppresses an error from a superseded pre-commit list read',
 
   assert.deepEqual(driver.slots[0].value, [confirmed]);
   assert.equal(driver.slots[4].value, false);
-  assert.equal(driver.slots[7].value, null);
+  assert.ok(!elementText(driver.render(page).element).includes('stale list failed'));
 });
 
 test('reuse rejudge retires an in-flight pre-rejudge list read and honours current filters', async () => {
@@ -356,7 +442,7 @@ test('reuse rejudge suppresses an error from a superseded pre-rejudge list read'
 
   assert.deepEqual(driver.slots[0].value, [rejudged]);
   assert.equal(driver.slots[4].value, false);
-  assert.equal(driver.slots[7].value, null);
+  assert.ok(!elementText(driver.render(page).element).includes('stale rejudge list failed'));
 });
 
 test('failed reuse decision leaves an in-flight list read intact without issuing another load', async () => {
@@ -417,7 +503,7 @@ test('reuse page survives React 18 StrictMode mount-unmount-remount without load
   assert.equal(calls.fetchReuseSessions.length, 2, 'remount must issue a fresh load');
 
   // Aborted mount-1 fetch rejects; mount-2 fetch resolves.
-  calls.fetchReuseSessions[0].reject(new DOMException('Aborted', 'AbortError'));
+  calls.fetchReuseSessions[0].reject(new DOMException('retired mount list read failed', 'AbortError'));
   await load1;
   const remountRow = {
     session_id: 'remounted',
@@ -432,7 +518,7 @@ test('reuse page survives React 18 StrictMode mount-unmount-remount without load
 
   assert.deepEqual(driver.slots[0].value, [remountRow]);
   assert.equal(driver.slots[4].value, false, 'loading must clear after StrictMode remount');
-  assert.equal(driver.slots[7].value, null);
+  assert.ok(!elementText(driver.render(page).element).includes('retired mount list read failed'));
   cleanup2();
 });
 
