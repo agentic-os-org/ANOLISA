@@ -15,10 +15,10 @@ function collapsibles(page, root, title) {
   ).length > 0);
 }
 
-function viewer(locale = 'en-US') {
+function viewer(locale = 'en-US', query = '') {
   const states = [], refs = [], readers = [], requests = [], downloads = [];
   const opened = [];
-  let searchParams = new URLSearchParams();
+  let searchParams = new URLSearchParams(query);
   let stateIndex = 0, refIndex = 0, child = false;
   const react = {
     useState(initial) {
@@ -356,6 +356,34 @@ test('an imported step opens its own worker regardless of branch order', () => {
   clickWorker(external, 'left');
   assert.equal(external.selectedPath(), 'left');
   assert.deepEqual(external.opened, [['#/atif?type=session&id=external%2Frun', '_blank']]);
+});
+
+test('a link to an external node resolves steps in the displayed root document', async () => {
+  const data = document({
+    subagent_trajectories: [document({ trajectory_id: 'worker' })],
+    steps: [step({ observation: { results: [{ subagent_trajectory_ref: [
+      { trajectory_id: 'worker' }, { session_id: 'remote' },
+    ] }] } })],
+  });
+  const external = buildTrajectoryTree(data).children.find(node => node.externalSessionId === 'remote');
+  const page = viewer('en-US', new URLSearchParams({
+    type: 'conversation', id: 'fixture', node: encodeNodePath(external.path),
+  }));
+  page.load('conversation');
+  page.requests[0].resolve(data);
+  await new Promise(setImmediate);
+  assert.equal(page.selectedPath(), encodeNodePath(external.path));
+  const rendered = page.renderAll();
+  const title = page.t('atif.interactionTrajectory');
+  const headings = page.find(rendered, node =>
+    node.type === 'h2' && Array.isArray(node.props.children) && node.props.children.includes(title));
+  assert.equal(headings.length, 1);
+  assert.equal(headings[0].props.children.find(Boolean), title, 'the root heading has no external node prefix');
+  collapsibles(page, rendered, page.t('atif.observation'))[0].props.onClick();
+  const button = page.find(page.renderAll(), node =>
+    node.type === 'button' && node.props.title === page.t('atif.selectSubagentInGraph'))[0];
+  button.props.onClick();
+  assert.equal(page.selectedPath(), 'worker');
 });
 
 test('an explicit subagent trajectory wins over a shared run session', () => {
