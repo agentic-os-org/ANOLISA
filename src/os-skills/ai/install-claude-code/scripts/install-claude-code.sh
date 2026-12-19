@@ -427,12 +427,24 @@ def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
                 pass
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def merge():
     raw_existing = None
     try:
         with open(path, "rb") as handle:
             raw_existing = handle.read()
-        document = json.loads(raw_existing.decode("utf-8-sig"))
+        document = json.loads(
+            raw_existing.decode("utf-8-sig"),
+            object_pairs_hook=_unique_object,
+        )
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
