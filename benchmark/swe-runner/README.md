@@ -425,6 +425,15 @@ Default evaluation:
 swe-runner evaluate
 ```
 
+Use UTF-8 with or without a BOM and supply one non-empty patch per `instance_id`.
+The runner skips blank mapping keys and list or JSONL records with missing,
+blank or non-string IDs. In a JSON mapping,
+each usable record must have an instance ID equal to its key. In a JSON array or JSONL file,
+an empty patch does not replace a non-empty one. Repeated JSON keys, conflicting
+IDs or two non-empty patches for one task stop evaluation before the runner
+writes a snapshot or replaces `predictions.normalized.json`. For long retry logs,
+use JSONL so the runner can discard empty retries as it reads each line.
+
 Specify predictions and output:
 
 ```bash

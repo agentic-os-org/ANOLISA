@@ -404,6 +404,12 @@ OpenClaw profile、session 和 sandbox agent。
 swe-runner evaluate
 ```
 
+使用 UTF-8 编码（可带 BOM），每个 `instance_id` 只提供一个非空补丁。评估会跳过空白的映射键，
+也会跳过数组或 JSONL 中缺少 ID、ID 为空白或 ID 不是字符串的记录。使用 JSON 对象时，键必须与有效预测记录中的
+实例 ID 一致。使用 JSON 数组或 JSONL 时，空补丁不会覆盖非空补丁。若 JSON
+键重复、实例 ID 不一致，或同一任务有多个非空补丁，评估会在生成快照或替换
+`predictions.normalized.json` 前停止。重试记录较多时，建议使用 JSONL，评估器可以逐行读取并跳过空补丁。
+
 指定预测文件和输出目录：
 
 ```bash

@@ -59,6 +59,41 @@ class PredictionInputError(ValueError):
     """The predictions file is unreadable or cannot be evaluated."""
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject repeated keys before the JSON decoder discards a prediction or its ID."""
+    fields: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"Duplicate JSON key {key!r} in predictions")
+        fields[key] = value
+    return fields
+
+
+def _prediction_rows(data: object) -> Iterator[tuple[str, object]]:
+    if isinstance(data, dict):
+        for iid, pred in data.items():
+            if not iid.strip():
+                logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
+                continue
+            yield iid, pred
+        return
+    if not isinstance(data, (list, Iterator)):
+        raise ValueError(
+            "Predictions must be a JSON object keyed by instance_id or a "
+            f"list of prediction records, got {type(data).__name__}"
+        )
+
+    for pred in data:
+        if not isinstance(pred, dict):
+            logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
+            continue
+        iid = pred.get("instance_id")
+        if not isinstance(iid, str) or not iid.strip():
+            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
+            continue
+        yield iid, pred
+
+
 def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     """Load predictions and return the instance_id-keyed entries worth evaluating.
 
@@ -74,55 +109,44 @@ def _load_normalized_predictions(preds_path: Path) -> dict[str, dict]:
     if not preds_path.exists():
         raise FileNotFoundError(f"Predictions file not found: {preds_path}")
 
-    if preds_path.suffix == ".jsonl":
-        # swebench's parser accepts .jsonl records the same way; one
-        # JSON object per line.
-        with preds_path.open(encoding="utf-8-sig") as f:
-            data = [json.loads(line) for line in f if line.strip()]
-    else:
-        with preds_path.open(encoding="utf-8-sig") as f:
-            data = json.load(f)
+    with preds_path.open(encoding="utf-8-sig") as stream:
+        if preds_path.suffix == ".jsonl":
+            # A retry log can be much larger than its usable predictions.
+            data = (json.loads(line, object_pairs_hook=_unique_fields) for line in stream if line.strip())
+        else:
+            data = json.load(stream, object_pairs_hook=_unique_fields)
+        if not data:
+            return {}
+        return _normalize_predictions(_prediction_rows(data))
 
-    if not data:
-        return {}
 
-    if isinstance(data, list):
-        keyed: dict[str, dict] = {}
-        for pred in data:
-            if not isinstance(pred, dict):
-                logger.warning("EVAL_SKIP_MALFORMED_PREDICTION type=%s", type(pred).__name__)
-                continue
-            iid = pred.get("instance_id")
-            if not isinstance(iid, str) or not iid.strip():
-                logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID keys=%s", sorted(pred))
-                continue
-            keyed[iid] = pred
-        data = keyed
-    elif not isinstance(data, dict):
-        raise ValueError(
-            "Predictions must be a JSON object keyed by instance_id or a "
-            f"list of prediction records, got {type(data).__name__}"
-        )
-
+def _normalize_predictions(rows: Iterator[tuple[str, object]]) -> dict[str, dict]:
     normalized: dict[str, dict] = {}
-    for iid, pred in data.items():
-        if not iid.strip():
-            logger.warning("EVAL_SKIP_PREDICTION_MISSING_ID")
-            continue
-        # Keep the existing skip behavior for malformed or empty records.
+    identity_error: str | None = None
+    for iid, pred in rows:
         if not isinstance(pred, dict):
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
         patch = pred.get("model_patch")
-        if patch is None:
-            logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
-            continue
-        if not isinstance(patch, str):
+        if patch is not None and not isinstance(patch, str):
             raise ValueError(f"Expected a string or null model_patch for {iid!r}")
-        if not patch.strip():
+        if not patch or not patch.strip():
             logger.warning("EVAL_SKIP_EMPTY_PATCH instance=%s", iid)
             continue
-        normalized[iid] = pred
+
+        # A later malformed patch still takes precedence over an ID error.
+        # Keep only the first diagnostic and never overwrite a usable row.
+        if identity_error is not None:
+            continue
+        if pred.get("instance_id") != iid:
+            identity_error = f"Expected a matching non-empty instance_id for prediction {iid!r}"
+        elif iid in normalized:
+            identity_error = f"Duplicate prediction for instance_id {iid!r}"
+        else:
+            normalized[iid] = pred
+
+    if identity_error is not None:
+        raise ValueError(identity_error)
     return normalized
 
 
