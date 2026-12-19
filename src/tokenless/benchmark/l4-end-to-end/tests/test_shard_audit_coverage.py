@@ -125,3 +125,88 @@ def test_gold_files_only_counts_real_patch_headers() -> None:
         "similarity index 100%\nrename from old.py\nrename to new.py\n"
     )
     assert audit.gold_files(patch) == {"docs/example patch.md", "old.py"}
+
+
+def test_gold_path_mentions_respect_token_boundaries(tmp_path: Path) -> None:
+    cases = [
+        "src/parser.py",
+        "see src/parser.py:42",
+        "src/parser.py.bak",
+        "src/parser.pyi",
+        "src/parser.pyc",
+        "other_src/parser.py",
+        "src/not_parser.py",
+        "parser.py",
+        "unrelated",
+        "/work/src/parser.py",
+        "(src/parser.py),",
+    ]
+    patch = (
+        "diff --git a/src/parser.py b/src/parser.py\n"
+        "--- a/src/parser.py\n"
+        "+++ b/src/parser.py\n"
+        "@@ -1 +1 @@\n"
+        "-old_code\n"
+        "+new_code\n"
+    )
+    prompts = tmp_path / "prompts"
+    prompts.mkdir()
+    gold = {}
+    for index, prompt in enumerate(cases):
+        iid = str(index)
+        gold[iid] = patch
+        (prompts / iid).write_text(prompt, encoding="utf-8")
+    (tmp_path / "datasets.py").write_text(
+        "import json, os\n"
+        "def load_dataset(name, split):\n"
+        "    return [dict(instance_id=k, patch=v) for k, v in json.loads(os.environ['AUDIT_GOLD']).items()]\n"
+    )
+    shard = tmp_path / "selection"
+    shard.write_text("\n".join(gold) + "\n", encoding="utf-8")
+    output = tmp_path / "audit.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--prompts",
+            str(prompts),
+            "--instances",
+            str(shard),
+            "--out",
+            str(output),
+        ],
+        env={**os.environ, "PYTHONPATH": str(tmp_path), "AUDIT_GOLD": json.dumps(gold)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    report = json.loads(output.read_text(encoding="utf-8"))
+    rows = sorted(report["instances"], key=lambda row: int(row["instance_id"]))
+    assert [row["gold_files_named"] for row in rows] == [
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+    ]
+    assert [row["gold_files_named_by_basename_only"] for row in rows] == [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+    ]
+    assert report["summary"]["measured_shard"]["names_any_gold_file"] == 4
