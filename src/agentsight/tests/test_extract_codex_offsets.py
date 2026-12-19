@@ -74,6 +74,24 @@ class ExtractOffsetsTests(unittest.TestCase):
         self.assertTrue(offsets["write_is_ex"])
         self.assertTrue(offsets["read_is_ex"])
 
+    def test_nm_symbols_strip_elf_symbol_version_suffixes(self):
+        output = "\n".join(
+            [
+                "00000010 T SSL_write@@OPENSSL_3.0.0",
+                "00000020 T SSL_read@@OPENSSL_3.0.0",
+                "00000030 T SSL_do_handshake@@OPENSSL_3.0.0",
+            ]
+        )
+        with mock.patch.object(TOOL.subprocess, "check_output", return_value=output):
+            self.assertEqual(
+                TOOL.nm_symbols("codex"),
+                {
+                    "SSL_write": 0x10,
+                    "SSL_read": 0x20,
+                    "SSL_do_handshake": 0x30,
+                },
+            )
+
     def test_plain_variants_keep_byte_count_return_flags(self):
         offsets = TOOL.pick_offsets(
             {"SSL_write": 100, "SSL_read": 200, "SSL_do_handshake": 300}
