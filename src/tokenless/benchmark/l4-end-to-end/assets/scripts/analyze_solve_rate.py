@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 L4 = os.path.normpath(os.path.join(HERE, "..", ".."))
@@ -57,19 +58,33 @@ def selected_tasks(run_dir):
     return None, False
 
 
+def _in_collected_logs(path: str, root: str) -> bool:
+    """Ignore log copies below this scan root, never the root or its ancestors."""
+    return "logs" in os.path.relpath(path, root).split(os.sep)
+
+
+def _host_name(host_dir: str) -> str:
+    # The parent of a relative eval root can still end in "..". Resolve
+    # only that label so an explicit host symlink keeps its fleet name.
+    if os.path.basename(host_dir) == os.pardir:
+        host_dir = os.path.realpath(host_dir)
+    return os.path.basename(host_dir)
+
+
 def unscored_cells(evals, runs, seen_runs):
     """保留没有评分报告的选定任务；尚未完成的尝试不能发布解决率。"""
-    roots = {runs or evals}
-    if runs is None and os.path.basename(os.path.normpath(evals)) == "eval":
-        roots.add(os.path.dirname(os.path.normpath(evals)))
-    arms = set()
-    for root in roots:
-        arms.update(
-            glob.glob(
-                f"{glob.escape(root)}/**/out/repeat-*/arm-*",
-                recursive=True,
-            )
-        )
+    root = runs or evals
+    pattern = f"{glob.escape(root)}/**/out/repeat-*/arm-*"
+    arms = {
+        arm
+        for arm in glob.iglob(pattern, recursive=True)
+        if not _in_collected_logs(arm, root)
+    }
+    if runs is None and os.path.basename(evals) == "eval":
+        # A per-host eval/ pairs with its sibling out/. Recursing through
+        # the parent also picks up unrelated archives beside this host's out/.
+        host = os.path.dirname(evals)
+        arms.update(glob.iglob(f"{glob.escape(host)}/out/repeat-*/arm-*"))
     for arm_dir in sorted(arms):
         run_dir = os.path.join(arm_dir, "run")
         if os.path.abspath(run_dir) in seen_runs:
@@ -102,7 +117,7 @@ def unscored_cells(evals, runs, seen_runs):
         no_predictions = finished and submitted == 0
         host_dir = os.path.dirname(os.path.dirname(os.path.dirname(arm_dir)))
         yield {
-            "host": os.path.basename(host_dir),
+            "host": _host_name(host_dir),
             "repeat": int(match.group(1)),
             "arm": arm_match.group(1),
             "selected": len(selected),
@@ -126,17 +141,22 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
     Layout: ``<evals>/<host>/repeat-<n>-arm-<x>/evaluate/<model>.<run-id>.json``.
     Only exact cell names count. Warn and skip suffixed copies such as
     repeat-1-arm-a.backup so they cannot complete a pending evaluation.
-    The nested ``logs/`` copies are skipped: they are per-instance, not per-arm.
+    Skip copies under ``logs/`` relative to the requested evaluation root.
     """
     out = []
     seen_runs = set()
+    # From a host directory, dirname("eval") is empty. Anchor both roots
+    # before building globs, preserving any symlinks in the selected paths.
+    evals = str(Path(evals).absolute())
+    if runs is not None:
+        runs = str(Path(runs).absolute())
     for path in sorted(
         glob.glob(
             f"{glob.escape(evals)}/**/repeat-*-arm-*/evaluate/*.json",
             recursive=True,
         )
     ):
-        if f"{os.sep}logs{os.sep}" in path:
+        if _in_collected_logs(path, evals):
             continue
         cell_root = os.path.dirname(os.path.dirname(path))
         marker_path = os.path.join(cell_root, ".eval-complete")
@@ -206,7 +226,7 @@ def load_reports(evals: str, runs: str | None = None, allow_legacy: bool = False
         seen_runs.add(run_key)
         out.append(
             {
-                "host": os.path.basename(host_dir),
+                "host": _host_name(host_dir),
                 "evaluation_status": "scored",
                 "unscored": [],
                 "selected": len(selected) if selected is not None else None,
