@@ -141,6 +141,39 @@ def test_passing_trial_does_not_increment_llm_health_counts(
     assert "LLM classification: 0 ok, 0 errors" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [None, ["other"], {"category": ["other"]}, {"key_reason_zh": {"text": "bad"}}],
+)
+def test_invalid_saved_classification_is_local_to_one_trial(monkeypatch, invalid):
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "scripts"))
+    import analyze
+    import summarize_results
+
+    trials = [
+        {"trace": "notes_a.jsonl", "passed": False, "task_score": 0.25},
+        {"trace": "notes_b.jsonl", "passed": False, "task_score": 0.5},
+    ]
+    data = [{"task_id": "notes", "trials": trials}]
+    reports = {
+        "notes_a.jsonl": {"status": "fail", "failure_classification": invalid},
+        "notes_b.jsonl": {
+            "status": "fail",
+            "failure_classification": {"category": "other", "key_reason_zh": "late"},
+        },
+    }
+
+    rows = summarize_results.build_table(data, reports)
+    assert "Classification unavailable" in rows[1][-1]
+    assert rows[2][-1] == "other | late"
+    doc = analyze.build_structured_data(data, reports, "saved")
+    assert doc["failure_distribution"] == {"other": 1}
+    bad, valid = doc["tasks"][0]["trials"]
+    assert "classification_error" in bad and "failure_category" not in bad
+    assert bad["passed"] is False and bad["task_score"] == 0.25
+    assert valid["failure_category"] == "other"
+
+
 def test_aggregate_distinguishes_judge_outage_from_genuine_other(tmp_path, monkeypatch):
     scripts = Path(__file__).parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
