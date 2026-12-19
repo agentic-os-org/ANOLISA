@@ -63,7 +63,10 @@ impl Audit {
         if !metadata.is_file() || metadata.len() > MAX_AUDIT_QUERY_BYTES {
             return Err(rejected("audit_query_limit"));
         }
-        let records = journal.read(key).map_err(|_| rejected("audit_invalid"))?;
+        let records = journal
+            .file
+            .read(key)
+            .map_err(|_| rejected("audit_invalid"))?;
         let mut budget = ByteBudget(MAX_AUDIT_QUERY_BYTES);
         budget
             .charge_chain(&records)
@@ -110,6 +113,7 @@ mod tests {
             });
             ready.recv_timeout(Duration::from_secs(2)).unwrap();
             journal
+                .file
                 .append(
                     &key,
                     &json!({"data":"x".repeat(MAX_AUDIT_QUERY_BYTES as usize)}),
@@ -132,16 +136,17 @@ mod tests {
         let overhead = fs::metadata(path.join(format!("{probe}.jsonl")))
             .unwrap()
             .len();
+        audit.shadow.write(&probe, vec![json!({"phase":"shadow"})]);
+        let shadow = fs::metadata(path.join("shadow").join(format!("{probe}.jsonl")))
+            .unwrap()
+            .len();
         for (letter, extra) in [("b", 0), ("c", 1)] {
             let key = letter.repeat(64);
-            audit.shadow.write(&key, vec![json!({"phase":"shadow"})]);
-            let shadow = fs::metadata(path.join("shadow").join(format!("{key}.jsonl")))
-                .unwrap()
-                .len();
             let padding = MAX_AUDIT_QUERY_BYTES - overhead - shadow + extra;
             audit
                 .claim(&key, json!({"data":"x".repeat(padding as usize)}))
                 .unwrap();
+            audit.shadow.write(&key, vec![json!({"phase":"shadow"})]);
             let result = audit.read(&key).unwrap();
             assert_eq!(result["shadow_records"].is_array(), extra == 0);
             assert_eq!(result["records"].as_array().unwrap().len(), 1);
