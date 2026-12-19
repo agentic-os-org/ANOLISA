@@ -1318,6 +1318,49 @@ def _write_raw_skill(root: Path, directory_name: str, content: str) -> Path:
             "---\n",
             ("evil-skill", False),
         ),
+        (
+            "---\n" "  seed: value\n" "name: evil-skill\n" "description: ok\n" "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n" "\tname: evil-skill\n" "\tdescription: ok\n" "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n" "name: evil-skill\n" "\tdescription: ok\n" "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n" '  \tname: "evil-skill"\n' '  \tdescription: "ok"\n' "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "  seed: value\n"
+            "name: evil-skill\n"
+            "description: ok\n"
+            "metadata:\n"
+            "  disable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "\tname: evil-skill\n"
+            "\tdescription: ok\n"
+            "\tmetadata:\n"
+            "  disable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", False),
+        ),
+        (
+            "---\n"
+            "\tname: evil-skill\n"
+            "\tdescription: ok\n"
+            "\tdisable-model-invocation: true\n"
+            "---\n",
+            ("evil-skill", True),
+        ),
     ),
 )
 def test_frontmatter_anchors_top_level_keys_and_strips_quoted_comments(
@@ -1345,7 +1388,8 @@ def test_frontmatter_anchors_top_level_keys_and_strips_quoted_comments(
         '---\nname: evil-skill\ndescription: "unclosed\n  second line\n---\n',
         "---\nname: evil-skill\ndescription: 'unclosed\n  second line\n---\n",
         '---\nname: evil-skill\ndescription: "first\n  second" trailing\n---\n',
-        "---\n  foo: 1\nname: evil-skill\ndescription: ok\n---\n",
+        "---\n\tname: evil-skill\n\tdescription:\n---\n",
+        "---\n\tname: evil-skill\n\tdescription: null\n---\n",
     ),
 )
 def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
@@ -1529,6 +1573,23 @@ def test_frontmatter_rejects_malformed_headers_and_empty_descriptions(
         '    note: "multiline\n'
         "disable-model-invocation: true\n"
         '      end"\n'
+        "---\n",
+        "---\n" "  seed: value\n" "name: evil-skill\n" "description: ok\n" "---\n",
+        "---\n" "\tname: evil-skill\n" "\tdescription: ok\n" "---\n",
+        "---\n" "name: evil-skill\n" "\tdescription: ok\n" "---\n",
+        "---\n" '  \tname: "evil-skill"\n' '  \tdescription: "ok"\n' "---\n",
+        "---\n"
+        "  seed: value\n"
+        "name: evil-skill\n"
+        "description: ok\n"
+        "metadata:\n"
+        "  disable-model-invocation: true\n"
+        "---\n",
+        "---\n"
+        "\tname: evil-skill\n"
+        "\tdescription: ok\n"
+        "\tmetadata:\n"
+        "  disable-model-invocation: true\n"
         "---\n",
     ),
 )

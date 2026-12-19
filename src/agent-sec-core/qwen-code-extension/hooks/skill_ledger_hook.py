@@ -449,6 +449,104 @@ def _consume_plain_description_continuation(
     return has_content, idx
 
 
+def _parse_simple_value(value: str) -> str | bool | None:
+    """Mirror Qwen Code yaml-parser.ts parseValue() for simple fallback lines."""
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    if value == "null":
+        return None
+    if value == "":
+        return ""
+    if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+        return value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+    return value
+
+
+def _parse_simple_frontmatter(lines: list[str]) -> tuple[str, bool] | None:
+    """Mirror Qwen Code yaml-parser.ts parseSimple() fallback for invalid YAML."""
+    filtered = [
+        line for line in lines if line.strip() and not line.strip().startswith("#")
+    ]
+    fields: dict[str, Any] = {}
+    current_key = ""
+    current_array: list[Any] = []
+    in_array = False
+    in_object = False
+    object_key = ""
+
+    for idx, line in enumerate(filtered):
+        if line.startswith("  - "):
+            if not in_array:
+                in_array = True
+                current_array = []
+            parsed_item = _parse_simple_value(line[4:].strip())
+            if parsed_item is not None:
+                current_array.append(parsed_item)
+            continue
+
+        if in_array:
+            fields[current_key] = current_array
+            in_array = False
+            current_array = []
+            current_key = ""
+
+        if line.startswith("  ") and in_object:
+            continue
+
+        if in_object:
+            fields[object_key] = {}
+            in_object = False
+            object_key = ""
+
+        if ":" in line:
+            key, value_raw = line.split(":", 1)
+            value = value_raw.strip()
+            if value == "":
+                current_key = key.strip()
+                if idx + 1 < len(filtered):
+                    next_line = filtered[idx + 1]
+                    if next_line.startswith("  - "):
+                        continue
+                    if next_line.startswith("  "):
+                        in_object = True
+                        object_key = current_key
+                        current_key = ""
+                        continue
+            else:
+                parsed = _parse_simple_value(value)
+                if parsed is None:
+                    fields.pop(key.strip(), None)
+                else:
+                    fields[key.strip()] = parsed
+
+    if in_array:
+        fields[current_key] = current_array
+    if in_object:
+        fields[object_key] = {}
+
+    name_raw = fields.get("name")
+    description_raw = fields.get("description")
+    if name_raw is None or isinstance(name_raw, (dict, list)):
+        return None
+    name = (
+        str(name_raw).lower() if isinstance(name_raw, bool) else str(name_raw)
+    ).strip()
+    if not name:
+        return None
+    if description_raw is None:
+        return None
+    if isinstance(description_raw, str) and not description_raw.strip():
+        return None
+    if isinstance(description_raw, list) and not description_raw:
+        return None
+
+    disable_raw = fields.get("disable-model-invocation")
+    disable_model_invocation = disable_raw is True or disable_raw == "true"
+    return name, disable_model_invocation
+
+
 def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
     """Read bounded metadata needed to identify one model-visible Skill."""
     lines = _read_frontmatter_lines(skill_file)
@@ -473,15 +571,12 @@ def _skill_frontmatter_metadata(skill_file: Path) -> tuple[str, bool] | None:
             idx += 1
             continue
         if "\t" in raw_line[:leading_ws]:
-            if root_indent is None or leading_ws <= root_indent:
-                return None
-            idx += 1
-            continue
+            return _parse_simple_frontmatter(lines)
         indent = leading_ws
         if root_indent is None:
             root_indent = indent
         elif indent < root_indent:
-            return None
+            return _parse_simple_frontmatter(lines)
         elif indent > root_indent:
             idx = _consume_nested_line(stripped, lines, idx + 1, indent)
             continue
