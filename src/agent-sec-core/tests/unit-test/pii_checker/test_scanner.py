@@ -99,6 +99,50 @@ def test_credentials_are_deny():
     )
 
 
+@pytest.mark.parametrize("prefix", ["AKIA", "ASIA"])
+def test_aws_access_key_id_redaction(prefix):
+    key = prefix + "A1B2C3D4E5F6G7H8"
+    text = f"Found ({key})."
+    result = _scan(text, redact_output=True)
+    assert result["verdict"] == "deny"
+    (finding,) = [f for f in result["findings"] if f["type"] == "api_key"]
+    assert finding["category"] == "credential"
+    assert finding["severity"] == "deny"
+    assert finding["metadata"]["pattern"] == "token_prefix"
+    masked = f"{prefix}...[REDACTED]...G7H8"
+    assert finding["evidence_redacted"] == masked
+    assert result["redacted_text"] == f"Found ({masked})."
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "AKIAIOSFODNN7EXAMPLE",
+        "aws_access_key_id=AKIAA1B2C3D4E5F6G7H8",
+    ],
+)
+def test_aws_access_key_id_default_detection(text):
+    result = _scan(text)
+    assert result["verdict"] == "deny"
+    assert "api_key" in _types(result)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "myAKIAA1B2C3D4E5F6G7H8",
+        "AKIAshort",
+        "ASIA123456789012345",
+        "AKIAA1B2C3D4E5F6G7H8X",
+        "AKIAA1B2C3D4E5F6G7H8_extra",
+        "AKIAa1b2c3d4e5f6g7h8",
+        "ABIA1234567890ABCDEF",
+    ],
+)
+def test_invalid_aws_access_key_id(text):
+    assert "api_key" not in _types(_scan(text))
+
+
 def test_bearer_jwt_preserves_both_types():
     token = (
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
