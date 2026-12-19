@@ -822,6 +822,12 @@ The adapter is a QwenPaw plugin: `anolisa adapter enable tokenless qwenpaw` and 
 
 A running QwenPaw hot-loads the plugin; otherwise start QwenPaw. Schema compression and the `tokenless_retrieve` tool apply from the next model call, and command rewriting runs after QwenPaw's approval step, so an approved `execute_shell_command` executes the rewritten command. Tool classification matches the other Tokenless host adapters: `execute_shell_command` is command output (with PreTool RTK rewriting; non-zero failures parse QwenPaw's exit-code header and forward `exit_code` into Core's error branch), explicit file-reading, media-viewing, and context-recall built-ins (`read_file`, `migration_compat_read_file`, `recall_context`, `recall_history`, `recall_history_python`, `view_image`, `view_video`, and `view_audio`) pass through untouched as file content, `tokenless_retrieve` bypasses PostTool compression, and every other tool — remaining built-ins, MCP tools, skills, custom plugin tools, and tools added by later QwenPaw releases — defaults to API response compression without PreTool RTK rewriting (plain text and source code still pass through Core untouched). QwenPaw's own tool-result pruning runs after Tokenless and keeps the head of each result (50000 bytes for the two most recent tool results, 3000 bytes for older ones, overflow written to `tool_results/`), so a recovery instruction at the end of a compressed result survives only while the result fits that budget; the omitted content stays retrievable from the stash with `tokenless retrieve`. Records land under `<workspace>/.tokenless` by default. Set an absolute `TOKENLESS_DATA_DIR` in QwenPaw's environment to override that location; relative paths are rejected. Point `tokenless stats list --data-dir` to the effective directory.
 
+The adapter scripts use home-directory defaults only when `HOME` is
+absolute. If `HOME` is unset, empty, or relative, set `QWENPAW_WORKING_DIR`
+or `COPAW_WORKING_DIR` before detecting, installing, or removing the plugin.
+Use the same workspace for all three operations. A nonempty
+`QWENPAW_WORKING_DIR` takes precedence.
+
 The uninstall script preserves same-name plugins from other authors. It uses
 Python to read the installed manifest before removing an ANOLISA bundle,
 including when the QwenPaw CLI is unavailable. If the script cannot read the
