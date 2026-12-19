@@ -119,38 +119,88 @@ def strings_in(path: Path):
         yield path.read_text(errors="replace")
 
 
+# StatsRecorder uses i64::MAX for timestamps it cannot parse during backfill.
+UNPARSEABLE_INSTANT_NS = 2**63 - 1
+
+
+def _whole_seconds(when: datetime.datetime) -> int:
+    """Whole seconds since the epoch, floored toward -inf; callers add the non-negative sub-second part back."""
+    delta = when - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    return delta.days * 86400 + delta.seconds
+
+
+def in_window(stamp: object, recorded_ns: object, since_ns: int) -> bool:
+    if isinstance(recorded_ns, int):
+        return since_ns <= recorded_ns < UNPARSEABLE_INSTANT_NS
+    # Older databases only stored local RFC3339 text.
+    if not isinstance(stamp, str):
+        return False
+    try:
+        # Parse the fraction separately to preserve all nine digits.
+        whole = re.sub(r"(?<=:\d\d:\d\d)[.,]\d+", "", stamp, count=1)
+        when = datetime.datetime.fromisoformat(whole.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        # Naive text is ambiguous in stored stats; only the proxy reader assumes UTC.
+        return False
+    seconds = _whole_seconds(when)
+    fraction = re.search(r"[.,](\d+)", stamp)
+    nanos = int(fraction[1][:9].ljust(9, "0")) if fraction else 0
+    return seconds * 10**9 + nanos >= since_ns
+
+
 def recovery_events(
     connection: sqlite3.Connection, since_ns: int, session: str | None
 ) -> list[dict] | None:
     if session is None:
         return None
-    since = datetime.datetime.fromtimestamp(
-        since_ns / 1_000_000_000, datetime.timezone.utc
-    ).isoformat()
     try:
+        columns = connection.execute("PRAGMA table_info(retrieve_events)")
+        names = {row[1] for row in columns}
+        if not {"timestamp", "timestamp_ns"} & names:
+            return None  # No usable instant: unobservable, not an observed empty store.
+        ns_col = "timestamp_ns" if "timestamp_ns" in names else "NULL"
+        stamp_col = "timestamp" if "timestamp" in names else "NULL"
+        order_col = "id"
+        if "id" not in names:
+            try:
+                connection.execute("SELECT rowid FROM retrieve_events LIMIT 0")
+                order_col = "rowid"
+            except sqlite3.Error:
+                order_col = ""
+        order_by = f" ORDER BY {order_col}" if order_col else ""
         records = connection.execute(
-            "SELECT hash, outcome, tool_use_id FROM retrieve_events WHERE session_id = ? AND timestamp >= ?",
-            (session, since),
+            f"SELECT hash, outcome, tool_use_id, {stamp_col}, {ns_col} FROM retrieve_events "
+            f"WHERE session_id = ? AND ({ns_col} >= ? OR typeof({ns_col}) != 'integer'){order_by}",
+            (session, since_ns),
         ).fetchall()
     except sqlite3.Error:
         return None
-    return [
-        {"key": key, "outcome": outcome, "call_id": call_id}
-        for key, outcome, call_id in records
-    ]
+    events = []
+    for key, outcome, call_id, stamp, recorded_ns in records:
+        if not in_window(stamp, recorded_ns, since_ns):
+            continue
+        events.append({"key": key, "outcome": outcome, "call_id": call_id})
+    return events
 
 
 def from_stats(
     db: Path, since_ns: int, arm: str, attribution: Attribution
 ) -> list[dict]:
     connection = sqlite3.connect(_readonly_uri(db), uri=True)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(stats)")}
+    ns_col = "timestamp_ns" if "timestamp_ns" in columns else "NULL"
+    stamp_col = "timestamp" if "timestamp" in columns else "NULL"
     rows = connection.execute(
         "SELECT id, session_id, tool_use_id, before_text, after_text, content_type, recoverability, "
-        "applied_operations, before_tokens, after_tokens FROM stats "
+        "applied_operations, before_tokens, after_tokens, "
+        f"{stamp_col}, {ns_col} FROM stats "
         "WHERE operation IN ('compress-response', 'compress-toon') AND before_text IS NOT NULL AND after_text IS NOT NULL "
-        "AND COALESCE(timestamp_ns, 0) >= ? ORDER BY id",
+        f"AND ({ns_col} >= ? OR typeof({ns_col}) != 'integer') ORDER BY id",
         (since_ns,),
     ).fetchall()
+    by_session = {}
     out = []
     for (
         rid,
@@ -163,11 +213,17 @@ def from_stats(
         operations,
         bt,
         at,
+        stamp,
+        recorded_ns,
     ) in rows:
+        if not in_window(stamp, recorded_ns, since_ns):
+            continue
         instance = attribution.instance_of(session)
         if instance == "unknown":
             instance = attribution.instance_of_call(tool_use)
-        events = recovery_events(connection, since_ns, session)
+        if session not in by_session:
+            by_session[session] = recovery_events(connection, since_ns, session)
+        events = by_session[session]
         out.append(
             {
                 "instance": instance,
@@ -249,6 +305,7 @@ def from_proxy_log(
         except ValueError:
             continue
         if when.tzinfo is None:
+            # Proxy logs assume UTC for naive timestamps. Stats text requires an offset.
             when = when.replace(tzinfo=datetime.timezone.utc)
         if when < since:
             continue
@@ -336,7 +393,7 @@ def main() -> int:
             print(f"[capture] arm {args.arm}: no stats store at {args.stats_db}")
             return 1
         # Integer nanoseconds: a float product would round away the boundary.
-        since_ns = int(since.timestamp()) * 1_000_000_000 + since.microsecond * 1000
+        since_ns = _whole_seconds(since) * 10**9 + since.microsecond * 1000
         rows = from_stats(args.stats_db, since_ns, args.arm, attribution)
         origin = "tokenless stats store (compress-response/compress-toon before_text/after_text)"
     else:
