@@ -451,6 +451,52 @@ fn compress_browser_find_with_upstream_summary_header() {
 }
 
 #[test]
+fn compress_browser_find_with_blank_lines_before_summary() {
+    let raw = pw_find_matches(30);
+    let tree = raw.strip_prefix("### Result\n").unwrap();
+    let summary = "Found 30 matches for \"Story\":\n";
+    let suffix = "\n\n### Events\nCaptured";
+    let baseline = format!("### Result\n{summary}\n{tree}{suffix}");
+    let baseline_output = BrowserSnapshotCompressor.compress(&baseline).unwrap();
+    let table = baseline_output
+        .strip_prefix(&format!("### Result\n{summary}\n"))
+        .unwrap();
+    assert!(table.contains("\te10\t"));
+    assert!(table.contains("U1=https://news.example.com/"));
+    assert!(table.ends_with(suffix));
+
+    for (leading, trailing) in [("\n", "\n"), ("\n \t\n\n", "\n"), ("\r\n", " \t\r\n\n")] {
+        let prefix = format!("### Result\n{leading}{summary}{trailing}");
+        let input = format!("{prefix}{tree}{suffix}");
+        let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+        assert_eq!(output, format!("{prefix}{table}"));
+        assert!(estimate_tokens(&output) < estimate_tokens(&input));
+    }
+}
+
+#[test]
+fn find_rejects_multiline_lookalike_summary() {
+    let raw = pw_find_matches(30);
+    let tree = raw.strip_prefix("### Result\n").unwrap();
+    let pseudo_summary = format!("### Result\n\nFound a match\n- generic [ref=e9]:\n{tree}");
+    assert!(
+        BrowserSnapshotCompressor
+            .compress(&pseudo_summary)
+            .is_none()
+    );
+}
+
+#[test]
+fn compress_browser_find_preserves_leading_blanks_without_summary() {
+    let raw = pw_find_matches(30);
+    let prefix = "### Result\n\r\n \t\n";
+    let input = raw.replacen("### Result\n", prefix, 1);
+    let output = BrowserSnapshotCompressor.compress(&input).unwrap();
+    let baseline = BrowserSnapshotCompressor.compress(&raw).unwrap();
+    assert_eq!(output, baseline.replacen("### Result\n", prefix, 1));
+}
+
+#[test]
 fn compress_browser_find_preserves_context_gap_markers_without_affecting_pw_parse() {
     let mut blocks = Vec::with_capacity(30);
     for i in 0..30 {
