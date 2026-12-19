@@ -516,9 +516,18 @@ preparation failures, timeouts and patch-extraction failures remain unresolved.
 Shards with only `run/run_metadata.json` stay in the pool before an evaluation
 arrives. Its `ended_at` records completion when there is no selection manifest.
 When both files exist, the selection manifest describes the current attempt.
-A completed attempt with no predictions contributes zero resolved tasks; an
-unfinished attempt or patches lacking a current evaluation remain `unscored`
-and suppress the pooled rate. Every retry archives the old run tree before
+With no predictions, a selection contributes zero resolved tasks only when
+`attempt_complete` is true and `attempt_exit` is the integer zero. Older
+selections without `attempt_exit` still use the completion flag alone.
+A failed or unfinished attempt, an invalid exit status, or predictions
+without a current evaluation leave the tasks `unscored` and suppress the
+pooled rate. A verified evaluation takes precedence over the exit status.
+
+The analyzer can exit successfully with incomplete scoring. Check
+`evaluation_complete` and `solve_rate_pct` in the JSON report. An unscored
+cell has `false` and `null` respectively.
+
+Every retry archives the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 

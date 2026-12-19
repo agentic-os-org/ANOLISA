@@ -1651,3 +1651,70 @@ def test_repeated_evaluation_compares_task_verdicts(tmp_path, conflict, unscored
             documents = generate(options)
             assert "66.7%" in documents["tokenless-report_zh.md"]
             assert all("task-two" not in text for text in documents.values())
+
+
+@pytest.mark.parametrize("exit_status", [0, 1])
+def test_l4_verified_score_takes_precedence_over_arm_exit(tmp_path, exit_status):
+    from reportgen.l4 import load
+
+    root = l4_snapshot(tmp_path)
+    save(
+        root / "out/repeat-1/arm-b/selection.json",
+        {
+            "instance_ids": ["fixture"],
+            "attempt_complete": True,
+            "attempt_exit": exit_status,
+        },
+    )
+    score_l4_snapshot(root, ["fixture"])
+
+    (row,) = load(root)
+    assert row.task["status"] == "scored"
+    assert row.task["selected"] == row.task["resolved"] == 1
+
+
+@pytest.mark.parametrize("ended_at", [None, "2026-12-01T00:00:00Z"])
+def test_l4_metadata_only_completion_uses_end_time(tmp_path, ended_at):
+    from reportgen.l4 import load
+
+    metadata = {"instance_ids": ["current-case"], "attempt_complete": True}
+    if ended_at:
+        metadata["ended_at"] = ended_at
+    save(tmp_path / "out/repeat-1/arm-b/run/run_metadata.json", metadata)
+
+    (row,) = load(tmp_path)
+    assert row.task["selected"] == 1
+    assert row.task["resolved"] == (0 if ended_at else None)
+    assert row.task["status"] == ("completed_no_predictions" if ended_at else "unscored")
+
+
+@pytest.mark.parametrize(
+    ("exit_field", "scored"),
+    [
+        pytest.param({"attempt_exit": 1}, False, id="failed-arm"),
+        pytest.param({"attempt_exit": False}, False, id="invalid-boolean-status"),
+        pytest.param({"attempt_exit": None}, False, id="null-status"),
+        pytest.param({"attempt_exit": "0"}, False, id="string-status"),
+        pytest.param({"attempt_exit": -1}, False, id="negative-status"),
+        pytest.param({"attempt_exit": 0.0}, False, id="float-status"),
+        pytest.param({"attempt_exit": 0}, True, id="successful-arm"),
+        pytest.param({}, True, id="legacy-selection"),
+    ],
+)
+def test_l4_no_predictions_respects_arm_exit(tmp_path, exit_field, scored):
+    from reportgen.l4 import load
+
+    arm = tmp_path / "out/repeat-1/arm-b"
+    save(
+        arm / "run/run_metadata.json",
+        {"instance_ids": ["previous-attempt"], "ended_at": "2026-12-01T00:00:00Z"},
+    )
+    save(
+        arm / "selection.json",
+        {"instance_ids": ["current-case"], "attempt_complete": True, **exit_field},
+    )
+
+    (row,) = load(tmp_path)
+    assert row.task["selected"] == 1
+    assert row.task["resolved"] == (0 if scored else None)
+    assert row.task["status"] == ("completed_no_predictions" if scored else "unscored")
