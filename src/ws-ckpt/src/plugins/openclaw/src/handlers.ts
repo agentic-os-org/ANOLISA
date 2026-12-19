@@ -6,7 +6,7 @@
  */
 
 import { CommandExecutor, extractTiming } from "./commands.js";
-import { mapErrorToLLMMessage } from "./btrfs-manager.js";
+import { mapErrorToLLMMessage, type BtrfsManager } from "./btrfs-manager.js";
 import type { AgentToolResult, OpenClawSessionContext } from "../types-shim.js";
 import {
   pluginState, UNAVAILABLE_MSG, defaultWorkspaceError, cwdInsideWorkspace,
@@ -43,6 +43,40 @@ async function workspaceCwdError(selector: string): Promise<string | undefined> 
 const WORKSPACE_UPDATE_BUSY = "Workspace setup is in progress. Retry the workspace update after it finishes.";
 // Reserve config writes during validation without gating operations on the current binding.
 let workspaceUpdateInProgress = false;
+
+interface DefaultWorkspaceBinding {
+  manager: BtrfsManager;
+  workspace: string;
+  generation?: number;
+}
+
+function captureDefaultWorkspaceBinding(): DefaultWorkspaceBinding {
+  const manager = pluginState.manager!;
+  const workspace = pluginState.resolvedConfig!.workspace!;
+  const generation =
+    typeof manager.getWorkspaceGeneration === "function"
+      ? manager.getWorkspaceGeneration()
+      : undefined;
+  return { manager, workspace, generation };
+}
+
+function staleReadBindingError(
+  binding: DefaultWorkspaceBinding,
+  action: string,
+): string | undefined {
+  if (
+    defaultWorkspaceError() ||
+    pluginState.manager !== binding.manager ||
+    pluginState.resolvedConfig?.workspace !== binding.workspace ||
+    binding.manager.getWorkspacePath() !== binding.workspace ||
+    (binding.generation !== undefined &&
+      typeof binding.manager.getWorkspaceGeneration === "function" &&
+      binding.manager.getWorkspaceGeneration() !== binding.generation)
+  ) {
+    return `Workspace changed while ${action}. Retry with the intended workspace.`;
+  }
+  return undefined;
+}
 
 // ---------------------------------------------------------------------------
 // Handler functions
@@ -218,11 +252,15 @@ export async function handleListCheckpoints(): Promise<{
   if (workspaceError) {
     return { text: workspaceError, isError: true };
   }
+  const binding = captureDefaultWorkspaceBinding();
   try {
-    const manager = pluginState.manager!;
-    const store = manager.getStore();
+    const store = binding.manager.getStore();
     const deletions = store.deletionCount;
-    const checkpoints = await manager.listCheckpoints();
+    const checkpoints = await binding.manager.listCheckpoints();
+    const staleError = staleReadBindingError(binding, "listing checkpoints");
+    if (staleError) {
+      return { text: staleError, isError: true };
+    }
     if (deletions !== store.deletionCount) {
       return { text: "Checkpoint deleted while listing. Retry to get the current list.", isError: true };
     }
@@ -263,6 +301,10 @@ export async function handleListCheckpoints(): Promise<{
     for (const row of rows) lines.push(fmt(row));
     return { text: lines.join("\n"), isError: false };
   } catch (error) {
+    const staleError = staleReadBindingError(binding, "listing checkpoints");
+    if (staleError) {
+      return { text: staleError, isError: true };
+    }
     const message = error instanceof Error ? error.message : String(error);
     return { text: `List checkpoints error: ${message}`, isError: true };
   }
@@ -354,7 +396,12 @@ export async function handleDiff(
   if (workspaceError) {
     return { text: workspaceError, isError: true };
   }
-  const result = await pluginState.manager.execDiffRaw(fromArg, toArg);
+  const binding = captureDefaultWorkspaceBinding();
+  const result = await binding.manager.execDiffRaw(fromArg, toArg);
+  const staleError = staleReadBindingError(binding, "running diff");
+  if (staleError) {
+    return { text: staleError, isError: true };
+  }
   return { text: result.text, isError: !result.success };
 }
 
@@ -363,7 +410,12 @@ export async function handleStatus(): Promise<{ text: string; isError: boolean }
   if (workspaceError) {
     return { text: workspaceError, isError: true };
   }
-  const result = await pluginState.manager!.getStatus();
+  const binding = captureDefaultWorkspaceBinding();
+  const result = await binding.manager.getStatus();
+  const staleError = staleReadBindingError(binding, "checking status");
+  if (staleError) {
+    return { text: staleError, isError: true };
+  }
   const statusText = result.success
     ? `${result.message}\n(This is the complete daemon status report.)`
     : result.message;
