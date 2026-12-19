@@ -166,7 +166,10 @@ pub(super) async fn preview_agent_protection(
             true,
         );
     };
-    let root = match protection_scan_root(query.directory.as_deref(), &workspace) {
+    let process_uid = read_process_uid(Path::new("/proc"), pid);
+    let root = match protection_scan_root(query.directory.as_deref(), &workspace)
+        .and_then(|root| validate_scan_root_owner(&root, &workspace, process_uid).map(|()| root))
+    {
         Ok(root) => root,
         Err(ProtectionRootError::WorkspaceUnavailable) => {
             return error_response(
@@ -374,16 +377,56 @@ fn parse_home_from_environ(environ: &[u8]) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
+fn read_process_uid(proc_root: &Path, pid: u32) -> Option<u32> {
+    let status_bytes = fs::read(proc_root.join(pid.to_string()).join("status")).ok()?;
+    let status = String::from_utf8_lossy(&status_bytes);
+    parse_process_uid(&status)
+}
+
+#[cfg(not(unix))]
+fn read_process_uid(_proc_root: &Path, _pid: u32) -> Option<u32> {
+    None
+}
+
+/// Prevent a non-root agent process from using the root-privileged server to
+/// enumerate sensitive files inside another user's or root's private directory
+/// (e.g. via `cwd=/home` + `?directory=/home/<victim>`).
+#[cfg(unix)]
+fn validate_scan_root_owner(
+    root: &Path,
+    workspace: &Path,
+    process_uid: Option<u32>,
+) -> Result<(), ProtectionRootError> {
+    let Some(uid) = process_uid else {
+        return Ok(());
+    };
+    if uid == 0 {
+        return Ok(());
+    }
+    let root_meta = fs::metadata(root).map_err(|_| ProtectionRootError::NotADirectory)?;
+    if root_meta.uid() != uid {
+        return Err(ProtectionRootError::OutsideWorkspace);
+    }
+    let ws_meta = fs::metadata(workspace).map_err(|_| ProtectionRootError::WorkspaceUnavailable)?;
+    if ws_meta.uid() != uid {
+        return Err(ProtectionRootError::OutsideWorkspace);
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_scan_root_owner(
+    _root: &Path,
+    _workspace: &Path,
+    _process_uid: Option<u32>,
+) -> Result<(), ProtectionRootError> {
+    Ok(())
+}
+
+#[cfg(unix)]
 fn validated_process_home(proc_root: &Path, pid: u32) -> Option<PathBuf> {
     let process_dir = proc_root.join(pid.to_string());
-    // `/proc/<pid>/status` embeds the process name, and the kernel allows
-    // non-UTF-8 bytes in a name; `read_to_string` rejected the whole file, so
-    // the `Uid:` line — ASCII — was lost and the caller silently dropped the
-    // HOME fallback from the scan. Decode lossily, as the cmdline/environ
-    // readers here already do.
-    let status_bytes = fs::read(process_dir.join("status")).ok()?;
-    let status = String::from_utf8_lossy(&status_bytes);
-    let process_uid = parse_process_uid(&status)?;
+    let process_uid = read_process_uid(proc_root, pid)?;
     let home = parse_home_from_environ(&fs::read(process_dir.join("environ")).ok()?)?;
     if !home.is_absolute() || home == Path::new("/") {
         return None;
