@@ -1,0 +1,38 @@
+生成启动时间为 2026/12/9 17:07:45。
+节点 1 上的项目“C:\fixtures\MSBuild warnings fixture\Fixture.proj”(默认目标)。
+Build:
+  <compiler>/Csc.exe /out:Fixture.dll /target:library Diagnostics.cs
+Diagnostics.cs(6,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(7,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(8,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(9,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(10,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(11,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(12,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(13,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(14,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(15,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(16,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(17,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(18,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(19,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(20,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(21,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(22,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(23,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(24,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(25,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(26,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+Diagnostics.cs(27,5): warning CS0618: “Fixture.Legacy()”已过时:“Call the supported replacement for the legacy indexing operation.” [C:\fixtures\MSBuild warnings fixture\Fixture.proj]
+已完成生成项目“C:\fixtures\MSBuild warnings fixture\Fixture.proj”(默认目标)的操作。
+
+已成功生成。
+
+“C:\fixtures\MSBuild warnings fixture\Fixture.proj”(默认目标) (1) ->
+(Build 目标) -> 
+[MSBuild repeats diagnostic lines 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22 with 2 leading spaces.]
+
+    22 个警告
+    0 个错误
+
+已用时间 00:00:00.62
