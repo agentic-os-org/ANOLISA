@@ -31,6 +31,50 @@ import {
 } from "./source-helpers.mjs";
 import { AwError } from "./transport.mjs";
 
+// A structured clone cannot carry a Task. Only this dispatch can issue a
+// single-use reference to the binding just confirmed by the worker.
+const workerBindings = new WeakMap();
+
+export function takeWorkerBinding(token) {
+  const binding = workerBindings.get(token);
+  workerBindings.delete(token);
+  return binding;
+}
+
+function runMarkedTool(context, binding, options, invoke) {
+  const { sessionId, identity, signal } = context;
+  const { threadCarrier, sessionEpoch } = options;
+  const epoch = typeof sessionEpoch === "function"
+    ? sessionEpoch(sessionId)
+    : sessionEpoch;
+  if (types.isPromise(epoch)) {
+    Promise.prototype.then.call(epoch, undefined, () => {});
+    throw new AwError("tid_carrier_binding_mismatch");
+  }
+  signal?.throwIfAborted();
+  let task = binding.task;
+  if (!task) {
+    const verified = binding.dispatch(["threadBinding", identity.taskId], { signal, sync: true });
+    if (binding.scope.fallback) return runToolExecution({}, invoke);
+    if (!verified) throw new AwError("tid_carrier_session_unacknowledged");
+    task = {};
+    workerBindings.set(task, verified);
+  }
+  let returned = false;
+  try {
+    return threadCarrier.runToolSync(task, sessionId, epoch, () => {
+      const result = invoke();
+      returned = true;
+      return result;
+    });
+  } catch (error) {
+    // A rejected deferred result or a failed restore must never cause a replay.
+    throw returned ? toolExecuted(error) : error;
+  } finally {
+    workerBindings.delete(task);
+  }
+}
+
 function beforeOptions(context) {
   return { sessionId: context.sessionId, callId: context.callId };
 }
@@ -545,6 +589,10 @@ export function runProfileCall({
           ...beforeOptions(context),
         };
       }
+      if (options.threadCarrier && target.call === "sync" && context.identity && !binding.scope?.fallback)
+        return nativeStep(context, () =>
+          runMarkedTool(context, binding, options, () => callNative(context.args)),
+        );
       return nativeStep(
         context,
         () => callNative(context.args),

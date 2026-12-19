@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { isAbsolute } from "node:path";
 import { types } from "node:util";
 import { AwError, Task } from "./client.mjs";
+import { takeWorkerBinding } from "./profile-call.mjs";
 
 function parseRegistry(fd) {
   let registry;
@@ -50,16 +51,19 @@ function eager(result) {
 }
 
 function identity(task, sessionId, sessionEpoch) {
-  if (!(task instanceof Task) || !task._activeScope())
-    throw new AwError("tid_carrier_session_unacknowledged");
-  task.signal?.throwIfAborted();
-  const expected = {
-    cwd: task.cwd,
-    adapter: task.instance.options.capabilities.adapter,
-    binding_id: task.instance.options.target,
-    instance_id: task.connection.handle.binding.instance_id,
-    session_epoch: sessionEpoch,
-  };
+  let binding = takeWorkerBinding(task);
+  if (!binding) {
+    if (!(task instanceof Task) || !task._activeScope())
+      throw new AwError("tid_carrier_session_unacknowledged");
+    task.signal?.throwIfAborted();
+    binding = {
+      cwd: task.cwd,
+      adapter: task.instance.options.capabilities.adapter,
+      binding_id: task.instance.options.target,
+      instance_id: task.connection.handle.binding.instance_id,
+    };
+  }
+  const expected = { ...binding, session_epoch: sessionEpoch };
   if ([sessionId, ...Object.values(expected)].some((v) => typeof v !== "string" || !v.trim()))
     throw new AwError("tid_carrier_binding_mismatch");
   return expected;
@@ -170,9 +174,7 @@ export class TidCarrier {
     for (const [key, value] of Object.entries(expected))
       if (row[key] !== value) throw new AwError("tid_carrier_binding_mismatch");
     this.#run ??= this.#open();
-    return this.#run(row.slot, () => {
-      return eager(fn());
-    });
+    return eager(this.#run(row.slot, fn));
   }
 }
 
@@ -206,16 +208,19 @@ export class SessionCarrier {
     const previous = this.#current;
     this.#write(marker);
     this.#current = marker;
+    let result;
     try {
-      return eager(fn());
+      result = fn();
     } finally {
       this.#current = previous;
       try {
         this.#write(previous);
       } catch (error) {
         this.#failed = true;
+        discardPromise(result);
         throw error;
       }
     }
+    return eager(result);
   }
 }

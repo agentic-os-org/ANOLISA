@@ -624,7 +624,12 @@ def build_wrapper(seam: Seam, source: ProfileSource) -> Callable[..., Any]:
                     return fn(*fields.args, **fields.kwargs)
             source._sync(call.before())
             with call.native_step():
-                result = fn(*fields.args, **fields.kwargs)
+                if source._run_tool and call.tool_name is not None and not call.session.fallback:
+                    result = source._run_tool(
+                        call.session.task, call.session_id, fn, *fields.args, **fields.kwargs
+                    )
+                else:
+                    result = fn(*fields.args, **fields.kwargs)
             _reject_foreign_future(result, source, request, admission)
             return source._sync(call.after(result))
 

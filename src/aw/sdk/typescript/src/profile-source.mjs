@@ -243,6 +243,13 @@ export class ProfileSource {
       });
     if (targets.some(target => target.hooks["permission.request"] && !target.fields.input))
       throw new AwError("source_field_unavailable", { message: "permission.request.input" });
+    if (options.threadCarrier !== undefined || options.sessionEpoch !== undefined) {
+      const { SessionCarrier, TidCarrier } = await import("./tid-carrier.mjs");
+      const { threadCarrier, sessionEpoch } = options;
+      if (!(threadCarrier instanceof SessionCarrier || threadCarrier instanceof TidCarrier) ||
+          !(typeof sessionEpoch === "function" || (typeof sessionEpoch === "string" && sessionEpoch.trim())))
+        throw new AwError("source_profile_invalid");
+    }
     if (options.requireSessionField !== undefined && typeof options.requireSessionField !== "boolean")
       throw new AwError("source_profile_invalid", {
         message: "requireSessionField must be boolean",
