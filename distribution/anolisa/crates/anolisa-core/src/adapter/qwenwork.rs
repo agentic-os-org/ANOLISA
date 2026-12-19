@@ -571,7 +571,11 @@ fn binary(name: &str, ctx: &DriverCtx) -> Option<PathBuf> {
         return Some(found);
     }
     let mut candidates = vec![ctx.layout.bin_dir.join(name)];
-    if let Some(home) = &ctx.user_home {
+    #[cfg(unix)]
+    let is_root = nix::unistd::Uid::effective().is_root();
+    #[cfg(not(unix))]
+    let is_root = false;
+    if !is_root && let Some(home) = &ctx.user_home {
         candidates.push(home.join(".local/bin").join(name));
     }
     for dir in ["/usr/local/bin", "/usr/bin"] {
