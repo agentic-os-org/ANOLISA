@@ -41,7 +41,13 @@ def invoke(tmp_path: Path, baseline, candidate, *args: str, ascii_io=False):
     before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
     before.write_text(json.dumps(baseline, ensure_ascii=False), encoding="utf-8")
     after.write_text(json.dumps(candidate, ensure_ascii=False), encoding="utf-8")
-    result = subprocess.run(
+    return run_comparison(before, after, *args, ascii_io=ascii_io), before, after
+
+
+def run_comparison(
+    before: Path, after: Path, *args: str, ascii_io: bool = False
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [
             sys.executable,
             str(SCRIPT),
@@ -57,7 +63,30 @@ def invoke(tmp_path: Path, baseline, candidate, *args: str, ascii_io=False):
         check=False,
         env={**os.environ, **({"PYTHONIOENCODING": "ascii"} if ascii_io else {})},
     )
-    return result, before, after
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        '{"task_id":"a","task_id":"b"}',
+        '{"task_id":"a","avg_passed":false,"avg_passed":true}',
+        '{"task_id":"a","trials":[{"error":"failed","error":null}]}',
+    ],
+)
+def test_duplicate_fields_reject_ambiguous_results(tmp_path: Path, record: str) -> None:
+    before, after = tmp_path / "baseline.json", tmp_path / "candidate.json"
+    before.write_text('[{"task_id":"a","avg_passed":false}]', encoding="utf-8")
+    after.write_text(f'[{{"task_id":"other"}},{record}]', encoding="utf-8")
+    output = tmp_path / "comparison.csv"
+    output.write_bytes(b"previous")
+
+    for args in ((), ("--output", str(output))):
+        result = run_comparison(before, after, *args)
+        assert result.returncode == 1, result.stderr
+        assert "candidate.json" in result.stderr
+        assert "duplicate" in result.stderr
+        assert result.stdout == ""
+        assert output.read_bytes() == b"previous"
 
 
 def test_union_outcomes_and_score_deltas_are_stable(tmp_path: Path):

@@ -68,10 +68,20 @@ def _score(value: Any) -> Decimal | None:
     return Decimal(str(value))
 
 
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    # Once decoded into a dict, conflicting recorded outcomes are indistinguishable.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate field in JSON object")
+    return fields
+
+
 def load_batch(path: Path) -> dict[str, Outcome]:
     """Validate and project recorded aggregates without recomputing grades."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = json.loads(
+            path.read_text(encoding="utf-8-sig"), object_pairs_hook=_unique_fields
+        )
         if not isinstance(data, list):
             raise ValueError("batch root must be a JSON array")
         outcomes = {}
