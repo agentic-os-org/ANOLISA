@@ -13,6 +13,18 @@ from typing import Any
 from i18n import tr
 
 
+def xdg_directory(variable: str, fallback: Path) -> Path:
+    """Return an XDG base directory, ignoring empty or relative values.
+
+    XDG Base Directory: an empty value is equivalent to unset and a relative
+    value must be ignored. ``Path("")`` would otherwise resolve against the
+    caller's current directory and scatter install state there.
+    """
+    value = os.environ.get(variable, "")
+    candidate = Path(value) if value else fallback
+    return candidate if candidate.is_absolute() else fallback
+
+
 def private_directory(path: Path) -> None:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.lstat()
