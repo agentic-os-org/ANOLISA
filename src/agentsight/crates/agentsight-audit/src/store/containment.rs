@@ -350,7 +350,7 @@ fn resolve_case_after_activation(
     updated_at_ns: i64,
 ) -> Result<(), AuditError> {
     let resolved = conn.execute(
-        "UPDATE risk_cases SET status = 'resolved', updated_at_ns = ?1
+        "UPDATE risk_cases SET status = 'resolved', updated_at_ns = MAX(updated_at_ns, ?1)
          WHERE case_id = ?2 AND status IN ('open', 'confirmed')",
         params![updated_at_ns, case_id],
     )?;
