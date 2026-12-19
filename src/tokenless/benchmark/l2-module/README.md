@@ -91,9 +91,21 @@ degradation in the report:
 | Missing | Effect |
 |---|---|
 | headroom worker (spawn/import failure) | headroom side skipped everywhere; one-sided report |
+| Usable worker timing (`wall_time_s`) | Observation retained for compression and retention. The degradation list counts it by category. |
 | `tokenless` | tokenless side of command/grep/diff skipped; raw commands still feed headroom |
 | `DASHSCOPE_API_KEY` or `--no-probe` | all semantic scores reported as `None` |
 | `/models` discovery failure | silent fallback to `qwen-max` |
+
+## Timing coverage
+
+Latency percentiles use valid timings from successful runs. The report shows
+`—` in Markdown and `null` in JSON when a side has zero timed observations.
+`latency_samples` and `latency_missing` count timed and untimed observations,
+including repetitions. Task replay averages the available timings per sample and
+shows an unavailable duration when a covered step has no valid timing.
+The p99 check is unavailable if a side has no timed observations. With partial
+timing, the report evaluates p99 from valid measurements and lists the missing
+observations under Degradations. A measured zero counts as a valid timing.
 
 ## Quality gate
 
