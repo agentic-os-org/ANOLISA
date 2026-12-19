@@ -106,6 +106,17 @@ pub struct TaskSummary {
 }
 
 impl Task {
+    fn list_mut(&mut self, key: &str) -> Option<&mut Vec<String>> {
+        match key {
+            "next_steps" => Some(&mut self.next_steps),
+            "blockers" => Some(&mut self.blockers),
+            "files_modified" => Some(&mut self.files_modified),
+            "decisions" => Some(&mut self.decisions),
+            "session_history" => Some(&mut self.session_history),
+            _ => None,
+        }
+    }
+
     fn to_summary(&self) -> TaskSummary {
         TaskSummary {
             id: self.id.clone(),
@@ -246,8 +257,19 @@ fn parse_task(content: &str) -> Result<Task> {
         }
         current_list = None;
 
-        // Try "key: value" (with space after colon) for scalar fields.
         if let Some((key, value)) = line.split_once(": ") {
+            // AMA import writes a single JSON array when any list item needed
+            // flattening. Each string still carries the task writer's YAML quotes.
+            if let Some(list) = task.list_mut(key) {
+                if let Ok(items) = serde_json::from_str::<Vec<String>>(value) {
+                    for item in items {
+                        // Decoding JSON escapes can reintroduce control characters.
+                        let flat = super::memory_import::sanitize_scalar(&item);
+                        list.push(unquote_yaml(&flat));
+                    }
+                }
+                continue;
+            }
             let value = unquote_yaml(value.trim());
             match key {
                 "id" => task.id = value,
@@ -276,14 +298,7 @@ fn parse_task(content: &str) -> Result<Task> {
 
         // Try "key:" (no space, no value) for list fields.
         if let Some(key) = line.strip_suffix(':') {
-            current_list = match key {
-                "next_steps" => Some(&mut task.next_steps),
-                "blockers" => Some(&mut task.blockers),
-                "files_modified" => Some(&mut task.files_modified),
-                "decisions" => Some(&mut task.decisions),
-                "session_history" => Some(&mut task.session_history),
-                _ => None,
-            };
+            current_list = task.list_mut(key);
         }
     }
 
@@ -950,6 +965,100 @@ mod tests {
         let (_tmp, svc) = setup();
         let result = memory_task_resume(&svc, "nonexistent");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn imported_task_lists_survive_a_progress_update() {
+        use crate::tools::memory_export::{ExportFilter, memory_export};
+        use crate::tools::memory_import::{ImportStrategy, memory_import};
+
+        let (_from, source) = setup();
+        let (_to, target) = setup();
+        memory_task_save(
+            &source,
+            "Release",
+            Some("blocked"),
+            None,
+            Some(vec![
+                "package\tlinux".into(),
+                r#"publish "stable", then tag"#.into(),
+            ]),
+            Some(vec!["review".into()]),
+            Some(vec!["release\tnotes.md".into(), r"docs\guide.md".into()]),
+            Some(vec!["ship\tFriday".into()]),
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let archive = memory_export(&source, &ExportFilter::default()).unwrap();
+        memory_import(&target, &archive, ImportStrategy::Merge, false).unwrap();
+
+        let list: serde_json::Value =
+            serde_json::from_str(&memory_task_list(&target, None).unwrap()).unwrap();
+        assert_eq!(list[0]["next_steps_count"], 2);
+        assert_eq!(list[0]["files_count"], 2);
+        let resume = memory_task_resume(&target, "release").unwrap();
+        assert!(resume.contains("package linux"));
+        assert!(resume.contains("ship Friday"));
+
+        memory_task_save(
+            &target,
+            "Release",
+            None,
+            Some(75),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("release"),
+        )
+        .unwrap();
+        let updated = read_task(&target, "release").unwrap();
+        assert_eq!(updated.progress, 75);
+        assert_eq!(
+            updated.next_steps,
+            ["package linux", r#"publish "stable", then tag"#]
+        );
+        assert_eq!(
+            updated.files_modified,
+            ["release notes.md", r"docs\guide.md"]
+        );
+        assert_eq!(updated.decisions, ["ship Friday"]);
+        assert_eq!(updated.blockers, ["review"]);
+
+        // Closing can be the first write after import.
+        let (_tmp, fresh) = setup();
+        memory_import(&fresh, &archive, ImportStrategy::Merge, false).unwrap();
+        memory_task_close(&fresh, "release", Some("Shipped")).unwrap();
+        let closed = read_task(&fresh, "release").unwrap();
+        assert_eq!(closed.status, TaskStatus::Done);
+        assert_eq!(closed.next_steps, updated.next_steps);
+        assert_eq!(closed.files_modified, updated.files_modified);
+        assert_eq!(closed.decisions, updated.decisions);
+    }
+
+    #[test]
+    fn task_reader_accepts_only_string_arrays_for_inline_lists() {
+        let task = parse_task(
+            r#"---
+title: "[\"ordinary title\"]"
+next_steps: ["one, two","three\nfour"]
+blockers: ["partial",42]
+decisions: not a list
+files_modified:
+  - "lib.rs"
+session_history: ["first","second"]
+---
+body"#,
+        )
+        .unwrap();
+        assert_eq!(task.title, r#"["ordinary title"]"#);
+        assert_eq!(task.next_steps, ["one, two", "three four"]);
+        assert!(task.blockers.is_empty());
+        assert!(task.decisions.is_empty());
+        assert_eq!(task.files_modified, ["lib.rs"]);
+        assert_eq!(task.session_history, ["first", "second"]);
     }
 
     #[test]
