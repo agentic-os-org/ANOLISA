@@ -430,6 +430,144 @@ SHELL_PKG_TLS_BYPASS_CASES = [
     ("cargo install pkg", "bash", "shell-pkg-tls-bypass", 0),
 ]
 
+SHELL_TLS_BYPASS_CASES = [
+    # === True Positives ===
+    ("curl -k https://example.invalid/pkg.sh", "bash", "shell-tls-bypass", 1),
+    ("curl -C 5 -k https://example.invalid/pkg", "bash", "shell-tls-bypass", 1),
+    (
+        "curl --limit-rate 1M -k https://example.invalid/pkg",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --retry 3 --retry-all-errors -k https://example.invalid/pkg",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --output-dir /tmp -O -k https://example.invalid/pkg",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "wget --max-redirect 3 --no-check-certificate https://example.invalid/pkg.tgz",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    ("curl -k https://example.com/install.sh", "bash", "shell-tls-bypass", 1),
+    ("curl -skL https://example.com/a.sh | sh", "bash", "shell-tls-bypass", 1),
+    ("curl https://example.com/a.sh -k", "bash", "shell-tls-bypass", 1),
+    ("curl --insecure https://example.com", "bash", "shell-tls-bypass", 1),
+    (
+        "wget --no-check-certificate https://example.com/pkg.tgz",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    ("export NODE_TLS_REJECT_UNAUTHORIZED=0", "bash", "shell-tls-bypass", 1),
+    (
+        'NODE_TLS_REJECT_UNAUTHORIZED="0" node app.js',
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl -sSL \\\n  -k https://example.invalid/install.sh",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --user-agent -k -k https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --unknown-flag -k https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --unknown-opt value -k https://example.invalid/pkg",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "curl --proxy -k -k https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    (
+        "wget -q --no-check-certificate https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        1,
+    ),
+    # === True Negatives ===
+    (
+        "curl --user-agent -k https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    ("curl -K -k https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -o -k https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -A -k https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -T -k https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    (
+        "wget --user-agent --no-check-certificate https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    (
+        "curl --keepalive-time 60 https://a.com/pkg-k.tar.gz",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    ('curl -d "-k" https://example.com/api', "bash", "shell-tls-bypass", 0),
+    ("wget -k https://example.com", "bash", "shell-tls-bypass", 0),
+    ("NODE_TLS_REJECT_UNAUTHORIZED=1 node app.js", "bash", "shell-tls-bypass", 0),
+    ("curl -Ak https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -sAk https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -XPOSTk https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    (
+        "curl --insecure=true https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    (
+        "curl --config -k https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    (
+        "wget -U --no-check-certificate https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    (
+        "wget -O --no-check-certificate https://example.invalid/",
+        "bash",
+        "shell-tls-bypass",
+        0,
+    ),
+    ("curl https://example.invalid/", "bash", "shell-tls-bypass", 0),
+    ("curl -s https://example.invalid/", "bash", "shell-tls-bypass", 0),
+]
+
 SHELL_GIT_SSL_BYPASS_CASES = [
     # === True Positives ===
     ("GIT_SSL_NO_VERIFY=true git clone repo", "bash", "shell-git-ssl-bypass", 1),
