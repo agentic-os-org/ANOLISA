@@ -38,8 +38,8 @@ DOC_URLS = [
     ("faq", "/zh/alinux/faq"),
 ]
 
-def get_page_content(url):
-    """获取页面 HTML 内容"""
+def get_page_content(url, final_urls=None):
+    """获取页面 HTML 内容，并在 final_urls 中记录跟随重定向后的地址"""
     try:
         headers = {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -48,6 +48,8 @@ def get_page_content(url):
         }
         response = requests.get(BASE_URL + url, headers=headers, timeout=30)
         response.raise_for_status()
+        if final_urls is not None:
+            final_urls[url] = response.url
         status_code = getattr(response, 'status_code', None)
         if (
             isinstance(status_code, int)
@@ -89,7 +91,19 @@ def _separate_cell_paragraphs(body):
             previous_paragraph = True
 
 
-def extract_markdown(html, url):
+def _link_base(soup, page_url):
+    """Return the URL that relative targets in the served document refer to."""
+    # As in browsers, only the first base with an href counts, even if unusable.
+    hrefs = [tag.get("href") for tag in soup.find_all("base")]
+    href = next((href for href in hrefs if href is not None), "")
+    try:
+        base = urljoin(page_url, href.strip())
+    except ValueError:
+        return page_url
+    return base if base.startswith(("http://", "https://")) else page_url
+
+
+def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     if not isinstance(html, str) or not html.strip():
         print("  ❌ 页面内容为空")
@@ -132,12 +146,13 @@ def extract_markdown(html, url):
         tag.decompose()
 
     # Cached Markdown no longer has the source page's URL context.
+    link_base = _link_base(soup, final_url or BASE_URL + url)
     for element, attribute in (("a", "href"), ("img", "src")):
         for tag in markdown_body.find_all(element):
             target = tag.get(attribute)
             if isinstance(target, str) and target:
                 try:
-                    resolved = urljoin(BASE_URL + url, target).replace(" ", "%20")
+                    resolved = urljoin(link_base, target).replace(" ", "%20")
                 except ValueError:
                     # Keep malformed source targets rather than aborting the page.
                     continue
@@ -445,12 +460,13 @@ def crawl_all_docs(reference_dir):
     
     results = []
     success_count = 0
+    final_urls = {}
     
     for filename, url in DOC_URLS:
         print(f"\n[{filename}] {url}")
         
         # 获取页面
-        html = get_page_content(url)
+        html = get_page_content(url, final_urls)
         if not html:
             results.append({
                 'filename': filename,
@@ -462,7 +478,7 @@ def crawl_all_docs(reference_dir):
         
         # 提取 Markdown
         try:
-            data = extract_markdown(html, url)
+            data = extract_markdown(html, url, final_urls.get(url))
         except (ValueError, RecursionError) as exc:
             # Malformed lists or deeply nested HTML can fail inside the
             # converter. Keep the old page and report the rest of the batch.

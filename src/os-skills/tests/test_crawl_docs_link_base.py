@@ -1,0 +1,141 @@
+"""Cached links must resolve against the document that was actually served."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+import test_crawl_docs as support  # noqa: E402
+
+SITE = "https://help.aliyun.com"
+BODY = (
+    '<div class="markdown-body"><a href="next">1</a><a href="../up?q=1&amp;r=2#s">2</a>'
+    '<a href="#tips">3</a><a href="?page=2">4</a><a href="/root">5</a>'
+    '<a href="https://example.com/x">6</a><a href="mailto:a@example.com">7</a>'
+    '<a href="a (b).html">8</a><img src="img.png" alt="i"></div>'
+)
+
+
+def _targets(page: str, query: str = "", up: str | None = None) -> list[str]:
+    """Expected targets of BODY for a document at `page` + `query`."""
+    directory = page[: page.rindex("/") + 1]
+    up = up or directory.rstrip("/").rsplit("/", 1)[0] + "/up?q=1&r=2#s"
+    site = "/".join(page.split("/")[:3])
+    return [
+        directory + "next",
+        up,
+        page + query + "#tips",
+        page + "?page=2",
+        site + "/root",
+        "https://example.com/x",
+        "mailto:a@example.com",
+        f"<{directory}a%20(b).html>",
+        directory + "img.png",
+    ]
+
+
+class CrawlDocsLinkBaseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+
+    def _crawl(self, pages: dict[str, tuple[str, str]]) -> tuple[dict[str, list[str]], Path]:
+        """Crawl {path: (final URL, HTML)}; return the targets sent to Markdown."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        responses = {
+            SITE + path: support._FakeResponse(200, html, url=final)
+            for path, (final, html) in pages.items()
+        }
+        converted: list[str] = []
+
+        def convert(html: str) -> str:
+            converted.append(html)
+            return "page text"
+
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                self.crawl_docs,
+                "DOC_URLS",
+                [(path.strip("/").replace("/", "-"), path) for path in pages],
+            ),
+            mock.patch.object(
+                self.crawl_docs.requests, "get", side_effect=lambda url, **_kw: responses[url]
+            ),
+            mock.patch.object(self.crawl_docs, "_convert_guide", side_effect=convert),
+            mock.patch.object(self.crawl_docs.time, "sleep"),
+            contextlib.redirect_stdout(output),
+        ):
+            summary = self.crawl_docs.crawl_all_docs(directory.name)
+        self.assertEqual(summary["failed_count"], 0, output.getvalue())
+        targets = {}
+        for path, html in zip(pages, converted):
+            body = support._simple_soup(html)
+            targets[path] = [tag.get("href") for tag in body.find_all("a")]
+            targets[path] += [tag.get("src") for tag in body.find_all("img")]
+        return targets, Path(directory.name)
+
+    def test_direct_page_keeps_its_own_url_as_base(self) -> None:
+        targets, _ = self._crawl({"/zh/docs/start": (SITE + "/zh/docs/start", BODY)})
+        self.assertEqual(targets["/zh/docs/start"], _targets(SITE + "/zh/docs/start"))
+
+    def test_redirected_page_uses_the_final_url(self) -> None:
+        targets, cache = self._crawl(
+            {
+                "/old/start": (SITE + "/v2/docs/start", BODY),
+                "/old/query": (SITE + "/v2/docs/start?lang=zh", BODY),
+                "/old/host": ("https://docs.example.com/v3/start", BODY),
+                # The base of one page must not leak into the next one.
+                "/zh/docs/start": (SITE + "/zh/docs/start", BODY),
+            }
+        )
+        self.assertEqual(targets["/old/start"], _targets(SITE + "/v2/docs/start"))
+        self.assertEqual(targets["/old/query"], _targets(SITE + "/v2/docs/start", "?lang=zh"))
+        self.assertEqual(targets["/old/host"], _targets("https://docs.example.com/v3/start"))
+        self.assertEqual(targets["/zh/docs/start"], _targets(SITE + "/zh/docs/start"))
+        # The page is still identified by the address it is configured under.
+        self.assertIn(
+            f"> **原文链接**: {SITE}/old/start\n",
+            (cache / "old-start.md").read_text(encoding="utf-8"),
+        )
+
+    def test_base_href_is_resolved_against_the_final_url(self) -> None:
+        final = SITE + "/v2/docs/start"
+        for tag, expected in (
+            ('<base href="../shared/">', SITE + "/v2/shared/"),
+            ('<base href=" /abs/page.html ">', SITE + "/abs/page.html"),
+            ('<base href="//cdn.example.com/d/">', "https://cdn.example.com/d/"),
+            # Only the first base with an href counts.
+            ('<base target="_blank"><base href="one/"><base href="two/">', SITE + "/v2/docs/one/"),
+        ):
+            with self.subTest(tag=tag):
+                html = f"<html><head>{tag}</head><body>{BODY}</body></html>"
+                targets, _ = self._crawl({"/old/start": (final, html)})
+                up = {SITE + "/abs/page.html": SITE + "/up?q=1&r=2#s"}.get(expected)
+                self.assertEqual(targets["/old/start"], _targets(expected, up=up))
+
+    def test_unusable_base_falls_back_to_the_final_url(self) -> None:
+        final = SITE + "/v2/docs/start"
+        for tag in (
+            "<base>",
+            '<base href="">',
+            '<base href="http://[bad/">',
+            '<base href="data:text/plain,x">',
+            '<base href="javascript:void(0)">',
+        ):
+            with self.subTest(tag=tag):
+                html = f"<html><head>{tag}</head><body>{BODY}</body></html>"
+                targets, _ = self._crawl({"/old/start": (final, html)})
+                self.assertEqual(targets["/old/start"], _targets(final))
+
+
+if __name__ == "__main__":
+    unittest.main()
