@@ -481,6 +481,10 @@ the recorder across concurrent writers so they share the same reservation protoc
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+If different case IDs map to the same portable detail CSV filename (including case-only
+differences), their filenames receive deterministic hash suffixes. Ordinary non-colliding
+filenames stay unchanged, and CSV rows always retain the original case ID.
+
 Analyze existing traces:
 
 ```bash
