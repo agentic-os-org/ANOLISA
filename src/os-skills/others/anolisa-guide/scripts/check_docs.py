@@ -24,6 +24,13 @@ import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# File-based loaders do not automatically put sibling modules on sys.path.
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from doc_manifest import REQUIRED_DOC_NAMES
+
 
 # 配置
 MAX_DAYS = 7  # 最大允许天数
@@ -36,7 +43,6 @@ CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
 # Use the helpers and reference pages shipped with this copy of the skill.
-SCRIPT_DIR = Path(__file__).resolve().parent
 STATIC_DIR = SCRIPT_DIR.parent / "reference"
 
 
@@ -81,32 +87,33 @@ def check_freshness(directory: Path) -> tuple[bool | None, str]:
     if not directory.exists():
         return None, "目录不存在"
     
-    md_files = list(directory.glob("*.md"))
-    if len(md_files) < 13:
-        return None, f"文档不完整（{len(md_files)}/13）"
+    md_files = [directory / f"{name}.md" for name in REQUIRED_DOC_NAMES]
+    missing = [path.name for path in md_files if not path.is_file()]
+    if missing:
+        return None, f"文档不完整（缺少 {', '.join(missing)}）"
     
     now = datetime.now(timezone.utc)
     threshold = now - timedelta(days=MAX_DAYS)
     
-    newest_time = None
+    oldest_time = None
     for md_file in md_files:
         crawl_time = get_crawl_time(md_file)
         if crawl_time is None:
-            continue
+            return None, f"无法解析时间戳（{md_file.name}）"
         # A future date cannot establish when a page was actually refreshed.
         if crawl_time > now:
             return False, f"文档时间戳晚于当前时间（{_format_crawl_time(crawl_time, '%Y-%m-%d %H:%M:%S')}）"
-        if newest_time is None or crawl_time > newest_time:
-            newest_time = crawl_time
+        if oldest_time is None or crawl_time < oldest_time:
+            oldest_time = crawl_time
     
-    if newest_time is None:
+    if oldest_time is None:
         return None, "无法解析时间戳"
     
-    if newest_time < threshold:
-        days_old = (now - newest_time).days
-        return False, f"文档过期（{_format_crawl_time(newest_time, '%Y-%m-%d')}，已 {days_old} 天）"
+    if oldest_time < threshold:
+        days_old = (now - oldest_time).days
+        return False, f"文档过期（{_format_crawl_time(oldest_time, '%Y-%m-%d')}，已 {days_old} 天）"
     
-    return True, f"文档时效性良好（{_format_crawl_time(newest_time, '%Y-%m-%d')}）"
+    return True, f"文档时效性良好（{_format_crawl_time(oldest_time, '%Y-%m-%d')}）"
 
 
 def get_venv_python() -> Path:

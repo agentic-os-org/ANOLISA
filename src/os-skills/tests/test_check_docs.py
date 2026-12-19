@@ -26,16 +26,15 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import check_docs
-
-PAGE_COUNT = 13
+from doc_manifest import DOC_URLS
 
 
 def write_cache(directory, stamp):
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(PAGE_COUNT):
-        page = directory / f"page{index}.md"
+    for name, _ in DOC_URLS:
+        page = directory / f"{name}.md"
         page.write_text(
-            f"# Page {index}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
+            f"# {name}\n\n**爬取时间**: {stamp:%Y-%m-%d %H:%M:%S}\n",
             encoding="utf-8",
         )
 
@@ -78,7 +77,7 @@ class TestRunCrawlVerdict(unittest.TestCase):
 
 class TestCrawlTimeoutBudget(unittest.TestCase):
     def test_timeout_covers_the_crawler_worst_case(self):
-        worst_case = PAGE_COUNT * (30 + 0.5)
+        worst_case = len(DOC_URLS) * (30 + 0.5)
 
         self.assertGreater(check_docs.TIMEOUT, worst_case)
 
