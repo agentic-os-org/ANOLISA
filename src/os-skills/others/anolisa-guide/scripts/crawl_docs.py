@@ -638,6 +638,17 @@ def _resolve_default_output_dir(
     return script_dir.parent / 'reference'
 
 
+OUTPUT_LOCK_TIMEOUT = 420.0
+
+
+def _load_dir_lock_helpers():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_env", Path(__file__).resolve().parent / "setup_env.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.acquire_dir_lock, mod.release_dir_lock, mod.inherited_dir_lock_matches
+
+
 def main(argv=None):
     """主函数"""
     import argparse
@@ -654,12 +665,26 @@ def main(argv=None):
         reference_dir = _resolve_default_output_dir()
     
     # 确保 reference 目录存在
-    reference_dir.mkdir(parents=True, exist_ok=True)
-    
-    print(f"输出目录: {reference_dir}")
-    
-    # 爬取文档
-    summary = crawl_all_docs(reference_dir)
+    acquire_dir_lock, release_dir_lock, inherited_matches = _load_dir_lock_helpers()
+    lock_fd = None
+    owns_lock = False
+    try:
+        reference_dir.mkdir(parents=True, exist_ok=True)
+        if not inherited_matches(reference_dir):
+            lock_fd, _ = acquire_dir_lock(reference_dir, timeout=OUTPUT_LOCK_TIMEOUT)
+            if lock_fd is None:
+                print(f"错误: 输出目录正被其他爬取进程占用: {reference_dir}", file=sys.stderr)
+                return 1
+            owns_lock = True
+    except OSError as e:
+        print(f"错误: 无法锁定输出目录 {reference_dir}: {e}", file=sys.stderr)
+        return 1
+    try:
+        print(f"输出目录: {reference_dir}")
+        summary = crawl_all_docs(reference_dir)
+    finally:
+        if owns_lock:
+            release_dir_lock(lock_fd)
     if summary['failed_count'] > 0:
         print(
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",

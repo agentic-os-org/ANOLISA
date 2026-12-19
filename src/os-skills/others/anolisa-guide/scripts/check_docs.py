@@ -18,6 +18,8 @@ check_docs.py - ANOLISA 文档时效性检查和选择脚本
     静态文档（新鲜） > 缓存文档（新鲜） > 缓存文档（更新后） > 静态文档（兜底）
 """
 
+from __future__ import annotations
+
 import os
 import sys
 import subprocess
@@ -190,6 +192,14 @@ def ensure_venv() -> Path | None:
         return None
 
 
+def _load_dir_lock_helpers():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_env", SCRIPT_DIR / "setup_env.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.acquire_dir_lock, mod.release_dir_lock, mod.INHERITED_LOCK_FD_ENV
+
+
 def run_crawl(output_dir: Path) -> bool:
     """爬取更新文档（自动使用虚拟环境）"""
     # 自动确保虚拟环境
@@ -204,15 +214,35 @@ def run_crawl(output_dir: Path) -> bool:
         print(f"[错误] crawl_docs.py 不存在: {crawl_script}")
         return False
     
+    acquire_dir_lock, release_dir_lock, lock_fd_env = _load_dir_lock_helpers()
+    lock_fd = None
     try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        lock_fd, waited = acquire_dir_lock(output_dir, timeout=float(TIMEOUT))
+        if lock_fd is None:
+            print(f"[跳过] 文档缓存正被其他进程更新，等待超时: {output_dir}")
+            return False
+        if waited:
+            fresh, msg = check_freshness(output_dir)
+            if fresh:
+                print(f"[复用缓存] 其他进程已完成文档更新（{msg}）")
+                return True
         print(f"[爬取] 正在更新文档到: {output_dir}")
-        
+        sub_env = os.environ.copy()
+        run_kwargs = {}
+        if lock_fd >= 0:
+            sub_env[lock_fd_env] = str(lock_fd)
+            run_kwargs["pass_fds"] = (lock_fd,)
+        else:
+            sub_env.pop(lock_fd_env, None)
         result = subprocess.run(
             [str(venv_python), str(crawl_script), "--output-dir", str(output_dir)],
             cwd=SCRIPT_DIR,
+            env=sub_env,
             capture_output=True,
             text=True,
-            timeout=TIMEOUT
+            timeout=TIMEOUT,
+            **run_kwargs,
         )
         
         if result.returncode != 0:
@@ -235,6 +265,8 @@ def run_crawl(output_dir: Path) -> bool:
     except Exception as e:
         print(f"[异常] {e}")
         return False
+    finally:
+        release_dir_lock(lock_fd)
 
 
 def main():

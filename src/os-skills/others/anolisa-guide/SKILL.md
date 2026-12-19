@@ -34,6 +34,7 @@ python3 <skill-dir>/scripts/check_docs.py
 - **虚拟环境位置**: `~/.cache/anolisa/.venv/`
 - **自动安装依赖**: 首次运行时自动创建虚拟环境并安装 `requests`, `beautifulsoup4`, `markdownify`
 - **后续直接复用**: 虚拟环境创建后，后续运行直接复用，无需重复安装
+- **并发更新串行化**: 多个进程同时初始化 `.venv` 或刷新同一缓存目录时会按目录锁串行执行并复用已完成的结果；等待超时时 `check_docs.py` 自动回退至静态文档，不破坏既有缓存
 
 ### 用户缓存目录结构
 
