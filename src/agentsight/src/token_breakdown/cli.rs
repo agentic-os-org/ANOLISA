@@ -736,8 +736,10 @@ impl AnalyzeChatmlCommand {
                                             item.get("content").and_then(|v| v.as_array())
                                         {
                                             for part in parts {
-                                                if let Some(text) =
-                                                    part.get("text").and_then(|v| v.as_str())
+                                                if let Some(text) = part
+                                                    .get("text")
+                                                    .or_else(|| part.get("refusal"))
+                                                    .and_then(|v| v.as_str())
                                                 {
                                                     if !text.is_empty() {
                                                         content_parts.push(text.to_string());
@@ -746,12 +748,39 @@ impl AnalyzeChatmlCommand {
                                             }
                                         }
                                     }
-                                    Some("function_call") | Some("custom_tool_call") => {
-                                        let name =
-                                            item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    Some("reasoning") => {
+                                        for key in ["content", "summary"] {
+                                            if let Some(blocks) =
+                                                item.get(key).and_then(|v| v.as_array())
+                                            {
+                                                for block in blocks {
+                                                    if let Some(text) =
+                                                        block.get("text").and_then(|v| v.as_str())
+                                                    {
+                                                        if !text.is_empty() {
+                                                            reasoning_parts.push(text.to_string());
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(
+                                        item_type @ ("function_call" | "custom_tool_call"
+                                        | "local_shell_call"),
+                                    ) => {
+                                        let name = item
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or(if item_type == "local_shell_call" {
+                                                "shell"
+                                            } else {
+                                                ""
+                                            });
                                         let arguments = item
                                             .get("arguments")
                                             .or_else(|| item.get("input"))
+                                            .or_else(|| item.get("action"))
                                             .map(|value| match value {
                                                 serde_json::Value::String(text) => text.clone(),
                                                 other => other.to_string(),
@@ -1785,6 +1814,37 @@ mod tests {
                 r#"lookup: {"q":"x"}"#.to_string(),
                 "custom: payload".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn non_sse_responses_body_keeps_reasoning_refusal_and_local_shell_call() {
+        let body = json!({
+            "object": "response",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "content": [{"type": "reasoning_text", "text": "chain "}],
+                    "summary": [{"type": "summary_text", "text": "summary"}]
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "refusal", "refusal": "cannot comply"}]
+                },
+                {
+                    "type": "local_shell_call",
+                    "call_id": "call_ls",
+                    "action": {"type": "exec", "command": ["ls", "-la"]}
+                }
+            ]
+        });
+        let resp = AnalyzeChatmlCommand::extract_response_from_sse(&[sse(&body.to_string())]);
+        assert_eq!(resp.reasoning_content.as_deref(), Some("chain summary"));
+        assert_eq!(resp.content, vec!["cannot comply".to_string()]);
+        assert_eq!(
+            resp.tool_calls,
+            vec![r#"shell: {"type":"exec","command":["ls","-la"]}"#.to_string()]
         );
     }
 
