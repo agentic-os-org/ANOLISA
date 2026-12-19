@@ -1806,6 +1806,20 @@ mod r12_gemini_preview {
     }
 
     #[test]
+    fn gemini_session_with_a_media_only_question_is_listed() {
+        let session = preview(&[
+            metadata(),
+            json!({"id":"u","type":"user","content":[
+                {"inlineData":{"mimeType":"image/png","data":"private-image"}}
+            ]}),
+            json!({"id":"a","type":"gemini","content":"A blue tile."}),
+        ])
+        .expect("a genuine question must keep the session visible");
+        assert_eq!(session.first_message, "[attachment]");
+        assert_eq!(session.message_count, 2);
+    }
+
+    #[test]
     fn rewound_user_is_not_the_preview_or_count() {
         let session = preview(&[
             metadata(),
