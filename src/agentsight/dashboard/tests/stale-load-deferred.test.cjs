@@ -2016,7 +2016,7 @@ for (const [initialCount, refreshedCount, direction, expectedPage] of [
   });
 }
 
-test('agent sessions: an unchanged 10 s poll must not re-issue the semantic search', async () => {
+function sessionPollHarness() {
   const { calls, stubs } = deferredFetchStubs([
     'fetchSessions',
     'fetchTrajectories',
@@ -2074,6 +2074,43 @@ test('agent sessions: an unchanged 10 s poll must not re-issue the semantic sear
     });
   };
 
+  return { calls, driver, page, settle, timers, intervals, reactRunEffects, mounted };
+}
+
+test('agent sessions: a slow poll survives ticks but yields to a new range', async () => {
+  const { calls, driver, page, settle, intervals, reactRunEffects, mounted } = sessionPollHarness();
+  const finish = async (index, id) => {
+    calls.fetchSessions[index].resolve([{ session_id: id }]);
+    calls.fetchTrajectories[index].resolve([]);
+    await settle();
+  };
+  reactRunEffects(driver.render(page));
+  driver.slots[12].setter(true);
+  reactRunEffects(driver.render(page));
+  intervals[0]();
+  intervals[0]();
+  assert.equal(calls.fetchSessions.length, 1, 'busy ticks must skip both sources');
+  assert.equal(calls.fetchTrajectories.length, 1);
+  await finish(0, 'slow');
+  assert.equal(driver.slots[0].value[0].session_id, 'slow');
+
+  intervals[0]();
+  driver.slots[3].setter(3600000);
+  reactRunEffects(driver.render(page));
+  assert.equal(calls.fetchSessions.length, 3);
+  await finish(1, 'stale');
+  intervals.at(-1)();
+  assert.equal(calls.fetchSessions.length, 3, 'stale completion must not clear busy state');
+  assert.equal(driver.slots[0].value[0].session_id, 'slow');
+  await finish(2, 'current');
+  intervals.at(-1)();
+  mounted.forEach(({ cleanup }) => cleanup?.());
+  await finish(3, 'unmounted');
+  assert.equal(driver.slots[0].value[0].session_id, 'current');
+});
+
+test('agent sessions: an unchanged 10 s poll must not re-issue the semantic search', async () => {
+  const { calls, driver, page, settle, timers, intervals, reactRunEffects } = sessionPollHarness();
   let rendered = driver.render(page);
   assert.equal(driver.slots[6].value, '', 'slot 6 must be the search input');
   assert.equal(driver.slots[12].value, false, 'slot 12 must be autoRefresh');

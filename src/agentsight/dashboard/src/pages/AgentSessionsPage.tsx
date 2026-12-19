@@ -95,8 +95,11 @@ export const AgentSessionsPage: React.FC = () => {
   // `loadRequestIdRef` on the agent-health and reuse-labels pages.
   const loadRequestIdRef = useRef(0);
 
+  const loadPendingRef = useRef(false);
+
   const loadData = useCallback(async () => {
     const requestId = ++loadRequestIdRef.current;
+    loadPendingRef.current = true;
     setLoading(true);
     try {
       const endNs = Date.now() * 1_000_000;
@@ -118,6 +121,7 @@ export const AgentSessionsPage: React.FC = () => {
       }
     } finally {
       if (requestId === loadRequestIdRef.current) {
+        loadPendingRef.current = false;
         setLoading(false);
       }
     }
@@ -125,12 +129,18 @@ export const AgentSessionsPage: React.FC = () => {
 
   useEffect(() => {
     loadData();
+    return () => {
+      ++loadRequestIdRef.current;
+    };
   }, [loadData]);
 
   // Auto-refresh every 10s when enabled
   useEffect(() => {
     if (!autoRefresh) return;
-    const interval = setInterval(loadData, 10_000);
+    // Only timer ticks yield. A new range must supersede a pending request.
+    const interval = setInterval(() => {
+      if (!loadPendingRef.current) void loadData();
+    }, 10_000);
     return () => clearInterval(interval);
   }, [autoRefresh, loadData]);
 
