@@ -1195,7 +1195,16 @@ def npm_install_openclaw(args):
     sudo_env = [f"PATH={sudo_path}"] if extra_dirs and sudo_path else []
     if args.npm_registry:
         sudo_env.append(f"NPM_CONFIG_REGISTRY={args.npm_registry}")
-    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]:
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ]:
         value = os.environ.get(name)
         if value:
             sudo_env.append(f"{name}={value}")
