@@ -29,6 +29,7 @@ use super::{MAX_SCAN_LINES, scan_prefix};
 /// rejected only when the 64 KiB scan prefix is NOT a complete rectangular
 /// CSV/TSV table AND contains a GFM Markdown table outside RFC 4180 quoted
 /// CSV fields.
+/// The pipeline also uses [`starts_with_markdown_table`] before compaction.
 pub(super) fn is_tabular(scan: &str) -> bool {
     if is_standalone_markdown_table(scan) {
         return true;
@@ -40,6 +41,66 @@ pub(super) fn is_tabular(scan: &str) -> bool {
         return false;
     }
     true
+}
+
+/// Protect leading Markdown table syntax from CSV/TSV quote handling.
+///
+/// After leading blank rows, require a complete header and adjacent delimiter
+/// within the scan prefix. Accept indentation, nested lists and blockquotes,
+/// and CR, LF, or CRLF line endings.
+pub(in crate::post_tool) fn starts_with_markdown_table(input: &str) -> bool {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let prefix = scan_prefix(input);
+    let prefix = if prefix.len() == input.len() {
+        prefix
+    } else if let Some(end) = prefix.rfind(['\r', '\n']) {
+        &prefix[..=end]
+    } else {
+        return false;
+    };
+    let mut rows = prefix
+        .lines()
+        .flat_map(|line| line.split('\r'))
+        .map(str::trim_end)
+        .skip_while(|row| row.chars().all(|c| c == '>' || c.is_whitespace()));
+    let (Some(header), Some(delimiter)) = (rows.next(), rows.next()) else {
+        return false;
+    };
+    let Some((header, delimiter)) = table_rows(header, delimiter) else {
+        return false;
+    };
+    if starts_block_interrupt(header) || starts_block_interrupt(delimiter) {
+        return false;
+    }
+    gfm_header_col_count(&split_gfm_row(header))
+        .is_some_and(|cols| is_matching_gfm_delimiter(delimiter, &split_gfm_row(delimiter), cols))
+}
+
+// A list marker belongs to the first line only. At each quote depth, require
+// at least the marker widths and one padding column per marker on the next
+// line. This guard protects ambiguous tables without parsing the whole list.
+fn table_rows<'a>(mut header: &'a str, mut delimiter: &'a str) -> Option<(&'a str, &'a str)> {
+    loop {
+        header = header.trim_start();
+        let mut indent = 0;
+        while let Some(width) = list_marker_width(header.as_bytes()) {
+            indent += width + 1;
+            header = header[width..].trim_start();
+        }
+        if leading_indent_cols(delimiter) < indent {
+            return None;
+        }
+        delimiter = delimiter.trim_start();
+        match (header.strip_prefix('>'), delimiter.strip_prefix('>')) {
+            (Some(h), Some(d)) => {
+                header = h;
+                // One optional space belongs to the blockquote marker.
+                delimiter = d.strip_prefix(' ').unwrap_or(d);
+            }
+            (None, None) => return Some((header, delimiter)),
+            _ => return None,
+        }
+    }
 }
 
 fn is_delimited_prefix(scan: &str) -> bool {
@@ -78,7 +139,7 @@ fn has_markdown_table_outside_quotes(scan: &str) -> bool {
             continue;
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() || leading_indent_cols(line) >= 4 || starts_block_interrupt(trimmed) {
+        if !can_be_gfm_row(line, trimmed) {
             prev_header_cols = None;
             continue;
         }
@@ -180,10 +241,7 @@ fn is_standalone_markdown_table(scan: &str) -> bool {
         }
         // Four-column indentation (evaluated at 4-space tab stops per GFM §2.2)
         // starts an indented code block, not a GFM pipe table.
-        if leading_indent_cols(line) >= 4 {
-            return false;
-        }
-        if starts_block_interrupt(trimmed) {
+        if !can_be_gfm_row(line, trimmed) {
             return false;
         }
         let split = split_gfm_row(trimmed);
@@ -211,6 +269,10 @@ fn is_standalone_markdown_table(scan: &str) -> bool {
     }
 
     row_count >= 3
+}
+
+fn can_be_gfm_row(line: &str, trimmed: &str) -> bool {
+    !trimmed.is_empty() && leading_indent_cols(line) < 4 && !starts_block_interrupt(trimmed)
 }
 
 /// Column count for a candidate GFM table header row.
@@ -272,13 +334,18 @@ fn starts_block_interrupt(trimmed: &str) -> bool {
     if (1..=6).contains(&hashes) && matches!(bytes.get(hashes), None | Some(b' ' | b'\t')) {
         return true;
     }
+    list_marker_width(bytes).is_some()
+}
+
+fn list_marker_width(bytes: &[u8]) -> Option<usize> {
     if matches!(bytes, [b'-' | b'*' | b'+', b' ' | b'\t', ..]) {
-        return true;
+        return Some(1);
     }
     let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
-    (1..=9).contains(&digits)
+    ((1..=9).contains(&digits)
         && matches!(bytes.get(digits), Some(b'.' | b')'))
-        && matches!(bytes.get(digits + 1), Some(b' ' | b'\t'))
+        && matches!(bytes.get(digits + 1), Some(b' ' | b'\t')))
+    .then_some(digits + 1)
 }
 
 /// Matches CommonMark §4.9 thematic breaks: 3+ matching `-`, `_`, or `*`
