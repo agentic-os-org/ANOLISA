@@ -70,10 +70,13 @@ must not be used to calculate whole-query counts or success rates.
 
 The existing `ws-ckpt-list` tool opts into one-page JSON output when either
 `limit` or `cursor` is present. The handler distinguishes missing keys from null,
-rejects invalid limit types/ranges and empty/non-string cursors before invoking
-the CLI, and passes opaque cursors unchanged. Cursor-only requests omit the CLI
-limit flag, retaining its default of 1000. Without either key, the original table
-command and `{success, output}` response remain unchanged.
+rejects invalid limit types/ranges, empty/non-string cursors, and non-boolean
+`reverse` values before invoking the CLI, and passes opaque cursors unchanged.
+Cursor-only requests omit the CLI limit flag, retaining its default of 1000.
+When `reverse` is true the handler adds `--reverse`; callers must repeat it on
+every continuation request. Without either pagination key, the original table
+command and `{success, output}` response remain unchanged, with `--reverse`
+selecting newest-first order when requested.
 
 A page must be an object with a `snapshots` array of objects and an explicit
 `next_cursor` that is null or a non-empty string. The handler emits a JSON string

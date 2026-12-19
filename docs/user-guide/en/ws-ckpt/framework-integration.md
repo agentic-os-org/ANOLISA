@@ -233,7 +233,20 @@ continuation cursor. Keep the configured workspace unchanged between calls.
 and explicit null are invalid. `cursor` must be a non-empty string; explicit null
 is invalid. Supplying only a cursor uses the CLI default limit of 1000.
 
-With neither key supplied, `{}` preserves the complete table and the existing
+List newest snapshots first by adding `"reverse":true`. Repeat the same value on
+every continuation request; the cursor is bound to that direction, so omitting or
+changing it returns a CLI error rather than silently switching order:
+
+```json
+{"limit":2,"reverse":true}
+{"limit":2,"cursor":"<next_cursor>","reverse":true}
+```
+
+`reverse` must be a boolean. Omitting it or passing `false` preserves oldest-first
+order. With neither `limit` nor `cursor`, the response remains the complete table,
+including when `reverse` is supplied.
+
+Without `limit` or `cursor`, `{}` preserves the complete table and the existing
 `{"success":true,"output":"..."}` response. Explicit pagination performs one CLI
 call and returns `snapshots` and `next_cursor`, with no `output` wrapper or
 automatic traversal. It requires a pagination-capable CLI and matching daemon;
