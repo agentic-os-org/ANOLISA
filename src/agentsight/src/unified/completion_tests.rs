@@ -697,10 +697,13 @@ fn measure_shutdown_backlog() {
                 let pending = fixture.pending_genai.local_retries.len();
                 println!(
                     "DRAIN overflow={overflow} count={count} mode={mode} ms={elapsed} saved={saved} pending={pending} dropped={}",
-                    count - saved - pending
+                    count.saturating_sub(saved).saturating_sub(pending)
                 );
                 if mode == "free" {
                     assert_eq!(saved, count);
+                } else if mode == "held" {
+                    assert_eq!(saved, 0);
+                    assert_eq!(pending, if overflow { 0 } else { count });
                 }
             }
         }
