@@ -80,11 +80,27 @@ def test_run_metadata_safe_int_ignores_bool() -> None:
     assert metadata_safe_int(5) == 5
 
 
-def test_merge_run_metadata_does_not_count_bool_as_one() -> None:
+@pytest.mark.parametrize("value", [True, False])
+def test_merge_run_metadata_ignores_boolean_outcomes_but_counts_the_run(value: bool) -> None:
     merged = merge_run_metadata(
-        {"succeeded": True, "failed": True, "run_count": True},
+        {"succeeded": value, "failed": value, "run_count": value},
         {"succeeded": 2, "failed": 0, "run_count": 1},
     )
     assert merged["succeeded"] == 2
     assert merged["failed"] == 0
-    assert merged["run_count"] == 1
+    # A nonempty record without a valid count still represents one prior run.
+    assert merged["run_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected_runs"),
+    [
+        ({}, 1),
+        ({"run_count": 0}, 2),
+        ({"run_count": -1}, 2),
+        ({"run_count": 3}, 4),
+    ],
+)
+def test_merge_run_metadata_run_count_fallback(existing: dict[str, int], expected_runs: int) -> None:
+    merged = merge_run_metadata(existing, {"run_count": 1})
+    assert merged["run_count"] == expected_runs
