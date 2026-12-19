@@ -33,6 +33,23 @@ const snapshot = (id, createdAt, workspace = 'ws-1') => ({
 const atif = { schema_version: 'ATIF-v1.7', steps: [{ step_id: 1, message: 'one' }] };
 const scope = { ws_id: 'ws-1', path: '/workspace', snapshot_count: 2 };
 
+test('snapshot listing distinguishes missing scope, no associations, and a failed request', async () => {
+  for (const fields of [
+    { scope: null, reason: 'workspace_unresolved' },
+    { scope: null, reason: 'ws_ckpt_incompatible' },
+    { scope, completeness: { complete: true, next_cursor: null } },
+  ]) {
+    const api = loadWsCkpt(async () => ({ trajectory: atif, ...fields, step_snapshots: {} }));
+    assert.deepEqual(await api.fetchWorkspaceSnapshots('conversation', 'c1'), {
+      trajectory: atif, ...fields, step_snapshots: {},
+    });
+  }
+
+  const failure = new ApiClientError('http://api.test/snapshots', 502, 'list failed', null);
+  const api = loadWsCkpt(async () => { throw failure; });
+  await assert.rejects(api.fetchWorkspaceSnapshots('conversation', 'c1'), (error) => error === failure);
+});
+
 test('snapshot pages share a cancellation signal and merge before attachment', async () => {
   const calls = [];
   const pages = [

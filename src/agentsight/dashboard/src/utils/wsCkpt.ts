@@ -16,6 +16,7 @@ export interface SnapshotScope {
 export interface SnapshotBatch {
   trajectory: AtifDocument;
   scope: SnapshotScope | null;
+  reason?: 'workspace_unresolved' | 'ws_ckpt_incompatible';
   association?: { revision: string; as_of: string };
   step_snapshots: Record<string, WorkspaceSnapshot[]>;
   completeness?: { complete: boolean; next_cursor: string | null };
