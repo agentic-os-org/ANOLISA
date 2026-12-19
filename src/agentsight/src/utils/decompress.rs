@@ -18,6 +18,10 @@ use std::io::{Read, Write};
 /// enrichment is dropped).
 const MAX_DECOMPRESSED_LEN: usize = 32 * 1024 * 1024;
 
+/// Maximum stacked `Content-Encoding` layers decoded in one body, matching
+/// [`crate::utils::stream_decode::StreamDecoder::new`].
+const MAX_CONTENT_CODING_LAYERS: usize = 8;
+
 /// Decompress through `reader` with a hard output cap (bomb defense). Reads at
 /// most `MAX_DECOMPRESSED_LEN + 1` bytes, so an over-cap stream is detected and
 /// peak memory stays a small multiple of the cap (the read buffer grows by
@@ -77,7 +81,14 @@ pub fn decompress_body(body: &[u8], content_encoding: Option<&str>) -> Vec<u8> {
             .split(',')
             .map(str::trim)
             .filter(|coding| !coding.is_empty() && *coding != "identity")
+            .take(MAX_CONTENT_CODING_LAYERS + 1)
             .collect();
+        if codings.len() > MAX_CONTENT_CODING_LAYERS {
+            log::warn!(
+                "content-encoding exceeds {MAX_CONTENT_CODING_LAYERS} stacked codings, using raw body"
+            );
+            return body.to_vec();
+        }
         if value.contains(',') && !codings.is_empty() {
             let mut decoded = body.to_vec();
             for coding in codings.iter().rev() {
@@ -898,6 +909,38 @@ mod tests {
         assert!(
             !chunked_stream_complete(&raw),
             "framing-aware check must not be fooled by an embedded terminator"
+        );
+    }
+
+    #[test]
+    fn stacked_content_codings_respect_layer_cap() {
+        let plaintext = br#"{"status":"ok"}"#;
+        let encode_layers = |layers: usize| -> (Vec<u8>, String) {
+            let mut data = plaintext.to_vec();
+            for _ in 0..layers {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(&data).unwrap();
+                data = enc.finish().unwrap();
+            }
+            let header = std::iter::repeat_n("gzip", layers)
+                .collect::<Vec<_>>()
+                .join(", ");
+            (data, header)
+        };
+
+        let (at_cap, at_cap_header) = encode_layers(MAX_CONTENT_CODING_LAYERS);
+        assert_eq!(
+            decompress_body(&at_cap, Some(&at_cap_header)),
+            plaintext,
+            "stacked codings up to the 8-layer cap must still decode"
+        );
+
+        let (over_cap, over_cap_header) = encode_layers(MAX_CONTENT_CODING_LAYERS + 1);
+        assert_eq!(
+            decompress_body(&over_cap, Some(&over_cap_header)),
+            over_cap,
+            "stacked codings beyond the 8-layer cap must fall back to raw bytes"
         );
     }
 }

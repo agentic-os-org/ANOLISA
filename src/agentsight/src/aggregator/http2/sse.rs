@@ -36,13 +36,15 @@ impl Http2StreamAggregator {
                 version: 2,
                 status_code: 200,
                 reason: String::new(),
-                headers: headers
-                    .iter()
-                    .filter(|(key, _)| {
-                        !matches!(key.as_str(), "content-length" | "transfer-encoding")
-                    })
-                    .cloned()
-                    .collect(),
+                headers: collect_headers_map(
+                    headers
+                        .iter()
+                        .filter(|(key, _)| {
+                            !key.eq_ignore_ascii_case("content-length")
+                                && !key.eq_ignore_ascii_case("transfer-encoding")
+                        })
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                ),
                 body_offset: 0,
                 body_len: 0,
                 source_event: Rc::new(frame.source_event.metadata_only()),
@@ -143,11 +145,14 @@ impl Http2StreamAggregator {
                     .copied()
             })
             .collect();
-        let encoding = headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, value)| value.as_str());
-        let body = crate::utils::decompress::decompress_body_to_string(&bytes, encoding)?;
+        let encoding = join_header_values(
+            headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, value)| value.as_str()),
+        );
+        let body =
+            crate::utils::decompress::decompress_body_to_string(&bytes, encoding.as_deref())?;
         serde_json::from_str::<serde_json::Value>(&body)
             .ok()?
             .pointer("/parameters/incremental_output")?
