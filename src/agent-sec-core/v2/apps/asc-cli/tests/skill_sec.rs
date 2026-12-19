@@ -49,6 +49,13 @@ async fn invoke(socket: &Path, arguments: &[&str]) -> (i32, Value, String) {
     )
 }
 
+#[tokio::test]
+async fn analyze_without_a_daemon_is_an_execution_failure() {
+    let directory = common::Directory::new();
+    let offline = directory.0.join("offline.sock");
+    assert_eq!(invoke(&offline, &["analyze", "/missing"]).await.0, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_runs_full_core_workflow_and_emits_safe_public_audit() {
     let directory = common::Directory::new();

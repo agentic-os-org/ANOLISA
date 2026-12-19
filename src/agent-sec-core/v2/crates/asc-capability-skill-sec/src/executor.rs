@@ -1752,6 +1752,22 @@ mod tests {
     }
 
     #[test]
+    fn analyze_distinguishes_lost_host_and_mapped_roots() {
+        let (_temporary, _service, mut root) = fixture();
+        root.pin().unwrap();
+        let mapped = SkillRoot::resolved(root.identity.clone(), root.io_dir.clone()).unwrap();
+        std::fs::rename(&root.io_dir, root.io_dir.with_file_name("moved")).unwrap();
+
+        let (data, code) = analyze(&root, deadline()).unwrap();
+        assert_eq!(code, 2);
+        assert_eq!(data["errors"][0]["code"], "root-not-found");
+        assert!(matches!(
+            analyze(&mapped, deadline()),
+            Err(SkillSecError::Io { .. })
+        ));
+    }
+
+    #[test]
     fn pinned_direct_root_rejects_a_replaced_directory() {
         let (_temporary, _service, mut root) = fixture();
         root.pin().unwrap();
