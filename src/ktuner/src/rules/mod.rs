@@ -1694,7 +1694,8 @@ fn eval_default_qdisc_at(
     if !info.param_exists(cc_path) || !info.param_exists(qdisc_path) {
         return 1;
     }
-    if !bbr_will_be_in_force(info, cc_path, avail_path, module_tree) {
+    let bbr_already_active = read_sysctl_string(cc_path) == "bbr";
+    if !bbr_already_active && !bbr_will_be_in_force(info, cc_path, avail_path, module_tree) {
         return 1;
     }
     // read_sysctl_string answers "" for a file it cannot read, and no qdisc
@@ -1719,12 +1720,17 @@ fn eval_default_qdisc_at(
     } else {
         return 1;
     };
+    let confidence = if bbr_already_active {
+        Confidence::High
+    } else {
+        Confidence::Medium
+    };
     recs.push(Recommendation {
         param: "net.core.default_qdisc".to_string(),
         current_value: qdisc,
         recommended_value: target.to_string(),
         reason: reason.to_string(),
-        confidence: Confidence::High,
+        confidence,
         category: Category::Performance,
         writable: true,
     });
@@ -14033,6 +14039,87 @@ mod tests {
             recs.is_empty(),
             "no BBR anywhere: the qdisc advice has no consumer"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_qdisc_confidence_tracks_bbr_prerequisite_in_conservative_mode() {
+        let info = make_test_info();
+        let dir = std::env::temp_dir().join(format!(
+            "ktuner_qdisc_conservative_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cc = dir.join("tcp_congestion_control");
+        let available = dir.join("tcp_available_congestion_control");
+        let qdisc = dir.join("default_qdisc");
+        std::fs::write(&qdisc, "pfifo_fast\n").unwrap();
+
+        let fq_tree = dir.join("modules_fq");
+        std::fs::create_dir_all(fq_tree.join("kernel/net/ipv4")).unwrap();
+        std::fs::create_dir_all(fq_tree.join("kernel/net/sched")).unwrap();
+        std::fs::write(fq_tree.join("kernel/net/ipv4/tcp_bbr.ko"), b"").unwrap();
+        std::fs::write(fq_tree.join("kernel/net/sched/sch_fq.ko"), b"").unwrap();
+
+        let codel_tree = dir.join("modules_codel");
+        std::fs::create_dir_all(codel_tree.join("kernel/net/ipv4")).unwrap();
+        std::fs::create_dir_all(codel_tree.join("kernel/net/sched")).unwrap();
+        std::fs::write(codel_tree.join("kernel/net/sched/sch_fq_codel.ko"), b"").unwrap();
+
+        let eval_pair = |cc_value: &str, avail_value: &str, tree: &std::path::Path| {
+            std::fs::write(&cc, format!("{cc_value}\n")).unwrap();
+            std::fs::write(&available, format!("{avail_value}\n")).unwrap();
+            let mut recs = Vec::new();
+            eval_tcp_congestion_control_at(
+                &info,
+                &mut recs,
+                cc.to_str().unwrap(),
+                available.to_str().unwrap(),
+                Some(tree),
+            );
+            eval_default_qdisc_at(
+                &info,
+                &mut recs,
+                cc.to_str().unwrap(),
+                qdisc.to_str().unwrap(),
+                available.to_str().unwrap(),
+                Some(tree),
+            );
+            recs
+        };
+
+        for (avail_value, tree, expected_qdisc) in [
+            ("reno cubic", &fq_tree, "fq"),
+            ("reno cubic bbr", &fq_tree, "fq"),
+            ("reno cubic bbr", &codel_tree, "fq_codel"),
+        ] {
+            let full = eval_pair("cubic", avail_value, tree);
+            assert_eq!(full.len(), 2);
+            let bbr_rec = full
+                .iter()
+                .find(|r| r.param == "net.ipv4.tcp_congestion_control")
+                .unwrap();
+            let qdisc_rec = full
+                .iter()
+                .find(|r| r.param == "net.core.default_qdisc")
+                .unwrap();
+            assert_eq!(bbr_rec.confidence, Confidence::Medium);
+            assert_eq!(qdisc_rec.recommended_value, expected_qdisc);
+            assert_eq!(qdisc_rec.confidence, Confidence::Medium);
+            assert!(
+                !full.iter().any(|r| r.confidence == Confidence::High),
+                "conservative filter must drop {expected_qdisc} when BBR switch is dropped"
+            );
+
+            let active_bbr = eval_pair("bbr", avail_value, tree);
+            assert_eq!(active_bbr.len(), 1);
+            assert_eq!(active_bbr[0].param, "net.core.default_qdisc");
+            assert_eq!(active_bbr[0].recommended_value, expected_qdisc);
+            assert_eq!(active_bbr[0].confidence, Confidence::High);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
