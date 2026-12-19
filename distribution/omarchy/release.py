@@ -197,7 +197,7 @@ def verify_programs(payload: Path, versions: dict) -> None:
         result = subprocess.run(
             [str(path), "--version"], capture_output=True, text=True, timeout=15, check=True
         )
-        if versions[name] not in result.stdout:
+        if result.stdout.split() != [path.name, versions[name]]:
             raise ValueError(f"Program version differs from its input manifest: {name}")
 
 
