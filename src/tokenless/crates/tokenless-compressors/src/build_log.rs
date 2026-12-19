@@ -10,6 +10,7 @@ mod maven;
 mod pnpm;
 mod scope;
 mod template;
+mod terraform;
 mod trace;
 mod vitest;
 
@@ -419,6 +420,7 @@ enum Stage1Selection {
     Gradle,
     Ctest,
     BuildSteps,
+    Terraform,
     Vitest,
 }
 
@@ -521,6 +523,14 @@ fn plan_stage1(
             };
             layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
             Stage1Plan { layouts, residual }
+        }
+        DetectedRoute::Stage1(Stage1Selection::Terraform) => {
+            let mut layouts = terraform::plan(lines);
+            layouts.retain(|edit| !overlaps_diagnostic(diagnostic_mask, edit.start..edit.end));
+            Stage1Plan {
+                layouts,
+                residual: ResidualPolicy::KeepResidual,
+            }
         }
         DetectedRoute::Stage1(Stage1Selection::BuildSteps) => {
             let raw_layouts = build_steps::plan(lines);
@@ -723,6 +733,8 @@ fn detect_log_with_mode(input: &str, mode: BuildLogMode) -> DetectedLog {
         Some(DetectedRoute::Stage1(Stage1Selection::Ctest))
     } else if build_steps {
         Some(DetectedRoute::Stage1(Stage1Selection::BuildSteps))
+    } else if terraform::detect(&sample, input) {
+        Some(DetectedRoute::Stage1(Stage1Selection::Terraform))
     } else if vitest {
         Some(DetectedRoute::Stage1(Stage1Selection::Vitest))
     } else {
