@@ -51,6 +51,12 @@ if [ -n "$USER_HOME" ]; then
     CANDIDATES+=("$USER_HOME/.local/share/anolisa/adapters/tokenless/common/hooks/${SCRIPT}")
 fi
 
+# Minimal runners may omit HOME. Keep the user-local fallback conditional so
+# an environment omission cannot bypass the fail-open contract documented above.
+if [ -n "${HOME:-}" ]; then
+    CANDIDATES+=("${HOME}/.local/share/anolisa/adapters/tokenless/common/hooks/${SCRIPT}")
+fi
+
 for candidate in "${CANDIDATES[@]}"; do
     [ -f "$candidate" ] || continue
     case "$candidate" in
