@@ -53,6 +53,7 @@ aw config init --help
 | `aw commands` | 枚举公开命令及可选机器可读元数据 |
 | `aw completion` | 打印 Shell 补全脚本 |
 | `aw instance setup` | 在指定私有目录安装启动组件 |
+| `aw instance exec` | 在同一进程中用配置指定的 SDK 应用替换 AW |
 | `aw instance prepare` | 准备调用方应用的原生工厂与实例登记 |
 | `aw instance release` | 释放 owner 的登记与临时资产 |
 | `aw instance list` | 发现已安装协作式 SDK 监听的应用 |
@@ -320,6 +321,35 @@ root 身份不会自动切换 `--scope`。数据库路径与恢复流程见 [Pro
 | `aw instance update` | `aw update` |
 
 隐藏内部命令（`aw hook`、`aw bridge`、`aw scope`）仅由 Adapter 配合同版本私有 binding 调用，不出现在 `aw commands` 与补全中。切勿手工拼接调用或跨 worker 复制 binding；应用集成请使用 [Agent 指南](../../../developer-guide/zh/aw/native-agents.md)中的托管工厂。
+
+## `aw instance exec`
+
+```text
+aw instance exec [--config FILE] [--binding FILE] --agent TARGET --directory ABS_DIR [-- ARGS...]
+```
+
+选择已配置插桩 Profile 的 SDK 目标。默认配置文件为 `./aw.yaml`。
+使用 Python Profile 时，请在 `argv` 中指定 `python`、`python3` 或带版本号的解释器（如 `python3.12`）。
+可以指定解释器路径，也可以在解释器前加 `env`，例如 `[/usr/bin/env, python3, app.py]`。
+AW 会拒绝其他启动器、`env` 选项和变量赋值。
+预加载模块通过 `PYTHONPATH` 加载 `sitecustomize.py`。AW 会拒绝解释器选项 `-I`、`-E` 和 `-S`。
+这些值出现在脚本、模块或命令之后时，AW 会将它们原样传给应用。
+使用 `aw/v1alpha2` 短策略时，可用 `--binding` 指定部署绑定文件。
+每次启动时，指定一个归当前用户所有、权限为 `0700` 的新目录。
+目录不存在时，AW 会创建它。应用退出后，手动删除该目录及其中的文件。
+
+应用替换 AW，保留原 PID 和当前工作目录。
+AW 将 `--` 后的参数原样追加到配置中的 `argv`。
+SDK 预加载模块直接连接服务。启动器不会驻留，也不会检查就绪回执或 `.closed` 清理回执。
+
+请在同一 PID 命名空间内，以同一用户身份运行服务和应用。
+要按需启动 `on_demand` 服务，请让 init 进程作为 PID 1 回收孤儿进程，并在它之下运行 `aw instance exec`。
+当 `aw instance exec` 作为 PID 1 运行时，该命名空间内没有能回收孤儿进程的祖先进程，因此 AW 无法使用服务。
+当 `aw instance exec` 是子进程回收器（`PR_SET_CHILD_SUBREAPER`）时，只能复用其进程子树之外的服务。
+此时，无论使用 `on_demand` 还是 `external` 模式，都请用 `aw service serve` 单独启动配置匹配的服务。
+AW 会拒绝直接子进程和间接后代进程。
+当 AW 无法使用服务时，强制策略（`required`）会在 `exec` 前终止启动。
+如果策略允许 `native_fallback`，应用会跳过 Profile 预加载，按原生方式启动。
 
 ## `aw instance setup`、`prepare` 与 `release`
 

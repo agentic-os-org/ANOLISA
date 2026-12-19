@@ -8,6 +8,7 @@
 ## 选择接入模式
 
 - **AW 托管启动**（`aw run --config aw.yaml --agent <target>`）：适用于 CLI Agent 及受管 worker。详见[配置与启动](configuration.md)。
+- **[直接启动](cli-reference.md#aw-instance-exec)**（`aw instance exec`）让服务管理器通过原 PID 监管 Python 或 Node.js 应用。SDK Profile 自动连接服务。
 - **协作式 PID 挂接**（`aw connect --config aw.yaml --sdk-pid <PID>`）：适用于应用自启动的常驻 Claude、Pi、Qoder 与 QwenPaw worker。详见[协作式控制](../../../developer-guide/zh/aw/deployment/native-sdk.md#协作式-attach-与-detach)、[Claude Python 工厂](../../../developer-guide/zh/aw/agents/claude-sdk.md)与 [Pi TypeScript 工厂](../../../developer-guide/zh/aw/deployment/native-sdk.md#pi-worker-接入)。
 - **无框架通用 SDK（`sdk/application`）**（Python 或 TypeScript 的 `LanguageSource` / `SourceSession`）：适用于需要输入、工具、生命周期或模型发送检查的自研 Python / Node.js Agent。详见[通用应用接入](../../../developer-guide/zh/aw/deployment/native-sdk.md#通用应用接入)与[模型发送检查](../../../developer-guide/zh/aw/deployment/native-sdk.md#在模型发送前检查每次尝试)。
 - **声明式 Python Profile（`aw_sdk.profile_source`）**（`ProfileSource.probe()` -> `install()` -> `verify()` -> `activate()`）：适用于为 `session.start`、`input.submit`、`tool.before`、`tool.after`、`turn.stop`、`session.end` 声明调用点的 Python 应用。详见 [Python SDK](../../../developer-guide/zh/aw/deployment/python-sdk.md)。
