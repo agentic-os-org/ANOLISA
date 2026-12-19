@@ -174,6 +174,9 @@ def read_internal_metrics(path: Path | None) -> dict[str, str]:
     result: dict[str, str] = {}
     for line in lines:
         fields = line.split()
+        # Prometheus text samples may end with an integer millisecond timestamp.
+        if len(fields) == 3 and fields[2].removeprefix("-").isdecimal():
+            fields.pop()
         if len(fields) == 2 and fields[0].split("{", 1)[0] == "agentsight_ffi_dropped_total":
             try:
                 value = float(fields[1])
