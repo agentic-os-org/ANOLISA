@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
@@ -180,6 +180,7 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Not connected. Call connect() first.")
 
         anyio_stub = ModuleType("anyio")
+        anyio_stub.CancelScope = lambda *, shield: nullcontext()
         sdk_stub = ModuleType("claude_agent_sdk")
         sdk_stub.__dict__.update(
             ClaudeAgentOptions=Options,
@@ -400,7 +401,6 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bridge._transport.await_count, 5)
 
     async def test_closing_fences_late_open_and_unconnected_stop_skips_killpg(self) -> None:
-        pid = os.getpid()
         with self.sdk_stubs() as Options:
             from aw_sdk_claude import ResidentClaude
             import aw_sdk_claude._native.aw_resident as resident
@@ -414,21 +414,146 @@ class ClaudeWorkerLifecycleGuards(unittest.IsolatedAsyncioTestCase):
                     await client._aw_bridge.stop_future
                 self.assertTrue(client._aw_bridge.stopped)
 
-                # Active native work whose interrupt fails still escalates to fail_stop.
-                killed = []
+                # An unconfirmed interrupt still permits a native disconnect.
                 client._aw_task_started = True
                 client._aw_query_finished = False
                 client._aw_bridge.stop_future = None
-                with patch.object(resident, "fail_stop", side_effect=killed.append):
+                with (
+                    patch("os.killpg") as kill,
+                    patch.object(resident.ClaudeSDKClient, "disconnect", AsyncMock(), create=True) as disconnect,
+                ):
                     with self.assertRaisesRegex(RuntimeError, "Not connected"):
                         await client._aw_bridge.stop_task()
-                self.assertEqual(killed, [pid])
+                    await client.disconnect()
+                    disconnect.assert_awaited_once()
+                    kill.assert_not_called()
 
                 # A client created before close() is still fenced before opening an Admission.
                 late = worker.create_client(Options(cwd=temporary))
                 await worker.close()
                 with self.assertRaisesRegex(RuntimeError, "Claude worker is closed"):
                     await late._aw_bridge.scope.open(temporary, {})
+
+    async def test_resident_disconnect_isolates_cleanup_failures(self) -> None:
+        with self.sdk_stubs() as Options:
+            import aw_sdk_claude._native.aw_resident as resident
+
+            async def connected() -> resident.ManagedClient:
+                scope = SimpleNamespace(open=AsyncMock(), acknowledge=AsyncMock(),
+                                        check=lambda: None, close=AsyncMock(), release=AsyncMock())
+                client = resident.ManagedClient(
+                    Options(), scope_factory=lambda install: scope, model_transport="direct"
+                )
+                client._custom_transport = SimpleNamespace(model_environment=AsyncMock(return_value={}))
+                await client.connect()
+                return client
+
+            sdk = resident.ClaudeSDKClient
+            with (
+                patch.object(sdk, "connect", AsyncMock(), create=True),
+                patch.object(sdk, "query", AsyncMock(), create=True) as query,
+                patch.object(sdk, "disconnect", AsyncMock(), create=True) as disconnect,
+                patch("os.killpg") as kill,
+            ):
+                for fault in ("stop", "managed-stop", "session", "close", "release",
+                              "disconnect", "relay", "drain", "managed"):
+                    with self.subTest(fault=fault), patch.object(resident, "_poisoned", False):
+                        client = await connected()
+                        bridge = client._aw_bridge
+                        client._aw_cooperative = fault not in ("release", "managed", "managed-stop")
+                        client._aw_observe_sessions = True
+                        client._aw_relay = SimpleNamespace(close=AsyncMock())
+                        bridge.session_disconnected = AsyncMock()
+                        bridge.invocations.drain = AsyncMock()
+                        disconnect.reset_mock(side_effect=True)
+                        kill.reset_mock()
+                        if fault in ("stop", "managed-stop"):
+                            await client.query("active")
+                        else:
+                            operation = {
+                                "session": bridge.session_disconnected,
+                                "close": bridge.scope.close,
+                                "release": bridge.scope.release,
+                                "disconnect": disconnect,
+                                "relay": client._aw_relay.close,
+                                "drain": bridge.invocations.drain,
+                                "managed": disconnect,
+                            }[fault]
+                            operation.side_effect = TimeoutError(fault)
+                        if fault in ("disconnect", "relay", "drain", "managed"):
+                            bridge.scope.close.side_effect = RuntimeError("secondary failure")
+                            with self.assertRaisesRegex(TimeoutError, fault):
+                                await client.disconnect()
+                        else:
+                            await client.disconnect()
+                            bridge.session_disconnected.assert_awaited_once()
+                        disconnect.assert_awaited_once()
+                        client._aw_relay.close.assert_awaited_once()
+                        bridge.invocations.drain.assert_awaited_once()
+                        bridge.scope.close.assert_awaited_once()
+                        if fault == "managed":
+                            kill.assert_called_once_with(os.getpgrp(), resident.signal.SIGKILL)
+                            self.assertTrue(resident._poisoned)
+                            continue
+                        if fault in ("release", "managed-stop"):
+                            bridge.scope.release.assert_awaited_once()
+                        kill.assert_not_called()
+                        self.assertFalse(resident._poisoned)
+                        self.assertNotIn(client, resident._active)
+                        await client.disconnect()
+                        with self.assertRaisesRegex(RuntimeError, "cannot reconnect"):
+                            await client.connect()
+                        disconnect.reset_mock(side_effect=True)
+                        following = await connected()
+                        await following.query("next")
+                        query.assert_awaited_with("next", "default")
+                        await following._aw_complete()
+                        await following.disconnect()
+
+    async def test_cooperative_response_timeout_fences_only_the_client(self) -> None:
+        with self.sdk_stubs() as Options, patch("os.killpg") as kill:
+            from aw_sdk_claude import ResidentClaude
+
+            worker = ResidentClaude(endpoint="/tmp/aw-response.sock", target="app")
+            client = worker.create_client(Options())
+            client._aw_task_started = True
+            bridge = client._aw_bridge
+            bridge.stop = AsyncMock()
+            bridge.invocations.pending["callback"] = object()
+            bridge.invocations.drain = AsyncMock(side_effect=TimeoutError("callback"))
+            with self.assertRaisesRegex(TimeoutError, "callback"):
+                await client._aw_complete()
+            bridge.stop.assert_awaited_once()
+            self.assertTrue(bridge.failure)
+            kill.assert_not_called()
+
+    async def test_disconnect_preserves_caller_cancellation_after_interrupt(self) -> None:
+        with self.sdk_stubs() as Options, patch("os.killpg") as kill:
+            from aw_sdk_claude import ResidentClaude
+            from claude_agent_sdk import ClaudeSDKClient
+
+            worker = ResidentClaude(endpoint="/tmp/aw-cancel.sock", target="app")
+            client = worker.create_client(Options())
+            client._aw_task_started = True
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def interrupt() -> None:
+                entered.set()
+                await release.wait()
+
+            client._aw_bridge.stop = interrupt
+            with patch.object(ClaudeSDKClient, "disconnect", AsyncMock(), create=True) as disconnect:
+                async with asyncio.timeout(2):
+                    task = asyncio.create_task(client.disconnect())
+                    await entered.wait()
+                    task.cancel()
+                    release.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                disconnect.assert_awaited_once()
+            self.assertFalse(client._aw_live)
+            kill.assert_not_called()
 
     async def test_native_callback_failure_boundaries(self) -> None:
         with self.sdk_stubs():
