@@ -85,6 +85,7 @@ def write_trace_analysis_csvs(
     output_dir: str | Path,
     trim_ratio: float = 0.1,
     trace_files: list[Path] | None = None,
+    instance_ids: list[str] | None = None,
 ) -> tuple[Path, Path]:
     """Write trace summary CSVs plus a separate detailed trace metrics CSV."""
     per_trace_rows, per_instance_rows = analyze_trace_files(
@@ -92,6 +93,7 @@ def write_trace_analysis_csvs(
         trim_ratio=trim_ratio,
         trace_files=trace_files,
         include_metrics=True,
+        instance_ids=instance_ids,
     )
 
     output_path = Path(output_dir)
