@@ -319,6 +319,12 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` to detach.
    After the application exits, delete the files listed by `setup`.
 
+   For Node.js profiles that use a Worker, background cleanup can finish
+   after an asynchronous call returns. The preload preserves the application
+   exit status. To confirm cleanup before exit, await
+   `preloadedProfileSource.teardown()` from `@anolisa/aw-sdk/profile-preload`.
+   Handle `source_cleanup_unconfirmed` separately from the call result.
+
 3. If you need to inspect or pass the Descriptor directly, run
    `aw config descriptor --config "$config" --agent "$target"` and install the
    file with mode `0400`. Whenever you change the configuration or bundled
