@@ -23,6 +23,7 @@ Both are reported per instance and summarised; neither is collapsed into a singl
 repository's L1-L4 benchmark layers and is intentionally gone.
 """
 import argparse
+import codecs
 import json
 import os
 import re
@@ -53,21 +54,95 @@ def added_lines(patch):
     return out
 
 
+def _take_git_quoted_path(text):
+    """Return one C-style quoted Git path and the unconsumed header suffix."""
+    escaped = False
+    for index, character in enumerate(text[1:], 1):
+        if escaped:
+            escaped = False
+        elif character == "\\":
+            escaped = True
+        elif character == '"':
+            return text[: index + 1], text[index + 1 :]
+    return None
+
+
+def _decode_git_path(path):
+    """Decode Git's C-style path quoting, including octal UTF-8 bytes."""
+    if not (path.startswith('"') and path.endswith('"')):
+        return path
+    try:
+        decoded, _ = codecs.escape_decode(path[1:-1].encode("utf-8"))
+    except ValueError:
+        return None
+    # Invalid UTF-8 stays unmatched rather than being lossy like prompt reads.
+    return decoded.decode("utf-8", errors="surrogateescape")
+
+
+def _git_diff_paths(header):
+    """Split a ``diff --git`` header into decoded source and destination paths."""
+    prefix = "diff --git "
+    if not header.startswith(prefix):
+        return None
+    remainder = header[len(prefix) :]
+
+    if remainder.startswith('"'):
+        quoted = _take_git_quoted_path(remainder)
+        if quoted is None:
+            return None
+        first, remainder = quoted
+        if not remainder.startswith(" "):
+            return None
+        second = remainder[1:]
+        if second.startswith('"'):
+            quoted = _take_git_quoted_path(second)
+            if quoted is None:
+                return None
+            second, trailing = quoted
+            if trailing:
+                return None
+    elif remainder.endswith('"'):
+        match = re.fullmatch(r'(.+) ("(?:\\.|[^"\\])*")', remainder)
+        if not match:
+            return None
+        first, second = match.groups()
+    else:
+        # Git leaves spaces unquoted. Match the repeated path first because a
+        # filename can itself contain the apparent " b/" separator.
+        match = re.fullmatch(r"a/(.+) b/\1", remainder)
+        if match:
+            first = second = f"a/{match.group(1)}"
+        else:
+            # More than one separator makes the source/destination split
+            # ambiguous; ignore it rather than publishing a truncated prefix.
+            if remainder.count(" b/") > 1:
+                return None
+            match = re.fullmatch(r"a/(.*?) b/(.*)", remainder)
+            if not match:
+                return None
+            first, second = f"a/{match.group(1)}", f"b/{match.group(2)}"
+
+    first = _decode_git_path(first)
+    second = _decode_git_path(second)
+    if first is None or second is None:
+        return None
+    first = first.removeprefix("a/")
+    second = second.removeprefix("b/")
+    if not first or not second:
+        return None
+    return first, second
+
+
 def gold_files(patch):
     """Paths the gold patch modifies, from its ``diff --git a/... b/...`` headers."""
     files = set()
     for line in patch.split("\n"):
-        if not line.startswith("diff --git a/"):
+        if not line.startswith("diff --git "):
             continue
-        # Git leaves spaces unquoted. Match the repeated path first because
-        # a filename can itself contain the apparent " b/" separator.
-        header = line.rstrip("\r")
-        match = re.fullmatch(r"diff --git a/(.+) b/\1", header)
-        if not match:
+        paths = _git_diff_paths(line.rstrip("\r"))
+        if paths and paths[0]:
             # Preserve the original source-path convention for renames.
-            match = re.fullmatch(r"diff --git a/(\S+) b/\S+", header)
-        if match:
-            files.add(match.group(1))
+            files.add(paths[0])
     return files
 
 
