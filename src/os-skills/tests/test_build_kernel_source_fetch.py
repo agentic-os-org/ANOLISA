@@ -212,9 +212,9 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                         IMAGE_PATH="arch/x86/boot/bzImage"
                         wget() {{
                             printf '%s' "$2" > "{url_record}"
-                            printf 'archive-bytes' > "$WORK_DIR/linux-{version}.tar.xz"
+                            printf 'archive-bytes' > "linux-{version}.tar.xz"
                         }}
-                        tar() {{ mkdir -p "$WORK_DIR/linux-{version}"; }}
+                        tar() {{ mkdir -p "linux-{version}"; }}
                         command() {{
                             if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                             builtin command "$@"
@@ -249,7 +249,7 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_TARGET="bzImage"
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 wget() {{
-                    printf 'partial-corrupt' > "{tarball}"
+                    printf 'partial-corrupt' > linux-6.13.4.tar.xz
                     return 4
                 }}
                 build_upstream
@@ -277,9 +277,9 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 wget() {{
                     touch "{wget_called}"
-                    printf 'valid-bytes' > "{tarball}"
+                    printf 'valid-bytes' > linux-6.13.4.tar.xz
                 }}
-                tar() {{ mkdir -p "$WORK_DIR/linux-6.13.4"; }}
+                tar() {{ mkdir -p linux-6.13.4; }}
                 command() {{
                     if [ "$1" = "-v" ] && [ "$2" = "ccache" ]; then return 1; fi
                     builtin command "$@"
@@ -315,8 +315,8 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 IMAGE_TARGET="bzImage"
                 IMAGE_PATH="arch/x86/boot/bzImage"
                 tar() {{
-                    mkdir -p "{src_dir}"
-                    echo "partial" > "{src_dir}/broken"
+                    mkdir -p linux-6.13.4
+                    echo "partial" > linux-6.13.4/broken
                     return 2
                 }}
                 build_upstream
@@ -327,6 +327,47 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
                 src_dir.exists(),
                 "half-extracted source directory must be removed when tar fails",
             )
+
+    def test_retry_sees_only_completed_source_steps(self):
+        for step in ("wget", "tar"):
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as td:
+                work = Path(td) / "cache with spaces"
+                archive = work / "linux-6.13.4.tar.xz"
+                source = work / "linux-6.13.4"
+                # Both tools write relative to their current directory. Exit the
+                # shell mid-step, before the caller can handle a failure status.
+                build = f"""
+                    source "{SCRIPT}"
+                    WORK_DIR="{work}"
+                    LOG_FILE="{td}/build.log"
+                    KERNEL_VERSION=6.13.4
+                    IMAGE_TARGET=bzImage
+                    wget() {{
+                        echo wget >> "{td}/calls"
+                        echo partial > linux-6.13.4.tar.xz
+                        if [ "$stop" = wget ]; then exit 74; fi
+                        echo complete > linux-6.13.4.tar.xz
+                    }}
+                    tar() {{
+                        echo tar >> "{td}/calls"
+                        grep -qx complete "$2" || return 1
+                        mkdir linux-6.13.4
+                        if [ "$stop" = tar ]; then exit 74; fi
+                        touch linux-6.13.4/ready
+                    }}
+                    make() {{ test -f ready; }}
+                    build_upstream
+                """
+                failed = self._run_bash(f"stop={step}\n" + build)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(archive.exists(), step == "tar")
+                self.assertFalse(source.exists())
+
+                retry = self._run_bash("stop=\n" + build)
+                self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+                self.assertTrue((source / "ready").exists())
+                calls = (Path(td) / "calls").read_text().splitlines()
+                self.assertEqual(calls, ["wget", step, "tar"])
 
     def test_build_upstream_rejects_invalid_kernel_version_before_download(self):
         with tempfile.TemporaryDirectory() as td:
