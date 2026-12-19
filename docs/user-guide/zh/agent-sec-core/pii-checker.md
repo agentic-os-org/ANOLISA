@@ -233,6 +233,11 @@ Scanner 将 findings 聚合为一个 verdict：
 `--redact-output` 还会返回扫描文本的脱敏副本。重叠 finding 会全部保留，其重叠 span 会合并并只
 替换一次；不同 span 发生重叠时，合并后的完整范围会被完全脱敏，避免较短命中留下敏感后缀。
 
+对 `api_key`、`bearer_token`、`jwt`、`aliyun_access_key_id`、`aliyun_access_key_secret`
+和 `generic_secret_field`，`evidence_redacted` 和 `redacted_text` 默认将不超过 16 个 Unicode
+字符的值整体替换为 `[REDACTED]`。更长的值保留首尾各 4 个字符，中间用 `...[REDACTED]...`
+替换。要求完全脱敏的规则仍会替换整个值，不受长度影响。
+
 `--raw-evidence` 仅用于本地排查，原始 evidence 永远不会写入 Security Event。各宿主集成消费相同的
 verdict 和 finding schema；宿主只观察 finding 还是阻断操作，由该宿主配置的 PII policy 决定。
 

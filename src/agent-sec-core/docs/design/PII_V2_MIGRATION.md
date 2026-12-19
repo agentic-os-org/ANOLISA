@@ -128,6 +128,13 @@ The Python anchor is now `\Z`; both engines keep the full-confidence finding whe
 character — including a single newline — separates the URI from the address. The frozen
 V1 corpus contains no newline-terminated URI prefix, so the oracle bytes are unchanged.
 
+The short-credential change is an intentional redaction-only difference from the frozen
+V1 corpus. Both updated implementations fully mask values of up to 16 Unicode characters
+where the default mask would otherwise retain four characters at each end. Longer values
+keep that partial mask. The rule applies to finding evidence and the optional redacted text.
+`tests/compatibility.rs` adjusts only `evidence_redacted` for eight historical 16-character
+cases. Detection, spans, verdicts and the original fixture remain unchanged.
+
 The top-level V1 fields remain `ok`, `verdict`, `summary`, `findings`, `elapsed_ms`,
 and optional `redacted_text`. `summary` separates execution status from coverage:
 

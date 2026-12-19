@@ -8,7 +8,7 @@ import pytest
 from agent_sec_cli.pii_checker.detectors.base import PiiCandidate
 from agent_sec_cli.pii_checker.detectors.regex import RegexPiiDetector
 from agent_sec_cli.pii_checker.models import PiiFinding
-from agent_sec_cli.pii_checker.redactor import redact_text
+from agent_sec_cli.pii_checker.redactor import _mask_middle, redact_text
 from agent_sec_cli.pii_checker.scanner import DEFAULT_MAX_BYTES, PiiScanner
 
 CARD_CASES = json.loads(
@@ -690,3 +690,31 @@ def test_model_input_source_preserves_detection_and_masks_evidence() -> None:
     assert "api_key" in _types(result)
     assert secret not in str(result)
     assert "redacted_text" not in result
+
+
+def test_exact_sixteen_character_secret_is_fully_masked():
+    secret = "Ab3xK9zQ2mXYZW12"
+    assert len(secret) == 16
+    assert _mask_middle(secret) == "[REDACTED]"
+
+
+def test_short_secret_values_are_fully_masked_without_clear_text_majority():
+    for secret in (
+        "Ab3xK9zQ2",
+        "Ab3xK9zQ2m",
+        "Ab3xK9zQ2mX",
+        "Ab3xK9zQ2mXY",
+        "Ab3xK9zQ2mXYZW",
+        "Ab3xK9zQ2mXYZW12",
+        "界b3xK9zQ2mXYZW12",
+    ):
+        assert _mask_middle(secret) == "[REDACTED]"
+
+    long_secret = "Ab3xK9zQ2mXYZW123"
+    assert _mask_middle(long_secret) == "Ab3x...[REDACTED]...W123"
+
+    result = _scan("accessKeySecret=Ab3xK9zQ2m", redact_output=True)
+    assert result["verdict"] == "deny"
+    assert result["redacted_text"] == "accessKeySecret=[REDACTED]"
+    assert "Ab3x" not in result["redacted_text"]
+    assert "9zQ2" not in result["redacted_text"]
