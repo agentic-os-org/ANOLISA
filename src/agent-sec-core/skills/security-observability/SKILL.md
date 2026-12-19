@@ -305,7 +305,7 @@ agent-sec-cli events --since '2026-08-05T00:00:00Z' --until '2026-08-06T00:00:00
 - `--last-hours` 与 `--since` / `--until` 互斥。
 - `--count` 与 `--count-by` 互斥。
 - `--summary` 与 `--count`、`--count-by`、任何显式 `--output` 互斥。
-- `--summary` 会读取最多 10000 条匹配事件；普通列表使用 `--limit` 和 `--offset`。
+- V1 的 `--summary` 扫描所有匹配记录，跳过无法解码的记录，并将可解码事件保留在内存中以生成摘要。V2 的 `--summary` 最多读取 10000 条匹配事件。普通列表使用 `--limit` 和 `--offset`。
 - `--offset` 只分页列表输出；`--count` 与 `--count-by` 始终统计完整过滤集，不要用它们配合 `--offset` 估算剩余数量。
 - 未知 `event_type` 或 `category` 会产生 warning，但查询仍会执行，以兼容未来新增类型。
 
