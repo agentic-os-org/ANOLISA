@@ -118,6 +118,154 @@ def test_matrix_report_cli_preserves_incomplete_evidence(
         )
 
 
+def _write_cli_campaign(
+    tmp_path: Path,
+    settings: dict,
+    items: list,
+    capacities: dict,
+    regression: dict,
+    *,
+    matrix_qps: list[int] | None = None,
+) -> Path:
+    config = json.loads((BENCHMARK / "campaign/campaign.example.json").read_text())
+    for section, values in settings.items():
+        config[section].update(values)
+    if matrix_qps is not None:
+        config["matrix"]["qps"] = matrix_qps
+    config["thresholds"] = thresholds()
+    config["recovery"].update(tolerance_ratio=0.1, recovery_window_seconds=2)
+    config["fault"]["repetitions_per_case"] = 1
+    config_path = tmp_path / "campaign.json"
+    config_path.write_text(json.dumps(config))
+    (tmp_path / "manifest.json").write_text("{}")
+    (tmp_path / "regression.json").write_text(json.dumps(regression))
+    for version, capacity in capacities.items():
+        (tmp_path / f"capacity-{version}.json").write_text(json.dumps(capacity))
+    for index, (_, run) in enumerate(items):
+        run["summary"] = summary()
+        run.setdefault("evaluation", {"verdict": "PASS"})
+        run["started_at_unix"] = 0
+        path = tmp_path / "runs" / f"run-{index}" / "run-result.json"
+        path.parent.mkdir(parents=True)
+        if run["scenario"] == "recovery" and run["label"] == "recover":
+            write_recovery_artifacts(path)
+        if run["scenario"] == "fault":
+            import campaign_evidence
+
+            measurement = path.parent / "measurement"
+            measurement.mkdir()
+            (measurement / "fault-results.json").write_text(
+                json.dumps(
+                    {
+                        "outcomes": {
+                            name: {"handled": 1} for name in campaign_evidence.FAULT_CASES
+                        },
+                        "server_healthy_after": True,
+                        "sse_truncation_verified": True,
+                        "process_alive_before": True,
+                        "process_alive_after": True,
+                    }
+                )
+            )
+        path.write_text(json.dumps(run))
+    return config_path
+
+
+def _run_cli_aggregate_report(tmp_path: Path, config_path: Path) -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(BENCHMARK / "campaign/aggregate_report.py"),
+            "--campaign",
+            str(config_path),
+            "--results",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_matrix_report_cli_excludes_unplanned_matrix_run(tmp_path: Path) -> None:
+    settings, items, capacities, _, _, regression = complete_formal_evidence(1)
+    config_path = _write_cli_campaign(
+        tmp_path, settings, items, capacities, regression
+    )
+    unplanned = {
+        "scenario": "matrix",
+        "version": "optimized",
+        "label": "qps-500",
+        "qps": 500,
+        "repetition": 2,
+        "duration_seconds": 900,
+        "warmup_seconds": 180,
+        "evaluation": {"verdict": "PASS"},
+        "summary": {**summary(), "latency_ms": {"p99": 90.0}},
+        "started_at_unix": 0,
+    }
+    extra_path = tmp_path / "runs" / "unplanned" / "run-result.json"
+    extra_path.parent.mkdir(parents=True)
+    extra_path.write_text(json.dumps(unplanned))
+    _run_cli_aggregate_report(tmp_path, config_path)
+
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert any(
+        issue.startswith("unexpected matrix run outside the frozen plan")
+        and "unplanned/run-result.json" in issue
+        for issue in final["issues"]
+    )
+    assert final["comparison"]["highest_common_qps"] == 500
+    assert final["comparison"]["metrics"]["latency_p99_ms"]["optimized"] == 10.0
+    with (tmp_path / "performance-comparison.csv").open(
+        encoding="utf-8", newline=""
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 10
+    target = next(
+        row for row in rows if row["version"] == "optimized" and row["qps"] == "500"
+    )
+    assert target["repetitions"] == "1"
+    assert "unplanned/run-result.json" in (tmp_path / "run-inventory.csv").read_text()
+
+
+def test_matrix_report_cli_keeps_frozen_resolution(tmp_path: Path) -> None:
+    settings, items, capacities, _, _, regression = complete_formal_evidence(1)
+    (tmp_path / "campaign-resolution.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "common_max_qps": 500,
+                "matrix_qps": [100, 200, 300, 400, 500],
+                "soak_qps": 400,
+                "overload_qps": 550,
+            }
+        )
+    )
+    capacities["baseline"]["maximum_sustainable_qps"] = 450
+    config_path = _write_cli_campaign(
+        tmp_path, settings, items, capacities, regression, matrix_qps=[]
+    )
+    _run_cli_aggregate_report(tmp_path, config_path)
+
+    final = json.loads((tmp_path / "final-summary.json").read_text())
+    assert final["verdict"] == "INCONCLUSIVE"
+    assert "baseline capacity lacks an adjacent failed QPS" in final["issues"]
+    assert not any(
+        issue.startswith("unexpected matrix run outside the frozen plan")
+        for issue in final["issues"]
+    )
+    assert final["comparison"]["highest_common_qps"] == 500
+    with (tmp_path / "performance-comparison.csv").open(
+        encoding="utf-8", newline=""
+    ) as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 10
+    assert any(row["version"] == "baseline" and row["qps"] == "500" for row in rows)
+
+
 @pytest.mark.parametrize(
     "extra_kind", ["repetition", "qps", "duplicate", "invalid_repetition"]
 )

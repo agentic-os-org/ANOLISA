@@ -529,10 +529,44 @@ def matrix_repetition(run: dict[str, Any]) -> int | None:
     return int(repetition)
 
 
+def frozen_matrix_qps(results: Path | None) -> list[int] | None:
+    """Return matrix levels recorded in campaign-resolution.json when valid."""
+    if results is None:
+        return None
+    try:
+        value = json.loads(
+            (results / "campaign-resolution.json").read_text(encoding="utf-8")
+        )
+    except (OSError, UnicodeError, ValueError):
+        return None
+    matrix = value.get("matrix_qps") if isinstance(value, dict) else None
+    if (
+        isinstance(matrix, list)
+        and len(matrix) == 5
+        and all(positive_int(qps) for qps in matrix)
+        and len(set(matrix)) == 5
+    ):
+        return matrix
+    return None
+
+
 def matrix_qps_levels(
-    campaign_data: dict[str, Any], capacities: dict[str, dict[str, Any]]
+    campaign_data: dict[str, Any],
+    capacities: dict[str, dict[str, Any]],
+    results: Path | None = None,
 ) -> list[int]:
-    """Resolve the frozen common matrix levels used by audit and reporting."""
+    """Resolve the frozen common matrix levels used by audit and reporting.
+
+    Prefer the runner's campaign-resolution.json when present so a later
+    capacity artifact edit cannot silently drop completed matrix runs. Fall
+    back to the explicit plan or capacity-derived levels for partial reports.
+    """
+    frozen = frozen_matrix_qps(results)
+    if frozen is not None:
+        return frozen
+    explicit = campaign_data["matrix"].get("qps")
+    if explicit:
+        return explicit
     resolution = campaign_data["capacity"]["qps_resolution"]
     maxima = [
         capacities.get(version, {}).get("maximum_sustainable_qps")
@@ -541,7 +575,7 @@ def matrix_qps_levels(
     if not all(positive_int(value) for value in maxima):
         return []
     common = min(maxima)
-    return campaign_data["matrix"].get("qps") or [
+    return [
         max(resolution, int(common * fraction / resolution) * resolution)
         for fraction in (0.2, 0.4, 0.6, 0.8, 1.0)
     ]
@@ -554,6 +588,7 @@ def audit_campaign(
     recovery: dict[tuple[str, int], dict[str, Any]],
     faults: dict[str, dict[str, Any]],
     regression: dict[str, Any],
+    results: Path | None = None,
 ) -> list[str]:
     """Return every reason the formal campaign cannot yet declare PASS."""
     issues = []
@@ -597,7 +632,7 @@ def audit_campaign(
     ]
     if all(positive_int(value) for value in maxima):
         common = min(maxima)
-        matrix_qps = matrix_qps_levels(campaign_data, capacities)
+        matrix_qps = matrix_qps_levels(campaign_data, capacities, results)
         soak_qps = max(resolution, int(common * 0.8 / resolution) * resolution)
         lower_versions = [
             capacities[version]
@@ -712,7 +747,7 @@ def audit_campaign(
     expected_matrix_labels = {
         (candidate, f"qps-{qps}")
         for candidate in VERSIONS
-        for qps in matrix.get("qps") or matrix_qps
+        for qps in matrix_qps
     }
     if expected_matrix_labels:
         for path, run in items:

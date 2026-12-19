@@ -143,6 +143,7 @@ def matrix_rows(
     items: list[tuple[Path, dict[str, Any]]],
     campaign_data: dict[str, Any] | None = None,
     capacities: dict[str, dict[str, Any]] | None = None,
+    results: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Aggregate matrix repetitions by absolute QPS and version.
 
@@ -153,8 +154,8 @@ def matrix_rows(
     expected_slots: set[tuple[str, int, int]] | None = None
     slot_counts: dict[tuple[str, int, int], int] = defaultdict(int)
     if campaign_data is not None:
-        matrix_qps = campaign_data["matrix"].get("qps") or campaign_evidence.matrix_qps_levels(
-            campaign_data, capacities or {}
+        matrix_qps = campaign_evidence.matrix_qps_levels(
+            campaign_data, capacities or {}, results
         )
         expected_slots = {
             (version, qps, repetition)
@@ -841,7 +842,7 @@ def write_final(
 ) -> dict[str, Any]:
     """Write the campaign-level final verdict and reproducibility pointers."""
     issues = campaign_evidence.audit_campaign(
-        campaign_data, items, capacities, recovery, faults, regression
+        campaign_data, items, capacities, recovery, faults, regression, results=results
     )
     manifest = read_json(results / "manifest.json")
     if manifest.get("_artifact_error"):
@@ -1036,7 +1037,7 @@ def main() -> int:
     items = discover(args.results)
     write_run_inventory(args.results, items)
     capacities = write_capacity(args.results)
-    rows = matrix_rows(items, campaign_data, capacities)
+    rows = matrix_rows(items, campaign_data, capacities, args.results)
     write_performance(args.results, rows)
     write_soak(args.results, items)
     recovery = write_recovery(
