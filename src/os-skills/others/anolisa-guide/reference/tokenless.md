@@ -42,8 +42,8 @@ sudo yum install tokenless
 **源码一键安装**：
 
 ```
-git clone --recursive https://github.com/alibaba/anolisa.git
-cd src/tokenless
+git clone --recursive https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 make setup
 ```
 

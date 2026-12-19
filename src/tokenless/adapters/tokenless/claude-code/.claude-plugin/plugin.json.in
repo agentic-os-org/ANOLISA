@@ -4,6 +4,6 @@
   "description": "Token-Less context compression for Claude Code — RTK command rewriting, response/TOON compression, and Tool Ready environment pre-check",
   "author": { "name": "ANOLISA" },
   "license": "Apache-2.0",
-  "homepage": "https://github.com/alibaba/anolisa/tree/main/src/tokenless",
+  "homepage": "https://github.com/agentic-os-org/ANOLISA/tree/main/src/tokenless",
   "keywords": ["token-optimization", "rtk", "compression", "toon", "tool-ready"]
 }

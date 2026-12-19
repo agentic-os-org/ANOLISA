@@ -119,17 +119,17 @@ The local release pipeline still uses its existing configuration.
 Install all released skills as a single extension:
 
 ```
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills
 ```
 
 Or install a specific category only:
 
 ```
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/ai
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/system-admin
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/devops
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/security
-/extensions install https://github.com/alibaba/ANOLISA?path=src/os-skills/aliyun
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/ai
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/system-admin
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/devops
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/security
+/extensions install https://github.com/agentic-os-org/ANOLISA?path=src/os-skills/aliyun
 ```
 
 Or install from a local path:

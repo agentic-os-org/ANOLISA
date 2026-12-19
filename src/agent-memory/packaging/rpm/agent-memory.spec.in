@@ -7,7 +7,7 @@ Release:        %{anolis_release}%{?dist}
 Summary:        Agent memory — filesystem memory for AI agents (MCP Server)
 
 License:        Apache-2.0
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 Source1:        %{name}-%{version}-vendor.tar.gz
 

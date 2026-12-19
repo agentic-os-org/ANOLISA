@@ -120,7 +120,7 @@ done <<< "$INSTALL_HELP"
 if [ "$UNSAFE_SUPPORT" = "effective" ]; then
     echo "[${COMPONENT}] Note: --dangerously-force-unsafe-install is required because"
     echo "[${COMPONENT}]       this plugin wraps the tokenless system binary via child_process."
-    echo "[${COMPONENT}]       See https://github.com/alibaba/anolisa for source."
+    echo "[${COMPONENT}]       See https://github.com/agentic-os-org/ANOLISA for source."
 fi
 
 env -u OPENCLAW_HOME OPENCLAW_STATE_DIR="$OPENCLAW_STATE_DIR" "$OPENCLAW_BIN" "${INSTALL_ARGS[@]}" || {

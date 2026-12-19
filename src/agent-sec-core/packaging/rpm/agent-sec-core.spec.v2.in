@@ -17,7 +17,7 @@ Release:        %{anolis_release}%{?dist}
 Summary:        Agent Security V2 runtime and sandbox
 
 License:        Apache-2.0 AND MIT
-URL:            https://github.com/alibaba/anolisa
+URL:            https://github.com/agentic-os-org/ANOLISA
 Source0:        %{name}-%{version}.tar.gz
 %if ! %{with nightly_online}
 Source1:        %{name}-%{version}-vendor.tar.gz

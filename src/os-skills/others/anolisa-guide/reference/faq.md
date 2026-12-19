@@ -86,7 +86,7 @@ ANOLISA 的默认命令行入口，替代了传统 bash，可以用自然语言�
 
 #### **ANOLISA** **是否已经开源？**
 
-ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](https://github.com/alibaba/anolisa)。
+ANOLISA 代码已开源，开源地址：[https://github.com/agentic-os-org/ANOLISA](https://github.com/agentic-os-org/ANOLISA)。
 
 #### **如何获取技术支持？**
 

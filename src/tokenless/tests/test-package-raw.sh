@@ -133,7 +133,7 @@ printf 'export const Tokenless = {};\n' > "$ADAPTERS/opencode/plugin.js"
 for action in detect install uninstall; do
     printf '#!/usr/bin/env bash\nexit 0\n' > "$ADAPTERS/opencode/scripts/$action.sh"
 done
-printf 'anolisa-tokenless @ https://github.com/alibaba/anolisa/releases/download/tokenless/v%s/anolisa_tokenless-%s-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl ; sys_platform == "linux"\n' \
+printf 'anolisa-tokenless @ https://github.com/agentic-os-org/ANOLISA/releases/download/tokenless/v%s/anolisa_tokenless-%s-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl ; sys_platform == "linux"\n' \
     "$VERSION" "$WHEEL_VERSION" > "$ADAPTERS/qwenpaw/requirements.txt"
 printf '{"name":"anolisa-tokenless"}\n' \
     > "$ADAPTERS/claude-code/.claude-plugin/marketplace.json"
