@@ -28,24 +28,40 @@ import json5
 def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
     if config_path is not None:
+        raw_path = str(config_path)
+        if not raw_path.strip() or "\x00" in raw_path:
+            raise RuntimeError("Invalid OpenClaw config path: path must be non-empty and free of NUL bytes")
         return Path(config_path).expanduser()
     env_config_path = (os.getenv("OPENCLAW_CONFIG_PATH") or "").strip()
     if env_config_path:
+        if "\x00" in env_config_path:
+            raise RuntimeError("Invalid OPENCLAW_CONFIG_PATH: path must not contain NUL bytes")
         return Path(env_config_path).expanduser()
     return Path.home() / ".openclaw" / "openclaw.json"
 
 
 def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
     path = resolve_openclaw_config_path(config_path)
-    if not path.exists():
-        return {}
     try:
+        is_symlink = path.is_symlink()
+        exists = path.exists()
+    except OSError as exc:
+        raise RuntimeError(f"Failed to read OpenClaw config in {path}: {exc}") from exc
+
+    if not exists:
+        if is_symlink:
+            raise RuntimeError(f"Invalid OpenClaw config in {path}: broken symlink")
+        return {}
+
+    try:
+        if not path.is_dir() and not path.is_file():
+            raise RuntimeError(f"Failed to read OpenClaw config in {path}: not a regular file")
         raw_text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise RuntimeError(f"Failed to read OpenClaw config in {path}: {exc}") from exc
     try:
         data = json5.loads(raw_text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise RuntimeError(f"Invalid OpenClaw config in {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise RuntimeError("Invalid OpenClaw config: root value must be an object")
