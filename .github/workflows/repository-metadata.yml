@@ -35,6 +35,7 @@ on:
       - ".github/scripts/test_merge_queue_workflows.py"
       - ".github/scripts/retry_agentsight_resource.py"
       - ".github/scripts/test_agentsight_resource_retry.py"
+      - ".github/scripts/test_agentsight_dependency_install.py"
       - ".github/workflows/agentsight-resource-retry.yml"
       - ".github/workflows/prelint.yml"
       - ".github/workflows/release.yaml"
@@ -75,6 +76,7 @@ on:
       - ".github/scripts/test_merge_queue_workflows.py"
       - ".github/scripts/retry_agentsight_resource.py"
       - ".github/scripts/test_agentsight_resource_retry.py"
+      - ".github/scripts/test_agentsight_dependency_install.py"
       - ".github/workflows/agentsight-resource-retry.yml"
       - ".github/workflows/prelint.yml"
       - ".github/workflows/release.yaml"
@@ -115,7 +117,9 @@ jobs:
         run: python3 -B .github/scripts/test_merge_queue_workflows.py
 
       - name: Test AgentSight resource scheduling retry
-        run: python3 -B .github/scripts/test_agentsight_resource_retry.py
+        run: |
+          python3 -B .github/scripts/test_agentsight_resource_retry.py
+          python3 -B .github/scripts/test_agentsight_dependency_install.py
 
   community-automation:
     name: Test community automation
