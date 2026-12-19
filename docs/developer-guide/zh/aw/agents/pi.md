@@ -206,8 +206,10 @@ export async function runWorker({ args, withSession }) {
   非受检 `/skill:name` 的斜杠展开、`steer`、`followUp`、`sendUserMessage`、`sendCustomMessage`、直接 Agent 提交与
   并发 prompt 均被拒绝（字面量斜杠文本请用 `expandPromptTemplates: false`）。直接回调 `Agent.transformContext` /
   `Agent.convertToLlm` 须保留用户消息顺序与内容，`Agent.onPayload` 不得改写序列化请求。
-- **取消与销毁**：等待 `session.abort()`、`session.dispose()` 或 `close()`（该会话终结，最多等待 12 秒排空后释放 Scope；
-  清理失败须重启 worker）。
+- **取消与销毁**：等待 `session.abort()`、`session.dispose()` 或 `close()` 完成。AW 先拦截回调和模型请求，再执行原生清理。
+  原生 abort 或 dispose 失败，或排空超过 12 秒时，本次调用报错。即使关闭失败，AW 也会退役该会话。
+  下一项任务可在同一 worker 上调用 `createSession` 创建新会话。原生工作排空后，若会话结束或 Scope 清理未获确认，
+  AW 将诊断信息写入标准错误，保留原生结果。
 
 ## 校验 Skill 输入
 

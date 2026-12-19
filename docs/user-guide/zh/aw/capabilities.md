@@ -15,7 +15,8 @@
 关键接入约定：
 
 - **由应用启动和管理的 QwenPaw App 与 Qoder Query**：可通过 [Python SDK](../../../developer-guide/zh/aw/deployment/python-sdk.md) 或 [TypeScript SDK](../../../developer-guide/zh/aw/deployment/native-sdk.md) 在支持处显式启用原生回退；公开 Hook 覆盖范围独立于 `aw run` 记录。
-- **常驻 Claude 与 Pi SDK 挂接监听**：在受保护任务启动前始终要求 AW 可用，覆盖已配置的 `input.submit`、`tool.before`（含 `replace_input`）与 `tool.after`（含 `replace_result`）。Claude 原生清理无法确认时，AW 会终止其进程组；Pi 严格结果保护覆盖 `0.84.2`–`1.5.2` 版本区间。
+- **常驻 Claude 与 Pi SDK 挂接监听**：在受保护任务启动前始终要求 AW 可用，覆盖已配置的 `input.submit`、`tool.before`（含 `replace_input`）与 `tool.after`（含 `replace_result`）。Pi 严格结果保护覆盖 `0.84.2`–`1.5.2` 版本区间。
+- **常驻清理**：Pi 会退役关闭失败的会话，同一 worker 可创建新会话。若 Claude CLI 未退出或回调未排空，协作式挂接仅关闭受影响的客户端并报错。在 `aw run` 下，只有原生工作无法排空才会在断开时触发进程组终止。原生工作排空后，AW 单独报告未获确认的清理，保留原生结果。
 - **`sdk/application` 与 `ProfileSource` 数据要求**：流式严格替换或扣留需先完成有界缓冲。使用 `ProfileSource` 时，每个业务请求通过 `async with profile.request()`（或已有 SDK Session）绑定；懒加载迭代器需声明对应流式形态；工具输入须为 JSON 对象或其 JSON 字符串；可写路径支持内置字典、列表和元组，已存储对象属性为只读。启用 `model.before_request` 时，应用在每次发送（含重试）前须遵守 `block` 决策。
 
 ## Hook 支持矩阵
