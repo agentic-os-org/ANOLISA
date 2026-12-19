@@ -66,6 +66,7 @@ Linux npm binaries support glibc only. musl systems such as Alpine require a Lin
 | `No input provided` | No `--file` and stdin is a terminal | Use `-f <path>` or a pipe |
 | `Input exceeds 64 MiB limit` | One input exceeds the cap | Split the input; do not bypass it by raising system memory limits |
 | `JSON parse error` | Invalid JSON | Run `jq . < input.json` first |
+| `Failed to save config: ... is not a valid JSON object` | `stats enable` / `stats disable` found an invalid `config.json` and left it unchanged | Run `jq . ~/.tokenless/config.json` and fix the file |
 | `Expected a JSON array for --batch mode` | `--batch` input is not an array | Remove `--batch` or fix the input structure |
 | Output is still the original | Compression had no estimated saving | Normal behavior; inspect the stderr notice |
 
