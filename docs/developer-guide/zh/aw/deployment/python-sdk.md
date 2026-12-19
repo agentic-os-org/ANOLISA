@@ -245,6 +245,78 @@ finally:
   `await task.watch_scope(probe=..., on_failure=...)`，在等待期间自动续租、锁存桥接故障并在 Task 关闭时停止汇合。
   配置式 QwenPaw 插件已复用该能力。
 
+### 原生回调与 Python 包装共用一个工具
+
+两个回调都能收到同一次工具调用时，可由 Service 为每个阶段选择一个执行方。
+使用版本匹配的 SDK 和 Service，注册固定策略的 `sdk/application` 并指定
+`availability="required"`。对这些工具显式调用
+SDK。双来源模式下调用 `wrap_tool`（含流式工具）或使用带工具方法的
+`instrument`，都会在安装包装前报 `sdk_tool_sources_unsupported`，即使策略只检查
+工具结果也一样。仅对输入方法插桩仍可用。自动工具包装、可重载会话和可选降级
+沿用单来源接入。
+
+选择未配置插桩 Profile 的目标。声明描述回调能力，应用负责安装并验证回调。
+准入后，如果当前阶段没有步骤选中该工具，SDK 在本地跳过该阶段。
+隐式观察仍需回调。如果两个阶段都没有匹配步骤，单来源包装器会传递原始参数。
+
+本地跳过时，若该阶段已配置 Hook 且调用方负责该阶段，`before_tool` 和
+`after_tool` 返回 `coverage="checked"`，表示 SDK 已在本地检查工具选择器。
+若该阶段未配置 Hook 或调用方未获分配，则返回 `coverage="not_configured"`。
+有步骤匹配时，SDK 会在派发前拒绝缺少来源 ID 或来源 ID 错误的调用。
+
+下例用原生输入检查包住 Python 函数，策略已配置工具前后两个阶段。原生回调
+支持阻断，只有 Python 能采纳输入改写或过滤结果。将 Service 端点传给
+`connect_tools`，在 `async with connect_tools(endpoint) as source` 和
+`async with source.session() as session` 中调用
+`await invoke(session, run, data, call_id)`，传入异步工具、输入字典和唯一调用 ID。
+
+```python
+from aw_sdk.sources import LanguageSource
+
+
+def connect_tools(endpoint):
+    return LanguageSource.create(
+        endpoint=endpoint, target="app", availability="required",
+        replace_input=True, replace_result=True, withhold_result=True,
+        native_tool_hooks={
+            "tool.before": {
+                "mode": "control", "effects": ["observe", "block"], "failure_actions": [],
+            },
+        },
+    )
+
+
+async def invoke(session, run, data, call_id):
+    owners = session.tool_owners
+
+    async def wrapped(args):
+        if owners["tool.before"] == "python":
+            _, args, _ = await session.before_tool(
+                "run", args, call_id=call_id, tool_source="python"
+            )
+        result = await run(args)
+        reply = await session.after_tool(
+            "run", args, result, call_id=call_id, tool_source="python"
+        )
+        return reply.get("replaced_result", result)
+
+    if owners["tool.before"] == "native":
+        _, data, _ = await session.before_tool(
+            "run", data, call_id=call_id, tool_source="native"
+        )
+    return await wrapped(data)
+```
+
+进入会话后即可读取只读映射 `session.tool_owners`。在上下文管理器之外使用时，
+先执行 `await session.prepare()`。上例中，阻断检查会选中 `native`。策略要求输入
+改写时，整个工具前阶段都交给 `python`。只有 Python 声明了工具后阶段。
+每个回调传入自己的固定 ID，两个阶段共用同一调用 ID 和实际执行的输入。
+拒绝和错误向上传递，避免重复执行工具。分配缺失会阻止进入会话，来源 ID 缺失
+或不匹配时不会派发。
+
+恢复单来源接入时，等待在途任务结束并关闭 Source，移除 `native_tool_hooks` 和
+`tool_source`，仅保留一条回调路径并重新连接。
+
 ## 协作式控制
 
 1. 安装原生回调后调用 `instance.listen(automatic=False)` 发布初始未接入的监听
