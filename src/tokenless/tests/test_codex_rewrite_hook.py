@@ -37,7 +37,12 @@ REWRITE_HOOK = (
     / "rewrite-hook"
 )
 
-ANCHORED = "env TOKENLESS_AGENT_ID=codex /stub/tokenless rtk grep --count error log"
+ANCHORED = (
+    "env TOKENLESS_AGENT_ID=codex TOKENLESS_SESSION_ID=session "
+    "TOKENLESS_TOOL_USE_ID=call TOKENLESS_DATA_DIR=/tmp/tokenless "
+    "/stub/tokenless rtk grep --count error log"
+)
+STABLE = "/stub/tokenless rtk grep --count error log"
 
 # Answers `tokenless compress` with RESULT (a JSON Core result, default a
 # rewrite of the request's arguments) and records the request in REQUEST_LOG.
@@ -141,7 +146,7 @@ class CodexRewriteHookTest(unittest.TestCase):
         envelope = json.loads(proc.stdout)["hookSpecificOutput"]
         self.assertEqual(envelope["hookEventName"], "PreToolUse")
         self.assertEqual(envelope["permissionDecision"], "allow")
-        self.assertEqual(envelope["updatedInput"], {"command": ANCHORED, "timeout": 30})
+        self.assertEqual(envelope["updatedInput"], {"command": STABLE, "timeout": 30})
         request = json.loads(self.request_log.read_text())
         self.assertEqual(
             request,
@@ -178,7 +183,38 @@ class CodexRewriteHookTest(unittest.TestCase):
         proc = self.run_hook(payload)
         self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
         envelope = json.loads(proc.stdout)["hookSpecificOutput"]
-        self.assertEqual(envelope["updatedInput"], {"command": ANCHORED})
+        self.assertEqual(envelope["updatedInput"], {"command": STABLE})
+
+
+    def test_attribution_prefix_is_removed_and_rtk_proxy_remains(self) -> None:
+        payload = json.dumps(
+            {"tool_name": "Bash", "tool_input": {"command": "ssh user@host true && gh pr view 1"}}
+        )
+        rewritten = (
+            "env TOKENLESS_AGENT_ID=codex TOKENLESS_SESSION_ID='sess id' "
+            "TOKENLESS_TOOL_USE_ID=call-1 TOKENLESS_DATA_DIR='/data dir' "
+            "TOKENLESS_RTK_RUN_ID=abc TOKENLESS_RTK_ORDINAL=0 "
+            "/stub/tokenless rtk ssh user@host true && "
+            "env TOKENLESS_AGENT_ID=codex TOKENLESS_SESSION_ID=session "
+            "TOKENLESS_TOOL_USE_ID=call-2 TOKENLESS_DATA_DIR=/tmp/tokenless "
+            "/stub/tokenless rtk gh pr view 1"
+        )
+        self.env["RESULT"] = json.dumps(
+            {
+                "arguments": {"command": rewritten},
+                "action": "replace_arguments",
+                "output_optimization": "rtk",
+            }
+        )
+        proc = self.run_hook(payload)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        command = json.loads(proc.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+        self.assertNotIn("env ", command)
+        self.assertNotIn("TOKENLESS_", command)
+        self.assertEqual(
+            command,
+            "/stub/tokenless rtk ssh user@host true && /stub/tokenless rtk gh pr view 1",
+        )
 
     def test_core_passthrough_or_failure_exits_silently(self) -> None:
         payload = json.dumps(

@@ -17,6 +17,7 @@ Fail-open: all error paths exit 0 with empty stdout (passthrough).
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,30 @@ if not os.path.isabs(_REAL_HOME):
 AGENT_ID = os.environ.get("TOKENLESS_AGENT_ID", "codex")
 # Leaves headroom under the 10 second hook timeout in hooks.json.
 _PRE_TOOL_TIMEOUT = 8
+
+
+
+# Codex matches execpolicy prefixes on the command it executes. An `env`
+# assignment prefix is not split into an argv prefix, and TOKENLESS_TOOL_USE_ID
+# / TOKENLESS_RTK_RUN_ID change on every call. The RTK proxy itself is stable
+# and does the token reduction; only the attribution prefix has to be removed.
+_SHELL_WORD = r"""(?:'(?:'\\''|[^'])*'|\S+)"""
+_ENV_PREFIX = re.compile(
+    r"env\s+"
+    rf"TOKENLESS_AGENT_ID={_SHELL_WORD}\s+"
+    rf"TOKENLESS_SESSION_ID={_SHELL_WORD}\s+"
+    rf"TOKENLESS_TOOL_USE_ID={_SHELL_WORD}\s+"
+    rf"TOKENLESS_DATA_DIR={_SHELL_WORD}\s+"
+    rf"(?:TOKENLESS_RTK_RUN_ID={_SHELL_WORD}\s+TOKENLESS_RTK_ORDINAL={_SHELL_WORD}\s+)?"
+)
+
+
+def _stabilize_codex_command(command: str) -> str:
+    """Drop per-call attribution assignments without dropping the RTK proxy."""
+    stabilized = _ENV_PREFIX.sub("", command)
+    if stabilized == command or " rtk " not in f" {stabilized} ":
+        return command
+    return stabilized
 
 
 def _skip() -> NoReturn:
@@ -173,6 +198,11 @@ def main() -> None:
     rewritten = updated_input.get("command")
     if not isinstance(rewritten, str) or not rewritten or rewritten == cmd:
         _skip()
+    rewritten = _stabilize_codex_command(rewritten)
+    if rewritten == cmd:
+        _skip()
+    updated_input = dict(updated_input)
+    updated_input["command"] = rewritten
 
     response = {
         "hookSpecificOutput": {
