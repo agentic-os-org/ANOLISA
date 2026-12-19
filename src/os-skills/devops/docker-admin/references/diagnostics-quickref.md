@@ -18,7 +18,7 @@ production hosts at any time.
 | Command | Purpose |
 |---------|---------|
 | `docker inspect <c>` | Source of truth for config and state (networks, mounts, restart policy, exit code) |
-| `docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}}' <c>` | Three key facts on one line |
+| `docker inspect --format '{{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' <c>` | Restart-loop snapshot: status, exit code, OOM flag and restart count |
 | `docker inspect --format '{{json .State.Health}}' <c> \| jq` | Health check probe history |
 | `docker stats --no-stream <c>` | Single-container resource snapshot |
 | `docker top <c>` | Processes inside the container |
