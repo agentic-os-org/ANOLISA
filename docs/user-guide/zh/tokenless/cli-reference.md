@@ -553,7 +553,7 @@ tokenless stats clear --yes
 tokenless stats summary --compare <baseline-session> <active-session>
 ```
 
-Session ID 不存在时以非零退出码失败，而不是输出 0% 对比，行为与 `stats diff --session` 一致。`stats summary --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝，行为与 `stats diff --limit` 一致。
+Session ID 不存在时以非零退出码失败，而不是输出 0% 对比，行为与 `stats diff --session` 一致。`stats summary --limit`、`stats list --limit` 与 `stats diff --limit` 必须为正整数；`--limit 0` 会在解析阶段被拒绝。
 
 如果任一会话在比较范围内有记录无法读取，命令会报告查询错误并退出，不输出对比结果。`--limit` 先为每个会话选出最近的记录，再读取内容。范围以外的旧记录不影响本次对比。
 

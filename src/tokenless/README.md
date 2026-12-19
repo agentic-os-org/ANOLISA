@@ -505,12 +505,13 @@ exclusion. Complete windows retain retrieval and net totals. Counts, records
 and costs are read from one SQLite snapshot; no stored data is migrated.
 
 
-`stats summary --limit` must be a positive integer; `--limit 0` is rejected at
-parse time. `--compare` fails if either session has no records instead of
-reporting 0% savings. Session overviews contain metrics only. Record and
-tool-use reports include a unified content diff; consecutive active stages are
-linked only when their stored output/input content matches exactly, avoiding
-duplicate intermediate token counts. See
+`stats summary --limit`, `stats list --limit` and `stats diff --limit` must be
+positive integers; `--limit 0` is rejected at parse time. `--compare` fails if
+either session has no records instead of reporting 0% savings. Session
+overviews contain metrics only. Record and tool-use reports include a unified
+content diff; consecutive active stages are linked only when their stored
+output/input content matches exactly, avoiding duplicate intermediate token
+counts. See
 [Measuring Tokenless Savings](../../docs/user-guide/en/tokenless/measuring-savings.md)
 for options and measurement limits.
 
