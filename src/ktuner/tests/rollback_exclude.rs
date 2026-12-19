@@ -471,3 +471,57 @@ fn rollback_list_exclude_previews_the_restore_set() {
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(ledger_params(&scratch), ["vm.swappiness"]);
 }
+
+#[test]
+#[ignore = "requires root and mount namespaces; writes only isolated fixture files"]
+fn rollback_exclude_echoes_an_unmatched_name_in_the_spelling_given() {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "requires root");
+    let scratch = scratch_fixture("exclude-spelling");
+    let ledger = scratch.0.join("varlib/ktuner/rollback.json");
+    let ledger_before = fs::read(&ledger).unwrap();
+
+    // `tune --exclude` and `check --exclude` echo an inert name in the
+    // spelling the caller gave; the rollback forms promise the same report.
+    // The matched alias still resolves to its ledger key, and only the
+    // unmatched one is echoed — verbatim, not in its normalized form.
+    for arguments in [
+        &[
+            "rollback",
+            "--list",
+            "--exclude",
+            "VM/Typo",
+            "--exclude",
+            "vm/swappiness",
+        ][..],
+        &[
+            "rollback",
+            "--list",
+            "--category",
+            "mem",
+            "--exclude",
+            "VM/Typo",
+            "--exclude",
+            "vm/swappiness",
+        ][..],
+    ] {
+        let out = isolated_run(&scratch, arguments);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{arguments:?} stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+        assert_eq!(
+            body["unmatched_exclude"],
+            serde_json::json!(["VM/Typo"]),
+            "{arguments:?}: {body}"
+        );
+    }
+    assert_eq!(
+        fs::read(&ledger).unwrap(),
+        ledger_before,
+        "the preview is read-only"
+    );
+}
