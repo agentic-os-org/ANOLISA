@@ -166,7 +166,7 @@ Example: dashboard shows 60% compression rate, but if tool responses account for
 ## Architecture
 
 ```
-Token-Less/
+src/tokenless/
 ├── crates/tokenless-schema/   # BeforeModel tool-schema compressor
 ├── crates/tokenless-ccr/      # Reversible compression stash (Compress-Cache-Retrieve)
 ├── crates/tokenless-runtime/  # Lifecycle API and Runtime-owned PostTool pipeline
@@ -291,14 +291,12 @@ anolisa adapter enable tokenless dsh --profile <profile>
 dsh --profile <profile>
 ```
 
-Developers building from source can use:
+For a full development setup on Linux, install the [prerequisites](#prerequisites)
+first, then run these commands as a regular user.
 
 ```bash
-# Clone repo (no submodules needed)
-git clone <repo-url>
-cd Token-Less
-
-# Full setup: build + install binaries + deploy all adapters
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
+cd anolisa/src/tokenless
 make setup
 ```
 
@@ -1244,9 +1242,14 @@ layout and single-target interface.
 
 ## Prerequisites
 
+The first `make setup` on Linux needs network access to fetch the pinned RTK
+source, Rust crates and npm packages.
+
+- **GNU Make** and **Bash** — run the build and installation scripts
 - **Rust** toolchain >= 1.91 — the workspace MSRV, which RTK also requires. Install via [rustup](https://rustup.rs)
-- **just** — build runner for rtk setup (clone + patch orchestration)
-- **Git** — for rtk source download via justfile
+- **just** — runs `setup-rtk` before the Rust build
+- **Git**, **patch** and **sha256sum** — fetch RTK, apply patches and identify the patch set
+- **Node.js 22+ and npm** — build the OpenClaw plugin and validate the DSH plugin
 - **CPython 3.11+ development environment and uv** — only for the Python wheel
   and commands that explicitly include all workspace members
 

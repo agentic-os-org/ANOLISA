@@ -129,7 +129,7 @@ If no prebuilt binary is available for your platform, or you want to build on
 Linux from source:
 
 ```bash
-git clone https://github.com/alibaba/anolisa.git
+git clone https://github.com/agentic-os-org/ANOLISA.git anolisa
 cd anolisa/src/tokenless
 make build
 make install
