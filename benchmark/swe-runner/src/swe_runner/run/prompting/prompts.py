@@ -17,12 +17,40 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath
 
 from swe_runner.common.models import SWEInstance
 from swe_runner.run.prompting.prompt_resources import builtin_skill_available, load_custom_prompt
 
 logger = logging.getLogger(__name__)
+
+
+_CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def _validate_prompt_inputs(
+    work_dir: Path,
+    container_name: str,
+    *,
+    use_skill: bool,
+    use_per_case_prompt: bool,
+) -> None:
+    if use_skill and use_per_case_prompt:
+        raise ValueError("use_skill and use_per_case_prompt cannot both be enabled")
+    if not isinstance(container_name, str) or not _CONTAINER_NAME_RE.fullmatch(container_name):
+        raise ValueError(f"Invalid Docker container_name: {container_name!r}")
+    if not isinstance(work_dir, Path):
+        raise ValueError(f"work_dir must be a Path, got {type(work_dir).__name__}")
+    raw_work_dir = str(work_dir)
+    if (
+        not raw_work_dir
+        or not raw_work_dir.strip()
+        or raw_work_dir != raw_work_dir.strip()
+        or any(ord(ch) < 32 or ch in ("`", "'", '"') for ch in raw_work_dir)
+        or not (work_dir.is_absolute() or PurePosixPath(work_dir.as_posix()).is_absolute())
+    ):
+        raise ValueError(f"work_dir must be a clean absolute path: {work_dir!r}")
 
 
 def build_prompt(
@@ -38,6 +66,12 @@ def build_prompt(
 ) -> str:
     """Build a prompt for Docker-backed agents with problem context and instructions."""
     del agent_name
+    _validate_prompt_inputs(
+        work_dir,
+        container_name,
+        use_skill=use_skill,
+        use_per_case_prompt=use_per_case_prompt,
+    )
 
     custom_prompt = load_custom_prompt(instance.instance_id, prompts_dir=prompts_dir) if use_per_case_prompt else None
     skill_instruction = ""
