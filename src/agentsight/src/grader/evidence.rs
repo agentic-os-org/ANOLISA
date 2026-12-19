@@ -162,8 +162,12 @@ fn declared_failure(map: &serde_json::Map<String, serde_json::Value>) -> Option<
 fn is_populated_error_value(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Null | serde_json::Value::Bool(false) => false,
-        serde_json::Value::Bool(true) | serde_json::Value::Number(_) => true,
-        serde_json::Value::String(text) => !text.trim().is_empty(),
+        serde_json::Value::Bool(true) => true,
+        // Accept common no-error sentinels in both wire and decoded results.
+        serde_json::Value::Number(code) => code.as_f64() != Some(0.0),
+        serde_json::Value::String(text) => {
+            !text.trim().is_empty() && !text.trim().eq_ignore_ascii_case("none")
+        }
         serde_json::Value::Array(items) => !items.is_empty(),
         serde_json::Value::Object(map) => !map.is_empty(),
     }
@@ -181,64 +185,50 @@ fn tool_response_has_error(map: &serde_json::Map<String, serde_json::Value>) -> 
     // Externally-tagged envelopes store the payload (plus metadata like `id`)
     // under `tool_call_response`; evaluate that envelope directly rather than
     // scanning metadata keys as free text.
+    let envelope = map.get("tool_call_response");
+    let parsed;
+    let mut inner = envelope;
     if !map.contains_key("type") {
-        if let Some(serde_json::Value::Object(inner)) = map.get("tool_call_response") {
-            return tool_response_has_error(inner);
-        }
-    }
-
-    for key in ["response", "output"] {
-        let parsed;
-        let child = match map.get(key) {
-            Some(serde_json::Value::String(raw)) => {
-                parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
-                parsed.as_ref()
-            }
-            other => other,
-        };
-        if let Some(serde_json::Value::Object(child)) = child {
-            if declared_failure(child).is_none()
-                && child.get("error").is_some_and(is_populated_error_value)
-            {
+        if let Some(serde_json::Value::String(raw)) = envelope {
+            parsed = serde_json::from_str(raw.trim()).ok();
+            // A plain string must not go through JSON parsing again below.
+            if parsed.is_none() && text_has_error_signal(raw) {
                 return true;
             }
+            inner = parsed.as_ref();
+        }
+        if let Some(serde_json::Value::Object(child)) = inner {
+            return tool_response_has_error(child);
         }
     }
 
-    // The Responses raw wire form carries its payload in `output`, with no
-    // status or error flag to settle the question, so the scan reads that
-    // key too.
-    [
-        "response",
-        "content",
-        "error",
-        "output",
-        "tool_call_response",
-    ]
-    .iter()
-    .any(|key| map.get(*key).is_some_and(value_has_error_signal))
+    ["response", "output"]
+        .iter()
+        .filter_map(|key| map.get(*key))
+        .any(|value| scan_error_signal(value, true))
+        || ["content", "error"]
+            .iter()
+            .any(|key| map.get(*key).is_some_and(value_has_error_signal))
+        || inner.is_some_and(value_has_error_signal)
 }
 
 fn value_has_error_signal(value: &serde_json::Value) -> bool {
+    scan_error_signal(value, false)
+}
+
+// Decode a serialized result once. Only a direct payload error is
+// authoritative, never an error field buried in arbitrary data.
+fn scan_error_signal(value: &serde_json::Value, direct_payload: bool) -> bool {
     match value {
-        // A payload that is entirely valid JSON is read through its parsed
-        // form. Scanning the encoded text again would re-judge a result that
-        // declares success by its free-form content — the object arm already
-        // trusts that flag — and could also match words that only appear in a
-        // key or an escape. The Responses API copies
-        // `function_call_output.output` through unchanged, and an MCP result
-        // is often serialized as `{"content":…,"isError":false}` text.
-        serde_json::Value::String(text) => serde_json::from_str::<serde_json::Value>(text.trim())
-            .ok()
-            .map_or_else(
-                || text_has_error_signal(text),
-                |parsed| value_has_error_signal(&parsed),
-            ),
+        serde_json::Value::String(text) => serde_json::from_str(text.trim()).map_or_else(
+            |_| text_has_error_signal(text),
+            |parsed| scan_error_signal(&parsed, direct_payload),
+        ),
         serde_json::Value::Array(items) => items.iter().any(value_has_error_signal),
-        serde_json::Value::Object(map) => match declared_failure(map) {
-            Some(is_error) => is_error,
-            None => map.values().any(value_has_error_signal),
-        },
+        serde_json::Value::Object(map) => declared_failure(map).unwrap_or_else(|| {
+            (direct_payload && map.get("error").is_some_and(is_populated_error_value))
+                || map.values().any(value_has_error_signal)
+        }),
         _ => false,
     }
 }
@@ -562,6 +552,11 @@ mod tests {
             (json!(r#"{"success":true,"error":"file locked"}"#), false),
             (json!(r#"{"error":{}}"#), false),
             (json!(r#"{"data":{"error":"file locked"}}"#), false),
+            (json!({"error": 0}), false),
+            (json!(r#"{"error":0}"#), false),
+            (json!({"error": "none"}), false),
+            (json!(r#"{"error":" NONE "}"#), false),
+            (json!(r#"{"error":1}"#), true),
             (json!("error counter reset"), false),
             (
                 json!({"is_error": true, "content": "12 rows returned"}),
@@ -628,8 +623,34 @@ mod tests {
     }
 
     #[test]
+    fn serialized_function_output_checks_direct_errors() {
+        for (output, failed) in [
+            (r#"{"error":{"message":"file locked"}}"#, true),
+            (r#"{"error":0}"#, false),
+            (r#"{"error":"none"}"#, false),
+            (r#"{"error":0,"status":"error"}"#, true),
+            (r#"{"success":true,"error":"permission denied"}"#, false),
+        ] {
+            let raw = serde_json::json!([{"type":"function_call_output","output":output}]);
+            assert_eq!(
+                contains_tool_failure_signal(&raw.to_string()),
+                failed,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn externally_tagged_tool_response_uses_its_payload_outcome() {
         for (payload, failed) in [
+            (
+                r#"{"tool_call_response":"{\"id\":\"c1\",\"response\":{\"error\":\"file locked\"}}"}"#,
+                true,
+            ),
+            (
+                r#"{"tool_call_response":"{\"id\":\"traceback-reader\",\"response\":{\"isError\":false}}"}"#,
+                false,
+            ),
             (
                 r#"{"tool_call_response":{"id":"c1","response":{"is_error":true}}}"#,
                 true,
