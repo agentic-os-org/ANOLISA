@@ -481,6 +481,9 @@ the recorder across concurrent writers so they share the same reservation protoc
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
+Trace files must contain UTF-8 JSON objects. Unreadable files, invalid JSON,
+and non-object roots are reported as analysis errors with the affected path.
+
 Analyze existing traces:
 
 ```bash

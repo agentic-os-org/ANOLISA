@@ -458,6 +458,9 @@ reader，避免其他 profile 的 JSONL 让不完整的导出看起来正常。
 工具输出的近似 token 指标使用 `cl100k_base`，将 `<|endoftext|>` 等字面
 tokenizer 标记按普通文本计数。
 
+Trace 文件必须是 UTF-8 编码的 JSON 对象。不可读取的文件、无效 JSON 及
+非对象根节点会作为分析错误报告，并包含对应路径。
+
 分析已有 trace：
 
 ```bash
