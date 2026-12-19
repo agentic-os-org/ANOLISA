@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import traceback
+from contextlib import suppress
 from pathlib import Path
 
 from . import l4
@@ -107,14 +108,27 @@ def generate(args):
     try:
         for name, text in documents.items():
             descriptor, temporary = tempfile.mkstemp(prefix=".report-", dir=args.out)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(text.rstrip() + "\n")
             pending.append((Path(temporary), args.out / name))
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8", closefd=False) as stream:
+                    stream.write(text.rstrip() + "\n")
+            except BaseException:
+                with suppress(OSError):
+                    os.close(descriptor)
+                raise
+            else:
+                os.close(descriptor)
         for temporary, destination in pending:
             os.replace(temporary, destination)
     finally:
+        cleanup_failures = 0
         for temporary, _ in pending:
-            temporary.unlink(missing_ok=True)
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                cleanup_failures += 1
+        if cleanup_failures:
+            print(f"警告：{cleanup_failures} 个临时报表未能清理。", file=sys.stderr)
     return documents
 
 
