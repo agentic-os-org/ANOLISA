@@ -59,6 +59,11 @@
 # Shared Provider collaboration is separate from component source roots.
 /providers/                             @kongche-jbw
 
+# ANOLISA CLI workflows and prebuilt action.
+/.github/workflows/ci-anolisa.yaml         @kongche-jbw @ikunkun-sys # auto-label: component:anolisa
+/.github/workflows/anolisa-prebuilt-ci.yaml @kongche-jbw @ikunkun-sys # auto-label: component:anolisa
+/.github/actions/build-anolisa-prebuilt/   @kongche-jbw @ikunkun-sys # auto-label: component:anolisa
+
 # ws-ckpt prebuilt build and packaging ownership
 /.github/actions/build-ws-ckpt-prebuilt/ @yummypeng
 /.github/workflows/ws-ckpt-prebuilt-ci.yaml @yummypeng
