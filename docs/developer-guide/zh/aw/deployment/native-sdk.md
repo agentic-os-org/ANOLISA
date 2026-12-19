@@ -248,6 +248,11 @@ aw instance setup --config "$config" --agent "$target" --directory "$directory"
    空闲时可用 `aw disconnect --config "$config" --sdk-instance APPLICATION_ID` 断开。
    应用退出后删除 `setup` 列出的启动文件。
 
+   使用 Worker 的 Node.js Profile 可在异步调用返回后继续清理。预加载入口保留应用退出状态。
+   如需在退出前确认清理完成，从 `@anolisa/aw-sdk/profile-preload` 导入
+   `preloadedProfileSource`，执行 `await preloadedProfileSource.teardown()`。
+   单独处理 `source_cleanup_unconfirmed`，保留原调用结果。
+
 3. 如需检查或直接向 SDK 传递 Descriptor，执行
    `aw config descriptor --config "$config" --agent "$target"` 并将输出安装为 `0400`。
    配置或内置 Profile 版本变更后，选用新的私有目录重新运行 `aw instance setup`。

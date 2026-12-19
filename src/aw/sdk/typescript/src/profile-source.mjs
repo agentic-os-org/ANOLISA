@@ -72,10 +72,11 @@ function timeoutValue(value, minimum = 1) {
   return value;
 }
 
-function deadline(promise, timeoutMs) {
+function deadline(promise, timeoutMs, ref = true) {
   let timer;
   const expired = new Promise((_, reject) => {
     timer = setTimeout(() => reject(cleanupUnconfirmed()), timeoutMs);
+    if (!ref) timer.unref();
   });
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
@@ -120,7 +121,7 @@ class WorkerConnection {
     if (this.error) throw this.error;
     signal?.throwIfAborted();
     const { port1, port2 } = new MessageChannel();
-    const wait = timeoutMs !== undefined && operation !== "close";
+    const wait = timeoutMs !== undefined;
     const unwrap = (reply) => {
       // Revoke once, even if concurrent replies arrive out of order.
       if (scope && reply.fallback !== undefined) {
@@ -161,9 +162,15 @@ class WorkerConnection {
     const { promise, resolve, reject } = Promise.withResolvers();
     this.pending.add(reject);
     port1.once("message", resolve);
-    const pending = operation === "close" ? deadline(promise, timeoutMs) : promise;
-    const cancellation =
-      signal && addAbortListener(signal, () => port1.postMessage("cancel"));
+    // Only an explicit teardown waiter should keep the host alive for cleanup.
+    const cleanup = operation === "release" || operation === "close";
+    if (cleanup) port1.unref();
+    const pending = cleanup ? deadline(promise, cleanupTimeoutMs, false) : promise;
+    const cancellation = signal && addAbortListener(signal, () => {
+      port1.postMessage("cancel");
+      // The Worker handles startup cancellation in close, after activation settles.
+      if (operation === "prepare") reject(unavailable(signal.reason));
+    });
     return pending
       .then(unwrap)
       .catch((error) => {
@@ -180,7 +187,7 @@ class WorkerConnection {
 
   async close(timeoutMs) {
     try {
-      await this.request("close", [{ timeoutMs }], undefined, timeoutMs);
+      await this.request("close", [{ timeoutMs }]);
     } finally {
       this.checks.off("message", this.confirm);
       this.checks.close();
@@ -270,6 +277,9 @@ export class ProfileSource {
   }
   get activation_epoch() {
     return this.#epoch;
+  }
+  get _hasCleanupFailure() {
+    return Boolean(this.#cleanupFailure);
   }
 
   install() {
@@ -399,7 +409,13 @@ export class ProfileSource {
     if (needsWorker(this.profile.targets)) {
       const worker = new WorkerConnection(request, checkInstalled);
       this.#binding = { close: (timeoutMs) => worker.close(timeoutMs) };
-      const status = await worker.request("prepare", [], this.#startup.signal);
+      // Allow the Worker to finish its own admission and report the original error.
+      const admissionBudget = 3 * timeoutMs + 1000;
+      const startup = AbortSignal.any([
+        this.#startup.signal,
+        AbortSignal.timeout(admissionBudget),
+      ]);
+      const status = await worker.request("prepare", [], startup);
       const bind = (status, key) => {
         const budget = Math.max(0, ...(status.routes?.hooks ?? []).map((hook) => hook.budget_ms));
         return {
@@ -413,10 +429,11 @@ export class ProfileSource {
         Object.assign(this.#binding, {
           acquire: (sync) => {
             const key = randomUUID();
-            const budget = sync ? 3 * timeoutMs + 1000 : undefined;
+            const budget = sync ? admissionBudget : undefined;
             const prepared = worker.request("acquire", [key], this.#startup.signal, budget);
             const confirm = (status) => ({
               ...bind(status, key),
+              backgroundRelease: !sync,
               release: () => worker.request("release", [key], undefined, budget),
             });
             return sync ? confirm(prepared) : prepared.then(confirm);
@@ -498,16 +515,14 @@ export class ProfileSource {
     const { promise, resolve } = Promise.withResolvers();
     this.#ledger.add(promise);
     let binding, finishing;
-    const release = (cleanupError) => {
-      if (cleanupError) this.#cleanupFailure ??= cleanupError;
-      if (finishing) return finishing;
+    const finish = () => {
       const done = () => {
         this.#ledger.delete(promise);
         resolve();
       };
       const failed = (error) => {
         this.#cleanupFailure ??= error;
-        throw cleanupUnconfirmed(error);
+        if (!binding?.backgroundRelease) throw cleanupUnconfirmed(error);
       };
       try {
         const pending = binding?.release?.();
@@ -524,6 +539,12 @@ export class ProfileSource {
           done();
         }
       }
+    };
+    const release = (cleanupError) => {
+      if (cleanupError) this.#cleanupFailure ??= cleanupError;
+      const pending = finishing ?? finish();
+      // The ledger still tracks background release through its final reply.
+      if (!binding?.backgroundRelease) return pending;
     };
     const start = (active) => {
       binding = active;
@@ -549,16 +570,15 @@ export class ProfileSource {
     }
   }
 
-  async teardown(timeoutMs = 5000) {
+  async teardown(timeoutMs = 5000, { ref = true } = {}) {
     timeoutValue(timeoutMs);
     if (!this.#closing) {
       this.#phase = "draining";
       this.#startup.abort(unavailable());
-      let restoration;
       try {
         this.#patches.restore();
       } catch (error) {
-        restoration = error;
+        this.#cleanupFailure ??= error;
       }
       this.#closing = (async () => {
         try {
@@ -566,17 +586,19 @@ export class ProfileSource {
           await this.#activation?.catch(() => {});
           await Promise.all(this.#ledger);
           await this.#binding?.close(cleanupTimeoutMs);
-          if (this.#cleanupFailure) throw this.#cleanupFailure;
-          if (restoration) throw restoration;
+        } catch (error) {
+          this.#cleanupFailure ??= error;
+          throw error;
         } finally {
           this.#phase = "closed";
         }
+        if (this.#cleanupFailure) throw this.#cleanupFailure;
       })();
       // Cleanup can fail after every caller has stopped waiting.
       this.#closing.catch(() => {});
     }
     try {
-      await deadline(this.#closing, timeoutMs);
+      await deadline(this.#closing, timeoutMs, ref);
     } catch (error) {
       if (error.code === "source_cleanup_unconfirmed") throw error;
       throw cleanupUnconfirmed(error);
