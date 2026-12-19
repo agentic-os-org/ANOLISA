@@ -309,6 +309,21 @@ anolisa update all
 `anolisa update self` for a script-installed CLI or `sudo anolisa update self`
 for an RPM-owned CLI.
 
+A script-installed CLI keeps the component integration contracts in
+`share/anolisa/components/` next to its `bin/` directory. `anolisa update self`
+replaces those contracts together with the CLI and restores the previous files
+when the update fails. It refuses to overwrite a contract owned by an RPM
+package; upgrade that package first.
+
+The updater in `anolisa` 0.5.1 and earlier replaces only the programs and leaves
+the old contracts in place. After updating from such a version, run the install
+script once more so the contracts match the new CLI. Set the same
+`ANOLISA_INSTALL_DIR` if you used one for the first installation:
+
+```bash
+curl -fsSL https://get.agentic-os.sh | bash
+```
+
 ### Retiring anolisa-system-helper
 
 Older releases provided `anolisa system setup`, which copied the CLI binary to
