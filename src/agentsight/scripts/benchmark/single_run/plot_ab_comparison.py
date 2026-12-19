@@ -94,21 +94,26 @@ def load_resource_summary(path: Path | None) -> dict[str, Any]:
 
 
 def run_resource_stats(
-    summary: dict[str, Any], directory: Path, index: int
-) -> dict[str, Any] | None:
-    """Map a run directory to its authoritative statistics, if available."""
+    summary: dict[str, Any], baseline: Path, optimized: Path
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Use recorded order only when it agrees with every known directory name."""
     runs = summary.get("runs")
-    if not isinstance(runs, dict):
+    if not isinstance(runs, dict) or baseline.name == optimized.name:
         return None
-    stats = runs.get(directory.name)
-    if isinstance(stats, dict):
-        return stats
-    order = summary.get("comparison_order")
-    if isinstance(order, list) and len(order) == 2:
-        stats = runs.get(order[index]) if isinstance(order[index], str) else None
-        if isinstance(stats, dict):
-            return stats
-    return None
+    left, right = baseline.name, optimized.name
+    if left not in runs or right not in runs:
+        order = summary.get("comparison_order")
+        if not isinstance(order, list) or len(order) != 2:
+            return None
+        if not all(isinstance(key, str) and key for key in order):
+            return None
+        if (left in runs and left != order[0]) or (right in runs and right != order[1]):
+            return None
+        left, right = order
+    first, second = runs.get(left), runs.get(right)
+    if left == right or not isinstance(first, dict) or not isinstance(second, dict):
+        return None
+    return first, second
 
 
 def validity_state(summary: dict[str, Any]) -> str:
@@ -338,20 +343,17 @@ def make_chart(
 def render(args: argparse.Namespace) -> Path:
     resource_summary = load_resource_summary(resource_summary_path(args))
     validity = validity_state(resource_summary)
+    pair = run_resource_stats(resource_summary, args.baseline_dir, args.optimized_dir)
+    if pair is None and validity == "valid":
+        validity = "unknown"
     invalid = validity != "valid"
     baseline = load_run(args.baseline_dir)
     optimized = load_run(args.optimized_dir)
-    has_summary = isinstance(resource_summary.get("runs"), dict)
-    baseline["authoritative"] = (
-        run_resource_stats(resource_summary, args.baseline_dir, 0) or {}
-        if has_summary
-        else None
-    )
-    optimized["authoritative"] = (
-        run_resource_stats(resource_summary, args.optimized_dir, 1) or {}
-        if has_summary
-        else None
-    )
+    if pair is not None:
+        baseline["authoritative"], optimized["authoritative"] = pair
+    elif isinstance(resource_summary.get("runs"), dict):
+        # Do not substitute local estimates for an ambiguous authoritative pair.
+        baseline["authoritative"], optimized["authoritative"] = {}, {}
     baseline_panic, baseline_oom = stability_counts(baseline)
     optimized_panic, optimized_oom = stability_counts(optimized)
 
@@ -469,6 +471,12 @@ def render(args: argparse.Namespace) -> Path:
             '<p class="delta-warn" style="margin-top:16px">'
             "INVALID; do not infer a resource improvement. "
             "See resource-summary.json and resource-report.txt.</p>"
+        )
+    elif validity == "unknown" and resource_summary.get("valid") is True:
+        validity_note = (
+            '<p class="delta-warn" style="margin-top:16px">'
+            "Cannot match the directories to two distinct resource runs. "
+            "Check directory names and comparison_order.</p>"
         )
     elif validity == "unknown":
         validity_note = (
