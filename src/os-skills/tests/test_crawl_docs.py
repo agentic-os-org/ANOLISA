@@ -49,6 +49,7 @@ class _FakeResponse:
     ) -> None:
         self.status_code, self.text, self.reason, self.url = status_code, text, reason, url
         self.encoding = "utf-8"
+        self.content = text.encode(self.encoding)
         self._http_error_cls = http_error_cls
 
     def raise_for_status(self) -> None:
@@ -500,6 +501,36 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 self.assertEqual((report["failed_count"], report["success_count"]), (1, 1))
                 self.assertEqual([r["status"] for r in report["results"]], ["failed", "success"])
                 self.assertIn(failure.__name__, report["results"][0]["error"])
+
+    def test_invalid_utf8_keeps_cached_page_and_continues(self) -> None:
+        # Requests' text property cannot distinguish these two response bodies.
+        html = VALID_DOC_HTML.replace("Agentic OS", "Agentic OS \ufffd")
+        bad = self._response(200, html, "OK")
+        bad.content = bad.content.replace(b"\xef\xbf\xbd", b"\xff")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cached = root / "faq.md"
+            cached.write_bytes(CACHED_VALID_MD.encode("utf-8"))
+            code, error = self._run_main(
+                root,
+                [("faq", "/faq"), ("next", "/next")],
+                {
+                    "https://help.aliyun.com/faq": bad,
+                    "https://help.aliyun.com/next": self._response(200, html, "OK"),
+                },
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("1/2", error)
+            self.assertEqual(cached.read_bytes(), CACHED_VALID_MD.encode("utf-8"))
+            self.assertIn(
+                "Agentic OS \ufffd", (root / "next.md").read_text(encoding="utf-8")
+            )
+            report = json.loads(
+                (root / "crawl_summary.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                [r["status"] for r in report["results"]], ["failed", "success"]
+            )
 
     def test_partial_response_preserves_cache_and_continues(self) -> None:
         # HTML parsers close the open tags, so a cut-off page still has content.
