@@ -54,6 +54,10 @@ def markdown_lines(text: str) -> Iterator[tuple[str, bool]]:
     fence = ""
     for line in text.splitlines(keepends=True):
         marker = re.match(r" {0,3}(`{3,}|~{3,})", line)
+        # Backtick fences cannot contain backticks in their info string.
+        # A line starting with a code span can still contain real links.
+        if marker and marker[1].startswith("`") and "`" in line[marker.end() :]:
+            marker = None
         literal = bool(fence or marker)
         if fence:
             if re.fullmatch(
