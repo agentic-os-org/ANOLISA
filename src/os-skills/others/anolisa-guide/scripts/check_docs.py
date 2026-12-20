@@ -25,6 +25,7 @@ import sys
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Dict
 
 
 # 配置
@@ -33,9 +34,23 @@ TIMEOUT = 420  # 爬取超时时间（秒）；必须大于 crawl_docs 自身最
 # （13 页 × (30 秒请求超时 + 0.5 秒间隔) ≈ 396 秒），否则慢网络下每轮都被杀掉
 
 # 目录常量
-USER_CACHE_DIR = Path.home() / ".cache" / "anolisa"
+USER_CACHE_DIR = Path(os.path.abspath(Path.home())) / ".cache" / "anolisa"
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 VENV_DIR = USER_CACHE_DIR / ".venv"
+
+
+def _abspath_path(path: Path) -> Path:
+    """Normalize a path to absolute form without resolving symlinks."""
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _build_subprocess_env() -> Dict[str, str]:
+    """Copy os.environ while anchoring a relative HOME to caller CWD."""
+    env = os.environ.copy()
+    raw_home = env.get("HOME")
+    if raw_home and not os.path.isabs(raw_home):
+        env["HOME"] = os.path.abspath(raw_home)
+    return env
 
 # Use the helpers and reference pages shipped with this copy of the skill.
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -199,6 +214,7 @@ def ensure_venv() -> Path | None:
         result = subprocess.run(
             [sys.executable, str(setup_script)],
             cwd=SCRIPT_DIR,
+            env=_build_subprocess_env(),
             capture_output=True,
             text=True,
             timeout=_setup_env_timeout()
@@ -248,9 +264,11 @@ def run_crawl(output_dir: Path) -> bool:
         print(f"[错误] crawl_docs.py 不存在: {crawl_script}")
         return False
     
-    acquire_dir_lock, release_dir_lock, lock_fd_env = _load_dir_lock_helpers()
     lock_fd = None
+    release_dir_lock = None
     try:
+        acquire_dir_lock, release_dir_lock, lock_fd_env = _load_dir_lock_helpers()
+        output_dir = _abspath_path(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
         lock_fd, waited = acquire_dir_lock(output_dir, timeout=float(TIMEOUT))
         if lock_fd is None:
@@ -262,7 +280,7 @@ def run_crawl(output_dir: Path) -> bool:
                 print(f"[复用缓存] 其他进程已完成文档更新（{msg}）")
                 return True
         print(f"[爬取] 正在更新文档到: {output_dir}")
-        sub_env = os.environ.copy()
+        sub_env = _build_subprocess_env()
         run_kwargs = {}
         if lock_fd >= 0:
             sub_env[lock_fd_env] = str(lock_fd)
@@ -300,7 +318,8 @@ def run_crawl(output_dir: Path) -> bool:
         print(f"[异常] {e}")
         return False
     finally:
-        release_dir_lock(lock_fd)
+        if release_dir_lock is not None:
+            release_dir_lock(lock_fd)
 
 
 def main():

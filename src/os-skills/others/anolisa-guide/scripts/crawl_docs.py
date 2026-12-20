@@ -627,7 +627,7 @@ def _resolve_default_output_dir(
     """Select the default output directory, preferring a writable/creatable user cache."""
     cache_stop_at: Optional[Path] = None
     if cache_dir is None:
-        cache_stop_at = Path.home()
+        cache_stop_at = Path(os.path.abspath(Path.home()))
         cache_dir = cache_stop_at / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
     if static_dir is None:
         static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
@@ -635,7 +635,7 @@ def _resolve_default_output_dir(
     else:
         static_stop_at = static_dir.parent
     if script_dir is None:
-        script_dir = Path(__file__).parent
+        script_dir = Path(os.path.abspath(Path(__file__).parent))
 
     # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
     if _can_write_or_create_dir(cache_dir, stop_at=cache_stop_at):
@@ -683,6 +683,7 @@ def main(argv=None):
     owns_lock = False
     try:
         reference_dir.mkdir(parents=True, exist_ok=True)
+        reference_dir = Path(os.path.abspath(os.fspath(reference_dir)))
         if not inherited_matches(reference_dir):
             lock_fd, _ = acquire_dir_lock(reference_dir, timeout=OUTPUT_LOCK_TIMEOUT)
             if lock_fd is None:
