@@ -18,11 +18,13 @@ name contains a hyphen without reporting anything.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -66,6 +68,30 @@ class UndecodableCacheTest(unittest.TestCase):
         self.module.clear_cached_operator_device_auth(self.args)
         self.assertFalse(self.device_auth.exists())
         self.assertTrue(self.device_auth.with_name("device-auth.json.bak").exists())
+
+    def test_unreadable_parent_dir_and_stat_error_fall_back(self) -> None:
+        perm_err = PermissionError(13, "Permission denied")
+        with mock.patch.object(Path, "exists", side_effect=perm_err), mock.patch.object(
+            Path, "read_text", side_effect=perm_err
+        ), mock.patch.object(Path, "read_bytes", side_effect=perm_err):
+            self.assertIsNone(self.module.clear_read_only_operator_pairings(self.args))
+            self.assertFalse(self.module.cached_operator_has_write_scope(self.args))
+            self.assertIsNone(self.module.clear_cached_operator_device_auth(self.args))
+        self.assertFalse(self.device_auth.with_name("device-auth.json.bak").exists())
+
+        if os.name == "posix" and os.geteuid() != 0:
+            os.chmod(self.paired.parent, 0o400)
+            os.chmod(self.device_auth.parent, 0o400)
+            try:
+                self.assertIsNone(self.module.clear_read_only_operator_pairings(self.args))
+                self.assertFalse(self.module.cached_operator_has_write_scope(self.args))
+                self.assertIsNone(self.module.clear_cached_operator_device_auth(self.args))
+            finally:
+                os.chmod(self.paired.parent, 0o700)
+                os.chmod(self.device_auth.parent, 0o700)
+            self.assertTrue(self.paired.exists())
+            self.assertTrue(self.device_auth.exists())
+            self.assertFalse(self.device_auth.with_name("device-auth.json.bak").exists())
 
 
 class UndecodableConfigTest(unittest.TestCase):

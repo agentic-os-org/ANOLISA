@@ -60,6 +60,12 @@ The help-center examples set:
 
 This is only suitable for local single-machine use. For shared or remote access, run `openclaw doctor --fix` to configure token auth.
 
+During local setup, the installer reads cached operator state from
+`identity/device-auth.json` and `devices/paired.json` directly inside its
+`OSError` handlers rather than calling `Path.exists()` first. Missing files,
+broken symlinks, and unreadable or unsearchable cache directories are treated
+as absent instead of failing before the gateway write-scope smoke test runs.
+
 ## Model Sets
 
 Use these as known-good examples. The exact available list can change with the user's plan subscription.
