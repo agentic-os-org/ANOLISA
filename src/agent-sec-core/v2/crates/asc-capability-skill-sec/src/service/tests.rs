@@ -143,7 +143,7 @@ fn incomplete_ledger_without_a_key_is_not_an_unscanned_skill() {
 fn existing_history_still_requires_a_valid_private_key() {
     let (_temporary, service, root) = fixture();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     let key_path = service.config().unwrap().state_dir.join("signing-key.pk8");
     let key = fs::read(&key_path).unwrap();
@@ -210,7 +210,7 @@ fn empty_skill_queries_obey_skill_locks_and_ignore_removed_state() {
 fn ledger_snapshots_cannot_be_registered_as_skill_roots() {
     let (_temporary, service, root) = fixture();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     let snapshot = root.io_dir.join(".skill-meta/versions/v000001.snapshot");
     for nested in [
@@ -373,7 +373,7 @@ fn empty_directories_are_bounded_before_snapshot_creation() {
     }
     let result = service.certify(
         &root,
-        "fixture",
+        "skill-vetter",
         None,
         &json!([]),
         Instant::now() + Duration::from_secs(60),
@@ -564,7 +564,7 @@ fn public_commands_share_existing_keys_but_still_serialize_the_same_skill() {
         &request(
             SkillSecCommand::Certify {
                 skill_dir: other.identity.clone(),
-                scanner: "custom".into(),
+                scanner: "skill-vetter".into(),
                 scanner_version: None,
                 findings: json!([]),
             },
@@ -779,7 +779,7 @@ fn blocked_exports(
 fn failed_export_does_not_leave_partial_output() {
     let (_temporary, service, root) = fixture();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     let output = root.io_dir.with_file_name("export");
     fs::create_dir(&output).unwrap();
@@ -811,7 +811,7 @@ fn failed_export_does_not_leave_partial_output() {
 fn failed_export_keeps_a_competing_writers_parallel_artifacts() {
     let (_temporary, service, root) = fixture();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     let output = root.io_dir.with_file_name("export-foreign");
     fs::create_dir(&output).unwrap();
@@ -853,7 +853,7 @@ fn failed_export_spares_a_competing_exports_completed_output() {
     let bulk = vec![7_u8; 4096];
     fs::write(root.io_dir.join("bulk.bin"), &bulk).unwrap();
     service
-        .certify(&root, "fixture", None, &json!([]), deadline())
+        .certify(&root, "skill-vetter", None, &json!([]), deadline())
         .unwrap();
     let output = root.io_dir.with_file_name("export-race");
     fs::create_dir(&output).unwrap();
@@ -1011,7 +1011,7 @@ fn configuration_writeback_serializes_concurrent_exact_paths() {
             let service = service.clone();
             std::thread::spawn(move || {
                 service
-                    .certify(&root, "custom", None, &json!([]), deadline())
+                    .certify(&root, "skill-vetter", None, &json!([]), deadline())
                     .unwrap()
             })
         })
@@ -1079,7 +1079,7 @@ fn configuration_writeback_rejects_unsafe_files_without_losing_risk_results() {
         let result = service
             .certify(
                 &root,
-                "custom",
+                "skill-vetter",
                 None,
                 &json!([{"rule":"risk","level":"deny","message":"unsafe"}]),
                 deadline(),
@@ -1124,7 +1124,7 @@ fn configuration_writeback_never_expands_literal_wildcard_identities() {
         )
         .unwrap();
         let result = service
-            .certify(&root, "custom", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         assert!(
             result["warnings"][0]

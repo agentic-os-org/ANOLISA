@@ -1,9 +1,10 @@
-use asc_capability_skill_sec::scanner::ScannerRegistry;
+use asc_capability_skill_sec::scanner::{ScannerConfig, ScannerRegistry};
 use asc_capability_skill_sec::{
     DecisionAction, ManagedSkillDir, Manifest, SkillRoot, SkillSecConfig, SkillSecError,
     SkillSecService,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,10 @@ impl Fixture {
     }
 
     fn named(managed: bool, name: &str) -> Self {
+        Self::with_scanners(managed, name, &[])
+    }
+
+    fn with_scanners(managed: bool, name: &str, extra_scanners: &[&str]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().canonicalize().unwrap();
         let state = base.join("state");
@@ -33,6 +38,14 @@ impl Fixture {
         fs::create_dir(&skill).unwrap();
         fs::write(skill.join("SKILL.md"), SKILL).unwrap();
         fs::write(skill.join("main.sh"), "echo safe\n").unwrap();
+        let overrides = extra_scanners
+            .iter()
+            .map(|scanner| {
+                serde_json::from_value::<ScannerConfig>(json!({"name": scanner, "type": "skill"}))
+                    .unwrap()
+            })
+            .collect();
+        let registry = ScannerRegistry::new(overrides, BTreeMap::new()).unwrap();
         let service = Arc::new(
             SkillSecService::new(
                 SkillSecConfig {
@@ -45,7 +58,7 @@ impl Fixture {
                         Vec::new()
                     },
                 },
-                ScannerRegistry::default(),
+                registry,
             )
             .unwrap(),
         );
@@ -146,7 +159,7 @@ fn frozen_v1_activation_workflows_match() {
     let mut failures = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
         let case_name = case["name"].as_str().unwrap();
-        let f = Fixture::new(case_name != "fresh-pending");
+        let f = Fixture::with_scanners(case_name != "fresh-pending", "skill", &["fixture"]);
         for (index, step) in case["steps"].as_array().unwrap().iter().enumerate() {
             let op = step["op"].as_str().unwrap();
             let result = match op {
@@ -235,7 +248,7 @@ fn pending_publication_preserves_yaml_name_and_hides_denied_content() {
     ] {
         let f = Fixture::named(true, name);
         let result = f.certify(
-            "fixture",
+            "skill-vetter",
             &json!([{"rule":"risk","level":"deny","message":"review"}]),
         );
         let activation = &result["activation"];
@@ -275,7 +288,7 @@ fn pending_publication_preserves_yaml_name_and_hides_denied_content() {
 fn publication_matches_real_xattr_and_hides_blocked_skills() {
     let f = Fixture::new(true);
     let first = f.certify(
-        "fixture",
+        "skill-vetter",
         &json!([{"rule":"risk","level":"deny","message":"review"}]),
     );
     assert_eq!(first["activation"]["exposureState"], "pending");
@@ -311,9 +324,9 @@ fn publication_matches_real_xattr_and_hides_blocked_skills() {
 #[test]
 fn rollback_retains_backup_and_restores_selected_snapshot() {
     let f = Fixture::new(true);
-    f.certify("fixture", &json!([]));
+    f.certify("skill-vetter", &json!([]));
     fs::write(f.root.io_dir.join("main.sh"), "echo changed\n").unwrap();
-    f.certify("fixture", &json!([]));
+    f.certify("skill-vetter", &json!([]));
     let result = f
         .service
         .rollback(&f.root, Some("v000001"), Some("review"), deadline())
@@ -346,9 +359,9 @@ fn rollback_retains_backup_and_restores_selected_snapshot() {
 #[test]
 fn failed_rollback_commit_restores_original_content() {
     let f = Fixture::new(true);
-    f.certify("fixture", &json!([]));
+    f.certify("skill-vetter", &json!([]));
     fs::write(f.root.io_dir.join("main.sh"), "echo preserve\n").unwrap();
-    f.certify("fixture", &json!([]));
+    f.certify("skill-vetter", &json!([]));
     let before = fs::read(f.meta("latest.json")).unwrap();
     // Fail Ledger publication after source replacement, regardless of the runner's DAC capabilities.
     let oversized_reason = "x".repeat(8 * 1024 * 1024);
@@ -372,7 +385,7 @@ fn failed_rollback_commit_restores_original_content() {
 #[test]
 fn reconcile_repairs_complete_split_but_never_trusts_damaged_snapshot() {
     let f = Fixture::new(true);
-    f.certify("fixture", &json!([]));
+    f.certify("skill-vetter", &json!([]));
     fs::remove_file(f.meta("latest.json")).unwrap();
     let result = f.service.reconcile(&f.root, deadline()).unwrap();
     assert_eq!(result["repairedLatest"], true);

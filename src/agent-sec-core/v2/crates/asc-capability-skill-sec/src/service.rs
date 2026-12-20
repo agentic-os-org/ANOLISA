@@ -6,7 +6,7 @@ pub(crate) use commands::{batch, require_batch_roots, with_key};
 use crate::ledger::Ledger;
 use crate::ledger::content::Content;
 use crate::ledger::storage::{Directory, EntryIdentity, MAX_RECORD_BYTES, missing, set_owner};
-use crate::scanner::{ScanTree, ScannerRegistry, requested_names, scan_entry};
+use crate::scanner::{ScanTree, ScannerRegistry, scan_entry};
 use crate::{
     DecisionAction, HashDiff, KeyStore, Manifest, ScanEntry, ScanStatus, SigningIdentity,
     SkillIdentity, SkillSecConfig, SkillSecError, check_deadline, io_error,
@@ -293,7 +293,7 @@ impl SkillSecService {
         options: &ScanOptions,
         deadline: Instant,
     ) -> Result<Value, SkillSecError> {
-        let requested = requested_names(options.scanners.as_deref())?;
+        let requested = self.registry.requested_names(options.scanners.as_deref())?;
         let key = self.initialize_with_deadline(deadline)?;
         Ok(with_key(
             self.scan_selected(root, &requested, options.force, deadline)?,

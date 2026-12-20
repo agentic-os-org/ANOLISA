@@ -593,7 +593,7 @@ mod tests {
         // path that may remove one.
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let backups = root.io_dir.join(".skill-meta/backups");
         let retained = backups.join(format!("rollback-{}", "0".repeat(64)));
@@ -617,7 +617,7 @@ mod tests {
         // that were in the replaced tree.
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -652,7 +652,7 @@ mod tests {
     fn reconcile_restores_interrupted_root_even_without_skill_md() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();
@@ -721,7 +721,7 @@ mod tests {
     fn prepared_intent_does_not_undo_later_edits_and_corrupt_backup_is_refused() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();
@@ -816,7 +816,7 @@ mod tests {
         let (_temp, service, root) = fixture();
         // Certify A.
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();
@@ -875,7 +875,7 @@ mod tests {
     fn committed_rollback_repairs_latest_without_restoring_backup() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();
@@ -920,7 +920,7 @@ mod tests {
     fn explicit_cleanup_lists_and_removes_only_named_backups() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -954,7 +954,7 @@ mod tests {
         for copies in 1..=3 {
             let (_temp, service, root) = fixture();
             service
-                .certify(&root, "fixture", None, &json!([]), deadline())
+                .certify(&root, "skill-vetter", None, &json!([]), deadline())
                 .unwrap();
             fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
             let result = service
@@ -985,7 +985,7 @@ mod tests {
     fn explicit_cleanup_keeps_request_order_and_untouched_copies() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -1028,7 +1028,7 @@ mod tests {
         // backup the operator can remove, yet it stays visible for diagnosis.
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -1072,7 +1072,7 @@ mod tests {
         // on disk, which an operator would read as a completed cleanup.
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -1115,7 +1115,7 @@ mod tests {
     fn explicit_cleanup_refuses_live_intent_and_unexpected_names() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();
@@ -1191,7 +1191,7 @@ mod tests {
     fn corrupt_intent_degrades_only_readonly_listing() {
         let (_temp, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         fs::write(root.io_dir.join("run.sh"), "edited before rollback\n").unwrap();
         let result = service
@@ -1240,7 +1240,7 @@ mod tests {
     fn unknown_field_and_foreign_intent_degrade_only_readonly_listing() {
         let (temporary, service, root) = fixture();
         service
-            .certify(&root, "fixture", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         let directory = Directory::open(&root.io_dir).unwrap();
         let ledger = required_ledger(&directory).unwrap();

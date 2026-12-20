@@ -525,7 +525,7 @@ mod tests {
                     service
                         .certify(
                             &root,
-                            "external-review",
+                            "skill-vetter",
                             None,
                             &json!([{ "rule": "review", "level": "deny", "message": "review" }]),
                             deadline,

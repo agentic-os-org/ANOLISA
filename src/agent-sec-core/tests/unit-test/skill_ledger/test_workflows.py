@@ -22,7 +22,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_sec_cli.skill_ledger.core.auditor import audit
-from agent_sec_cli.skill_ledger.core.certifier import certify, scan_skill
+from agent_sec_cli.skill_ledger.core.certifier import (
+    certify,
+    certify_batch,
+    scan_batch,
+    scan_skill,
+)
 from agent_sec_cli.skill_ledger.core.checker import (
     check,
     check_batch,
@@ -1527,6 +1532,61 @@ class TestCertifyWorkflow(SkillDirTestCase):
 
         latest = os.path.join(self.skill_dir, ".skill-meta", "latest.json")
         self.assertFalse(os.path.exists(latest))
+
+    def test_scan_and_certify_reject_unregistered_scanners_without_mutation(self):
+        scan_skill(self.skill_dir, self.backend)
+        latest_path = Path(self.skill_dir) / ".skill-meta" / "latest.json"
+        before = latest_path.read_bytes()
+        findings_path = self._write_findings([])
+
+        with self.assertRaisesRegex(ValueError, "no-such-scanner"):
+            scan_skill(
+                self.skill_dir,
+                self.backend,
+                scanner_names=["code-scanner", "no-such-scanner"],
+            )
+        with self.assertRaisesRegex(ValueError, "no-such-scanner"):
+            scan_skill(
+                self.skill_dir,
+                self.backend,
+                scanner_names=["no-such-scanner"],
+                force=True,
+            )
+        with self.assertRaisesRegex(ValueError, "no-such-scanner"):
+            scan_batch(
+                [Path(self.skill_dir)],
+                self.backend,
+                scanner_names=["no-such-scanner"],
+            )
+        with self.assertRaisesRegex(ValueError, "no-such-scanner"):
+            certify(
+                self.skill_dir,
+                self.backend,
+                findings_path=findings_path,
+                scanner="no-such-scanner",
+            )
+        with self.assertRaisesRegex(ValueError, "no-such-scanner"):
+            certify_batch(
+                [Path(self.skill_dir)],
+                self.backend,
+                findings_path=findings_path,
+                scanner="no-such-scanner",
+            )
+
+        self.assertEqual(latest_path.read_bytes(), before)
+        manifest = self._read_manifest()
+        self.assertNotIn(
+            "no-such-scanner", [entry["scanner"] for entry in manifest["scans"]]
+        )
+
+        certified = certify(
+            self.skill_dir,
+            self.backend,
+            findings_path=findings_path,
+            scanner="skill-vetter",
+        )
+        self.assertEqual(certified["status"], "scanned")
+        self.assertEqual(certified["scannersRun"], ["skill-vetter"])
 
 
 # ---------------------------------------------------------------------------

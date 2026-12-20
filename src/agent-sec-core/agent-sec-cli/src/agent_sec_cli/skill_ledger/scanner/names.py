@@ -21,9 +21,11 @@ def canonicalize_scanner_name(name: str) -> str:
 
 
 def validate_scanner_name(name: str) -> str:
-    """Reject retired names in new requests while allowing custom scanners."""
+    """Reject empty or retired names in new requests while allowing custom scanners."""
     if name in _ALIASES:
         raise ValueError(
             f"unsupported scanner name: {name}; use {_ALIASES[name]} instead"
         )
+    if not name.strip():
+        raise ValueError("scanner name is empty")
     return name

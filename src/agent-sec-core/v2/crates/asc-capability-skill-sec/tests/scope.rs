@@ -205,7 +205,7 @@ fn all_explicit_business_commands_reject_outside_scope_before_resolution_or_side
     let executor = SkillSecExecutor::new(service).with_environment(environment.clone());
     for command in [
         json!({"command":"scan","skillDir":outside}),
-        json!({"command":"certify","skillDir":outside,"scanner":"fixture","findings":[]}),
+        json!({"command":"certify","skillDir":outside,"scanner":"skill-vetter","findings":[]}),
         json!({"command":"analyze","skillDir":outside}),
         json!({"command":"check","skillDir":outside}),
         json!({"command":"audit","skillDir":outside}),
@@ -244,7 +244,7 @@ fn removed_configuration_does_not_authorize_requests_or_recovery_after_restart()
     assert!(
         run(
             &first,
-            json!({"command":"certify","skillDir":old,"scanner":"fixture","findings":[]})
+            json!({"command":"certify","skillDir":old,"scanner":"skill-vetter","findings":[]})
         )
         .success
     );

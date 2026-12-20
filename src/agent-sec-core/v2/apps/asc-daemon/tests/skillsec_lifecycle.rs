@@ -234,3 +234,110 @@ fn rpc_context_reaches_skill_audit_without_leaking_into_telemetry_or_the_next_re
         );
     }
 }
+
+#[test]
+fn rpc_rejects_unregistered_scanners_before_key_creation_and_ledger_writes() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
+    let state = root.join("state");
+    let skill = root.join("demo");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&skill).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: Safe demo\n---\nSafe body\n",
+    )
+    .unwrap();
+    let service = Arc::new(
+        SkillSecService::new(
+            SkillSecConfig {
+                ownership_isolation: false,
+                default_skill_dirs: Vec::new(),
+                state_dir: state.clone(),
+                managed_skill_dirs: vec![
+                    asc_capability_skill_sec::ManagedSkillDir::new(&skill).unwrap(),
+                ],
+            },
+            ScannerRegistry::default(),
+        )
+        .unwrap(),
+    );
+    let outputs = Arc::new(Outputs::default());
+    let dispatcher = asc_daemon_handler::DaemonDispatcher::new(
+        asc_pap::PapService::new(Arc::new(
+            asc_policy_repository_sqlite::SqlitePolicyRepository::temporary().unwrap(),
+        )),
+        Arc::new(asc_daemon_core::RootManagedPrincipalPolicy::default()),
+        asc_daemon::skill_application(
+            Finalizer::new(outputs.clone(), outputs.clone(), outputs.clone()),
+            Arc::new(asc_capability_pii_scan::PiiRuleSet::builtin().unwrap()),
+            SkillSecExecutor::new(service),
+        ),
+    );
+    let dispatch = |id: &str, params: serde_json::Value| {
+        let response = dispatcher.handle_with_control(
+            asc_daemon_protocol::RequestId::new(id).unwrap(),
+            PeerCredentials::new(1001, 1002, 1003),
+            &asc_daemon_service::DispatchControl::new(Instant::now() + Duration::from_secs(10)),
+            serde_json::from_value(json!({"method": "action.skill_sec", "params": params}))
+                .unwrap(),
+        );
+        serde_json::to_value(response).unwrap()["result"].clone()
+    };
+    let rejected_cases = [
+        (
+            "scan-mixed",
+            json!({"command": "scan", "skillDir": &skill, "scanners": ["code-scanner", "no-such-scanner"]}),
+        ),
+        (
+            "scan-force",
+            json!({"command": "scan", "skillDir": &skill, "force": true, "scanners": ["no-such-scanner"]}),
+        ),
+        (
+            "certify",
+            json!({"command": "certify", "skillDir": &skill, "scanner": "no-such-scanner", "findings": []}),
+        ),
+    ];
+
+    for (id, params) in &rejected_cases {
+        let result = dispatch(&format!("pre-{id}"), params.clone());
+        assert_eq!(result["success"], false, "{id}: {result}");
+        assert_eq!(result["exitCode"], 1, "{id}: {result}");
+        assert_eq!(result["errorType"], "ValueError", "{id}: {result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no-such-scanner")
+        );
+        assert!(!state.join("signing-key.pk8").exists(), "{id}");
+        assert!(!skill.join(".skill-meta").exists(), "{id}");
+    }
+
+    let initial = dispatch("init-scan", json!({"command": "scan", "skillDir": &skill}));
+    assert_eq!(initial["success"], true, "{initial}");
+    assert_eq!(initial["data"]["versionId"], "v000001");
+    let latest_before = fs::read(skill.join(".skill-meta/latest.json")).unwrap();
+
+    for (id, params) in &rejected_cases {
+        let result = dispatch(&format!("post-{id}"), params.clone());
+        assert_eq!(result["success"], false, "{id}: {result}");
+        assert_eq!(result["exitCode"], 1, "{id}: {result}");
+        assert_eq!(result["errorType"], "ValueError", "{id}: {result}");
+        assert_eq!(
+            fs::read(skill.join(".skill-meta/latest.json")).unwrap(),
+            latest_before
+        );
+    }
+
+    let control = dispatch(
+        "post-certify-valid",
+        json!({"command": "certify", "skillDir": &skill, "scanner": "skill-vetter", "findings": []}),
+    );
+    assert_eq!(control["success"], true, "{control}");
+    assert_eq!(control["data"]["status"], "scanned");
+    assert_eq!(control["data"]["scannersRun"], json!(["skill-vetter"]));
+}

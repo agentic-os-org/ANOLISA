@@ -1,7 +1,6 @@
 //! Command-level validation and key lifecycle precede all per-Skill mutations.
 
 use super::{ScanOptions, SkillRoot, SkillSecService};
-use crate::scanner::requested_names;
 use crate::{SkillSecError, check_deadline};
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -33,7 +32,7 @@ impl SkillSecService {
                 "force-keys is not supported".into(),
             ));
         }
-        let requested = requested_names(options.scanners.as_deref())?;
+        let requested = self.registry.requested_names(options.scanners.as_deref())?;
         let key = self.initialize_with_deadline(deadline)?;
         let (results, failed) = if options.baseline {
             batch(roots, deadline, |root| {
@@ -58,8 +57,8 @@ impl SkillSecService {
         options: &ScanOptions,
         deadline: Instant,
     ) -> Result<(Value, i64), SkillSecError> {
+        let requested = self.registry.requested_names(options.scanners.as_deref())?;
         require_batch_roots(roots)?;
-        let requested = requested_names(options.scanners.as_deref())?;
         let key = self.initialize_with_deadline(deadline)?;
         let (results, failed) = batch(roots, deadline, |root| {
             self.scan_batch_root(root, &requested, options.force, deadline)
@@ -202,7 +201,13 @@ mod tests {
         );
         assert!(
             service
-                .certify(&root, "custom", None, &json!({"findings":7}), deadline())
+                .certify(
+                    &root,
+                    "skill-vetter",
+                    None,
+                    &json!({"findings":7}),
+                    deadline()
+                )
                 .is_err()
         );
         assert!(
@@ -237,7 +242,7 @@ mod tests {
             },
             SkillSecCommand::Certify {
                 skill_dir: root.identity.clone(),
-                scanner: "custom".into(),
+                scanner: "skill-vetter".into(),
                 scanner_version: None,
                 findings: json!({"findings":7}),
             },
@@ -271,62 +276,154 @@ mod tests {
             assert!(!root.io_dir.join(".skill-meta").exists());
         }
         let result = service
-            .certify(&root, "custom", None, &json!([]), deadline())
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
             .unwrap();
         assert_eq!(result["keyCreated"], true);
     }
 
     #[test]
-    fn invalid_baseline_selection_cannot_reset_existing_trust() {
-        let (_temporary, service, root) = fixture();
-        service
-            .certify(&root, "custom", None, &json!([]), deadline())
-            .unwrap();
-        let key_path = service.config().unwrap().state_dir.join("signing-key.pk8");
-        let key = fs::read(&key_path).unwrap();
-        let before = service.show(&root, deadline()).unwrap();
-        let executor = SkillSecExecutor::new(service.clone());
-        for baseline in [false, true] {
-            let options = InitOptions {
-                baseline,
-                force_keys: false,
-                scanners: Some(vec!["cisco-static-scanner".into()]),
-            };
+    fn unregistered_scanners_never_initialize_keys_at_either_entrypoint() {
+        let (_temporary, service, root) = uninitialized_fixture();
+        for invalid in [
+            ScanOptions {
+                scanners: Some(vec!["code-scanner".into(), "no-such-scanner".into()]),
+                force: false,
+            },
+            ScanOptions {
+                scanners: Some(vec!["no-such-scanner".into()]),
+                force: true,
+            },
+        ] {
             assert!(matches!(
-                service.init(std::slice::from_ref(&root), &options, 0, deadline()),
+                service.scan(&root, &invalid, deadline()),
                 Err(SkillSecError::Invalid(_))
             ));
+            assert!(matches!(
+                service.scan_batch(std::slice::from_ref(&root), &invalid, deadline()),
+                Err(SkillSecError::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            service.certify(&root, "no-such-scanner", None, &json!([]), deadline()),
+            Err(SkillSecError::Invalid(_))
+        ));
+        let executor = SkillSecExecutor::new(service.clone());
+        for command in [
+            SkillSecCommand::Scan {
+                skill_dir: Some(root.identity.clone()),
+                all: false,
+                skill_dirs: vec![],
+                force: false,
+                scanners: Some(vec!["code-scanner".into(), "no-such-scanner".into()]),
+            },
+            SkillSecCommand::Scan {
+                skill_dir: Some(root.identity.clone()),
+                all: false,
+                skill_dirs: vec![],
+                force: true,
+                scanners: Some(vec!["no-such-scanner".into()]),
+            },
+            SkillSecCommand::Scan {
+                skill_dir: None,
+                all: true,
+                skill_dirs: vec![root.identity.clone()],
+                force: false,
+                scanners: Some(vec!["no-such-scanner".into()]),
+            },
+            SkillSecCommand::Certify {
+                skill_dir: root.identity.clone(),
+                scanner: "no-such-scanner".into(),
+                scanner_version: None,
+                findings: json!([]),
+            },
+            SkillSecCommand::Init {
+                baseline: false,
+                force_keys: false,
+                skill_dirs: vec![],
+                scanners: Some(vec!["no-such-scanner".into()]),
+            },
+        ] {
             let outcome = executor.execute(
                 &ExecutionControl {
                     deadline: deadline(),
                     cancelled: false,
                 },
                 &SkillSecRequest {
-                    command: SkillSecCommand::Init {
-                        baseline,
-                        force_keys: false,
-                        skill_dirs: vec![],
-                        scanners: options.scanners,
-                    },
-
+                    command,
                     caller_uid: 0,
                     caller_gid: 0,
                 },
             );
             assert!(!outcome.success);
-            assert_eq!(fs::read(&key_path).unwrap(), key);
+            assert_eq!(outcome.error_type, "ValueError");
             assert!(
                 !service
                     .config()
                     .unwrap()
                     .state_dir
-                    .join("key-rotation.json")
+                    .join("signing-key.pk8")
                     .exists()
             );
-            assert_eq!(service.show(&root, deadline()).unwrap(), before);
-            let audit = service.audit(&root, true, deadline()).unwrap();
-            assert_eq!(audit["valid"], true);
-            assert_eq!(audit["versions_checked"], 1);
+            assert!(!root.io_dir.join(".skill-meta").exists());
+        }
+    }
+
+    #[test]
+    fn invalid_baseline_selection_cannot_reset_existing_trust() {
+        let (_temporary, service, root) = fixture();
+        service
+            .certify(&root, "skill-vetter", None, &json!([]), deadline())
+            .unwrap();
+        let key_path = service.config().unwrap().state_dir.join("signing-key.pk8");
+        let key = fs::read(&key_path).unwrap();
+        let before = service.show(&root, deadline()).unwrap();
+        let executor = SkillSecExecutor::new(service.clone());
+        for scanners in [
+            vec!["cisco-static-scanner".into()],
+            vec!["code-scanner".into(), "no-such-scanner".into()],
+        ] {
+            for baseline in [false, true] {
+                let options = InitOptions {
+                    baseline,
+                    force_keys: false,
+                    scanners: Some(scanners.clone()),
+                };
+                assert!(matches!(
+                    service.init(std::slice::from_ref(&root), &options, 0, deadline()),
+                    Err(SkillSecError::Invalid(_))
+                ));
+                let outcome = executor.execute(
+                    &ExecutionControl {
+                        deadline: deadline(),
+                        cancelled: false,
+                    },
+                    &SkillSecRequest {
+                        command: SkillSecCommand::Init {
+                            baseline,
+                            force_keys: false,
+                            skill_dirs: vec![],
+                            scanners: options.scanners,
+                        },
+
+                        caller_uid: 0,
+                        caller_gid: 0,
+                    },
+                );
+                assert!(!outcome.success);
+                assert_eq!(fs::read(&key_path).unwrap(), key);
+                assert!(
+                    !service
+                        .config()
+                        .unwrap()
+                        .state_dir
+                        .join("key-rotation.json")
+                        .exists()
+                );
+                assert_eq!(service.show(&root, deadline()).unwrap(), before);
+                let audit = service.audit(&root, true, deadline()).unwrap();
+                assert_eq!(audit["valid"], true);
+                assert_eq!(audit["versions_checked"], 1);
+            }
         }
     }
 }
