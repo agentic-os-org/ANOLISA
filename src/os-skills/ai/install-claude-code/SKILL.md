@@ -186,6 +186,7 @@ If using a third-party API, verify the model responds correctly. If you see auth
 | `model not found` | Verify `ANTHROPIC_MODEL` value matches the provider's model name exactly |
 | Timeout errors | Add `"API_TIMEOUT_MS": "600000"` to the env block in `settings.json` |
 | `--config` reports `cannot read ~/.claude/settings.json` and leaves it untouched | Fix what the message names (a syntax error, a duplicate key, a non-finite number such as `NaN` or `1e400`, or an unpaired Unicode surrogate such as `\ud800`), then rerun with `--config` |
+| `--config` reports `~/.claude/settings.json exists and is not a regular file` | Remove or replace the directory, symlink to directory, or special file at `~/.claude/settings.json` with a regular JSON file, then rerun with `--config` |
 | `GLIBC_xxx not found` | Run `sudo dnf update glibc libstdc++` to update C runtime |
 | dnf lock conflict | Wait for other dnf process to finish, or `sudo kill` the stale process |
 

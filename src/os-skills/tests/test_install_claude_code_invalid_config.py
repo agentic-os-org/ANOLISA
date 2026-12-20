@@ -136,12 +136,15 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
     def _without_python3(self):
         curated = self.root / "no-python3"
         curated.mkdir(exist_ok=True)
-        for entry in Path("/usr/bin").iterdir():
-            if entry.name.startswith("python"):
+        for directory in (Path("/bin"), Path("/usr/bin")):
+            if not directory.is_dir():
                 continue
-            target = curated / entry.name
-            if not target.exists():
-                target.symlink_to(entry)
+            for entry in directory.iterdir():
+                if entry.name.startswith("python"):
+                    continue
+                target = curated / entry.name
+                if not target.exists():
+                    target.symlink_to(entry)
         return str(curated)
 
     def test_missing_python3_with_existing_settings_exits_nonzero(self):
@@ -167,6 +170,21 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
         self.assertIn("python3 not found", output)
         self.assertNotIn("Done! Run", res.stdout)
+
+    def test_missing_python3_with_directory_settings_exits_nonzero_without_leak(self):
+        self.settings.mkdir(parents=True, exist_ok=True)
+        (self.settings / "keep.txt").write_text("keep\n", encoding="utf-8")
+        env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{self._without_python3()}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture")
+        res = subprocess.run(["bash", str(SCRIPT), "--config", "--skip-tokenless"], env=env, text=True, capture_output=True, timeout=15)
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, f"expected directory settings rejection: {output}")
+        self.assertTrue(self.settings.is_dir(), "existing settings.json directory must remain a directory")
+        self.assertEqual([p.name for p in self.settings.iterdir()], ["keep.txt"], "staging file leaked inside directory")
+        self.assertEqual([p.name for p in self.settings.parent.iterdir()], ["settings.json"], "staging file leaked in ~/.claude")
+        self.assertIn("not a regular file", output)
+        self.assertNotIn("Configuration written", res.stdout)
+        self.assertNotIn("Done! Run", res.stdout)
+        self.assertNotIn("dummy-api-key-fixture", output)
 
     def test_missing_python3_with_control_char_key_exits_nonzero(self):
         env = dict(
