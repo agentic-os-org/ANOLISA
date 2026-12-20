@@ -88,6 +88,10 @@ ANOLISA 的默认命令行入口，替代了传统 bash，可以用自然语言�
 
 ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](https://github.com/alibaba/anolisa)。
 
+#### **`check_docs.py` 支持哪些命令行参数？**
+
+`check_docs.py` 仅接受 `-h`/`--help` 查看用法说明，不接受其他选项或位置参数；传入未识别参数时会输出用法提示并以退出码 `2` 终止，不会触发文档更新流程。
+
 #### **本地文档更新时虚拟环境初始化失败怎么排查？**
 
 执行 `check_docs.py` 自动初始化虚拟环境失败时，终端会回显 `setup_env.py` 的 stderr/stdout 错误诊断，并在返回码为 0 但依赖校验未通过时给出明确回退提示；也可单独运行 `python3 scripts/setup_env.py --force` 进一步定位具体原因。
