@@ -9,6 +9,7 @@ and starts the local gateway service.
 
 import argparse
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -432,9 +433,86 @@ def resolve_api_key(args, plan):
     )
 
 
+def validate_base_url(value, flag="--base-url"):
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty http:// or https:// URL, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: base URL must not be empty or whitespace-only. "
+            f"Pass an http:// or https:// endpoint URL or omit {flag} for the plan default."
+        )
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in normalized):
+        raise SystemExit(
+            f"Invalid value for {flag}: base URL must not contain internal whitespace or control characters. "
+            "Pass a clean http:// or https:// endpoint URL."
+        )
+    try:
+        parsed = urllib.parse.urlsplit(normalized)
+    except ValueError as exc:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            "Pass a valid http:// or https:// endpoint URL."
+        ) from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise SystemExit(
+            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+        )
+    userinfo, _, hostport = parsed.netloc.rpartition("@")
+    if "[" in userinfo or "]" in userinfo:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid brackets in userinfo). "
+            "Pass a valid http:// or https:// endpoint URL."
+        )
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end == -1:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {normalized!r} (unmatched '[' in host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        bracket_host, rest = hostport[1:end], hostport[end + 1:]
+        if not bracket_host or "[" in bracket_host or "[" in rest or "]" in rest or (rest and not rest.startswith(":")):
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {normalized!r} (malformed bracketed host). "
+                "Pass a valid http:// or https:// endpoint URL."
+            )
+        try:
+            ipaddress.IPv6Address(bracket_host)
+        except ValueError as exc:
+            raise SystemExit(
+                f"Invalid value for {flag}: could not parse URL {normalized!r} (invalid IPv6 host: {exc}). "
+                "Pass a valid http:// or https:// endpoint URL."
+            ) from exc
+    elif "[" in hostport or "]" in hostport:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {normalized!r} (unexpected bracket in host). "
+            "Pass a valid http:// or https:// endpoint URL."
+        )
+    try:
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise SystemExit(
+            f"Invalid value for {flag}: could not parse URL {normalized!r} ({exc}). "
+            "Pass a valid http:// or https:// endpoint URL."
+        ) from exc
+    if not hostname:
+        raise SystemExit(
+            f"Invalid value for {flag}: base URL {normalized!r} must use http:// or https:// with a non-empty host."
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SystemExit(
+            f"Invalid value for {flag}: base URL {normalized!r} has an invalid port ({exc}). "
+            "Pass a valid http:// or https:// endpoint URL."
+        ) from exc
+    return normalized
+
+
 def resolve_base_url(args, plan, region):
     if args.base_url:
-        return args.base_url
+        return validate_base_url(args.base_url)
     base_urls = plan["base_urls"]
     if region not in base_urls:
         supported = ", ".join(sorted(base_urls))

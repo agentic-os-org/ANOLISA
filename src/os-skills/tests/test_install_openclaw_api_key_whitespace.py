@@ -118,6 +118,29 @@ class TestOpenClawApiKeyWhitespace(unittest.TestCase):
             self.ioc.preflight_model_call(good_coding, metadata)
         self.assertEqual(captured_headers.get("X-api-key"), "sk-sp-01")
 
+    def test_build_config_and_preflight_strip_base_url_and_reject_invalid_before_urlopen(self) -> None:
+        padded = self._parse_args(
+            "--billing", "coding", "--api-key", " \t sk-sp-01 \r\n",
+            "--base-url", " \t https://custom.example.invalid/apps/anthropic \r\n",
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            config, metadata = self.ioc.build_config(padded)
+        self.assertEqual(config["models"]["providers"]["bailian-coding-plan"]["baseUrl"], "https://custom.example.invalid/apps/anthropic")
+        self.assertEqual(metadata["base_url"], "https://custom.example.invalid/apps/anthropic")
+        captured_requests, response_mock = [], MagicMock()
+        response_mock.__enter__.return_value.read.return_value = b"{}"
+        with redirect_stdout(io.StringIO()), patch.object(
+            self.ioc.urllib.request, "urlopen",
+            side_effect=lambda req, timeout=0: (captured_requests.append((req.full_url, dict(req.header_items()))), response_mock)[1],
+        ):
+            self.ioc.preflight_model_call(padded, metadata)
+        self.assertEqual(captured_requests[0][0], "https://custom.example.invalid/apps/anthropic/v1/messages")
+        self.assertEqual(captured_requests[0][1].get("X-api-key"), "sk-sp-01")
+        for bad_url in ("   \t\n", "https://example.invalid/a\nb", "file:///etc/passwd", "http://:8080/v1"):
+            with self.subTest(bad_url=bad_url), patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as raised:
+                self.ioc.build_config(self._parse_args("--api-key", "sk-sp-01", "--base-url", bad_url))
+            self.assertIn("--base-url", str(raised.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
