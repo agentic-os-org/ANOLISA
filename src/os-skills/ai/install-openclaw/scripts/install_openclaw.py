@@ -1441,20 +1441,41 @@ def clear_openclaw_gateway_port(args):
 
 def print_gateway_logs(args):
     try:
+        # Without --quiet, even an empty journal can print "-- No entries --".
         result = run_command(
-            ["journalctl", "--user", "-u", "openclaw-gateway.service", "-n", "120", "--no-pager"],
+            [
+                "journalctl",
+                "--user",
+                "-u",
+                "openclaw-gateway.service",
+                "-n",
+                "120",
+                "--no-pager",
+                "--quiet",
+            ],
             check=False,
             timeout=args.gateway_status_timeout,
             capture_output=True,
         )
-        output = (result.stdout or "") + (result.stderr or "")
-        if output.strip():
-            print(output.strip())
-            return
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
+    except OSError as exc:
+        print(f"journalctl unavailable: {exc}", file=sys.stderr)
+    else:
+        journal = (result.stdout or "").strip()
+        warning = (result.stderr or "").strip()
+        if warning:
+            print(warning, file=sys.stderr)
+        if journal:
+            print(journal)
+            if result.returncode == 0:
+                return
 
-    log_tail = tail_file(expand_config_path(args.gateway_log))
+    try:
+        log_tail = tail_file(expand_config_path(args.gateway_log))
+    except OSError as exc:
+        print(f"Cannot read gateway log: {exc}", file=sys.stderr)
+        return
     if log_tail:
         print(log_tail)
 
