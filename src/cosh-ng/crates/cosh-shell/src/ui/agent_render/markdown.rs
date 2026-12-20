@@ -186,13 +186,13 @@ fn lines_from_markdown(text: &str) -> Vec<MarkdownLine> {
     while idx < raw_lines.len() {
         let raw = raw_lines[idx];
         let line = raw.trim_end();
-        if let Some(language) = code_fence_language(line) {
+        if let Some((opening_len, language)) = code_fence_opening(line) {
             if !lines.last().is_none_or(markdown_line_is_empty) {
                 lines.push(MarkdownLine::Text(inline_text("")));
             }
             let mut code_lines = Vec::new();
             idx += 1;
-            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx]) {
+            while idx < raw_lines.len() && !is_closing_code_fence(raw_lines[idx], opening_len) {
                 code_lines.push(raw_lines[idx].trim_end().to_string());
                 idx += 1;
             }
@@ -458,7 +458,7 @@ fn block_quote_item(line: &str) -> Option<String> {
 }
 
 fn starts_markdown_block(line: &str) -> bool {
-    code_fence_language(line).is_some()
+    code_fence_opening(line).is_some()
         || is_indented_code_line(line)
         || is_table_row(line)
         || block_quote_item(line).is_some()
@@ -492,14 +492,21 @@ fn heading(line: &str) -> Option<(usize, &str)> {
     }
 }
 
-fn code_fence_language(line: &str) -> Option<String> {
-    line.trim_start()
-        .strip_prefix("```")
-        .map(|language| language.trim().to_string())
+pub(super) fn code_fence_opening(line: &str) -> Option<(usize, String)> {
+    let trimmed = line.trim_start();
+    let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    if backticks < 3 {
+        return None;
+    }
+    let rest = &trimmed[backticks..];
+    if rest.contains('`') {
+        return None;
+    }
+    Some((backticks, rest.trim().to_string()))
 }
 
-fn is_closing_code_fence(line: &str) -> bool {
-    line.trim_start()
-        .strip_prefix("```")
-        .is_some_and(|rest| rest.trim().is_empty())
+pub(super) fn is_closing_code_fence(line: &str, opening_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
+    backticks >= opening_len && trimmed[backticks..].trim().is_empty()
 }
