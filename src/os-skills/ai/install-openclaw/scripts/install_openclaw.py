@@ -1839,7 +1839,7 @@ def install_tokenless_plugin(args):
             env=env,
             dry_run=args.dry_run,
         )
-    except subprocess.CalledProcessError as exc:
+    except (subprocess.CalledProcessError, OSError) as exc:
         print(f"  tokenless plugin installation failed: {exc}")
         print("  You can install it later with:")
         print(f"    ANOLISA_ADAPTER_DIR={adapter_dir} bash {install_script}")
