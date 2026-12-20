@@ -234,8 +234,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 now_ms,
             );
         };
-        let start_command =
-            provider_dispatch_command(actor_id, "start", approval_id, prepared.revision, now_ms)?;
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
+        let start_command = provider_dispatch_command(
+            actor_id,
+            "start",
+            approval_id,
+            prepared.revision,
+            dispatch_now_ms,
+        )?;
         let started = match self.coordinator.store.start_provider_permission_dispatch(
             &start_command,
             approval_id,
@@ -267,8 +274,20 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .resolve_provider_permission(&permission, runtime_decision);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        let dispatched_at_ms = match refreshed_now_ms(dispatch_now_ms)
+            .and_then(|ts| self.require_active_lease_time(ts).map(|()| ts))
+        {
+            Ok(ts) => ts,
+            Err(_) => {
+                return self.fail_unknown_provider_dispatch(
+                    runtime_lost_error(
+                        "provider_permission_lease_lost",
+                        "Provider permission response delivery lost its active lease",
+                    )?,
+                    dispatch_now_ms,
+                );
+            }
+        };
         if let Err(error) = dispatch {
             return self.fail_unknown_provider_dispatch(error, dispatched_at_ms);
         }
