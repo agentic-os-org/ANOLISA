@@ -82,7 +82,9 @@ def _separate_cell_paragraphs(body):
             if getattr(child, "name", None) != "p":
                 previous_paragraph = False
                 continue
-            if not child.get_text(strip=True):
+            if not child.get_text(strip=True) and not any(
+                img.get("src") for img in child.find_all("img")
+            ):
                 continue
             if previous_paragraph:
                 # A real HTML br is flattened by markdownify in inline mode.
