@@ -16,6 +16,7 @@ case "$*" in
         mkdir -p "$HOME/.qwenpaw/bin"
         printf '#!/bin/bash\necho qwenpaw fixture version\n' > "$HOME/.qwenpaw/bin/qwenpaw"
         chmod +x "$HOME/.qwenpaw/bin/qwenpaw"
+        echo "uv args: $*" >> "$TRACE"
         echo "uv installed qwenpaw" >> "$TRACE"
         ;;
     *) exit 94 ;;
@@ -25,7 +26,7 @@ esac
 
 @unittest.skipUnless(os.name == "posix" and Path("/bin/bash").is_file(), "bash required")
 class QwenPawUvPathTests(unittest.TestCase):
-    def run_steps(self, mode):
+    def run_steps(self, mode, virtual_env=None):
         lines = INSTALLER.read_text(encoding="utf-8").splitlines()
         first = next(i for i, line in enumerate(lines) if line.startswith('echo "[1/6]'))
         last = next(i for i, line in enumerate(lines) if line.startswith('echo "[3/6]'))
@@ -86,6 +87,7 @@ class QwenPawUvPathTests(unittest.TestCase):
                     "UV_FIXTURE": str(fake_uv),
                     "MODE": mode,
                     "TRACE": str(trace),
+                    **({"VIRTUAL_ENV": virtual_env} if virtual_env else {}),
                 },
                 capture_output=True,
                 text=True,
@@ -112,7 +114,14 @@ class QwenPawUvPathTests(unittest.TestCase):
                 result, trace = self.run_steps(mode)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
                 self.assertIn("uv installed qwenpaw", trace)
+                self.assertIn("--system", trace)
                 self.assertNotIn("unexpected fallback", trace)
+
+    def test_active_virtual_env_omits_system_flag(self):
+        result, trace = self.run_steps("existing", virtual_env="/tmp/fake-venv")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr + trace)
+        self.assertIn("uv installed qwenpaw", trace)
+        self.assertNotIn("--system", trace)
 
 
 if __name__ == "__main__":

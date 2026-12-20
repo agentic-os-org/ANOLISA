@@ -78,7 +78,11 @@ fi
 if command -v qwenpaw &>/dev/null; then
   echo "  qwenpaw 已安装: $(qwenpaw --version 2>/dev/null || echo '未知版本')"
 else
-  if "$uv_command" pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
+  uv_pip_args=(pip install qwenpaw)
+  if [ -z "${VIRTUAL_ENV:-}" ]; then
+    uv_pip_args+=(--system)
+  fi
+  if "$uv_command" "${uv_pip_args[@]}" --index-url https://mirrors.aliyun.com/pypi/simple/ 2>/dev/null; then
     echo "  安装完成 (阿里云镜像)"
   else
     echo "  阿里云镜像安装失败，尝试官方脚本..."
