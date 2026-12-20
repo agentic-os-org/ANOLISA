@@ -82,6 +82,10 @@ pub struct SessionStore {
     task_retention_ms: u64,
     task_budget_bytes: u64,
     last_budget_sweep_ms: AtomicU64,
+    #[cfg(test)]
+    persist_after_session_lock: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    clear_after_session_lock: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 pub(crate) struct CompactionLease<'a> {
@@ -167,7 +171,35 @@ impl SessionStore {
             task_retention_ms: TASK_RETENTION_DAYS.saturating_mul(MILLISECONDS_PER_DAY),
             task_budget_bytes: TASK_BUDGET_BYTES,
             last_budget_sweep_ms: AtomicU64::new(0),
+            #[cfg(test)]
+            persist_after_session_lock: None,
+            #[cfg(test)]
+            clear_after_session_lock: None,
         })
+    }
+
+    /// Runs `signal` in `persist` once the session lock is held, before the
+    /// budget lock is waited for. Tests synchronize on it instead of probing
+    /// the session lock, which is non-blocking and would fail the commit.
+    #[cfg(test)]
+    pub(crate) fn with_persist_after_session_lock(
+        mut self,
+        signal: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.persist_after_session_lock = Some(Box::new(signal));
+        self
+    }
+
+    /// Runs `signal` in `clear` after the session lock lookup and before the
+    /// budget lock is taken, which is the window a concurrent commit or
+    /// removal lands in.
+    #[cfg(test)]
+    pub(crate) fn with_clear_after_session_lock(
+        mut self,
+        signal: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.clear_after_session_lock = Some(Box::new(signal));
+        self
     }
 
     #[cfg(test)]
@@ -659,6 +691,10 @@ impl SessionStore {
             ));
         };
         let lock = self.scoped.acquire_lock(&directory, &session.session_id)?;
+        #[cfg(test)]
+        if let Some(signal) = self.persist_after_session_lock.as_ref() {
+            signal();
+        }
         let mut budget_lock = None;
         let result = (|| {
             budget_lock = Some(self.budget.lock()?);
@@ -1119,42 +1155,70 @@ impl SessionStore {
                 session_id: session_id.to_string(),
             });
         }
-        let _budget_lock = self.acquire_budget_lock()?;
-        let directory = self.scoped.directory(false)?;
-        let scoped_file = directory
-            .as_ref()
-            .map(|directory| self.scoped.open_session(directory, session_id))
-            .transpose()?
-            .flatten();
-        let scoped_exists = scoped_file.is_some();
-        let legacy = self.open_legacy_session(session_id)?;
-        if !scoped_exists && legacy.is_none() {
-            return Err(SessionError::NotFound {
-                session_id: session_id.to_string(),
-            });
-        }
-
-        let _scoped_lock = match (&directory, scoped_exists) {
-            (Some(directory), true) => Some(self.scoped.acquire_lock(directory, session_id)?),
-            _ => None,
-        };
-        let legacy = legacy
-            .map(|legacy| lock_legacy_session_file(legacy, session_id))
-            .transpose()?;
-        if let Some(legacy) = legacy {
-            remove_locked_legacy_session_file(legacy, session_id)?;
-        }
-        if scoped_exists {
-            let Some(directory) = directory.as_ref() else {
-                return Err(io_error(
-                    "remove scoped session",
-                    &self.base_dir,
-                    io::Error::other("session file has no pinned parent directory"),
-                ));
+        loop {
+            let directory = self.scoped.directory(false)?;
+            // Same order as `persist`: the session lock, then the per-user budget
+            // lock. A commit holds the session lock while it waits for the budget
+            // lock, so a clear that took the budget lock first would queue behind
+            // that commit and then fail the session lock it still owns. The
+            // unlocked lookup only decides whether a session lock is needed.
+            let scoped_lock = match directory.as_ref() {
+                Some(directory) if self.scoped.open_session(directory, session_id)?.is_some() => {
+                    Some(self.scoped.acquire_lock(directory, session_id)?)
+                }
+                _ => None,
             };
-            self.scoped.remove_session(directory, session_id)?;
+            #[cfg(test)]
+            if let Some(signal) = self.clear_after_session_lock.as_ref() {
+                signal();
+            }
+            let _budget_lock = self.acquire_budget_lock()?;
+            // The decision to remove is made under both locks. A session another
+            // holder removed in between is reported as missing, and the lock file
+            // this call created for it goes with that refusal.
+            let scoped_exists = directory
+                .as_ref()
+                .map(|directory| self.scoped.open_session(directory, session_id))
+                .transpose()?
+                .flatten()
+                .is_some();
+            if scoped_exists && scoped_lock.is_none() {
+                // A commit published the session after the lookup. `remove_session`
+                // requires its lock, so the budget lock is released and the attempt
+                // restarts in the session-lock-first order; if the commit still
+                // owns the lock, that restart reports the conflict instead of
+                // deleting underneath it.
+                continue;
+            }
+            let legacy = self.open_legacy_session(session_id)?;
+            if !scoped_exists && legacy.is_none() {
+                if let (Some(directory), Some(lock)) = (directory.as_ref(), scoped_lock.as_ref()) {
+                    self.scoped
+                        .remove_created_generation_lock(directory, session_id, lock)?;
+                }
+                return Err(SessionError::NotFound {
+                    session_id: session_id.to_string(),
+                });
+            }
+
+            let legacy = legacy
+                .map(|legacy| lock_legacy_session_file(legacy, session_id))
+                .transpose()?;
+            if let Some(legacy) = legacy {
+                remove_locked_legacy_session_file(legacy, session_id)?;
+            }
+            if scoped_exists {
+                let Some(directory) = directory.as_ref() else {
+                    return Err(io_error(
+                        "remove scoped session",
+                        &self.base_dir,
+                        io::Error::other("session file has no pinned parent directory"),
+                    ));
+                };
+                self.scoped.remove_session(directory, session_id)?;
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     fn parse_content(
