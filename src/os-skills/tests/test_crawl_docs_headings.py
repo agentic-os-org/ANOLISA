@@ -187,6 +187,25 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_heading_boundaries_stop_unmatched_backticks_while_prose_spans_wrap(self) -> None:
+        cases = [
+            (
+                "## **Use** `unmatched\nSee [guide ](https://example.com/after-heading) and `ok`",
+                "## Use `unmatched\nSee [guide](https://example.com/after-heading) and `ok`",
+            ),
+            (
+                "Intro `unmatched\n## **Next** [guide ](https://example.com/in-heading) and `ok`",
+                "Intro `unmatched\n## Next [guide](https://example.com/in-heading) and `ok`",
+            ),
+            (
+                "## **Guide**\nRun `cmd\n[keep ](https://example.com/code)` and [clean ](https://example.com/prose)",
+                "## Guide\nRun `cmd\n[keep ](https://example.com/code)` and [clean](https://example.com/prose)",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
