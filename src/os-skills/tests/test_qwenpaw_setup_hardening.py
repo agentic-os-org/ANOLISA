@@ -351,6 +351,31 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertEqual(_mode_of(pid_file), 0o600)
             self.assertTrue(int(pid_file.read_text(encoding="utf-8").strip()) > 1 and not list(qwenpaw_dir.glob(".qwenpaw.pid.*")))
 
+    def test_surrogate_rejection_preserves_existing_configs_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, stubs = Path(td) / "home", Path(td) / "stubs"
+            providers = home / ".qwenpaw.secret" / "providers"
+            previous = {
+                home / ".qwenpaw" / "config.json": b'{"channels": {"dingtalk": {"client_id": "keep"}}}\n',
+                providers / "builtin" / "dashscope.json": b'{"api_key": "sk-keep"}\n',
+                providers / "active_model.json": b'{"model": "keep"}\n',
+            }
+            for path, original in previous.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(original)
+                path.chmod(0o600)
+            _create_stubs(stubs)
+            res = subprocess.run(
+                ["bash", str(SETUP_SCRIPT), b"sk-\xff", b"ding-new", b"sec-new", b"qwen3-max"],
+                env={"HOME": str(home), "PATH": f"{stubs}:/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8"},
+                capture_output=True,
+                timeout=30,
+            )
+            stderr = res.stderr.decode("utf-8", "replace")
+            self.assertTrue(res.returncode != 0 and "Traceback (most recent call last)" not in stderr and "dashscope.json" in stderr)
+            for path, original in previous.items():
+                self.assertEqual((path.read_bytes(), _mode_of(path), list(path.parent.glob(f".{path.name}.*"))), (original, 0o600, []))
+
 
 if __name__ == "__main__":
     unittest.main()

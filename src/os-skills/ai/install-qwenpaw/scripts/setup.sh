@@ -133,13 +133,40 @@ import tempfile
 from pathlib import Path
 
 
+def _validate_utf8_strings(data, template: Path) -> None:
+    stack = [("$", data)]
+    while stack:
+        location, value = stack.pop()
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise SystemExit(
+                    f"{template}: invalid UTF-8 surrogate at {location}"
+                ) from exc
+        elif isinstance(value, dict):
+            for key, item in reversed(list(value.items())):
+                if isinstance(key, str):
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise SystemExit(
+                            f"{template}: invalid UTF-8 surrogate in key at {location}"
+                        ) from exc
+                child = f"{location}.{key}" if location != "$" else str(key)
+                stack.append((child, item))
+        elif isinstance(value, list):
+            for idx in range(len(value) - 1, -1, -1):
+                stack.append((f"{location}[{idx}]", value[idx]))
+
+
 def render_template(template: Path, assignments: dict) -> str:
-    if not template.is_file():
-        raise SystemExit(f"错误: 找不到模板文件 {template}")
     try:
+        if not template.is_file():
+            raise SystemExit(f"错误: 找不到模板文件 {template}")
         with template.open(encoding="utf-8-sig") as fh:
             data = json.load(fh)
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
         raise SystemExit(f"{template}: {exc}") from exc
 
     for dotted_key, env_var in assignments.items():
@@ -152,6 +179,7 @@ def render_template(template: Path, assignments: dict) -> str:
         if not isinstance(cursor, dict) or parts[-1] not in cursor:
             raise SystemExit(f"{template}: missing key path: {dotted_key}")
         cursor[parts[-1]] = os.environ[env_var]
+    _validate_utf8_strings(data, template)
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -177,12 +205,18 @@ configs = (
     ),
 )
 
+rendered_err_target = None
+rendered = []
 staged = {}
 try:
     for template, dest, assignments in configs:
+        rendered_err_target = dest
         if not dest.is_symlink() and dest.is_dir():
             raise SystemExit(f"错误: 配置文件路径是目录: {dest}")
-        payload = render_template(template, assignments)
+        rendered.append((dest, render_template(template, assignments)))
+
+    for dest, payload in rendered:
+        rendered_err_target = dest
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
@@ -201,14 +235,20 @@ try:
 
     # Each rename is atomic. A crash between renames can still leave a mixed set.
     for _, dest, _ in configs:
+        rendered_err_target = dest
         os.replace(staged[dest], dest)
         del staged[dest]
+except OSError as exc:
+    raise SystemExit(f"{rendered_err_target}: {exc}") from exc
 finally:
     for tmp_name in staged.values():
         try:
             os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
+        except OSError as unlink_err:
+            print(
+                f"警告: 清理临时配置文件失败 {tmp_name}: {unlink_err}",
+                file=sys.stderr,
+            )
 PY
 echo "  config.json 已写入"
 echo "  dashscope.json 已写入"
