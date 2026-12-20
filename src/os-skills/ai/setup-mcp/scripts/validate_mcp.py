@@ -119,6 +119,23 @@ def _backup_privately(src_path, dst_path):
                 pass
 
 
+def _ensure_backup_writable(config_path: str, backup_path: str) -> bool:
+    """Abort if a regular recovery backup exists; return True when absent."""
+    # Regular .bak files hold earlier recovery copies and must not be replaced;
+    # symlinks are replaced atomically without following their target.
+    try:
+        st = os.lstat(backup_path)
+    except FileNotFoundError:
+        return True
+    except OSError as err:
+        print(f"ERROR: Cannot back up {config_path}: {err}", file=sys.stderr)
+        sys.exit(1)
+    if not stat.S_ISLNK(st.st_mode):
+        print(f"ERROR: Cannot back up {config_path}: backup already exists at {backup_path}; refusing to overwrite it", file=sys.stderr)
+        sys.exit(1)
+    return False
+
+
 def _try_merge_lock(target: str) -> int:
     # Replacing the settings changes its inode. Keep the lock on an object
     # that survives publication, even when the destination is initially absent.
@@ -220,6 +237,7 @@ def merge(json_str, config_path):
 def _merge_locked(new: dict, config_path: str, target: str) -> dict:
     """Read the current settings only after the preceding writer has finished."""
     existing = {}
+    backup_path = None
     if os.path.exists(config_path):
         try:
             with open(config_path, "r", encoding="utf-8-sig") as f:
@@ -248,25 +266,11 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             # rewrite still replaces it, so preserve the raw bytes privately
             # (`0600` from creation) and atomically via `os.replace` so a
             # pre-existing `.bak` symlink cannot be overwritten with secrets.
+            # Validate the backup slot now, but defer writing until the new
+            # config is staged and synced so failed writes do not block retry.
             print(f"WARNING: Could not parse {config_path}: {e}", file=sys.stderr)
-            backup = f"{config_path}.bak"
-            # A regular .bak holds an earlier recovery copy; replacing it would
-            # destroy that copy before the caller can inspect this failure.
-            # Preserve both files and fail closed. Symlinks are still replaced
-            # atomically without following the link target (see below).
-            if os.path.lexists(backup) and not os.path.islink(backup):
-                print(
-                    f"ERROR: Cannot back up {config_path}: backup already exists at {backup}; "
-                    "refusing to overwrite it",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            try:
-                _backup_privately(config_path, backup)
-            except OSError as backup_error:
-                print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
-                sys.exit(1)
-            print(f"WARNING: Original kept at {backup}", file=sys.stderr)
+            backup_path = f"{config_path}.bak"
+            _ensure_backup_writable(config_path, backup_path)
         except OSError as e:
             print(f"ERROR: Cannot read {config_path}: {e}", file=sys.stderr)
             sys.exit(1)
@@ -333,8 +337,26 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             os.fsync(f.fileno())
         if keep_mode != 0o600 and not hasattr(os, "fchmod"):
             os.chmod(staging, keep_mode)
-        os.replace(staging, target)
-        staging = None
+        backup_created = False
+        if backup_path is not None:
+            backup_created = _ensure_backup_writable(config_path, backup_path)
+            try:
+                _backup_privately(config_path, backup_path)
+            except OSError as backup_error:
+                print(f"ERROR: Cannot back up {config_path}: {backup_error}", file=sys.stderr)
+                sys.exit(1)
+        try:
+            os.replace(staging, target)
+            staging = None
+        except OSError:
+            if backup_created:
+                try:
+                    os.remove(backup_path)
+                except OSError:
+                    pass
+            raise
+        if backup_path is not None:
+            print(f"WARNING: Original kept at {backup_path}", file=sys.stderr)
     except RecursionError as e:
         print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
