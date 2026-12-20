@@ -164,7 +164,7 @@ def merge(json_str, config_path):
         print("ERROR: No mcpServers found in input", file=sys.stderr)
         sys.exit(1)
     # Reject the entire update before touching the settings or their backup.
-    if not _check_servers(servers, warn_unsupported=False, check_args=False):
+    if not _check_servers(servers, warn_unsupported=False, check_args=True):
         sys.exit(1)
 
     # Follow an existing dotfile link, but replace a dangling link itself.
