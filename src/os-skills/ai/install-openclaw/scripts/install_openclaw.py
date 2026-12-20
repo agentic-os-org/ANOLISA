@@ -21,6 +21,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 
@@ -786,6 +787,15 @@ def _finite_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
         _reject_nonfinite(token)
+    # Rewriting an existing config must not change a number the user chose.
+    # Compare the decimal values as written: binary 0.1 is inexact, but the
+    # JSON writer emits "0.1" again, so it and equivalent spellings are safe.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise ValueError("JSON number would lose precision") from None
+    if original != Decimal(json.dumps(value)):
+        raise ValueError("JSON number would lose precision")
     return value
 
 

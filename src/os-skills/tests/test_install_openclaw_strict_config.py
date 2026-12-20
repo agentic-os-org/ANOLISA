@@ -162,6 +162,43 @@ class StrictConfigTests(unittest.TestCase):
                     set(self.root.iterdir()), {self.config, self.backup}
                 )
 
+    def test_floats_that_would_lose_precision_are_rejected(self) -> None:
+        # Finite tokens that the binary64 parse turns into a different number:
+        # rounding, overflow of the significand, and values that underflow.
+        for number in (
+            "0.1234567890123456789",
+            "9007199254740993.0",
+            "1e-400",
+            "-1e-400",
+            "4.9406564584124654e-324",
+            "2.2250738585072011e-308",
+            "1e-1000000000000",
+        ):
+            for value in (number, f'[{{"deep": [1, {number}]}}]'):
+                self._assert_rejected(
+                    f'{{"token": "{SECRET}", "privateName": {value}}}'.encode(),
+                    "precision",
+                )
+
+    def test_exact_float_spellings_still_merge(self) -> None:
+        # Equivalent spellings and extreme values that survive the JSON
+        # writer unchanged must keep working.
+        raw = (
+            b'{"token": "existing-secret-placeholder", '
+            b'"exact": [0.5, -0.0, 0e0, 5E-324, 1.7976931348623157e+308, '
+            b'-1.7976931348623157e+308, 1.0, 1e3, 100.0e-2, 0.0001]}'
+        )
+        self.config.write_bytes(raw)
+        result = self._install()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(
+            saved["exact"],
+            [0.5, -0.0, 0.0, 5e-324, 1.7976931348623157e308,
+             -1.7976931348623157e308, 1.0, 1e3, 1.0, 0.0001],
+        )
+        self.assertEqual(math.copysign(1.0, saved["exact"][1]), -1.0)
+
 
 if __name__ == "__main__":
     unittest.main()
