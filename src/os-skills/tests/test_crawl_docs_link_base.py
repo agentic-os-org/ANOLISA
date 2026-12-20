@@ -136,6 +136,23 @@ class CrawlDocsLinkBaseTests(unittest.TestCase):
                 targets, _ = self._crawl({"/old/start": (final, html)})
                 self.assertEqual(targets["/old/start"], _targets(final))
 
+    def test_angle_brackets_are_encoded_inside_angle_wrapped_destinations(self) -> None:
+        final = SITE + "/v2/docs/start"
+        html = (
+            '<div class="markdown-body">'
+            '<a href="a(b)&gt;c.html">1</a>'
+            '<img src="x(1)&lt;y&gt;.png" alt="i">'
+            "</div>"
+        )
+        targets, _ = self._crawl({"/old/start": (final, html)})
+        self.assertEqual(
+            targets["/old/start"],
+            [
+                f"<{SITE}/v2/docs/a(b)%3Ec.html>",
+                f"<{SITE}/v2/docs/x(1)%3Cy%3E.png>",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
