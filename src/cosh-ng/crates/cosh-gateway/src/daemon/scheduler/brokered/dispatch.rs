@@ -14,13 +14,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 .reject_replayed_brokered_dispatch(prepared, now_ms)
                 .map(Some);
         }
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
         let start_command = brokered_dispatch_command(
             actor_id,
             "start",
             BrokeredRuntimeDispatchKind::Acknowledgement,
             brokered,
             prepared.revision,
-            now_ms,
+            dispatch_now_ms,
         )?;
         let started = match self.coordinator.store.start_brokered_runtime_dispatch(
             &start_command,
@@ -43,8 +45,25 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .acknowledge_brokered_request(brokered, acknowledgement);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        let dispatched_at_ms = match refreshed_now_ms(dispatch_now_ms)
+            .and_then(|ts| self.require_active_lease_time(ts).map(|()| ts))
+        {
+            Ok(ts) => ts,
+            Err(_) => {
+                return self
+                    .fail_unknown_brokered_dispatch(
+                        actor_id,
+                        lease,
+                        &started,
+                        runtime_lost_error(
+                            "brokered_acknowledgement_lease_lost",
+                            "Runtime acknowledgement delivery lost its active lease",
+                        )?,
+                        dispatch_now_ms,
+                    )
+                    .map(Some);
+            }
+        };
         if let Err(error) = write {
             return self
                 .fail_unknown_brokered_dispatch(actor_id, lease, &started, error, dispatched_at_ms)
@@ -104,13 +123,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 .reject_replayed_brokered_dispatch(prepared, now_ms)
                 .map(Some);
         }
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
         let start_command = brokered_dispatch_command(
             actor_id,
             "start",
             BrokeredRuntimeDispatchKind::Result,
             brokered,
             prepared.revision,
-            now_ms,
+            dispatch_now_ms,
         )?;
         let started = match self.coordinator.store.start_brokered_runtime_dispatch(
             &start_command,
@@ -133,8 +154,25 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .deliver_brokered_result(brokered, delivery);
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        let dispatched_at_ms = match refreshed_now_ms(dispatch_now_ms)
+            .and_then(|ts| self.require_active_lease_time(ts).map(|()| ts))
+        {
+            Ok(ts) => ts,
+            Err(_) => {
+                return self
+                    .fail_unknown_brokered_dispatch(
+                        actor_id,
+                        lease,
+                        &started,
+                        runtime_lost_error(
+                            "brokered_result_lease_lost",
+                            "Runtime brokered result delivery lost its active lease",
+                        )?,
+                        dispatch_now_ms,
+                    )
+                    .map(Some);
+            }
+        };
         if let Err(error) = write {
             return self
                 .fail_unknown_brokered_dispatch(actor_id, lease, &started, error, dispatched_at_ms)
