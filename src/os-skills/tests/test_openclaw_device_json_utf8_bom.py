@@ -111,6 +111,18 @@ class TestOpenClawDeviceJsonUtf8Bom(unittest.TestCase):
                 self.assertFalse(self.device_auth.exists())
                 self.assertEqual(self.device_auth_bak.read_bytes(), raw)
 
+    def test_non_object_device_auth_does_not_crash_and_backs_up(self) -> None:
+        for raw in (b"[]", b'"text"', b"null", b"42"):
+            with self.subTest(raw=raw):
+                if self.device_auth_bak.exists():
+                    self.device_auth_bak.unlink()
+                self.device_auth.write_bytes(raw)
+                self.assertFalse(self.ioc.cached_operator_has_write_scope(self.args))
+                with redirect_stdout(io.StringIO()):
+                    self.ioc.clear_cached_operator_device_auth(self.args)
+                self.assertFalse(self.device_auth.exists())
+                self.assertEqual(self.device_auth_bak.read_bytes(), raw)
+
 
 if __name__ == "__main__":
     unittest.main()
