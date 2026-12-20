@@ -1649,7 +1649,9 @@ fn approval_details_panel_keeps_cjk_and_emoji_borders_aligned() {
 #[test]
 fn approval_details_panel_does_not_clip_exact_width_cjk_preview() {
     let renderer = RatatuiInlineRenderer::with_width(44);
-    let preview = "echo 中文测试中文测试中文测试中文END";
+    // 5 ("echo ") + 16*2 (CJK) + 3 ("END") = 40 display columns, matching inner.width (40)
+    // and exceeding the old inner.width.saturating_sub(2) (38) wrap limit.
+    let preview = "echo 中文测试中文测试中文测试中文测试END";
     let text = renderer
         .approval_details_panel_lines(ApprovalDetailsPanelModel {
             id: "req-fit",
