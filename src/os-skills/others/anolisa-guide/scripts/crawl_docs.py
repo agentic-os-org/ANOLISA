@@ -159,17 +159,21 @@ def extract_markdown(html, url, final_url=None):
     for element, attribute in (("a", "href"), ("img", "src")):
         for tag in markdown_body.find_all(element):
             target = tag.get(attribute)
-            if isinstance(target, str) and target:
-                try:
-                    resolved = urljoin(link_base, target).replace(" ", "%20")
-                except ValueError:
-                    # Keep malformed source targets rather than aborting the page.
-                    continue
-                # In Markdown's <...> form, parentheses are literal even when unpaired.
-                # Encode angle brackets so they cannot terminate the destination early.
-                if "(" in resolved or ")" in resolved:
-                    resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
-                tag[attribute] = resolved
+            if not isinstance(target, str):
+                continue
+            target = target.strip()
+            if not target:
+                continue
+            try:
+                resolved = urljoin(link_base, target).replace(" ", "%20")
+            except ValueError:
+                # Keep malformed source targets rather than aborting the page.
+                continue
+            # In Markdown's <...> form, parentheses are literal even when unpaired.
+            # Encode angle brackets so they cannot terminate the destination early.
+            if "(" in resolved or ")" in resolved:
+                resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
+            tag[attribute] = resolved
 
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
