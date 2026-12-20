@@ -63,6 +63,8 @@ enum SysomStreamError {
     ToolIdentityMissing { index: u32 },
     /// A later frame reported a different `id` or `function.name` for the index.
     ToolIdentityChanged { index: u32 },
+    /// `function` was present but not an object (or null).
+    FunctionWrongType { index: u32 },
     /// `function.arguments` was present but not a string.
     ArgumentsWrongType { index: u32 },
     /// Cumulative tool arguments stopped extending their previous snapshot.
@@ -142,6 +144,9 @@ impl std::fmt::Display for SysomStreamError {
             ),
             Self::ArgumentsWrongType { index } => {
                 write!(f, "SysOM stream: tool {index} arguments were not a string")
+            }
+            Self::FunctionWrongType { index } => {
+                write!(f, "SysOM stream: tool {index} function was not an object")
             }
             Self::ArgumentsRewritten {
                 index,
@@ -408,9 +413,18 @@ fn collect_tool_events(
             },
         };
 
+        // A missing or null `function` is "no snapshot in this frame", but a
+        // present non-object would hide both the name and the arguments behind
+        // `Value::get`, letting EOF close the tool call with incomplete input.
+        let function = match entry.get("function") {
+            None | Some(Value::Null) => None,
+            Some(function @ Value::Object(_)) => Some(function),
+            Some(_) => return Err(SysomStreamError::FunctionWrongType { index }),
+        };
+
         // As with `content`, a missing or empty arguments field is "no snapshot
         // in this frame" rather than a snapshot that shrank to nothing.
-        let arguments = match entry.get("function").and_then(|f| f.get("arguments")) {
+        let arguments = match function.and_then(|f| f.get("arguments")) {
             None | Some(Value::Null) => None,
             Some(Value::String(args)) if args.is_empty() => None,
             Some(Value::String(args)) => Some(args.as_str()),
@@ -418,7 +432,7 @@ fn collect_tool_events(
         };
 
         let id = identity_field(entry.get("id"), index)?;
-        let name = identity_field(entry.get("function").and_then(|f| f.get("name")), index)?;
+        let name = identity_field(function.and_then(|f| f.get("name")), index)?;
 
         match state.tool_mut(index) {
             // Core keys tool results by id and dispatches by name, so a slot that
