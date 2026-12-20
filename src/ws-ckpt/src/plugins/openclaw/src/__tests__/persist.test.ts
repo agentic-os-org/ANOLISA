@@ -1,11 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 vi.mock("node:fs");
-vi.mock("node:os", () => ({ default: { homedir: () => "/home/test" } }));
+vi.mock("node:os", () => ({ default: { homedir: () => "/home/test" }, tmpdir: () => "/tmp" }));
 
 import fs from "node:fs";
 import path from "node:path";
 import { loadPersistedConfig, persistConfig } from "../persist.js";
+import { PluginConfigManager } from "../config.js";
 
 const mockExistsSync = fs.existsSync as ReturnType<typeof vi.fn>;
 const mockReadFileSync = fs.readFileSync as ReturnType<typeof vi.fn>;
@@ -81,12 +82,38 @@ describe("loadPersistedConfig", () => {
   });
 
   it("filters non-string cronSchedules entries", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
     mockExistsSync.mockReturnValue(true);
     mockReadFileSync.mockReturnValue(
       JSON.stringify({ cronSchedules: ["0 * * * *", 123, null] })
     );
     const cfg = loadPersistedConfig();
     expect(cfg.cronSchedules).toEqual(["0 * * * *"]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain("[123]");
+    warnSpy.mockRestore();
+  });
+
+  it("warns when persisted cronSchedules [123] flows into PluginConfigManager", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ cronSchedules: [123] }));
+    const manager = new PluginConfigManager(loadPersistedConfig());
+    expect(manager.getConfig().cronSchedules).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain("[123]");
+    warnSpy.mockRestore();
+  });
+
+  it("warns when persisted non-array cronSchedules 42 flows into PluginConfigManager", () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockExistsSync.mockReturnValue(true);
+    mockReadFileSync.mockReturnValue(JSON.stringify({ cronSchedules: 42 }));
+    const manager = new PluginConfigManager(loadPersistedConfig());
+    expect(manager.getConfig().cronSchedules).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(warnSpy.mock.calls[0][0]).toContain("number");
+    warnSpy.mockRestore();
   });
 
   it("returns empty on read error", () => {

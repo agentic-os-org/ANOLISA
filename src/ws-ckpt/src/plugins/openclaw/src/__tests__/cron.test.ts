@@ -20,6 +20,8 @@ import { accessSync, statSync, mkdirSync, realpathSync, rmdirSync } from "fs";
 import { runCrontab } from "../commands.js";
 import {
   LOCK_DIR,
+  dedupeCronSchedules,
+  trimCronPadding,
   validateCronExpr,
   parseSchedulesUpdate,
   CrontabManager,
@@ -1022,5 +1024,75 @@ describe("withLock failure diagnostics", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+});
+
+describe("dedupeCronSchedules and CrontabManager.sync deduplication", () => {
+  it("trims only leading/trailing spaces and tabs without stripping newlines", () => {
+    expect(trimCronPadding("  \t0 * * * *\t  ")).toBe("0 * * * *");
+    expect(trimCronPadding("0 * * * *\n")).toBe("0 * * * *\n");
+    expect(trimCronPadding("\r0 * * * *")).toBe("\r0 * * * *");
+  });
+
+  it("deduplicates schedules by space/tab-trimmed expression while preserving first-seen order", () => {
+    expect(
+      dedupeCronSchedules([
+        "  30 2 * * *  ",
+        "0 * * * *",
+        "\t30 2 * * *\t",
+        "15 4 * * 1-5",
+        "0 * * * *",
+      ]),
+    ).toEqual(["30 2 * * *", "0 * * * *", "15 4 * * 1-5"]);
+  });
+
+  it("CrontabManager.sync emits each normalized schedule once in first-seen order", async () => {
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 1, stdout: "", stderr: "no crontab for user" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", [
+      "  0 * * * *  ",
+      "30 2 * * *",
+      "0 * * * *",
+      "\t30 2 * * *\t",
+      "45 5 * * 1-5",
+    ]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toMatch(/^0 \* \* \* \* /);
+    expect(lines[1]).toMatch(/^30 2 \* \* \* /);
+    expect(lines[2]).toMatch(/^45 5 \* \* 1-5 /);
+  });
+
+  it("CrontabManager.sync replaces existing duplicates and preserves unrelated crontab lines", async () => {
+    const existing = [
+      "# user backup job",
+      "10 3 * * * /usr/local/bin/backup.sh",
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+      '0 * * * * /usr/bin/ws-ckpt checkpoint -w \'/my/ws\' -s "cron-$(date +\\%s)" -m "scheduled snapshot" --metadata \'{"auto":true,"type":"cron"}\' >/dev/null 2>&1',
+    ].join("\n") + "\n";
+    let written = "";
+    mockRunCrontab.mockImplementation(async (args: string[], options?: { input?: string }) => {
+      if (args[0] === "-l") {
+        return { exitCode: 0, stdout: existing, stderr: "" };
+      }
+      written = options?.input ?? "";
+      return { exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const ok = await CrontabManager.sync("/my/ws", ["  0 * * * *  ", "0 * * * *"]);
+    expect(ok).toBe(true);
+    const lines = written.trim().split("\n");
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toBe("# user backup job");
+    expect(lines[1]).toBe("10 3 * * * /usr/local/bin/backup.sh");
+    expect(lines[2]).toMatch(/^0 \* \* \* \* /);
   });
 });

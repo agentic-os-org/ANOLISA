@@ -19,8 +19,21 @@ export const LOCK_DIR = join(
 );
 const SYNC_RETRIES = 3;
 
-function trimCronPadding(expr: string): string {
+export function trimCronPadding(expr: string): string {
   return expr.replace(/^[ \t]+|[ \t]+$/g, "");
+}
+
+export function dedupeCronSchedules(schedules: string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const entry of schedules) {
+    const normalized = trimCronPadding(entry);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+  return unique;
 }
 
 function scheduleIndex(schedules: string[], expr: string): number {
@@ -350,7 +363,7 @@ export class CrontabManager {
       const lines = await readCrontab();
       if (lines === null) return false;
       const kept = lines.filter((l) => !matchesWorkspace(l, workspace, target));
-      for (const s of schedules) {
+      for (const s of dedupeCronSchedules(schedules)) {
         kept.push(buildCronLine(target, s, binary));
       }
       return writeCrontab(kept);
