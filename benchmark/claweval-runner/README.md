@@ -127,6 +127,10 @@ ce-runner supports three task prefixes with different execution modes:
 | M | Multimodal | HTTP API first turn (image/video attachments) + sandbox container |
 | C | User Agent | Multi-round agent ↔ UserAgent dialogue loop |
 
+For an image prompt, the runner checks the gateway stream before accepting
+the session. A top-level error event fails the trial even under HTTP 200.
+A stream that ends before `[DONE]` also fails. The grader skips both cases.
+
 Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
 ID. If the continuation transcript is missing, the runner reports that failure.

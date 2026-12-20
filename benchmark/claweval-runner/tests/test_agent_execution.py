@@ -393,6 +393,7 @@ class TestFirstTurnWallClock:
 
         def finish_late():
             clock.now += 90  # stream completes 30s past the 60s deadline
+            return b"data: [DONE]\n\n"
 
         session_file, error = self._run(
             tmp_path, self._client_factory(finish_late), clock,

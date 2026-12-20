@@ -60,6 +60,43 @@ def _clear_agent_error() -> None:
 
 # ── HTTP API (multimodal) ────────────────────────────────────────────────────
 
+def _completion_error(response: httpx.Response) -> str:
+    """Check the gateway's terminal evidence before looking up its transcript."""
+    body = response.read()
+    media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type == "application/json":
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return "http_stream_incomplete"
+        if isinstance(payload, dict) and payload.get("error") is not None:
+            return "http_stream_error"
+        if not isinstance(payload, dict) or not payload.get("choices"):
+            return "http_stream_incomplete"
+        return ""
+
+    # OpenClaw can send a top-level error followed by [DONE] under HTTP 200.
+    # Split on SSE line endings only, keeping Unicode separators in model text.
+    try:
+        data = body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return "http_stream_incomplete"
+    data = data.replace("\r\n", "\n").replace("\r", "\n")
+    for event in data.split("\n\n"):
+        fields = [line[5:].lstrip(" ") for line in event.split("\n") if line.startswith("data:")]
+        if not fields:
+            continue
+        value = "\n".join(fields).strip()
+        if value == "[DONE]":
+            return ""
+        try:
+            payload = json.loads(value)
+        except ValueError:
+            return "http_stream_incomplete"
+        if isinstance(payload, dict) and payload.get("error") is not None:
+            return "http_stream_error"
+    return "http_stream_incomplete"
+
 def _run_first_turn_via_api(text: str,
                              image_attachments: list,
                              text_attachments: list,
@@ -217,7 +254,11 @@ def _run_first_turn_via_api(text: str,
                     },
                 ) as resp:
                     resp.raise_for_status()
-                    resp.read()
+                    failure = _completion_error(resp)
+                    if failure:
+                        _set_agent_error(failure)
+                        log(f"  [ERROR] Multimodal gateway failed: {failure}")
+                        return ""
             last_exc = None
             succeeded = True
             break
