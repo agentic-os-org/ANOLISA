@@ -156,7 +156,7 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         )
 
         with (
-            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}, clear=True),
             mock.patch.object(self.installer, "find_command", side_effect=fake_find),
             mock.patch.object(self.installer.os, "geteuid", return_value=1000),
             mock.patch.object(self.installer.subprocess, "run", side_effect=fake_run),
