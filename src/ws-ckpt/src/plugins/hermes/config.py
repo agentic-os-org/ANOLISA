@@ -3,7 +3,7 @@
 import os
 import sys
 from dataclasses import dataclass, field
-from typing import Any, List
+from typing import Any, List, Set
 
 # Message truncation length, hardcoded at 80 characters.
 MSG_TRUNCATE_LEN = 80
@@ -110,26 +110,42 @@ def load_config() -> HermesPluginConfig:
     auto_checkpoint = _parse_auto_checkpoint(raw_auto)
 
     # cronSchedules: yaml only (no env override)
-    from .cron import validate_cron_expr
+    from .cron import _trim_cron_padding, validate_cron_expr
     raw_cron = yaml_cfg.get("cronSchedules")
     cron_schedules: List[str] = []
     if isinstance(raw_cron, list):
         valid: List[str] = []
+        seen: Set[str] = set()
         skipped: List[Any] = []
         for entry in raw_cron:
             if isinstance(entry, str):
-                entry = entry.strip()
-                if not entry:
+                trimmed = _trim_cron_padding(entry)
+                if not trimmed:
                     continue
-                if validate_cron_expr(entry):
-                    valid.append(entry)
+                if validate_cron_expr(trimmed):
+                    if trimmed not in seen:
+                        seen.add(trimmed)
+                        valid.append(trimmed)
                 else:
                     skipped.append(entry)
             elif entry is not None:
                 skipped.append(entry)
         if skipped:
             emit_diagnostic(f"[ws-ckpt] Ignoring invalid cron expression(s): {skipped}")
+            if not valid:
+                emit_diagnostic(
+                    "[ws-ckpt] No valid cronSchedules remain; previously installed cron jobs may still be active. "
+                    "Verify the workspace and run cronSchedules set [] to clear them."
+                )
         cron_schedules = valid
+    elif raw_cron is not None:
+        emit_diagnostic(
+            f"[ws-ckpt] Ignoring non-list cronSchedules configuration: {type(raw_cron).__name__}"
+        )
+        emit_diagnostic(
+            "[ws-ckpt] No valid cronSchedules remain; previously installed cron jobs may still be active. "
+            "Verify the workspace and run cronSchedules set [] to clear them."
+        )
 
     return HermesPluginConfig(
         workspace=workspace,

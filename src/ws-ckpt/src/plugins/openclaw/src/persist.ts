@@ -27,7 +27,22 @@ export function loadPersistedConfig(): Partial<PluginConfig> {
     if (typeof parsed.autoCheckpoint === "boolean") result.autoCheckpoint = parsed.autoCheckpoint;
     if (typeof parsed.workspace === "string") result.workspace = parsed.workspace;
     if (Array.isArray(parsed.cronSchedules)) {
-      result.cronSchedules = parsed.cronSchedules.filter((e: unknown) => typeof e === "string");
+      const strings: string[] = [];
+      const skipped: unknown[] = [];
+      for (const entry of parsed.cronSchedules) {
+        if (typeof entry === "string") {
+          strings.push(entry);
+        } else if (entry !== null && entry !== undefined) {
+          skipped.push(entry);
+        }
+      }
+      if (skipped.length > 0) {
+        console.warn(`[ws-ckpt] Ignoring invalid cron expression(s) in ${p}: ${JSON.stringify(skipped)}`);
+      }
+      result.cronSchedules = strings;
+    } else if (parsed.cronSchedules !== undefined) {
+      const actualType = parsed.cronSchedules === null ? "null" : typeof parsed.cronSchedules;
+      console.warn(`[ws-ckpt] Ignoring non-array cronSchedules in ${p} (got ${actualType})`);
     }
     return result;
   } catch {
