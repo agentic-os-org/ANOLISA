@@ -357,6 +357,7 @@ JSONEOF
   local merge_rc=0
   CLAUDE_SETTINGS_API_KEY="$api_key" python3 - "$settings_file" "$backup" <<'PYEOF' || merge_rc=$?
 import json
+import math
 import os
 import stat
 import sys
@@ -436,6 +437,18 @@ def _unique_object(pairs):
     return obj
 
 
+def _reject_nonfinite(_token):
+    raise ValueError("non-finite JSON number")
+
+
+def _finite_float(token):
+    # 1e400 is valid JSON, but Python reads it as inf and would save Infinity.
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_nonfinite(token)
+    return value
+
+
 def merge():
     raw_existing = None
     try:
@@ -444,6 +457,8 @@ def merge():
         document = json.loads(
             raw_existing.decode("utf-8-sig"),
             object_pairs_hook=_unique_object,
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
         )
     except FileNotFoundError:
         document = {}
@@ -490,7 +505,9 @@ def merge():
         print(f"Existing settings backed up to {backup_path}")
 
     def dump_settings(handle):
-        json.dump(document, handle, indent=2, ensure_ascii=False)
+        json.dump(
+            document, handle, indent=2, ensure_ascii=False, allow_nan=False
+        )
         handle.write("\n")
 
     write_staged(target, "w", dump_settings, final_mode=keep_mode)
