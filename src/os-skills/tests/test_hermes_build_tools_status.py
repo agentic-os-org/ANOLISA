@@ -2,6 +2,7 @@
 """Do not report build tools installed when apt-get update or install fails."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -79,6 +80,41 @@ uv_stub() { return 0; }
                 )
                 self.assertIn("SUCCESS: Build tools installed", output)
                 self.assertNotIn("WARN: Failed to install build tools", output)
+
+    def _run_install_uv_stage(self, curl_body: str, tail: str = "") -> subprocess.CompletedProcess[str]:
+        source = SCRIPT.read_text(encoding="utf-8")
+        uv_start = source.index("install_uv() {")
+        uv_function = source[uv_start : source.index("\n}", uv_start) + 2]
+        with tempfile.TemporaryDirectory() as directory:
+            root, home, bindir = Path(directory), Path(directory) / "home", Path(directory) / "bin"
+            home.mkdir()
+            bindir.mkdir()
+            for tool in ("sh", "mkdir", "chmod", "cat"):
+                if resolved := shutil.which(tool):
+                    (bindir / tool).symlink_to(resolved)
+            curl_stub = bindir / "curl"
+            curl_stub.write_text("#!/bin/sh\n" + curl_body, encoding="utf-8")
+            curl_stub.chmod(0o755)
+            script = (
+                'set -e\nDISTRO=ubuntu\nlog_info() { echo "INFO: $*"; }\nlog_warn() { echo "WARN: $*"; }\n'
+                f'log_success() {{ echo "SUCCESS: $*"; }}\nlog_error() {{ echo "ERROR: $*"; }}\n{uv_function}\ninstall_uv\n{tail}'
+            )
+            return subprocess.run(["/bin/bash", "-c", script], cwd=root, env={"HOME": str(home), "PATH": str(bindir), "LC_ALL": "C"}, text=True, capture_output=True, timeout=10, check=False)
+
+    def test_uv_pipefail_stays_scoped_and_does_not_leak_to_later_stages(self) -> None:
+        curl_body = 'cat <<"EOF"\nmkdir -p "$HOME/.local/bin"\nprintf \'#!/bin/sh\\necho "uv 0.9.1"\\n\' > "$HOME/.local/bin/uv"\nchmod +x "$HOME/.local/bin/uv"\nEOF\n'
+        tail = 'if shopt -qo pipefail; then echo "PIPEFAIL_LEAKED=true"; else echo "PIPEFAIL_LEAKED=false"; fi\nfalse | true\necho "OUTER_PIPELINE_SURVIVED=true"\n'
+        result = self._run_install_uv_stage(curl_body, tail=tail)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SUCCESS: uv installed (uv 0.9.1)", result.stdout)
+        self.assertIn("PIPEFAIL_LEAKED=false", result.stdout)
+        self.assertIn("OUTER_PIPELINE_SURVIVED=true", result.stdout)
+
+    def test_failed_uv_download_never_reports_uv_installed_status(self) -> None:
+        result = self._run_install_uv_stage("exit 7\n")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ERROR: Failed to install uv", result.stdout)
+        self.assertNotIn("uv installed", result.stdout)
 
 
 if __name__ == "__main__":

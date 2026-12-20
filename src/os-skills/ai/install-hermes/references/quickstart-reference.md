@@ -16,6 +16,7 @@
 8. 配置全局 `hermes` 命令
 9. 引导 LLM Provider 配置
 
+- **uv 下载管道校验**：`install_uv()` 在独立子 shell 中启用 `set -o pipefail` 执行 `curl -LsSf https://astral.sh/uv/install.sh | sh`，确保网络、TLS 或 HTTP 错误直接触发“Failed to install uv”及手动安装提示，避免空输出被 `sh` 吞掉后误报未找到 `uv`，且不改变后续步骤的 shell 选项。
 - **pip 回退容错**：`uv pip install` 失败回退至 `pip` 时，可选的 `pip`/`setuptools`/`wheel` 自升级统一使用阿里云 PyPI 镜像；自升级失败（含 Termux 分支）仅打印告警并继续使用现有版本执行依赖安装，避免 `set -e` 在回退安装或错误提示前提前中止。
 
 ## config.yaml 配置结构
