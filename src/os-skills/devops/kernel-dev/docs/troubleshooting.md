@@ -260,6 +260,8 @@ top -n 1
 ./scripts/verify-env.sh
 ```
 
+When testing kernel modules with `./scripts/test-module.sh <module_name>`, Step 6 (`tail -n 10`) and Step 10 (`tail -n 5`) filter `dmesg` by bounded module token (including its underscore-normalized kernel name) before truncation so unrelated kernel log bursts do not hide module logs or match similarly named modules.
+
 ## Quick Recovery
 
 If build fails and you're not sure what went wrong:

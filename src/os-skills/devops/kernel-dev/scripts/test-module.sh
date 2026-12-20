@@ -27,6 +27,24 @@ shift
 # values containing *, ? or [] against the current directory.
 MODULE_PARAMS=("$@")
 
+# Filter dmesg by bounded module token before tail so unrelated kernel log
+# bursts do not hide module diagnostics or match similarly named modules.
+print_recent_dmesg() {
+    local tail_lines="$1"
+    local token_re matches
+    if [ "$KERNEL_MODULE_NAME" != "$MODULE_NAME" ]; then
+        token_re="(${MODULE_NAME}|${KERNEL_MODULE_NAME})"
+    else
+        token_re="$MODULE_NAME"
+    fi
+    matches="$(dmesg | grep -i -E -- "(^|[^[:alnum:]_-])${token_re}([^[:alnum:]_-]|$)" | tail -n "$tail_lines" || true)"
+    if [ -n "$matches" ]; then
+        printf '%s\n' "$matches"
+    else
+        echo "No logs found"
+    fi
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(dirname "$SCRIPT_DIR")"
 
@@ -135,7 +153,7 @@ echo ""
 
 # View kernel logs
 echo -e "${BLUE}Step 6: Kernel Logs (dmesg)${NC}"
-dmesg | tail -10 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 10
 echo ""
 
 # Test duration
@@ -162,7 +180,7 @@ echo ""
 
 # Final kernel logs
 echo -e "${BLUE}Step 10: Final Kernel Logs${NC}"
-dmesg | tail -5 | grep -i "$MODULE_NAME" || echo "No logs found"
+print_recent_dmesg 5
 echo ""
 
 # Summary
