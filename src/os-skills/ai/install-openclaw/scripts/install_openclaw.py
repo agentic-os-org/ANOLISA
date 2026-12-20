@@ -1161,15 +1161,20 @@ def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, captu
 
 
 def find_command(name, *, path_env=None):
+    if not name:
+        return ""
     raw_path = os.environ.get("PATH", "") if path_env is None else path_env
     search_dirs = raw_path.split(os.pathsep)
     search_dirs.extend(["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     for directory in search_dirs:
         if not directory:
             continue
-        candidate = Path(directory) / name
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
+        try:
+            candidate = Path(directory) / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+        except (OSError, ValueError):
+            continue
     return ""
 
 

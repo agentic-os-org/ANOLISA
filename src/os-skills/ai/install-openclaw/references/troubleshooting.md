@@ -52,6 +52,8 @@ If the script stops because the gateway port is used by a non-OpenClaw process, 
 
 Captured output from helper commands (`ps`, `fuser`, `lsof`, `journalctl`, and `openclaw` status or smoke checks) is decoded as UTF-8 with replacement characters (`U+FFFD`), so non-UTF-8 bytes in process arguments or gateway logs will not abort port cleanup or diagnostics.
 
+When resolving executables across `PATH` and the default system bin directories (`/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`), `find_command()` skips unreadable, unsearchable, or invalid entries (such as permission-denied directories, overly long paths, or NUL-containing entries) and continues probing later entries instead of aborting command discovery.
+
 When probing for the optional `tokenless` adapter (`ANOLISA_TOKENLESS_ADAPTER_DIR`, `/usr/share/anolisa/adapters/tokenless`, `~/.local/share/anolisa/adapters/tokenless`, or the source-tree relative `tokenless/adapters/tokenless` path), unreadable or unsearchable candidate paths are skipped cleanly instead of aborting installation. If `openclaw/scripts/install.sh` cannot be inspected (or is missing), the installer prints a diagnostic and returns without a retry command—fix directory permissions or pass `--skip-tokenless`. Only when launching `install.sh` fails does the installer print a shell-quoted `ANOLISA_ADAPTER_DIR=... bash ...` retry command.
 
 If `openclaw agent --message ...` prints `EMBEDDED FALLBACK`, do not count the model smoke test as healthy. Rerun the installer first so it can reset stale read-only local operator device state, then check whether the gateway itself is healthy:
