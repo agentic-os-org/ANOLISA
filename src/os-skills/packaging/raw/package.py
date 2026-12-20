@@ -24,6 +24,36 @@ def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Publish one release companion file without writing in place.
+
+    A retained snapshot made with ``cp -al`` shares the inode of each companion
+    file. Opening the destination directly with ``write_text`` would rewrite
+    the snapshot's bytes as well, leaving its archive hash and CycloneDX
+    metadata describing a newer build. Stage the content in the destination
+    directory and rename it over the destination instead, so existing hard
+    links keep the bytes they were published with (#13930).
+    """
+    fd, staged_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=path.parent
+    )
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+        try:
+            # mkstemp creates 0600; keep the published files readable like
+            # write_text did, and preserve the existing file's mode on rebuild.
+            mode = (path.stat().st_mode & 0o777) if path.exists() else 0o644
+            os.chmod(staged, mode)
+        except OSError:
+            pass
+        staged.replace(path)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
+
+
 def decode_git_path(raw: bytes) -> str:
     """Decode one NUL-delimited path from ``git ls-files -z``.
 
@@ -144,7 +174,7 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
                         tar.addfile(entry, io.BytesIO(data))
         staged.replace(archive)
     archive_hash = sha256(archive.read_bytes())
-    (output / f"{archive_name}.sha256").write_text(f"{archive_hash}  {archive_name}\n")
+    write_atomic(output / f"{archive_name}.sha256", f"{archive_hash}  {archive_name}\n")
     identity = f"os-skills-{version}-linux-{arch}-tar"
     components = [
         {
@@ -181,9 +211,12 @@ def package(source: Path, output: Path, version: str, arch: str, epoch: int) -> 
         + [{"ref": c["bom-ref"], "dependsOn": []} for c in components],
     }
     sbom_path = output / f"{archive_name}.cdx.json"
-    sbom_path.write_text(json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n")
-    (output / f"{sbom_path.name}.sha256").write_text(
-        f"{sha256(sbom_path.read_bytes())}  {sbom_path.name}\n"
+    write_atomic(
+        sbom_path, json.dumps(sbom, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    write_atomic(
+        output / f"{sbom_path.name}.sha256",
+        f"{sha256(sbom_path.read_bytes())}  {sbom_path.name}\n",
     )
     return archive
 
