@@ -1037,7 +1037,9 @@ install_python_packages() {
             log_info "Using ANDROID_API_LEVEL=$ANDROID_API_LEVEL for Android wheel builds"
         fi
 
-        "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel >/dev/null
+        if ! "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel >/dev/null; then
+            log_warn "Could not upgrade pip/setuptools/wheel; continuing with existing versions..."
+        fi
         if ! "$PIP_PYTHON" -m pip install -e '.[termux]' -c constraints-termux.txt; then
             log_warn "Termux feature install (.[termux]) failed, trying base install..."
             if ! "$PIP_PYTHON" -m pip install -e '.' -c constraints-termux.txt; then
@@ -1125,7 +1127,9 @@ install_python_packages() {
         --python "$PIP_PYTHON"; then
         log_warn "uv pip install failed, falling back to pip..."
         log_info "Upgrading pip..."
-        "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel -q
+        if ! "$PIP_PYTHON" -m pip install --upgrade pip setuptools wheel -i https://mirrors.aliyun.com/pypi/simple/ -q; then
+            log_warn "Could not upgrade pip/setuptools/wheel; continuing with existing versions..."
+        fi
         if ! "$PIP_PYTHON" -m pip install -e "$INSTALL_EXTRAS" -i https://mirrors.aliyun.com/pypi/simple/; then
             # Last resort: base install without any extras
             log_warn "Install with extras failed, trying base install..."

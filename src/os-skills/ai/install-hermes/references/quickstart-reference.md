@@ -16,6 +16,8 @@
 8. 配置全局 `hermes` 命令
 9. 引导 LLM Provider 配置
 
+- **pip 回退容错**：`uv pip install` 失败回退至 `pip` 时，可选的 `pip`/`setuptools`/`wheel` 自升级统一使用阿里云 PyPI 镜像；自升级失败（含 Termux 分支）仅打印告警并继续使用现有版本执行依赖安装，避免 `set -e` 在回退安装或错误提示前提前中止。
+
 ## config.yaml 配置结构
 
 Hermes 将配置分为两个文件：

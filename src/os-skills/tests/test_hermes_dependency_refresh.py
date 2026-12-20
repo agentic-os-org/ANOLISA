@@ -47,7 +47,9 @@ class HermesDependencyRefreshTest(unittest.TestCase):
             'case "$*" in\n'
             '  "-c import hermes_cli"|"-m pip check") exit 0 ;;\n'
             '  "-m pip install -e "*) echo "$4 $5 $6 $7" >> "$CALLS" ;;\n'
-            '  "-m pip install --upgrade "*) exit 0 ;;\n'
+            '  "-m pip install --upgrade "*)\n'
+            '    [ -n "${UPGRADE_CALLS:-}" ] && echo "$*" >> "$UPGRADE_CALLS"\n'
+            '    exit "${UPGRADE_FAIL:-0}" ;;\n'
             "  *) exit 10 ;;\n"
             "esac\n"
             'exit "$FAIL"\n'
@@ -150,3 +152,32 @@ install_deps
         self.publish("constraints-termux.txt", "example==1\n")
         self.assertEqual(self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"])
         self.assertEqual(self.rerun(distro="termux"), [])
+
+    def test_pip_upgrade_failure_keeps_mirror_fallback_and_pending_marker(self) -> None:
+        upgrade_log = self.root / "upgrade-calls"
+        self.publish("pyproject.toml", '[project]\ndependencies = ["example"]\n')
+        self.env.update(UPGRADE_CALLS=str(upgrade_log), UPGRADE_FAIL="1")
+        script = SCRIPT.read_text(encoding="utf-8").rstrip().removesuffix("main")
+        harness = script + "uv() { return 1; }\nUV_CMD=uv\nclone_repo\nsetup_venv\ninstall_deps\n"
+        mirror, pending = "https://mirrors.aliyun.com/pypi/simple/", self.checkout / "venv/.hermes-deps-pending"
+        for pip_fail in ("1", "0"):
+            self.calls.write_text("")
+            upgrade_log.write_text("")
+            result = subprocess.run(
+                ["bash", "-s", "--", "--dir", str(self.checkout), "--branch", "main"],
+                input=harness, env=dict(self.env, FAIL=pip_fail, DISTRO="test"),
+                cwd=self.root, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, int(pip_fail), result.stdout + result.stderr)
+            self.assertIn(f"-i {mirror}", upgrade_log.read_text())
+            self.assertIn("Could not upgrade pip/setuptools/wheel", result.stdout + result.stderr)
+            self.assertEqual(pending.exists(), pip_fail == "1")
+            expected = [f"-e . -i {mirror}"] * (2 if pip_fail == "1" else 1)
+            self.assertEqual(self.calls.read_text().splitlines(), expected)
+
+    def test_termux_pip_upgrade_failure_still_installs_with_constraints(self) -> None:
+        upgrade_log = self.root / "upgrade-termux-calls"
+        self.publish("constraints-termux.txt", "example==1\n")
+        self.env.update(UPGRADE_CALLS=str(upgrade_log), UPGRADE_FAIL="1")
+        self.assertEqual(self.rerun(distro="termux"), ["-e .[termux] -c constraints-termux.txt"])
+        self.assertNotIn("mirrors.aliyun.com", upgrade_log.read_text())
