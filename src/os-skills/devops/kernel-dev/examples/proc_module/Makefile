@@ -2,6 +2,7 @@ obj-m += proc_module.o
 
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+MAKEFILE_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))
 MODULE_NAME := proc_module
 PROC_NAME := hello_proc
 
@@ -40,6 +41,11 @@ unload:
 
 reload: unload install
 
+# Finish unloading before installing when reloading under -j.
+ifneq ($(filter reload,$(MAKECMDGOALS)),)
+install: unload
+endif
+
 status status-after-unload:
 	@echo "=== Module Status ==="
 	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
@@ -77,7 +83,13 @@ test: all install status
 	@echo "Reading /proc/$(PROC_NAME) (2nd read):"
 	@cat /proc/$(PROC_NAME)
 	@echo ""
-	@make status
+	@$(MAKE) -f "$(MAKEFILE_PATH)" KERNEL_DIR="$(KERNEL_DIR)" status
+
+# Order the test workflow under -j without changing standalone targets.
+ifneq ($(filter test,$(MAKECMDGOALS)),)
+install: all
+status: install
+endif
 
 unload-test: status unload status-after-unload
 
