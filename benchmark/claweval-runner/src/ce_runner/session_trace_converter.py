@@ -336,6 +336,18 @@ def _usage_count(usage: dict, field: str) -> int:
     return value
 
 
+def _trace_destination(output: Path, *inputs: str) -> Path:
+    """Follow output symlinks, but never publish a trace over its own inputs."""
+    target = output.resolve()
+    if target.exists():
+        if not target.is_file():
+            raise ValueError(f"Expected a regular trace output file: {output}")
+        for source in inputs:
+            if target.samefile(source):
+                raise ValueError(f"Trace output would overwrite input: {source}")
+    return target
+
+
 def convert_session_to_trace(
     session_path: str,
     task: dict,
@@ -355,6 +367,7 @@ def convert_session_to_trace(
 
     Returns metadata about the conversion.
     """
+    out_path = _trace_destination(Path(output_path), session_path)
     trace_id = str(uuid.uuid4())
     task_id = task.get("task_id", "unknown")
     model = "openclaw"
@@ -749,7 +762,8 @@ def convert_session_to_trace(
     })
 
     # Write output atomically so a mid-write failure never truncates a prior trace
-    out_path = Path(output_path)
+    # Only carry ordinary permission bits to the new inode.
+    mode = out_path.stat().st_mode & 0o777 if out_path.exists() else None
     out_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent)
@@ -760,6 +774,8 @@ def convert_session_to_trace(
             for event in output_events:
                 f.write(json.dumps(event, ensure_ascii=False) + "\n")
             f.flush()
+            if mode is not None:
+                os.chmod(tmp_name, mode)
             os.fsync(f.fileno())
         os.replace(tmp_name, out_path)
     except BaseException:
@@ -804,6 +820,14 @@ def main():
     parser.add_argument("--user-agent-done", action="store_true", help="UserAgent explicitly returned [DONE]")
     args = parser.parse_args()
 
+    inputs = [args.task_yaml]
+    if args.audit_data:
+        inputs.append(args.audit_data)
+    try:
+        destination = _trace_destination(Path(args.output), args.session, *inputs)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
     task = load_task_yaml(args.task_yaml)
     preloaded = None
     if args.audit_data:
@@ -811,7 +835,7 @@ def main():
             preloaded = json.load(f)
         if not isinstance(preloaded, dict):
             raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
-    meta = convert_session_to_trace(args.session, task, args.output,
+    meta = convert_session_to_trace(args.session, task, str(destination),
                                      mock_port_offset=args.mock_port_offset,
                                      preloaded_audit_data=preloaded,
                                      user_agent_rounds=args.user_agent_rounds,

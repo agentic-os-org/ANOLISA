@@ -1,0 +1,169 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+"""Conversion must preserve its inputs and publish only complete trace files."""
+
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+from ce_runner import session_trace_converter as converter
+
+
+@pytest.fixture
+def inputs(tmp_path):
+    session = tmp_path / "original.jsonl"
+    session.write_text(
+        '{"type":"session","id":"original-session"}\n'
+        '{"type":"message","message":{"role":"assistant","content":"ready"}}\n',
+        encoding="utf-8",
+    )
+    task = tmp_path / "task.yaml"
+    task.write_text("task_id: T001\n", encoding="utf-8")
+    audit = tmp_path / "audit.json"
+    audit.write_text('{"calendar":{"calls":[]}}', encoding="utf-8")
+    return session, task, audit
+
+
+def convert(inputs, output):
+    session, task, audit = inputs
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "ce_runner.session_trace_converter",
+            "--session",
+            str(session),
+            "--task-yaml",
+            str(task),
+            "--audit-data",
+            str(audit),
+            "--output",
+            str(output),
+        ],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+
+
+@pytest.mark.parametrize("index", [0, 1, 2], ids=["session", "task", "audit"])
+@pytest.mark.parametrize("alias", ["direct", "symlink", "hardlink"])
+def test_cli_rejects_output_aliasing_any_input(tmp_path, inputs, index, alias):
+    before = [file.read_bytes() for file in inputs]
+    output = tmp_path / "trace.jsonl"
+    if alias == "direct":
+        output = inputs[index]
+    elif alias == "symlink":
+        output.symlink_to(inputs[index].name)
+    else:
+        os.link(inputs[index], output)
+    result = convert(inputs, output)
+    assert result.returncode != 0
+    assert "overwrite" in result.stderr
+    assert [file.read_bytes() for file in inputs] == before
+    assert output.samefile(inputs[index])
+
+
+def test_output_parent_can_resolve_back_to_the_session(tmp_path, inputs):
+    source = inputs[0]
+    original = source.read_bytes()
+    alias = tmp_path / "pending" / ".." / source.name
+    result = convert(inputs, alias)
+    assert result.returncode != 0
+    assert "overwrite" in result.stderr
+    assert source.read_bytes() == original
+
+
+def test_direct_converter_does_not_replace_session(tmp_path, inputs):
+    source = inputs[0]
+    original = source.read_bytes()
+    with pytest.raises(ValueError, match="overwrite"):
+        converter.convert_session_to_trace(
+            str(source), {}, str(source), preloaded_audit_data={}
+        )
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_write_failure_never_publishes_partial_trace(
+    tmp_path, inputs, existing, monkeypatch
+):
+    output = tmp_path / "result.jsonl"
+    if existing:
+        output.write_bytes(b'{"type":"trace_end","task_score":1}\n')
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    encode = json.dumps
+
+    def fail_at_end(event, **kwargs):
+        if isinstance(event, dict) and event.get("type") == "trace_end":
+            raise OSError("fixture disk full")
+        return encode(event, **kwargs)
+
+    monkeypatch.setattr(converter.json, "dumps", fail_at_end)
+    with pytest.raises(OSError, match="fixture disk full"):
+        converter.convert_session_to_trace(
+            str(inputs[0]), {}, str(output), preloaded_audit_data={}
+        )
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("via_link", [False, True])
+def test_success_preserves_existing_target_mode(tmp_path, inputs, via_link):
+    target = tmp_path / "previous.jsonl"
+    target.write_text("previous\n")
+    target.chmod(0o640)
+    output = target
+    if via_link:
+        output = tmp_path / "latest.jsonl"
+        output.symlink_to(target.name)
+    before = set(tmp_path.iterdir())
+    result = convert(inputs, output)
+    assert result.returncode == 0, result.stderr
+    assert output.is_symlink() == via_link
+    assert target.stat().st_mode & 0o777 == 0o640
+    events = [json.loads(line) for line in target.read_text().splitlines()]
+    assert events[0]["type"] == "trace_start"
+    assert events[-1]["final_text"] == "ready"
+    assert events[-2]["type"] == "audit_snapshot"
+    assert set(tmp_path.iterdir()) == before
+
+
+def test_failed_sync_preserves_output_link_and_previous_trace(
+    tmp_path, inputs, monkeypatch
+):
+    target = tmp_path / "previous.jsonl"
+    target.write_bytes(b"previous\n")
+    target.chmod(0o640)
+    link = tmp_path / "latest.jsonl"
+    link.symlink_to(target.name)
+    before = set(tmp_path.iterdir())
+
+    def fail_sync(fd):
+        raise OSError("sync failed")
+
+    monkeypatch.setattr(converter.os, "fsync", fail_sync)
+    with pytest.raises(OSError, match="sync failed"):
+        converter.convert_session_to_trace(
+            str(inputs[0]), {}, str(link), preloaded_audit_data={}
+        )
+
+    assert link.is_symlink() and link.samefile(target)
+    assert target.read_bytes() == b"previous\n"
+    assert target.stat().st_mode & 0o777 == 0o640
+    assert set(tmp_path.iterdir()) == before
