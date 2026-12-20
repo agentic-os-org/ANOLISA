@@ -88,3 +88,19 @@ clone_repo
                     self.assertEqual(
                         (root / name / "config.yaml").read_bytes(), template
                     )
+
+    def test_rejects_missing_or_empty_option_values(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        harness = source.removesuffix("main") + "\nexit 0\n"
+        for flag in ("--branch", "--dir", "--hermes-home"):
+            for args in ([flag], [flag, ""]):
+                with self.subTest(args=args):
+                    result = subprocess.run(
+                        [BASH, "-s", "--", *args],
+                        input=harness.encode("utf-8"),
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    self.assertIn(f"{flag} requires a non-empty value", result.stderr.decode("utf-8"))
