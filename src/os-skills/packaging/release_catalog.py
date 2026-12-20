@@ -13,9 +13,15 @@ SKILL_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*"
 TABLE = re.compile(r"(?m)^[ \t]*\[")
 ADAPTER_SKILL = re.compile(r"\[\[adapters\.(openclaw|hermes)\.skills\]\][ \t]*(?:#.*)?")
 NAME = re.compile(
-    r"""(?m)^[ \t]*name[ \t]*=[ \t]*(?P<quote>["'])(?P<value>[A-Za-z0-9][A-Za-z0-9_.-]*)(?P=quote)[ \t]*(?:#.*)?$"""
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*["']([A-Za-z0-9][A-Za-z0-9_.-]*)["'][ \t]*(?:#.*)?$"""
 )
 SOURCE = re.compile(
+    r"""(?m)^[ \t]*source[ \t]*=[ \t]*["']\{datadir\}/skills/([A-Za-z0-9][A-Za-z0-9_.-]*)/["'][ \t]*(?:#.*)?$"""
+)
+STRICT_NAME = re.compile(
+    r"""(?m)^[ \t]*name[ \t]*=[ \t]*(?P<quote>["'])(?P<value>[A-Za-z0-9][A-Za-z0-9_.-]*)(?P=quote)[ \t]*(?:#.*)?$"""
+)
+STRICT_SOURCE = re.compile(
     r"""(?m)^[ \t]*source[ \t]*=[ \t]*(?P<quote>["'])\{datadir\}/skills/(?P<value>[A-Za-z0-9][A-Za-z0-9_.-]*)/(?P=quote)[ \t]*(?:#.*)?$"""
 )
 SKILLS_KEY = re.compile(
@@ -96,8 +102,8 @@ def release_manifest(text: str, released: List[Path]) -> str:
                     f"unsupported OS Skills adapter framework: {framework}"
                 )
         elif skill_table:
-            entry_names = [match.group("value") for match in NAME.finditer(contents)]
-            sources = [match.group("value") for match in SOURCE.finditer(contents)]
+            entry_names = [match.group("value") for match in STRICT_NAME.finditer(contents)]
+            sources = [match.group("value") for match in STRICT_SOURCE.finditer(contents)]
             if (
                 skill_table[1] != framework
                 or len(lines) != 2

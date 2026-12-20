@@ -65,8 +65,13 @@ class ReleaseCatalogQuoteMatchingTests(unittest.TestCase):
         )
         for label, manifest in cases:
             with self.subTest(case=label):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "invalid OS Skills adapter entry"):
                     self.catalog.release_manifest(manifest, self.released)
+
+    def test_name_and_source_findall_preserve_string_return_contract(self) -> None:
+        snippet = 'name = "qwenpaw-usage"\nsource = "{datadir}/skills/qwenpaw-usage/"\n'
+        self.assertEqual(self.catalog.NAME.findall(snippet), ["qwenpaw-usage"])
+        self.assertEqual(self.catalog.SOURCE.findall(snippet), ["qwenpaw-usage"])
 
     def test_accepts_distinct_balanced_quote_styles_per_field(self) -> None:
         manifest = (
