@@ -76,6 +76,40 @@ class OpenClawConfigReadOSErrorTest(unittest.TestCase):
             apply_config({"plugins": {"allow": ["demo"]}}, config_path)
         self.assertIn('"demo"', config_path.read_text(encoding="utf-8"))
 
+    def test_unsearchable_parent_or_stat_permission_error_exits_cleanly(self) -> None:
+        apply_config = runpy.run_path(str(SCRIPT))["apply_config"]
+        config_path = self.root / "openclaw.json"
+        config_path.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
+
+        # On unpatched main, config_path.exists() ran before the try block and
+        # raised PermissionError from stat() when a parent directory was
+        # readable (0400) but not searchable, or when Path.exists/stat failed.
+        with (
+            mock.patch.object(Path, "exists", side_effect=PermissionError(13, "Permission denied")),
+            mock.patch.object(Path, "read_bytes", side_effect=PermissionError(13, "Permission denied")),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(SystemExit, "Cannot read OpenClaw config"):
+                apply_config({"plugins": {"allow": ["demo"]}}, config_path)
+
+        if os.name == "posix" and os.geteuid() != 0:
+            locked_dir = self.root / "unsearchable"
+            locked_dir.mkdir(mode=0o700)
+            locked_cfg = locked_dir / "openclaw.json"
+            locked_cfg.write_text('{"gateway": {"mode": "local"}}', encoding="utf-8")
+            os.chmod(locked_dir, 0o400)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(SystemExit, "Cannot read OpenClaw config"):
+                        apply_config({"plugins": {"allow": ["demo"]}}, locked_cfg)
+            finally:
+                os.chmod(locked_dir, 0o700)
+
+        # Lock must be released so a subsequent readable call succeeds.
+        with contextlib.redirect_stdout(io.StringIO()):
+            apply_config({"plugins": {"allow": ["demo"]}}, config_path)
+        self.assertIn('"demo"', config_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

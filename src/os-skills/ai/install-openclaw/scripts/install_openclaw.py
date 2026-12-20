@@ -793,20 +793,24 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
     """Read only after acquiring the lock and publish before releasing it."""
     existing = {}
     raw_existing = None
-    if config_path.exists():
+    try:
+        raw_existing = config_path.read_bytes()
+    except FileNotFoundError:
+        raw_existing = None
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot read OpenClaw config {config_path}: {exc}. "
+            "Fix the path or permissions, then rerun the installer."
+        ) from exc
+
+    if raw_existing is not None:
         try:
-            raw_existing = config_path.read_bytes()
             existing = json.loads(
                 raw_existing.decode("utf-8-sig"),
                 object_pairs_hook=_unique_object,
                 parse_constant=_reject_nonfinite,
                 parse_float=_finite_float,
             )
-        except OSError as exc:
-            raise SystemExit(
-                f"Cannot read OpenClaw config {config_path}: {exc}. "
-                "Fix the path or permissions, then rerun the installer."
-            ) from exc
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         except ValueError as exc:
