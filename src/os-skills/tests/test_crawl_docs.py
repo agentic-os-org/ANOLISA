@@ -210,6 +210,31 @@ CACHED_VALID_MD = (
 
 
 class CrawlDocsDestinationTests(unittest.TestCase):
+
+    def test_table_images_keep_their_sources_and_links(self) -> None:
+        crawler = _load_crawl_docs()
+        if not hasattr(crawler.markdownify, "MarkdownConverter"):
+            self.skipTest("requires markdownify")
+
+        table = (
+            '<table><tr><th><img src="status.png" alt="Status"></th></tr>'
+            '<tr><td><p><a href="manual"><span>'
+            '<img src="/fig 1.png" alt="" title="CLI | options">'
+            "</span></a></p></td></tr></table>"
+        )
+        for example in ("", "<pre>example</pre>"):
+            with self.subTest(example=example):
+                html = f'<div class="markdown-body">{table}{example}</div>'
+                content = crawler.extract_markdown(html, "/docs/index")["content"]
+                self.assertIn(
+                    "![Status](https://help.aliyun.com/docs/status.png)", content
+                )
+                self.assertIn(
+                    r'[![](https://help.aliyun.com/fig%201.png "CLI \| options")]'
+                    "(https://help.aliyun.com/docs/manual)",
+                    content,
+                )
+
     def test_parentheses_in_link_and_image_targets(self) -> None:
         crawler = _load_crawl_docs()
         html = (
