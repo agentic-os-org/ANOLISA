@@ -77,8 +77,48 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                 result = self.run_catalog(
                     "stage", str(self.source), str(destination), "--layout", "flat"
                 )
-                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("symlink", result.stderr)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(str(link), result.stderr)
+                self.assertEqual(list(outside.iterdir()), [])
+
+    def test_stage_allows_symlinked_prefix_and_matches_relative_paths(self) -> None:
+        alias = self.source.parent / f"{self.source.name}-alias"
+        alias.symlink_to(self.source)
+        self.addCleanup(alias.unlink)
+
+        # Positive case: staging beneath a legitimate symlinked base prefix succeeds.
+        for destination in (alias / "flat-abs", Path("flat-rel")):
+            with self.subTest(positive=destination):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "stage", str(alias), str(destination), "--layout", "flat"],
+                    cwd=str(alias),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((self.source / destination.name / "released" / "SKILL.md").is_file())
+
+        # Negative case: symlinked descendants below the trusted prefix fail identically
+        # for both absolute and relative destination paths.
+        outside = self.source / "outside-prefix"
+        outside.mkdir()
+        link = self.source / "bad-link"
+        link.symlink_to(outside)
+        for destination, expected_link in (
+            (alias / "bad-link" / "nested" / "stage", alias / "bad-link"),
+            (Path("bad-link/nested/stage"), link),
+        ):
+            with self.subTest(negative=destination):
+                result = subprocess.run(
+                    [sys.executable, str(SCRIPT), "stage", str(alias), str(destination), "--layout", "flat"],
+                    cwd=str(alias),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(str(expected_link), result.stderr)
                 self.assertEqual(list(outside.iterdir()), [])
 
     def test_missing_action_reports_usage(self) -> None:

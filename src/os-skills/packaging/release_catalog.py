@@ -2,10 +2,11 @@
 """Select the Skill directories and adapter entries used by default delivery."""
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
-from typing import List
+from typing import List, Optional, Tuple
 
 
 CATALOG = Path("packaging/released-skills.txt")
@@ -119,14 +120,56 @@ def release_manifest(text: str, released: List[Path]) -> str:
     return "".join(output)
 
 
-def _reject_symlink_components(destination: Path) -> None:
-    parts = destination.parts
-    if destination.is_absolute():
-        current = Path(destination.anchor)
-        parts = parts[1:]
+def _match_base_prefix(base: Path, dest_abs: Path) -> Optional[Tuple[Path, Tuple[str, ...]]]:
+    base_parts = base.parts
+    dest_parts = dest_abs.parts
+    if len(dest_parts) >= len(base_parts) and dest_parts[: len(base_parts)] == base_parts:
+        return base, dest_parts[len(base_parts) :]
+    try:
+        base_resolved = base.resolve()
+    except OSError:
+        return None
+    current = Path(dest_abs.anchor)
+    for index, part in enumerate(dest_parts[1:], start=1):
+        current = current / part
+        try:
+            if current.resolve() == base_resolved:
+                return current, dest_parts[index + 1 :]
+        except OSError:
+            return None
+    return None
+
+
+def _reject_symlink_components(source: Path, destination: Path) -> None:
+    cwd = Path.cwd()
+    dest_abs = destination if destination.is_absolute() else cwd / destination
+    source_abs = source if source.is_absolute() else cwd / source
+
+    match = None
+    for base in (source_abs, cwd):
+        match = _match_base_prefix(base, dest_abs)
+        if match is not None:
+            break
+
+    if match is None:
+        common_parts = ()  # type: Tuple[str, ...]
+        for base in (source_abs, cwd):
+            try:
+                common = Path(os.path.commonpath([str(base), str(dest_abs)]))
+            except ValueError:
+                continue
+            if len(common.parts) > 1 and len(common.parts) > len(common_parts):
+                common_parts = common.parts
+        if common_parts:
+            current = Path(*common_parts)
+            remaining = dest_abs.parts[len(common_parts) :]
+        else:
+            current = dest_abs.parent
+            remaining = (dest_abs.name,) if dest_abs.name else ()
     else:
-        current = Path()
-    for part in parts:
+        current, remaining = match
+
+    for part in remaining:
         if part in ("", "."):
             continue
         current = current / part
@@ -137,7 +180,7 @@ def _reject_symlink_components(destination: Path) -> None:
 
 
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
-    _reject_symlink_components(destination)
+    _reject_symlink_components(source, destination)
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")
