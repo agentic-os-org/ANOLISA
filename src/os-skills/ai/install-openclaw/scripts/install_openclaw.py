@@ -1980,8 +1980,11 @@ def find_tokenless_adapter_dir():
         if not candidate:
             continue
         p = Path(candidate)
-        if p.is_dir() and (p / "manifest.json").is_file():
-            return p
+        try:
+            if p.is_dir() and (p / "manifest.json").is_file():
+                return p
+        except OSError:
+            continue
     return None
 
 
@@ -2001,7 +2004,12 @@ def install_tokenless_plugin(args):
         return
 
     install_script = adapter_dir / "openclaw" / "scripts" / "install.sh"
-    if not install_script.is_file():
+    try:
+        has_install_script = install_script.is_file()
+    except OSError as exc:
+        print(f"  cannot inspect tokenless install script {install_script}: {exc}")
+        return
+    if not has_install_script:
         print(f"  tokenless install script not found: {install_script}")
         return
 
@@ -2019,7 +2027,10 @@ def install_tokenless_plugin(args):
     except (subprocess.CalledProcessError, OSError) as exc:
         print(f"  tokenless plugin installation failed: {exc}")
         print("  You can install it later with:")
-        print(f"    ANOLISA_ADAPTER_DIR={adapter_dir} bash {install_script}")
+        print(
+            f"    ANOLISA_ADAPTER_DIR={shlex.quote(str(adapter_dir))} "
+            f"bash {shlex.quote(str(install_script))}"
+        )
 
 
 def install_dingtalk_plugin(args):
