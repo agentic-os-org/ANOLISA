@@ -157,6 +157,30 @@ def check_venv() -> bool:
         return False
 
 
+def _extract_stream_text(value: object) -> str:
+    """提取子进程输出流中的可见诊断文本。"""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace").strip()
+    if isinstance(value, str):
+        return value.strip()
+    return ""
+
+
+def _format_setup_env_failure(result: subprocess.CompletedProcess) -> str:
+    """构造非空的 setup_env.py 失败诊断，优先 stderr 并回退 stdout。"""
+    stderr_text = _extract_stream_text(getattr(result, "stderr", ""))
+    stdout_text = _extract_stream_text(getattr(result, "stdout", ""))
+    detail = stderr_text or stdout_text
+    if result.returncode != 0:
+        if detail:
+            return detail if detail.startswith("[失败]") else f"[失败] {detail}"
+        return f"[失败] setup_env.py 执行失败（退出码 {result.returncode}，无错误输出）"
+    fallback = "setup_env.py 返回 0，但虚拟环境验证未通过（请检查虚拟环境目录与依赖安装）"
+    if detail:
+        return f"[失败] {fallback}：{detail}"
+    return f"[失败] {fallback}"
+
+
 def ensure_venv() -> Path | None:
     """确保虚拟环境存在，不存在则自动创建"""
     if check_venv():
@@ -183,9 +207,8 @@ def ensure_venv() -> Path | None:
         if result.returncode == 0 and check_venv():
             print("[虚拟环境] 创建成功，后续可直接复用")
             return get_venv_python()
-        else:
-            print(f"[失败] {result.stderr}")
-            return None
+        print(_format_setup_env_failure(result))
+        return None
             
     except Exception as e:
         print(f"[异常] {e}")
