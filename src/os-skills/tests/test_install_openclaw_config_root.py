@@ -143,6 +143,28 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
         self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
         self.assertFalse(self.backup_path.exists())
 
+    def test_invalid_token_bounds_fail_before_touching_existing_config(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        for extra_flags, expected_flag in (
+            (["--context-window", "0"], "--context-window"), (["--max-tokens", "-1"], "--max-tokens"),
+            (["--model-id", "custom-lab", "--context-window", "32768"], "--max-tokens"),
+        ):
+            argv = ["install_openclaw.py", "--api-key", "test-placeholder-key", *extra_flags]
+            with self.subTest(extra_flags=extra_flags), patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as raised:
+                self.ioc.build_config(self.ioc.parse_args())
+            self.assertIn(expected_flag, str(raised.exception))
+            self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+            self.assertFalse(self.backup_path.exists())
+        builtin_argv = ["install_openclaw.py", "--api-key", "test-placeholder-key", "--context-window", "32768"]
+        with patch.object(sys, "argv", builtin_argv), patch.dict(os.environ, {}, clear=True):
+            generated, _metadata = self.ioc.build_config(self.ioc.parse_args())
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(generated, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["gateway"]["port"], 18789)
+        self.assertEqual(merged["models"]["providers"]["bailian"]["models"][0]["contextWindow"], 1000000)
+
 
 if __name__ == "__main__":
     unittest.main()
