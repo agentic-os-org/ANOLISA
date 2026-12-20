@@ -29,6 +29,8 @@ description: One-click installation and configuration of Hermes Agent by Nous Re
 git --version   # 必须可用
 ```
 
+> `install.sh` 会直接校验 `git --version` 的退出状态与版本号输出；若检测到损坏的 `git` 二进制或未安装 Xcode Command Line Tools 的 macOS `/usr/bin/git` 占位 shim，会给出对应平台的安装指引并中止，避免误判为已就绪。
+
 ### 执行安装
 
 ```bash

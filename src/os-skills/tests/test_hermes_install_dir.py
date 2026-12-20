@@ -148,3 +148,27 @@ clone_repo
                     parsed = self._run_path_probe(root, args, extra_env, body)
                     self.assertEqual(Path(parsed["HOME"]).resolve(), custom_home)
                     self.assertEqual(Path(parsed["DIR"]).resolve(), custom_dir)
+
+    def test_check_git_rejects_broken_shim_before_clone_with_custom_dirs(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        harness = (
+            source.removesuffix("main")
+            + '\nOS="macos"\nDISTRO="macos"\n'
+            + 'git() { echo "xcode-select: missing developer tools" >&2; return 1; }\n'
+            + 'check_git\necho "REACHED_AFTER_CHECK_GIT"\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            custom_home, custom_dir = root / "custom home", root / "custom checkout"
+            result = subprocess.run(
+                [BASH, "-s", "--", "--hermes-home", str(custom_home), "--dir", str(custom_dir)],
+                cwd=root, input=harness.encode("utf-8"), capture_output=True,
+                env={"HOME": str(root), "PATH": os.environ["PATH"]}, timeout=15, check=False,
+            )
+            stdout = result.stdout.decode("utf-8")
+            self.assertEqual(result.returncode, 1, stdout + result.stderr.decode("utf-8"))
+            self.assertNotIn("REACHED_AFTER_CHECK_GIT", stdout)
+            self.assertIn("Git on PATH is not usable", stdout)
+            self.assertIn("xcode-select --install", stdout)
+            self.assertFalse(custom_dir.exists())
