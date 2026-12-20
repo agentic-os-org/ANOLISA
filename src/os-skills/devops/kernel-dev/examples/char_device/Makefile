@@ -2,6 +2,7 @@ obj-m += char_device.o
 
 KERNEL_DIR := /lib/modules/$(shell uname -r)/build
 MODULE_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+MAKEFILE_PATH := $(abspath $(lastword $(MAKEFILE_LIST)))
 MODULE_NAME := char_device
 DEVICE_NAME := chardev
 
@@ -39,6 +40,11 @@ unload:
 	sudo rmmod $(MODULE_NAME) || true
 
 reload: unload install
+
+# Finish unloading before installing when reloading under -j.
+ifneq ($(filter reload,$(MAKECMDGOALS)),)
+install: unload
+endif
 
 status status-after-unload:
 	@echo "=== Module Status ==="
@@ -80,7 +86,13 @@ test: all install status
 	@echo "Reading back:"
 	@sudo cat /dev/$(DEVICE_NAME) || echo "Read back failed"
 	@echo ""
-	@make status
+	@$(MAKE) -f "$(MAKEFILE_PATH)" KERNEL_DIR="$(KERNEL_DIR)" status
+
+# Order the test workflow under -j without changing standalone targets.
+ifneq ($(filter test,$(MAKECMDGOALS)),)
+install: all
+status: install
+endif
 
 unload-test: status unload status-after-unload
 

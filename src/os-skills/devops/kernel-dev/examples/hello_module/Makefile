@@ -40,6 +40,11 @@ unload:
 
 reload: unload install
 
+# Finish unloading before installing when reloading under -j.
+ifneq ($(filter reload,$(MAKECMDGOALS)),)
+install: unload
+endif
+
 status status-after-unload:
 	@echo "=== Module Status ==="
 	@if lsmod | grep -q "^$(MODULE_NAME) "; then \
