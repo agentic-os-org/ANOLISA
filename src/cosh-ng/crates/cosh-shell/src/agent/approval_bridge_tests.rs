@@ -950,6 +950,69 @@ fn auto_mode_preloaded_trust_key_does_not_auto_approve_high_risk() {
     assert!(state.control.shell_handoff().approved_is_empty());
 }
 
+#[test]
+fn auto_mode_flushes_queued_blocked_approvals_before_an_early_return() {
+    // A high-risk request queued earlier in the batch must still reach its
+    // card when a later event ends the batch early (here: the readonly
+    // compound executor), because the caller stops on `Ok(true)` and no
+    // later pass paints a control-protocol tool call again.
+    let dir = tempfile::tempdir().expect("isolated execution cwd");
+    let cwd = dir.path().display().to_string();
+    let adapter = AdapterInstance::QwenCli(QwenCliAdapter::default());
+    let audit_root = unique_audit_root("queued-blocked-flush");
+    let mut state = InlineState {
+        approval_mode: CoshApprovalMode::Auto,
+        audit: Some(crate::journal::audit::ShellAuditRecorder::test_with_root(
+            audit_root.path(),
+        )),
+        ..InlineState::default()
+    };
+    state.control.trust.trust_session_command(
+        crate::approval::handoff::trust_key_from_command("reboot").expect("trust key"),
+    );
+    let mut run_request = compound_run_request();
+    run_request.command_block.cwd = cwd.clone();
+    run_request.command_block.end_cwd = cwd.clone();
+    let governed = [
+        compound_tool_call_event("reboot"),
+        compound_tool_call_event("pwd && df -h"),
+    ];
+    let mut output = Vec::new();
+
+    crate::agent::events::render_agent_structured_events(
+        &mut state,
+        &governed,
+        Some(&run_request),
+        AgentRunOrigin::Standard,
+        &mut output,
+        &adapter,
+    )
+    .expect("render mixed auto batch");
+
+    let blocked = state
+        .approvals
+        .requests
+        .iter()
+        .find(|request| request.preview.contains("reboot"))
+        .expect("high-risk request recorded");
+    assert_eq!(blocked.status, ApprovalRequestStatus::Pending);
+    assert_eq!(
+        state
+            .approvals
+            .requests
+            .iter()
+            .filter(|request| request.status == ApprovalRequestStatus::Approved)
+            .count(),
+        1,
+        "the readonly compound must still execute through the executor"
+    );
+    assert_eq!(
+        state.approvals.active_panel_id.as_deref(),
+        Some(blocked.id.as_str())
+    );
+    assert!(state.control.shell_handoff().approved_is_empty());
+}
+
 /// A private per-test audit root that removes itself on drop.
 ///
 /// `test_with_root` needs a real directory to open a segment writer in; without
