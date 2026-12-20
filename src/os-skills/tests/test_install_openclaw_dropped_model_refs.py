@@ -279,6 +279,34 @@ class DroppedModelRefsTestCase(unittest.TestCase):
         self.assertIn("--context-window", message)
         self.assertEqual(self.config_path.read_bytes(), before)
 
+    def test_positive_concurrency_limits_persist_across_config_merges(self):
+        self.apply("--max-concurrent", "6", "--subagent-max-concurrent", "12")
+        first = self.read_config()
+        self.assertEqual(first["agents"]["defaults"]["maxConcurrent"], 6)
+        self.assertEqual(first["agents"]["defaults"]["subagents"]["maxConcurrent"], 12)
+
+        before = self.config_path.read_bytes()
+        self.apply("--max-concurrent", "1", "--subagent-max-concurrent", "2")
+        merged = self.read_config()
+        self.assertEqual(merged["agents"]["defaults"]["maxConcurrent"], 1)
+        self.assertEqual(merged["agents"]["defaults"]["subagents"]["maxConcurrent"], 2)
+        backup = self.config_path.with_name(self.config_path.name + ".bak")
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_invalid_concurrency_in_build_config_leaves_existing_config_untouched(self):
+        self.apply("--max-concurrent", "5", "--subagent-max-concurrent", "10")
+        before = self.config_path.read_bytes()
+        for attr, flag, bad_value in (
+            ("max_concurrent", "--max-concurrent", 0),
+            ("subagent_max_concurrent", "--subagent-max-concurrent", -3),
+        ):
+            with self.subTest(attr=attr, value=bad_value):
+                args = make_args()
+                setattr(args, attr, bad_value)
+                with self.assertRaisesRegex(SystemExit, f"{flag}.*positive integer"):
+                    installer.build_config(args)
+                self.assertEqual(self.config_path.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

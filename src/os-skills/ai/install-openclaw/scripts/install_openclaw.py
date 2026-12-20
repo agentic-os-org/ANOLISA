@@ -523,6 +523,26 @@ def resolve_base_url(args, plan, region):
     return base_urls[region]
 
 
+def parse_positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {value!r}")
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {value!r}")
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer (>= 1), got {parsed}")
+    return parsed
+
+
+def validate_positive_int(value, flag):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SystemExit(
+            f"Invalid value for {flag}: must be a positive integer (>= 1), got {value!r}."
+        )
+    return value
+
+
 def validate_api_key_for_billing(billing, api_key, plan):
     api_key = api_key.strip()
     if billing == "coding" and api_key.startswith("sk-") and not api_key.startswith("sk-sp-"):
@@ -589,6 +609,10 @@ def build_dingtalk_channel(args):
 
 
 def build_config(args):
+    max_concurrent = validate_positive_int(args.max_concurrent, "--max-concurrent")
+    subagent_max_concurrent = validate_positive_int(
+        args.subagent_max_concurrent, "--subagent-max-concurrent"
+    )
     billing = normalize_billing(args.billing)
     region = normalize_region(args.region)
     plan = BILLING_PLANS[billing]
@@ -621,9 +645,9 @@ def build_config(args):
                     "primary": primary_ref,
                 },
                 "models": {f"{provider_id}/{model}": {} for model in model_refs},
-                "maxConcurrent": args.max_concurrent,
+                "maxConcurrent": max_concurrent,
                 "subagents": {
-                    "maxConcurrent": args.subagent_max_concurrent,
+                    "maxConcurrent": subagent_max_concurrent,
                 },
             }
         },
@@ -2241,8 +2265,18 @@ def parse_args():
     parser.add_argument("--context-window", type=int, default=1_000_000)
     parser.add_argument("--max-tokens", type=int, default=65_536)
     parser.add_argument("--reasoning", action="store_true")
-    parser.add_argument("--max-concurrent", type=int, default=4)
-    parser.add_argument("--subagent-max-concurrent", type=int, default=8)
+    parser.add_argument(
+        "--max-concurrent",
+        type=parse_positive_int,
+        default=4,
+        help="Maximum concurrent agent runs (positive integer >= 1).",
+    )
+    parser.add_argument(
+        "--subagent-max-concurrent",
+        type=parse_positive_int,
+        default=8,
+        help="Maximum concurrent subagent runs (positive integer >= 1).",
+    )
     parser.add_argument(
         "--gateway-auth-mode",
         default="none",

@@ -131,6 +131,7 @@ python3 /home/ecs-user/.copilot-shell/skills/install-openclaw/scripts/install_op
 - Uses npm registry `https://registry.npmmirror.com` by default; override with `--npm-registry`.
 - Writes only OpenClaw schema-supported config fields.
 - Validates `--context-window` and `--max-tokens` as positive integers and requires `--max-tokens <= --context-window` for custom models not in the built-in catalog; built-in models always keep their catalog defaults.
+- Validates `--max-concurrent` (default `4`) and `--subagent-max-concurrent` (default `8`) as positive integers (`>= 1`) before writing config; non-positive values exit non-zero without modifying existing files.
 - Serializes config merges between local installer processes. If the script reports `OpenClaw config busy`, wait for the other installer to finish before retrying the same command. The busy attempt leaves the config and its backup untouched.
 - Writes Alibaba Cloud Model Studio config with `api = anthropic-messages`.
 - Sets `gateway.mode = local`, `gateway.bind = loopback`, and `gateway.auth.mode = none` for local single-machine setup.

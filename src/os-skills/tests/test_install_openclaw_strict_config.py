@@ -32,13 +32,14 @@ class StrictConfigTests(unittest.TestCase):
         self.config = self.root / "openclaw.json"
         self.backup = self.root / "openclaw.json.bak"
 
-    def _install(self) -> subprocess.CompletedProcess:
+    def _install(self, *extra_args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 sys.executable, "-B", str(SCRIPT),
                 "--config", str(self.config),
                 "--api-key", "new-key-placeholder",
                 "--skip-install-openclaw", "--skip-gateway", "--skip-preflight",
+                *extra_args,
             ],
             env={"HOME": str(self.root), "PATH": os.defpath, "PYTHONUTF8": "1"},
             capture_output=True,
@@ -231,6 +232,28 @@ class StrictConfigTests(unittest.TestCase):
             with self.subTest(dumps_exc=type(exc).__name__):
                 with mock.patch.object(json, "dumps", side_effect=exc):
                     self.assertEqual(extract_error_message(raw_body), raw_body.strip()[:500])
+
+    def test_non_positive_concurrency_limits_leave_existing_config_untouched(self) -> None:
+        existing = b'{"gateway": {"port": 18789}, "agents": {"defaults": {"maxConcurrent": 4}}}'
+        for flag, value in (
+            ("--max-concurrent", "0"), ("--max-concurrent", "-1"),
+            ("--subagent-max-concurrent", "0"), ("--subagent-max-concurrent", "-4"),
+        ):
+            for backup in (None, OLD_BACKUP):
+                with self.subTest(flag=flag, value=value, backup=backup is not None):
+                    self.config.write_bytes(existing)
+                    if self.backup.exists():
+                        self.backup.unlink()
+                    if backup is not None:
+                        self.backup.write_bytes(backup)
+                    before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+                    result = self._install(flag, value)
+                    self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn(flag, result.stderr)
+                    self.assertIn("positive integer", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertNotIn("Config written", result.stdout)
 
 
 if __name__ == "__main__":
