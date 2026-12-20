@@ -99,8 +99,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .lease
             .clone();
-        let start_command =
-            runtime_input_command(actor_id, "start", request_id, prepared.revision, now_ms)?;
+        let dispatch_now_ms = refreshed_now_ms(now_ms)?;
+        self.require_active_lease_time(dispatch_now_ms)?;
+        let start_command = runtime_input_command(
+            actor_id,
+            "start",
+            request_id,
+            prepared.revision,
+            dispatch_now_ms,
+        )?;
         let started = match self.coordinator.store.start_runtime_input_dispatch(
             &start_command,
             request_id,
@@ -135,8 +142,14 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             .ok_or_else(no_active_run)?
             .handle
             .resolve_input(&request.request, started.response.clone());
-        let dispatched_at_ms = refreshed_now_ms(now_ms)?;
-        self.require_active_lease_time(dispatched_at_ms)?;
+        let dispatched_at_ms = match refreshed_now_ms(dispatch_now_ms)
+            .and_then(|ts| self.require_active_lease_time(ts).map(|()| ts))
+        {
+            Ok(ts) => ts,
+            Err(_) => {
+                return self.fail_unknown_input_dispatch(&started, dispatch_now_ms);
+            }
+        };
         if dispatch.is_err() {
             return self.fail_unknown_input_dispatch(&started, dispatched_at_ms);
         }
@@ -144,13 +157,15 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         if std::mem::take(&mut self.fail_next_input_dispatch_completion) {
             return self.fail_unknown_input_dispatch(&started, dispatched_at_ms);
         }
-        let complete_command = runtime_input_command(
+        let Ok(complete_command) = runtime_input_command(
             actor_id,
             "complete",
             request_id,
             started.revision,
             dispatched_at_ms,
-        )?;
+        ) else {
+            return self.fail_unknown_input_dispatch(&started, dispatched_at_ms);
+        };
         let completed = self.coordinator.store.complete_runtime_input_dispatch(
             &complete_command,
             request_id,
