@@ -132,6 +132,34 @@ class DotSegmentPathTests(unittest.TestCase):
         self.assertEqual(sorted(saved["mcpServers"]), ["added", "keep"])
         self.assertEqual(self.config.read_bytes(), EXISTING)
 
+    def test_blank_and_nul_dot_paths_fail_without_modifying_workspace(self) -> None:
+        import importlib.util, io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        before = self.snapshot()
+        for bad_path in ("", "   ", "\t\n"):
+            for args in ((PAYLOAD, "--merge", bad_path), ("--check", bad_path)):
+                with self.subTest(args=args):
+                    result = _run(self.root, *args)
+                    self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+                    self.assertIn("ERROR: Config path is required", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(self.snapshot(), before)
+
+        spec = importlib.util.spec_from_file_location("validate_mcp_dot_nul", SCRIPT)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        nul_dot = os.path.join(str(self.root), "valid", "..", "a\x00b.json")
+        for fn, call_args in ((module.merge, (PAYLOAD, nul_dot)), (module.check, (nul_dot,))):
+            with self.subTest(fn=fn.__name__):
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                    fn(*call_args)
+                self.assertEqual(raised.exception.code, 1)
+                self.assertIn("ERROR: Config path must not contain NUL bytes", stderr.getvalue())
+                self.assertEqual(self.snapshot(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

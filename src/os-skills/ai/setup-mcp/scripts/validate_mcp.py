@@ -170,6 +170,16 @@ def _try_merge_lock(target: str) -> int:
     return fd
 
 
+def _validate_config_path(config_path: str) -> None:
+    """Reject empty, whitespace-only, or NUL-containing config paths."""
+    if not isinstance(config_path, str) or not config_path.strip():
+        print("ERROR: Config path is required", file=sys.stderr)
+        sys.exit(1)
+    if "\x00" in config_path:
+        print("ERROR: Config path must not contain NUL bytes", file=sys.stderr)
+        sys.exit(1)
+
+
 def _reject_trailing_separator(config_path: str) -> None:
     """Reject directory-style paths before realpath() strips trailing separators."""
     separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
@@ -219,9 +229,7 @@ def merge(json_str, config_path):
     the merge rewrites the whole file, so falling back would delete whatever
     the file held that is not `mcpServers`.
     """
-    if not config_path:
-        print("ERROR: Config path is required", file=sys.stderr)
-        sys.exit(1)
+    _validate_config_path(config_path)
     _reject_trailing_separator(config_path)
     _reject_unfollowable_dots(config_path)
 
@@ -435,6 +443,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
 
 def check(config_path):
     """Validate an existing config file."""
+    _validate_config_path(config_path)
     _reject_trailing_separator(config_path)
     _reject_unfollowable_dots(config_path)
     if not os.path.exists(config_path):
@@ -538,10 +547,12 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
 def main():
     args = sys.argv[1:]
     if len(args) == 2 and args[0] == "--check":
+        _validate_config_path(args[1])
         check(os.path.expanduser(args[1]))
         return
 
     if len(args) == 3 and args[0] != "--check" and args[1] == "--merge":
+        _validate_config_path(args[2])
         merge(args[0], os.path.expanduser(args[2]))
         return
 
