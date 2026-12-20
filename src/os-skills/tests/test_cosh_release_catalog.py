@@ -57,6 +57,29 @@ class CoshReleaseCatalogTest(unittest.TestCase):
                 {"name": "fixture", "version": "1.0.0", "skills": ["released"]},
             )
 
+    def test_utf8_bom_manifests_are_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            packaging = source / "packaging"
+            packaging.mkdir()
+            (packaging / "released-skills.txt").write_text(
+                "devops/released\n", encoding="utf-8"
+            )
+            skill = source / "devops" / "released" / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: released\n---\n", encoding="utf-8")
+
+            for path, skills in (
+                (source / "cosh-extension.json", ["devops/released"]),
+                (source / "devops/cosh-extension.json", ["released"]),
+            ):
+                path.write_bytes(
+                    b"\xef\xbb\xbf"
+                    + json.dumps({"name": "fixture", "skills": skills}).encode("utf-8")
+                )
+
+            self.assertEqual(sync_manifests(source, write=False), [])
+
 
 if __name__ == "__main__":
     unittest.main()
