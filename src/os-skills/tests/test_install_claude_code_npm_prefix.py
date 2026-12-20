@@ -59,6 +59,43 @@ class NpmPrefixTests(unittest.TestCase):
     def test_unrelated_prefix_does_not_activate_stale_cli(self):
         self.assertEqual(self.run_install("other"), [])
 
+    def _run_system_prefix_case(self, system_prefix, install_rc):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, home, tools = Path(tmp), Path(tmp) / "home", Path(tmp) / "bin"
+            for directory in (home, tools):
+                directory.mkdir()
+            for cmd in ("bash", "cut", "sed", "dirname", "env", "grep", "mkdir", "rmdir", "chmod"):
+                (tools / cmd).symlink_to(shutil.which(cmd))
+            for tool, body in (("git", "exit 0"), ("tar", "exit 0"), ("gzip", "exit 0"), ("rpm", "exit 0"), ("curl", "exit 1"), ("node", "echo v22.0.0")):
+                stub_path = tools / tool
+                stub_path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+                stub_path.chmod(0o755)
+            npm = tools / "npm"
+            npm.write_text(
+                '#!/bin/bash\necho "$*|UPPER=${NPM_CONFIG_PREFIX-}|LOWER=${npm_config_prefix-}" >> "$HOME/npm.log"\n'
+                f'case "$*" in\n  "config get prefix") echo "{system_prefix}";;\n  "config set prefix "*) echo "prefix=$4" > "$HOME/.npmrc";;\n'
+                f'  "install -g @anthropic-ai/claude-code") [ {install_rc} -eq 0 ] && {{ mkdir -p "$NPM_CONFIG_PREFIX/bin"; printf "#!/bin/bash\\necho 1.0\\n" > "$NPM_CONFIG_PREFIX/bin/claude"; chmod +x "$NPM_CONFIG_PREFIX/bin/claude"; }}; exit {install_rc};;\n'
+                '  *) exit 91;;\nesac\n', encoding="utf-8",
+            )
+            npm.chmod(0o755)
+            res = subprocess.run([str(tools / "bash"), str(INSTALLER), "--skip-tokenless"], cwd=root, env={"HOME": str(home), "PATH": str(tools), "npm_config_prefix": "/usr"}, text=True, capture_output=True, timeout=15)
+            return res, (home / "npm.log").read_text(encoding="utf-8").splitlines(), (home / ".npmrc").exists(), (home / ".bashrc").exists(), (home / ".npm-global").exists()
+
+    def test_system_prefix_persists_only_after_successful_install(self):
+        res, log, has_npmrc, has_bashrc, _ = self._run_system_prefix_case("/usr/local", 0)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(has_npmrc and has_bashrc)
+        install_idx = next(i for i, line in enumerate(log) if line.startswith("install -g "))
+        set_idx = next(i for i, line in enumerate(log) if line.startswith("config set prefix "))
+        self.assertLess(install_idx, set_idx)
+        self.assertTrue(log[install_idx].endswith("|LOWER="))
+
+    def test_failed_system_prefix_install_leaves_npmrc_and_bashrc_untouched(self):
+        res, log, has_npmrc, has_bashrc, has_dir = self._run_system_prefix_case("/usr", 1)
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(any(line.startswith("config set prefix ") for line in log))
+        self.assertFalse(has_npmrc or has_bashrc or has_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

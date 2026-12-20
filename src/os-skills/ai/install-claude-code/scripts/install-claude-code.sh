@@ -180,28 +180,70 @@ try_npm_install() {
     return 1
   fi
 
-  # Fix prefix if needed to avoid EACCES
-  local npm_prefix
+  # Avoid EACCES under system prefixes without mutating ~/.npmrc or ~/.bashrc before
+  # install succeeds; persisting a custom prefix too early breaks nvm fallback (exit 11).
+  local npm_prefix custom_prefix="$HOME/.npm-global"
+  local use_custom_prefix=false custom_prefix_existed=false npm_install_ok=false
   npm_prefix=$(npm config get prefix 2>/dev/null || true)
   if [[ "$npm_prefix" == "/usr" || "$npm_prefix" == "/usr/local" ]]; then
-    info "Fixing npm global prefix to avoid permission issues..."
-    mkdir -p "$HOME/.npm-global"
-    npm config set prefix "$HOME/.npm-global"
-    ensure_path "$HOME/.npm-global/bin"
+    info "Using user-local npm prefix ($custom_prefix) to avoid permission issues..."
+    [[ -d "$custom_prefix" ]] && custom_prefix_existed=true
+    mkdir -p "$custom_prefix"
+    use_custom_prefix=true
   fi
 
-  if npm install -g @anthropic-ai/claude-code; then
-    # A rerun in a non-interactive shell may not have sourced .bashrc.
-    if [[ "$npm_prefix" == "$HOME/.npm-global" && -x "$npm_prefix/bin/claude" ]] &&
-       ! command_exists claude; then
+  if [[ "$use_custom_prefix" == true ]]; then
+    env -u npm_config_prefix NPM_CONFIG_PREFIX="$custom_prefix" npm install -g @anthropic-ai/claude-code && npm_install_ok=true
+  elif npm install -g @anthropic-ai/claude-code; then
+    npm_install_ok=true
+  fi
+
+  if [[ "$npm_install_ok" == true ]]; then
+    if [[ "$use_custom_prefix" == true ]]; then
+      env -u npm_config_prefix -u NPM_CONFIG_PREFIX npm config set prefix "$custom_prefix" || warn "Failed to persist npm prefix $custom_prefix."
+      ensure_path "$custom_prefix/bin"
+    elif [[ "$npm_prefix" == "$custom_prefix" && -x "$npm_prefix/bin/claude" ]] && ! command_exists claude; then
+      # A rerun in a non-interactive shell may not have sourced .bashrc.
       export PATH="$npm_prefix/bin:$PATH"
     fi
     ok "Claude Code installed via npm."
     return 0
   fi
 
+  [[ "$use_custom_prefix" == true && "$custom_prefix_existed" == false ]] && rmdir "$custom_prefix" 2>/dev/null || true
   warn "npm install failed."
   return 1
+}
+
+clear_nvm_conflicting_npm_prefix() {
+  unset NPM_CONFIG_PREFIX npm_config_prefix
+  local npmrc="${NPM_CONFIG_USERCONFIG:-${npm_config_userconfig:-$HOME/.npmrc}}"
+  [[ -f "$npmrc" ]] || return 0
+
+  local line val conflicting=false
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[[:space:]]*[Pp][Rr][Ee][Ff][Ii][Xx][[:space:]]*=(.*)$ ]]; then
+      val="${BASH_REMATCH[1]}"
+      val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+      val="${val#\"}"; val="${val%\"}"; val="${val#\'}"; val="${val%\'}"
+      if [[ -z "${NVM_DIR:-}" || ( "$val" != "$NVM_DIR"/* && "$val" != "$NVM_DIR" ) ]]; then
+        conflicting=true
+      fi
+    fi
+  done < "$npmrc"
+  [[ "$conflicting" == true ]] || return 0
+
+  warn "Clearing conflicting npm prefix from $npmrc before running nvm."
+  command_exists npm && { npm config delete prefix 2>/dev/null || true; }
+  if [[ -f "$npmrc" ]] && grep -iEq '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" 2>/dev/null; then
+    local tmp_npmrc="${npmrc}.tmp.$$" grep_rc=0
+    ( umask 077; grep -iEv '^[[:space:]]*prefix[[:space:]]*=' "$npmrc" > "$tmp_npmrc" 2>/dev/null ) || grep_rc=$?
+    if [[ "$grep_rc" -eq 0 || "$grep_rc" -eq 1 ]]; then
+      if [[ ! -L "$npmrc" ]] && command_exists mv; then mv -f "$tmp_npmrc" "$npmrc"; else cat "$tmp_npmrc" > "$npmrc" && rm -f "$tmp_npmrc"; fi
+    else
+      rm -f "$tmp_npmrc"
+    fi
+  fi
 }
 
 # =============================================================================
@@ -232,6 +274,10 @@ try_nvm_install() {
       fi
     fi
   fi
+
+  # Clear conflicting npm prefix env vars and user config before sourcing nvm
+  # or switching Node versions so nvm_die_on_prefix (exit 11) does not abort.
+  [[ -s "$NVM_DIR/nvm.sh" ]] && clear_nvm_conflicting_npm_prefix
 
   # Load nvm and select Node.js LTS with nounset temporarily disabled: nvm.sh
   # references unset variables internally and aborts under `set -u`.
