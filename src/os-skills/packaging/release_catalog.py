@@ -142,10 +142,16 @@ def _match_base_prefix(base: Path, dest_abs: Path) -> Optional[Tuple[Path, Tuple
 
 
 def _is_macos_system_alias(path: Path) -> bool:
-    if path not in (Path("/tmp"), Path("/var")):
+    # Collapse lexical ".." segments so relative paths such as ../../../../tmp
+    # match the same macOS system prefix aliases as absolute /tmp and /var,
+    # while symlinks pointing to /tmp (with a different name or parent) still fail.
+    normalized = os.path.normpath(str(path))
+    if normalized not in ("/tmp", "/var"):
+        return False
+    if path.name not in ("tmp", "var", ".."):
         return False
     try:
-        return path.resolve() == Path("/private") / path.name
+        return path.resolve() == Path("/private") / normalized.lstrip("/")
     except (OSError, RuntimeError):
         return False
 

@@ -126,12 +126,24 @@ class ReleaseCatalogCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as var_dir, tempfile.TemporaryDirectory(dir="/tmp") as tmp_dir:
             var_root = Path(var_dir)
             tmp_root = Path(tmp_dir)
-            # Copy fixture source tree into var_root.
+            # Copy fixture source tree into var_root and create an active TMPDIR
+            # under var_root so tempfile.gettempdir() does not fall back to /tmp.
             src_in_var = var_root / "src"
             shutil.copytree(self.source, src_in_var)
-            env_var = dict(os.environ, TMPDIR=str(var_root / "unused-tmp"))
+            active_var_tmp = var_root / "active-tmp"
+            active_var_tmp.mkdir()
+            env_var = dict(os.environ, TMPDIR=str(active_var_tmp))
+            probe_var = subprocess.run(
+                [sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
+                env=env_var,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=True,
+            )
+            self.assertEqual(Path(probe_var.stdout.strip()).resolve(), active_var_tmp.resolve())
 
-            # Positive: destination under /tmp while source/cwd/TMPDIR are under /var/tmp.
+            # Positive: absolute destination under /tmp while source/cwd/TMPDIR are under /var/tmp.
             ok_tmp = tmp_root / "stage-ok"
             res_ok_tmp = subprocess.run(
                 [sys.executable, str(SCRIPT), "stage", str(src_in_var), str(ok_tmp), "--layout", "flat"],
@@ -144,27 +156,55 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             self.assertEqual(res_ok_tmp.returncode, 0, res_ok_tmp.stdout + res_ok_tmp.stderr)
             self.assertTrue((ok_tmp / "released" / "SKILL.md").is_file())
 
-            # Negative: escape-link under /tmp while source/cwd/TMPDIR are under /var/tmp
-            # must reach the anchor fallback and report escape-link itself (not /tmp).
-            outside = var_root / "outside"
-            outside.mkdir()
-            escape_tmp = tmp_root / "escape-link"
-            escape_tmp.symlink_to(outside)
-            res_bad_tmp = subprocess.run(
-                [sys.executable, str(SCRIPT), "stage", str(src_in_var), str(escape_tmp / "nested" / "stage"), "--layout", "flat"],
+            # Positive: relative ".." destination reaching /tmp must behave like the absolute path.
+            rel_ok_tmp = Path(os.path.relpath(tmp_root / "stage-ok-rel", start=src_in_var))
+            res_rel_ok_tmp = subprocess.run(
+                [sys.executable, str(SCRIPT), "stage", str(src_in_var), str(rel_ok_tmp), "--layout", "flat"],
                 cwd=str(src_in_var),
                 env=env_var,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
             )
-            self._assert_rejected_symlink(res_bad_tmp, escape_tmp)
-            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(res_rel_ok_tmp.returncode, 0, res_rel_ok_tmp.stdout + res_rel_ok_tmp.stderr)
+            self.assertTrue((tmp_root / "stage-ok-rel" / "released" / "SKILL.md").is_file())
+
+            # Negative: escape-link under /tmp while source/cwd/TMPDIR are under /var/tmp
+            # must reach the anchor fallback and report escape-link itself (not /tmp),
+            # for both absolute and relative ".." destinations.
+            outside = var_root / "outside"
+            outside.mkdir()
+            escape_tmp = tmp_root / "escape-link"
+            escape_tmp.symlink_to(outside)
+            rel_bad_tmp = Path(os.path.relpath(escape_tmp / "nested" / "stage", start=src_in_var))
+            for dest in (escape_tmp / "nested" / "stage", rel_bad_tmp):
+                with self.subTest(escape_tmp=dest):
+                    res_bad_tmp = subprocess.run(
+                        [sys.executable, str(SCRIPT), "stage", str(src_in_var), str(dest), "--layout", "flat"],
+                        cwd=str(src_in_var),
+                        env=env_var,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        universal_newlines=True,
+                    )
+                    self._assert_rejected_symlink(res_bad_tmp, escape_tmp)
+                    self.assertEqual(list(outside.iterdir()), [])
 
             # Symmetric positive & negative: destination under /var/tmp while source/cwd/TMPDIR are under /tmp.
             src_in_tmp = tmp_root / "src"
             shutil.copytree(self.source, src_in_tmp)
-            env_tmp = dict(os.environ, TMPDIR=str(tmp_root / "unused-tmp"))
+            active_tmp_dir = tmp_root / "active-tmp"
+            active_tmp_dir.mkdir()
+            env_tmp = dict(os.environ, TMPDIR=str(active_tmp_dir))
+            probe_tmp = subprocess.run(
+                [sys.executable, "-c", "import tempfile; print(tempfile.gettempdir())"],
+                env=env_tmp,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                check=True,
+            )
+            self.assertEqual(Path(probe_tmp.stdout.strip()).resolve(), active_tmp_dir.resolve())
 
             ok_var = var_root / "stage-ok"
             res_ok_var = subprocess.run(
@@ -178,18 +218,33 @@ class ReleaseCatalogCliTest(unittest.TestCase):
             self.assertEqual(res_ok_var.returncode, 0, res_ok_var.stdout + res_ok_var.stderr)
             self.assertTrue((ok_var / "released" / "SKILL.md").is_file())
 
-            escape_var = var_root / "escape-link"
-            escape_var.symlink_to(outside)
-            res_bad_var = subprocess.run(
-                [sys.executable, str(SCRIPT), "stage", str(src_in_tmp), str(escape_var / "nested" / "stage"), "--layout", "flat"],
+            rel_ok_var = Path(os.path.relpath(var_root / "stage-ok-rel", start=src_in_tmp))
+            res_rel_ok_var = subprocess.run(
+                [sys.executable, str(SCRIPT), "stage", str(src_in_tmp), str(rel_ok_var), "--layout", "flat"],
                 cwd=str(src_in_tmp),
                 env=env_tmp,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 universal_newlines=True,
             )
-            self._assert_rejected_symlink(res_bad_var, escape_var)
-            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(res_rel_ok_var.returncode, 0, res_rel_ok_var.stdout + res_rel_ok_var.stderr)
+            self.assertTrue((var_root / "stage-ok-rel" / "released" / "SKILL.md").is_file())
+
+            escape_var = var_root / "escape-link"
+            escape_var.symlink_to(outside)
+            rel_bad_var = Path(os.path.relpath(escape_var / "nested" / "stage", start=src_in_tmp))
+            for dest in (escape_var / "nested" / "stage", rel_bad_var):
+                with self.subTest(escape_var=dest):
+                    res_bad_var = subprocess.run(
+                        [sys.executable, str(SCRIPT), "stage", str(src_in_tmp), str(dest), "--layout", "flat"],
+                        cwd=str(src_in_tmp),
+                        env=env_tmp,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        universal_newlines=True,
+                    )
+                    self._assert_rejected_symlink(res_bad_var, escape_var)
+                    self.assertEqual(list(outside.iterdir()), [])
 
     def test_stage_allows_symlinked_prefix_and_matches_relative_paths(self) -> None:
         alias = self.source.parent / f"{self.source.name}-alias"
