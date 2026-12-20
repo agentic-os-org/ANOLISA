@@ -1647,6 +1647,36 @@ fn approval_details_panel_keeps_cjk_and_emoji_borders_aligned() {
 }
 
 #[test]
+fn approval_details_panel_does_not_clip_exact_width_cjk_preview() {
+    let renderer = RatatuiInlineRenderer::with_width(44);
+    let preview = "echo 中文测试中文测试中文测试中文END";
+    let text = renderer
+        .approval_details_panel_lines(ApprovalDetailsPanelModel {
+            id: "req-fit",
+            run_id: "run-1",
+            source: "agent",
+            kind: "tool request",
+            status: "pending",
+            risk: "medium",
+            subject: "tool Bash",
+            preview_label: "Command",
+            preview,
+            request_id: None,
+            tool_use_id: None,
+            execution_path: None,
+            command_block_id: None,
+            redaction_status: None,
+            assessment: None,
+            audit_ref: None,
+        })
+        .join("\n");
+
+    assert!(text.contains(preview), "{text}");
+    assert_rendered_width(&text, 44);
+    assert_box_lines_aligned(&text, 44);
+}
+
+#[test]
 fn approval_details_panel_renders_audit_reference_inside_panel() {
     let renderer = RatatuiInlineRenderer::with_width(70);
     let text = renderer
@@ -2078,6 +2108,40 @@ fn approval_journal_panel_keeps_cjk_and_emoji_borders_aligned() {
     assert!(text.contains("中文-smoke.txt"), "{text}");
     assert_rendered_width(&text, 54);
     assert_box_lines_aligned(&text, 54);
+}
+
+#[test]
+fn approval_journal_panel_does_not_clip_exact_width_cjk_preview() {
+    let renderer = RatatuiInlineRenderer::with_width(64);
+    let entries = vec![ApprovalJournalEntryModel {
+        id: "req-fit",
+        run_id: "run-1",
+        source: "agent",
+        decision: "denied",
+        kind: "shell command request",
+        risk: "medium",
+        subject: "shell command",
+        preview: "echo 中文测试中文测试中文测试中文测试中文测试中TAIL",
+        preview_hash: "fnv1a64:testfit",
+        request_id: None,
+        tool_use_id: None,
+        actor: "user",
+        execution_path: Some("not_executed_denied"),
+        command_block_id: None,
+        redaction_status: None,
+        assessment: None,
+        audit_ref: None,
+    }];
+    let text = renderer
+        .approval_journal_panel_lines(ApprovalJournalPanelModel { entries: &entries })
+        .join("\n");
+
+    assert!(
+        text.contains("Command: echo 中文测试中文测试中文测试中文测试中文测试中TAIL"),
+        "{text}"
+    );
+    assert_rendered_width(&text, 64);
+    assert_box_lines_aligned(&text, 64);
 }
 
 fn audit_ref_journal_entries() -> Vec<ApprovalJournalEntryModel<'static>> {
