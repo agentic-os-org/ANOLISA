@@ -391,6 +391,10 @@ ID 按现有 trace 文件名规则匹配：`TASK_ID_TRIAL_ID.jsonl` 删除最后
 此模式导出 UTF-8 JSON，保留已记录的状态、评分、任务元数据、失败原因和执行耗时，
 省略 `failure_classification`，无需评分模型凭据或 OpenAI SDK。默认模式仍启用模型分类。
 
+读取 trace 时，`generate_trial_reports.py` 和 `analyze.py` 要求 `grading_result.passed`
+为 JSON 布尔值。若缺少该字段，或其值为 `"false"` 等其他类型，试验报告会标记为
+`status: "error"`。脚本会跳过该试验的分类并继续处理其余 trace。
+
 ## 故障排查
 
 `list_tasks.py` 支持自定义 `--tasks-dir` 与 `--format json|names`；默认分组显示保持不变。

@@ -85,11 +85,13 @@ def load_grading_result(
 
 
 def grading_error(grading: dict | None, task_id: str) -> str | None:
-    """Older grades omit task_id, but a declared ID must match the trace."""
+    """Require a boolean outcome and check task identity when available."""
     if not grading:
         return "No grading_result found in trace"
     if grading.get("task_id", task_id) != task_id:
         return (
             f"grading_result task_id {grading['task_id']!r} does not match {task_id!r}"
         )
+    if not isinstance(grading.get("passed"), bool):
+        return "grading_result passed must be a boolean"
     return None

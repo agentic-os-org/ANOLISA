@@ -432,6 +432,11 @@ failure reasons, and execution timing. It omits `failure_classification` and
 requires neither judge credentials nor the OpenAI SDK. Classification remains
 enabled by default.
 
+When reading traces, `generate_trial_reports.py` and `analyze.py` require a JSON
+boolean in `grading_result.passed`. A missing value or a value of another type
+such as `"false"` produces a trial report with `status: "error"`. The scripts skip
+classification for that trial and continue processing the remaining traces.
+
 ## Troubleshooting
 
 `list_tasks.py` supports a custom `--tasks-dir` and `--format json|names`; its default
