@@ -14,6 +14,9 @@ character in the existing JSON or the supplied settings. Correct the value
 and retry. If writing the temporary config fails, the installer leaves
 `openclaw.json` and any existing `openclaw.json.bak` unchanged.
 
+If the installer reports `Cannot write OpenClaw config`, check write permissions
+on the config directory and verify `openclaw.json.bak` is not a directory, then retry.
+
 If the installer reports `Cannot safely update OpenClaw config`, the existing
 file repeats a key within one object or contains a number that cannot be saved
 as standard JSON, such as `NaN` or `1e400`. Both files are left unchanged. Keep

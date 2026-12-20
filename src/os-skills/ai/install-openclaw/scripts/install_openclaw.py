@@ -2119,7 +2119,14 @@ def main():
         install_openclaw(args)
         install_tokenless_plugin(args)
 
-    apply_config(config, resolved_config_path(args), dry_run=args.dry_run)
+    config_path = resolved_config_path(args)
+    try:
+        apply_config(config, config_path, dry_run=args.dry_run)
+    except OSError as exc:
+        raise SystemExit(
+            f"Cannot write OpenClaw config {config_path}: {exc}. "
+            "Fix the path or permissions, then rerun the installer."
+        ) from exc
 
     if args.install_dingtalk_plugin:
         install_dingtalk_plugin(args)

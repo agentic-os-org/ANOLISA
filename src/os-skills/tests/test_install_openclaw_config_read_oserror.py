@@ -110,6 +110,28 @@ class OpenClawConfigReadOSErrorTest(unittest.TestCase):
             apply_config({"plugins": {"allow": ["demo"]}}, config_path)
         self.assertIn('"demo"', config_path.read_text(encoding="utf-8"))
 
+    def test_write_oserror_after_readable_config_preserves_oserror_and_releases_lock(self) -> None:
+        apply_config = runpy.run_path(str(SCRIPT))["apply_config"]
+        config_path = self.root / "openclaw.json"
+        original = '{"gateway": {"mode": "local"}}'
+        config_path.write_text(original, encoding="utf-8")
+        backup_dir = self.root / "openclaw.json.bak"
+        backup_dir.mkdir()
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(OSError):
+                apply_config({"plugins": {"allow": ["demo"]}}, config_path)
+
+        self.assertEqual(config_path.read_text(encoding="utf-8"), original)
+        self.assertTrue(backup_dir.is_dir())
+        self.assertEqual(set(self.root.iterdir()), {config_path, backup_dir})
+
+        # Lock must be released so a subsequent write succeeds once the path is fixed.
+        backup_dir.rmdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            apply_config({"plugins": {"allow": ["demo"]}}, config_path)
+        self.assertIn('"demo"', config_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

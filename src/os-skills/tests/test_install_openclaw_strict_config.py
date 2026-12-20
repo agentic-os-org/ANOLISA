@@ -199,6 +199,23 @@ class StrictConfigTests(unittest.TestCase):
         )
         self.assertEqual(math.copysign(1.0, saved["exact"][1]), -1.0)
 
+    def test_write_oserror_from_backup_directory_leaves_config_untouched(self) -> None:
+        raw = f'{{"token": "{SECRET}", "gateway": {{"port": 18789}}}}'.encode()
+        self.config.write_bytes(raw)
+        self.backup.mkdir()
+
+        result = self._install()
+
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Cannot write OpenClaw config", result.stderr)
+        self.assertIn(str(self.config), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("Config written", result.stdout)
+        self.assertNotIn(SECRET, result.stdout + result.stderr)
+        self.assertEqual(self.config.read_bytes(), raw)
+        self.assertTrue(self.backup.is_dir())
+        self.assertEqual(set(self.root.iterdir()), {self.config, self.backup})
+
 
 if __name__ == "__main__":
     unittest.main()
