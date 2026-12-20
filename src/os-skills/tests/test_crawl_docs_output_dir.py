@@ -270,6 +270,25 @@ class CrawlDocsDefaultOutputDirTests(unittest.TestCase):
             self.assertTrue(link.is_symlink())
             self.assertEqual(target.read_text(encoding="utf-8"), "original")
 
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX symlinks")
+    def test_symlink_static_dir_falls_back_to_script_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            external_target = root / "external-reference"
+            external_target.mkdir()
+            static_dir = root / "static-reference"
+            static_dir.symlink_to(external_target)
+            script_dir = root / "skill" / "scripts"
+            cache_dir = root / "blocked-cache"
+            cache_dir.write_text("not a directory", encoding="utf-8")
+
+            selected = self.crawl_docs._resolve_default_output_dir(
+                cache_dir=cache_dir,
+                static_dir=static_dir,
+                script_dir=script_dir,
+            )
+            self.assertEqual(selected, script_dir.parent / "reference")
+
 
 if __name__ == "__main__":
     unittest.main()

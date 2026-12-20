@@ -631,13 +631,20 @@ def _resolve_default_output_dir(
         cache_dir = cache_stop_at / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
     if static_dir is None:
         static_dir = Path("/usr/share/anolisa/skills/anolisa-guide/reference")
+        static_stop_at: Optional[Path] = Path("/usr")
+    else:
+        static_stop_at = static_dir.parent
     if script_dir is None:
         script_dir = Path(__file__).parent
 
     # 优先使用用户缓存目录（已存在且可写，或可从最近已存在的可写祖先目录创建）
     if _can_write_or_create_dir(cache_dir, stop_at=cache_stop_at):
         return cache_dir
-    if static_dir.is_dir() and os.access(static_dir, os.W_OK):
+    if (
+        not _has_symlink_component(static_dir, stop_at=static_stop_at)
+        and static_dir.is_dir()
+        and os.access(static_dir, os.W_OK)
+    ):
         # 缓存目录不可写，尝试静态目录（开发环境）
         return static_dir
     # 使用相对路径（开发环境）
