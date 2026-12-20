@@ -22,7 +22,7 @@ import sys
 import shutil
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 try:
     import fcntl
@@ -151,6 +151,23 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
     return False
 
 
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+ISOLATED_PIP_OVERRIDE_ENV_VARS = (
+    "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS",
+)
+
+
+def _isolated_venv_env(strip_pip_overrides: bool = False) -> Dict[str, str]:
+    """Return a copy of os.environ with venv-breaking Python/pip overrides removed."""
+    env = dict(os.environ)
+    for key in ISOLATED_PYTHON_ENV_VARS:
+        env.pop(key, None)
+    if strip_pip_overrides:
+        for key in ISOLATED_PIP_OVERRIDE_ENV_VARS:
+            env.pop(key, None)
+    return env
+
+
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
     if not _has_safe_venv_dirs():
@@ -166,7 +183,9 @@ def check_venv() -> bool:
             [str(venv_python), "-c",
              "import requests, bs4, markdownify"],
             capture_output=True,
-            timeout=5
+            timeout=5,
+            cwd=str(VENV_DIR),
+            env=_isolated_venv_env(),
         )
         return result.returncode == 0
     except Exception:
@@ -203,7 +222,9 @@ def create_venv() -> bool:
         result = subprocess.run(
             cmd,
             capture_output=True,
-            timeout=VENV_CREATE_TIMEOUT
+            timeout=VENV_CREATE_TIMEOUT,
+            cwd=str(VENV_DIR.parent),
+            env=_isolated_venv_env(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -225,7 +246,9 @@ def install_dependencies() -> bool:
             [str(venv_python), "-m", "pip", "install", "--quiet", "--disable-pip-version-check"]
             + DEPENDENCIES,
             capture_output=True,
-            timeout=PIP_INSTALL_TIMEOUT
+            timeout=PIP_INSTALL_TIMEOUT,
+            cwd=str(VENV_DIR),
+            env=_isolated_venv_env(strip_pip_overrides=True),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
