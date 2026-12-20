@@ -75,6 +75,7 @@ class OpenClawPrecheckTests(unittest.TestCase):
                     self.installer, "command_output", side_effect=command_output
                 )
             )
+            stack.enter_context(patch.object(self.installer, "successful_command_output", side_effect=command_output))
             stack.enter_context(
                 patch.object(
                     self.installer.subprocess,
@@ -259,6 +260,7 @@ class OpenClawPrecheckTests(unittest.TestCase):
                         side_effect=lambda name, **_: name if name in available else "",
                     ),
                     patch.object(self.installer, "command_output", return_value=""),
+                    patch.object(self.installer, "successful_command_output", return_value=""),
                     patch.object(
                         self.installer.subprocess,
                         "run",
@@ -315,6 +317,30 @@ class OpenClawPrecheckTests(unittest.TestCase):
         self.assertIsNone(error, output)
         self.assertEqual(json.loads(good_config.read_text(encoding="utf-8"))["models"]["providers"]["bailian"]["baseUrl"], "https://custom.example.invalid/apps/anthropic")
         actions["apply_config"].assert_called_once()
+
+    def test_precheck_rejects_failed_and_stderr_only_node_version_probes(self) -> None:
+        scenarios = (("nonzero-stdout-22", 1, "22\n", ""), ("nonzero-stderr-22", 1, "", "22\n"), ("zero-stderr-only-22", 0, "", "22\n"))
+        available = {"node", "npm", "openclaw", "sudo", "ps", "lsof"}
+        for label, status, stdout, stderr in scenarios:
+            with self.subTest(case=label):
+                argv = [str(SCRIPT), "--precheck-only", "--no-install-node", "--skip-gateway", "--config", str(self.root / f"probe-{label}" / "openclaw.json")]
+                fake_run = lambda cmd, **_kw: self.installer.subprocess.CompletedProcess(
+                    cmd, status if Path(str(cmd[0])).name == "node" else 0, stdout if Path(str(cmd[0])).name == "node" else "10.0.0\n", stderr if Path(str(cmd[0])).name == "node" else ""
+                )
+                output = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"HOME": str(self.home)}),
+                    patch.object(sys, "argv", argv),
+                    patch.object(self.installer, "find_command", side_effect=lambda name, **_: name if name in available else ""),
+                    patch.object(self.installer.subprocess, "run", side_effect=fake_run),
+                    redirect_stdout(output),
+                ):
+                    with self.assertRaisesRegex(SystemExit, "Dependency precheck failed"):
+                        self.installer.main()
+                text = output.getvalue()
+                self.assertIn("node=unavailable major=0", text, f"failed probe {label} leaked into node_status")
+                self.assertIn("--no-install-node was passed", text)
+                self.assertNotIn("Dependency precheck passed.", text)
 
 
 if __name__ == "__main__":

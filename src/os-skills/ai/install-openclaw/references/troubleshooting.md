@@ -25,6 +25,9 @@ one copy of the repeated key or correct the number, then retry.
 For a retry, run the same entry script. It checks Node.js/npm, installs
 missing prerequisites with `dnf`/`yum` on Alibaba Cloud Linux 4 or Anolis-like
 images, installs OpenClaw with npm, writes config, and restarts the gateway.
+Node.js v22+ verification requires `node` to exit with status `0` and print its
+version to stdout; failed probes or stderr-only version output are rejected by
+both `--precheck-only` and installation.
 
 ```bash
 python3 scripts/install_openclaw.py \

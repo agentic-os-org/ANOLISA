@@ -64,6 +64,30 @@ class CommandOutputTest(unittest.TestCase):
             self.assertEqual(INSTALLER.command_output([str(stub)]), "ver-\ufffd\ufffd-ok")
             self.assertEqual(INSTALLER.command_output([str(stub), "fail"]), "err-\ufffd\ufffd-tail")
 
+    def test_successful_command_output_requires_zero_exit_and_stdout(self):
+        cases = (
+            ("zero-stdout-and-stderr", 0, "v22.14.0\n", "warning: experimental\n", "v22.14.0"),
+            ("zero-stderr-only", 0, "", "22\n", ""),
+            ("nonzero-stdout", 1, "22\n", "", ""),
+            ("nonzero-stderr", 1, "", "22\n", ""),
+            ("nonzero-both", 127, "22\n", "missing shared library\n", ""),
+        )
+        command = ["node", "-p", "Number(process.versions.node.split('.')[0])"]
+        for label, status, stdout, stderr, expected in cases:
+            with self.subTest(case=label):
+                result = subprocess.CompletedProcess(command, status, stdout, stderr)
+                with patch.object(INSTALLER.subprocess, "run", return_value=result):
+                    self.assertEqual(INSTALLER.successful_command_output(command), expected)
+
+    def test_successful_command_output_handles_oserror_and_timeout(self):
+        command = ["node", "--version"]
+        errors = (PermissionError("permission denied"), OSError("exec format error"), subprocess.TimeoutExpired(command, 8))
+        for exc in errors:
+            with self.subTest(exc=type(exc).__name__):
+                with patch.object(INSTALLER.subprocess, "run", side_effect=exc):
+                    self.assertEqual(INSTALLER.successful_command_output(command), "")
+                    self.assertEqual(INSTALLER.command_output(command), "")
+
 
 if __name__ == "__main__":
     unittest.main()

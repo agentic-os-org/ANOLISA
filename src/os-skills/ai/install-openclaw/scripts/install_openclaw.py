@@ -1185,11 +1185,11 @@ def command_exists(name):
     return bool(find_command(name))
 
 
-def command_output(cmd):
+def _run_command_probe(cmd):
     resolved_cmd = resolve_command(cmd)
     run_env = _command_env(cmd, resolved_cmd)
     try:
-        result = subprocess.run(
+        return subprocess.run(
             resolved_cmd,
             env=run_env,
             check=False,
@@ -1199,19 +1199,37 @@ def command_output(cmd):
             errors="replace",
             timeout=8,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def command_output(cmd):
+    result = _run_command_probe(cmd)
+    if result is None:
         return ""
     if result.returncode == 0:
         return (result.stdout or "").strip()
     return (result.stdout or result.stderr or "").strip()
 
 
+def successful_command_output(cmd):
+    result = _run_command_probe(cmd)
+    if result is None or result.returncode != 0:
+        return ""
+    return (result.stdout or "").strip()
+
+
+def node_version():
+    return successful_command_output(["node", "--version"])
+
+
 def node_major():
-    value = command_output(["node", "-p", "Number(process.versions.node.split('.')[0])"])
+    value = successful_command_output(["node", "-p", "Number(process.versions.node.split('.')[0])"])
     try:
-        return int(value)
+        major = int(value)
     except ValueError:
         return 0
+    return major if major > 0 else 0
 
 
 def _is_root():
@@ -1267,14 +1285,16 @@ def dependency_precheck(args):
     issues = []
     actions = []
 
-    node_ok = command_exists("node") and node_major() >= 22
+    node_present = command_exists("node")
+    detected_node_major = node_major() if node_present else 0
+    node_ok = node_present and detected_node_major >= 22
     npm_ok = command_exists("npm")
     openclaw_ok = command_exists("openclaw") and not args.force_install_openclaw
     can_sudo = _is_root() or command_exists("sudo")
 
     node_status = (
-        f"{command_output(['node', '--version'])} major={node_major()}"
-        if command_exists("node")
+        f"{node_version() or 'unavailable'} major={detected_node_major}"
+        if node_present
         else "missing"
     )
     npm_status = command_output(["npm", "--version"]) if command_exists("npm") else "missing"
@@ -1373,8 +1393,10 @@ def install_node_with_system_package_manager(args):
 
 def ensure_node_and_npm(args):
     print("\n--- Checking Node.js and npm ---\n")
-    if command_exists("node"):
-        print(f"  node={command_output(['node', '--version']) or 'unknown'} major={node_major()}")
+    node_present = command_exists("node")
+    detected_node_major = node_major() if node_present else 0
+    if node_present:
+        print(f"  node={node_version() or 'unavailable'} major={detected_node_major}")
     else:
         print("  node=missing")
 
@@ -1383,7 +1405,7 @@ def ensure_node_and_npm(args):
     else:
         print("  npm=missing")
 
-    if node_major() >= 22 and command_exists("npm"):
+    if detected_node_major >= 22 and command_exists("npm"):
         print("  [OK] Node.js/npm requirement satisfied")
         return
 
@@ -1399,7 +1421,8 @@ def ensure_node_and_npm(args):
     if not command_exists("node") or not command_exists("npm"):
         raise SystemExit("Node.js/npm is still missing after package installation.")
     if node_major() < 22:
-        raise SystemExit(f"Node.js v22+ is required, found {command_output(['node', '--version'])}.")
+        found_version = node_version() or "unavailable"
+        raise SystemExit(f"Node.js v22+ is required, found {found_version}.")
     print("  [OK] Node.js/npm installed")
 
 
