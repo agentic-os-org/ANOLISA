@@ -289,6 +289,7 @@ def run_single(args):
             env_snapshot_path=exec_result.get("env_snapshot_path"),
             session_id=exec_result.get("session_id", ""),
             audit_data_path=exec_result.get("audit_data_path") or None,
+            dialogue=exec_result.get("dialogue"),
         )
         archive_path = result.get("session_archive_file")
     finally:

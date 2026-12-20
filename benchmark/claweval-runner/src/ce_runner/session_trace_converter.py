@@ -342,6 +342,9 @@ def convert_session_to_trace(
     output_path: str,
     mock_port_offset: int = 0,
     preloaded_audit_data: dict | None = None,
+    *,
+    user_agent_rounds: int | None = None,
+    user_agent_done: bool = False,
 ) -> dict:
     """Convert an openclaw session JSONL to claw-eval trace JSONL.
 
@@ -394,6 +397,12 @@ def convert_session_to_trace(
     total_input_tokens = 0
     total_output_tokens = 0
     total_turns = 0
+    dialogue = task.get("user_agent") or {}
+    enabled = isinstance(dialogue, dict) and dialogue.get("enabled", False)
+    max_rounds = dialogue.get("max_rounds", 8) if enabled else 0
+    if user_agent_rounds is not None and not 0 <= user_agent_rounds <= max_rounds:
+        raise ValueError("UserAgent reply count outside the task's round limit")
+    observed_replies = 0
     wall_start = None
     wall_end = None
 
@@ -507,6 +516,10 @@ def convert_session_to_trace(
                         "source_path": block.get("source_path"),
                     })
 
+            # An offline transcript retains replies, but the [DONE] signal
+            # never reaches OpenClaw. Only a live runner can attest completion.
+            if enabled and ce_content and ce_content[0].get("text", "").startswith("[user_agent]\n"):
+                observed_replies += 1
             body_events.append({
                 "type": "message",
                 "trace_id": trace_id,
@@ -729,9 +742,9 @@ def convert_session_to_trace(
         "task_score": 0.0,
         "passed": False,
         "failure_modes": [],
-        "user_agent_rounds": 0,
-        "user_agent_max_rounds": 0,
-        "user_agent_done": True,
+        "user_agent_rounds": observed_replies if user_agent_rounds is None else user_agent_rounds,
+        "user_agent_max_rounds": max_rounds,
+        "user_agent_done": bool(enabled and user_agent_done),
         "timestamp": now_iso(),
     })
 
@@ -787,6 +800,8 @@ def main():
                         help="Port offset for mock services in batch mode")
     parser.add_argument("--audit-data", default=None,
                         help="Path to pre-saved audit JSON (skips live fetch)")
+    parser.add_argument("--user-agent-rounds", type=int, help="Replies sent during this trial")
+    parser.add_argument("--user-agent-done", action="store_true", help="UserAgent explicitly returned [DONE]")
     args = parser.parse_args()
 
     task = load_task_yaml(args.task_yaml)
@@ -798,7 +813,9 @@ def main():
             raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
     meta = convert_session_to_trace(args.session, task, args.output,
                                      mock_port_offset=args.mock_port_offset,
-                                     preloaded_audit_data=preloaded)
+                                     preloaded_audit_data=preloaded,
+                                     user_agent_rounds=args.user_agent_rounds,
+                                     user_agent_done=args.user_agent_done)
     print(json.dumps(meta, indent=2))
 
 
