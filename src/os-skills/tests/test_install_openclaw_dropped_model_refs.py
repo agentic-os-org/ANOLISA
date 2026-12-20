@@ -202,6 +202,31 @@ class DroppedModelRefsTestCase(unittest.TestCase):
                 # malformed shapes must simply not crash. It may warn.
                 self.assertIn("Config written", output)
 
+    def test_extra_model_strips_provider_prefix(self):
+        config, _metadata = installer.build_config(
+            make_args(
+                "--extra-model",
+                "bailian/qwen3.6-plus",
+                "--extra-model",
+                "bailian/lab-x",
+                "--extra-model",
+                "lab-x",
+            )
+        )
+        ids = [
+            entry["id"]
+            for entry in config["models"]["providers"]["bailian"]["models"]
+        ]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("qwen3.6-plus", ids)
+        self.assertIn("lab-x", ids)
+        self.assertNotIn("bailian/qwen3.6-plus", ids)
+        agent_models = config["agents"]["defaults"]["models"]
+        self.assertIn("bailian/qwen3.6-plus", agent_models)
+        self.assertIn("bailian/lab-x", agent_models)
+        self.assertNotIn("bailian/bailian/qwen3.6-plus", agent_models)
+        self.assertNotIn("bailian/bailian/lab-x", agent_models)
+
 
 if __name__ == "__main__":
     unittest.main()
