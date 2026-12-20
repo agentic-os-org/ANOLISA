@@ -478,6 +478,11 @@ Analysis can run during recording and reads only numbered traces whose contents 
 been written and closed. On filesystems without hard links, run the same version of
 the recorder across concurrent writers so they share the same reservation protocol.
 
+Each instance has a CSV under `trace_details/`. If instance IDs map to the
+same filename, the exporter gives the unchanged ID priority and adds a
+numbered suffix such as `~2` to resolve collisions. Use the instance ID in
+the first column to match a file to its summary row.
+
 Approximate tool-output token metrics use `cl100k_base` and count literal
 tokenizer markers, such as `<|endoftext|>`, as ordinary text.
 
