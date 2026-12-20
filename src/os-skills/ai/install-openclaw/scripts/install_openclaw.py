@@ -1056,6 +1056,24 @@ def _is_root():
     return geteuid is not None and geteuid() == 0
 
 
+def _proxy_env_assignments():
+    assignments = []
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        value = os.environ.get(name)
+        if value:
+            assignments.append(f"{name}={value}")
+    return assignments
+
+
 def sudo_command(cmd):
     resolved_cmd = resolve_command(cmd)
     if _is_root():
@@ -1063,6 +1081,10 @@ def sudo_command(cmd):
     sudo_bin = find_command("sudo")
     if not sudo_bin:
         raise SystemExit("sudo is required for package installation.")
+    proxy_env = _proxy_env_assignments()
+    if proxy_env:
+        env_bin = find_command("env") or "env"
+        return [sudo_bin, env_bin, *proxy_env, *resolved_cmd]
     return [sudo_bin, *resolved_cmd]
 
 
