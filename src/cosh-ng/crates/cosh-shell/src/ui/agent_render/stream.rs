@@ -109,6 +109,7 @@ impl StreamingAgentBlock {
         self.flush_pending_word(output)?;
         self.flush_pending_cjk_group(output)?;
         self.pending_backticks = 0;
+        self.skip_until_newline = false;
 
         if !self.started {
             return Ok(false);
