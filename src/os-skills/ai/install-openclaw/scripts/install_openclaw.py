@@ -378,9 +378,28 @@ def validate_model_id(value, flag):
     return normalized
 
 
+def _clean_api_key(raw, source=None):
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        origin = f" from {source}" if source else ""
+        raise SystemExit(
+            f"Invalid API key{origin}: key must not contain internal whitespace or "
+            "control characters. Recopy the key without embedded spaces, newlines, "
+            "or control characters, then rerun the installer."
+        )
+    return cleaned
+
+
 def resolve_api_key(args, plan):
     if args.api_key_env:
-        value = os.environ.get(args.api_key_env, "")
+        value = _clean_api_key(
+            os.environ.get(args.api_key_env, ""),
+            source=f"environment variable {args.api_key_env}",
+        )
         if not value:
             raise SystemExit(
                 f"Environment variable {args.api_key_env} is empty or missing. "
@@ -389,26 +408,22 @@ def resolve_api_key(args, plan):
         return value
 
     candidates = [
-        args.api_key,
-        args.qwen_api_key,
-        args.bailian_api_key,
-        args.dashscope_api_key,
-        args.modelstudio_api_key,
+        ("--api-key", args.api_key),
+        ("--qwen-api-key", args.qwen_api_key),
+        ("--bailian-api-key", args.bailian_api_key),
+        ("--dashscope-api-key", args.dashscope_api_key),
+        ("--modelstudio-api-key", args.modelstudio_api_key),
     ]
-    candidates.extend(os.environ.get(name, "") for name in plan["key_env"])
-    candidates.extend(
-        os.environ.get(name, "")
-        for name in [
-            "ALIYUN_API_KEY",
-            "BAILIAN_API_KEY",
-            "DASHSCOPE_API_KEY",
-            "QWEN_API_KEY",
-            "MODELSTUDIO_API_KEY",
-        ]
-    )
-    for candidate in candidates:
-        if candidate:
-            return candidate
+    for name in (
+        *plan["key_env"],
+        "ALIYUN_API_KEY", "BAILIAN_API_KEY", "DASHSCOPE_API_KEY",
+        "QWEN_API_KEY", "MODELSTUDIO_API_KEY",
+    ):
+        candidates.append((f"environment variable {name}", os.environ.get(name, "")))
+    for source, candidate in candidates:
+        cleaned = _clean_api_key(candidate, source=source)
+        if cleaned:
+            return cleaned
     env_hint = ", ".join(plan["key_env"])
     raise SystemExit(
         "API key is required. "
@@ -431,6 +446,7 @@ def resolve_base_url(args, plan, region):
 
 
 def validate_api_key_for_billing(billing, api_key, plan):
+    api_key = api_key.strip()
     if billing == "coding" and api_key.startswith("sk-") and not api_key.startswith("sk-sp-"):
         raise SystemExit(
             "The provided API key does not look like a Coding Plan dedicated key. "
