@@ -196,6 +196,11 @@ UTF-8. This applies to individual files. A failed save can leave them at
 different stages of the run. If final publication fails, check the error
 and resume from the same trace directory after fixing the write problem.
 
+For standalone trace conversion, give `--output` a path separate from
+`--session`, `--task-yaml` and `--audit-data`. The converter rejects aliases
+of these inputs and replaces an existing trace only after writing the
+complete JSONL file. A symlink to a separate destination keeps its target.
+
 For each converted trial, `batch_results.json` retains the input and output token
 counts recorded in the trace, including measured zeros. A failed regrade does
 not erase those measurements. Older traces may omit them.

@@ -180,6 +180,10 @@ claw-eval/traces/openclaw_<YY-MM-DD-HH-MM>-<unique-suffix>/
 每个 JSON 文件都使用 UTF-8 编码，并单独原子替换。若中途写入失败，各文件记录的进度
 可能不同。请根据报错解决写入问题，再从原 trace 目录续跑。
 
+单独转换会话时，`--output` 应与 `--session`、`--task-yaml` 和 `--audit-data` 指向不同文件。
+转换器会拒绝指向输入文件的别名，完整写入 JSONL 后才替换旧 trace。输出路径若是指向
+独立文件的符号链接，转换器会更新其目标文件并保留链接。
+
 对于已转换的试次，`batch_results.json` 会保留 trace 中记录的输入、输出 token 数，
 包括实测的零值。重新评分失败时仍保留这些计数。较早的 trace 可能缺少这些字段。
 
