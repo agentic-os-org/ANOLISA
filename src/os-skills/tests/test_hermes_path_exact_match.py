@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,10 +14,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
+BASH = shutil.which("bash") or "/bin/bash"
 
 
 class HermesPathExactMatchTest(unittest.TestCase):
-    def _run_setup_path(self, home: Path, path_value: str) -> tuple[str, str]:
+    def _run_setup_path(self, home: Path, path_value: str, extra_env: dict[str, str] | None = None) -> tuple[str, str]:
         source = SCRIPT.read_text(encoding="utf-8")
         helper_start = source.index("is_termux() {")
         helper_end = source.index(
@@ -46,8 +48,10 @@ log_success() { echo "SUCCESS: $*"; }
             "USE_VENV": "true",
             "DISTRO": "ubuntu",
         }
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run(
-            ["bash", "-c", script],
+            [BASH, "-c", script],
             cwd=home,
             env=env,
             text=True,
@@ -105,6 +109,26 @@ install_node; printf 'HAS_NODE=%s\nPATH=%s\n' "$HAS_NODE" "$PATH"
                 self.assertEqual(lines.get("HAS_NODE"), "true" if expect_prepended else "false", result.stdout)
                 self.assertEqual(lines.get("PATH"), expected_path, "managed node bin PATH mutation did not match probe outcome")
                 self.assertEqual((home / ".local/bin").exists(), expect_prepended, "~/.local/bin creation did not match probe outcome")
+
+    def test_no_venv_python_sibling_still_enforces_exact_path_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            tool_bin = home / "tools"
+            tool_bin.mkdir()
+            for util in ("dirname", "mkdir", "ln", "tr", "grep", "basename", "touch"):
+                os.symlink(shutil.which(util) or "", tool_bin / util)
+            py_dir = home / "managed-py" / "bin"
+            py_dir.mkdir(parents=True)
+            for name in ("python3", "hermes"):
+                (py_dir / name).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                (py_dir / name).chmod(0o755)
+            output, bashrc = self._run_setup_path(
+                home, f"{home}/Xlocal/bin:{tool_bin}",
+                extra_env={"USE_VENV": "false", "PYTHON_PATH": str(py_dir / "python3")},
+            )
+            self.assertEqual((home / ".local" / "bin" / "hermes").resolve(), py_dir / "hermes")
+        self.assertNotIn("already on PATH", output)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', bashrc)
 
 
 if __name__ == "__main__":

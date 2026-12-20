@@ -143,6 +143,18 @@ class BashLoginPathTests(unittest.TestCase):
         self.assertEqual(self.login()[0], "profile")
         self.assertFalse((self.home / ".bash_profile").exists())
 
+    def test_no_venv_python_sibling_persists_hermes_for_login(self):
+        (self.home / "code/venv/bin/hermes").unlink()
+        self.executable("managed/bin/python3.11")
+        self.executable("managed/bin/hermes")
+        no_venv_driver = DRIVER.replace("USE_VENV=true", "USE_VENV=false").replace(
+            'INSTALL_DIR="$HOME/code"', 'INSTALL_DIR="$HOME/code"\nPYTHON_PATH="$HOME/managed/bin/python3.11"'
+        )
+        result = subprocess.run(["/bin/bash", "-c", no_venv_driver], env=self.env, cwd=self.home, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / ".local/bin/hermes").resolve(), (self.home / "managed/bin/hermes").resolve())
+        self.login()
+
 
 if __name__ == "__main__":
     unittest.main()

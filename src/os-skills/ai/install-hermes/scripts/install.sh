@@ -1203,10 +1203,40 @@ install_python_packages() {
 setup_path() {
     log_info "Setting up hermes command..."
 
+    local command_link_dir
+    local command_link_display_dir
+    local python_bin_dir
+    local python_scripts_dir
+    command_link_dir="$(get_command_link_dir)"
+    command_link_display_dir="$(get_command_link_display_dir)"
+
     if [ "$USE_VENV" = true ]; then
         HERMES_BIN="$INSTALL_DIR/venv/bin/hermes"
     else
-        HERMES_BIN="$(which hermes 2>/dev/null || echo "")"
+        HERMES_BIN="$(command -v hermes 2>/dev/null || true)"
+        case "$HERMES_BIN" in
+            */*) [ -f "$HERMES_BIN" ] && [ -x "$HERMES_BIN" ] || HERMES_BIN="" ;;
+            *) HERMES_BIN="" ;;
+        esac
+        if [ -z "$HERMES_BIN" ] && [ -n "${PYTHON_PATH:-}" ]; then
+            case "$PYTHON_PATH" in
+                */*)
+                    python_bin_dir="$(dirname "$PYTHON_PATH")"
+                    if [ -f "${python_bin_dir%/}/hermes" ] && [ -x "${python_bin_dir%/}/hermes" ]; then
+                        HERMES_BIN="${python_bin_dir%/}/hermes"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -z "$HERMES_BIN" ] && [ -n "${PYTHON_PATH:-}" ] && [ -f "$PYTHON_PATH" ] && [ -x "$PYTHON_PATH" ]; then
+            python_scripts_dir="$("$PYTHON_PATH" -c 'import sysconfig; print(sysconfig.get_path("scripts") or "")' 2>/dev/null || true)"
+            if [ -n "$python_scripts_dir" ] && [ -f "${python_scripts_dir%/}/hermes" ] && [ -x "${python_scripts_dir%/}/hermes" ]; then
+                HERMES_BIN="${python_scripts_dir%/}/hermes"
+            fi
+        fi
+        if [ -z "$HERMES_BIN" ] && [ -f "${command_link_dir%/}/hermes" ] && [ -x "${command_link_dir%/}/hermes" ]; then
+            HERMES_BIN="${command_link_dir%/}/hermes"
+        fi
         if [ -z "$HERMES_BIN" ]; then
             log_warn "hermes not found on PATH after install"
             return 0
@@ -1224,11 +1254,6 @@ setup_path() {
         fi
         return 0
     fi
-
-    local command_link_dir
-    local command_link_display_dir
-    command_link_dir="$(get_command_link_dir)"
-    command_link_display_dir="$(get_command_link_display_dir)"
 
     # Create a user-facing shim for the hermes command.
     mkdir -p "$command_link_dir"
