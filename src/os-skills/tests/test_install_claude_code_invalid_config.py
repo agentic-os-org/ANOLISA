@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -146,6 +147,59 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
                 if not target.exists():
                     target.symlink_to(entry)
         return str(curated)
+
+    def test_lossy_numbers_leave_settings_and_backups_untouched(self):
+        self.settings.parent.mkdir(parents=True)
+        old_backup = self.settings.with_name("settings.json.bak.1")
+        for number in (
+            "9007199254740993.0",
+            "0.1234567890123456789",
+            "1e-400",
+            "-1e-400",
+            "2.5e-324",
+        ):
+            for template in (
+                '{"private-name":%s}',
+                '{"env":{"KEEP":"private-value"},"a":[{"private-name":[1,%s]}]}\n',
+                '\ufeff{"private-name":%s}',
+            ):
+                with self.subTest(number=number, template=template):
+                    self.settings.write_text(template % number, encoding="utf-8")
+                    old_backup.write_bytes(b"older backup")
+                    before = self._snapshot()
+
+                    res = self._run("--config", "--skip-tokenless")
+
+                    output = res.stdout + res.stderr
+                    self.assertEqual(res.returncode, 1, output)
+                    self.assertEqual(self._snapshot(), before)
+                    self.assertIn("JSON number would lose precision", res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertNotIn("private-", output)
+                    self.assertNotIn(number, output)
+                    self.assertNotIn("dummy-api-key-fixture", output)
+                    self.assertNotIn("Done! Run", res.stdout)
+
+    def test_exact_numbers_in_other_spellings_are_merged(self):
+        original = (
+            '{"a":{"b":[1.2500,1.25e2,0e0,-0.0,1E-5,5e-324,2.2250738585072014e-308,'
+            '9007199254740992.0,123456789012345678901234567890]}}'
+        )
+        self.settings.parent.mkdir(parents=True)
+        self.settings.write_text(original, encoding="utf-8")
+
+        res = self._run("--config", "--skip-tokenless")
+
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        merged = json.loads(
+            self.settings.read_text(encoding="utf-8"),
+            parse_float=Decimal,
+            parse_int=Decimal,
+        )
+        merged.pop("env")
+        self.assertEqual(
+            merged, json.loads(original, parse_float=Decimal, parse_int=Decimal)
+        )
 
     def test_missing_python3_with_existing_settings_exits_nonzero(self):
         self.settings.parent.mkdir(parents=True, exist_ok=True)
