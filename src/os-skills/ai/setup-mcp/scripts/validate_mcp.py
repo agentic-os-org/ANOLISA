@@ -10,6 +10,7 @@ Usage:
 import json
 import math
 import os
+import re
 import shutil
 import stat
 import sys
@@ -180,6 +181,37 @@ def _reject_trailing_separator(config_path: str) -> None:
         sys.exit(1)
 
 
+def _reject_unfollowable_dots(config_path: str) -> None:
+    """Reject "." and ".." that realpath() would collapse but open() cannot follow.
+
+    merge() writes to the realpath() of the config path but reads the path as
+    given. For "missing/../settings.json", "file/../settings.json" or
+    "settings.json/." the read finds nothing while the write lands on an
+    existing file, which would be replaced without its settings.
+    """
+    separators = os.sep + (os.altsep or "")
+    parts = re.split(f"[{re.escape(separators)}]", config_path)
+    if parts[-1] in (".", ".."):
+        print(
+            f"ERROR: Config path must be a file path, not a directory: {config_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    for index, part in enumerate(parts):
+        if part not in (".", "..") or index == 0:
+            continue
+        # Like open(), "." and ".." need the path before them to be a directory.
+        # os.path.isdir() follows links, so a linked directory is fine.
+        prefix = os.sep.join(parts[:index]) or os.sep
+        if not os.path.isdir(prefix):
+            print(
+                "ERROR: Config path goes through a missing directory or a file: "
+                f"{config_path}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+
 def merge(json_str, config_path):
     """Parse input JSON, merge mcpServers into existing config, write back.
 
@@ -191,6 +223,7 @@ def merge(json_str, config_path):
         print("ERROR: Config path is required", file=sys.stderr)
         sys.exit(1)
     _reject_trailing_separator(config_path)
+    _reject_unfollowable_dots(config_path)
 
     try:
         new = json.loads(
@@ -403,6 +436,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
 def check(config_path):
     """Validate an existing config file."""
     _reject_trailing_separator(config_path)
+    _reject_unfollowable_dots(config_path)
     if not os.path.exists(config_path):
         print(f"ERROR: File not found: {config_path}", file=sys.stderr)
         sys.exit(1)
