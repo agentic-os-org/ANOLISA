@@ -104,6 +104,10 @@ class _SimpleTag:
         siblings = self.parent.children
         siblings.insert(siblings.index(self), html.escape(text))
 
+    def replace_with(self, text: str) -> None:
+        self.insert_before(text)
+        self.decompose()
+
     def decompose(self) -> None:
         if self.parent is not None and self in self.parent.children:
             self.parent.children.remove(self)
