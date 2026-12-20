@@ -1806,7 +1806,11 @@ def clear_read_only_operator_pairings(args):
     if changed:
         # A retained pairing entry carries its operator token: stage private
         # from creation and publish atomically.
-        write_private_json(path, data)
+        try:
+            write_private_json(path, data)
+        except OSError as exc:
+            print(f"Warning: could not update read-only operator pairings {path}: {exc}", file=sys.stderr)
+            return
         print(f"  cleared read-only operator pairing: {path}")
 
 
@@ -1829,6 +1833,19 @@ def cached_operator_has_write_scope(args):
     return has_write_scope(scopes)
 
 
+def _backup_and_remove_unreadable_device_auth(path, raw):
+    backup = path.with_name(path.name + ".bak")
+    # The unreadable-but-retained bytes still carry the operator tokens;
+    # back up before unlinking so tokens are never dropped if backup fails.
+    try:
+        write_private_bytes(backup, raw)
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"Warning: could not clear unreadable cached device auth {path}: {exc}", file=sys.stderr)
+        return
+    print(f"  cleared unreadable cached device auth: {path}")
+
+
 def clear_cached_operator_device_auth(args):
     path = device_auth_path(args)
     try:
@@ -1838,17 +1855,10 @@ def clear_cached_operator_device_auth(args):
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        backup = path.with_name(path.name + ".bak")
-        # The unreadable-but-retained bytes still carry the operator tokens.
-        write_private_bytes(backup, raw)
-        path.unlink()
-        print(f"  cleared unreadable cached device auth: {path}")
+        _backup_and_remove_unreadable_device_auth(path, raw)
         return
     if not isinstance(data, dict):
-        backup = path.with_name(path.name + ".bak")
-        write_private_bytes(backup, raw)
-        path.unlink()
-        print(f"  cleared unreadable cached device auth: {path}")
+        _backup_and_remove_unreadable_device_auth(path, raw)
         return
 
     changed = False
@@ -1856,13 +1866,21 @@ def clear_cached_operator_device_auth(args):
         del data["tokens"]["operator"]
         changed = True
     elif data.get("role") == "operator":
-        path.unlink()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"Warning: could not remove cached operator device auth {path}: {exc}", file=sys.stderr)
+            return
         print(f"  cleared cached operator device auth: {path}")
         return
 
     if changed:
         # Device auth holds operator tokens: stage private from creation.
-        write_private_json(path, data)
+        try:
+            write_private_json(path, data)
+        except OSError as exc:
+            print(f"Warning: could not update cached operator device auth {path}: {exc}", file=sys.stderr)
+            return
         print(f"  cleared cached operator device auth: {path}")
 
 

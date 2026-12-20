@@ -68,6 +68,8 @@ python3 scripts/install_openclaw.py \
   --api-key "$BAILIAN_API_KEY"
 ```
 
+If `identity/` or `devices/` is read-only and the installer warns that it could not update or remove cached device-auth or pairing files, fix directory write permissions before rerunning so stale read-only operator state can be cleared.
+
 Check the config:
 
 ```bash
