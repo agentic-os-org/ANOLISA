@@ -197,6 +197,18 @@ class TestMainFallbackBehavior(unittest.TestCase):
         run_mock.assert_not_called()
         self.assertTrue(sentinel.exists())
 
+    def test_inaccessible_cache_dir_stat_falls_back_to_static_docs(self):
+        real_is_dir = Path.is_dir
+
+        def deny_dir(path_obj):
+            if path_obj == self.cache_dir:
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_is_dir(path_obj)
+
+        with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(check_docs, "USER_CACHE_DIR", self.root / "cache"), mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir), mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock, mock.patch.object(Path, "is_dir", deny_dir):
+            self.assertEqual(check_docs.main(), 0)
+        crawl_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
