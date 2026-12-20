@@ -174,6 +174,44 @@ class RawPackagingTests(unittest.TestCase):
                 contract = package.extractfile("./.anolisa/component.toml").read()
             self.assertEqual(tomllib.loads(contract.decode("utf-8"))["component"]["description"], description)
 
+    def test_reordered_adapter_tables_keep_matching_destinations(self):
+        source_contract = (ROOT / "component.toml").read_text(encoding="utf-8")
+        version = tomllib.loads(source_contract)["component"]["version"]
+        marker_openclaw = source_contract.index("[[adapters]]")
+        marker_hermes = source_contract.index("[[adapters]]", marker_openclaw + 1)
+        prefix = source_contract[:marker_openclaw]
+        openclaw_block = source_contract[marker_openclaw:marker_hermes]
+        hermes_block = source_contract[marker_hermes:]
+        reordered = prefix + hermes_block.rstrip() + "\n\n" + openclaw_block
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "component.toml").write_text(reordered, encoding="utf-8")
+            skill = root / "ai/qwenpaw-usage"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("# Fixture\n", encoding="utf-8")
+            (root / "packaging").mkdir()
+            (root / "packaging/released-skills.txt").write_text("ai/qwenpaw-usage\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "add", "component.toml", "packaging", "ai"], check=True
+            )
+            result = self.build(root, root / "artifacts", version=version)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            archive = root / "artifacts" / f"os-skills-{version}-linux-x86_64.tar.gz"
+            with tarfile.open(archive) as package:
+                manifest = tomllib.loads(
+                    package.extractfile("./.anolisa/component.toml").read().decode("utf-8")
+                )
+            self.assertEqual(
+                [a["framework"] for a in manifest["adapters"]],
+                ["hermes", "openclaw"],
+            )
+            for adapter in manifest["adapters"]:
+                self.assertEqual(
+                    adapter["dest"],
+                    f"{{datadir}}/adapters/os-skills/{adapter['framework']}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
