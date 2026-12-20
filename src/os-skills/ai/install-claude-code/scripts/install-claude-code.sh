@@ -426,6 +426,7 @@ import os
 import stat
 import sys
 import tempfile
+from decimal import Decimal, InvalidOperation
 
 path = sys.argv[1]
 backup = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -514,6 +515,15 @@ def _finite_float(token):
     value = float(token)
     if not math.isfinite(value):
         _reject_nonfinite(token)
+    # The rewrite must not change a number the user wrote, as in setup-mcp and
+    # the OpenClaw installer. Binary 0.1 is inexact, but json.dump writes 0.1
+    # again, so compare the decimal values as written.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise ValueError("JSON number would lose precision") from None
+    if original != Decimal(json.dumps(value)):
+        raise ValueError("JSON number would lose precision")
     return value
 
 
