@@ -133,6 +133,62 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         backups = list(self.settings.parent.glob("settings.json.bak.*"))
         self.assertEqual([b.read_text(encoding="utf-8") for b in backups], [original])
 
+    def _without_python3(self):
+        curated = self.root / "no-python3"
+        curated.mkdir(exist_ok=True)
+        for entry in Path("/usr/bin").iterdir():
+            if entry.name.startswith("python"):
+                continue
+            target = curated / entry.name
+            if not target.exists():
+                target.symlink_to(entry)
+        return str(curated)
+
+    def test_missing_python3_with_existing_settings_exits_nonzero(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        original = '{"existing": true}\n'
+        self.settings.write_text(original, encoding="utf-8")
+        env = dict(
+            os.environ,
+            HOME=str(self.home),
+            PATH=f"{self.bin}:{self._without_python3()}",
+            TEST_PREFIX=str(self.prefix),
+            CLAUDE_API_KEY="dummy-api-key-fixture",
+        )
+        res = subprocess.run(
+            ["bash", str(SCRIPT), "--config", "--skip-tokenless"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, output)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+        self.assertIn("python3 not found", output)
+        self.assertNotIn("Done! Run", res.stdout)
+
+    def test_missing_python3_with_control_char_key_exits_nonzero(self):
+        env = dict(
+            os.environ,
+            HOME=str(self.home),
+            PATH=f"{self.bin}:{self._without_python3()}",
+            TEST_PREFIX=str(self.prefix),
+            CLAUDE_API_KEY="dummy-api-key\nfixture",
+        )
+        res = subprocess.run(
+            ["bash", str(SCRIPT), "--config", "--skip-tokenless"],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, output)
+        self.assertFalse(self.settings.exists())
+        self.assertIn("control characters", output)
+        self.assertNotIn("Done! Run", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

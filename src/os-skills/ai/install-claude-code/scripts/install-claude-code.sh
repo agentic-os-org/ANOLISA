@@ -302,6 +302,7 @@ write_config() {
   # has nothing to preserve.
   if ! command_exists python3; then
     if [[ -f "$settings_file" ]]; then
+      CONFIG_WRITE_FAILED=true
       warn "python3 not found — leaving $settings_file untouched."
       warn "Install python3, or merge the four env keys by hand, then re-run --config."
       return 0
@@ -310,6 +311,7 @@ write_config() {
     # A control character has no hand-written JSON escape here, and writing a
     # document Claude Code rejects is the defect this script exists to fix.
     if [[ "$api_key" == *[[:cntrl:]]* ]]; then
+      CONFIG_WRITE_FAILED=true
       warn "CLAUDE_API_KEY contains control characters — leaving $settings_file untouched."
       warn "Install python3, or set the key by hand, then re-run --config."
       return 0
