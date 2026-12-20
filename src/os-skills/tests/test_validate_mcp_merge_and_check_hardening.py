@@ -194,6 +194,21 @@ class TestValidateMcpHardening(unittest.TestCase):
             self.assertEqual(observed_modes, [0o600])
             self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
 
+    def test_merge_rejects_invalid_stdio_args_before_writing(self) -> None:
+        original = json.dumps({"mcpServers": {"keep": {"command": "node"}}})
+        for bad_args in ("oops", ["ok", 2], None, {"a": 1}, False):
+            with self.subTest(bad_args=bad_args), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "mcp.json"
+                target.write_text(original, encoding="utf-8")
+                payload = json.dumps(
+                    {"mcpServers": {"bad": {"command": "node", "args": bad_args}}}
+                )
+                res = _run(payload, "--merge", str(target))
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("args must be an array of strings", res.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(Path(tmp).glob("mcp.json.bak*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
