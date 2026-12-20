@@ -429,6 +429,11 @@ uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.tx
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
 
+`scripts/analyze.py` 将报告保存到 `<output-dir>/<trace-name>/`。
+例如，在名为 `run-01` 的批次目录中使用 `--trace-dir . --output-dir results`，
+报告会写入 `results/run-01/`。使用 `--trace-dir ..` 时，批次名取自父目录。
+文件系统根目录没有批次名，无法用作批次目录。
+
 使用 `summarize_results.py --output` 时，请为汇总结果单独指定文件。命令会拒绝覆盖所选批次、
 用于定位批次的配置文件和已加载的逐试次报告，也会拒绝指向这些输入的链接。已有汇总文件仍可覆盖。
 

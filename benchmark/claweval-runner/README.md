@@ -477,6 +477,12 @@ batch results. A configured `defaults.trace_dir` can name a batch directory or i
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 
+`scripts/analyze.py` saves reports under `<output-dir>/<trace-name>/`.
+For example, using `--trace-dir . --output-dir results` from a batch directory
+named `run-01` writes to `results/run-01/`. With `--trace-dir ..`,
+the name comes from the parent directory. A filesystem root has no batch name
+and is rejected.
+
 When using `summarize_results.py --output`, choose a file separate from the selected batch,
 the configuration used to locate it, and any loaded trial reports. The command rejects
 links to those inputs too. You can still replace an existing summary.

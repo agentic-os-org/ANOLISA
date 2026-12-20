@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib.util
+import json
 import os
 import sys
 from argparse import Namespace
@@ -176,6 +177,57 @@ def test_archived_batch_renders_summary_without_judge(
     assert f"Using latest trace dir: {expected}" in output.splitlines()
     assert "Step 2: Reading" in output
     assert "Step 3: Building summary table" in output
+
+
+@pytest.mark.parametrize(
+    ("cwd", "trace_arg"),
+    [
+        ("recorded", "."),
+        ("recorded/child", ".."),
+        ("recorded", "child/.."),
+        (".", "recorded"),
+    ],
+)
+def test_analysis_names_output_after_selected_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cwd: str, trace_arg: str
+) -> None:
+    module = _script("analyze", monkeypatch)
+    batch = _batch(tmp_path, "recorded", 100)
+    (batch / "child").mkdir()
+    (batch / "batch_summary.json").write_text("{}", encoding="utf-8")
+    output = tmp_path / "results"
+    output.mkdir()
+    names = ("summary.txt", "summary.csv", "report.json", "batch_summary.json")
+    previous = [parent / name for parent in (tmp_path, output) for name in names]
+    for path in previous:
+        path.write_bytes(b"previous")
+
+    monkeypatch.chdir(tmp_path / cwd)
+    argv = ["analyze.py", "--trace-dir", trace_arg, "--output-dir", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    module.main()
+
+    for path in previous:
+        assert path.read_bytes() == b"previous", path
+    target = output / batch.name
+    assert (target / "reports").is_dir()
+    assert all((target / name).is_file() for name in names)
+    report = json.loads((target / "report.json").read_text(encoding="utf-8"))
+    assert report["trace_name"] == batch.name
+
+
+def test_analysis_rejects_unnamed_trace_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _script("analyze", monkeypatch)
+    output = tmp_path / "results"
+    argv = ["analyze.py", "--trace-dir", tmp_path.anchor, "--output-dir", str(output)]
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as error:
+        module.main()
+    assert error.value.code == 2
+    assert "filesystem root" in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_analysis_without_batch_stops_before_reports(
