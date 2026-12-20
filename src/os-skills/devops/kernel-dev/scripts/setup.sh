@@ -43,12 +43,17 @@ echo ""
 # Check OS
 echo -e "${BLUE}Step 2: OS Verification${NC}"
 if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
+    OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system"
     echo "  This script is optimized for Alinux4, but may work on other distributions."
-    read -p "  Continue? [y/N] " -n 1 -r
+    if ! read -p "  Continue? [y/N] " -n 1 -r; then
+        echo "" >&2
+        echo -e "  ${RED}✗${NC} Aborted: non-interactive input or EOF." >&2
+        exit 1
+    fi
     echo
     if [[ ! $REPLY =~ ^[Yy]$ ]]; then
         exit 1
