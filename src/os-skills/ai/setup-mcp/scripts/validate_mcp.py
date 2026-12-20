@@ -15,22 +15,31 @@ import stat
 import sys
 import tempfile
 import time
+from decimal import Decimal, InvalidOperation
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
 
-class _NonFiniteNumberError(ValueError):
-    """Avoid accepting numbers that cannot be saved as strict JSON."""
+class _JSONNumberError(ValueError):
+    """A number cannot be written back as JSON without changing its value."""
 
 
 def _reject_nonfinite(_token: str) -> None:
-    raise _NonFiniteNumberError("non-finite JSON number")
+    raise _JSONNumberError("non-finite JSON number")
 
 
-def _finite_float(token: str) -> float:
+def _checked_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
         _reject_nonfinite(token)
+    # Compare decimal values as written. Binary 0.1 is inexact, but the JSON
+    # writer emits 0.1 again, so it and equivalent spellings are safe.
+    try:
+        original = Decimal(token)
+    except InvalidOperation:
+        raise _JSONNumberError("JSON number is out of range") from None
+    if original != Decimal(json.dumps(value)):
+        raise _JSONNumberError("JSON number would lose precision")
     return value
 
 
@@ -51,7 +60,7 @@ def _unique_object(pairs: list) -> dict:
 _JSON_DECODE_OPTIONS = {
     "object_pairs_hook": _unique_object,
     "parse_constant": _reject_nonfinite,
-    "parse_float": _finite_float,
+    "parse_float": _checked_float,
 }
 
 
@@ -149,7 +158,12 @@ def merge(json_str, config_path):
             json_str.removeprefix("\ufeff"), **_JSON_DECODE_OPTIONS
         )
         _validate_unicode(new)
-    except (json.JSONDecodeError, _DuplicateKeyError, _NonFiniteNumberError, _SurrogateError) as e:
+    except (
+        json.JSONDecodeError,
+        _DuplicateKeyError,
+        _JSONNumberError,
+        _SurrogateError,
+    ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
     if not isinstance(new, dict):
@@ -206,7 +220,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f, **_JSON_DECODE_OPTIONS)
             _validate_unicode(existing)
-        except (_DuplicateKeyError, _NonFiniteNumberError, _SurrogateError) as e:
+        except (_DuplicateKeyError, _JSONNumberError, _SurrogateError) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -335,7 +349,7 @@ def check(config_path):
         UnicodeDecodeError,
         json.JSONDecodeError,
         _DuplicateKeyError,
-        _NonFiniteNumberError,
+        _JSONNumberError,
         _SurrogateError,
     ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
