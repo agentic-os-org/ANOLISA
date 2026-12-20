@@ -158,7 +158,46 @@ fn upsert_provider_section(content: &mut String, header: &str, section: &str) {
         .find("\n[")
         .map(|offset| start + header.len() + offset)
         .unwrap_or(content.len());
-    content.replace_range(start..end, section.trim_start_matches('\n'));
+    let existing_body = &content[start + header.len()..end];
+    let new_body = section
+        .trim_start_matches('\n')
+        .strip_prefix(header)
+        .unwrap_or(section)
+        .trim_start_matches('\n');
+    let credential_keys: Vec<&str> = new_body
+        .lines()
+        .filter_map(|line| line.split_once('=').map(|(key, _)| key.trim()))
+        .filter(|key| *key != "model")
+        .collect();
+    let mut merged = format!("{header}\n");
+    let mut has_model = false;
+    for line in existing_body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if credential_keys.contains(&key) {
+                continue;
+            }
+            if key == "model" {
+                has_model = true;
+            }
+        }
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    for line in new_body.lines() {
+        if let Some((key, _)) = line.split_once('=') {
+            if key.trim() == "model" && has_model {
+                continue;
+            }
+        }
+        merged.push_str(line);
+        merged.push('\n');
+    }
+    content.replace_range(start..end, &merged);
 }
 
 fn migrate_settings(
@@ -847,6 +886,37 @@ api_key = "sk-current"
             toml::from_str(&content).expect("migrated config.toml must parse");
         let provider = config.ai.providers.get("default").unwrap();
         assert_eq!(provider.api_key.as_deref(), Some("sk-copied\rkey"));
+    }
+
+    #[test]
+    fn aliyun_credential_migration_preserves_existing_provider_fields() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let salt = [0x42u8; 32];
+        std::fs::write(tmp.path().join(".encryption-salt"), salt).unwrap();
+        let settings = r#"{"security":{"auth":{"selectedType":"aliyun","apiKey":"sk-custom","baseUrl":"https://custom.example/v1","aliyunModel":"qwen-custom"}}}"#;
+        std::fs::write(tmp.path().join("settings.json"), settings).unwrap();
+        let creds = r#"{"accessKeyId":"LTAI-test","accessKeySecret":"secret-test"}"#;
+        std::fs::write(
+            tmp.path().join("aliyun_creds.json"),
+            encrypt_test_credential(creds, &salt),
+        )
+        .unwrap();
+
+        try_migrate_from_dir(tmp.path());
+
+        let content = std::fs::read_to_string(&config_path).unwrap();
+        let config: crate::config::CoreConfig =
+            toml::from_str(&content).expect("migrated config.toml must parse");
+        let provider = config.ai.providers.get("aliyun").unwrap();
+        assert_eq!(provider.model.as_deref(), Some("qwen-custom"));
+        assert_eq!(
+            provider.base_url.as_deref(),
+            Some("https://custom.example/v1")
+        );
+        assert_eq!(provider.api_key.as_deref(), Some("sk-custom"));
+        assert_eq!(provider.access_key_id.as_deref(), Some("LTAI-test"));
+        assert_eq!(provider.access_key_secret.as_deref(), Some("secret-test"));
     }
 
     fn encrypt_test_credential(plaintext: &str, salt: &[u8; 32]) -> String {
