@@ -383,22 +383,37 @@ check_python() {
 check_git() {
     log_info "Checking Git..."
 
-    if command -v git &> /dev/null; then
-        GIT_VERSION=$(git --version | awk '{print $3}')
-        log_success "Git $GIT_VERSION found"
-        return 0
-    fi
+    local git_out=""
+    local git_ver=""
 
-    log_error "Git not found"
+    if command -v git >/dev/null 2>&1; then
+        if git_out="$(git --version 2>/dev/null)" && [ -n "$git_out" ]; then
+            if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
+                GIT_VERSION="$git_ver"
+                log_success "Git $GIT_VERSION found"
+                return 0
+            fi
+        fi
+        log_error "Git on PATH is not usable (git --version did not report a version)"
+    else
+        log_error "Git not found"
+    fi
 
     if [ "$DISTRO" = "termux" ]; then
         log_info "Installing Git via pkg..."
-        pkg install -y git >/dev/null
-        if command -v git >/dev/null 2>&1; then
-            GIT_VERSION=$(git --version | awk '{print $3}')
-            log_success "Git $GIT_VERSION installed"
-            return 0
+        if pkg install -y git >/dev/null; then
+            hash -r 2>/dev/null || true
+            if command -v git >/dev/null 2>&1 \
+                && git_out="$(git --version 2>/dev/null)" \
+                && [ -n "$git_out" ]; then
+                if git_ver="$(printf '%s\n' "$git_out" | awk 'NR==1 {print $3}')" && [ -n "$git_ver" ]; then
+                    GIT_VERSION="$git_ver"
+                    log_success "Git $GIT_VERSION installed"
+                    return 0
+                fi
+            fi
         fi
+        log_error "Git installation via pkg did not produce a usable git binary"
     fi
 
     log_info "Please install Git:"

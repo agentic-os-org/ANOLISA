@@ -116,6 +116,29 @@ uv_stub() { return 0; }
         self.assertIn("ERROR: Failed to install uv", result.stdout)
         self.assertNotIn("uv installed", result.stdout)
 
+    def test_check_git_function_rejects_failing_git_probe_and_accepts_valid_version(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("check_git() {")
+        function = source[start : source.index("\n}", start) + 2]
+        for git_body, expected_rc, expected_token in (
+            ("echo 'broken git shim' >&2; return 1", 1, "sudo apt update && sudo apt install git"),
+            ("echo 'git version 2.43.0'; return 0", 0, "SUCCESS: Git 2.43.0 found"),
+        ):
+            with self.subTest(expected_rc=expected_rc):
+                script = (
+                    'set -e\nlog_info() { echo "INFO: $*"; }\nlog_success() { echo "SUCCESS: $*"; }\n'
+                    'log_error() { echo "ERROR: $*"; }\nOS="linux"\nDISTRO="ubuntu"\n'
+                    f"git() {{ {git_body}; }}\n{function}\ncheck_git\n"
+                )
+                result = subprocess.run(
+                    ["bash", "-c", script], text=True, capture_output=True, timeout=10, check=False,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stdout + result.stderr)
+                self.assertIn(expected_token, result.stdout)
+                if expected_rc != 0:
+                    self.assertIn("ERROR: Git on PATH is not usable", result.stdout)
+                    self.assertNotIn("SUCCESS: Git", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
