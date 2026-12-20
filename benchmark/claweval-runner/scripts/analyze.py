@@ -485,7 +485,16 @@ Examples:
         print(f"Error: trace directory not found: {trace_dir}", file=sys.stderr)
         sys.exit(1)
 
-    has_traces = any(Path(trace_dir).glob("*.jsonl"))
+    # Keep a named directory's alias. Resolve dot paths so "." and ".."
+    # cannot send reports to the output base or its parent.
+    trace_path = Path(trace_dir)
+    trace_name = trace_path.name
+    if trace_name in ("", ".."):
+        trace_name = trace_path.resolve().name
+    if not trace_name:
+        parser.error("a filesystem root cannot supply a trace directory name")
+
+    has_traces = any(trace_path.glob("*.jsonl"))
     if has_traces:
         if not settings["judge_api_key"]:
             print(
@@ -502,7 +511,6 @@ Examples:
 
     # Setup output directory: use trace directory name under output_base
     output_base = args.output_dir or "results"
-    trace_name = os.path.basename(os.path.normpath(trace_dir))
     output_dir = os.path.join(output_base, trace_name)
 
     report_dir = Path(output_dir) / "reports"
