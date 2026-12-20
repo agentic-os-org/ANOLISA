@@ -33,6 +33,7 @@ agent-sec-cli scan-code --code '<source_code>' --language <bash|python>
 | `language` | string | 输入的语言 |
 | `engine_version` | string | 与 agent-sec-cli 版本一致 |
 | `elapsed_ms` | int | 扫描耗时（毫秒） |
+| `extraction_incomplete` | bool | Bash 内联调用提取不完整时为 `true`；已完成提取的载荷仍会返回 findings |
 
 ### Finding 结构
 
