@@ -256,6 +256,39 @@ class OpenClawPreflightErrorTests(unittest.TestCase):
         self.assertIsNone(caught)
         self.assertIn("[OK] API key, baseUrl, and model id accepted by endpoint", out)
 
+    def test_preflight_receives_trimmed_model_id_and_rejects_bad_ids_first(self) -> None:
+        captured: list[bytes] = []
+
+        def _fake_urlopen(request, timeout=None):
+            captured.append(request.data)
+            return io.BytesIO(b"{}")
+
+        good_argv = ["install_openclaw.py", "--api-key", "sk-test-placeholder", "--base-url", "https://example.invalid/apps/anthropic", "--provider-id", "  bailian  ", "--model-id", "  bailian/ qwen3.6-plus  "]
+        with mock.patch.object(sys, "argv", good_argv):
+            args = self.installer.parse_args()
+        _, metadata = self.installer.build_config(args)
+        with mock.patch.dict(os.environ, self._clean_proxy_env(), clear=True):
+            with mock.patch.object(self.installer.urllib.request, "urlopen", _fake_urlopen):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.installer.preflight_model_call(args, metadata)
+        self.assertEqual(len(captured), 1)
+        self.assertIn(b'"model": "qwen3.6-plus"', captured[0])
+
+        for flag, value in (
+            ("--provider-id", "   "),
+            ("--provider-id", "bailian/bad"),
+            ("--model-id", "bailian/   "),
+            ("--extra-model", ""),
+        ):
+            with self.subTest(flag=flag, value=value):
+                bad_argv = ["install_openclaw.py", "--api-key", "sk-test-placeholder", flag, value]
+                with mock.patch.object(sys, "argv", bad_argv):
+                    with mock.patch.object(self.installer, "dependency_precheck"):
+                        with mock.patch.object(self.installer.urllib.request, "urlopen", side_effect=AssertionError("urlopen must not be called")):
+                            with self.assertRaises(SystemExit) as ctx:
+                                self.installer.main()
+                self.assertIn(flag, str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

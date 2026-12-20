@@ -112,3 +112,4 @@ Do not replace the whole `~/.openclaw/openclaw.json` on machines that may alread
 - `agents.defaults.model.primary`
 - `agents.defaults.models.<providerId>/<model>`
 - local gateway fields when requested
+- identifier rules: `install_openclaw.py` trims `--provider-id`, `--model-id`, and each `--extra-model` value, rejecting empty or whitespace-only IDs, `--provider-id` values containing `/`, and model flags whose segment after `<provider>/` is empty or whitespace-only

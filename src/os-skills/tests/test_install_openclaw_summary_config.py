@@ -86,6 +86,20 @@ class OpenClawSummaryConfigTests(unittest.TestCase):
         self.assertEqual(command, "openclaw models list")
         self.assertEqual(actual, "DEFAULT")
 
+    def test_summary_prints_trimmed_provider_and_primary_model(self):
+        output = io.StringIO()
+        argv = [str(INSTALLER), "--api-key", "sk-test-placeholder", "--skip-preflight",
+                "--provider-id", "  custom-provider  ", "--model-id", "  custom-provider/ qwen3.6-plus  ",
+                "--extra-model", "  bailian/ glm-5  "]
+        with patch.object(sys, "argv", argv):
+            args = self.installer.parse_args()
+            _, metadata = self.installer.build_config(args)
+            with contextlib.redirect_stdout(output):
+                self.installer.print_summary(metadata, args)
+        text = output.getvalue()
+        self.assertIn("  provider: custom-provider\n", text)
+        self.assertIn("  primary: custom-provider/qwen3.6-plus\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()
