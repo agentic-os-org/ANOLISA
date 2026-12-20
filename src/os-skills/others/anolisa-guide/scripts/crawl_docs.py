@@ -567,11 +567,17 @@ def crawl_all_docs(reference_dir):
     }
     
     summary_path = reference_dir / 'crawl_summary.json'
-    _write_text_atomic(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+    try:
+        _write_text_atomic(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
+    except OSError as exc:
+        reason = f"Cannot save {summary_path.name}: {exc.strerror or type(exc).__name__}"
+        print(reason, file=sys.stderr)
+        summary['summary_error'] = reason
     
     print("\n" + "=" * 60)
     print(f"爬取完成！成功: {success_count}/{len(DOC_URLS)}")
-    print(f"摘要已保存: {summary_path}")
+    if 'summary_error' not in summary:
+        print(f"摘要已保存: {summary_path}")
     print("=" * 60)
     
     return summary
@@ -704,6 +710,8 @@ def main(argv=None):
             f"错误: {summary['failed_count']}/{summary['total_docs']} 篇文档爬取失败",
             file=sys.stderr,
         )
+        return 1
+    if summary.get('summary_error'):
         return 1
     return 0
 

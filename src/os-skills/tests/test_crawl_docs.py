@@ -653,6 +653,27 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
                 last = Path(tmp) / f"{pages[-1][0]}.md"
                 self.assertIn("Agentic OS ✓", last.read_text(encoding="utf-8"))
 
+    def test_summary_write_failure_returns_nonzero_without_claiming_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "crawl_summary.json").mkdir()
+            replies = {"https://help.aliyun.com/zh/alinux/faq": self._response(200, VALID_DOC_HTML, "OK")}
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(self.crawl_docs, "DOC_URLS", [("faq", "/zh/alinux/faq")]),
+                mock.patch.object(self.crawl_docs.requests, "get", side_effect=lambda url, **_kw: replies[url]),
+                mock.patch.object(self.crawl_docs.time, "sleep"),
+                mock.patch.object(sys, "argv", ["crawl_docs.py", "--output-dir", str(root)]),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                rc = self.crawl_docs.main()
+            self.assertEqual(rc, 1, "main() must exit 1 when crawl_summary.json cannot be saved")
+            self.assertIn("Cannot save crawl_summary.json:", stderr.getvalue())
+            self.assertNotIn("摘要已保存", stdout.getvalue())
+            self.assertIn("Agentic OS", (root / "faq.md").read_text(encoding="utf-8"))
+            self.assertTrue((root / "crawl_summary.json").is_dir() and not list(root.glob("*.tmp")))
+
     def test_main_returns_nonzero_on_failure_and_zero_on_full_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ref_dir = Path(tmp)
