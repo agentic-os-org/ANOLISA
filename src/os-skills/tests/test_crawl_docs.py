@@ -96,9 +96,17 @@ class _SimpleTag:
         matches = self.find_all(name=name, attrs=attrs, class_=class_)
         return matches[0] if matches else None
 
-    def get_text(self, strip: bool = False) -> str:
-        text = "".join(c if isinstance(c, str) else c.get_text(False) for c in self.children)
-        return text.strip() if strip else text
+    def _iter_strings(self, strip: bool = False):
+        for child in self.children:
+            if isinstance(child, str):
+                text = child.strip() if strip else child
+                if text:
+                    yield text
+            else:
+                yield from child._iter_strings(strip=strip)
+
+    def get_text(self, separator: str = "", strip: bool = False) -> str:
+        return separator.join(self._iter_strings(strip=strip))
 
     def insert_before(self, text: str) -> None:
         assert self.parent is not None
@@ -503,6 +511,30 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             self.assertEqual(list(ref_dir.glob("*.tmp")), [])
             self.assertEqual((summary["success_count"], summary["failed_count"]), (1, 1))
             self.assertEqual({r["filename"]: r["status"] for r in summary["results"]}, {"good": "success", "bad": "failed"})
+
+    def test_crawl_all_docs_keeps_authored_titles_in_markdown_and_summary(self) -> None:
+        pages = [
+            ("release", "/zh/alinux/release", "Release - Linux notes", "Release - Linux notes"),
+            ("inline", "/zh/alinux/inline", "Use <code>npm</code> now", "Use npm now"),
+        ]
+        doc_urls = [(name, path) for name, path, _heading, _expected in pages]
+        responses = {
+            f"https://help.aliyun.com{path}": self._response(
+                200,
+                f'<html><head><title>Ignored - Alibaba Cloud Linux</title></head><body><h1>{heading}</h1><div class="markdown-body"><p>Body</p></div></body></html>',
+                "OK",
+            )
+            for _name, path, heading, _expected in pages
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            ref_dir = Path(tmp)
+            summary = self._crawl(ref_dir, doc_urls, responses)
+            self.assertEqual((summary["success_count"], summary["failed_count"]), (2, 0))
+            on_disk = json.loads((ref_dir / "crawl_summary.json").read_text(encoding="utf-8"))
+            by_file = {entry["filename"]: entry["title"] for entry in on_disk["results"]}
+            for name, _path, _heading, expected in pages:
+                self.assertEqual((ref_dir / f"{name}.md").read_text(encoding="utf-8").splitlines()[0], f"# {expected}")
+                self.assertEqual(by_file[name], expected)
 
     def test_conversion_failure_preserves_cache_and_continues(self) -> None:
         for failure in (ValueError, RecursionError):

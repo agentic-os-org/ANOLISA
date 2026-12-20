@@ -114,6 +114,52 @@ def _link_base(soup, page_url):
     return base if base.startswith(("http://", "https://")) else page_url
 
 
+_TITLE_ALINUX_SUFFIX_RE = re.compile(
+    r"(?:\s*[-_|–—]\s*)Alibaba Cloud Linux(?:\s*\(Alinux\))?(?:\s*[-_|–—]\s*阿里云帮助中心)?$"
+)
+_TITLE_HELP_CENTER_SUFFIX_RE = re.compile(r"(?:\s*[-_|–—]\s*)阿里云帮助中心$")
+
+
+def _normalize_title_whitespace(text: str) -> str:
+    """Collapse internal runs of whitespace so titles stay on a single Markdown line."""
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _extract_tag_text(tag: Any) -> str:
+    """Extract display text from a heading or title tag without joining inline spans."""
+    if tag.find(["br", "script", "style"]):
+        # Parse a standalone fragment so headings inside markdown_body are not mutated.
+        fragment = BeautifulSoup(str(tag), "html.parser")
+        for hidden in fragment.find_all(["script", "style"]):
+            hidden.decompose()
+        for line_break in fragment.find_all("br"):
+            line_break.replace_with(" ")
+        return _normalize_title_whitespace(fragment.get_text())
+    return _normalize_title_whitespace(tag.get_text())
+
+
+def _strip_site_title_suffix(title: str) -> str:
+    """Remove trailing Aliyun Help Center suffixes from a fallback <title> element."""
+    for pattern in (_TITLE_ALINUX_SUFFIX_RE, _TITLE_HELP_CENTER_SUFFIX_RE):
+        cleaned = pattern.sub("", title).strip()
+        if cleaned != title:
+            return cleaned or title
+    return title
+
+
+def _extract_page_title(soup: Any) -> str:
+    """Prefer the full authored <h1> heading; strip site suffixes only on <title> fallback."""
+    for heading in soup.find_all("h1"):
+        heading_text = _extract_tag_text(heading)
+        if heading_text:
+            return heading_text
+    for title_tag in soup.find_all("title"):
+        title_text = _extract_tag_text(title_tag)
+        if title_text:
+            return _strip_site_title_suffix(title_text)
+    return "未知标题"
+
+
 def extract_markdown(html, url, final_url=None):
     """使用 markdownify 提取并转换为 Markdown 格式"""
     if not isinstance(html, str) or not html.strip():
@@ -122,16 +168,8 @@ def extract_markdown(html, url, final_url=None):
 
     soup = BeautifulSoup(html, 'html.parser')
 
-    # 提取标题
-    title_tag = soup.find('h1')
-    if not title_tag:
-        title_tag = soup.find('title')
-    title = title_tag.get_text(strip=True) if title_tag else "未知标题"
-    # 清理标题中的网页后缀
-    if ' - ' in title:
-        title = title.split(' - ')[0]
-    if 'Alibaba Cloud Linux' in title:
-        title = title.replace(' - Alibaba Cloud Linux(Alinux)-阿里云帮助中心', '').strip()
+    # 提取标题：优先保留页面正文 <h1> 完整标题，仅在回退到 <title> 时去除站点后缀
+    title = _extract_page_title(soup)
 
     # 提取 meta 信息
     meta_modified = soup.find('meta', {'name': 'last-modified'})
@@ -506,7 +544,8 @@ def save_markdown_file(data, output_path):
     crawl_time = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
     
     # 构建文件内容
-    file_content = f"""# {data['title']}
+    title = _normalize_title_whitespace(str(data.get('title') or '')) or "未知标题"
+    file_content = f"""# {title}
 
 > **爬取时间**: {crawl_time}
 > **原文链接**: {data['full_url']}

@@ -206,6 +206,21 @@ class TestCrawlDocsPostProcessHeadings(unittest.TestCase):
             with self.subTest(raw=raw):
                 self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_site_title_suffix_helper_preserves_authored_spaced_hyphens(self) -> None:
+        cases = (
+            (
+                "Release - Linux notes - Alibaba Cloud Linux(Alinux)-阿里云帮助中心",
+                "Release - Linux notes",
+            ),
+            ("Release - Linux notes - Alibaba Cloud Linux", "Release - Linux notes"),
+            ("Release - Linux notes - 阿里云帮助中心", "Release - Linux notes"),
+            ("Release - Linux notes", "Release - Linux notes"),
+            ("Alibaba Cloud Linux", "Alibaba Cloud Linux"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(self.crawl_docs._strip_site_title_suffix(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
