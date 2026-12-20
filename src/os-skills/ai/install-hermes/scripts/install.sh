@@ -16,8 +16,8 @@ BOLD='\033[1m'
 # Configuration
 REPO_URL_SSH="git@gitcode.com:GitHub_Trending/he/hermes-agent.git"
 REPO_URL_HTTPS="https://gitcode.com/GitHub_Trending/he/hermes-agent.git"
-HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
-INSTALL_DIR="${HERMES_INSTALL_DIR:-$HERMES_HOME/hermes-agent}"
+export HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+INSTALL_DIR="${HERMES_INSTALL_DIR:-}"
 PYTHON_VERSION="3.11"
 NODE_VERSION="22"
 NPM_REGISTRY="https://registry.npmmirror.com"
@@ -109,6 +109,12 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# Default the checkout under the selected HERMES_HOME unless overridden via
+# --dir or HERMES_INSTALL_DIR, and keep HERMES_HOME exported for child tools.
+if [[ -z "$INSTALL_DIR" && -n "$HERMES_HOME" ]]; then
+    INSTALL_DIR="${HERMES_HOME%/}/hermes-agent"
+fi
 
 # Later setup steps reuse both paths after entering the checkout.
 if [[ -z "$INSTALL_DIR" ]]; then

@@ -104,3 +104,47 @@ clone_repo
                     )
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                     self.assertIn(f"{flag} requires a non-empty value", result.stderr.decode("utf-8"))
+
+    def _run_path_probe(self, root: Path, args: list, extra_env: dict, body: str) -> dict:
+        source = SCRIPT.read_text(encoding="utf-8").rstrip()
+        self.assertTrue(source.endswith("\nmain"))
+        result = subprocess.run(
+            [BASH, "-s", "--", *args], cwd=root, input=(source.removesuffix("main") + body).encode("utf-8"),
+            capture_output=True, env={"HOME": str(root), "PATH": os.environ["PATH"], **extra_env}, timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return dict(line.split("=", 1) for line in result.stdout.decode("utf-8").splitlines() if "=" in line)
+
+    def test_hermes_home_flag_derives_default_checkout_dir(self) -> None:
+        body = (
+            '\ngit() { case "$1" in status|fetch|checkout|pull) return 0 ;; *) exit 90 ;; esac; }\n'
+            'clone_repo\nprintf "HOME=%s\\nDIR=%s\\nPWD=%s\\n" "$HERMES_HOME" "$INSTALL_DIR" "$PWD"\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for label, arg, expected_home in (
+                ("relative with spaces", "custom home", root / "custom home"),
+                ("absolute with trailing slash", str(root / "slashed home") + "/", root / "slashed home"),
+            ):
+                with self.subTest(case=label):
+                    expected_dir = expected_home / "hermes-agent"
+                    (expected_dir / ".git").mkdir(parents=True, exist_ok=True)
+                    parsed = self._run_path_probe(root, ["--hermes-home", arg], {}, body)
+                    self.assertEqual(Path(parsed["HOME"]).resolve(), expected_home)
+                    self.assertEqual(Path(parsed["DIR"]).resolve(), expected_dir)
+                    self.assertEqual(Path(parsed["PWD"]).resolve(), expected_dir)
+
+    def test_explicit_install_dir_precedes_hermes_home_flag(self) -> None:
+        body = '\nprintf "HOME=%s\\nDIR=%s\\n" "$HERMES_HOME" "$INSTALL_DIR"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            custom_home, custom_dir = root / "selected home", root / "explicit checkout"
+            for label, args, extra_env in (
+                ("dir before home", ["--dir", str(custom_dir), "--hermes-home", str(custom_home)], {}),
+                ("dir after home", ["--hermes-home", str(custom_home), "--dir", str(custom_dir)], {}),
+                ("env install dir", ["--hermes-home", str(custom_home)], {"HERMES_INSTALL_DIR": str(custom_dir)}),
+            ):
+                with self.subTest(scenario=label):
+                    parsed = self._run_path_probe(root, args, extra_env, body)
+                    self.assertEqual(Path(parsed["HOME"]).resolve(), custom_home)
+                    self.assertEqual(Path(parsed["DIR"]).resolve(), custom_dir)
