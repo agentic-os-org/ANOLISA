@@ -192,6 +192,27 @@ async fn ecs_metadata_prepare_probe_and_sts_share_transport() {
 }
 
 #[tokio::test]
+async fn ecs_metadata_numeric_zone_derives_region_console_url() {
+    let fixture = Fixture::start(vec![
+        Reply::token(),
+        Reply::new(INSTANCE_PATH, 200, "i-test123\n"),
+        Reply::new(ZONE_PATH, 200, "ap-southeast-1a\n"),
+    ])
+    .await;
+    TEST_ENDPOINT
+        .scope(fixture.base_url.clone(), async {
+            let prepared = detect_ecs_auth_challenge().await.unwrap().unwrap();
+            assert_eq!(prepared.instance_id, "i-test123");
+            assert_eq!(
+                prepared.console_url,
+                "https://alinux.console.aliyun.com/ap-southeast-1/guide/cosh?instance=i-test123"
+            );
+        })
+        .await;
+    fixture.finish(3).await;
+}
+
+#[tokio::test]
 async fn ecs_metadata_malformed_http_is_not_manual_auth() {
     let mut reply = Reply::token();
     reply.response = "not-an-http-response\r\n\r\n".to_string();
