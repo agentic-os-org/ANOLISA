@@ -29,6 +29,8 @@ Do not use the OpenAI-compatible `/compatible-mode/v1` endpoints for OpenClaw un
 - Coding Plan uses the Coding Plan dedicated API key from the Coding Plan console, formatted like `sk-sp-xxxxx`.
 - Token Plan uses the Token Plan team dedicated API key and the token-plan Base URL.
 - A 401 usually means the key is invalid, expired, copied with whitespace, or mismatched with the selected billing endpoint.
+- `install_openclaw.py` trims leading/trailing whitespace from CLI and environment API keys and treats whitespace-only candidates as empty so fallback sources still run.
+- Keys with embedded whitespace or control characters (`\r`, `\n`, `\x00`) are rejected before writing `openclaw.json` or sending `x-api-key` preflight headers.
 - Do not select Coding Plan or Token Plan only by looking at the raw key string.
   If the user only gives a normal DashScope/百炼 key and does not name a plan,
   use pay-as-you-go.

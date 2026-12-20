@@ -640,6 +640,34 @@ class ConfigEnvTestCase(unittest.TestCase):
             self.assertEqual(record["primary"], written_primary, record["argv"])
         self.assertEqual(primary_model(stale_default), "fixture-old/old-model")
 
+    def test_full_flow_writes_stripped_api_key_from_fallback_env(self):
+        selected = self.tmpdir / "trimmed-openclaw.json"
+        recorder = ChildCallRecorder()
+        argv = ["install_openclaw.py", "--config", str(selected), "--api-key", "  \t\r\n  ",
+                "--skip-preflight", "--skip-install-openclaw", "--skip-gateway"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {"BAILIAN_API_KEY": "  env-key-fixture \r\n"}, clear=True), patch.object(
+            installer, "dependency_precheck", lambda *_: None
+        ), patch.object(subprocess, "run", side_effect=recorder):
+            installer.main()
+        written = json.loads(selected.read_text(encoding="utf-8"))
+        self.assertEqual(written["models"]["providers"]["bailian"]["apiKey"], "env-key-fixture")
+        self.assertEqual(recorder.calls, [])
+
+    def test_full_flow_rejects_multiline_api_key_before_writing_config(self):
+        selected = self.tmpdir / "rejected-openclaw.json"
+        recorder = ChildCallRecorder()
+        argv = ["install_openclaw.py", "--config", str(selected), "--api-key",
+                "tok-alpha\r\nX-Injected: 1", "--skip-preflight", "--skip-install-openclaw"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), patch.object(
+            installer, "dependency_precheck", lambda *_: None
+        ), patch.object(subprocess, "run", side_effect=recorder), self.assertRaises(SystemExit) as raised:
+            installer.main()
+        message = str(raised.exception)
+        self.assertIn("whitespace or control characters", message)
+        self.assertTrue("tok-alpha" not in message and "X-Injected" not in message)
+        self.assertFalse(selected.exists())
+        self.assertEqual(recorder.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

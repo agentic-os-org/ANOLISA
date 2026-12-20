@@ -11,12 +11,14 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from codecs import BOM_UTF8
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 
@@ -115,6 +117,30 @@ class TestNonObjectOpenClawConfigRoot(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.ioc.apply_config(self.new_config, self.config_path, dry_run=True)
         self.assertEqual(self.config_path.read_text(encoding="utf-8"), "[1, 2]")
+        self.assertFalse(self.backup_path.exists())
+
+    def test_build_and_apply_config_trims_api_key_and_preserves_existing_root(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        argv = ["install_openclaw.py", "--api-key", "  trimmed-key-fixture \r\n"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True):
+            generated, metadata = self.ioc.build_config(self.ioc.parse_args())
+        with redirect_stdout(io.StringIO()):
+            self.ioc.apply_config(generated, self.config_path)
+        merged = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(merged["gateway"]["port"], 18789)
+        self.assertEqual(merged["models"]["providers"]["bailian"]["apiKey"], "trimmed-key-fixture")
+        self.assertEqual(metadata["api_key"], "trimmed-key-fixture")
+        self.assertEqual(self.backup_path.read_text(encoding="utf-8"), original)
+
+    def test_invalid_control_char_api_key_fails_before_touching_existing_config(self) -> None:
+        original = '{"gateway": {"port": 18789}}'
+        self.config_path.write_text(original, encoding="utf-8")
+        argv = ["install_openclaw.py", "--api-key", "bad-secret\x00tail"]
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit) as raised:
+            self.ioc.build_config(self.ioc.parse_args())
+        self.assertNotIn("bad-secret", str(raised.exception))
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
         self.assertFalse(self.backup_path.exists())
 
 
