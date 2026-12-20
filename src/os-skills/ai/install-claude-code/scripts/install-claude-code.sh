@@ -388,7 +388,9 @@ def publish_backup(staging, target):
             candidate = f"{target}.{suffix}"
 
 
-def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
+def write_staged(
+    target, mode, writer, final_mode=0o600, *, is_backup=False, before_replace=None
+):
     target_dir = os.path.dirname(target) or "."
     fd = None
     staging = None
@@ -414,6 +416,8 @@ def write_staged(target, mode, writer, final_mode=0o600, *, is_backup=False):
                 os.chmod(staging, final_mode)
             except OSError:
                 pass
+        if before_replace is not None:
+            before_replace()
         if is_backup and not os.path.islink(target):
             return publish_backup(staging, target)
         os.replace(staging, target)
@@ -453,6 +457,24 @@ def _finite_float(token):
     return value
 
 
+def _validate_unicode(document):
+    # JSON \uXXXX escapes can decode to lone surrogates even in ASCII input;
+    # walk iteratively so valid deep structures do not hit recursion limits.
+    pending = [document]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                raise ValueError("unpaired Unicode surrogate") from None
+
+
 def merge():
     raw_existing = None
     try:
@@ -464,6 +486,7 @@ def merge():
             parse_constant=_reject_nonfinite,
             parse_float=_finite_float,
         )
+        _validate_unicode(document)
     except FileNotFoundError:
         document = {}
     except (OSError, ValueError) as error:
@@ -499,14 +522,17 @@ def merge():
         keep_mode = stat.S_IMODE(os.stat(target).st_mode)
     except FileNotFoundError:
         keep_mode = 0o600
-    if backup and raw_existing is not None:
-        # This backup is our artifact holding the rotated key in cleartext:
-        # stage privately (0600 from creation) and swap atomically so it never
-        # exposes a pre-chmod window or follows a pre-existing symlink.
-        backup_path = write_staged(
-            backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
-        )
-        print(f"Existing settings backed up to {backup_path}")
+
+    def publish_existing_backup():
+        if backup and raw_existing is not None:
+            # This backup is our artifact holding the rotated key in cleartext:
+            # stage privately (0600 from creation) and publish only after the
+            # replacement settings file is fully written and fsynced, so a
+            # failed staging step never leaves a spurious backup behind.
+            backup_path = write_staged(
+                backup, "wb", lambda handle: handle.write(raw_existing), is_backup=True
+            )
+            print(f"Existing settings backed up to {backup_path}")
 
     def dump_settings(handle):
         json.dump(
@@ -514,7 +540,13 @@ def merge():
         )
         handle.write("\n")
 
-    write_staged(target, "w", dump_settings, final_mode=keep_mode)
+    write_staged(
+        target,
+        "w",
+        dump_settings,
+        final_mode=keep_mode,
+        before_replace=publish_existing_backup,
+    )
     print(f"merged the DashScope env block into {path}")
 
 
