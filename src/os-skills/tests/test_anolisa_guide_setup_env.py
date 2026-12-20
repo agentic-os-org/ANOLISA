@@ -83,6 +83,33 @@ class SetupEnvironmentTests(unittest.TestCase):
         self.assertIn("NOT_READY", output)
         self.assertEqual(calls, [])
 
+    def test_existing_broken_venv_recreates_with_clear_without_force(self):
+        spec = importlib.util.spec_from_file_location("guide_setup_clear", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        recorded, out = [], io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guide.USER_CACHE_DIR, guide.VENV_DIR = root, root / ".venv"
+            guide.CACHE_DIR = root / "skills" / "anolisa-guide" / "reference"
+            venv_python = guide.get_venv_python()
+            venv_python.parent.mkdir(parents=True)
+            venv_python.symlink_to(root / "missing-python-binary")
+
+            def fake_run(command, **_):
+                recorded.append(list(command))
+                if command[:4] == [sys.executable, "-m", "venv", "--clear"]:
+                    venv_python.unlink()
+                    venv_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0)
+
+            with contextlib.redirect_stdout(out), patch.object(guide.sys, "argv", [str(SCRIPT)]), patch.object(guide.subprocess, "run", side_effect=fake_run), self.assertRaises(SystemExit) as exit_call:
+                guide.main()
+            self.assertEqual(exit_call.exception.code, 0, out.getvalue())
+            self.assertEqual(recorded[0][:4], [sys.executable, "-m", "venv", "--clear"])
+            self.assertTrue(venv_python.exists())
+            self.assertIn("[完成]", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

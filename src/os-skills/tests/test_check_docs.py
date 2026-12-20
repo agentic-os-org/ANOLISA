@@ -167,6 +167,36 @@ class TestMainFallbackBehavior(unittest.TestCase):
         )
         self.assertGreaterEqual(captured["timeout"], min_budget)
 
+    def test_setup_env_create_venv_clears_existing_dir_only(self):
+        import setup_env
+
+        base_dir, venv_dir = self.root / "anolisa", self.root / "anolisa" / ".venv"
+        cache_dir = base_dir / "skills" / "anolisa-guide" / "reference"
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"", stderr=b"")
+        with mock.patch.object(setup_env, "USER_CACHE_DIR", base_dir), mock.patch.object(setup_env, "VENV_DIR", venv_dir), mock.patch.object(setup_env, "CACHE_DIR", cache_dir), mock.patch.object(setup_env.subprocess, "run", return_value=ok) as run_mock:
+            self.assertTrue(setup_env.create_venv())
+            fresh_cmd = run_mock.call_args[0][0]
+            (venv_dir / "bin").mkdir(parents=True)
+            (venv_dir / "bin" / "python").symlink_to(self.root / "removed-python")
+            self.assertTrue(setup_env.create_venv())
+            existing_cmd = run_mock.call_args[0][0]
+        self.assertEqual(fresh_cmd, [sys.executable, "-m", "venv", str(venv_dir)])
+        self.assertEqual(existing_cmd, [sys.executable, "-m", "venv", "--clear", str(venv_dir)])
+
+    def test_setup_env_create_venv_blocks_symlinked_managed_subdir(self):
+        import setup_env
+
+        base_dir, venv_dir, external_dir = self.root / "anolisa", self.root / "anolisa" / ".venv", self.root / "external_subdir"
+        external_dir.mkdir()
+        sentinel = external_dir / "keep.txt"
+        sentinel.write_text("keep", encoding="utf-8")
+        venv_dir.mkdir(parents=True)
+        (venv_dir / "bin").symlink_to(external_dir)
+        with mock.patch.object(setup_env, "USER_CACHE_DIR", base_dir), mock.patch.object(setup_env, "VENV_DIR", venv_dir), mock.patch.object(setup_env, "CACHE_DIR", base_dir / "cache"), mock.patch.object(setup_env.subprocess, "run") as run_mock:
+            self.assertFalse(setup_env.create_venv())
+        run_mock.assert_not_called()
+        self.assertTrue(sentinel.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

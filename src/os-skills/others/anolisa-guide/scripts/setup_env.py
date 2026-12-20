@@ -39,6 +39,9 @@ CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
 # 虚拟环境目录
 VENV_DIR = USER_CACHE_DIR / ".venv"
 
+# 需要校验安全性的虚拟环境受管子目录
+VENV_MANAGED_SUBDIRS = ("bin", "lib", "lib64", "include", "share", "Scripts")
+
 # 需要安装的依赖
 DEPENDENCIES = ["requests", "beautifulsoup4", "markdownify"]
 
@@ -103,6 +106,26 @@ def _has_safe_venv_dirs() -> bool:
     )
 
 
+def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
+    """Return True if a managed venv subdir or pyvenv.cfg is an unsafe symlink or wrong type."""
+    for name in VENV_MANAGED_SUBDIRS:
+        subdir = venv_dir / name
+        if subdir.is_symlink():
+            if name == "lib64":
+                try:
+                    target = os.readlink(str(subdir))
+                except OSError:
+                    return True
+                lib_dir = venv_dir / "lib"
+                if target == "lib" and not lib_dir.is_symlink() and (not lib_dir.exists() or lib_dir.is_dir()):
+                    continue
+            return True
+        if subdir.exists() and not subdir.is_dir():
+            return True
+    cfg_path = venv_dir / "pyvenv.cfg"
+    return cfg_path.is_symlink() or (cfg_path.exists() and cfg_path.is_dir())
+
+
 def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
     """Return True if cache_dir or any managed parent is a symlink or non-directory."""
     candidates = [cache_dir, cache_dir.parent]
@@ -154,15 +177,24 @@ def create_venv() -> bool:
     ):
         return False
 
+    venv_exists = VENV_DIR.exists()
+    if venv_exists and _has_unsafe_venv_subdirs(VENV_DIR):
+        return False
+
     try:
         VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
     except OSError:
         return False
 
+    cmd = [sys.executable, "-m", "venv"]
+    if venv_exists:
+        cmd.append("--clear")
+    cmd.append(str(VENV_DIR))
+
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "venv", str(VENV_DIR)],
+            cmd,
             capture_output=True,
             timeout=VENV_CREATE_TIMEOUT
         )
