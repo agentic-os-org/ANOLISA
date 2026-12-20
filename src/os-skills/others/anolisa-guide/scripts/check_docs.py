@@ -44,12 +44,17 @@ def _abspath_path(path: Path) -> Path:
     return Path(os.path.abspath(os.fspath(path)))
 
 
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+
+
 def _build_subprocess_env() -> Dict[str, str]:
-    """Copy os.environ while anchoring a relative HOME to caller CWD."""
+    """Copy os.environ while anchoring relative HOME and stripping Python path overrides."""
     env = os.environ.copy()
     raw_home = env.get("HOME")
     if raw_home and not os.path.isabs(raw_home):
         env["HOME"] = os.path.abspath(raw_home)
+    for key in ISOLATED_PYTHON_ENV_VARS:
+        env.pop(key, None)
     return env
 
 # Use the helpers and reference pages shipped with this copy of the skill.
@@ -165,7 +170,9 @@ def check_venv() -> bool:
         result = subprocess.run(
             [str(venv_python), "-c", "import requests, bs4, markdownify"],
             capture_output=True,
-            timeout=5
+            timeout=5,
+            cwd=str(VENV_DIR),
+            env=_build_subprocess_env(),
         )
         return result.returncode == 0
     except Exception:
