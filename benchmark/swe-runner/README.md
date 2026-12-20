@@ -174,6 +174,9 @@ Filters are applied in this order:
 2. `--filter`
 3. `--slice`
 
+The CLI checks the syntax of the Python regular expression in `--filter`
+before checking the agent environment or loading the dataset.
+
 Examples:
 
 ```bash
