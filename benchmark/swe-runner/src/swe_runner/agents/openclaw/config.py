@@ -24,11 +24,12 @@ import json5
 # Raw config loading
 # ---------------------------------------------------------------------------
 
+
 def resolve_openclaw_config_path(config_path: Path | None = None) -> Path:
     """Resolve the host OpenClaw config used as the per-case profile template."""
-    env_config_path = os.getenv("OPENCLAW_CONFIG_PATH")
     if config_path is not None:
         return Path(config_path).expanduser()
+    env_config_path = (os.getenv("OPENCLAW_CONFIG_PATH") or "").strip()
     if env_config_path:
         return Path(env_config_path).expanduser()
     return Path.home() / ".openclaw" / "openclaw.json"
@@ -39,7 +40,11 @@ def load_openclaw_config(config_path: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json5.loads(path.read_text(encoding="utf-8"))
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"Failed to read OpenClaw config in {path}: {exc}") from exc
+    try:
+        data = json5.loads(raw_text)
     except ValueError as exc:
         raise RuntimeError(f"Invalid OpenClaw config in {path}: {exc}") from exc
     if not isinstance(data, dict):

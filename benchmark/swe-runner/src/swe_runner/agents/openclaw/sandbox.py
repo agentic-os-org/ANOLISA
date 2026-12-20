@@ -16,12 +16,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,7 +78,15 @@ _DEFAULT_TEMPERATURE = 0
 _DEFAULT_SEED = 42
 
 
+def _validate_sampling_overrides(temperature: float | None, seed: int | None) -> None:
+    if temperature is not None and (isinstance(temperature, bool) or not math.isfinite(temperature)):
+        raise RuntimeError(f"Invalid OpenClaw config: temperature must be a finite number, got {temperature!r}")
+    if seed is not None and isinstance(seed, bool):
+        raise RuntimeError(f"Invalid OpenClaw config: seed must be an integer, got {seed!r}")
+
+
 def _openclaw_stability_params(temperature: float | None, seed: int | None) -> dict[str, object]:
+    _validate_sampling_overrides(temperature, seed)
     return {
         "temperature": _DEFAULT_TEMPERATURE if temperature is None else temperature,
         "top_p": 1,
@@ -235,10 +246,34 @@ def _inject_tokenless_binaries(workspace: Path) -> None:
         shutil.copy2(source, target)
         records.append(_tokenless_binary_record(binary_name, source, target))
 
-    (tokenless_root / "injection.json").write_text(
-        json.dumps({"schema_version": 1, "binaries": records}, indent=2),
-        encoding="utf-8",
+    _write_json_atomic(
+        tokenless_root / "injection.json",
+        {"schema_version": 1, "binaries": records},
+        context="OpenClaw tokenless injection manifest",
     )
+
+
+def _serialize_strict_json(payload: dict[str, object], *, context: str) -> str:
+    try:
+        return json.dumps(payload, indent=2, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid {context}: non-JSON-compliant value: {exc}") from exc
+
+
+def _write_json_atomic(path: Path, payload: dict[str, object], *, context: str = "OpenClaw config") -> None:
+    """Serialize strict JSON and replace ``path`` atomically via a unique sibling temp file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = _serialize_strict_json(payload, context=context)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(serialized)
+        tmp_path.replace(path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _plugins_section(config: dict[str, object]) -> dict[str, object]:
@@ -297,11 +332,15 @@ def _release_context_engine_slot(config: dict[str, object]) -> None:
     baseline or tokenless run inherit a context engine and invalidate the comparison.
     """
     plugins = config.get("plugins")
+    if plugins is None:
+        return
     if not isinstance(plugins, dict):
-        return
+        raise RuntimeError("Invalid OpenClaw config: plugins must be an object")
     slots = plugins.get("slots")
-    if not isinstance(slots, dict):
+    if slots is None:
         return
+    if not isinstance(slots, dict):
+        raise RuntimeError("Invalid OpenClaw config: plugins.slots must be an object")
     released = slots.pop(_CONTEXT_ENGINE_SLOT, None)
     if released is not None:
         logger.info("OPENCLAW_CONTEXT_ENGINE_SLOT_RELEASED inherited=%s", released)
@@ -338,6 +377,7 @@ def validate_staged_openclaw_profile(
         _claim_context_engine_slot(config, _HEADROOM_PLUGIN_ID)
     else:
         _release_context_engine_slot(config)
+    _serialize_strict_json(config, context="OpenClaw config")
 
     if tokenless:
         _resolve_host_plugin_extension(_TOKENLESS_PLUGIN_ID, "--tokenless")
@@ -533,10 +573,7 @@ class OpenClawSandboxManager:
         }
 
     def _write_config(self, config: dict[str, object]) -> None:
-        self._config_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self._config_path.with_suffix(f"{self._config_path.suffix}.tmp")
-        temp_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
-        temp_path.replace(self._config_path)
+        _write_json_atomic(self._config_path, config)
 
     def _check_agent_config(self, spec: OpenClawSandboxSpec) -> None:
         result = run_command(
