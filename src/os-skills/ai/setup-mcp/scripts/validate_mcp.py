@@ -209,7 +209,11 @@ def merge(json_str, config_path):
     finally:
         os.close(lock)
 
-    print(json.dumps(merged, indent=2, ensure_ascii=False))
+    try:
+        print(json.dumps(merged, indent=2, ensure_ascii=False))
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
     print(f"\nWritten to: {config_path}", file=sys.stderr)
 
 
@@ -291,6 +295,14 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             existing["mcp"] = {}
         existing["mcp"].update(new["mcp"])
 
+    # Pre-serialize before staging or replacing so a RecursionError on a
+    # parsable-but-deep structure fails cleanly with no .tmp or .bak left behind.
+    try:
+        json.dumps(existing, indent=2, ensure_ascii=False)
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
+
     # Write. `open(config_path, "w")` truncates before it writes, so a failure
     # part-way would leave a half-written settings file in place of the
     # original; stage beside it and rename instead.
@@ -323,6 +335,9 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             os.chmod(staging, keep_mode)
         os.replace(staging, target)
         staging = None
+    except RecursionError as e:
+        print(f"ERROR: Cannot serialize {config_path}: {e}", file=sys.stderr)
+        sys.exit(1)
     except OSError as e:
         print(f"ERROR: Cannot write {config_path}: {e}", file=sys.stderr)
         sys.exit(1)
