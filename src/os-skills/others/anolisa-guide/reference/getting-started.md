@@ -76,3 +76,5 @@ ANOLISA 内置丰富的 Alibaba Cloud Linux 系统级 Skills，涵盖系统运�
 使用过程中如有疑问，可加入技术支持钉钉群：90400034325，联系技术支持获取帮助。
 
 *温馨提示：体验完成后，如不再使用 ECS 实例，建议及时释放以避免产生费用。操作路径：ECS 控制台 → 实例详情 → 释放设置 → 立即释放。*
+
+*环境维护提示：当 `anolisa-guide` 的本地虚拟环境（`~/.cache/anolisa/.venv`）出现失效的 `bin/python` 符号链接或残留半成品状态时，`scripts/setup_env.py` 会在校验父目录、受管子目录与 `pyvenv.cfg` 安全后自动使用 `venv --clear` 重建环境，无需手动附加 `--force`。*
