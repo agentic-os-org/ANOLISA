@@ -1494,7 +1494,7 @@ def gateway_check_env(args):
 
 def wait_gateway_ready(args):
     if args.dry_run:
-        return
+        return True
 
     deadline = time.monotonic() + args.gateway_ready_timeout
     last_output = ""
@@ -1505,7 +1505,7 @@ def wait_gateway_ready(args):
                 timeout=min(2, args.gateway_status_timeout),
             ):
                 print("Gateway port is listening.")
-                return
+                return True
         except OSError as exc:
             last_output = str(exc)
 
@@ -1531,6 +1531,7 @@ def wait_gateway_ready(args):
         print(f"openclaw gateway status --deep unavailable: {exc}")
     print("Recent gateway service logs:")
     print_gateway_logs(args)
+    return False
 
 
 def completed_output(result):
@@ -1846,7 +1847,11 @@ def start_gateway(args):
         args,
     )
     _run_gateway_step(["openclaw", "gateway", "restart"], env, args)
-    wait_gateway_ready(args)
+    if wait_gateway_ready(args) is False:
+        raise SystemExit(
+            f"OpenClaw Gateway port {args.gateway_port} did not listen "
+            f"within {args.gateway_ready_timeout}s."
+        )
     ensure_gateway_write_scope(args)
 
 
