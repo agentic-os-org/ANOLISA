@@ -26,7 +26,8 @@ echo ""
 # Check OS
 echo "Operating System:"
 if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
+    OS_NAME="${OS_NAME:-Alinux4}"
     echo -e "  ${GREEN}✓${NC} $OS_NAME"
 else
     echo -e "  ${YELLOW}⚠${NC} Warning: Not Alinux4 system (may still work)"

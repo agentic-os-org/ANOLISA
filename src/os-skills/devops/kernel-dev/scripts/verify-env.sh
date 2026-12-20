@@ -47,7 +47,8 @@ case "$ARCH" in
 esac
 
 if grep -qi 'alinux\|alnx' /etc/os-release 2>/dev/null; then
-    OS_NAME=$(grep -i 'PRETTY_NAME' /etc/os-release | cut -d'"' -f2)
+    OS_NAME=$(grep -im1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d'"' -f2 || true)
+    OS_NAME="${OS_NAME:-Alinux4}"
     check_pass "OS: $OS_NAME"
 else
     check_warn "Not Alinux4 system (may still work)"
