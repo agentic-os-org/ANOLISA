@@ -129,6 +129,32 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         block = "~~~example `tag`\n# **literal**\n~~~"
         self.assertEqual(self.crawl_docs.post_process_markdown(block), block)
 
+    def test_prose_preserves_escaped_brackets_and_backslash_terminated_labels(self) -> None:
+        raw = (
+            r"Escaped literal \[bar ](https://help.aliyun.com/zh/alinux/faq) and "
+            r"backslash label [foo\ ](https://help.aliyun.com/zh/alinux/agentic-os) "
+            r"stay intact, while [foo\\ ](https://help.aliyun.com/zh/alinux/tokenless) "
+            r"and \\[baz ](https://help.aliyun.com/zh/alinux/agentsight) normalize."
+            "\n\n```bash\n"
+            r"printf '%s\n' '[keep\ ](https://example.com)' '\[lit ](https://example.com)'"
+            "\n```\n"
+        )
+        expected = (
+            r"Escaped literal \[bar ](https://help.aliyun.com/zh/alinux/faq) and "
+            r"backslash label [foo\ ](https://help.aliyun.com/zh/alinux/agentic-os) "
+            r"stay intact, while [foo\\](https://help.aliyun.com/zh/alinux/tokenless) "
+            r"and \\[baz](https://help.aliyun.com/zh/alinux/agentsight) normalize."
+            "\n\n```bash\n"
+            r"printf '%s\n' '[keep\ ](https://example.com)' '\[lit ](https://example.com)'"
+            "\n```\n"
+        )
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
+    def test_mixed_inline_code_and_escaped_links_keep_trailing_spaces_accurate(self) -> None:
+        raw = r"See `[code ](https://example.com/code)`, \[escaped ](https://example.com/esc), [path\\\ ](https://example.com/p), and [normal ](https://example.com/n)."
+        expected = r"See `[code ](https://example.com/code)`, \[escaped ](https://example.com/esc), [path\\\ ](https://example.com/p), and [normal](https://example.com/n)."
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
