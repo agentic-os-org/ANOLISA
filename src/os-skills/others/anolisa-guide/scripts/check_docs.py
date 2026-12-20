@@ -177,7 +177,7 @@ def ensure_venv() -> Path | None:
             cwd=SCRIPT_DIR,
             capture_output=True,
             text=True,
-            timeout=120
+            timeout=_setup_env_timeout()
         )
         
         if result.returncode == 0 and check_venv():
@@ -192,11 +192,22 @@ def ensure_venv() -> Path | None:
         return None
 
 
-def _load_dir_lock_helpers():
+def _load_setup_env_module():
     import importlib.util
     spec = importlib.util.spec_from_file_location("setup_env", SCRIPT_DIR / "setup_env.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def _setup_env_timeout() -> float:
+    mod = _load_setup_env_module()
+    # Cover lock wait + venv create + pip install + two 5s check_venv probes + margin.
+    return mod.VENV_LOCK_TIMEOUT + mod.VENV_CREATE_TIMEOUT + mod.PIP_INSTALL_TIMEOUT + 30
+
+
+def _load_dir_lock_helpers():
+    mod = _load_setup_env_module()
     return mod.acquire_dir_lock, mod.release_dir_lock, mod.INHERITED_LOCK_FD_ENV
 
 
