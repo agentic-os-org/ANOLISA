@@ -57,10 +57,20 @@ def _unique_object(pairs: list) -> dict:
     return obj
 
 
+def _checked_int(token: str) -> int:
+    # Python 3.11+ (and backported 3.8-3.10) rejects integer tokens exceeding
+    # sys.get_int_max_str_digits() with a bare ValueError instead of JSONDecodeError.
+    try:
+        return int(token)
+    except ValueError:
+        raise _JSONNumberError("JSON integer is out of range") from None
+
+
 _JSON_DECODE_OPTIONS = {
     "object_pairs_hook": _unique_object,
     "parse_constant": _reject_nonfinite,
     "parse_float": _checked_float,
+    "parse_int": _checked_int,
 }
 
 

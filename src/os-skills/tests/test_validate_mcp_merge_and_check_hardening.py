@@ -330,6 +330,30 @@ class TestValidateMcpHardening(unittest.TestCase):
             self.assertIn("ERROR:", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
 
+    def test_oversized_json_integer_exits_cleanly_without_traceback_or_leftovers(self) -> None:
+        limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 4300
+        oversized = "9" * (limit + 1)
+        bad_doc = '{"mcpServers":{"s":{"command":"node","timeout":' + oversized + "}}}"
+        valid_doc = json.dumps({"mcpServers": {"s": {"command": "node"}}})
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp.json"
+            res_input = _run(bad_doc, "--merge", str(target))
+            self.assertEqual(res_input.returncode, 1, res_input.stdout + res_input.stderr)
+            self.assertIn("ERROR:", res_input.stderr)
+            self.assertIn("JSON integer is out of range", res_input.stderr)
+            self.assertNotIn("Traceback", res_input.stderr)
+            self.assertFalse(target.exists())
+
+            target.write_text(bad_doc, encoding="utf-8")
+            for args in (("--check", str(target)), (valid_doc, "--merge", str(target))):
+                res = _run(*args)
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                self.assertIn("ERROR:", res.stderr)
+                self.assertIn("JSON integer is out of range", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+                self.assertEqual(target.read_text(encoding="utf-8"), bad_doc)
+                self.assertEqual(list(Path(tmp).iterdir()), [target])
+
 
 if __name__ == "__main__":
     unittest.main()

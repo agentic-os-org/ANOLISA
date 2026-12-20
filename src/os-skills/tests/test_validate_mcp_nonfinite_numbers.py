@@ -116,6 +116,34 @@ class FiniteJsonNumbersTest(unittest.TestCase):
         self.assertEqual(merged["mcpServers"]["docs"]["timeout"], 1200)
         self.assertEqual(self.run_cli("--check").returncode, 0)
 
+    def test_oversized_integers_fail_closed_and_preserve_files(self) -> None:
+        limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 4300
+        self.backup.write_bytes(b"existing backup")
+        for token in ("9" * (limit + 1), "-" + ("9" * (limit + 1))):
+            with self.subTest(sign="neg" if token.startswith("-") else "pos"):
+                input_payload = (
+                    '{"mcpServers":{"docs":{"command":"unused","timeout":' + token + "}}}"
+                )
+                self.config.write_text(VALID, encoding="utf-8")
+                in_res = self.run_cli(input_payload, "--merge")
+                self.assertEqual(in_res.returncode, 1, in_res.stdout + in_res.stderr)
+                self.assertIn("JSON integer is out of range", in_res.stderr)
+                self.assertNotIn("Traceback", in_res.stderr)
+                self.assertEqual(in_res.stdout, "")
+                self.assertEqual(self.config.read_text(encoding="utf-8"), VALID)
+                self.assertEqual(self.backup.read_bytes(), b"existing backup")
+
+                raw = ('{"other":{"id":' + token + "}}").encode("utf-8")
+                self.config.write_bytes(raw)
+                for args in (("--check",), (VALID, "--merge")):
+                    res = self.run_cli(*args)
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn("JSON integer is out of range", res.stderr)
+                    self.assertNotIn("Traceback", res.stderr)
+                    self.assertEqual(res.stdout, "")
+                    self.assertEqual(self.config.read_bytes(), raw)
+                    self.assertEqual(self.backup.read_bytes(), b"existing backup")
+
 
 if __name__ == "__main__":
     unittest.main()
