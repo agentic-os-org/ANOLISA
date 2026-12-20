@@ -290,5 +290,27 @@ class CrawlDocsDefaultOutputDirTests(unittest.TestCase):
             self.assertEqual(selected, script_dir.parent / "reference")
 
 
+    def test_main_returns_nonzero_when_summary_reports_summary_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            expected = home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+            fake_summary = {
+                "total_docs": 1,
+                "success_count": 1,
+                "failed_count": 0,
+                "summary_error": "Cannot save crawl_summary.json: Permission denied",
+                "results": [],
+            }
+            with (
+                mock.patch.object(Path, "home", return_value=home),
+                mock.patch.object(self.crawl_docs, "crawl_all_docs", return_value=fake_summary),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = self.crawl_docs.main([])
+            self.assertEqual(rc, 1, "main() must return 1 when summary_error is truthy despite failed_count == 0")
+            self.assertTrue(expected.is_dir())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -92,6 +92,10 @@ ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](ht
 
 执行 `check_docs.py` 自动初始化虚拟环境失败时，终端会回显 `setup_env.py` 的 stderr/stdout 错误诊断，并在返回码为 0 但依赖校验未通过时给出明确回退提示；也可单独运行 `python3 scripts/setup_env.py --force` 进一步定位具体原因。
 
+#### **本地文档爬取提示 `Cannot save crawl_summary.json` 怎么排查？**
+
+当输出目录不可写或 `crawl_summary.json` 被符号链接、同名目录占用时，`crawl_docs.py` 会向 stderr 输出 `Cannot save crawl_summary.json` 诊断并返回退出码 1；请检查缓存目录写权限并清理异常占位路径后重新执行爬取。
+
 #### **如何获取技术支持？**
 
 技术支持钉钉群：90400034325
