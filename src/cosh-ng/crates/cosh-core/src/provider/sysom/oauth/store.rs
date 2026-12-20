@@ -1438,6 +1438,64 @@ mod tests {
     }
 
     #[test]
+    fn last_generation_commits_and_reads_back_as_committed() {
+        let (_dir, backend, store) = store();
+        let starting = OAuthLocalState {
+            schema: 1,
+            counter: u64::MAX - 1,
+            ..Default::default()
+        };
+        fs::write(store.state_path(), serde_json::to_vec(&starting).unwrap()).unwrap();
+        let plan = Mutex::new(None);
+        let (login, replaced) = store
+            .commit_login_observed(
+                &starting,
+                ("client-1", None),
+                "refresh-1",
+                None,
+                None,
+                None,
+                |candidate| {
+                    *plan.lock().unwrap() = Some(candidate.clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(login.generation, u64::MAX);
+        assert!(replaced.is_none());
+        assert_eq!(store.read_state().unwrap().counter, u64::MAX);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let stopped_pid = child.id();
+        child.wait().unwrap();
+        let mut committed = plan.lock().unwrap().take().unwrap();
+        committed.writer_pid = stopped_pid;
+        assert_eq!(store.resolve_commit(&committed).unwrap(), "committed");
+
+        assert_eq!(
+            store.commit_login(
+                &store.read_state().unwrap(),
+                "client-2",
+                "refresh-2",
+                None
+            ),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            store.deactivate_login(&login),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            backend.get(&login.slot).unwrap().as_deref(),
+            Some("refresh-1"),
+            "the committed slot must survive the refused follow-ups"
+        );
+    }
+
+    #[test]
     fn concurrent_commits_serialize_on_the_lock() {
         let (dir, backend, _store) = store();
         let starting = OAuthStore::new(dir.path(), backend.clone())
