@@ -1694,6 +1694,13 @@ def run_gateway_write_smoke(args, timeout):
         if isinstance(stderr, bytes):
             stderr = stderr.decode(errors="replace")
         return subprocess.CompletedProcess(cmd, 124, stdout=output, stderr=stderr)
+    except OSError as exc:
+        return subprocess.CompletedProcess(
+            cmd,
+            127,
+            stdout="",
+            stderr=f"openclaw agent smoke test unavailable: {exc}",
+        )
 
 
 def print_smoke_output(result):
