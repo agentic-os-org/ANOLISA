@@ -141,6 +141,15 @@ def _match_base_prefix(base: Path, dest_abs: Path) -> Optional[Tuple[Path, Tuple
     return None
 
 
+def _is_macos_system_alias(path: Path) -> bool:
+    if path not in (Path("/tmp"), Path("/var")):
+        return False
+    try:
+        return path.resolve() == Path("/private") / path.name
+    except (OSError, RuntimeError):
+        return False
+
+
 def _reject_symlink_components(source: Path, destination: Path) -> None:
     cwd = Path.cwd()
     dest_abs = destination if destination.is_absolute() else cwd / destination
@@ -167,7 +176,8 @@ def _reject_symlink_components(source: Path, destination: Path) -> None:
             remaining = dest_abs.parts[len(common_parts) :]
         else:
             # No trusted base matched: walk every component from the root so
-            # symlinked ancestors in an unrelated directory cannot bypass checks.
+            # symlinked ancestors in an unrelated directory cannot bypass checks,
+            # while still skipping macOS /tmp and /var system prefix aliases.
             current = Path(dest_abs.anchor)
             remaining = dest_abs.parts[1:]
     else:
@@ -177,7 +187,7 @@ def _reject_symlink_components(source: Path, destination: Path) -> None:
         if part in ("", "."):
             continue
         current = current / part
-        if current.is_symlink():
+        if current.is_symlink() and not _is_macos_system_alias(current):
             raise ValueError(
                 f"OS Skills staging destination must not be or traverse a symlink: {current}"
             )
