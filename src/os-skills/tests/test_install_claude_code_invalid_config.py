@@ -189,6 +189,21 @@ class InstallClaudeCodeInvalidConfigTests(unittest.TestCase):
         self.assertIn("control characters", output)
         self.assertNotIn("Done! Run", res.stdout)
 
+    def test_unpaired_surrogate_settings_exits_nonzero_without_backup(self):
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        original = '{"env": {"NOTE": "\\ud800"}}\n'
+        self.settings.write_text(original, encoding="utf-8")
+        res = subprocess.run(
+            ["bash", str(SCRIPT), "--config", "--skip-tokenless"],
+            env=dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{os.environ.get('PATH', '')}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY="dummy-api-key-fixture"),
+            text=True, capture_output=True, timeout=15,
+        )
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, output)
+        self.assertIn("unpaired Unicode surrogate", output)
+        self.assertEqual(self.settings.read_text(encoding="utf-8"), original)
+        self.assertEqual(list(self.settings.parent.glob("settings.json.bak*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
