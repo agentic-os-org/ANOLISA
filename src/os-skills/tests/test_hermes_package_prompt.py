@@ -105,6 +105,56 @@ class TestHermesPackagePrompt(unittest.TestCase):
                     )
                 self.assertEqual(prompts, [f"Install {expected}? (requires sudo)"])
 
+    def test_non_interactive_without_usable_tty_skips_tty_sudo(self) -> None:
+        """When /dev/tty exists on disk but has no controlling terminal, skip /dev/tty sudo."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            body = SCRIPT.read_text(encoding="utf-8").rstrip()
+            self.assertTrue(body.endswith("main"))
+            body = body[: -len("main")]
+
+            bindir = root / "bin"
+            bindir.mkdir()
+            for tool in _TOOLS:
+                found = shutil.which(tool)
+                if found:
+                    (bindir / tool).symlink_to(found)
+
+            sudo_calls = root / "sudo_calls.log"
+            harness = root / "run_no_tty.sh"
+            harness.write_text(
+                body
+                + "\nOS=linux\nDISTRO=debian\nIS_INTERACTIVE=false\n"
+                + 'id() { if [ "$1" = -u ]; then echo 1000; else command id "$@"; fi; }\n'
+                + f'sudo() {{ if [ "$1" = "-n" ]; then return 1; fi; printf "SUDO:%s\\n" "$*" >> "{sudo_calls}"; return 0; }}\n'
+                + "show_manual_install_hint() { :; }\n"
+                + f'PATH="{bindir}"\n'
+                + "install_system_packages\n",
+                encoding="utf-8",
+            )
+            bash = shutil.which("bash")
+            self.assertIsNotNone(bash)
+            res = subprocess.run(
+                [bash, str(harness)],
+                check=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                start_new_session=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse(
+                sudo_calls.exists(),
+                "sudo should not be invoked with < /dev/tty when no controlling terminal is available",
+            )
+            self.assertNotIn("/dev/tty", res.stderr)
+            self.assertIn(
+                "Non-interactive mode and no terminal available",
+                res.stdout + res.stderr,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
