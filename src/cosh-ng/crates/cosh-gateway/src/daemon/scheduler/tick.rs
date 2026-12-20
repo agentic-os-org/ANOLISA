@@ -57,40 +57,69 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 binding,
                 mut handle,
             }) => {
-                let opened_at_ms = refreshed_now_ms(now_ms)?;
+                let opened_at_ms = match refreshed_now_ms(now_ms) {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error);
+                    }
+                };
                 if opened_at_ms >= lease_deadline {
                     let _ = handle.shutdown(CancelReason::RuntimeShutdown);
                     return Err(stale_operation_error());
                 }
                 let mut lease = lease;
                 let mut lease_expires_at_ms = lease_deadline;
-                renew_for_operation(
+                if let Err(error) = renew_for_operation(
                     &mut self.coordinator,
                     &scheduled.actor.actor_id,
                     &mut lease,
                     &mut lease_expires_at_ms,
                     self.config,
                     opened_at_ms,
-                )?;
-                self.coordinator
-                    .persist_runtime_binding(&lease, &binding, opened_at_ms)?;
-                self.coordinator.record_runtime_binding_sequence(
+                ) {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                if let Err(error) =
+                    self.coordinator
+                        .persist_runtime_binding(&lease, &binding, opened_at_ms)
+                {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                if let Err(error) = self.coordinator.record_runtime_binding_sequence(
                     &lease,
                     &binding,
                     1,
                     opened_at_ms,
-                )?;
-                let bound_at_ms = refreshed_now_ms(opened_at_ms)?;
+                ) {
+                    let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                    return Err(error);
+                }
+                let bound_at_ms = match refreshed_now_ms(opened_at_ms) {
+                    Ok(ts) => ts,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error);
+                    }
+                };
                 if bound_at_ms >= lease_expires_at_ms {
                     let _ = handle.shutdown(CancelReason::RuntimeShutdown);
                     return Err(stale_operation_error());
                 }
                 if let Err(ack_error) = self.coordinator.store.complete_outbox(&claim, bound_at_ms)
                 {
-                    let abort_error = runtime_lost_error(
+                    let abort_error = match runtime_lost_error(
                         "runtime_start_unacknowledged",
                         "Runtime start could not be acknowledged durably",
-                    )?;
+                    ) {
+                        Ok(err) => err,
+                        Err(error) => {
+                            let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                            return Err(error);
+                        }
+                    };
                     let shutdown_acknowledged =
                         handle.shutdown(CancelReason::RuntimeShutdown).is_ok();
                     self.active = Some(ActiveRun {
@@ -116,7 +145,13 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                     }
                     return Err(ack_error.into());
                 }
-                let task = self.coordinator.store.load_task(&scheduled.task_id)?;
+                let task = match self.coordinator.store.load_task(&scheduled.task_id) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        let _ = handle.shutdown(CancelReason::RuntimeShutdown);
+                        return Err(error.into());
+                    }
+                };
                 let view = TaskView::from(&task);
                 self.active = Some(ActiveRun {
                     scheduled,
