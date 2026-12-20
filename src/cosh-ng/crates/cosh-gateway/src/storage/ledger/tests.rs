@@ -474,6 +474,115 @@ fn approval_resolution_is_actor_revision_deadline_and_idempotency_bound() {
     assert!(expired.decided_by_actor_id.is_none());
 }
 
+fn fenced_approval(actor_id: &ActorId, task_id: &TaskId, run_id: &RunId) -> ApprovalRecord {
+    let mut approval = approval(actor_id, task_id, run_id);
+    approval.target_identity_digest = Some(digest('8'));
+    approval.runtime_fence = Some(RuntimeExecutionFence {
+        binding_id: RuntimeBindingId::new(),
+        runtime_generation: 1,
+        lease_generation: 1,
+        lease_revision: 1,
+    });
+    approval
+}
+
+fn approval_resolved_event_count(store: &SqliteTaskStore, task_id: &TaskId) -> i64 {
+    store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM task_events
+             WHERE task_id=?1 AND event_type='approval_resolved'",
+            params![task_id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+fn create_waiting_fenced_approval(
+    store: &mut SqliteTaskStore,
+    actor_id: &ActorId,
+    key: char,
+) -> ApprovalRecord {
+    let run_id = RunId::new();
+    let task_id = create_task(store, actor_id, &run_id);
+    let approval = fenced_approval(actor_id, &task_id, &run_id);
+    store
+        .create_approval(
+            &command(actor_id, &format!("fenced-create-{key}"), key, 10),
+            &approval,
+        )
+        .unwrap();
+    let revision = store.load_task(&task_id).unwrap().revision();
+    append_task_event(
+        store,
+        actor_id,
+        &task_id,
+        revision + 1,
+        &format!("fenced-request-{}", approval.approval_id.as_str()),
+        10,
+        TaskEvent::ApprovalRequested {
+            approval: ApprovalRequest {
+                approval_id: approval.approval_id.clone(),
+                request_id: approval.request_id.clone(),
+                task_id: task_id.clone(),
+                run_id,
+                summary: BoundedText::new("fenced approval").unwrap(),
+                expires_at_ms: approval.expires_at_ms,
+            },
+        },
+    );
+    assert_eq!(
+        store.load_task(&task_id).unwrap().state(),
+        TaskState::WaitingApproval
+    );
+    approval
+}
+
+#[test]
+fn decision_at_elapsed_deadline_expires_without_approval_resolved_event() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let actor_id = ActorId::new();
+    for (ordinal, decision) in [
+        ('0', ApprovalDecision::Approve),
+        ('1', ApprovalDecision::Deny),
+    ] {
+        let approval = create_waiting_fenced_approval(&mut store, &actor_id, ordinal);
+        let LedgerOutcome::Applied(expired) = store
+            .resolve_approval(
+                &command(&actor_id, &format!("fenced-late-{ordinal}"), ordinal, 100),
+                &approval.approval_id,
+                1,
+                ApprovalResolution::Decide(decision),
+            )
+            .unwrap()
+        else {
+            panic!("deadline transition must be applied")
+        };
+        assert_eq!(expired.state, ApprovalState::Expired);
+        assert!(expired.decided_by_actor_id.is_none());
+        assert_eq!(approval_resolved_event_count(&store, &approval.task_id), 0);
+        assert_eq!(
+            store.load_task(&approval.task_id).unwrap().state(),
+            TaskState::WaitingApproval
+        );
+    }
+
+    let on_time = create_waiting_fenced_approval(&mut store, &actor_id, '2');
+    let LedgerOutcome::Applied(approved) = store
+        .resolve_approval(
+            &command(&actor_id, "fenced-on-time", 'f', 20),
+            &on_time.approval_id,
+            1,
+            ApprovalResolution::Decide(ApprovalDecision::Approve),
+        )
+        .unwrap()
+    else {
+        panic!("on-time decision must be applied")
+    };
+    assert_eq!(approved.state, ApprovalState::Approved);
+    assert_eq!(approval_resolved_event_count(&store, &on_time.task_id), 1);
+}
+
 #[test]
 fn permit_consumption_and_execution_start_are_atomic_and_exactly_bound() {
     let mut store = SqliteTaskStore::open_in_memory().unwrap();
