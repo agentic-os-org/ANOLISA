@@ -147,7 +147,6 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
         )? {
             return Ok(tick);
         }
-        let task = self.coordinator.store.load_task(&scheduled.task_id)?;
         self.active
             .as_mut()
             .ok_or_else(no_active_run)?
@@ -170,6 +169,7 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
                 now_ms,
             )
         } else {
+            let task = self.coordinator.store.load_task(&scheduled.task_id)?;
             Ok(SchedulerTick::Progressed(TaskView::from(&task)))
         }
     }
