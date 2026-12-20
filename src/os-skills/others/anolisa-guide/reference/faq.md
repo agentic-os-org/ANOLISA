@@ -96,6 +96,10 @@ ANOLISA 代码已开源，开源地址：[https://github.com/alibaba/anolisa](ht
 
 当输出目录不可写或 `crawl_summary.json` 被符号链接、同名目录占用时，`crawl_docs.py` 会向 stderr 输出 `Cannot save crawl_summary.json` 诊断并返回退出码 1；请检查缓存目录写权限并清理异常占位路径后重新执行爬取。
 
+#### **缓存或虚拟环境目录权限受限时 `check_docs.py` 会怎样处理？**
+
+当用户缓存目录或其父目录权限受限触发 `PermissionError`/`OSError` 时，`check_docs.py` 会输出缓存访问警告并自动回退至内置静态文档，虚拟环境检查也会安全降级而不会直接崩溃；请检查 `$HOME/.cache/anolisa` 及其父目录权限后再重试更新。
+
 #### **如何获取技术支持？**
 
 技术支持钉钉群：90400034325

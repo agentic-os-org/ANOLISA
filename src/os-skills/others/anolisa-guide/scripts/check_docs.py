@@ -25,7 +25,7 @@ import sys
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional, Tuple
 
 
 # 配置
@@ -95,10 +95,12 @@ def _format_crawl_time(stamp: datetime, fmt: str) -> str:
 
 def check_freshness(directory: Path) -> tuple[bool | None, str]:
     """检查目录中文档的时效性"""
-    if not directory.exists():
-        return None, "目录不存在"
-    
-    md_files = list(directory.glob("*.md"))
+    try:
+        if not directory.exists():
+            return None, "目录不存在"
+        md_files = list(directory.glob("*.md"))
+    except OSError as e:
+        return None, f"无法访问目录（{e}）"
     if len(md_files) < 13:
         return None, f"文档不完整（{len(md_files)}/13）"
     
@@ -131,8 +133,8 @@ def get_venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
-def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
-    """Return True if cache_dir or any managed parent is a symlink."""
+def _inspect_cache_symlink_path(cache_dir: Path, base_dir: Path) -> Tuple[bool, Optional[OSError]]:
+    """Return (True, exc_or_None) if cache_dir or any managed parent is a symlink or unreadable."""
     candidates = [cache_dir, cache_dir.parent]
     try:
         rel = cache_dir.relative_to(base_dir)
@@ -143,22 +145,36 @@ def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
             candidates.append(current)
     except ValueError:
         pass
-    return any(path.is_symlink() for path in candidates)
+    for path in candidates:
+        try:
+            if path.is_symlink():
+                return True, None
+        except OSError as exc:
+            return True, exc
+    return False, None
+
+
+def _has_symlink_cache_path(cache_dir: Path, base_dir: Path) -> bool:
+    """Return True if cache_dir or any managed parent is a symlink or inaccessible."""
+    return _inspect_cache_symlink_path(cache_dir, base_dir)[0]
 
 
 def check_venv() -> bool:
     """检查虚拟环境是否存在且依赖已安装"""
-    if (
-        VENV_DIR.parent.is_symlink()
-        or not VENV_DIR.parent.is_dir()
-        or VENV_DIR.is_symlink()
-        or not VENV_DIR.is_dir()
-        or (VENV_DIR / "bin").is_symlink()
-        or not (VENV_DIR / "bin").is_dir()
-    ):
-        return False
+    venv_bin = VENV_DIR / "bin"
     venv_python = get_venv_python()
-    if not venv_python.exists():
+    try:
+        if (
+            VENV_DIR.parent.is_symlink()
+            or not VENV_DIR.parent.is_dir()
+            or VENV_DIR.is_symlink()
+            or not VENV_DIR.is_dir()
+            or venv_bin.is_symlink()
+            or not venv_bin.is_dir()
+            or not venv_python.exists()
+        ):
+            return False
+    except OSError:
         return False
     
     try:
@@ -340,9 +356,19 @@ def main():
     
     # 2. 检查用户缓存目录
     cache_ready = False
-    if _has_symlink_cache_path(CACHE_DIR, USER_CACHE_DIR):
+    cache_stat_err: Optional[OSError] = None
+    has_symlink, cache_is_dir = False, False
+    try:
+        has_symlink, cache_stat_err = _inspect_cache_symlink_path(CACHE_DIR, USER_CACHE_DIR)
+        if not has_symlink:
+            cache_is_dir = CACHE_DIR.is_dir()
+    except OSError as e:
+        cache_stat_err = e
+    if cache_stat_err is not None:
+        print(f"[警告] 无法访问缓存目录: {CACHE_DIR} ({cache_stat_err})")
+    elif has_symlink:
         print(f"[警告] 缓存路径不能是符号链接: {CACHE_DIR}")
-    elif CACHE_DIR.is_dir():
+    elif cache_is_dir:
         fresh, msg = check_freshness(CACHE_DIR)
         
         if fresh:

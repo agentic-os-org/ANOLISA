@@ -162,6 +162,20 @@ class TestCheckDocsSymlinkSafety(unittest.TestCase):
         self.assertEqual(out.getvalue().strip().splitlines()[-1], str(static_dir))
         crawl_mock.assert_not_called()
 
+    def test_has_symlink_cache_path_and_check_venv_handle_stat_permission_error(self) -> None:
+        base_dir, venv_dir = self.root / "anolisa", self.root / "locked-parent" / ".venv"
+        cache_dir, real_is_symlink = base_dir / "skills" / "anolisa-guide" / "reference", Path.is_symlink
+
+        def deny_stat(path_obj: Path) -> bool:
+            if path_obj in (base_dir / "skills", venv_dir.parent):
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return real_is_symlink(path_obj)
+
+        with mock.patch.object(check_docs, "VENV_DIR", venv_dir), mock.patch.object(Path, "is_symlink", deny_stat), mock.patch.object(check_docs.subprocess, "run") as run_mock:
+            self.assertTrue(check_docs._has_symlink_cache_path(cache_dir, base_dir))
+            self.assertFalse(check_docs.check_venv())
+            run_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
