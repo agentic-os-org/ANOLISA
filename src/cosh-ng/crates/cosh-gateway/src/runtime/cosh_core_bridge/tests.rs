@@ -1258,3 +1258,48 @@ printf '%s\n' '{"type":"control_request","request_id":"private-req-1","request":
         })
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn malformed_frame_during_prompt_fails_as_protocol_not_transport() {
+    let workspace = tempfile::tempdir().unwrap();
+    let script = r#"
+IFS= read -r line
+printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"__INIT_REQUEST_ID__","response":{"subtype":"initialize","protocol_version":1,"capabilities":{}}}}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"provider-session"}'
+IFS= read -r line
+printf '%s\n' '{"type":"stream_event","event":{"type":"message_start"}}'
+printf '%s\n' 'not-a-jsonl-frame'
+"#;
+    let (mut bridge, identity) = bridge(script, &workspace);
+    open(&mut bridge, &identity);
+    bridge
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    bridge
+        .dispatch(
+            AgentRuntimeCommand::Prompt {
+                run_id: identity.run_id,
+                turn_id: TurnId::new(),
+                input: vec![ContentPart::Text {
+                    text: BoundedText::new("continue").unwrap(),
+                }],
+            },
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+    bridge
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let failed = bridge
+        .next_event(Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    let AgentRuntimeEvent::TransportFailed { error } = failed.event else {
+        panic!("expected transport failure")
+    };
+    assert_eq!(error.code.as_str(), "core_protocol_failed");
+    assert_eq!(
+        bridge.next_event(Instant::now() + Duration::from_millis(20)),
+        Err(AgentRuntimePortError::Terminal)
+    );
+}
