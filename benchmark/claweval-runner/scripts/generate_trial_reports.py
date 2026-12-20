@@ -44,6 +44,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 try:
@@ -319,6 +320,34 @@ def process_one_trace(trace_path: str, settings: dict, task_info_by_id: dict | N
     return trace_filename, report
 
 
+def write_report_atomically(report: dict, out_path: Path | str) -> None:
+    """Publish a single trial report JSON atomically without truncating prior output."""
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            json.dump(report, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate per-trial JSON reports from batch evaluation results.",
@@ -401,8 +430,7 @@ def main():
 
         out_name = Path(trace_filename).with_suffix(".json").name
         out_path = os.path.join(output_dir, out_name)
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2, ensure_ascii=False)
+        write_report_atomically(report, out_path)
 
         if i % 20 == 0:
             print(f"  Processed {i}/{len(trace_files)} (succ={succ_count}, fail={fail_count}, err={error_count})")

@@ -36,9 +36,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -169,8 +171,11 @@ def strip_timestamp_prefix(text: str) -> str:
 
 
 def load_task_yaml(path: str) -> dict:
-    with open(path) as f:
-        return yaml.safe_load(f)
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Task YAML must be a mapping: {path}")
+    return data
 
 
 def _service_audit_url(svc: dict, port_offset: int = 0) -> str:
@@ -730,12 +735,31 @@ def convert_session_to_trace(
         "timestamp": now_iso(),
     })
 
-    # Write output
+    # Write output atomically so a mid-write failure never truncates a prior trace
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for event in output_events:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            for event in output_events:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, out_path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
     print(f"[converter] Wrote {len(output_events)} events to {output_path}", file=sys.stderr)
     print(f"[converter]   trace_id={trace_id}", file=sys.stderr)
@@ -768,8 +792,10 @@ def main():
     task = load_task_yaml(args.task_yaml)
     preloaded = None
     if args.audit_data:
-        with open(args.audit_data) as f:
+        with open(args.audit_data, encoding="utf-8") as f:
             preloaded = json.load(f)
+        if not isinstance(preloaded, dict):
+            raise ValueError(f"Audit data JSON must be an object: {args.audit_data}")
     meta = convert_session_to_trace(args.session, task, args.output,
                                      mock_port_offset=args.mock_port_offset,
                                      preloaded_audit_data=preloaded)
