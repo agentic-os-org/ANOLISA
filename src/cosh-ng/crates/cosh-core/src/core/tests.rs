@@ -5773,6 +5773,50 @@ async fn user_prompt_submit_ask_emit_failure_never_waits_for_a_response() {
 }
 
 #[tokio::test]
+async fn user_prompt_submit_ask_interrupt_cancels_the_turn() {
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks.enabled = true;
+    config.hooks.user_prompt_submit = vec![ask_hook("prompt-ask-hook")];
+    let mut core = CoshCore::new_legacy(
+        config,
+        Box::new(MockProvider::text_only("must never be reached")),
+        ToolRegistry::new(),
+    );
+    core.audit = CoreAuditRecorder::test_capture(&core.session_id);
+    let mut reader = BufReader::new(CONTROL_WAIT_INTERRUPT.as_bytes()).lines();
+    let mut writer = Vec::new();
+
+    let outcome = core
+        .handle_user_message("do something", &mut reader, &mut writer)
+        .await
+        .expect("an interrupted prompt approval ends the turn without an error");
+
+    assert_eq!(outcome, AgentTurnOutcome::Cancelled);
+    assert!(
+        String::from_utf8(writer)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|message| message["type"] == "control_request"
+                && message["request"]["subtype"] == "can_use_tool"),
+        "the prompt approval must have been requested before the interrupt"
+    );
+    assert_eq!(core.metrics.api_requests, 0, "the model must not resume");
+    assert!(
+        core.messages.is_empty(),
+        "the prompt was never approved, so it must not enter the transcript"
+    );
+    let resolved = core
+        .audit
+        .captured_events()
+        .iter()
+        .find(|event| event.event_type.as_str() == "approval.resolved")
+        .expect("the prompt approval owes a terminal event");
+    assert_eq!(resolved.outcome.status, AuditOutcomeStatus::Cancelled);
+}
+
+#[tokio::test]
 async fn transport_failure_on_one_call_skips_the_rest_of_the_batch() {
     // The evidence path can only report the failure through the session flag,
     // so without promoting it at the loop boundary the second call would run.

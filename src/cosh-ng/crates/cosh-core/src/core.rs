@@ -691,8 +691,13 @@ impl CoshCore {
                         "prompt approval timed out before reaching a decision surface (request_id={request_id}); nothing was executed and the turn ends here so a late decision cannot split state"
                     ));
                 }
-                ApprovalResult::Interrupted
-                | ApprovalResult::HostExecutedShell { .. }
+                ApprovalResult::Interrupted => {
+                    // No run was appended to the transcript, so unlike the
+                    // tool path there is nothing to close with the
+                    // cancellation marker; only the outcome must report it.
+                    return Ok(AgentTurnOutcome::Cancelled);
+                }
+                ApprovalResult::HostExecutedShell { .. }
                 | ApprovalResult::HostExecutedCheckpoint { .. } => {
                     return Ok(AgentTurnOutcome::Completed);
                 }
