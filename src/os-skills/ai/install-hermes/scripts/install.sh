@@ -54,14 +54,26 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --branch)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --branch requires a non-empty value" >&2
+                exit 1
+            fi
             BRANCH="$2"
             shift 2
             ;;
         --dir)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --dir requires a non-empty value" >&2
+                exit 1
+            fi
             INSTALL_DIR="$2"
             shift 2
             ;;
         --hermes-home)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "Error: --hermes-home requires a non-empty value" >&2
+                exit 1
+            fi
             HERMES_HOME="$2"
             shift 2
             ;;
@@ -99,10 +111,18 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Later setup steps reuse both paths after entering the checkout.
-if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+if [[ -z "$INSTALL_DIR" ]]; then
+    echo "Error: INSTALL_DIR must not be empty" >&2
+    exit 1
+fi
+if [[ -z "$HERMES_HOME" ]]; then
+    echo "Error: HERMES_HOME must not be empty" >&2
+    exit 1
+fi
+if [[ "$INSTALL_DIR" != /* ]]; then
     INSTALL_DIR="$PWD/$INSTALL_DIR"
 fi
-if [[ -n "$HERMES_HOME" && "$HERMES_HOME" != /* ]]; then
+if [[ "$HERMES_HOME" != /* ]]; then
     HERMES_HOME="$PWD/$HERMES_HOME"
 fi
 
