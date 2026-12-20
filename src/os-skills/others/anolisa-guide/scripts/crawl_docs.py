@@ -166,8 +166,9 @@ def extract_markdown(html, url, final_url=None):
                     # Keep malformed source targets rather than aborting the page.
                     continue
                 # In Markdown's <...> form, parentheses are literal even when unpaired.
+                # Encode angle brackets so they cannot terminate the destination early.
                 if "(" in resolved or ")" in resolved:
-                    resolved = f"<{resolved}>"
+                    resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
                 tag[attribute] = resolved
 
     _separate_cell_paragraphs(markdown_body)
