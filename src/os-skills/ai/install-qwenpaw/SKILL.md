@@ -67,12 +67,18 @@ fi
 
 ```bash
 # 方式 1: 阿里云镜像（推荐）
-uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
+if [ -z "${VIRTUAL_ENV:-}" ]; then
+  uv pip install qwenpaw --system --index-url https://mirrors.aliyun.com/pypi/simple/
+else
+  uv pip install qwenpaw --index-url https://mirrors.aliyun.com/pypi/simple/
+fi
 
 # 方式 2: 官方安装脚本（镜像不可用时）
 # curl -fsSL https://qwenpaw.agentscope.io/install.sh | bash
 # source ~/.bashrc
 ```
+
+> 未激活虚拟环境时需传入 `--system`（否则 `uv pip install` 会报 `No virtual environment found`）；已激活 `VIRTUAL_ENV` 时无需 `--system`。若系统 Python 受 PEP 668（externally-managed）限制，请改用虚拟环境或在确认风险后附加 `--break-system-packages`。
 
 验证：
 
