@@ -114,6 +114,37 @@ class ClaudeCodeSettingsUnicodeTests(unittest.TestCase):
         merged = json.loads(self.settings.read_text(encoding="utf-8"))
         self.assertEqual(merged["env"]["ANTHROPIC_AUTH_TOKEN"], API_KEY)
 
+    def test_nonregular_unicode_directory_target_untouched_without_python3(self):
+        """Ensure a symlink to a Unicode directory target is rejected without python3 and leaks no staging file."""
+        no_py = self.root / "no-python3"
+        no_py.mkdir()
+        for tool in ("bash", "cat", "chmod", "cut", "date", "env", "grep", "mkdir", "mktemp", "mv", "rm", "sed", "sh", "which"):
+            resolved = shutil.which(tool)
+            if resolved:
+                (no_py / tool).symlink_to(resolved)
+        for dep in ("git", "tar", "gzip"):
+            stub = self.bin / dep
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub.chmod(0o755)
+
+        target_dir = self.root / "配置目录"
+        target_dir.mkdir()
+        (target_dir / "保留.txt").write_text("unchanged\n", encoding="utf-8")
+        self.settings.parent.mkdir(parents=True, exist_ok=True)
+        self.settings.symlink_to(target_dir)
+
+        env = dict(os.environ, HOME=str(self.home), PATH=f"{self.bin}:{no_py}", TEST_PREFIX=str(self.prefix), CLAUDE_API_KEY=API_KEY, LC_ALL="C.UTF-8")
+        res = subprocess.run([str(no_py / "bash"), str(INSTALLER), "--config", "--skip-tokenless"], env=env, text=True, capture_output=True, timeout=15)
+        output = res.stdout + res.stderr
+        self.assertEqual(res.returncode, 1, f"expected non-regular Unicode symlink directory rejection: {output}")
+        self.assertTrue(self.settings.is_symlink() and self.settings.resolve() == target_dir.resolve())
+        self.assertEqual([p.name for p in target_dir.iterdir()], ["保留.txt"], "secret staging file moved into Unicode directory target")
+        self.assertEqual([p.name for p in self.settings.parent.iterdir()], ["settings.json"], "unexpected staging artifact left in ~/.claude")
+        self.assertIn("not a regular file", output)
+        self.assertNotIn("Configuration written", res.stdout)
+        self.assertNotIn("Done! Run", res.stdout)
+        self.assertNotIn(API_KEY, output)
+
 
 if __name__ == "__main__":
     unittest.main()

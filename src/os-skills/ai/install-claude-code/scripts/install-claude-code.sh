@@ -346,13 +346,19 @@ write_config() {
   # The four keys go into the document the user already has, not over it: this
   # file carries their permissions, hooks and status line, and "Also write ..."
   # in --help means a merge. Without a JSON parser there is nothing that can
-  # merge, so a host that already has a file keeps it untouched; a fresh host
-  # has nothing to preserve.
+  # merge, so a host with any existing entry (regular file, valid symlink,
+  # directory, or special file) keeps it untouched; only an absent path or
+  # dangling symlink is replaced with a fresh settings document.
   if ! command_exists python3; then
-    if [[ -f "$settings_file" ]]; then
+    if [[ -e "$settings_file" ]]; then
       CONFIG_WRITE_FAILED=true
-      warn "python3 not found — leaving $settings_file untouched."
-      warn "Install python3, or merge the four env keys by hand, then re-run --config."
+      if [[ -f "$settings_file" ]]; then
+        warn "python3 not found — leaving $settings_file untouched."
+        warn "Install python3, or merge the four env keys by hand, then re-run --config."
+      else
+        warn "$settings_file exists and is not a regular file — leaving it untouched."
+        warn "Remove or replace $settings_file with a regular JSON file, then re-run --config."
+      fi
       return 0
     fi
     # Nothing to merge into: escape the key so the document stays parseable.
@@ -387,13 +393,21 @@ write_config() {
   }
 }
 JSONEOF
-    ) || ! mv -f "$tmp_settings" "$settings_file"; then
+    ); then
       rm -f "$tmp_settings"
       CONFIG_WRITE_FAILED=true
       err "Failed to update $settings_file"
       return 0
     fi
-    ok "Configuration written to $settings_file"
+    # Re-check right before rename so mv -f cannot move the staged secret file
+    # inside a directory or clobber an entry created concurrently.
+    if [[ ! -d "$settings_file" && ! -e "$settings_file" ]] && mv -f "$tmp_settings" "$settings_file"; then
+      ok "Configuration written to $settings_file"
+      return 0
+    fi
+    rm -f "$tmp_settings"
+    CONFIG_WRITE_FAILED=true
+    err "Failed to update $settings_file"
     return 0
   fi
 
