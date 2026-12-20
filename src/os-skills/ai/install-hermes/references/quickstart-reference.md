@@ -171,6 +171,10 @@ hermes update     # 更新到最新版本
 hermes doctor     # 诊断环境问题
 ```
 
+### 可选 Node.js 探测与降级
+
+- `install_node()` 解压托管的 `~/.hermes/node/` 后会先探测 `$HERMES_HOME/node/bin/node --version`；若提取出的二进制无法执行或仅输出空白版本，仅告警并将 `HAS_NODE` 置为 `false`，不创建 `~/.local/bin/{node,npm,npx}` 软链、不修改 `PATH`，且不中断 `install.sh` 后续阶段。
+
 ## 相关链接
 
 - 完整文档: https://hermes-agent.nousresearch.com/docs
