@@ -9,7 +9,10 @@ use ratatui::{
 
 use super::buffer_to_styled_lines;
 use super::card::StreamingCardFrame;
-use super::markdown::{is_table_row, is_table_separator_row, MarkdownRenderModel};
+use super::markdown::{
+    code_fence_opening, is_closing_code_fence, is_table_row, is_table_separator_row,
+    MarkdownRenderModel,
+};
 use super::wrap::{
     char_width, display_width, is_cjk_breakable, is_line_closing_punctuation, line_to_string,
     should_buffer_word_char, strip_ansi_escape, wrap_plain_line,
@@ -603,11 +606,22 @@ fn complete_markdown_line_can_flush(line: &str) -> bool {
 }
 
 fn markdown_fence_is_open(text: &str) -> bool {
-    text.lines()
-        .filter(|line| line.trim_start().starts_with("```"))
-        .count()
-        % 2
-        == 1
+    let mut open_len: Option<usize> = None;
+    for line in text.lines() {
+        match open_len {
+            None => {
+                if let Some((len, _)) = code_fence_opening(line) {
+                    open_len = Some(len);
+                }
+            }
+            Some(len) => {
+                if is_closing_code_fence(line, len) {
+                    open_len = None;
+                }
+            }
+        }
+    }
+    open_len.is_some()
 }
 
 fn table_block_is_open(text: &str) -> bool {

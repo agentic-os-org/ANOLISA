@@ -1011,3 +1011,36 @@ fn markdown_stream_starts_on_a_fresh_line_after_unterminated_tool_output() {
         assert!(text.contains("answer"), "{text:?}");
     }
 }
+
+#[test]
+fn markdown_code_fence_ignores_info_string_and_closes_on_longer_fence() {
+    let nested = "```markdown\n```rust\nlet x = 1;\n````\n\nafter paragraph";
+    let rendered = RatatuiInlineRenderer::plain_with_width(80)
+        .markdown_text_lines(nested)
+        .join("\n");
+    assert!(rendered.contains("```rust"), "{rendered}");
+    assert!(rendered.contains("let x = 1;"), "{rendered}");
+    assert!(rendered.contains("after paragraph"), "{rendered}");
+    assert!(!rendered.contains("````"), "{rendered}");
+}
+
+#[test]
+fn markdown_stream_does_not_flush_early_on_nested_info_string_fence() {
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "```markdown\n```rust\n\nstill inside\n")
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "nested info-string fence must not close outer fence: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    stream.write_delta(&mut output, "````\n\noutside").unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("```rust"), "{text}");
+    assert!(text.contains("still inside"), "{text}");
+    assert!(text.contains("outside"), "{text}");
+}
