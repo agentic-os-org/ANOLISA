@@ -15,6 +15,7 @@
 """CSV export for trace analysis results."""
 
 import csv
+from collections.abc import Iterable
 from pathlib import Path
 
 from swe_runner.trace_extraction.analysis import analyze_trace_files
@@ -80,6 +81,31 @@ def _localized_row(row: dict[str, str | int], columns: tuple[tuple[str, str], ..
     return {header: row.get(key, "") for header, key in columns}
 
 
+def _detail_filenames(instance_ids: Iterable[str]) -> dict[str, str]:
+    """Reserve existing spellings first, including on case-insensitive filesystems."""
+    stems = {key: sanitize_path_component(key) for key in instance_ids}
+    # Sanitized stems are ASCII. Leave room for the extension on 255-byte filesystems.
+    limit = 255 - len(".csv")
+    names: dict[str, str] = {}
+    used: set[str] = set()
+    next_suffix: dict[str, int] = {}
+    for key in sorted(stems, key=lambda k: (k != stems[k], k)):
+        stem = stems[key]
+        # The sanitizer never emits "~", so a suffix cannot claim a plain ID.
+        base = stem[:limit]
+        folded = base.casefold()
+        number = next_suffix.get(folded, 1)
+        candidate = base
+        while candidate.casefold() in used:
+            number += 1
+            suffix = f"~{number}"
+            candidate = base[: limit - len(suffix)] + suffix
+        next_suffix[folded] = number
+        used.add(candidate.casefold())
+        names[key] = f"{candidate}.csv"
+    return names
+
+
 def write_trace_analysis_csvs(
     trace_root: str | Path,
     output_dir: str | Path,
@@ -106,8 +132,9 @@ def write_trace_analysis_csvs(
     for row in per_trace_rows:
         grouped_trace_rows.setdefault(str(row["instance_id"]), []).append(row)
 
+    filenames = _detail_filenames(grouped_trace_rows)
     for instance_id, rows in grouped_trace_rows.items():
-        detail_csv = detail_dir / f"{sanitize_path_component(instance_id)}.csv"
+        detail_csv = detail_dir / filenames[instance_id]
         with open(detail_csv, "w", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(
                 f,
