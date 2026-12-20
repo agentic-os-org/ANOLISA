@@ -3254,6 +3254,81 @@ fn live_unknown_execution_is_atomic_replay_safe_and_enables_result_preparation()
 }
 
 #[test]
+fn uncertain_execution_replay_rejects_a_different_execution() {
+    let mut store = SqliteTaskStore::open_in_memory().unwrap();
+    let (actor_id, _task_id, _run_id, approval, lease) = approved_fixture(&mut store);
+    let permit = permit(&approval);
+    store
+        .issue_permit(&command(&actor_id, "issue-unknown", '9', 30), &permit)
+        .unwrap();
+    let started = claim_and_start(&mut store, &actor_id, &permit, &lease, "unknown", 40);
+    let uncertain_command = command(&actor_id, "target-unknown", 'a', 50);
+    let detail = BoundedText::new("target response was indeterminate").unwrap();
+    let LedgerOutcome::Applied(uncertain) = store
+        .mark_execution_uncertain(
+            &uncertain_command,
+            &permit.execution_id,
+            started.revision,
+            &detail,
+            &lease,
+        )
+        .unwrap()
+    else {
+        panic!("live uncertainty must apply")
+    };
+
+    assert_eq!(
+        store
+            .mark_execution_uncertain(
+                &uncertain_command,
+                &permit.execution_id,
+                started.revision,
+                &detail,
+                &lease,
+            )
+            .unwrap(),
+        LedgerOutcome::Replayed(uncertain.clone())
+    );
+    assert!(matches!(
+        store.mark_execution_uncertain(
+            &uncertain_command,
+            &ExecutionId::new(),
+            started.revision,
+            &detail,
+            &lease,
+        ),
+        Err(StoreError::IdempotencyConflict)
+    ));
+
+    // The public ledger API only writes Uncertain receipts for this
+    // operation, so the non-Uncertain replay is seeded directly.
+    let mut non_uncertain = uncertain;
+    non_uncertain.state = ExecutionState::Started;
+    store
+        .connection()
+        .execute(
+            "UPDATE ledger_receipts SET result_json=?1
+             WHERE actor_id=?2 AND idempotency_key=?3 AND operation='mark_execution_uncertain'",
+            params![
+                serde_json::to_string(&non_uncertain).unwrap(),
+                actor_id.as_str(),
+                uncertain_command.idempotency_key.as_str(),
+            ],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.mark_execution_uncertain(
+            &uncertain_command,
+            &permit.execution_id,
+            started.revision,
+            &detail,
+            &lease,
+        ),
+        Err(StoreError::IdempotencyConflict)
+    ));
+}
+
+#[test]
 fn task_and_ledger_commands_share_one_idempotency_namespace() {
     let mut store = SqliteTaskStore::open_in_memory().unwrap();
     let actor_id = ActorId::new();
