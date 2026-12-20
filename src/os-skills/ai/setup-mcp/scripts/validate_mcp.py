@@ -410,6 +410,29 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 )
                 ok = False
 
+        for map_field in ("env", "headers"):
+            if map_field in cfg:
+                mapping = cfg[map_field]
+                if not isinstance(mapping, dict):
+                    print(
+                        f"ERROR: [{name}] {map_field} must be a JSON object "
+                        f"(got {type(mapping).__name__})",
+                        file=sys.stderr,
+                    )
+                    ok = False
+                elif any(
+                    not isinstance(k, str)
+                    or not isinstance(v, str)
+                    or "\x00" in k
+                    or "\x00" in v
+                    for k, v in mapping.items()
+                ):
+                    print(
+                        f"ERROR: [{name}] {map_field} keys and values must be strings without NUL",
+                        file=sys.stderr,
+                    )
+                    ok = False
+
         if warn_unsupported:
             bad = FORBIDDEN_FIELDS & cfg.keys()
             if bad:
