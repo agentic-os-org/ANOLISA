@@ -693,7 +693,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     
     # 确定输出目录
-    if args.output_dir:
+    if args.output_dir is not None:
+        if not args.output_dir.strip() or "\x00" in args.output_dir:
+            print("错误: --output-dir 不能为空、纯空白或包含 NUL 字符", file=sys.stderr)
+            return 1
         # 用户指定输出目录
         reference_dir = Path(args.output_dir)
     else:
