@@ -802,6 +802,11 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
                 parse_constant=_reject_nonfinite,
                 parse_float=_finite_float,
             )
+        except OSError as exc:
+            raise SystemExit(
+                f"Cannot read OpenClaw config {config_path}: {exc}. "
+                "Fix the path or permissions, then rerun the installer."
+            ) from exc
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise SystemExit(f"Invalid JSON in {config_path}: {exc}") from exc
         except ValueError as exc:
