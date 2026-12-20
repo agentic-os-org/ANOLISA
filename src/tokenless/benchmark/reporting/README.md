@@ -105,6 +105,11 @@ must not be assumed additive. Evidence-free arm directories are rejected;
 missing predictions without completion evidence leave submitted patches unknown.
 Evidence-free errors identify the input and collected-root ordinals, repeat and
 arm without exposing the original directory path.
+For L4 runs, `attempt_complete` applies only to `selection.json`. Without that
+file, completion requires an `ended_at` in `run_metadata.json` in the
+[collector's extended timestamp format](../l4-end-to-end/README.md),
+such as `2026-12-01T00:00:00Z`. A compact time such as `20261201T004500Z` can
+still be used to calculate duration, but cannot establish completion on its own.
 
 Official repair tests retain their FAIL_TO_PASS/PASS_TO_PASS meaning. A passed
 patch does not prove compression was active, and the reader does not invent L4
