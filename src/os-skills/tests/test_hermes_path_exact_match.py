@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Match PATH entries literally when deciding whether to update shell configs."""
 
+from __future__ import annotations
+
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
 
@@ -71,6 +76,35 @@ log_success() { echo "SUCCESS: $*"; }
             )
         self.assertIn("already on PATH", output)
         self.assertEqual(bashrc, "# existing bashrc\n")
+
+    def test_install_node_only_prepends_managed_bin_after_successful_probe(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        start = source.index("install_node() {")
+        function = source[start : source.index("\n}", start) + 2]
+        for label, payload, expect_prepended in (
+            ("broken_binary", "#!/bin/sh\nexit 127\n", False), ("empty_output", "#!/bin/sh\nprintf '   \\r\\n'\n", False), ("healthy_binary", "#!/bin/sh\necho v22.14.0\n", True),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                home, tmp_dir, base_path = Path(directory), Path(directory) / "tmp", os.environ["PATH"]
+                tmp_dir.mkdir()
+                payload_file = home / "node_stub.sh"
+                payload_file.write_text(payload, encoding="utf-8")
+                script = "set -e\n" + function + r"""
+DISTRO=linux OS=linux NODE_VERSION=22 HAS_NODE=false HERMES_HOME="$HOME/.hermes"
+log_info() { :; }; log_warn() { :; }; log_success() { :; }
+uname() { echo x86_64; }; mktemp() { command mktemp -d "$TMPDIR/node.XXXXXXXX"; }
+curl() { [ "$3" = "-o" ] && : > "$4" || echo "node-v22.14.0-linux-x64.tar.xz"; }
+tar() { mkdir -p "$4/node-v22.14.0-linux-x64/bin"; cp "$PAYLOAD_FILE" "$4/node-v22.14.0-linux-x64/bin/node"; chmod +x "$4/node-v22.14.0-linux-x64/bin/node"; }
+install_node; printf 'HAS_NODE=%s\nPATH=%s\n' "$HAS_NODE" "$PATH"
+"""
+                env = {"HOME": directory, "PATH": base_path, "TMPDIR": str(tmp_dir), "PAYLOAD_FILE": str(payload_file)}
+                result = subprocess.run(["bash", "-c", script], cwd=home, env=env, text=True, capture_output=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, f"install_node() exited non-zero:\n{result.stdout}\n{result.stderr}")
+                lines = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+                expected_path = f"{home / '.hermes/node/bin'}:{base_path}" if expect_prepended else base_path
+                self.assertEqual(lines.get("HAS_NODE"), "true" if expect_prepended else "false", result.stdout)
+                self.assertEqual(lines.get("PATH"), expected_path, "managed node bin PATH mutation did not match probe outcome")
+                self.assertEqual((home / ".local/bin").exists(), expect_prepended, "~/.local/bin creation did not match probe outcome")
 
 
 if __name__ == "__main__":

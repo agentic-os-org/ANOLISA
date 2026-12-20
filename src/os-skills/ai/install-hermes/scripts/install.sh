@@ -612,20 +612,33 @@ install_node() {
     fi
     rm -rf "$tmp_dir"
 
-    mkdir -p "$HOME/.local/bin"
-    local tool
-    for tool in node npm npx; do
-        if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
-            log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
-        fi
-    done
+    local installed_ver=""
+    if installed_ver="$("$node_dir/bin/node" --version 2>/dev/null)"; then
+        installed_ver="${installed_ver%%$'\n'*}"
+        installed_ver="${installed_ver//$'\r'/}"
+        installed_ver="${installed_ver#"${installed_ver%%[![:space:]]*}"}"
+        installed_ver="${installed_ver%"${installed_ver##*[![:space:]]}"}"
+    else
+        installed_ver=""
+    fi
 
-    export PATH="$node_dir/bin:$PATH"
+    if [ -n "$installed_ver" ]; then
+        mkdir -p "$HOME/.local/bin"
+        local tool
+        for tool in node npm npx; do
+            if ! ln -s "$node_dir/bin/$tool" "$HOME/.local/bin/" 2>/dev/null; then
+                log_warn "Could not link $HOME/.local/bin/$tool. Using the managed Node.js bin directory for setup."
+            fi
+        done
 
-    local installed_ver
-    installed_ver=$("$node_dir/bin/node" --version 2>/dev/null)
-    log_success "Node.js $installed_ver installed to ~/.hermes/node/"
-    HAS_NODE=true
+        export PATH="$node_dir/bin:$PATH"
+        log_success "Node.js $installed_ver installed to ~/.hermes/node/"
+        HAS_NODE=true
+    else
+        log_warn "Installed Node.js at $node_dir/bin/node could not run; continuing without optional Node.js"
+        HAS_NODE=false
+        return 0
+    fi
 }
 
 install_system_packages() {

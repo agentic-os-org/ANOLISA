@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Keep the Hermes package mirror local to the Node dependency step."""
 
+from __future__ import annotations
+
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.dont_write_bytecode = True
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ai/install-hermes/scripts/install.sh"
 
@@ -83,3 +88,30 @@ npx() {
                 self.assertEqual(
                     self.run_step(**settings), ["after=https://caller.example.invalid/"]
                 )
+
+    def test_unusable_extracted_node_causes_install_node_deps_to_skip_cleanly(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        funcs = "\n".join(source[s : source.index("\n}", s) + 2] for s in (source.index("install_node() {"), source.index("install_node_deps() {")))
+        for label, payload in (("exit_127", "#!/bin/sh\nexit 127\n"), ("whitespace_only", "#!/bin/sh\nprintf '  \\r\\n'\n")):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                home, project, tmp_dir = Path(directory), Path(directory) / "project", Path(directory) / "tmp"
+                project.mkdir(); tmp_dir.mkdir()
+                (project / "package.json").write_text("{}", encoding="utf-8")
+                payload_file = home / "bad_node.sh"
+                payload_file.write_text(payload, encoding="utf-8")
+                script = "set -e\n" + funcs + r"""
+DISTRO=linux OS=linux NODE_VERSION=22 HAS_NODE=true INSTALL_MINIMAL=false HERMES_HOME="$HOME/.hermes"
+log_info() { :; }; log_warn() { printf 'WARN: %s\n' "$*"; }; log_success() { printf 'SUCCESS: %s\n' "$*"; }
+uname() { echo x86_64; }; mktemp() { command mktemp -d "$TMPDIR/node.XXXXXXXX"; }
+curl() { [ "$3" = "-o" ] && : > "$4" || echo "node-v22.14.0-linux-x64.tar.xz"; }
+tar() { mkdir -p "$4/node-v22.14.0-linux-x64/bin"; cp "$PAYLOAD_FILE" "$4/node-v22.14.0-linux-x64/bin/node"; chmod +x "$4/node-v22.14.0-linux-x64/bin/node"; }
+npm() { echo "UNEXPECTED_NPM"; exit 91; }; npx() { echo "UNEXPECTED_NPX"; exit 92; }
+install_node; install_node_deps; printf 'state=%s|%s\n' "$HAS_NODE" "$npm_config_registry"
+"""
+                env = {"HOME": directory, "PATH": os.environ["PATH"], "TMPDIR": str(tmp_dir), "INSTALL_DIR": str(project),
+                       "NPM_REGISTRY": "https://mirror.example.invalid/", "npm_config_registry": "https://caller.example.invalid/", "PAYLOAD_FILE": str(payload_file)}
+                result = subprocess.run(["bash", "-c", script], cwd=home, env=env, text=True, capture_output=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, f"install_node+install_node_deps aborted under set -e:\n{result.stdout}\n{result.stderr}")
+                self.assertIn("state=false|https://caller.example.invalid/", result.stdout)
+                self.assertNotIn("UNEXPECTED_NPM", result.stdout)
+                self.assertFalse((home / ".local/bin/node").exists(), "unusable extracted node must not be linked into ~/.local/bin")
