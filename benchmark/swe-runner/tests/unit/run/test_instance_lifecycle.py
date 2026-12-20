@@ -16,12 +16,16 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from swe_runner.agents import AgentAdapter, PreparedAgentRun
 from swe_runner.common.models import AgentResult, InstanceResult, Settings, SWEInstance
+from swe_runner.run.execution.complete import complete_instance_run
 from swe_runner.run.execution.instance_lifecycle import InstanceRunLifecycle
+from swe_runner.run.io.output_store import RunOutputStore
+from swe_runner.run.io.report import RunReport
 
 
 def _instance(instance_id: str = "inst-1") -> SWEInstance:
@@ -36,7 +40,12 @@ def _instance(instance_id: str = "inst-1") -> SWEInstance:
     )
 
 
-def _prepared(instance: SWEInstance, *, cleanup: Mock | None = None) -> PreparedAgentRun:
+def _prepared(
+    instance: SWEInstance,
+    *,
+    cleanup: Mock | None = None,
+    metadata: dict[str, str] | None = None,
+) -> PreparedAgentRun:
     return PreparedAgentRun(
         instance=instance,
         settings=Settings(),
@@ -44,7 +53,7 @@ def _prepared(instance: SWEInstance, *, cleanup: Mock | None = None) -> Prepared
         prompt="Fix it",
         timeout=1200,
         max_turns=0,
-        metadata={"session_id": "sess-1"},
+        metadata={"session_id": "sess-1"} if metadata is None else metadata,
         cleanup_callbacks=[cleanup] if cleanup is not None else [],
     )
 
@@ -105,6 +114,7 @@ def test_manifest_failure_cleans_prepared_run_and_saves_failure(tmp_path: Path) 
 
     assert result.success is False
     assert result.agent_result.error == "Input manifest error: manifest boom"
+    assert result.agent_result.metadata == {"session_id": "sess-1"}
     assert adapter.run_calls == 0
     cleanup.assert_called_once_with()
     assert (tmp_path / "results" / "inst-1.json").exists()
@@ -139,3 +149,206 @@ def test_agent_failure_is_passed_to_finalizer_with_prepared_metadata(tmp_path: P
         "session_id": "sess-1",
         "input_manifest_path": str(tmp_path / "manifest.json"),
     }
+    passed_store = mock_complete.call_args.kwargs["output_store"]
+    assert isinstance(passed_store, RunOutputStore)
+    assert passed_store.output_dir == tmp_path
+
+
+def test_agent_failure_forwards_injected_output_store_through_completion(tmp_path: Path) -> None:
+    instance = _instance()
+    prepared = _prepared(instance, metadata={"docker_image_name": "swe/img:1.0", "session_id": "sess-1"})
+    adapter = FakeAdapter(prepared=prepared, run_error=RuntimeError("agent boom"))
+    default_dir = tmp_path / "default-output"
+    store_dir = tmp_path / "custom-store"
+    injected_store = RunOutputStore(store_dir)
+
+    with (
+        patch(
+            "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+            return_value=default_dir / "manifest.json",
+        ),
+        patch("swe_runner.run.execution.finalization.patches.extract_patch", return_value=None),
+    ):
+        result = InstanceRunLifecycle(adapter, Settings(), default_dir, output_store=injected_store).run(instance)
+
+    assert result.success is False
+    assert result.agent_result.error == "agent boom"
+    saved_summary = store_dir / "results" / "inst-1.json"
+    assert saved_summary.is_file()
+    summary = json.loads(saved_summary.read_text(encoding="utf-8"))
+    assert summary["error"] == "agent boom"
+    assert summary["metadata"]["docker_image_name"] == "swe/img:1.0"
+    assert not (default_dir / "results").exists()
+
+
+def test_complete_instance_run_uses_injected_output_store(tmp_path: Path) -> None:
+    instance = _instance()
+    prepared = _prepared(instance)
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0)
+    injected_store = Mock(spec=RunOutputStore)
+    default_output_dir = tmp_path / "unused-default-output"
+
+    with patch(
+        "swe_runner.run.execution.finalization.patches.extract_patch",
+        return_value="diff --git a/foo.py b/foo.py\n@@ -1 +1 @@\n-a\n+b\n",
+    ):
+        result = complete_instance_run(
+            agent_name="fake",
+            prepared=prepared,
+            agent_result=agent_result,
+            output_dir=default_output_dir,
+            output_store=injected_store,
+        )
+
+    assert result.success is True
+    injected_store.save_instance_result.assert_called_once_with(result)
+    assert not default_output_dir.exists()
+
+
+def test_complete_instance_run_defaults_to_output_dir_store_when_none(tmp_path: Path) -> None:
+    instance = _instance()
+    prepared = _prepared(instance)
+    agent_result = AgentResult(raw_output="ok", patch=None, success=True, duration_seconds=1.0)
+
+    with patch(
+        "swe_runner.run.execution.finalization.patches.extract_patch",
+        return_value="diff --git a/foo.py b/foo.py\n@@ -1 +1 @@\n-a\n+b\n",
+    ):
+        result = complete_instance_run(
+            agent_name="fake",
+            prepared=prepared,
+            agent_result=agent_result,
+            output_dir=tmp_path,
+        )
+
+    assert result.success is True
+    assert (tmp_path / "results" / "inst-1.json").exists()
+    assert (tmp_path / "preds.json").exists()
+
+
+def test_lifecycle_honors_injected_output_store_on_completion(tmp_path: Path) -> None:
+    class RecordingOutputStore(RunOutputStore):
+        def __init__(self, output_dir: Path) -> None:
+            super().__init__(output_dir)
+            self.saved: list[InstanceResult] = []
+
+        def __len__(self) -> int:
+            return len(self.saved)
+
+        def save_instance_result(self, result: InstanceResult) -> None:
+            self.saved.append(result)
+            super().save_instance_result(result)
+
+    instance = _instance()
+    prepared = _prepared(instance, metadata={"docker_image_name": "swe/img:1.0", "session_id": "sess-1"})
+    adapter = FakeAdapter(prepared=prepared)
+    default_dir = tmp_path / "default-output"
+    store_dir = tmp_path / "custom-store"
+    injected_store = RecordingOutputStore(store_dir)
+    assert not injected_store
+
+    with (
+        patch(
+            "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+            return_value=default_dir / "manifest.json",
+        ),
+        patch(
+            "swe_runner.run.execution.finalization.patches.extract_patch",
+            return_value="diff --git a/foo.py b/foo.py\n@@ -1 +1 @@\n-a\n+b\n",
+        ),
+    ):
+        result = InstanceRunLifecycle(adapter, Settings(), default_dir, output_store=injected_store).run(instance)
+
+    assert result.success is True
+    assert injected_store.saved == [result]
+    assert (store_dir / "results" / "inst-1.json").is_file()
+    assert (store_dir / "preds.json").is_file()
+    assert not (default_dir / "results").exists()
+    assert not (default_dir / "preds.json").exists()
+
+
+def test_manifest_failure_preserves_prepared_metadata_in_result_and_summary(tmp_path: Path) -> None:
+    instance = _instance()
+    profile_dir = str(tmp_path / "openclaw-profile")
+    raw_metadata = {
+        "docker_image_name": "swe/repo:1.0",
+        "agent_id": "",
+        "openclaw_profile": "prof-42",
+        "openclaw_profile_dir": profile_dir,
+        "session_id": "sess-1",
+    }
+    expected_metadata = {
+        "docker_image_name": "swe/repo:1.0",
+        "openclaw_profile": "prof-42",
+        "openclaw_profile_dir": profile_dir,
+        "session_id": "sess-1",
+    }
+    prepared = _prepared(instance, metadata=dict(raw_metadata))
+    cleanup_called = False
+
+    def mutating_cleanup() -> None:
+        nonlocal cleanup_called
+        cleanup_called = True
+        prepared.metadata.clear()
+
+    prepared.cleanup_callbacks.append(mutating_cleanup)
+    adapter = FakeAdapter(prepared=prepared)
+
+    with patch(
+        "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+        side_effect=RuntimeError("manifest boom"),
+    ):
+        result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(instance)
+
+    assert cleanup_called is True
+    assert result.success is False
+    assert result.agent_result.error == "Input manifest error: manifest boom"
+    assert result.agent_result.metadata == expected_metadata
+
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_text(encoding="utf-8"))
+    assert summary["metadata"] == expected_metadata
+    assert summary["session_id"] == "sess-1"
+
+    report = RunReport.from_results([result], started_at_ns=1, ended_at_ns=2)
+    assert report.metadata_mappings["session_ids"] == {"inst-1": "sess-1"}
+    assert report.metadata_mappings["openclaw_profile_dirs"] == {"inst-1": profile_dir}
+
+
+def test_manifest_failure_with_empty_prepared_metadata(tmp_path: Path) -> None:
+    instance = _instance()
+    prepared = _prepared(instance, metadata={})
+    adapter = FakeAdapter(prepared=prepared)
+
+    with patch(
+        "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+        side_effect=RuntimeError("manifest boom"),
+    ):
+        result = InstanceRunLifecycle(adapter, Settings(), tmp_path).run(instance)
+
+    assert result.success is False
+    assert result.agent_result.error == "Input manifest error: manifest boom"
+    assert result.agent_result.metadata == {}
+    summary = json.loads((tmp_path / "results" / "inst-1.json").read_text(encoding="utf-8"))
+    assert summary["metadata"] == {}
+
+
+def test_manifest_failure_persists_metadata_through_injected_output_store(tmp_path: Path) -> None:
+    instance = _instance()
+    expected_metadata = {
+        "docker_image_name": "swe/repo:2.0",
+        "agent_profile": "openclaw-isolated",
+    }
+    prepared = _prepared(instance, metadata=dict(expected_metadata))
+    adapter = FakeAdapter(prepared=prepared)
+    injected_store = Mock(spec=RunOutputStore)
+
+    with patch(
+        "swe_runner.run.execution.instance_lifecycle.write_input_manifest",
+        side_effect=RuntimeError("manifest write failed"),
+    ):
+        result = InstanceRunLifecycle(adapter, Settings(), tmp_path, output_store=injected_store).run(instance)
+
+    assert result.success is False
+    assert result.agent_result.metadata == expected_metadata
+    injected_store.save_instance_result.assert_called_once_with(result)
+    assert not (tmp_path / "results").exists()

@@ -15,7 +15,23 @@
 """Logging configuration for swe-runner."""
 
 import logging
+from contextlib import suppress
 from pathlib import Path
+
+
+def _close_handler(handler: logging.Handler) -> None:
+    """Flush and close a removed logging handler without leaking its resources."""
+    handler.acquire()
+    try:
+        try:
+            if getattr(handler, "flushOnClose", True):
+                with suppress(OSError, ValueError):
+                    handler.flush()
+        finally:
+            with suppress(OSError, ValueError):
+                handler.close()
+    finally:
+        handler.release()
 
 
 def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = None) -> None:
@@ -29,7 +45,9 @@ def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = 
     output_dir.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
-    root.handlers.clear()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+        _close_handler(handler)
 
     log_name = "swe-runner.log" if not suffix else f"swe-runner.{suffix}.log"
     log_file = output_dir / log_name
