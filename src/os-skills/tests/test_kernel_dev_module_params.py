@@ -284,6 +284,22 @@ class TestModuleParameterPassing(unittest.TestCase):
             ["rmmod:hello-module"],
         )
 
+    def test_invalid_module_name_is_rejected_before_loading(self) -> None:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.tmp / 'bin'}:{env.get('PATH', '')}"
+        for bad_name in ("../../evil", "sub/mod", ".", "..", "hello.mod", "bad*"):
+            with self.subTest(bad_name=bad_name):
+                proc = subprocess.run(
+                    ["bash", str(self.script), bad_name],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 1, self._report(proc))
+                self.assertIn("Invalid module name", proc.stderr)
+                self.assertFalse(self.commands.exists())
+
 
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)

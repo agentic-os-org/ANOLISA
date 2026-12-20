@@ -15,6 +15,10 @@ NC='\033[0m'
 
 # Parse arguments
 MODULE_NAME="${1:?Usage: $0 <module_name> [module_params...]}"
+if [[ ! "$MODULE_NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    echo -e "${RED}✗ Invalid module name: $MODULE_NAME${NC}" >&2
+    exit 1
+fi
 # Kbuild normalizes dashes in loaded names, but the .ko filename keeps them.
 KERNEL_MODULE_NAME="${MODULE_NAME//-/_}"
 shift
