@@ -506,7 +506,11 @@ pub(super) fn code_fence_opening(line: &str) -> Option<(usize, String)> {
 }
 
 pub(super) fn is_closing_code_fence(line: &str, opening_len: usize) -> bool {
-    let trimmed = line.trim_start();
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let trimmed = &line[leading_spaces..];
     let backticks = trimmed.bytes().take_while(|byte| *byte == b'`').count();
     backticks >= opening_len && trimmed[backticks..].trim().is_empty()
 }

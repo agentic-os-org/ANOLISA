@@ -1044,3 +1044,38 @@ fn markdown_stream_does_not_flush_early_on_nested_info_string_fence() {
     assert!(text.contains("still inside"), "{text}");
     assert!(text.contains("outside"), "{text}");
 }
+
+#[test]
+fn markdown_code_fence_ignores_four_space_indented_closing_fence() {
+    let markdown = "```markdown\n    ````\nstill code\n```\n\nafter paragraph";
+    let lines = RatatuiInlineRenderer::with_width(60).markdown_text_lines(markdown);
+    let text = lines.join("\n");
+    assert!(text.contains("│     ````"), "{text}");
+    assert!(text.contains("│ still code"), "{text}");
+    assert!(
+        lines.last().map(String::as_str) == Some("after paragraph"),
+        "{text}"
+    );
+    assert_eq!(text.matches("┌ code:").count(), 1, "{text}");
+}
+
+#[test]
+fn markdown_stream_does_not_flush_early_on_indented_closing_fence() {
+    let renderer = RatatuiInlineRenderer::plain_with_width(80);
+    let mut stream = renderer.stream_markdown_agent();
+    let mut output = Vec::new();
+    stream
+        .write_delta(&mut output, "```markdown\n    ````\n\nstill inside\n")
+        .unwrap();
+    assert!(
+        output.is_empty(),
+        "4-space indented fence must not close outer fence: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    stream.write_delta(&mut output, "```\n\noutside").unwrap();
+    stream.finish(&mut output, None).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("    ````"), "{text}");
+    assert!(text.contains("still inside"), "{text}");
+    assert!(text.contains("outside"), "{text}");
+}
