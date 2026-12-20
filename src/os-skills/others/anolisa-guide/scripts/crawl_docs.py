@@ -184,9 +184,9 @@ def extract_markdown(html, url, final_url=None):
 
 
 def _convert_guide(html: str) -> str:
-    """Choose fences while each pre element still has a known boundary."""
+    """Preserve table images and choose code fences before HTML boundaries are lost."""
     options = dict(heading_style="ATX", bullets="-", strip=["script", "style"], table_infer_header=True)
-    if "<pre" not in html:
+    if "<pre" not in html and not ("<table" in html and "<img" in html):
         return markdownify.markdownify(html, **options)
 
     class GuideConverter(markdownify.MarkdownConverter):
@@ -202,6 +202,15 @@ def _convert_guide(html: str) -> str:
                     break
             body = text.strip("\n")
             return f"\n\n{fence}{language}\n{body}\n{fence}\n\n"
+
+        def convert_img(self, el: Any, text: str, *args: Any, **kwargs: Any) -> str:
+            # Inline mode keeps only alt text, losing image-only links as well.
+            # A link or paragraph may separate the image from the table cell.
+            if el.get("src") and el.find_parent(["td", "th"]):
+                image = super().convert_img(el, text, set())
+                # A pipe in the newly retained URL or title must not split the row.
+                return image.replace("|", r"\|")
+            return super().convert_img(el, text, *args, **kwargs)
 
     return GuideConverter(**options).convert(html)
 
