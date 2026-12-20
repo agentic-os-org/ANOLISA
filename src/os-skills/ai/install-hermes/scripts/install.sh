@@ -435,22 +435,40 @@ check_git() {
 check_node() {
     log_info "Checking Node.js (for browser tools)..."
 
+    local found_ver
     if command -v node &> /dev/null; then
-        local found_ver=$(node --version)
-        log_success "Node.js $found_ver found"
-        HAS_NODE=true
-        return 0
+        if found_ver="$(node --version 2>/dev/null)"; then
+            found_ver="${found_ver%%$'\n'*}"
+            found_ver="${found_ver//$'\r'/}"
+            found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
+            found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
+            if [ -n "$found_ver" ]; then
+                log_success "Node.js $found_ver found"
+                HAS_NODE=true
+                return 0
+            fi
+        fi
+        log_warn "Node.js on PATH is unusable; checking managed runtime..."
     fi
 
     # Check our own managed install from a previous run
     if [ -x "$HERMES_HOME/node/bin/node" ]; then
-        export PATH="$HERMES_HOME/node/bin:$PATH"
-        local found_ver=$("$HERMES_HOME/node/bin/node" --version)
-        log_success "Node.js $found_ver found (Hermes-managed)"
-        HAS_NODE=true
-        return 0
+        if found_ver="$("$HERMES_HOME/node/bin/node" --version 2>/dev/null)"; then
+            found_ver="${found_ver%%$'\n'*}"
+            found_ver="${found_ver//$'\r'/}"
+            found_ver="${found_ver#"${found_ver%%[![:space:]]*}"}"
+            found_ver="${found_ver%"${found_ver##*[![:space:]]}"}"
+            if [ -n "$found_ver" ]; then
+                export PATH="$HERMES_HOME/node/bin:$PATH"
+                log_success "Node.js $found_ver found (Hermes-managed)"
+                HAS_NODE=true
+                return 0
+            fi
+        fi
+        log_warn "Hermes-managed Node.js at $HERMES_HOME/node/bin/node is unusable; continuing..."
     fi
 
+    HAS_NODE=false
     if [ "$DISTRO" = "termux" ]; then
         log_info "Node.js not found — installing Node.js via pkg..."
     else
