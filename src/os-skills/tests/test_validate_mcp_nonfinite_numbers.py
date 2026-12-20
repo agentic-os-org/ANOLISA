@@ -76,9 +76,33 @@ class FiniteJsonNumbersTest(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), previous)
                 self.assertEqual(self.backup.read_bytes(), b"existing backup")
 
+    def test_lossy_decimals_cannot_change_existing_settings(self) -> None:
+        self.backup.write_bytes(b"existing backup")
+        for number in ("9007199254740993.0", "0.1234567890123456789", "1e-400"):
+            with self.subTest(number=number):
+                original = ('{"other":{"value":' + number + "}}").encode()
+                self.config.write_bytes(original)
+                for args in (("--check",), (VALID, "--merge")):
+                    result = self.run_cli(*args)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("lose precision", result.stderr)
+                    self.assertNotIn(number, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertEqual(self.config.read_bytes(), original)
+                    self.assertEqual(self.backup.read_bytes(), b"existing backup")
+
+    def test_lossy_input_rejected_before_file_creation(self) -> None:
+        payload = '{"mcpServers":{"docs":{"command":"local","timeout":1e-400}}}'
+        result = self.run_cli(payload, "--merge")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("lose precision", result.stderr)
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.backup.exists())
+
     def test_regular_numbers_and_string_values_are_preserved(self):
         previous = (
-            '{"unrelated":{"small":1.25e-30,"large":1.7976931348623157e308,'
+            '{"unrelated":{"small":1.2500e-30,"large":1.7976931348623157e308,'
+            '"fraction":0.1,"zero":-0.0,"subnormal":5e-324,'
             '"integer":9223372036854775807,"label":"NaN"}}'
         )
         self.config.write_text(previous, encoding="utf-8")
