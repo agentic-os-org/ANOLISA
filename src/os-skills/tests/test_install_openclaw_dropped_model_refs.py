@@ -260,6 +260,25 @@ class DroppedModelRefsTestCase(unittest.TestCase):
             {"extraDirs": ["/fixture/alpha", "/fixture/beta", "/fixture/gamma"], "watch": False},
         )
 
+    def test_custom_extra_model_token_bounds_fail_before_modifying_existing_config(self):
+        self.apply("--extra-model", "lab-x", "--context-window", "32768", "--max-tokens", "8192")
+        before = self.config_path.read_bytes()
+        models_by_id = {
+            entry["id"]: entry
+            for entry in self.read_config()["models"]["providers"]["bailian"]["models"]
+        }
+        self.assertEqual(models_by_id["lab-x"]["contextWindow"], 32768)
+        self.assertEqual(models_by_id["lab-x"]["maxTokens"], 8192)
+        self.assertEqual(models_by_id["glm-5"]["contextWindow"], 202752)
+        self.assertEqual(models_by_id["glm-5"]["maxTokens"], 16384)
+        with self.assertRaises(SystemExit) as raised:
+            installer.build_config(make_args("--extra-model", "lab-x", "--context-window", "32768"))
+        message = str(raised.exception)
+        self.assertIn("lab-x", message)
+        self.assertIn("--max-tokens", message)
+        self.assertIn("--context-window", message)
+        self.assertEqual(self.config_path.read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

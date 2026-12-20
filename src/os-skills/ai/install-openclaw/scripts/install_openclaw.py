@@ -455,15 +455,30 @@ def validate_api_key_for_billing(billing, api_key, plan):
         )
 
 
+def validate_positive_int(value, flag):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SystemExit(
+            f"Invalid value for {flag}: expected a positive integer greater than 0, got {value!r}."
+        )
+    return value
+
+
 def build_model(model_id, args):
     model_id = strip_provider_prefix(model_id)
-    defaults = MODEL_DEFAULTS.get(
-        model_id,
-        {
-            "contextWindow": args.context_window,
-            "maxTokens": args.max_tokens,
-        },
-    )
+    defaults = MODEL_DEFAULTS.get(model_id)
+    if defaults is None:
+        context_window = validate_positive_int(args.context_window, "--context-window")
+        max_tokens = validate_positive_int(args.max_tokens, "--max-tokens")
+        if max_tokens > context_window:
+            raise SystemExit(
+                f"Invalid token limits for custom model {model_id!r}: "
+                f"--max-tokens ({max_tokens}) must not exceed --context-window ({context_window}). "
+                "Pass a smaller --max-tokens or a larger --context-window."
+            )
+        defaults = {
+            "contextWindow": context_window,
+            "maxTokens": max_tokens,
+        }
     model = {
         "id": model_id,
         "name": model_id,
@@ -502,6 +517,8 @@ def build_config(args):
     provider_id = validate_provider_id(plan["provider_id"] if args.provider_id is None or args.provider_id == "" else args.provider_id)
     model_id = validate_model_id(plan["default_model"] if args.model_id is None or args.model_id == "" else args.model_id, "--model-id")
     extra_models = [validate_model_id(m, "--extra-model") for m in args.extra_model]
+    validate_positive_int(args.context_window, "--context-window")
+    validate_positive_int(args.max_tokens, "--max-tokens")
     base_url = resolve_base_url(args, plan, region)
     api_key = resolve_api_key(args, plan)
     validate_api_key_for_billing(billing, api_key, plan)
