@@ -1580,8 +1580,15 @@ async fn check_mount_busy(mount_path: &str) -> Option<String> {
         .env("LANG", "C")
         .args(["-m", mount_path])
         .output()
-        .await
-        .ok()?;
+        .await;
+    mount_busy_from_output(output)
+}
+
+fn mount_busy_from_output(output: io::Result<std::process::Output>) -> Option<String> {
+    let output = match output {
+        Ok(output) => output,
+        Err(_) => return Some("fuser check unavailable".to_string()),
+    };
     let pids = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if pids.is_empty() {
         None
@@ -1777,9 +1784,9 @@ fn parse_df_total(output: &str) -> anyhow::Result<u64> {
 mod tests {
     use super::{
         compute_target_size, derive_img_dir, handle_reconcile_outcome, loop_node_mknod_args,
-        normalize_free_loop_dev, parse_df_available, parse_df_total, parse_losetup_j,
-        parse_sysfs_dev_numbers, reconcile_img_size, shrink_and_remount, BtrfsLoopBackend,
-        ReconcileError, ShrinkOps,
+        mount_busy_from_output, normalize_free_loop_dev, parse_df_available, parse_df_total,
+        parse_losetup_j, parse_sysfs_dev_numbers, reconcile_img_size, shrink_and_remount,
+        BtrfsLoopBackend, ReconcileError, ShrinkOps,
     };
     use ws_ckpt_common::{DaemonConfig, SNAPSHOTS_DIR};
 
@@ -1807,6 +1814,18 @@ mod tests {
     }
 
     const GB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn mount_busy_check_failure_blocks_shrink() {
+        let result = mount_busy_from_output(Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "fuser unavailable",
+        )));
+        assert!(
+            result.is_some(),
+            "an unavailable busy check must block shrink"
+        );
+    }
 
     #[tokio::test]
     async fn recovery_scans_loop_mount_path() {
