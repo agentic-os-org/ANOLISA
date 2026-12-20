@@ -291,6 +291,31 @@ class OpenClawPrecheckTests(unittest.TestCase):
             action.assert_not_called()
         self.assertEqual(self.snapshot(self.root), before)
 
+    def test_invalid_base_url_rejects_before_config_write_and_trimmed_url_succeeds(self) -> None:
+        bad_cases = (
+            ("--base-url", "   "), ("--base-url", "file:///etc/passwd"),
+            ("--base-url", "http://:8080/apps/anthropic"),
+            ("--provider-api", "openai-completions", "--base-url", "http://127.0.0.1:notaport/v1"),
+        )
+        for index, options in enumerate(bad_cases):
+            with self.subTest(options=options):
+                directory = self.root / f"bad-url-{index}"
+                directory.mkdir()
+                config = directory / "openclaw.json"
+                config.write_bytes(b'{"sentinel": "keep existing settings"}\n')
+                before = self.snapshot(directory)
+                error, _, actions = self.invoke(config, "--skip-install-openclaw", "--skip-gateway", *options)
+                self.assertIsNotNone(error)
+                self.assertIn("--base-url", str(error))
+                for name in ("apply_config", "preflight_model_call", "start_gateway"):
+                    actions[name].assert_not_called()
+                self.assertEqual(self.snapshot(directory), before)
+        good_config = self.root / "padded-url" / "openclaw.json"
+        error, output, actions = self.invoke(good_config, "--skip-install-openclaw", "--skip-gateway", "--base-url", "  https://custom.example.invalid/apps/anthropic \r\n")
+        self.assertIsNone(error, output)
+        self.assertEqual(json.loads(good_config.read_text(encoding="utf-8"))["models"]["providers"]["bailian"]["baseUrl"], "https://custom.example.invalid/apps/anthropic")
+        actions["apply_config"].assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
