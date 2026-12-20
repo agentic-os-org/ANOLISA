@@ -522,6 +522,13 @@ and suppress the pooled rate. Every retry archives the old run tree before
 creating new predictions, results and profiles. A newly started but unfinished
 sweep invalidates its prior clean verdict, report and scoring marker.
 
+Without a selection manifest, the collector uses `run/run_metadata.json`
+to check completion. The runner records `ended_at` as an extended timestamp
+such as `2026-12-01T00:00:00.123456789Z`. Use `YYYY-MM-DD` and `HH:MM:SS`
+separated by `T`, `t` or a space. Fractional seconds and a zone (`Z`, `z`
+or `±HH:MM`) are optional. A missing timestamp, a compact date or an invalid
+offset such as `+00:60` leaves the shard pending.
+
 ## Inputs this repository does not contain
 
 The disclosure audit checks the selected instance list against both the prompt
