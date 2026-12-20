@@ -143,6 +143,30 @@ class TestMainFallbackBehavior(unittest.TestCase):
         self.assertFalse(venv_link.is_symlink())
         self.assertTrue(sentinel.exists())
 
+    def test_ensure_venv_timeout_exceeds_setup_env_budget(self):
+        import setup_env
+
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["timeout"] = kwargs["timeout"]
+            return mock.Mock(returncode=0, stderr="")
+
+        with (
+            mock.patch.object(check_docs, "check_venv", side_effect=[False, True]),
+            mock.patch.object(check_docs.subprocess, "run", side_effect=fake_run),
+        ):
+            result = check_docs.ensure_venv()
+
+        self.assertEqual(result, check_docs.get_venv_python())
+        min_budget = (
+            setup_env.VENV_LOCK_TIMEOUT
+            + setup_env.VENV_CREATE_TIMEOUT
+            + setup_env.PIP_INSTALL_TIMEOUT
+            + 10
+        )
+        self.assertGreaterEqual(captured["timeout"], min_budget)
+
 
 if __name__ == "__main__":
     unittest.main()
