@@ -227,6 +227,39 @@ class DroppedModelRefsTestCase(unittest.TestCase):
         self.assertNotIn("bailian/bailian/qwen3.6-plus", agent_models)
         self.assertNotIn("bailian/bailian/lab-x", agent_models)
 
+    def test_rerun_with_empty_skills_extra_dir_keeps_existing_dirs_and_model_refs(self):
+        self.apply("--extra-model", "lab-x", "--skills-extra-dir", "/fixture/alpha")
+        data = self.read_config()
+        data["agents"]["defaults"]["models"]["bailian/lab-x"] = {"alias": "example-x"}
+        data["skills"]["load"]["watch"] = False
+        self.config_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        before = self.config_path.read_bytes()
+
+        output = self.apply("--skills-extra-dir", "")
+        self.assertIn("[WARN]", output)
+        self.assertIn("bailian/lab-x", output)
+        merged = self.read_config()
+        self.assertEqual(merged["agents"]["defaults"]["models"]["bailian/lab-x"], {"alias": "example-x"})
+        self.assertEqual(merged["skills"]["load"], {"extraDirs": ["/fixture/alpha"], "watch": False})
+        self.assertEqual(self.config_path.with_name(self.config_path.name + ".bak").read_bytes(), before)
+
+    def test_direct_apply_config_with_empty_extra_dirs_preserves_existing_skills_load(self):
+        self.config_path.write_text(
+            json.dumps({"skills": {"load": {"extraDirs": ["/fixture/alpha", "/fixture/beta"], "watch": False}}}),
+            encoding="utf-8",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            installer.apply_config({"skills": {"load": {"extraDirs": []}}}, self.config_path)
+            self.assertEqual(
+                self.read_config()["skills"]["load"],
+                {"extraDirs": ["/fixture/alpha", "/fixture/beta"], "watch": False},
+            )
+            installer.apply_config({"skills": {"load": {"extraDirs": ["", "/fixture/gamma"]}}}, self.config_path)
+        self.assertEqual(
+            self.read_config()["skills"]["load"],
+            {"extraDirs": ["/fixture/alpha", "/fixture/beta", "/fixture/gamma"], "watch": False},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

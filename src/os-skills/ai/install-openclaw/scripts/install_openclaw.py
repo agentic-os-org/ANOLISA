@@ -549,10 +549,11 @@ def build_config(args):
     if args.gateway_auth_mode != "keep":
         config["gateway"]["auth"] = {"mode": args.gateway_auth_mode}
 
-    if args.skills_extra_dir:
+    extra_dirs = ordered_unique(args.skills_extra_dir)
+    if extra_dirs:
         config["skills"] = {
             "load": {
-                "extraDirs": ordered_unique(args.skills_extra_dir),
+                "extraDirs": extra_dirs,
             }
         }
 
@@ -896,10 +897,13 @@ def _merge_config_locked(config: dict, config_path: Path) -> "tuple[dict, dict]"
 
     previous_dirs = extra_skill_dirs(existing)
     added_dirs = extra_skill_dirs(config)
-    if previous_dirs and added_dirs:
+    config_skills = config.get("skills")
+    config_load = config_skills.get("load") if isinstance(config_skills, dict) else None
+    sets_extra_dirs = isinstance(config_load, dict) and "extraDirs" in config_load
+    if previous_dirs and (added_dirs or sets_extra_dirs):
         directories = list(previous_dirs)
         for directory in added_dirs:
-            if directory not in directories:
+            if directory and directory not in directories:
                 directories.append(directory)
         merged["skills"]["load"]["extraDirs"] = directories
 

@@ -115,3 +115,4 @@ Do not replace the whole `~/.openclaw/openclaw.json` on machines that may alread
 - `agents.defaults.models.<providerId>/<model>`
 - local gateway fields when requested
 - identifier rules: `install_openclaw.py` trims `--provider-id`, `--model-id`, and each `--extra-model` value, rejecting empty or whitespace-only IDs, `--provider-id` values containing `/`, and model flags whose segment after `<provider>/` is empty or whitespace-only
+- skill directory rules: `install_openclaw.py` omits `skills.load.extraDirs` when `--skills-extra-dir` yields no non-empty paths, and preserves existing `skills.load.extraDirs` when a config merge supplies an empty, empty-element, or non-string `extraDirs` value
