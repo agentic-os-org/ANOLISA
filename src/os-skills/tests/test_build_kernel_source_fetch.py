@@ -351,6 +351,31 @@ class BuildKernelSourceFetchTestCase(unittest.TestCase):
             self.assertIn("Invalid kernel version", res.stdout + res.stderr)
             self.assertFalse(wget_called.exists())
 
+    def test_install_srpm_rejects_missing_rpms_and_handles_spaced_output_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_dir = tmp / "rpmbuild with spaces"
+            rpm_dir = out_dir / "RPMS" / "aarch64"
+            rpm_dir.mkdir(parents=True)
+            rpm_log = tmp / "rpm_args.log"
+            common = (
+                f'set -eo pipefail; source "{SCRIPT}"; OUTPUT_DIR="{out_dir}"; ARCH="aarch64"; '
+                f'LOG_FILE="{tmp}/install.log"; SUDO_CMD=""; '
+                f'rpm() {{ printf "%s\\n" "$@" >> "{rpm_log}"; }}; '
+                f'grub2-mkconfig() {{ return 0; }}; install_kernel "srpm"'
+            )
+            missing = self._run_bash(common)
+            missing_out = missing.stdout + missing.stderr
+            self.assertEqual(missing.returncode, 1, msg=missing_out)
+            self.assertIn(f"No kernel RPM packages found in {rpm_dir}/", missing_out)
+            self.assertFalse(rpm_log.exists())
+
+            pkg = rpm_dir / "kernel-6.6.102-5.2.alnx4.aarch64.rpm"
+            pkg.write_bytes(b"stub-rpm")
+            present = self._run_bash(common)
+            self.assertEqual(present.returncode, 0, msg=present.stdout + present.stderr)
+            self.assertEqual(rpm_log.read_text(encoding="utf-8").splitlines(), ["-ivh", str(pkg)])
+
 
 if __name__ == "__main__":
     unittest.main()

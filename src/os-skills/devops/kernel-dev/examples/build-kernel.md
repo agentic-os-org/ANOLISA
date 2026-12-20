@@ -247,6 +247,8 @@ ls -lh /root/rpmbuild/RPMS/x86_64/kernel-*.rpm
 
 ## 安装内核
 
+> 注意：执行 `./scripts/build-kernel.sh install <srpm|upstream> [version]` 时，未知安装方式、缺少匹配的 `kernel-*.rpm` 包或缺少 `linux-<version>` 源码目录都会直接报错并退出。
+
 ### 方式 A: 安装 Upstream 内核
 
 ```bash
