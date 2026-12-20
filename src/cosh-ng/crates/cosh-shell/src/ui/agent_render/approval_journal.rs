@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use super::{
-    approval::{approval_content_width, audit_ref_line, audit_ref_rows, wrapped_preview_rows},
+    approval::{
+        approval_content_width, audit_ref_line, audit_ref_rows, sanitize_preview_text,
+        wrapped_preview_rows,
+    },
     approval_details::CommandAssessmentSummaryModel,
     buffer_to_lines, buffer_to_styled_lines, RatatuiInlineRenderer,
 };
@@ -183,7 +186,7 @@ impl RatatuiInlineRenderer {
             lines.push(format!(
                 "  {}: {}",
                 approval_journal_preview_label(&i18n, entry.subject),
-                entry.preview
+                sanitize_preview_text(entry.preview)
             ));
         }
         lines

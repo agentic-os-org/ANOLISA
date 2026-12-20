@@ -9,7 +9,10 @@ use ratatui::{
 };
 
 use super::{
-    approval::{approval_content_width, audit_ref_line, audit_ref_rows, wrapped_preview_rows},
+    approval::{
+        approval_content_width, audit_ref_line, audit_ref_rows, sanitize_preview_text,
+        wrapped_preview_rows,
+    },
     buffer_to_lines, buffer_to_styled_lines, RatatuiInlineRenderer,
 };
 
@@ -160,7 +163,7 @@ impl RatatuiInlineRenderer {
             format!(
                 "{}: {}",
                 user_facing_preview_label(&i18n, &model),
-                model.preview
+                sanitize_preview_text(model.preview)
             ),
             i18n.t(crate::MessageId::ApprovalExecutableToolPolicy)
                 .to_string(),
