@@ -9,6 +9,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-20
+
+### Upgrade notes
+
+If you installed 0.5.1 or earlier with the quickstart script, run
+`curl -fsSL https://get.agentic-os.sh | bash` once to upgrade. Export the
+same `ANOLISA_INSTALL_DIR` first if you customized it. The old updater leaves
+the previous component definitions in place. Starting with 0.5.2, you can use
+`anolisa update self` for subsequent upgrades ([#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)).
+
+### Added
+
+- Ship a smaller `anolisa-telemetry` worker so the background uploader
+  no longer needs to keep the full CLI in memory ([#13051](https://github.com/agentic-os-org/ANOLISA/pull/13051)).
+
+### Changed
+
+- Update the catalog to AgentSight `0.18.1`, sec-core `1.5.0`, SkillFS `0.7.0`,
+  Tokenless `0.9.10`, and ws-ckpt `0.8.0`.
+- Support DSH 0.3 profiles from `0.3.0-rc.3` in the Tokenless adapter ([#13771](https://github.com/agentic-os-org/ANOLISA/pull/13771)).
+  The ws-ckpt adapter requires OpenClaw `2026.4.24` or later and grants its
+  hooks conversation access when enabled ([#12118](https://github.com/agentic-os-org/ANOLISA/pull/12118)).
+- Refuse to overwrite unmanaged QwenPaw plugins or symlinks. Run adapter
+  enablement outside managed runtimes. Inspect and move aside any unmarked
+  legacy plugin directory before re-enabling Tokenless, then restart QwenPaw.
+  Disabling the adapter can now clear stale installation records without
+  removing an unrelated plugin ([#11576](https://github.com/agentic-os-org/ANOLISA/pull/11576), [#13867](https://github.com/agentic-os-org/ANOLISA/pull/13867)).
+
+### Fixed
+
+- Refresh `share/anolisa/components/` together with the CLI and telemetry
+  worker during self-update. Roll back the installation if replacement fails
+  ([#13901](https://github.com/agentic-os-org/ANOLISA/pull/13901)).
+- Restart services owned by the matching AgentSight and ws-ckpt `-core` RPMs
+  and report failures to query RPM dependencies ([#10231](https://github.com/agentic-os-org/ANOLISA/pull/10231)).
+- Show locally installed components by exact name with `anolisa status`
+  without fetching the index. Report inaccessible state files and keep
+  `--prefix` in recovery commands printed by `anolisa doctor`
+  ([#11126](https://github.com/agentic-os-org/ANOLISA/pull/11126), [#10997](https://github.com/agentic-os-org/ANOLISA/pull/10997), [#10937](https://github.com/agentic-os-org/ANOLISA/pull/10937)).
+- Honor positional selectors in `anolisa logs`, select the newest events by
+  timestamp in `anolisa bug --limit`, and report central log access errors
+  in both commands ([#10798](https://github.com/agentic-os-org/ANOLISA/pull/10798), [#10943](https://github.com/agentic-os-org/ANOLISA/pull/10943), [#10951](https://github.com/agentic-os-org/ANOLISA/pull/10951)).
+- Bound the time spent probing the host and suppress the `env` summary with
+  `--quiet` while retaining JSON output ([#10996](https://github.com/agentic-os-org/ANOLISA/pull/10996), [#10956](https://github.com/agentic-os-org/ANOLISA/pull/10956)).
+- Allow first-run configuration when the original build tree is inaccessible,
+  list available raw versions in a stable order, and preserve existing backups
+  when migrating legacy state ([#13798](https://github.com/agentic-os-org/ANOLISA/pull/13798), [#10954](https://github.com/agentic-os-org/ANOLISA/pull/10954), [#12518](https://github.com/agentic-os-org/ANOLISA/pull/12518)).
+
 ## [0.5.1] - 2026-12-09
 
 ### Changed
