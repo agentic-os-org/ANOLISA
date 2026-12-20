@@ -135,6 +135,11 @@ def cached_diff(
             ("diff.srcPrefix", "a/"),
             ("diff.dstPrefix", "b/"),
             ("diff.renames", "false"),
+            # A user ``diff.submodule=log`` setting drops the ``diff --git``
+            # header and ``diff.submodule=diff`` inlines the nested project's
+            # files. Pin the short form so nested repositories stay gitlink
+            # sections that the patch policy recognises and removes.
+            ("diff.submodule", "short"),
         ),
         check=True,
         preserve_newlines=True,

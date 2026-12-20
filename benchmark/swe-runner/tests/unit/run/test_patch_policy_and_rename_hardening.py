@@ -104,6 +104,7 @@ def test_cached_diff_propagates_prefix_and_rename_config_without_changing_args(t
     assert config_map["diff.srcPrefix"] == "a/"
     assert config_map["diff.dstPrefix"] == "b/"
     assert config_map["diff.renames"] == "false"
+    assert config_map["diff.submodule"] == "short"
 
 
 def test_cached_diff_expands_pure_rename_under_diff_renames_true(tmp_path: Path) -> None:
@@ -435,6 +436,36 @@ def test_extract_patch_strips_real_nested_git_repo_gitlink(tmp_path: Path) -> No
     assert "Subproject commit" not in result
     assert "diff --git a/foo.py b/foo.py" in result
     assert "+new = 2" in result
+
+
+@pytest.mark.parametrize("display", ["short", "log", "diff"])
+def test_extract_patch_ignores_nested_repository_under_submodule_display(tmp_path: Path, display: str) -> None:
+    base_rev = _init_repo(tmp_path, {"foo.py": "old = 1\n"})
+    _init_repo(tmp_path / "bundle", {"other.py": "unrelated = 1\n"})
+    _run_git(tmp_path, "config", "diff.submodule", display)
+
+    assert extract_patch(work_dir=tmp_path, base_revision=base_rev) is None
+
+    # A source edit in the outer project must still be captured without the
+    # nested repository's gitlink or its files leaking into the prediction.
+    (tmp_path / "foo.py").write_text("new = 2\n", encoding="utf-8")
+    patch = extract_patch(work_dir=tmp_path, base_revision=base_rev)
+    assert patch is not None
+    assert "diff --git a/foo.py b/foo.py" in patch
+    assert "+new = 2" in patch
+    assert "bundle" not in patch
+    assert "160000" not in patch
+    assert "Subproject commit" not in patch
+
+
+def test_extract_patch_ignores_nested_repository_with_submodule_diff(tmp_path: Path) -> None:
+    """A top-level diff.submodule=diff config must not inline nested files."""
+    base_rev = _init_repo(tmp_path, {"foo.py": "old = 1\n"})
+    _init_repo(tmp_path / "bundle", {"other.py": "unrelated = 1\n"})
+    _run_git(tmp_path, "config", "diff.submodule", "diff")
+
+    patch = extract_patch(work_dir=tmp_path, base_revision=base_rev)
+    assert patch is None
 
 
 # ---------------------------------------------------------------------------
