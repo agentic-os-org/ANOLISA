@@ -500,7 +500,10 @@ impl OAuthStore {
             self.commit_key(true)?
         };
         let candidate = format!("candidate-{}", uuid::Uuid::new_v4());
-        let generation = starting.counter + 1;
+        let generation = starting
+            .counter
+            .checked_add(1)
+            .ok_or(OAuthError::StateUnavailable)?;
         let login = ActiveLogin {
             generation,
             slot: candidate.clone(),
@@ -610,7 +613,8 @@ impl OAuthStore {
         let salt = self.commit_key(false)?;
         let current = self.read_state()?;
         let digest = state_digest(&current, &salt)?;
-        if digest == plan.starting_sha256 && current.counter + 1 == plan.generation {
+        if digest == plan.starting_sha256 && current.counter.checked_add(1) == Some(plan.generation)
+        {
             return Ok("not_committed");
         }
         if digest == plan.candidate_sha256
@@ -656,7 +660,10 @@ impl OAuthStore {
         }
         let next = OAuthLocalState {
             schema: 1,
-            counter: current.counter + 1,
+            counter: current
+                .counter
+                .checked_add(1)
+                .ok_or(OAuthError::StateUnavailable)?,
             selected: false,
             active: None,
             provider_snapshot: current.provider_snapshot,
@@ -695,7 +702,10 @@ impl OAuthStore {
         }
         let next = OAuthLocalState {
             schema: 1,
-            counter: current.counter + 1,
+            counter: current
+                .counter
+                .checked_add(1)
+                .ok_or(OAuthError::StateUnavailable)?,
             selected: current.selected,
             active: None,
             provider_snapshot: current.provider_snapshot,
@@ -1359,6 +1369,71 @@ mod tests {
                 .join(super::super::contract::state_file_name())
                 .exists(),
             "must not delete unreadable state"
+        );
+    }
+
+    #[test]
+    fn exhausted_counter_is_rejected_instead_of_overflowing() {
+        let (_dir, backend, store) = store();
+        let slot = format!("candidate-{}", uuid::Uuid::new_v4());
+        backend.set(&slot, "refresh-max").unwrap();
+        backend.log.lock().unwrap().clear();
+        let exhausted = OAuthLocalState {
+            schema: 1,
+            counter: u64::MAX,
+            selected: true,
+            active: Some(ActiveLogin {
+                generation: u64::MAX,
+                slot: slot.clone(),
+                client_id: "client-1".into(),
+                committed_at: "1970-01-01T00:00:00Z".into(),
+            }),
+            provider_snapshot: None,
+            confirmed_account: None,
+        };
+        fs::write(
+            store.state_path(),
+            serde_json::to_vec(&exhausted).unwrap(),
+        )
+        .unwrap();
+        let before = fs::read(store.state_path()).unwrap();
+        assert_eq!(store.read_state().unwrap(), exhausted);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let stopped_pid = child.id();
+        child.wait().unwrap();
+        drop(store.lock().unwrap());
+        let salt = store.commit_key(true).unwrap();
+        let plan = CommitPlan {
+            writer_pid: stopped_pid,
+            generation: u64::MAX,
+            slot: slot.clone(),
+            starting_sha256: state_digest(&exhausted, &salt).unwrap(),
+            candidate_sha256: "0".repeat(64),
+        };
+        assert_eq!(store.resolve_commit(&plan).unwrap(), "superseded");
+
+        assert_eq!(
+            store.commit_login(&exhausted, "client-1", "refresh-2", None),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(store.commit_logout(), Err(OAuthError::StateUnavailable));
+        assert_eq!(
+            store.deactivate_generation(u64::MAX),
+            Err(OAuthError::StateUnavailable)
+        );
+        assert_eq!(
+            fs::read(store.state_path()).unwrap(),
+            before,
+            "no next generation exists, so the state must stay untouched"
+        );
+        assert_eq!(backend.get(&slot).unwrap().as_deref(), Some("refresh-max"));
+        assert!(
+            backend.log.lock().unwrap().is_empty(),
+            "no slot may be staged or deleted"
         );
     }
 
