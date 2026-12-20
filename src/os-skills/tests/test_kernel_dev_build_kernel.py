@@ -52,7 +52,7 @@ class TestBuildKernelScript(unittest.TestCase):
             .replace("/etc/os-release", str(os_release))
             .replace('OUTPUT_DIR="/root/rpmbuild"', f'OUTPUT_DIR="{root}/rpmbuild"')
             .replace('WORK_DIR="/root/upstream-kernel"', f'WORK_DIR="{root}/upstream-kernel"')
-            .replace('LOG_FILE="/tmp/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
+            .replace('LOG_FILE="/root/kernel-build.log"', f'LOG_FILE="{root}/kernel-build.log"')
         )
         _write_exe(patched, text)
         return patched, fake_bin, call_log
@@ -149,6 +149,43 @@ class TestBuildKernelScript(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("Dependencies installed", proc.stdout)
+
+    def test_install_srpm_rejects_symlink_and_non_regular_log_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, call_log = self._prepare(root, arch="x86_64")
+            rpm_dir = root / "rpmbuild" / "RPMS" / "x86_64"
+            rpm_dir.mkdir(parents=True)
+            (rpm_dir / "kernel-6.6.0.x86_64.rpm").write_text("rpm", encoding="utf-8")
+            sentinel = root / "sentinel.txt"
+            sentinel.write_text("untouched", encoding="utf-8")
+            log_path = root / "kernel-build.log"
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            log_path.symlink_to(sentinel)
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "srpm"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Refusing unsafe log file", proc.stdout + proc.stderr)
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "untouched")
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
+
+            log_path.unlink()
+            log_path.mkdir()
+            proc = subprocess.run(
+                ["bash", str(patched), "install", "srpm"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Refusing unsafe log file", proc.stdout + proc.stderr)
+            self.assertEqual(call_log.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

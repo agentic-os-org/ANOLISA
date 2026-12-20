@@ -19,7 +19,7 @@ PARALLEL_JOBS="${3:-$(nproc)}"
 CONFIG_TYPE="${4:-defconfig}"
 OUTPUT_DIR="/root/rpmbuild"
 WORK_DIR="/root/upstream-kernel"
-LOG_FILE="/tmp/kernel-build.log"
+LOG_FILE="/root/kernel-build.log"
 
 # Color output functions
 info() { echo -e "${BLUE}[INFO]${NC} $1"; }
@@ -112,8 +112,16 @@ get_latest_kernel() {
 }
 
 # Build using SRPM method (Alinux4 official)
+validate_log_file() {
+    if [ -L "$LOG_FILE" ] || { [ -e "$LOG_FILE" ] && [ ! -f "$LOG_FILE" ]; }; then
+        error "Refusing unsafe log file (symlink or non-regular file): $LOG_FILE"
+        exit 1
+    fi
+}
+
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
+    validate_log_file
     
     local kernel_ver="$KERNEL_VERSION"
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
@@ -207,6 +215,7 @@ validate_upstream_version() {
 # Build using Upstream method (kernel.org)
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
+    validate_log_file
     
     local kernel_ver
     if [ -z "$KERNEL_VERSION" ] || [ "$KERNEL_VERSION" = "latest" ]; then
@@ -323,6 +332,7 @@ install_kernel() {
     step "Installing Kernel"
     
     local method="$1"
+    validate_log_file
     
     if [ "$method" = "srpm" ]; then
         info "Installing RPM packages..."
