@@ -416,6 +416,8 @@ hermes          # 启动对话验证
 | `~/.hermes/config.yaml` | 非密钥配置 | 模型、终端后端、平台设置 |
 | `~/.hermes/auth.json` | OAuth 凭证 | 自动刷新 token |
 
+> 通过 `--hermes-home <PATH>` 指定自定义数据目录时，若未单独传入 `--dir` 或 `HERMES_INSTALL_DIR`，源码默认检出至 `<PATH>/hermes-agent`，且安装过程中的子命令（技能同步、配置向导、网关及插件脚本）均继承解析后的 `HERMES_HOME`。
+
 ### 常用 CLI 命令
 
 | 命令 | 说明 |
