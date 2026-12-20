@@ -232,6 +232,14 @@ def _convert_guide(html: str) -> str:
     return GuideConverter(**options).convert(html)
 
 
+def _trailing_backslashes(text: str, end: int) -> int:
+    """Count consecutive backslashes immediately preceding `end` in `text`."""
+    cursor = end
+    while cursor > 0 and text[cursor - 1] == '\\':
+        cursor -= 1
+    return end - cursor
+
+
 def _post_process_prose(segment, re_mod):
     """Apply Markdown prose cleanup outside fenced code blocks."""
     # 3. 清理多余的空行（连续超过3个）
@@ -252,6 +260,14 @@ def _post_process_prose(segment, re_mod):
                 span = next(spans, None)
             if span is not None and span[0] <= position:
                 return match.group(0)
+        # Skip escaped literal brackets (`\[... ](url)`) and labels ending in
+        # an unescaped backslash (`[foo\ ](url)`), where removing the space
+        # would turn `\` + `]` into an escaped `\]` and break the link.
+        if (
+            _trailing_backslashes(segment, match.start()) % 2 == 1
+            or _trailing_backslashes(segment, match.end(1)) % 2 == 1
+        ):
+            return match.group(0)
         return f"[{match.group(1)}]("
 
     segment = re_mod.sub(r'\[([^\]]*?[^\s\]])(\s+)\]\(', _clean_links, segment)
