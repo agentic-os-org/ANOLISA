@@ -107,6 +107,49 @@ class TestBuildKernelScript(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Invalid kernel version", proc.stdout + proc.stderr)
 
+    def test_install_deps_fails_when_yum_install_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 1\n")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -eo pipefail; source "{patched}"; SUDO_CMD=""; install_deps',
+                ],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Failed to install required build dependencies", proc.stdout + proc.stderr)
+            self.assertNotIn("Dependencies installed", proc.stdout)
+
+    def test_install_deps_succeeds_when_yum_install_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            patched, fake_bin, _ = self._prepare(root, arch="x86_64")
+            _write_exe(fake_bin / "yum", "#!/bin/sh\nexit 0\n")
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -eo pipefail; source "{patched}"; SUDO_CMD=""; install_deps',
+                ],
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Dependencies installed", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

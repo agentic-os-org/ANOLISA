@@ -82,10 +82,11 @@ install_deps() {
     )
     
     info "Installing packages: ${deps[*]}"
-    $SUDO_CMD yum install -y "${deps[@]}" > /dev/null 2>&1 || {
-        warn "Some packages may have failed to install"
-    }
-    
+    if ! $SUDO_CMD yum install -y "${deps[@]}" > /dev/null 2>&1; then
+        error "Failed to install required build dependencies"
+        exit 1
+    fi
+
     success "Dependencies installed"
 }
 
