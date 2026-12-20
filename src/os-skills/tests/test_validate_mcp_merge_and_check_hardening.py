@@ -209,24 +209,42 @@ class TestValidateMcpHardening(unittest.TestCase):
                 self.assertEqual(target.read_text(encoding="utf-8"), original)
                 self.assertEqual(list(Path(tmp).glob("mcp.json.bak*")), [])
 
+    def _run_with_recursion_limit(self, limit: int, *args: str) -> subprocess.CompletedProcess:
+        code = (
+            "import runpy, sys\n"
+            f"sys.setrecursionlimit({limit})\n"
+            f"sys.argv = [{str(SCRIPT)!r}, *{list(args)!r}]\n"
+            f"runpy.run_path({str(SCRIPT)!r}, run_name='__main__')\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+
     def test_deeply_nested_json_exits_cleanly_without_traceback(self) -> None:
-        deep = "[" * 1500 + "]" * 1500
+        # Use an explicit recursion limit so parsing reliably hits RecursionError
+        # across Python 3.10-3.15 instead of depending on the default limit.
+        deep = "[" * 500 + "]" * 500
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "mcp.json"
-            res_merge = _run(deep, "--merge", str(target))
+            res_merge = self._run_with_recursion_limit(150, deep, "--merge", str(target))
             self.assertEqual(res_merge.returncode, 1, res_merge.stdout + res_merge.stderr)
             self.assertIn("ERROR:", res_merge.stderr)
             self.assertNotIn("Traceback", res_merge.stderr)
             self.assertFalse(target.exists())
 
             target.write_text(deep, encoding="utf-8")
-            res_check = _run("--check", str(target))
+            res_check = self._run_with_recursion_limit(150, "--check", str(target))
             self.assertEqual(res_check.returncode, 1, res_check.stdout + res_check.stderr)
             self.assertIn("ERROR:", res_check.stderr)
             self.assertNotIn("Traceback", res_check.stderr)
 
             payload = json.dumps({"mcpServers": {"s": {"command": "node"}}})
-            res_merge_existing = _run(payload, "--merge", str(target))
+            res_merge_existing = self._run_with_recursion_limit(
+                150, payload, "--merge", str(target)
+            )
             self.assertEqual(
                 res_merge_existing.returncode,
                 1,
@@ -235,6 +253,82 @@ class TestValidateMcpHardening(unittest.TestCase):
             self.assertIn("ERROR:", res_merge_existing.stderr)
             self.assertNotIn("Traceback", res_merge_existing.stderr)
             self.assertEqual(target.read_text(encoding="utf-8"), deep)
+            self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+    def test_merge_serialization_recursion_error_leaves_config_untouched(self) -> None:
+        # Simulate a parsable-but-too-deep structure (as occurs on Python 3.13/3.15
+        # at ~1000 levels) for both incoming input and an existing config file.
+        def build_nested(depth: int):
+            value = 1
+            for _ in range(depth):
+                value = [value]
+            return value
+
+        module = _load_module()
+        original = '{"mcpServers":{"keep":{"command":"node"}}}\n'
+        for mode in ("input", "existing"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp) / "mcp.json"
+                target.write_text(original, encoding="utf-8")
+                nested = build_nested(300)
+                stderr = io.StringIO()
+                old_limit = sys.getrecursionlimit()
+                try:
+                    sys.setrecursionlimit(150)
+                    if mode == "input":
+                        incoming = {"mcpServers": {"s": {"command": "node", "extra": nested}}}
+                        with (
+                            mock.patch.object(module.json, "loads", return_value=incoming),
+                            redirect_stdout(io.StringIO()),
+                            redirect_stderr(stderr),
+                        ):
+                            with self.assertRaises(SystemExit) as ctx:
+                                module.merge("{}", str(target))
+                    else:
+                        existing = {"mcpServers": {"keep": {"command": "node"}}, "deep": nested}
+                        with (
+                            mock.patch.object(module.json, "load", return_value=existing),
+                            redirect_stdout(io.StringIO()),
+                            redirect_stderr(stderr),
+                        ):
+                            with self.assertRaises(SystemExit) as ctx:
+                                module.merge(
+                                    '{"mcpServers":{"s":{"command":"node"}}}',
+                                    str(target),
+                                )
+                finally:
+                    sys.setrecursionlimit(old_limit)
+
+                self.assertEqual(ctx.exception.code, 1)
+                self.assertIn("ERROR:", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                self.assertEqual(target.read_text(encoding="utf-8"), original)
+                self.assertEqual(list(Path(tmp).iterdir()), [target])
+
+        # Also cover the post-write json.dumps() guard in merge().
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp.json"
+            stderr = io.StringIO()
+            real_dumps = module.json.dumps
+            calls = {"n": 0}
+
+            def fail_second_dumps(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RecursionError("simulated depth limit")
+                return real_dumps(*args, **kwargs)
+
+            with (
+                mock.patch.object(module.json, "dumps", side_effect=fail_second_dumps),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(stderr),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    module.merge('{"mcpServers":{"s":{"command":"node"}}}', str(target))
+
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("ERROR:", stderr.getvalue())
+            self.assertNotIn("Traceback", stderr.getvalue())
 
 
 if __name__ == "__main__":
