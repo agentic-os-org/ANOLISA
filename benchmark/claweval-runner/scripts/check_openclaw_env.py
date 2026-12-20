@@ -58,14 +58,39 @@ OPENCLAW_CONFIG = _INITIAL_OPENCLAW_CONFIG
 
 def resolve_openclaw_config_path(config_path: str | Path | None = None) -> Path:
     """Resolve openclaw.json path: explicit arg > patched global > env > default."""
-    if config_path:
-        return Path(config_path).expanduser()
+    if config_path is not None and str(config_path).strip():
+        return Path(str(config_path).strip()).expanduser()
     if OPENCLAW_CONFIG != _INITIAL_OPENCLAW_CONFIG:
         return Path(OPENCLAW_CONFIG).expanduser()
     env_config = os.environ.get("OPENCLAW_CONFIG", "").strip()
     if env_config:
         return Path(env_config).expanduser()
     return Path.home() / ".openclaw" / "openclaw.json"
+
+
+def _load_config_dict(resolved_config: Path) -> tuple[dict | None, str | None]:
+    """Load *resolved_config* as a JSON object, returning ``(config, error)``."""
+    try:
+        with open(resolved_config, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, f"invalid openclaw config {resolved_config}: {exc}"
+    if not isinstance(raw, dict):
+        return (
+            None,
+            f"invalid openclaw config {resolved_config}: root must be a JSON object",
+        )
+    return raw, None
+
+
+def _safe_dict(container: dict, key: str) -> dict:
+    value = container.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _safe_list(container: dict, key: str) -> list:
+    value = container.get(key)
+    return value if isinstance(value, list) else []
 
 
 def _is_claweval_agent(agent: object) -> bool:
@@ -173,23 +198,28 @@ def check_config(config_path: str | Path | None = None) -> list[str]:
         # clean environments, breaking the documented exit-code contract.
         return []
 
-    with open(resolved_config, encoding="utf-8") as f:
-        config = json.load(f)
+    config, load_err = _load_config_dict(resolved_config)
+    if load_err is not None or config is None:
+        return [load_err or f"invalid openclaw config {resolved_config}"]
 
     # Check agents
-    agents = config.get("agents", {}).get("list", [])
+    agents_section = _safe_dict(config, "agents")
+    agents = _safe_list(agents_section, "list")
     claweval_agents = [a["id"] for a in agents if _is_claweval_agent(a)]
     if claweval_agents:
         issues.append(f"claweval agents in config: {claweval_agents}")
 
     # Check mcp.servers
-    servers = config.get("mcp", {}).get("servers", {})
+    mcp_section = _safe_dict(config, "mcp")
+    servers = _safe_dict(mcp_section, "servers")
     for key in servers:
-        if key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
+        if isinstance(key, str) and key.startswith(
+            ("claw-eval-", "ce-mock-", "ce-sb-")
+        ):
             issues.append(f"mcp.server '{key}' still present")
 
     # Check tools config
-    tools = config.get("tools", {})
+    tools = _safe_dict(config, "tools")
     if tools.get("profile") == "minimal":
         issues.append(f"tools.profile is 'minimal' (should be 'coding')")
     if "alsoAllow" in tools:
@@ -297,13 +327,13 @@ def _fix_agents(config: dict) -> list[str]:
     size-drop gate that rejects writes shrinking the file by >50%.
     """
     removed = []
-    agents = config.get("agents", {}).get("list", [])
+    agents_section = _safe_dict(config, "agents")
+    agents = _safe_list(agents_section, "list")
     claweval_agents = [a for a in agents if _is_claweval_agent(a)]
 
     if claweval_agents:
-        config.setdefault("agents", {})["list"] = [
-            a for a in agents if not _is_claweval_agent(a)
-        ]
+        agents_section["list"] = [a for a in agents if not _is_claweval_agent(a)]
+        config["agents"] = agents_section
         removed = [a["id"] for a in claweval_agents]
 
     return removed
@@ -312,10 +342,12 @@ def _fix_agents(config: dict) -> list[str]:
 def _fix_mcp_servers(config: dict) -> list[str]:
     """Remove ce-runner MCP servers from config."""
     removed = []
-    servers = config.get("mcp", {}).get("servers", {})
+    servers = _safe_dict(_safe_dict(config, "mcp"), "servers")
     for key in list(servers):
-        if key.startswith(("claw-eval-", "ce-mock-", "ce-sb-")):
-            del config["mcp"]["servers"][key]
+        if isinstance(key, str) and key.startswith(
+            ("claw-eval-", "ce-mock-", "ce-sb-")
+        ):
+            del servers[key]
             removed.append(key)
     return removed
 
@@ -323,7 +355,7 @@ def _fix_mcp_servers(config: dict) -> list[str]:
 def _fix_tools(config: dict) -> list[str]:
     """Fix tools config: restore profile to 'coding', remove alsoAllow."""
     fixed = []
-    tools = config.get("tools", {})
+    tools = _safe_dict(config, "tools")
     if tools.get("profile") == "minimal":
         tools["profile"] = "coding"
         fixed.append("tools.profile → 'coding'")
@@ -403,6 +435,14 @@ def _fix_docker_containers() -> list[str]:
     return removed
 
 
+def _remove_artifact_path(path: Path) -> None:
+    """Remove a directory, symlink, or regular file artifact safely."""
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+    else:
+        shutil.rmtree(path)
+
+
 def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     """Remove leftover ce-runner directories and files."""
     removed = []
@@ -411,22 +451,22 @@ def _fix_filesystem(config_path: str | Path | None = None) -> list[str]:
     if not openclaw_dir.is_dir():
         return []
 
-    # Remove workspace-claweval-* directories
+    # Remove workspace-claweval-* directories, symlinks, or stray files
     for d in sorted(openclaw_dir.iterdir()):
         if d.name.lower().startswith("workspace-claweval-"):
             try:
-                shutil.rmtree(d)
+                _remove_artifact_path(d)
                 removed.append(f"removed {d}")
             except OSError as e:
                 print(f"  ⚠️  Failed to remove {d}: {e}")
 
-    # Remove agents/claweval-* directories
+    # Remove agents/claweval-* directories, symlinks, or stray files
     agents_dir = openclaw_dir / "agents"
     if agents_dir.is_dir():
         for d in sorted(agents_dir.iterdir()):
             if d.name.lower().startswith("claweval-"):
                 try:
-                    shutil.rmtree(d)
+                    _remove_artifact_path(d)
                     removed.append(f"removed {d}")
                 except OSError as e:
                     print(f"  ⚠️  Failed to remove {d}: {e}")
@@ -454,28 +494,29 @@ def fix_env(config_path: str | Path | None = None) -> bool:
     if not resolved_config.exists():
         print(f"  Config not found: {resolved_config}, skipping config cleanup")
     else:
-        with open(resolved_config, encoding="utf-8") as f:
-            config = json.load(f)
+        config, load_err = _load_config_dict(resolved_config)
+        if load_err is not None or config is None:
+            print(f"  ⚠️  {load_err}, skipping destructive config rewrite")
+        else:
+            # Remove claweval- agents from config (in-place mutation)
+            removed_agents = _fix_agents(config)
+            for aid in removed_agents:
+                actions.append(f"deleted agent: {aid}")
 
-        # Remove claweval- agents from config (in-place mutation)
-        removed_agents = _fix_agents(config)
-        for aid in removed_agents:
-            actions.append(f"deleted agent: {aid}")
+            # Remove claw-eval- MCP servers from config
+            removed_servers = _fix_mcp_servers(config)
+            for key in removed_servers:
+                actions.append(f"removed mcp.server: {key}")
 
-        # Remove claw-eval- MCP servers from config
-        removed_servers = _fix_mcp_servers(config)
-        for key in removed_servers:
-            actions.append(f"removed mcp.server: {key}")
+            # Fix tools config
+            fixed_tools = _fix_tools(config)
+            for fix in fixed_tools:
+                actions.append(f"fixed {fix}")
 
-        # Fix tools config
-        fixed_tools = _fix_tools(config)
-        for fix in fixed_tools:
-            actions.append(f"fixed {fix}")
-
-        # Write back if config changed
-        if removed_agents or removed_servers or fixed_tools:
-            atomic_write_config(resolved_config, config)
-            actions.append(f"wrote updated config: {resolved_config}")
+            # Write back if config changed
+            if removed_agents or removed_servers or fixed_tools:
+                atomic_write_config(resolved_config, config)
+                actions.append(f"wrote updated config: {resolved_config}")
 
     # Kill leftover mock_services processes (must precede fs cleanup,
     # otherwise stale processes keep recreating sockets)
