@@ -7,6 +7,8 @@ cache empty (or still holding the pre-crawl pages) used to be reported as
 `[成功] 文档已更新` and the unusable cache directory was recommended.
 """
 
+import contextlib
+import io
 import subprocess
 import sys
 import tempfile
@@ -208,6 +210,29 @@ class TestMainFallbackBehavior(unittest.TestCase):
         with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(check_docs, "USER_CACHE_DIR", self.root / "cache"), mock.patch.object(check_docs, "CACHE_DIR", self.cache_dir), mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock, mock.patch.object(Path, "is_dir", deny_dir):
             self.assertEqual(check_docs.main(), 0)
         crawl_mock.assert_not_called()
+
+    def test_main_empty_argv_uses_same_fallback_path_as_default_call(self):
+        write_cache(self.cache_dir, datetime.now() - timedelta(days=30))
+        out = io.StringIO()
+        with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(
+            check_docs, "CACHE_DIR", self.cache_dir
+        ), mock.patch.object(check_docs, "run_crawl", return_value=False) as crawl_mock, contextlib.redirect_stdout(out):
+            rc = check_docs.main([])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(out.getvalue().strip().splitlines()[-1], str(self.static_dir))
+        crawl_mock.assert_called_once_with(self.cache_dir)
+
+    def test_main_rejects_unrecognized_cli_args_without_running_crawl(self):
+        for bad_argv in (["--bogus-flag"], ["unexpected-arg"], ["--"]):
+            with self.subTest(argv=bad_argv):
+                err = io.StringIO()
+                with mock.patch.object(check_docs, "STATIC_DIR", self.static_dir), mock.patch.object(
+                    check_docs, "CACHE_DIR", self.cache_dir
+                ), mock.patch.object(check_docs, "run_crawl") as crawl_mock, contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                    check_docs.main(bad_argv)
+                self.assertEqual(ctx.exception.code, 2, f"expected argparse exit code 2 for {bad_argv!r}")
+                self.assertIn("unrecognized arguments:", err.getvalue())
+                crawl_mock.assert_not_called()
 
 
 if __name__ == "__main__":

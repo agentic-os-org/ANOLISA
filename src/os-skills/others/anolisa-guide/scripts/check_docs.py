@@ -20,12 +20,13 @@ check_docs.py - ANOLISA 文档时效性检查和选择脚本
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 
 # 配置
@@ -345,8 +346,18 @@ def run_crawl(output_dir: Path) -> bool:
             release_dir_lock(lock_fd)
 
 
-def main():
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """构造 check_docs.py 命令行参数解析器。"""
+    return argparse.ArgumentParser(
+        prog="check_docs.py",
+        description="ANOLISA 文档时效性检查和选择脚本（检查本地静态文档与用户缓存，按需更新并返回可用文档目录）",
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """主函数：检查并选择文档目录（优先静态文档）"""
+    if argv is not None:
+        _build_arg_parser().parse_args(list(argv))
     
     # 1. 优先检查静态文档
     if STATIC_DIR.exists():
@@ -412,4 +423,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -104,6 +104,29 @@ class TestEnsureVenvFailureDiagnostics(unittest.TestCase):
             self.assertIn(f"[失败] 虚拟环境父目录不安全: {blocker}", out.getvalue())
             self.assertNotIn("[失败] [失败]", out.getvalue())
 
+    def test_cli_help_and_invalid_args_exit_before_invoking_ensure_venv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, missing_static, missing_cache = Path(tmp), Path(tmp) / "missing-static", Path(tmp) / "cache" / "reference"
+            for argv, expected_code in ((["--help"], 0), (["-h"], 0), (["--unknown-flag"], 2), (["extra-arg"], 2)):
+                with self.subTest(argv=argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.object(check_docs, "STATIC_DIR", missing_static), mock.patch.object(check_docs, "CACHE_DIR", missing_cache), mock.patch.object(check_docs, "USER_CACHE_DIR", root), mock.patch.object(check_docs, "ensure_venv") as ensure_mock, mock.patch.object(check_docs.subprocess, "run") as run_mock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+                        check_docs.main(argv)
+                    self.assertEqual(ctx.exception.code, expected_code, f"unexpected exit code for {argv!r}: stderr={err.getvalue()!r}")
+                    ensure_mock.assert_not_called()
+                    run_mock.assert_not_called()
+                    self.assertFalse(missing_cache.exists())
+
+    def test_default_none_argv_still_surfaces_setup_env_diagnostic_under_foreign_sys_argv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root, out = Path(tmp), io.StringIO()
+            completed = subprocess.CompletedProcess(["python3", "setup_env.py"], 1, "", "[失败] 安装依赖失败\n")
+            with mock.patch.object(sys, "argv", ["unittest", "discover", "--foreign-runner-flag"]), mock.patch.object(check_docs, "STATIC_DIR", root / "missing-static"), mock.patch.object(check_docs, "USER_CACHE_DIR", root / "cache"), mock.patch.object(check_docs, "CACHE_DIR", root / "cache" / "reference"), mock.patch.object(check_docs, "check_venv", return_value=False), mock.patch.object(check_docs.subprocess, "run", return_value=completed), contextlib.redirect_stdout(out):
+                rc = check_docs.main()
+            self.assertEqual(rc, 1, out.getvalue())
+            self.assertIn("[失败] 安装依赖失败", out.getvalue())
+            self.assertIn("[错误] 无法获取文档", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
