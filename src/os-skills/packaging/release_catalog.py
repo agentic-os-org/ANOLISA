@@ -119,7 +119,25 @@ def release_manifest(text: str, released: List[Path]) -> str:
     return "".join(output)
 
 
+def _reject_symlink_components(destination: Path) -> None:
+    parts = destination.parts
+    if destination.is_absolute():
+        current = Path(destination.anchor)
+        parts = parts[1:]
+    else:
+        current = Path()
+    for part in parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(
+                f"OS Skills staging destination must not be or traverse a symlink: {current}"
+            )
+
+
 def stage(source: Path, destination: Path, released: List[Path], layout: str) -> None:
+    _reject_symlink_components(destination)
     destination.mkdir(parents=True, exist_ok=True)
     if destination.is_symlink() or any(destination.iterdir()):
         raise ValueError(f"OS Skills staging destination must be empty: {destination}")

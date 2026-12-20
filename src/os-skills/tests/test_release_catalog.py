@@ -67,6 +67,20 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                 list(destination.rglob("SKILL.md")), [destination / manifest]
             )
 
+    def test_stage_rejects_symlink_destination_and_ancestor(self) -> None:
+        outside = self.source / "outside"
+        outside.mkdir()
+        link = self.source / "link"
+        link.symlink_to(outside)
+        for destination in (link, link / "nested" / "stage"):
+            with self.subTest(destination=destination):
+                result = self.run_catalog(
+                    "stage", str(self.source), str(destination), "--layout", "flat"
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("symlink", result.stderr)
+                self.assertEqual(list(outside.iterdir()), [])
+
     def test_missing_action_reports_usage(self) -> None:
         result = self.run_catalog()
         self.assertEqual(result.returncode, 2)
