@@ -199,6 +199,11 @@ def get_venv_python() -> Path:
     return VENV_DIR / "bin" / "python"
 
 
+def _report_error(message: str) -> None:
+    """Write a failure diagnostic to stderr so callers like check_docs capture it."""
+    print(f"[失败] {message}", file=sys.stderr)
+
+
 def main():
     import argparse
     
@@ -221,16 +226,16 @@ def main():
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
     if VENV_DIR.parent.is_symlink() or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()):
-        print(f"[失败] 虚拟环境父目录不安全: {VENV_DIR.parent}")
+        _report_error(f"虚拟环境父目录不安全: {VENV_DIR.parent}")
         sys.exit(1)
     try:
         VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         lock_fd, _ = acquire_dir_lock(VENV_DIR.parent)
     except OSError as e:
-        print(f"[失败] 无法锁定或创建虚拟环境父目录: {e}")
+        _report_error(f"无法锁定或创建虚拟环境父目录: {e}")
         sys.exit(1)
     if lock_fd is None:
-        print(f"[失败] 虚拟环境正被其他进程更新，等待超时: {VENV_DIR}")
+        _report_error(f"虚拟环境正被其他进程更新，等待超时: {VENV_DIR}")
         sys.exit(1)
     try:
         _run_locked_setup(args)
@@ -244,7 +249,7 @@ def _run_locked_setup(args):
         if VENV_DIR.parent.is_symlink() or (
             VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()
         ):
-            print(f"[失败] 虚拟环境父目录不安全: {VENV_DIR.parent}")
+            _report_error(f"虚拟环境父目录不安全: {VENV_DIR.parent}")
             sys.exit(1)
         if VENV_DIR.is_symlink() or VENV_DIR.exists():
             try:
@@ -253,7 +258,7 @@ def _run_locked_setup(args):
                 else:
                     shutil.rmtree(VENV_DIR)
             except OSError as e:
-                print(f"[失败] 无法清理旧虚拟环境: {e}")
+                _report_error(f"无法清理旧虚拟环境: {e}")
                 sys.exit(1)
     
     # 检查是否已就绪
@@ -264,17 +269,17 @@ def _run_locked_setup(args):
     # 创建虚拟环境
     print(f"[创建] {VENV_DIR}")
     if not create_venv():
-        print("[失败] 创建虚拟环境失败")
+        _report_error("创建虚拟环境失败")
         sys.exit(1)
     
     # 安装依赖
     print(f"[安装] {', '.join(DEPENDENCIES)}")
     if not install_dependencies():
-        print("[失败] 安装依赖失败")
+        _report_error("安装依赖失败")
         sys.exit(1)
 
     if not check_venv():
-        print("[失败] 安装后无法导入虚拟环境依赖")
+        _report_error("安装后无法导入虚拟环境依赖")
         sys.exit(1)
 
     # 输出 Python 路径供后续使用
