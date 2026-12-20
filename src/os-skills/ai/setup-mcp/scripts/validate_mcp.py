@@ -163,6 +163,7 @@ def merge(json_str, config_path):
         _DuplicateKeyError,
         _JSONNumberError,
         _SurrogateError,
+        RecursionError,
     ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)
@@ -220,7 +221,12 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
             with open(config_path, "r", encoding="utf-8-sig") as f:
                 existing = json.load(f, **_JSON_DECODE_OPTIONS)
             _validate_unicode(existing)
-        except (_DuplicateKeyError, _JSONNumberError, _SurrogateError) as e:
+        except (
+            _DuplicateKeyError,
+            _JSONNumberError,
+            _SurrogateError,
+            RecursionError,
+        ) as e:
             print(
                 f"ERROR: {e} in {config_path}; refusing to overwrite it",
                 file=sys.stderr,
@@ -351,6 +357,7 @@ def check(config_path):
         _DuplicateKeyError,
         _JSONNumberError,
         _SurrogateError,
+        RecursionError,
     ) as e:
         print(f"ERROR: Invalid JSON: {e}", file=sys.stderr)
         sys.exit(1)

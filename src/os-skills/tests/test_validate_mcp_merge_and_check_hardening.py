@@ -209,6 +209,33 @@ class TestValidateMcpHardening(unittest.TestCase):
                 self.assertEqual(target.read_text(encoding="utf-8"), original)
                 self.assertEqual(list(Path(tmp).glob("mcp.json.bak*")), [])
 
+    def test_deeply_nested_json_exits_cleanly_without_traceback(self) -> None:
+        deep = "[" * 1500 + "]" * 1500
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "mcp.json"
+            res_merge = _run(deep, "--merge", str(target))
+            self.assertEqual(res_merge.returncode, 1, res_merge.stdout + res_merge.stderr)
+            self.assertIn("ERROR:", res_merge.stderr)
+            self.assertNotIn("Traceback", res_merge.stderr)
+            self.assertFalse(target.exists())
+
+            target.write_text(deep, encoding="utf-8")
+            res_check = _run("--check", str(target))
+            self.assertEqual(res_check.returncode, 1, res_check.stdout + res_check.stderr)
+            self.assertIn("ERROR:", res_check.stderr)
+            self.assertNotIn("Traceback", res_check.stderr)
+
+            payload = json.dumps({"mcpServers": {"s": {"command": "node"}}})
+            res_merge_existing = _run(payload, "--merge", str(target))
+            self.assertEqual(
+                res_merge_existing.returncode,
+                1,
+                res_merge_existing.stdout + res_merge_existing.stderr,
+            )
+            self.assertIn("ERROR:", res_merge_existing.stderr)
+            self.assertNotIn("Traceback", res_merge_existing.stderr)
+            self.assertEqual(target.read_text(encoding="utf-8"), deep)
+
 
 if __name__ == "__main__":
     unittest.main()
