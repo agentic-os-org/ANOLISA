@@ -482,6 +482,27 @@ class ConfigEnvTestCase(unittest.TestCase):
         self.assertEqual(env[CONFIG_ENV_VAR], str(self.selected))
         self.assertEqual(env["ANOLISA_TARGET"], "openclaw")
 
+    def test_tokenless_plugin_falls_through_inaccessible_env_adapter_to_home(self):
+        home = self.tmpdir / "home-with-adapter"
+        home_adapter = home / ".local" / "share" / "anolisa" / "adapters" / "tokenless"
+        (home_adapter / "openclaw" / "scripts").mkdir(parents=True)
+        (home_adapter / "manifest.json").write_text("{}", encoding="utf-8")
+        install_script = home_adapter / "openclaw" / "scripts" / "install.sh"
+        install_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        blocked, orig_is_dir = self.tmpdir / "blocked-adapter", Path.is_dir
+
+        def fake_is_dir(path_obj):
+            if path_obj == blocked:
+                raise PermissionError(13, "Permission denied", str(path_obj))
+            return False if path_obj == Path("/usr/share/anolisa/adapters/tokenless") else orig_is_dir(path_obj)
+
+        args, recorder = make_args("--config", str(self.selected)), ChildCallRecorder()
+        env_patch = {"HOME": str(home), "ANOLISA_TOKENLESS_ADAPTER_DIR": str(blocked)}
+        with patch.dict(os.environ, env_patch, clear=False), patch.object(Path, "is_dir", autospec=True, side_effect=fake_is_dir), patch.object(installer, "run_command", recorder):
+            installer.install_tokenless_plugin(args)
+        cmd, env = recorder.calls[0]
+        self.assertEqual((cmd[:2], env["ANOLISA_ADAPTER_DIR"], env[CONFIG_ENV_VAR]), (["bash", str(install_script)], str(home_adapter), str(self.selected)))
+
     def test_state_paths_follow_the_selected_config(self):
         args = make_args("--config", str(self.selected))
         self.assertEqual(

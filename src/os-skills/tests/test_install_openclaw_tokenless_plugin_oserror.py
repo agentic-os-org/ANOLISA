@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import importlib.util
 import io
+import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +71,33 @@ class OpenClawTokenlessPluginOSErrorTest(unittest.TestCase):
         self.assertIn("tokenless plugin installation failed: bash not found", output)
         self.assertIn("You can install it later with:", output)
         self.assertIn(str(script), output)
+
+    def test_install_script_probe_oserror_degrades_without_launching_bash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter_dir = Path(tmp) / "adapter"
+            adapter_dir.mkdir()
+            (adapter_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            script = adapter_dir / "openclaw" / "scripts" / "install.sh"
+            args = argparse.Namespace(config="", dry_run=False, skip_tokenless=False)
+            buf = io.StringIO()
+            with mock.patch.object(self.mod, "find_tokenless_adapter_dir", return_value=adapter_dir), mock.patch.object(Path, "is_file", side_effect=PermissionError(errno.EACCES, "Permission denied")), mock.patch.object(self.mod, "run_command") as run_mock, contextlib.redirect_stdout(buf):
+                self.mod.install_tokenless_plugin(args)
+        run_mock.assert_not_called()
+        self.assertIn(f"cannot inspect tokenless install script {script}: [Errno {errno.EACCES}] Permission denied", buf.getvalue())
+
+    def test_fallback_hint_shell_quotes_paths_containing_spaces(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter_dir = Path(tmp) / "tokenless adapter dir"
+            script = adapter_dir / "openclaw" / "scripts" / "install.sh"
+            script.parent.mkdir(parents=True)
+            (adapter_dir / "manifest.json").write_text("{}", encoding="utf-8")
+            script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            args = argparse.Namespace(config="", dry_run=False, skip_tokenless=False)
+            buf = io.StringIO()
+            err = subprocess.CalledProcessError(1, ["bash", str(script)])
+            with mock.patch.object(self.mod, "find_tokenless_adapter_dir", return_value=adapter_dir), mock.patch.object(self.mod, "openclaw_env", return_value={}), mock.patch.object(self.mod, "run_command", side_effect=err), contextlib.redirect_stdout(buf):
+                self.mod.install_tokenless_plugin(args)
+        self.assertIn(f"ANOLISA_ADAPTER_DIR={shlex.quote(str(adapter_dir))} bash {shlex.quote(str(script))}", buf.getvalue())
 
 
 if __name__ == "__main__":
