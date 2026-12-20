@@ -748,6 +748,94 @@ fn clean_backspace_preserves_followup_output_at_shell_exit() {
     let _ = std::fs::remove_dir_all(work_dir);
 }
 
+fn captured_command_outputs(parser: &OscParser) -> Vec<Vec<u8>> {
+    parser
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                ShellEventKind::CommandCompleted | ShellEventKind::CommandFailed
+            )
+        })
+        .map(|event| {
+            let captured = std::fs::read(event.terminal_output_ref.as_deref().expect("output ref"))
+                .expect("captured output");
+            assert_eq!(
+                event.terminal_output_bytes,
+                Some(captured.len() as u64),
+                "byte count must match the captured output"
+            );
+            captured
+        })
+        .collect()
+}
+
+// A command boundary ends any partial control sequence: the boundary
+// marker's own ESC already aborted it at the terminal, so the buffered
+// bytes belong to the position recorded at the boundary.
+#[test]
+fn precmd_flushes_pending_clean_control_into_the_finishing_command() {
+    let (bounded, work_dir) = bounded_parser_for_test("precmd-clean-control-flush", 1024);
+
+    for mut parser in [parser_for_test("precmd-clean-control-flush"), bounded] {
+        feed_preexec(&mut parser, "printf first");
+        parser
+            .feed(b"first\r\n\x1b[")
+            .expect("output ending in a partial control prefix");
+        feed_precmd(&mut parser, 0);
+        feed_preexec(&mut parser, "printf second");
+        parser.feed(b"second\r\n").expect("second output");
+        feed_precmd(&mut parser, 0);
+
+        assert_eq!(
+            captured_command_outputs(&parser),
+            vec![b"first\r\n\x1b[".to_vec(), b"second\r\n".to_vec()]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
+#[test]
+fn preexec_keeps_pending_clean_control_out_of_the_new_command_output() {
+    let mut parser = parser_for_test("preexec-clean-control-flush");
+    feed_precmd(&mut parser, 0);
+    parser
+        .feed(b"cosh-osc$ \x1b[")
+        .expect("prompt ending in a partial control prefix");
+    feed_preexec(&mut parser, "echo ok");
+    parser.feed(b"ok\r\n").expect("command output");
+    feed_precmd(&mut parser, 0);
+
+    assert_eq!(captured_command_outputs(&parser), vec![b"ok\r\n".to_vec()]);
+}
+
+#[test]
+fn shell_exit_flushes_pending_clean_control_into_the_last_command() {
+    let (bounded, work_dir) = bounded_parser_for_test("exit-clean-control-flush", 1024);
+
+    for mut parser in [parser_for_test("exit-clean-control-flush"), bounded] {
+        feed_preexec(&mut parser, "printf last");
+        parser
+            .feed(b"last\x1b[")
+            .expect("output ending in a partial control prefix");
+        parser
+            .finish_current_on_exit(0)
+            .expect("finish on shell exit");
+
+        assert_eq!(
+            captured_command_outputs(&parser),
+            vec![b"last\x1b[".to_vec()]
+        );
+        let position = parser.clean.position();
+        parser.flush_pending().expect("flush at EOF");
+        assert_eq!(parser.clean.position(), position);
+    }
+
+    let _ = std::fs::remove_dir_all(work_dir);
+}
+
 #[test]
 fn parser_clean_handles_split_zsh_bracketed_paste_control() {
     let mut parser = parser_for_test("clean-zsh-split-control");

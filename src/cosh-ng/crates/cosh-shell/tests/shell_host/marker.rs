@@ -3130,6 +3130,55 @@ fn shell_host_pty_statusful_precmd_marker_completes_inflight_command() {
     let _ = std::fs::remove_dir_all(&work_dir);
 }
 
+// A command whose output ends in a partial control-sequence prefix keeps
+// those bytes in its own captured output once the precmd boundary arrives.
+#[test]
+fn shell_host_pty_partial_control_prefix_stays_with_its_command() {
+    if Command::new("bash").arg("--version").output().is_err() {
+        return;
+    }
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cosh-shell-pty-clean-control-{}-{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    std::fs::create_dir_all(&work_dir).expect("work dir");
+
+    let mut config = ShellHostConfig::new("pty-clean-control", &work_dir);
+    config.native_mode = false;
+    let output = run_scripted_bash(
+        &config,
+        &[
+            ScriptedInput::user_line(r#"printf 'tail\033['"#),
+            ScriptedInput::user_line("echo next"),
+        ],
+    )
+    .expect("scripted bash pty");
+
+    let captured = |needle: &str| {
+        let event = output
+            .events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.kind,
+                    ShellEventKind::CommandCompleted | ShellEventKind::CommandFailed
+                ) && event
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("command finish event for {needle}"));
+        std::fs::read(event.terminal_output_ref.as_deref().expect("output ref"))
+            .expect("captured output")
+    };
+    assert_eq!(captured("printf"), b"tail\x1b[");
+    assert_eq!(captured("echo next"), b"next\r\n");
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
+
 #[test]
 fn shell_host_zsh_adapter_emits_shared_command_events() {
     if Command::new("zsh").arg("--version").output().is_err() {
