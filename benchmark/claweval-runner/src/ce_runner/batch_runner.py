@@ -39,7 +39,7 @@ from ._common import (OPENCLAW_CONFIG, _REPO_DIR, attach_log_file,
                        detach_log_file, is_sandbox_task, load_config,
                        load_task_yaml, log, make_trace_dir,
                        require_valid_config)
-from .agent import last_agent_error, run_agent, run_agent_with_user_agent
+from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from .batch_resume import (
     atomic_write_json,
     load_resume_state,
@@ -621,10 +621,11 @@ def _run_batch(
                 n_injected = runner.inject_files(handle, task_def, task_dir=task_dir)
 
                 # Run agent
-                if ua_enabled:
+                dialogue = DialogueProgress() if ua_enabled else None
+                if dialogue is not None:
                     session_file = run_agent_with_user_agent(
                         session_id, task_yaml, timeout, ua_config,
-                        agent_id=agent_id)
+                        agent_id=agent_id, progress=dialogue)
                 else:
                     session_file = run_agent(session_id, task_yaml, timeout,
                                             agent_id=agent_id)
@@ -674,6 +675,7 @@ def _run_batch(
                 return {
                     "task_id": task_id, "trial": trial,
                     "session_file": _preserve_session(session_file, task_id, trial),
+                    "dialogue": dialogue,
                     "session_id": session_id,
                     "env_snapshot_path": env_snapshot_path,
                     "audit_data_path": audit_data_path,
@@ -839,6 +841,7 @@ def _run_batch(
                     exec_result.get("env_snapshot_path"), sid,
                     mock_port_offset=_port_offset,
                     audit_data_path=exec_result.get("audit_data_path"),
+                    dialogue=exec_result.get("dialogue"),
                 )
                 log(f"  >> grading {task_id} trial {trial}")
                 grade_futures[gfut] = (task_id, trial, timer, sid)

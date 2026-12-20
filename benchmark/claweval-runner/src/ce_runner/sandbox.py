@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from .agent import last_agent_error, run_agent, run_agent_with_user_agent
+from .agent import DialogueProgress, last_agent_error, run_agent, run_agent_with_user_agent
 from ._common import DEFAULT_AGENT_TIMEOUT_S, load_task_yaml, log
 
 
@@ -391,9 +391,10 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
                 and isinstance(ua_section, dict)
                 and ua_section.get("enabled", False)
             )
-            if ua_enabled:
+            dialogue = DialogueProgress() if ua_enabled else None
+            if dialogue is not None:
                 session_file = run_agent_with_user_agent(
-                    session_id, task_yaml, timeout, ua_config, agent_id=agent_id)
+                    session_id, task_yaml, timeout, ua_config, agent_id=agent_id, progress=dialogue)
             else:
                 session_file = run_agent(session_id, task_yaml, timeout,
                                          agent_id=agent_id)
@@ -468,6 +469,7 @@ def execute_task_sandbox(task_yaml: str, task_dir: str, trace_dir: str,
             "task_id": task_id,
             "session_file": session_file,
             "session_id": session_id,
+            "dialogue": dialogue,
             "env_snapshot_path": env_snapshot_path,
             "audit_data_path": audit_data_path,
         }
@@ -481,7 +483,8 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
                                env_snapshot_path: str = None,
                                session_id: str = "",
                                mock_port_offset: int = 0,
-                               audit_data_path: str = None) -> dict:
+                               audit_data_path: str = None,
+                               dialogue: DialogueProgress | None = None) -> dict:
     """Convert openclaw session trace and grade for a sandbox task.
 
     *audit_data_path* (optional) points to a pre-saved audit JSON file.
@@ -499,7 +502,7 @@ def convert_and_grade_sandbox(task_id: str, session_file: str, task_yaml: str,
         trace_file = os.path.join(trace_dir, f"{task_id}_{os.urandom(4).hex()}.jsonl")
         if not phase_convert(session_file, task_yaml, trace_file,
                              mock_port_offset=mock_port_offset,
-                             audit_data_path=audit_data_path):
+                             audit_data_path=audit_data_path, dialogue=dialogue):
             result["error"] = "Trace conversion failed"
             return result
 

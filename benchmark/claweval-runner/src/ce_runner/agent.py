@@ -24,6 +24,7 @@ import signal
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
@@ -838,9 +839,18 @@ def _is_repetitive(reply: str, history: list[str], threshold: float = 0.7) -> bo
     return False
 
 
+@dataclass
+class DialogueProgress:
+    """Evidence from one trial, retained until its trace is converted."""
+
+    rounds: int = 0
+    done: bool = False
+
+
 def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
                                ua_config: dict,
-                               agent_id: str | None = None) -> str:
+                               agent_id: str | None = None, *,
+                               progress: DialogueProgress | None = None) -> str:
     """Run openclaw agent with multi-round UserAgent dialogue support.
 
     For C tasks (user_agent enabled), implements:
@@ -887,6 +897,8 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
                 log(f"  [user-agent] UserAgent LLM failed at round "
                     f"{round_num} ({ua_error})")
                 return ""
+            if progress is not None:
+                progress.done = True
             log(f"  [user-agent] User satisfied ([DONE]) at round {round_num}")
             break
 
@@ -909,5 +921,7 @@ def run_agent_with_user_agent(session_id: str, task_yaml: str, timeout: int,
         if not session_file:
             log(f"  [user-agent] Failed to continue session at round {round_num}")
             break
+        if progress is not None:
+            progress.rounds += 1
 
     return session_file

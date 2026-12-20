@@ -22,8 +22,12 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ._common import _PYTHON, log
+
+if TYPE_CHECKING:
+    from .agent import DialogueProgress
 
 
 def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
@@ -59,7 +63,8 @@ def archive_session_alongside_trace(session_file: str, trace_file: str) -> str:
 
 def phase_convert(session_file: str, task_yaml: str, output: str,
                   mock_port_offset: int = 0,
-                  audit_data_path: str = None) -> bool:
+                  audit_data_path: str = None,
+                  dialogue: DialogueProgress | None = None) -> bool:
     """Convert openclaw session to claw-eval trace.
 
     *mock_port_offset* is added to every mock-service port when fetching
@@ -78,6 +83,10 @@ def phase_convert(session_file: str, task_yaml: str, output: str,
         cmd.extend(["--mock-port-offset", str(mock_port_offset)])
     if audit_data_path:
         cmd.extend(["--audit-data", audit_data_path])
+    if dialogue is not None:
+        cmd.extend(["--user-agent-rounds", str(dialogue.rounds)])
+        if dialogue.done:
+            cmd.append("--user-agent-done")
     r = subprocess.run(
         cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
     )

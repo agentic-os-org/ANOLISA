@@ -135,6 +135,13 @@ Follow-up turns use the OpenClaw session returned by the preceding turn. This
 also applies when an image prompt opens an HTTP session with a gateway-generated
 ID. If the continuation transcript is missing, the runner reports that failure.
 
+For C tasks, `trace_end.user_agent_rounds` counts replies sent to OpenClaw.
+`user_agent_max_rounds` records the configured limit (default 8), and
+`user_agent_done` is true only when the simulated user explicitly ends the
+dialogue. Reaching the limit leaves it false. Offline conversion counts
+recorded `[user_agent]` replies. The transcript alone cannot establish
+completion because the runner consumes the final `[DONE]` signal locally.
+
 ### Key Options
 
 | Option | Default | Description |
