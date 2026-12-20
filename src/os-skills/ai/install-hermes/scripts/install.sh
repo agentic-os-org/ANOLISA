@@ -313,9 +313,9 @@ install_uv() {
         return 0
     fi
 
-    # Install uv
+    # Install uv (scope pipefail to a subshell so curl failures are not masked by sh exiting 0 on EOF)
     log_info "Installing uv (fast Python package manager)..."
-    if curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null; then
+    if (set -o pipefail; curl -LsSf https://astral.sh/uv/install.sh | sh 2>/dev/null); then
         # uv installs to ~/.local/bin by default
         if [ -x "$HOME/.local/bin/uv" ]; then
             UV_CMD="$HOME/.local/bin/uv"

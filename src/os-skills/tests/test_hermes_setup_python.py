@@ -4,6 +4,7 @@
 import fcntl
 import os
 import pty
+import shutil
 import subprocess
 import tempfile
 import termios
@@ -89,3 +90,46 @@ run_setup_wizard
 
     def test_no_controlling_terminal(self):
         self.assertEqual(self.wizard("--no-venv", "--with-setup", tty=False), "")
+
+    def _run_uv_to_python_chain(self, *, curl_rc: int, install_uv_binary: bool) -> subprocess.CompletedProcess[str]:
+        source = SCRIPT.read_text(encoding="utf-8")
+        functions = "".join(source[s : source.index("\n}", s) + 2] + "\n" for n in ("install_uv", "check_python") for s in (source.index(f"{n}() {{"),))
+        with tempfile.TemporaryDirectory() as directory:
+            root, home, bindir = Path(directory), Path(directory) / "home", Path(directory) / "bin"
+            home.mkdir()
+            bindir.mkdir()
+            for tool in ("sh", "mkdir", "chmod", "cat"):
+                if resolved := shutil.which(tool):
+                    (bindir / tool).symlink_to(resolved)
+            managed_py = home / "managed-python3"
+            managed_py.write_text('#!/bin/sh\necho "Python 3.11.9"\n', encoding="utf-8")
+            managed_py.chmod(0o755)
+            curl_stub = bindir / "curl"
+            curl_body = (
+                '#!/bin/sh\ncat <<"EOF"\nmkdir -p "$HOME/.local/bin"\ncat <<\'UVEOF\' > "$HOME/.local/bin/uv"\n#!/bin/sh\n'
+                'if [ "$1" = "--version" ]; then echo "uv 0.9.1"; exit 0; fi\n'
+                'if [ "$*" = "python find 3.11" ]; then echo "$HOME/managed-python3"; exit 0; fi\n'
+                f'exit 17\nUVEOF\nchmod +x "$HOME/.local/bin/uv"\nEOF\nexit {curl_rc}\n'
+            ) if install_uv_binary else f'#!/bin/sh\necho "curl: ({curl_rc}) simulated download error" >&2\nexit {curl_rc}\n'
+            curl_stub.write_text(curl_body, encoding="utf-8")
+            curl_stub.chmod(0o755)
+            script = (
+                'set -e\nDISTRO=linux\nPYTHON_VERSION=3.11\nlog_info() { echo "INFO: $*"; }\nlog_success() { echo "SUCCESS: $*"; }\n'
+                f'log_warn() {{ echo "WARN: $*"; }}\nlog_error() {{ echo "ERROR: $*"; }}\n{functions}install_uv\necho "BEFORE_CHECK_PYTHON UV_CMD=$UV_CMD"\ncheck_python\n'
+            )
+            return subprocess.run(["/bin/bash", "-c", script], cwd=root, env={"HOME": str(home), "PATH": str(bindir), "LC_ALL": "C"}, capture_output=True, text=True, timeout=10, check=False)
+
+    def test_failed_uv_download_stops_before_check_python(self):
+        result = self._run_uv_to_python_chain(curl_rc=22, install_uv_binary=False)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("ERROR: Failed to install uv", result.stdout)
+        self.assertIn("https://docs.astral.sh/uv/getting-started/installation/", result.stdout)
+        self.assertNotIn("uv installed but not found on PATH", result.stdout)
+        self.assertNotIn("BEFORE_CHECK_PYTHON", result.stdout)
+
+    def test_installed_uv_flows_into_check_python(self):
+        result = self._run_uv_to_python_chain(curl_rc=0, install_uv_binary=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("SUCCESS: uv installed (uv 0.9.1)", result.stdout)
+        self.assertIn("BEFORE_CHECK_PYTHON", result.stdout)
+        self.assertIn("SUCCESS: Python found: Python 3.11.9", result.stdout)
