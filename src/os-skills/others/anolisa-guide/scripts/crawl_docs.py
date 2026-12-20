@@ -274,15 +274,44 @@ def _post_process_prose(segment, re_mod):
     return segment
 
 
+_ATX_HEADING_LINE_RE = re.compile(r'^ {0,3}#{1,6}(?:[ \t\r]|$)')
+_BLOCK_START_LINE_RE = re.compile(
+    r'^(?:'
+    r' {0,3}#{1,6}(?:[ \t\r]|$)'
+    r'|[ \t]*[-*+][ \t]'
+    r'|[ \t]*\d+[.)][ \t]'
+    r'|[ \t]*>'
+    r'| {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)\r?$'
+    r')'
+)
+
+
+def _is_inline_code_boundary(text: str, newline_pos: int) -> bool:
+    """Return True if the newline at `newline_pos` terminates an inline code span."""
+    prev_start = text.rfind('\n', 0, newline_pos) + 1
+    prev_line = text[prev_start:newline_pos]
+    if not prev_line.strip() or _ATX_HEADING_LINE_RE.match(prev_line):
+        return True
+
+    next_end = text.find('\n', newline_pos + 1)
+    next_line = text[newline_pos + 1:] if next_end == -1 else text[newline_pos + 1:next_end]
+    if not next_line.strip() or _BLOCK_START_LINE_RE.match(next_line):
+        return True
+    return False
+
+
 def _protected_inline_spans(text: str) -> Iterator[Tuple[int, int]]:
     """Protect inline code and link targets from prose cleanup."""
     runs = list(re.finditer(r'`+|\n', text))
     next_run = {}
     code_ends = {}
-    # Index matching runs once so unmatched openers do not rescan the line.
+    # Index matching runs once so unmatched openers do not rescan the paragraph;
+    # inline code spans may cross soft line breaks (CommonMark §6.1) until a
+    # blank line or block-level boundary terminates the enclosing block.
     for run in reversed(runs):
         if run.group() == '\n':
-            next_run.clear()
+            if next_run and _is_inline_code_boundary(text, run.start()):
+                next_run.clear()
             continue
         length = run.end() - run.start()
         if length in next_run:

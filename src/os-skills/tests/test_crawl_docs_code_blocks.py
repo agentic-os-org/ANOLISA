@@ -155,6 +155,27 @@ class TestCrawlDocsCodeBlocksAndBrackets(unittest.TestCase):
         expected = r"See `[code ](https://example.com/code)`, \[escaped ](https://example.com/esc), [path\\\ ](https://example.com/p), and [normal](https://example.com/n)."
         self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
 
+    def test_multiline_inline_code_protects_links_across_soft_breaks_and_fences(self) -> None:
+        raw = (
+            "Example `first line\n"
+            "[keep inside code ](https://help.aliyun.com/zh/alinux/faq)` and [trim prose ](https://help.aliyun.com/zh/alinux/agentic-os).\n\n"
+            "Unmatched `opener before collapsed list\n\n"
+            "- [normalize list item ](https://help.aliyun.com/zh/alinux/tokenless) with `tail`\n\n"
+            "```bash\n"
+            "echo '[keep fenced ](https://help.aliyun.com/zh/alinux/agentsight)'\n"
+            "```\n"
+        )
+        expected = (
+            "Example `first line\n"
+            "[keep inside code ](https://help.aliyun.com/zh/alinux/faq)` and [trim prose](https://help.aliyun.com/zh/alinux/agentic-os).\n\n"
+            "Unmatched `opener before collapsed list\n"
+            "- [normalize list item](https://help.aliyun.com/zh/alinux/tokenless) with `tail`\n\n"
+            "```bash\n"
+            "echo '[keep fenced ](https://help.aliyun.com/zh/alinux/agentsight)'\n"
+            "```\n"
+        )
+        self.assertEqual(self.crawl_docs.post_process_markdown(raw), expected)
+
 
 if __name__ == "__main__":
     unittest.main()
