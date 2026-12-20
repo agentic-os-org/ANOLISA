@@ -6078,6 +6078,66 @@ async fn hook_block_releases_staged_call_with_provider_native_result() {
     );
 }
 
+#[tokio::test]
+async fn hook_block_reports_first_blocking_hook_reason() {
+    let provider = MockProvider::new(vec![
+        vec![
+            GenerateEvent::ToolCallStart {
+                index: 0,
+                id: "call-block".to_string(),
+                name: "shell".to_string(),
+            },
+            GenerateEvent::ToolCallDelta {
+                index: 0,
+                arguments_delta: r#"{"command":"touch /tmp/should-not-exist"}"#.to_string(),
+            },
+            GenerateEvent::ToolCallEnd { index: 0 },
+            GenerateEvent::MessageEnd,
+        ],
+        vec![GenerateEvent::MessageEnd],
+    ]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let blocking_hook = |reason: &str, name: &str| config::HookDefinition {
+        command: format!(r#"echo '{{"decision":"block","reason":"{reason}"}}'"#),
+        name: Some(name.to_string()),
+        matcher: Some("shell".to_string()),
+        timeout: Some(5000),
+        ..Default::default()
+    };
+    let mut config = CoreConfig::default();
+    config.agent.approval_mode = ApprovalMode::Trust;
+    config.hooks = config::HooksConfig {
+        enabled: true,
+        pre_tool_use: vec![
+            blocking_hook("first policy", "block-first"),
+            blocking_hook("second policy", "block-second"),
+        ],
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools.register(Box::new(CountingShellTool {
+        calls: Arc::clone(&calls),
+    }));
+    let mut core = CoshCore::new_legacy(config, Box::new(provider), tools);
+
+    let mut reader = empty_reader().await;
+    let mut output = Vec::new();
+    core.handle_user_message("touch it", &mut reader, &mut output)
+        .await
+        .unwrap();
+
+    let output_str = String::from_utf8(output).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(
+        output_str.contains("Blocked by hook: first policy"),
+        "the user must see the first blocking hook's reason: {output_str}"
+    );
+    assert!(
+        !output_str.contains("Blocked by hook: second policy"),
+        "a later blocking hook must not replace the first reason: {output_str}"
+    );
+}
+
 /// Captures the exact outbound messages handed to the provider at the real
 /// send boundary, plus the bound generation, to prove history isolation.
 struct OutboundCapturingProvider {

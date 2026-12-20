@@ -1561,11 +1561,11 @@ fn fold_hook_failure(current: HookDecision, reason: &str) -> HookDecision {
 fn fold_decision(current: HookDecision, raw: Option<&str>, reason: Option<String>) -> HookDecision {
     match classify_hook_decision(raw) {
         HookDecisionClass::Block => {
-            // Preserve the first non-empty block reason; don't let a later
-            // hook without a reason overwrite an existing detailed message.
-            match (&current, &reason) {
-                (HookDecision::HookFailure(_), _) => current,
-                (HookDecision::Block(_), None) => current,
+            // The first blocking hook owns the block reason: a later hook's
+            // reason must not replace an existing message, and a later hook
+            // without one must not blank it.
+            match &current {
+                HookDecision::HookFailure(_) | HookDecision::Block(_) => current,
                 _ => HookDecision::Block(reason.unwrap_or_else(|| "Blocked by hook".to_string())),
             }
         }
@@ -1763,6 +1763,28 @@ mod tests {
         ] {
             assert_eq!(classify_hook_decision(raw), expected, "{raw:?}");
         }
+    }
+
+    #[test]
+    fn fold_decision_keeps_first_block_reason() {
+        let first = fold_decision(
+            HookDecision::Passthrough,
+            Some("block"),
+            Some("detailed reason A".to_string()),
+        );
+        assert_eq!(first, HookDecision::Block("detailed reason A".to_string()));
+
+        assert_eq!(
+            fold_decision(first.clone(), Some("deny"), Some("vague".to_string())),
+            first
+        );
+        assert_eq!(fold_decision(first.clone(), Some("block"), None), first);
+
+        let fallback = fold_decision(HookDecision::Passthrough, Some("block"), None);
+        assert_eq!(
+            fold_decision(fallback.clone(), Some("block"), Some("vague".to_string())),
+            fallback
+        );
     }
 
     #[test]
@@ -2179,6 +2201,39 @@ mod tests {
             HookDecision::Block("no rm allowed".to_string())
         );
         assert!(!result.notifications.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fire_pre_tool_use_keeps_first_blocking_hook_reason() {
+        let config = HooksConfig {
+            enabled: true,
+            pre_tool_use: vec![
+                HookDefinition {
+                    command: r#"echo '{"decision":"block","reason":"first hook: policy A"}'"#
+                        .to_string(),
+                    name: Some("block-first".to_string()),
+                    timeout: Some(5000),
+                    ..Default::default()
+                },
+                HookDefinition {
+                    command: r#"echo '{"decision":"block","reason":"second hook: policy B"}'"#
+                        .to_string(),
+                    name: Some("block-second".to_string()),
+                    timeout: Some(5000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let sys = HookSystem::from_config(&config);
+        let result = sys
+            .fire_pre_tool_use("s1", "/tmp", "tool-1", "any", &serde_json::json!({}), None)
+            .await;
+        assert_eq!(
+            result.decision,
+            HookDecision::Block("first hook: policy A".to_string())
+        );
+        assert!(result.hook_failures.is_empty());
     }
 
     #[tokio::test]
