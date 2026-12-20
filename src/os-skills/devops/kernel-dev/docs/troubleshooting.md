@@ -244,7 +244,7 @@ make M=drivers/net -j8
 
 ```bash
 # Check build logs
-tail -100 /tmp/kernel-build.log
+tail -100 /root/kernel-build.log
 tail -100 /tmp/kernel-rpmbuild.log
 tail -100 /tmp/upstream-kernel-build.log
 
