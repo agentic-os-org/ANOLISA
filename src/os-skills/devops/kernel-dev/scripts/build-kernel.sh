@@ -20,6 +20,7 @@ CONFIG_TYPE="${4:-defconfig}"
 OUTPUT_DIR="/root/rpmbuild"
 WORK_DIR="/root/upstream-kernel"
 LOG_FILE="/root/kernel-build.log"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 # Color output functions
 info() { echo -e "${BLUE}[INFO]${NC} $1"; }
@@ -42,7 +43,19 @@ check_root() {
 detect_system() {
     ARCH=$(uname -m)
     KERNEL_VER=$(uname -r)
-    OS_ID=$(grep -i '^ID=' /etc/os-release | cut -d'=' -f2 | tr -d '"')
+    local os_release_file="${OS_RELEASE_FILE:-/etc/os-release}"
+    OS_ID=""
+    if [ -f "$os_release_file" ] && [ -r "$os_release_file" ]; then
+        OS_ID=$(
+            grep -im1 '^ID=' "$os_release_file" 2>/dev/null \
+                | cut -d'=' -f2- \
+                | tr -d "\"'\r" \
+                || true
+        )
+        OS_ID="${OS_ID#"${OS_ID%%[![:space:]]*}"}"
+        OS_ID="${OS_ID%"${OS_ID##*[![:space:]]}"}"
+    fi
+    OS_ID="${OS_ID:-unknown}"
     
     info "Architecture: $ARCH"
     info "Current Kernel: $KERNEL_VER"
@@ -66,6 +79,15 @@ detect_system() {
     esac
     
     success "System detected: $ARCH ($OS_ID)"
+}
+
+# Validate parallel compilation job count
+validate_parallel_jobs() {
+    local jobs="${1-$PARALLEL_JOBS}"
+    if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+        error "Invalid parallel jobs: '$jobs' (must be a positive integer)"
+        exit 1
+    fi
 }
 
 # Install build dependencies
@@ -122,6 +144,7 @@ validate_log_file() {
 build_srpm() {
     step "SRPM Method - Alinux4 Official Kernel"
     validate_log_file
+    validate_parallel_jobs
     
     local kernel_ver="$KERNEL_VERSION"
     if [ -z "$kernel_ver" ] || [ "$kernel_ver" = "latest" ]; then
@@ -216,6 +239,7 @@ validate_upstream_version() {
 build_upstream() {
     step "Upstream Method - Latest from kernel.org"
     validate_log_file
+    validate_parallel_jobs
     
     local kernel_ver
     if [ -z "$KERNEL_VERSION" ] || [ "$KERNEL_VERSION" = "latest" ]; then
@@ -408,7 +432,7 @@ Methods:
 Options:
   method   : srpm | upstream | status (default: upstream)
   version  : Kernel version (default: latest)
-  jobs     : Parallel compilation jobs (default: CPU cores)
+  jobs     : Parallel compilation jobs, positive integer (default: CPU cores)
   config   : Config type: defconfig|tinyconfig|menuconfig|current (default: defconfig)
 
 Examples:
@@ -445,10 +469,12 @@ main() {
     
     case "$BUILD_METHOD" in
         srpm)
+            validate_parallel_jobs
             install_deps
             build_srpm
             ;;
         upstream)
+            validate_parallel_jobs
             install_deps
             build_upstream
             ;;

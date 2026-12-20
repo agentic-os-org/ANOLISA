@@ -119,6 +119,21 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
             )
             self.assertIn("OS: Alinux4", r_ver.stdout)
 
+    def test_build_kernel_falls_back_to_unknown_when_os_release_lacks_id_or_is_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = _make_stub_env(root, os_release_text='NAME="Alinux"\nVERSION_ID="4"\n')
+            _write_exec(root / "bin" / "nproc", "#!/bin/sh\necho 4\n")
+            script = SCRIPTS_DIR / "build-kernel.sh"
+            for candidate in (root / "os-release", root / "missing-os-release"):
+                res = subprocess.run(
+                    ["bash", str(script), "status"],
+                    env={**env, "OS_RELEASE_FILE": str(candidate)},
+                    capture_output=True, text=True, encoding="utf-8", check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("System detected: x86_64 (unknown)", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
