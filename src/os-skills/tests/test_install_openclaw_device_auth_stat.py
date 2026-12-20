@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -166,6 +166,23 @@ class TestOpenClawDeviceAuthNoPreTryStat(unittest.TestCase):
         ) as smoke_mock, mock.patch.object(self.ioc.time, "sleep"), redirect_stdout(io.StringIO()):
             self.ioc.ensure_gateway_write_scope(self.args)
         self.assertEqual(smoke_mock.call_count, 2)
+
+    def test_ensure_gateway_write_scope_continues_when_cache_writes_fail(self) -> None:
+        self.paired.write_text(json.dumps({"ro-op": {"role": "operator", "scopes": ["operator.read"]}}), encoding="utf-8")
+        self.device_auth.write_text(json.dumps({"tokens": {"operator": {"scopes": ["operator.read"]}}}), encoding="utf-8")
+        responses = [
+            subprocess.CompletedProcess([], 1, stdout="", stderr="pairing required"),
+            subprocess.CompletedProcess([], 0, stdout="ok", stderr=""),
+        ]
+        err = PermissionError(errno.EACCES, "Permission denied")
+        stderr = io.StringIO()
+        with mock.patch.object(self.ioc, "write_private_json", side_effect=err), mock.patch.object(
+            self.ioc, "run_gateway_write_smoke", side_effect=responses
+        ) as smoke_mock, mock.patch.object(self.ioc.time, "sleep"), redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            self.ioc.ensure_gateway_write_scope(self.args)
+        self.assertEqual(smoke_mock.call_count, 2)
+        self.assertIn("Warning:", stderr.getvalue())
+        self.assertIn("Permission denied", stderr.getvalue())
 
 
 if __name__ == "__main__":

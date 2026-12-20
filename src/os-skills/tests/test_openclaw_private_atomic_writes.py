@@ -336,27 +336,30 @@ class OpenClawPrivateAtomicWritesTestCase(unittest.TestCase):
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_read_only_operator_pairings(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_read_only_operator_pairings(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(paired.parent.glob("*.tmp")), [])
 
             device_auth = self._write_device_auth(root)
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_cached_operator_device_auth(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_cached_operator_device_auth(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(device_auth.parent.glob("*.tmp")), [])
 
             device_auth.write_text("NOT JSON {{{", encoding="utf-8")
             with mock.patch.object(
                 self.installer.os, "replace", side_effect=OSError("simulated replace error")
             ):
-                with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
-                        self.installer.clear_cached_operator_device_auth(args)
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.installer.clear_cached_operator_device_auth(args)
+            self.assertIn("simulated replace error", stderr.getvalue())
             self.assertEqual(list(device_auth.parent.glob("*.tmp")), [])
             self.assertTrue(device_auth.exists())
 
