@@ -167,6 +167,8 @@ class OpenClawCaseProfileManager:
     def _copy_base_config(self, target_config_path: Path) -> None:
         source_config_path = resolve_openclaw_config_path(self._base_config_path)
         if source_config_path.exists():
+            if not source_config_path.is_file():
+                raise AgentEnvironmentError(f"OpenClaw base config is not a file: {source_config_path}")
             shutil.copy2(source_config_path, target_config_path)
             return
 
@@ -180,6 +182,7 @@ class OpenClawCaseProfileManager:
         logger.warning("OPENCLAW_BASE_CONFIG_MISSING path=%s using_empty_config=true", source_config_path)
 
     def _ensure_profile_link(self, link_path: Path, profile_dir: Path) -> bool:
+        link_path.parent.mkdir(parents=True, exist_ok=True)
         if link_path.is_symlink():
             if link_path.resolve(strict=False) == profile_dir.resolve(strict=False):
                 return False
