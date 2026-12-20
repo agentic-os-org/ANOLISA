@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import List, Optional, Tuple
 
 
@@ -127,7 +128,7 @@ def _match_base_prefix(base: Path, dest_abs: Path) -> Optional[Tuple[Path, Tuple
         return base, dest_parts[len(base_parts) :]
     try:
         base_resolved = base.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return None
     current = Path(dest_abs.anchor)
     for index, part in enumerate(dest_parts[1:], start=1):
@@ -135,7 +136,7 @@ def _match_base_prefix(base: Path, dest_abs: Path) -> Optional[Tuple[Path, Tuple
         try:
             if current.resolve() == base_resolved:
                 return current, dest_parts[index + 1 :]
-        except OSError:
+        except (OSError, RuntimeError):
             return None
     return None
 
@@ -144,16 +145,17 @@ def _reject_symlink_components(source: Path, destination: Path) -> None:
     cwd = Path.cwd()
     dest_abs = destination if destination.is_absolute() else cwd / destination
     source_abs = source if source.is_absolute() else cwd / source
+    temp_root = Path(tempfile.gettempdir())
 
     match = None
-    for base in (source_abs, cwd):
+    for base in (source_abs, cwd, temp_root):
         match = _match_base_prefix(base, dest_abs)
         if match is not None:
             break
 
     if match is None:
         common_parts = ()  # type: Tuple[str, ...]
-        for base in (source_abs, cwd):
+        for base in (source_abs, cwd, temp_root):
             try:
                 common = Path(os.path.commonpath([str(base), str(dest_abs)]))
             except ValueError:
@@ -164,8 +166,10 @@ def _reject_symlink_components(source: Path, destination: Path) -> None:
             current = Path(*common_parts)
             remaining = dest_abs.parts[len(common_parts) :]
         else:
-            current = dest_abs.parent
-            remaining = (dest_abs.name,) if dest_abs.name else ()
+            # No trusted base matched: walk every component from the root so
+            # symlinked ancestors in an unrelated directory cannot bypass checks.
+            current = Path(dest_abs.anchor)
+            remaining = dest_abs.parts[1:]
     else:
         current, remaining = match
 

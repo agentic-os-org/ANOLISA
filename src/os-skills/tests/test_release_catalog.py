@@ -67,6 +67,15 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                 list(destination.rglob("SKILL.md")), [destination / manifest]
             )
 
+    def _assert_rejected_symlink(self, result: subprocess.CompletedProcess, expected_link: Path) -> None:
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        prefix = "os-skills release catalog: OS Skills staging destination must not be or traverse a symlink: "
+        self.assertTrue(result.stderr.startswith(prefix), result.stderr)
+        reported = Path(result.stderr[len(prefix) :].strip())
+        self.assertEqual(reported.name, expected_link.name, result.stderr)
+        self.assertEqual(reported.parent.resolve(), expected_link.parent.resolve(), result.stderr)
+
     def test_stage_rejects_symlink_destination_and_ancestor(self) -> None:
         outside = self.source / "outside"
         outside.mkdir()
@@ -77,9 +86,32 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                 result = self.run_catalog(
                     "stage", str(self.source), str(destination), "--layout", "flat"
                 )
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn(str(link), result.stderr)
+                self._assert_rejected_symlink(result, link)
                 self.assertEqual(list(outside.iterdir()), [])
+
+    def test_stage_rejects_symlink_loop_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as other_tmp:
+            other_root = Path(other_tmp)
+            loop_a = other_root / "loop_a"
+            loop_b = other_root / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            # Run with source != other_root so _match_base_prefix() exercises resolve() on the loop.
+            result = self.run_catalog(
+                "stage", str(self.source), str(loop_a / "stage"), "--layout", "flat"
+            )
+            self._assert_rejected_symlink(result, loop_a)
+
+    def test_stage_rejects_escape_link_outside_source_and_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as other_tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            escape_link = Path(other_tmp) / "escape-link"
+            outside = Path(outside_tmp)
+            escape_link.symlink_to(outside)
+            result = self.run_catalog(
+                "stage", str(self.source), str(escape_link / "nested" / "stage"), "--layout", "flat"
+            )
+            self._assert_rejected_symlink(result, escape_link)
+            self.assertEqual(list(outside.iterdir()), [])
 
     def test_stage_allows_symlinked_prefix_and_matches_relative_paths(self) -> None:
         alias = self.source.parent / f"{self.source.name}-alias"
@@ -117,8 +149,7 @@ class ReleaseCatalogCliTest(unittest.TestCase):
                     stderr=subprocess.PIPE,
                     universal_newlines=True,
                 )
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn(str(expected_link), result.stderr)
+                self._assert_rejected_symlink(result, expected_link)
                 self.assertEqual(list(outside.iterdir()), [])
 
     def test_missing_action_reports_usage(self) -> None:
