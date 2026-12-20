@@ -1,0 +1,189 @@
+# Copyright 2026 Alibaba Cloud
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for ce_runner config isolation, sandbox cleanup, and debug teardown."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from ce_runner import _common, sandbox_helpers
+
+DEBUG_TASK_SCRIPT = REPO_ROOT / "scripts" / "debug_task.py"
+
+
+def _load_debug_task() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("debug_task_under_test", DEBUG_TASK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_common_agent_sessions_dir_tracks_openclaw_config_env_and_utf8_yaml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    iso = tmp_path / "isolated" / "openclaw.json"
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(iso))
+    assert _common._agent_sessions_dir("ClawEval-T001") == str(
+        iso.parent / "agents" / "claweval-t001" / "sessions"
+    )
+
+    bad_yaml = tmp_path / "list.yaml"
+    bad_yaml.write_text("- not\n- a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        _common.load_task_yaml(str(bad_yaml))
+
+    empty_cfg = tmp_path / "empty.yaml"
+    empty_cfg.write_text("", encoding="utf-8")
+    assert _common.load_config(str(empty_cfg)) == {}
+
+
+def test_sandbox_helpers_probe_exec_handles_high_attempts_and_non_dict_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="max_attempts"):
+        sandbox_helpers._probe_exec("http://127.0.0.1:18080", max_attempts=0)
+
+    responses = [
+        SimpleNamespace(status_code=200, json=lambda: ["not", "a", "dict"]),
+        SimpleNamespace(status_code=200, json=lambda: {"stdout": 12345}),
+        SimpleNamespace(status_code=500, json=lambda: {}),
+        SimpleNamespace(status_code=500, json=lambda: {}),
+        SimpleNamespace(status_code=500, json=lambda: {}),
+        SimpleNamespace(status_code=200, json=lambda: {"stdout": "ok\n"}),
+    ]
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _fake_post(*_a, **_kw):
+        idx = calls["n"]
+        calls["n"] += 1
+        return responses[idx]
+
+    monkeypatch.setattr(sandbox_helpers.httpx, "post", _fake_post)
+    monkeypatch.setattr(sandbox_helpers.time, "sleep", sleeps.append)
+    sandbox_helpers._probe_exec("http://127.0.0.1:18080", max_attempts=6)
+    assert calls["n"] == 6
+    assert sleeps == [1, 2, 4, 4, 4]
+
+
+def test_sandbox_helpers_start_releases_container_when_health_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+
+    class FakeContainer:
+        def stop(self, timeout=10):
+            events.append("stop")
+
+        def remove(self, force=True):
+            events.append("remove")
+
+    fake_docker = ModuleType("docker")
+    fake_docker.from_env = lambda: SimpleNamespace(
+        containers=SimpleNamespace(run=lambda **_kw: FakeContainer())
+    )
+    fake_runner_mod = ModuleType("claw_eval.runner.sandbox_runner")
+    fake_runner_mod.ContainerHandle = lambda **kw: SimpleNamespace(**kw)
+    for mod_name in ("claw_eval", "claw_eval.runner"):
+        pkg = ModuleType(mod_name)
+        pkg.__path__ = []
+        monkeypatch.setitem(sys.modules, mod_name, pkg)
+    monkeypatch.setitem(sys.modules, "claw_eval.runner.sandbox_runner", fake_runner_mod)
+    monkeypatch.setitem(sys.modules, "docker", fake_docker)
+    monkeypatch.setattr(sandbox_helpers.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        sandbox_helpers,
+        "_wait_healthy",
+        lambda _url: (_ for _ in ()).throw(TimeoutError("unhealthy")),
+    )
+
+    with pytest.raises(TimeoutError, match="unhealthy"):
+        sandbox_helpers.start_sandbox_container("img:latest", "run-1", 19001)
+    assert events == ["stop", "remove"]
+
+
+def test_debug_task_cleans_up_container_and_config_on_restart_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    mod = _load_debug_task()
+    task_dir = tmp_path / "T001_debug"
+    task_dir.mkdir()
+    task_yaml = task_dir / "task.yaml"
+    task_yaml.write_text("task_id: T001_debug\nprompt:\n  text: hi\n", encoding="utf-8")
+
+    iso_cfg = tmp_path / "iso" / "openclaw.json"
+    monkeypatch.setenv("OPENCLAW_CONFIG", str(iso_cfg))
+
+    events: list[tuple[str, object]] = []
+    handle = SimpleNamespace(run_id="dbg-1", sandbox_url="http://127.0.0.1:19002")
+    runner = SimpleNamespace(
+        start_container=lambda run_id: handle,
+        inject_files=lambda _h, _td, task_dir: 0,
+        stop_container=lambda h: events.append(("stop_container", h.run_id)),
+    )
+    for mod_name, attrs in (
+        ("claw_eval", {"__path__": []}),
+        ("claw_eval.config", {"SandboxConfig": lambda image: SimpleNamespace(image=image)}),
+        ("claw_eval.models", {"__path__": []}),
+        (
+            "claw_eval.models.task",
+            {"TaskDefinition": SimpleNamespace(from_yaml=lambda _p: SimpleNamespace(sandbox_files=[]))},
+        ),
+        ("claw_eval.runner", {"__path__": []}),
+        ("claw_eval.runner.sandbox_runner", {"SandboxRunner": lambda _c: runner}),
+    ):
+        stub = ModuleType(mod_name)
+        stub.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, mod_name, stub)
+
+    monkeypatch.setattr(mod, "check_gateway", lambda cp: (events.append(("check_gateway", cp)), 18789)[1])
+    monkeypatch.setattr(
+        mod,
+        "configure_tools",
+        lambda ty, sandbox_url=None, config_path=None: (
+            events.append(("configure_tools", config_path)),
+            ("claweval-t001_debug", None, SimpleNamespace(mcp_name="m", sandbox_mcp_name="s")),
+        )[1],
+    )
+    monkeypatch.setattr(mod, "cleanup_mock_services", lambda: events.append(("cleanup_mock_services", None)))
+    monkeypatch.setattr(mod, "reset_services", lambda _ty: None)
+    monkeypatch.setattr(mod, "start_mock_services", lambda _ty, _td: None)
+    monkeypatch.setattr(mod, "restart_gateway", lambda cp, port: (events.append(("restart_gateway", cp)), False)[1])
+    monkeypatch.setattr(mod, "kill_mcp_bridges", lambda ty: events.append(("kill_mcp_bridges", ty)))
+    monkeypatch.setattr(
+        mod,
+        "cleanup_config",
+        lambda context=None, config_path=None: events.append(("cleanup_config", config_path)),
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        mod.run_debug(SimpleNamespace(task=str(task_dir), config=None, sandbox_image=None))
+    assert exc.value.code == 1
+    assert ("check_gateway", str(iso_cfg)) in events
+    assert ("configure_tools", str(iso_cfg)) in events
+    assert ("stop_container", "dbg-1") in events
+    assert ("kill_mcp_bridges", str(task_yaml)) in events
+    assert ("cleanup_config", str(iso_cfg)) in events
+    assert ("cleanup_mock_services", None) in events
