@@ -20,6 +20,7 @@ traceback from a valid-JSON non-object input breaks that retry contract.
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -103,6 +104,20 @@ class TestCheckShape(unittest.TestCase):
             cfg.write_text(VALID_OBJECT, encoding="utf-8")
             r = _run("--check", str(cfg))
             self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_trailing_separator_does_not_bypass_non_object_refusal(self):
+        for name, bad in NON_OBJECT_SHAPES.items():
+            with self.subTest(shape=name), tempfile.TemporaryDirectory() as tmp:
+                cfg = Path(tmp) / "config.json"
+                cfg.write_text(bad, encoding="utf-8")
+                trailing = f"{cfg}{os.sep}"
+                for args in ((VALID_OBJECT, "--merge", trailing), ("--check", trailing)):
+                    r = _run(*args)
+                    self.assertEqual(r.returncode, 1, r.stderr)
+                    self.assertIn("Config path must be a file path, not a directory", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+                    self.assertEqual(r.stdout, "")
+                    self.assertEqual(cfg.read_text(encoding="utf-8"), bad)
 
 
 if __name__ == "__main__":

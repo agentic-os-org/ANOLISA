@@ -159,6 +159,17 @@ def _try_merge_lock(target: str) -> int:
     return fd
 
 
+def _reject_trailing_separator(config_path: str) -> None:
+    """Reject directory-style paths before realpath() strips trailing separators."""
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    if config_path.endswith(separators):
+        print(
+            f"ERROR: Config path must be a file path, not a directory: {config_path}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
 def merge(json_str, config_path):
     """Parse input JSON, merge mcpServers into existing config, write back.
 
@@ -169,6 +180,7 @@ def merge(json_str, config_path):
     if not config_path:
         print("ERROR: Config path is required", file=sys.stderr)
         sys.exit(1)
+    _reject_trailing_separator(config_path)
 
     try:
         new = json.loads(
@@ -380,6 +392,7 @@ def _merge_locked(new: dict, config_path: str, target: str) -> dict:
 
 def check(config_path):
     """Validate an existing config file."""
+    _reject_trailing_separator(config_path)
     if not os.path.exists(config_path):
         print(f"ERROR: File not found: {config_path}", file=sys.stderr)
         sys.exit(1)
