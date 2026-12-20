@@ -19,6 +19,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 import yaml
@@ -377,29 +378,45 @@ def test_trial_report_directory_is_literal(
     assert json.loads((reports / "expected_0000.json").read_text())["task_id"] == "expected"
 
 
-@pytest.mark.parametrize("passed", [True, False])
-def test_conflicting_grade_is_isolated(reporter, tmp_path, monkeypatch, passed):
+@pytest.mark.parametrize(
+    ("invalid_fields", "expected_field"),
+    [
+        ({"task_id": "notes", "passed": True}, "task_id"),
+        ({"task_id": "notes", "passed": False}, "task_id"),
+        ({"passed": "false"}, "passed"),
+        ({"passed": 1}, "passed"),
+        ({"passed": 0}, "passed"),
+        ({"passed": None}, "passed"),
+        ({}, "passed"),
+    ],
+)
+def test_invalid_grade_is_isolated(
+    reporter: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_fields: dict[str, object],
+    expected_field: str,
+) -> None:
     tasks = tmp_path / "tasks"
     tasks.mkdir()
     reports = tmp_path / "reports"
     traces = tmp_path / "traces"
     traces.mkdir()
     for name, fields in (
-        ("calendar", {"task_id": "notes", "passed": passed}),
-        ("notes", {"task_id": "notes"}),
-        ("legacy", {}),
+        ("calendar", invalid_fields),
+        ("notes", {"task_id": "notes", "passed": True}),
+        ("legacy", {"passed": True}),
     ):
         grade = {
             "type": "grading_result",
-            "passed": True,
             "task_score": 1,
             "scores": {"accuracy": 1},
             **fields,
         }
         (traces / f"{name}_ab12.jsonl").write_text(json.dumps(grade))
 
-    def unexpected_call(*args):
-        pytest.fail("A conflicting grade must not reach the classifier")
+    def unexpected_call(*args: object) -> None:
+        pytest.fail("An invalid grade must not reach the classifier")
 
     monkeypatch.setattr(reporter, "llm_classify_failure", unexpected_call)
     if hasattr(reporter, "process_one_trace"):
@@ -428,4 +445,4 @@ def test_conflicting_grade_is_isolated(reporter, tmp_path, monkeypatch, passed):
     bad = results["calendar_ab12"]
     assert bad["status"] == "error"
     assert bad["scores"] == {} and bad["task_score"] == 0
-    assert "task_id" in bad["failure_reason"][0]["message"]
+    assert expected_field in bad["failure_reason"][0]["message"]
