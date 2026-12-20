@@ -30,8 +30,13 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
 
+def _abspath_path(path: Path) -> Path:
+    """Normalize a path to absolute form without resolving symlinks."""
+    return Path(os.path.abspath(os.fspath(path)))
+
+
 # 用户缓存目录
-USER_CACHE_DIR = Path.home() / ".cache" / "anolisa"
+USER_CACHE_DIR = _abspath_path(Path.home()) / ".cache" / "anolisa"
 
 # 文档缓存目录
 CACHE_DIR = USER_CACHE_DIR / "skills" / "anolisa-guide" / "reference"
@@ -55,8 +60,9 @@ def acquire_dir_lock(lock_dir: Path, timeout: Optional[float] = None) -> Tuple[O
     deadline = time.monotonic() + max(0.0, VENV_LOCK_TIMEOUT if timeout is None else timeout)
     waited = False
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    target = _abspath_path(lock_dir)
     while True:
-        fd = os.open(str(lock_dir), flags)
+        fd = os.open(str(target), flags)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return fd, waited
@@ -75,9 +81,10 @@ def inherited_dir_lock_matches(lock_dir: Path, env_var: str = INHERITED_LOCK_FD_
     raw = os.environ.get(env_var, "").strip()
     if not raw.isdigit():
         return False
+    target = _abspath_path(lock_dir)
     try:
-        fs, ds = os.fstat(int(raw)), os.lstat(str(lock_dir))
-    except OSError:
+        fs, ds = os.fstat(int(raw)), os.lstat(str(target))
+    except (OSError, OverflowError, ValueError):
         return False
     return fs.st_dev == ds.st_dev and fs.st_ino == ds.st_ino
 
