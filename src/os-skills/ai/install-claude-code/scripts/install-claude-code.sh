@@ -54,10 +54,10 @@ command_exists() { command -v "$1" &>/dev/null; }
 node_version_ok() {
   if ! command_exists node; then return 1; fi
   local ver
-  ver=$(node --version 2>/dev/null | sed 's/v//')
-  local major
-  major=$(echo "$ver" | cut -d. -f1)
-  [[ "$major" -ge 18 ]]
+  ver=$(node --version 2>/dev/null) || return 1
+  ver="${ver#v}"
+  local major="${ver%%.*}"
+  [[ "$major" =~ ^[0-9]+$ ]] && (( 10#$major >= 18 ))
 }
 
 ensure_path() {
@@ -91,7 +91,9 @@ check_alinux() {
   # Also accept "anolis" (AnolisOS) and generic "rhel"/"centos" 9 as compatible
   case "$os_id" in
     alinux)
-      if [[ "$os_version" -lt 4 ]]; then
+      if [[ ! "$os_version" =~ ^[0-9]+$ ]]; then
+        warn "Detected Alinux with non-numeric VERSION_ID '$os_version' — this script targets Alinux 4+."
+      elif (( 10#$os_version < 4 )); then
         warn "Detected Alinux $os_version — this script targets Alinux 4+."
       else
         ok "Alinux $os_version detected."
