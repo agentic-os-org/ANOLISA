@@ -331,6 +331,26 @@ class QwenPawSetupHardeningTestCase(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT CLOBBER\n")
 
+    def test_rejects_symlinked_qwenpaw_pid_and_writes_regular_pid_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home, stubs, external = tmp / "home", tmp / "stubs", tmp / "external-pid.txt"
+            qwenpaw_dir = home / ".qwenpaw"
+            qwenpaw_dir.mkdir(parents=True)
+            _create_stubs(stubs)
+            external.write_text("DO NOT CLOBBER\n", encoding="utf-8")
+            pid_file = qwenpaw_dir / "qwenpaw.pid"
+            pid_file.symlink_to(external)
+            self.assertNotEqual(self._run_setup(home, stubs, "sk-testkey", "ding123", "secok").returncode, 0)
+            self.assertEqual(external.read_text(encoding="utf-8"), "DO NOT CLOBBER\n")
+            pid_file.unlink()
+            pid_file.write_text("stale-malformed-pid\n", encoding="utf-8")
+            pid_file.chmod(0o644)
+            ok = self._run_setup(home, stubs, "sk-testkey", "ding123", "secok")
+            self.assertEqual(ok.returncode, 0, msg=ok.stdout + ok.stderr)
+            self.assertEqual(_mode_of(pid_file), 0o600)
+            self.assertTrue(int(pid_file.read_text(encoding="utf-8").strip()) > 1 and not list(qwenpaw_dir.glob(".qwenpaw.pid.*")))
+
 
 if __name__ == "__main__":
     unittest.main()

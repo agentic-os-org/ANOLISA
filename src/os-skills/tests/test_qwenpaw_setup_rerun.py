@@ -119,6 +119,17 @@ class QwenPawSetupRerunTests(unittest.TestCase):
         self.assertIn("local:app", events)
         self.assertTrue((self.home / ".bashrc").is_file())
 
+    def test_rerun_records_pid_file_without_invoking_pgrep(self):
+        self.make_qwenpaw(self.local_bin / "qwenpaw", "local")
+        write_stub(self.stubs / "pgrep", 'echo unexpected-pgrep >> "$EVENT_LOG"; exit 0')
+        pid_file = self.home / ".qwenpaw/qwenpaw.pid"
+        for _ in range(2):
+            self.log.write_text("", encoding="utf-8")
+            events = self.run_setup()
+            self.assertNotIn("unexpected-pgrep", events)
+            self.assertTrue(pid_file.is_file() and not pid_file.is_symlink())
+            self.assertGreater(int(pid_file.read_text(encoding="utf-8").strip()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
