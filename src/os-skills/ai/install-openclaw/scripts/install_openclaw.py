@@ -339,7 +339,42 @@ def normalize_region(value):
 
 
 def strip_provider_prefix(model_id):
-    return model_id.split("/", 1)[1] if "/" in model_id else model_id
+    value = model_id.strip()
+    return value.split("/", 1)[1].strip() if "/" in value else value
+
+
+def validate_provider_id(value, flag="--provider-id"):
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = value.strip()
+    if not normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: provider ID must not be empty or whitespace-only. "
+            f"Pass a plain identifier such as 'bailian' or omit {flag} for the plan default."
+        )
+    if "/" in normalized:
+        raise SystemExit(
+            f"Invalid value for {flag}: provider ID {normalized!r} must not contain '/'. "
+            "Pass the provider name only without a model suffix."
+        )
+    return normalized
+
+
+def validate_model_id(value, flag):
+    if not isinstance(value, str):
+        raise SystemExit(f"Invalid value for {flag}: expected a non-empty string, got {value!r}.")
+    normalized = strip_provider_prefix(value)
+    if not normalized:
+        if "/" in value:
+            raise SystemExit(
+                f"Invalid value for {flag}: model ID segment is empty after stripping "
+                f"the provider prefix from {value!r}. Pass '<model>' or '<provider>/<model>'."
+            )
+        raise SystemExit(
+            f"Invalid value for {flag}: model ID must not be empty or whitespace-only "
+            f"(got {value!r}). Pass '<model>' or '<provider>/<model>'."
+        )
+    return normalized
 
 
 def resolve_api_key(args, plan):
@@ -447,14 +482,13 @@ def build_config(args):
     billing = normalize_billing(args.billing)
     region = normalize_region(args.region)
     plan = BILLING_PLANS[billing]
-    provider_id = args.provider_id or plan["provider_id"]
+    provider_id = validate_provider_id(plan["provider_id"] if args.provider_id is None or args.provider_id == "" else args.provider_id)
+    model_id = validate_model_id(plan["default_model"] if args.model_id is None or args.model_id == "" else args.model_id, "--model-id")
+    extra_models = [validate_model_id(m, "--extra-model") for m in args.extra_model]
     base_url = resolve_base_url(args, plan, region)
     api_key = resolve_api_key(args, plan)
     validate_api_key_for_billing(billing, api_key, plan)
-    model_id = strip_provider_prefix(args.model_id or plan["default_model"])
-    model_refs = ordered_unique(
-        [model_id, *(strip_provider_prefix(m) for m in args.extra_model), *plan["models"]]
-    )
+    model_refs = ordered_unique([model_id, *extra_models, *plan["models"]])
 
     primary_ref = f"{provider_id}/{model_id}"
     config = {
