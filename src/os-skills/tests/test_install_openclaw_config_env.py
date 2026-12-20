@@ -618,7 +618,9 @@ class ConfigEnvTestCase(unittest.TestCase):
             },
         ), patch.object(installer, "dependency_precheck", lambda *_: None), patch.object(
             installer, "clear_openclaw_gateway_port", lambda *_: None
-        ), patch.object(installer, "print_gateway_logs", lambda *_: None):
+        ), patch.object(installer, "print_gateway_logs", lambda *_: None), patch.object(
+            installer, "wait_gateway_ready", lambda *_: True
+        ):
             installer.main()
 
         records = [
