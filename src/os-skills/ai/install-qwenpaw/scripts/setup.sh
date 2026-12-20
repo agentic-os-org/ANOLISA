@@ -269,20 +269,84 @@ fi
 
 # ── 步骤 6: 启动服务 ─────────────────────────────────────
 echo "[6/6] 启动服务..."
-
-# 先停掉旧进程（如果有）
-if pgrep -f "qwenpaw app" > /dev/null 2>&1; then
-  echo "  停止已有 QwenPaw 进程..."
-  kill $(pgrep -f "qwenpaw app") 2>/dev/null || true
-  sleep 2
+PID_FILE="$QWENPAW_DIR/qwenpaw.pid"
+if [ -L "$PID_FILE" ] || [ -d "$PID_FILE" ]; then
+  echo "错误: PID 文件不能是符号链接或目录: $PID_FILE" >&2
+  exit 1
 fi
-
 if [ -L "$QWENPAW_DIR/qwenpaw.log" ]; then
   echo "错误: 日志文件不能是符号链接: $QWENPAW_DIR/qwenpaw.log" >&2
   exit 1
 fi
+# 仅停掉上一次由本脚本启动且通过 UID 与命令行校验的 QwenPaw 进程（如果有）
+OLD_QWENPAW_PID="$(python3 - "$PID_FILE" "$$" "$PPID" <<'PY'
+import os, re, stat, subprocess, sys
+from pathlib import Path
+def _is_qwenpaw_app(args_str, argv):
+    tokens = argv if argv is not None else args_str.split()
+    while tokens and os.path.basename(tokens[0]) in ("nohup", "env"):
+        tokens = tokens[1:]
+        while tokens and (tokens[0].startswith("-") or "=" in tokens[0]):
+            stop, tokens = tokens[0] == "--", tokens[2 if tokens[0] in ("-u", "-C", "-S") else 1 :]
+            if stop:
+                break
+    if len(tokens) < 2:
+        return False
+    exe = os.path.basename(tokens[0])
+    if exe == "qwenpaw":
+        return tokens[1] == "app"
+    is_py, is_sh = (exe.lower() in ("python", "pypy3") or exe.lower().startswith("python3")), exe in ("sh", "bash", "dash", "zsh")
+    idx = 1 if (is_py or is_sh) else None
+    while idx is not None and idx < len(tokens) and tokens[idx].startswith("-"):
+        flag = tokens[idx]
+        if flag == "--":
+            idx += 1
+            break
+        idx = None if ((is_py and flag.startswith(("-c", "-m"))) or (is_sh and "c" in flag[1:])) else idx + (2 if ((is_py and flag in ("-W", "-X", "-Q")) or (is_sh and flag == "-o")) else 1)
+    if idx is not None and idx + 1 < len(tokens) and os.path.basename(tokens[idx]) == "qwenpaw" and tokens[idx + 1] == "app":
+        return True
+    if argv is None:
+        # Handle space-containing executable/script paths when ps joins argv with spaces.
+        for j in range(1, len(tokens)):
+            if tokens[j] == "app" and any(os.path.basename(c) == "qwenpaw" and os.path.isfile(c) for c in ([" ".join(tokens[:j])] + ([" ".join(tokens[idx:j])] if idx is not None and idx < j else []))):
+                return True
+    return False
+def _read_process_info(pid):
+    try:
+        proc = subprocess.run(["ps", "-ww", "-o", "uid=,args=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True, check=False)
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
+        parts = lines[0].split(None, 1) if lines else []
+        return (int(parts[0]), parts[1], None) if len(parts) == 2 and parts[0].isdigit() else None
+    except OSError:
+        try:
+            proc_dir = Path("/proc") / str(pid)
+            argv = [arg.decode("utf-8", "surrogateescape") for arg in (proc_dir / "cmdline").read_bytes().split(b"\x00") if arg]
+            return (proc_dir.stat().st_uid, " ".join(argv), argv) if argv else None
+        except OSError:
+            return None
+pid_path, excluded = Path(sys.argv[1]), {os.getpid(), os.getppid(), int(sys.argv[2]), int(sys.argv[3])}
+try:
+    raw_pid = pid_path.read_bytes()[:64].strip() if stat.S_ISREG(os.lstat(pid_path).st_mode) else b""
+except OSError:
+    raw_pid = b""
+if re.fullmatch(rb"[0-9]+", raw_pid) and int(raw_pid) > 1 and int(raw_pid) not in excluded:
+    info = _read_process_info(int(raw_pid))
+    if info is not None and info[0] == os.getuid() and _is_qwenpaw_app(info[1], info[2]):
+        print(int(raw_pid))
+PY
+)"
+if [ -n "$OLD_QWENPAW_PID" ]; then
+  echo "  停止已有 QwenPaw 进程 (PID: $OLD_QWENPAW_PID)..."
+  kill "$OLD_QWENPAW_PID" 2>/dev/null || true
+  sleep 2
+fi
 nohup qwenpaw app --host 0.0.0.0 --port 8088 > "$QWENPAW_DIR/qwenpaw.log" 2>&1 &
 QWENPAW_PID=$!
+tmp_pid="$(mktemp "$QWENPAW_DIR/.qwenpaw.pid.XXXXXX")"
+if ! (chmod 600 "$tmp_pid" && printf '%s\n' "$QWENPAW_PID" > "$tmp_pid" && python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_pid" "$PID_FILE"); then
+  rm -f "$tmp_pid"
+  exit 1
+fi
 echo "  QwenPaw 已启动 (PID: $QWENPAW_PID)"
 echo "  等待服务就绪..."
 sleep 5
@@ -301,6 +365,7 @@ echo "=============================="
 echo ""
 echo "服务地址:  http://localhost:8088/"
 echo "日志文件:  $QWENPAW_DIR/qwenpaw.log"
+echo "PID 文件:  $PID_FILE"
 echo "停止服务:  kill $QWENPAW_PID"
 echo ""
 echo "在钉钉中搜索你的机器人名称即可开始对话。"

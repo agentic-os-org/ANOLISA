@@ -38,6 +38,8 @@ bash scripts/setup.sh sk-76f003xxx dingxxxxx your_secret qwen3-235b-a22b-thinkin
 
 脚本先生成三份 JSON 配置的临时文件，全部写入成功后再逐个替换目标文件。如果模板有误或临时文件写入失败，原有配置会保留。如果替换过程中断，请在重试前核对下方列出的三份配置是否一致。
 
+服务启动后会将进程号原子写入 `~/.qwenpaw/qwenpaw.pid`（权限 `0600`），重跑脚本时仅校验并停止该记录对应的当前用户 `qwenpaw app` 进程，避免全局匹配误停其他进程。
+
 执行前需要先将本 skill 目录上传到服务器，或通过工具将 `scripts/setup.sh` 和 `reference/` 目录写入服务器。
 
 ---
@@ -238,7 +240,7 @@ nohup qwenpaw app --host 0.0.0.0 --port 9090 > ~/.qwenpaw/qwenpaw.log 2>&1 &
 ### 停止服务
 
 ```bash
-kill $(pgrep -f "qwenpaw app")
+kill "$(cat ~/.qwenpaw/qwenpaw.pid)"
 ```
 
 ---
