@@ -50,6 +50,8 @@ If an agent shell appears stuck during gateway startup, use `scripts/install_ope
 
 If the script stops because the gateway port is used by a non-OpenClaw process, ask the user whether to stop that process or choose another port with `--gateway-port`.
 
+Captured output from helper commands (`ps`, `fuser`, `lsof`, `journalctl`, and `openclaw` status or smoke checks) is decoded as UTF-8 with replacement characters (`U+FFFD`), so non-UTF-8 bytes in process arguments or gateway logs will not abort port cleanup or diagnostics.
+
 If `openclaw agent --message ...` prints `EMBEDDED FALLBACK`, do not count the model smoke test as healthy. Rerun the installer first so it can reset stale read-only local operator device state, then check whether the gateway itself is healthy:
 
 ```bash
