@@ -3840,6 +3840,65 @@ fn audit_authorization_failure_does_not_overwrite_a_same_numbered_staged_entry()
 }
 
 #[test]
+fn provider_native_shell_replay_marks_only_its_own_journal_entry() {
+    // #13923: journal ids are display numbers (`req-{n}`) reused by staged
+    // entries that never push into `requests`. The provider-native execution
+    // metadata must land on the entry this replay recorded, never on an
+    // unrelated same-numbered staged entry.
+    let adapter = AdapterInstance::QwenCli(QwenCliAdapter::default());
+    let mut state = InlineState {
+        approval_mode: CoshApprovalMode::Trust,
+        ..InlineState::default()
+    };
+    state.agent_run.active = Some(active_run_with_provider("cosh-core"));
+
+    let staged = RuntimeApprovalRequest {
+        run_id: "run-other".to_string(),
+        ..shell_request(
+            ProviderShellRequestKind::ControlPermission,
+            Some("ctrl-staged"),
+            Some("toolu-other"),
+        )
+    };
+    crate::approval::requests::record_staged_unresolved_request(&mut state, staged);
+    assert_eq!(state.approvals.journal[0].id, "req-1");
+
+    state
+        .control
+        .record_provider_tool_output_delta("run-1", "toolu-staged", "stdout", "done");
+    state
+        .control
+        .mark_provider_shell_transcript_seen("run-1", "toolu-staged");
+    let mut output = Vec::new();
+    render_trusted_tool(
+        &mut state,
+        &[streamed_bash_tool_call()],
+        None,
+        AgentRunOrigin::Standard,
+        &mut output,
+        &adapter,
+    )
+    .expect("render trusted tool");
+
+    assert_eq!(state.approvals.journal.len(), 2);
+    assert_eq!(state.approvals.journal[1].id, "req-1");
+    assert_eq!(
+        state.approvals.journal[1].tool_use_id.as_deref(),
+        Some("toolu-staged")
+    );
+    assert_eq!(
+        state.approvals.journal[1].execution_path,
+        Some("provider_native_shell_tool_execution")
+    );
+    assert_eq!(
+        state.approvals.journal[0].execution_path,
+        Some("staged_unresolved"),
+        "the unrelated same-numbered staged entry must keep its marker"
+    );
+    assert_eq!(state.approvals.journal[0].run_id, "run-other");
+}
+
+#[test]
 fn configured_blank_commands_do_not_auto_approve_invalid_handoffs() {
     for command in [" ", "\t\n", "\r\u{000b}\u{000c}", "\u{00a0}"] {
         let mut config = crate::config::CoshConfig::default();
