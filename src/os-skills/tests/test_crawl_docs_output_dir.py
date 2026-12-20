@@ -311,6 +311,28 @@ class CrawlDocsDefaultOutputDirTests(unittest.TestCase):
             self.assertEqual(rc, 1, "main() must return 1 when summary_error is truthy despite failed_count == 0")
             self.assertTrue(expected.is_dir())
 
+    def test_explicit_blank_or_nul_output_dir_never_falls_back_to_default_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home, workdir = root / "home", root / "work"
+            home.mkdir(); workdir.mkdir()
+            default_cache = home / ".cache" / "anolisa" / "skills" / "anolisa-guide" / "reference"
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(workdir)
+                for bad_value in ("", "   ", "\t\n", "bad\x00dir"):
+                    stderr = io.StringIO()
+                    with self.subTest(output_dir=repr(bad_value)):
+                        with mock.patch.object(Path, "home", return_value=home), mock.patch.object(self.crawl_docs, "crawl_all_docs") as crawl_mock, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                            rc = self.crawl_docs.main(["--output-dir", bad_value])
+                        self.assertEqual(rc, 1, f"main() must reject invalid --output-dir={bad_value!r}")
+                        self.assertIn("--output-dir", stderr.getvalue())
+                        crawl_mock.assert_not_called()
+                        self.assertFalse(default_cache.exists(), "invalid --output-dir must not create default cache dir")
+                        self.assertEqual(list(workdir.iterdir()), [], "invalid --output-dir must not create dirs in cwd")
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

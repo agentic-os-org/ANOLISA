@@ -13,6 +13,7 @@ import html.parser
 import importlib.util
 import io
 import json
+import os
 import runpy
 import sys
 import tempfile
@@ -703,6 +704,25 @@ class CrawlDocsHttpErrorTests(unittest.TestCase):
             )
             self.assertEqual(rc_ok, 0)
             self.assertEqual(err_ok, "")
+
+    def test_main_rejects_blank_whitespace_and_nul_output_dir_without_crawling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            workdir, home = Path(td).resolve() / "cwd", Path(td).resolve() / "home"
+            workdir.mkdir(); home.mkdir()
+            for bad_value in ("", "   ", "\t\n", "bad\x00dir"):
+                stderr, old_cwd = io.StringIO(), os.getcwd()
+                with self.subTest(output_dir=repr(bad_value)):
+                    with mock.patch.object(Path, "home", return_value=home), mock.patch.object(self.crawl_docs.requests, "get") as get_mock, mock.patch.object(sys, "argv", ["crawl_docs.py", "--output-dir", bad_value]), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                        try:
+                            os.chdir(workdir)
+                            rc = self.crawl_docs.main()
+                        finally:
+                            os.chdir(old_cwd)
+                    self.assertEqual(rc, 1, f"expected exit code 1 for invalid --output-dir={bad_value!r}")
+                    self.assertIn("--output-dir", stderr.getvalue())
+                    self.assertNotIn("Traceback", stderr.getvalue())
+                    get_mock.assert_not_called()
+                    self.assertEqual(list(workdir.iterdir()), [], "invalid --output-dir must not create entries in cwd")
 
 
 if __name__ == "__main__":
