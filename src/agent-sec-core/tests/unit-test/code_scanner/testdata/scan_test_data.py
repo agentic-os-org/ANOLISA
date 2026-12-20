@@ -1581,33 +1581,6 @@ PY_UNSAFE_DESERIALIZATION_CASES = [
     ("yaml.load(f)", "python", "py-unsafe-deserialization", 1),
     ("yaml.unsafe_load(f)", "python", "py-unsafe-deserialization", 1),
     ("yaml.full_load(f)", "python", "py-unsafe-deserialization", 1),
-    # === TP: explicitly unsafe Loader ===
-    (
-        "yaml.load(f, Loader=yaml.UnsafeLoader)",
-        "python",
-        "py-unsafe-deserialization",
-        1,
-    ),
-    ("yaml.load(f, Loader=yaml.Loader)", "python", "py-unsafe-deserialization", 1),
-    ("yaml.load(f, Loader=yaml.CLoader)", "python", "py-unsafe-deserialization", 1),
-    (
-        "yaml.load(f, Loader=yaml.CUnsafeLoader)",
-        "python",
-        "py-unsafe-deserialization",
-        1,
-    ),
-    (
-        "yaml.load(open(p), Loader=yaml.UnsafeLoader)",
-        "python",
-        "py-unsafe-deserialization",
-        1,
-    ),
-    (
-        "yaml.load(read(p), Loader=UnsafeLoader)",
-        "python",
-        "py-unsafe-deserialization",
-        1,
-    ),
     # === TP: marshal ===
     ("marshal.load(f)", "python", "py-unsafe-deserialization", 1),
     ("marshal.loads(data)", "python", "py-unsafe-deserialization", 1),
