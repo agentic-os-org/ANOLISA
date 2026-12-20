@@ -91,6 +91,15 @@ def _separate_cell_paragraphs(body):
             previous_paragraph = True
 
 
+def _use_newlines_in_code_blocks(body):
+    """Replace br inside pre with the newline it displays as."""
+    for pre in body.find_all("pre"):
+        for line_break in pre.find_all("br"):
+            # markdownify renders br as two spaces and a newline. In a code block
+            # the spaces are literal and break a shell line ending in a backslash.
+            line_break.replace_with("\n")
+
+
 def _link_base(soup, page_url):
     """Return the URL that relative targets in the served document refer to."""
     # As in browsers, only the first base with an href counts, even if unusable.
@@ -162,6 +171,7 @@ def extract_markdown(html, url, final_url=None):
                 tag[attribute] = resolved
 
     _separate_cell_paragraphs(markdown_body)
+    _use_newlines_in_code_blocks(markdown_body)
 
     # 使用 markdownify 转换
     # heading_style='ATX' 使用 # 标题格式

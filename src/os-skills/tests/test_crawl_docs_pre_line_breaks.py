@@ -1,0 +1,102 @@
+"""Line breaks in cached code blocks must not gain trailing spaces."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+import test_crawl_docs as support  # noqa: E402
+
+
+def _page(body: str) -> str:
+    return f'<h1>Guide</h1><div class="markdown-body">{body}</div>'
+
+
+class PreLineBreakInputTests(unittest.TestCase):
+    """Check the HTML given to markdownify; needs only the standard library."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+
+    def _converter_input(self, body: str):
+        with mock.patch.object(
+            self.crawl_docs, "_convert_guide", return_value="page text"
+        ) as convert:
+            self.assertIsNotNone(self.crawl_docs.extract_markdown(_page(body), "/x"))
+        return support._simple_soup(convert.call_args.args[0])
+
+    def test_breaks_in_pre_become_plain_newlines(self) -> None:
+        for source, expected in (
+            ("<code>run \\<br>  --flag</code>", "run \\\n  --flag"),
+            ("<code>run \\<br/>\t--flag</code>", "run \\\n\t--flag"),
+            ("one<br>two", "one\ntwo"),
+            ("<code><span>a<br></span><span>  b</span></code>", "a\n  b"),
+            ("<code>a<br><br>b\n\n  c  \nd</code>", "a\n\nb\n\n  c  \nd"),
+            ("<code>a\n  b</code>", "a\n  b"),
+        ):
+            with self.subTest(source=source):
+                pre = self._converter_input(f"<pre>{source}</pre>").find("pre")
+                self.assertEqual(pre.get_text(), expected)
+                self.assertEqual(pre.find_all("br"), [])
+
+    def test_breaks_outside_pre_are_left_to_markdownify(self) -> None:
+        body = self._converter_input(
+            "<p>note<br>line</p><p><code>x<br>y</code></p>"
+            "<table><tr><td>a<br>b</td></tr></table><pre>c<br>d</pre>"
+        )
+        for name, count in (("p", 1), ("td", 1), ("pre", 0)):
+            for tag in body.find_all(name):
+                with self.subTest(tag=str(tag)):
+                    self.assertEqual(len(tag.find_all("br")), count)
+
+
+class PreLineBreakMarkdownTests(unittest.TestCase):
+    """Check the saved Markdown with the real converter when it is installed."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crawl_docs = support._load_crawl_docs()
+        if not hasattr(cls.crawl_docs.markdownify, "MarkdownConverter"):
+            raise unittest.SkipTest("requires markdownify and beautifulsoup4")
+
+    def _saved(self, body: str) -> str:
+        page = self.crawl_docs.extract_markdown(_page(body), "/x")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "page.md"
+            self.crawl_docs.save_markdown_file(page, path)
+            return path.read_text(encoding="utf-8")
+
+    def test_saved_shell_continuation_still_runs(self) -> None:
+        for line_break in ("<br>", "<br/>", "\n"):
+            with self.subTest(line_break=line_break):
+                content = self._saved(
+                    f"<pre><code>printf '%s' \\{line_break}  'guide-ok'</code></pre>"
+                )
+                code = content.split("```")[1]
+                self.assertEqual(code, "\nprintf '%s' \\\n  'guide-ok'\n")
+                result = subprocess.run(
+                    ["/bin/sh", "-c", code], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual((result.returncode, result.stdout), (0, "guide-ok"))
+
+    def test_prose_tables_and_long_fences_keep_their_layout(self) -> None:
+        content = self._saved(
+            "<p>note<br>line</p>"
+            "<table><tr><th>h</th><th>i</th></tr>"
+            "<tr><td>a<br>b</td><td><pre>c<br>d</pre></td></tr></table>"
+            "<pre><code>```<br>    x<br>```</code></pre>"
+        )
+        self.assertIn("note  \nline", content)
+        self.assertIn("| a b | ``` c d ``` |", content)
+        self.assertIn("````\n```\n    x\n```\n````", content)
+
+
+if __name__ == "__main__":
+    unittest.main()
