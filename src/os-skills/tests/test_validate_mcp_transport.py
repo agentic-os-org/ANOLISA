@@ -237,6 +237,30 @@ class TransportValidationTests(unittest.TestCase):
         self.assertNotIn("[working]", result.stderr)
         self.assertNotIn("OK:", result.stdout)
 
+    def test_merge_and_check_match_diagnostics_for_invalid_env_and_headers(self) -> None:
+        servers = {
+            "env-list": {"command": "npx", "env": ["FOO=bar"]},
+            "env-int": {"command": "npx", "env": {"PORT": 8080}},
+            "hdr-null": {"httpUrl": "https://example.com/mcp", "headers": None},
+            "hdr-nul": {"url": "https://example.com/sse", "headers": {"X-Key": "a\x00b"}},
+            "ok-server": {"command": "npx", "env": {"TOKEN": "$TOK"}},
+        }
+        expected = self.run_check(servers)
+        self.assertEqual(expected.returncode, 1)
+        self.assertNotIn("[ok-server]", expected.stderr)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"mcpServers":{"keep":{"command":"echo"}}}\n'
+            path.write_bytes(original)
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, expected.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
 
 if __name__ == "__main__":
     unittest.main()

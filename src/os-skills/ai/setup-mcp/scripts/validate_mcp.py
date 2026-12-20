@@ -514,6 +514,35 @@ def _valid_remote_address(value: str) -> bool:
     )
 
 
+def _check_string_map(name: str, field: str, mapping) -> bool:
+    """Validate optional env/headers mappings without echoing secret values."""
+    if not isinstance(mapping, dict):
+        print(
+            f"ERROR: [{name}] {field} must be a JSON object "
+            f"(got {type(mapping).__name__})",
+            file=sys.stderr,
+        )
+        return False
+    has_non_string = False
+    has_nul = False
+    for key, value in mapping.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            has_non_string = True
+        elif "\x00" in key or "\x00" in value:
+            has_nul = True
+    if has_non_string:
+        print(
+            f"ERROR: [{name}] {field} keys and values must be strings",
+            file=sys.stderr,
+        )
+    if has_nul:
+        print(
+            f"ERROR: [{name}] {field} must not contain NUL",
+            file=sys.stderr,
+        )
+    return not (has_non_string or has_nul)
+
+
 def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
@@ -568,6 +597,12 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 print(
                     f"ERROR: [{name}] args must be an array of strings", file=sys.stderr
                 )
+                ok = False
+
+        for map_field in ("env", "headers"):
+            if map_field in cfg and not _check_string_map(
+                name, map_field, cfg[map_field]
+            ):
                 ok = False
 
         if warn_unsupported:

@@ -354,6 +354,30 @@ class TestValidateMcpHardening(unittest.TestCase):
                 self.assertEqual(target.read_text(encoding="utf-8"), bad_doc)
                 self.assertEqual(list(Path(tmp).iterdir()), [target])
 
+    def test_merge_rejects_invalid_env_and_headers_without_backup_or_mkdir(self) -> None:
+        bad_payloads = [
+            {"mcpServers": {"bad": {"command": "node", "env": ["K=V"]}}},
+            {"mcpServers": {"bad": {"command": "node", "env": {"K": 123}}}},
+            {"mcpServers": {"bad": {"httpUrl": "https://mcp.example/v1", "headers": "raw"}}},
+            {"mcpServers": {"bad": {"httpUrl": "https://mcp.example/v1", "headers": {"Auth": "v\x00"}}}},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = Path(tmp) / "missing_dir" / "mcp.json"
+            for payload in bad_payloads:
+                with self.subTest(payload=payload):
+                    res = _run(json.dumps(payload), "--merge", str(nested))
+                    self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                    self.assertIn("ERROR: [bad]", res.stderr)
+                    self.assertFalse(nested.parent.exists())
+
+            broken = Path(tmp) / "broken.json"
+            broken.write_bytes(b"{not-json")
+            res = _run(json.dumps(bad_payloads[0]), "--merge", str(broken))
+            self.assertEqual(res.returncode, 1)
+            self.assertNotIn("WARNING:", res.stderr)
+            self.assertEqual(broken.read_bytes(), b"{not-json")
+            self.assertEqual(list(Path(tmp).glob("broken.json.bak*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
