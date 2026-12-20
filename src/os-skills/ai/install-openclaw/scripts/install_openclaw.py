@@ -1077,6 +1077,8 @@ def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, captu
         timeout=timeout,
         capture_output=capture_output,
         text=capture_output,
+        encoding="utf-8" if capture_output else None,
+        errors="replace" if capture_output else None,
     )
 
 
@@ -1115,6 +1117,8 @@ def command_output(cmd):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=8,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
@@ -1468,6 +1472,8 @@ def process_command(pid):
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):

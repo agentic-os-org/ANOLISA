@@ -321,6 +321,30 @@ class OpenClawCommandResolutionTest(unittest.TestCase):
         self.assertEqual(proc.stdout, "from-custom-env")
         self.assertTrue(custom_tool.is_file())
 
+    def test_fallback_commands_replace_invalid_utf8_output(self) -> None:
+        """Fallback-resolved ps and openclaw binaries must survive non-UTF-8 stdout/stderr."""
+        ps_bin = self._write_exe(self.fallback_bin, "ps", "#!/bin/sh\nprintf 'openclaw-gateway --label \\377\\376\\n'\n")
+        openclaw_bin = self._write_exe(
+            self.fallback_bin,
+            "openclaw",
+            "#!/bin/sh\nprintf 'status-\\377\\376\\n'\nprintf 'warn-\\377\\376\\n' >&2\n",
+        )
+        mapping = {"ps": str(ps_bin), "openclaw": str(openclaw_bin)}
+        with (
+            mock.patch.dict(os.environ, {"PATH": str(self.empty_path)}),
+            mock.patch.object(self.installer, "find_command", side_effect=lambda name, *a, **kw: mapping.get(name, "")),
+        ):
+            self.assertEqual(
+                self.installer.process_command(4242),
+                "openclaw-gateway --label \ufffd\ufffd",
+                "process_command() must decode non-UTF-8 ps command lines with U+FFFD",
+            )
+            with redirect_stdout(io.StringIO()):
+                proc = self.installer.run_command(["openclaw", "gateway", "status"], check=False, capture_output=True)
+            self.assertEqual(proc.returncode, 0, "captured run_command() must preserve exit status")
+            self.assertEqual(proc.stdout, "status-\ufffd\ufffd\n", "captured stdout must replace invalid UTF-8 bytes")
+            self.assertEqual(proc.stderr, "warn-\ufffd\ufffd\n", "captured stderr must replace invalid UTF-8 bytes")
+
 
 if __name__ == "__main__":
     unittest.main()
