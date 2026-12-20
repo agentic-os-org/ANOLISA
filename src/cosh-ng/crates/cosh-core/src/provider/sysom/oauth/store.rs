@@ -716,11 +716,15 @@ impl OAuthStore {
         Ok(true)
     }
 
-    /// Reads the refresh token only while the generation is still current.
+    /// Reads the refresh token only while the generation is still current and
+    /// the user selection still points at it; a deselected state must not hand
+    /// out a refresh token any more than `load_login_refresh` does.
     pub fn load_refresh(&self, generation: u64) -> Result<Option<String>, OAuthError> {
         let state = self.read_state()?;
         match state.active {
-            Some(login) if login.generation == generation => self.backend.get(&login.slot),
+            Some(login) if state.selected && login.generation == generation => {
+                self.backend.get(&login.slot)
+            }
             _ => Ok(None),
         }
     }
@@ -1187,6 +1191,33 @@ mod tests {
         assert_eq!(
             store.load_refresh(1).unwrap().as_deref(),
             Some("old-refresh")
+        );
+    }
+
+    #[test]
+    fn load_refresh_returns_none_once_the_login_is_deselected() {
+        let (_dir, backend, store) = store();
+        let (login, _) = store
+            .commit_login(&store.read_state().unwrap(), "client-1", "refresh-1", None)
+            .unwrap();
+        assert_eq!(
+            store.load_refresh(login.generation).unwrap().as_deref(),
+            Some("refresh-1")
+        );
+
+        let mut deselected = store.read_state().unwrap();
+        deselected.selected = false;
+        fs::write(
+            store.state_path(),
+            serde_json::to_string(&deselected).unwrap(),
+        )
+        .unwrap();
+
+        assert!(store.load_refresh(login.generation).unwrap().is_none());
+        assert_eq!(
+            backend.get(&login.slot).unwrap().as_deref(),
+            Some("refresh-1"),
+            "a deselected pointer leaves the slot untouched"
         );
     }
 
