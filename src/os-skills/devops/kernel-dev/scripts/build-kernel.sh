@@ -355,12 +355,22 @@ build_upstream() {
 install_kernel() {
     step "Installing Kernel"
     
-    local method="$1"
+    local method="${1:-}"
     validate_log_file
     
     if [ "$method" = "srpm" ]; then
+        local rpm_dir="$OUTPUT_DIR/RPMS/$ARCH"
+        local had_nullglob=0
+        shopt -q nullglob && had_nullglob=1
+        shopt -s nullglob
+        local -a rpms=("$rpm_dir/"kernel-*.rpm)
+        [ "$had_nullglob" -eq 1 ] || shopt -u nullglob
+        if [ "${#rpms[@]}" -eq 0 ]; then
+            error "No kernel RPM packages found in $rpm_dir/"
+            exit 1
+        fi
         info "Installing RPM packages..."
-        $SUDO_CMD rpm -ivh "$OUTPUT_DIR/RPMS/$ARCH/"kernel-*.rpm 2>&1 | tee -a "$LOG_FILE"
+        $SUDO_CMD rpm -ivh "${rpms[@]}" 2>&1 | tee -a "$LOG_FILE"
         
         info "Updating GRUB2 configuration..."
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
@@ -377,6 +387,10 @@ install_kernel() {
         fi
         validate_upstream_version "$kernel_ver"
         local src_dir="$WORK_DIR/linux-$kernel_ver"
+        if [ ! -d "$src_dir" ]; then
+            error "Kernel source directory not found: $src_dir"
+            exit 1
+        fi
         
         cd "$src_dir"
         
@@ -390,6 +404,10 @@ install_kernel() {
         $SUDO_CMD grub2-mkconfig -o /boot/grub2/grub.cfg 2>&1 | tee -a "$LOG_FILE"
         
         success "Upstream kernel installed"
+    else
+        error "Unknown install method: $method"
+        usage
+        exit 1
     fi
     
     info "Reboot to use new kernel: sudo reboot"

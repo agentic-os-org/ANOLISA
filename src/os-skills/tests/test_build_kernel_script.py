@@ -139,6 +139,30 @@ class BuildKernelScriptTestCase(unittest.TestCase):
                 [f"{tmp}/work/linux-6.13.4", f"{tmp}/work/linux-6.14.1"],
             )
 
+    def test_install_kernel_rejects_unknown_method_and_missing_upstream_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            marker = tmp / "invoked.log"
+            common = (
+                f'set -eo pipefail; nproc() {{ echo 2; }}; source "{SCRIPT}"; WORK_DIR="{tmp}/work"; '
+                f'LOG_FILE="{tmp}/install.log"; SUDO_CMD=""; '
+                f'rpm() {{ echo "rpm $*" >> "{marker}"; }}; '
+                f'make() {{ echo "make $*" >> "{marker}"; }}; '
+                f'grub2-mkconfig() {{ echo "grub2 $*" >> "{marker}"; }}; '
+            )
+            bad = self._run_bash(common + 'install_kernel "invalid"')
+            bad_out = bad.stdout + bad.stderr
+            self.assertEqual(bad.returncode, 1, msg=bad_out)
+            self.assertIn("Unknown install method: invalid", bad_out)
+            self.assertIn("Usage:", bad.stdout)
+            self.assertFalse(marker.exists())
+
+            missing = self._run_bash(common + 'install_kernel "upstream" "6.14.9"')
+            missing_out = missing.stdout + missing.stderr
+            self.assertEqual(missing.returncode, 1, msg=missing_out)
+            self.assertIn(f"Kernel source directory not found: {tmp / 'work' / 'linux-6.14.9'}", missing_out)
+            self.assertFalse(marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
