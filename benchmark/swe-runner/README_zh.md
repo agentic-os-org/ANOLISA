@@ -170,6 +170,8 @@ swe-runner run \
 2. `--filter`
 3. `--slice`
 
+命令行会在检查智能体环境或加载数据集之前，验证 `--filter` 中的 Python 正则表达式语法。
+
 示例：
 
 ```bash

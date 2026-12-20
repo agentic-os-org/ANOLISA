@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -162,6 +163,12 @@ def build_run_settings(
         raise CommandUsageError(f"--tokenless is not supported by agent '{agent}'")
     if headroom and not agent_supports_run_option(agent, HEADROOM_RUN_OPTION):
         raise CommandUsageError(f"--headroom is not supported by agent '{agent}'")
+
+    if filter_regex:
+        try:
+            re.compile(filter_regex)
+        except (re.error, OverflowError, RecursionError) as exc:
+            raise CommandUsageError("Invalid --filter regular expression") from exc
 
     if instances_file is not None and instance_id is not None:
         raise CommandUsageError("--instances-file and --instance-id are mutually exclusive")
