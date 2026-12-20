@@ -13,6 +13,7 @@ from codecs import BOM_UTF8
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.dont_write_bytecode = True
 
@@ -122,6 +123,32 @@ class TestOpenClawDeviceJsonUtf8Bom(unittest.TestCase):
                     self.ioc.clear_cached_operator_device_auth(self.args)
                 self.assertFalse(self.device_auth.exists())
                 self.assertEqual(self.device_auth_bak.read_bytes(), raw)
+
+    def test_bom_helpers_skip_exists_and_handle_permission_error(self) -> None:
+        paired_raw = BOM_UTF8 + b'{"ro-op":{"role":"operator","scopes":["operator.read"]}}'
+        auth_raw = BOM_UTF8 + b'{"tokens":{"operator":{"scopes":["operator.write"]}}}'
+        self.paired.write_bytes(paired_raw)
+        self.device_auth.write_bytes(auth_raw)
+        no_stat = mock.patch.object(Path, "exists", side_effect=AssertionError("exists() called"))
+        with no_stat, redirect_stdout(io.StringIO()):
+            self.assertTrue(self.ioc.cached_operator_has_write_scope(self.args))
+            self.ioc.clear_read_only_operator_pairings(self.args)
+            self.ioc.clear_cached_operator_device_auth(self.args)
+        self.assertEqual(json.loads(self.paired.read_text(encoding="utf-8")), {})
+        self.assertEqual(json.loads(self.device_auth.read_text(encoding="utf-8")), {"tokens": {}})
+
+        err = PermissionError(13, "Permission denied")
+        self.paired.write_bytes(paired_raw)
+        self.device_auth.write_bytes(auth_raw)
+        with mock.patch.object(Path, "exists", side_effect=err), mock.patch.object(
+            Path, "read_text", side_effect=err
+        ), mock.patch.object(Path, "read_bytes", side_effect=err):
+            self.assertIsNone(self.ioc.clear_read_only_operator_pairings(self.args))
+            self.assertFalse(self.ioc.cached_operator_has_write_scope(self.args))
+            self.assertIsNone(self.ioc.clear_cached_operator_device_auth(self.args))
+        self.assertEqual(self.paired.read_bytes(), paired_raw)
+        self.assertEqual(self.device_auth.read_bytes(), auth_raw)
+        self.assertFalse(self.device_auth_bak.exists())
 
 
 if __name__ == "__main__":

@@ -1621,8 +1621,6 @@ def device_operator_scopes(device):
 
 def clear_read_only_operator_pairings(args):
     path = paired_devices_path(args)
-    if not path.exists():
-        return
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -1649,8 +1647,6 @@ def clear_read_only_operator_pairings(args):
 
 def cached_operator_has_write_scope(args):
     path = device_auth_path(args)
-    if not path.exists():
-        return False
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -1670,8 +1666,6 @@ def cached_operator_has_write_scope(args):
 
 def clear_cached_operator_device_auth(args):
     path = device_auth_path(args)
-    if not path.exists():
-        return
     try:
         raw = path.read_bytes()
     except OSError:
