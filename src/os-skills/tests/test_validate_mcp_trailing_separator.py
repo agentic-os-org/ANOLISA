@@ -176,6 +176,29 @@ class TestValidateMcpTrailingSeparator(unittest.TestCase):
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("OK: 2 server(s)", checked.stdout)
 
+    def test_blank_and_nul_paths_fail_before_separator_guard(self) -> None:
+        module = _load_module()
+        cases = (
+            ("   ", "ERROR: Config path is required"),
+            ("\t\n ", "ERROR: Config path is required"),
+            (f"settings\x00.json{os.sep}", "ERROR: Config path must not contain NUL bytes"),
+        )
+        with mock.patch.object(module, "_reject_trailing_separator") as sep_mock:
+            for bad_path, expected in cases:
+                for fn, call_args in (
+                    (module.merge, (VALID_PAYLOAD, bad_path)),
+                    (module.check, (bad_path,)),
+                ):
+                    with self.subTest(fn=fn.__name__, bad_path=bad_path):
+                        stderr = io.StringIO()
+                        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                            with self.assertRaises(SystemExit) as raised:
+                                fn(*call_args)
+                        self.assertEqual(raised.exception.code, 1)
+                        self.assertIn(expected, stderr.getvalue())
+                        self.assertNotIn("Traceback", stderr.getvalue())
+            sep_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
