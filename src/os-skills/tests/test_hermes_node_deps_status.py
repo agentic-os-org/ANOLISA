@@ -65,6 +65,40 @@ npx() { return 0; }
         self.assertNotIn("WARN: npm install failed", output)
         self.assertNotIn("WARN: TUI npm install failed", output)
 
+    def test_check_node_probe_controls_install_node_deps_execution(self) -> None:
+        source = SCRIPT.read_text(encoding="utf-8")
+        check_start, deps_start = source.index("check_node() {"), source.index("install_node_deps() {")
+        check_fn = source[check_start : source.index("\n}", check_start) + 2]
+        deps_fn = source[deps_start : source.index("\n}", deps_start) + 2]
+        for managed_works in (False, True):
+            with self.subTest(managed_works=managed_works), tempfile.TemporaryDirectory() as directory:
+                root, bindir, project, managed_bin = Path(directory), Path(directory) / "bin", Path(directory) / "app", Path(directory) / ".hermes/node/bin"
+                for folder in (bindir, managed_bin, project / "ui-tui"):
+                    folder.mkdir(parents=True, exist_ok=True)
+                for pkg_json in (project / "package.json", project / "ui-tui" / "package.json"):
+                    pkg_json.write_text("{}", encoding="utf-8")
+                for target, body in (
+                    (bindir / "node", "#!/bin/sh\necho broken shim >&2\nexit 127\n"), (bindir / "npm", "#!/bin/sh\necho BROKEN_PATH_NPM\nexit 99\n"),
+                    (managed_bin / "node", '#!/bin/sh\necho "v22.14.0"\n' if managed_works else "#!/bin/sh\nexit 1\n"), (managed_bin / "npm", "#!/bin/sh\necho MANAGED_NPM_OK\nexit 0\n"),
+                ):
+                    target.write_text(body, encoding="utf-8")
+                    target.chmod(0o755)
+                script = (
+                    'set -e\nlog_info() { echo "INFO: $*"; }; log_warn() { echo "WARN: $*"; }; log_success() { echo "SUCCESS: $*"; }\n'
+                    f"install_node() {{ HAS_NODE=false; }}\n{check_fn}\n{deps_fn}\ncheck_node\ninstall_node_deps\n"
+                )
+                env = {"HOME": str(root), "HERMES_HOME": str(root / ".hermes"), "PATH": str(bindir), "INSTALL_DIR": str(project), "INSTALL_MINIMAL": "false", "DISTRO": "ubuntu", "NODE_VERSION": "22", "HAS_NODE": "true", "NPM_REGISTRY": "https://mirror.example.invalid/"}
+                result = subprocess.run(["/bin/bash", "-c", script], cwd=root, env=env, text=True, capture_output=True, timeout=10, check=False)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("BROKEN_PATH_NPM", result.stdout)
+                if managed_works:
+                    self.assertIn("SUCCESS: Node.js v22.14.0 found (Hermes-managed)", result.stdout)
+                    self.assertIn("MANAGED_NPM_OK", result.stdout)
+                    self.assertIn("SUCCESS: Node.js dependencies installed", result.stdout)
+                else:
+                    self.assertNotIn("MANAGED_NPM_OK", result.stdout)
+                    self.assertNotIn("SUCCESS: Node.js dependencies installed", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
