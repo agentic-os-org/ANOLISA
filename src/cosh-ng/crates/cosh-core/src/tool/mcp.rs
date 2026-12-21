@@ -363,7 +363,7 @@ fn print_json(value: &impl Serialize) -> Result<(), String> {
 }
 
 fn print_server_list(config: &CoreConfig, workspace_root: &std::path::Path) -> Result<(), String> {
-    let disabled = state::load_disabled(MCP_SERVERS_STATE);
+    let disabled = state::load_disabled_checked(MCP_SERVERS_STATE)?;
     let trusted = trust::load_trusted();
     let mut servers = Vec::new();
     for (server, server_config) in &config.mcp.servers {
@@ -398,7 +398,7 @@ async fn inspect_server(
     } else {
         None
     };
-    if !allow_disconnected && state::load_disabled(MCP_SERVERS_STATE).contains(server) {
+    if !allow_disconnected && state::load_disabled_checked(MCP_SERVERS_STATE)?.contains(server) {
         return Err(format!(
             "MCP server '{server}' is disconnected; run 'cosh-core mcp connect {server}'"
         ));
@@ -1907,6 +1907,38 @@ done
             .await
             .unwrap();
         assert_eq!(refreshed.action, "refreshed");
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::await_holding_lock,
+        reason = "the process-wide test environment must remain isolated while the client connects"
+    )]
+    async fn corrupt_disconnect_state_blocks_list_and_inspect() {
+        let _lock = crate::state::TEST_STATE_LOCK.lock().unwrap();
+        let states = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _states_dir = EnvVarGuard::set("COSH_STATES_DIR", states.path());
+        let _home_dir = EnvVarGuard::set("HOME", home.path());
+        let marker = home.path().join("spawned");
+        let (_dir, server) = fake_server(&format!(
+            "#!/bin/sh\ntouch '{}'\nexit 1\n",
+            marker.display()
+        ));
+        let mut config = CoreConfig::default();
+        config.mcp.servers.insert("fake".to_string(), server);
+        let workspace = std::path::PathBuf::from("/tmp/test-workspace");
+        trust::trust("fake", config.mcp.servers.get("fake").unwrap(), &workspace).unwrap();
+        state::add_disabled(MCP_SERVERS_STATE, "fake").unwrap();
+        std::fs::write(states.path().join(MCP_SERVERS_STATE), r#"{"disabled":["fa"#).unwrap();
+
+        let error = inspect_server("fake", &config, "inspected", false, &workspace)
+            .await
+            .unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
+        assert!(!marker.exists(), "disconnected server was started");
+        let error = print_server_list(&config, &workspace).unwrap_err();
+        assert!(error.contains(MCP_SERVERS_STATE), "{error}");
     }
 
     #[tokio::test]
