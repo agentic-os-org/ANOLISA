@@ -267,8 +267,8 @@ def pre_tool_output(arguments: dict) -> dict:
 def diagnostic_output(message: str) -> dict:
     if not message:
         return {}
+    # Omit suppressOutput: qoderclicn replaces returnDisplay with a placeholder when true.
     return {
-        "suppressOutput": True,
         "hookSpecificOutput": {
             "hookEventName": "PostToolUse",
             "additionalContext": message,
@@ -344,6 +344,47 @@ def _contains_multimodal_blocks(value: object) -> bool:
     if isinstance(value, dict) and isinstance(value.get("content"), list):
         return any(_is_multimodal_block(item) for item in value["content"])
     return False
+
+
+def _is_text_block(item: object) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "text"
+        and isinstance(item.get("text"), str)
+    )
+
+
+def _is_content_block_list(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_is_text_block(item) or _is_multimodal_block(item) for item in value)
+    )
+
+
+def _normalize_content_blocks(value: object) -> list[dict] | None:
+    """Wrap bare omission notices so qoderclicn keeps them and qwencode/flash-cli do not quote them."""
+    if not isinstance(value, list):
+        return None
+    normalized: list[dict] = []
+    for item in value:
+        if isinstance(item, str):
+            text = item
+            # flash-cli concatenates text blocks with an empty separator.
+            if (
+                text
+                and not text.startswith("\n")
+                and normalized
+                and normalized[-1]["text"]
+                and not normalized[-1]["text"].endswith("\n")
+            ):
+                text = "\n" + text
+            normalized.append({"type": "text", "text": text})
+        elif _is_text_block(item):
+            normalized.append(item)
+        else:
+            return None
+    return normalized
 
 
 def _is_cjk(codepoint: int) -> bool:
@@ -429,6 +470,15 @@ def response(data: dict) -> ToolResult:
     can_replace = True
     if is_shell:
         if isinstance(envelope, dict):
+            if (
+                "stdout" not in envelope
+                and "stderr" not in envelope
+                and envelope.get("process") is None
+                and envelope.get("error") is None
+                and envelope.get("isError") is not True
+            ):
+                # qwencode managed shell envelopes omit both streams; avoid invoking Core.
+                skip()
             # QwenWork's updatedToolOutput replaces the native text slot directly
             # and JSON-stringifies returned objects; select the dominant shell
             # stream and compose any sibling stream / non-zero exit code below.
@@ -489,15 +539,55 @@ def response_output(data: dict, result: ToolResult, output: str, message: str) -
     if result.field is not None:
         original_text = _compose_shell_text(result, result.field[1])
         updated: object = _compose_shell_text(result, output)
+        if not _has_net_benefit(original_text, _delivered_text(updated), message):
+            return diagnostic_output(message)
     else:
         original_text = result.content()
         updated = result.replacement(output)
         if updated is None:
             warn("tokenless compress returned non-JSON for a structured slot.")
             return diagnostic_output(message)
-    if not _has_net_benefit(original_text, _delivered_text(updated), message):
-        return diagnostic_output(message)
+        if _is_content_block_list(result.value):
+            wrapped = isinstance(updated, list) and any(
+                isinstance(i, str) for i in updated
+            )
+            normalized = _normalize_content_blocks(updated)
+            if normalized is None:
+                return diagnostic_output(message)
+            if not _has_net_benefit(original_text, _delivered_text(normalized), message):
+                return diagnostic_output(message)
+            if wrapped and not _has_net_benefit(
+                "".join(block["text"] for block in result.value),
+                "".join(block["text"] for block in normalized),
+                message,
+            ):
+                return diagnostic_output(message)
+            updated = normalized
+        elif isinstance(result.value, dict) and _is_content_block_list(
+            result.value.get("content")
+        ):
+            if not isinstance(updated, dict):
+                return diagnostic_output(message)
+            raw_blocks = updated.get("content")
+            wrapped = isinstance(raw_blocks, list) and any(
+                isinstance(i, str) for i in raw_blocks
+            )
+            normalized = _normalize_content_blocks(raw_blocks)
+            if normalized is None:
+                return diagnostic_output(message)
+            candidate = {**updated, "content": normalized}
+            if not _has_net_benefit(original_text, _delivered_text(candidate), message):
+                return diagnostic_output(message)
+            if wrapped and not _has_net_benefit(
+                "".join(block["text"] for block in result.value["content"]),
+                "".join(block["text"] for block in normalized),
+                message,
+            ):
+                return diagnostic_output(message)
+            updated = candidate
+        elif not _has_net_benefit(original_text, _delivered_text(updated), message):
+            return diagnostic_output(message)
     specific = {"hookEventName": "PostToolUse", "updatedToolOutput": updated}
     if message:
         specific["additionalContext"] = message
-    return {"suppressOutput": True, "hookSpecificOutput": specific}
+    return {"hookSpecificOutput": specific}

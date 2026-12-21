@@ -582,16 +582,16 @@ EOF
     assert_not_contains "$skip_attr_out" "compress" "Bash no-error small: no compression emitted"
 
     # ==========================================
-    # 6.26e Non-SKIP_TOOLS tool small response + retired env attribution
+    # 6.26e SKIP_TOOLS Write small response + retired env attribution
     # ==========================================
-    log_info "Test 6.26e: Write (non-skip) + Permission denied small — no attribution injected"
+    log_info "Test 6.26e: Write (skip) + Permission denied small — no attribution injected"
     local small_err_resp='{"exit_code":1,"stdout":"","stderr":"Permission denied: /root/secret"}'
     local small_err_input=$(jq -n --argjson r "$small_err_resp" '{"tool_name":"Write","tool_response":$r,"is_error":true}')
     local small_err_out=$(echo "$small_err_input" | python3 "$COMPRESS_SCRIPT" 2>&1)
     assert_not_contains "$small_err_out" "ENV_" "Write small error: no retired attribution"
     assert_not_contains "$small_err_out" "additionalContext" "Write small error: no additionalContext"
 
-    log_info "Test 6.26f: Write (non-skip) + no env error small — skip entirely"
+    log_info "Test 6.26f: Write (skip) + no env error small — skip entirely"
     local small_ok_resp='{"exit_code":0,"stdout":"ok"}'
     local small_ok_input=$(jq -n --arg r "$small_ok_resp" '{"tool_name":"Write","tool_response":$r}')
     local small_ok_out=$(echo "$small_ok_input" | python3 "$COMPRESS_SCRIPT" 2>&1)
@@ -601,9 +601,9 @@ EOF
     # ==========================================
     # 6.26g 3-layer classification correctness
     # Verify unified tool_categories.json classifies tools correctly:
-    #   Layer 1 (skip): Read, Grep — not compressed
+    #   Layer 1 (skip): Read, Grep, Write, Edit — not compressed
     #   Layer 2 (shell): Bash — moderate truncation
-    #   Layer 3 (API): Write, WebFetch — zero-truncation
+    #   Layer 3 (API): WebFetch — zero-truncation
     # ==========================================
     log_info "Test 6.26g: 3-layer classification — Bash not in SKIP_TOOLS, Read is"
     local class_out
@@ -614,16 +614,17 @@ from hook_utils import SKIP_TOOLS, SHELL_TOOLS, get_thresholds
 # Layer 1: Read/Grep must be in SKIP_TOOLS
 assert 'Read' in SKIP_TOOLS, 'Read missing from SKIP_TOOLS'
 assert 'Grep' in SKIP_TOOLS, 'Grep missing from SKIP_TOOLS'
+assert {'Write', 'Edit'} <= SKIP_TOOLS, 'Write/Edit missing from SKIP_TOOLS'
 assert {'grep_code', 'search_file', 'list_dir'} <= SKIP_TOOLS, 'Qoder read tools missing from SKIP_TOOLS'
 # Layer 2: Bash must NOT be in SKIP_TOOLS (it is layer 2, compressed with 64K thresholds)
 assert 'Bash' not in SKIP_TOOLS, 'Bash wrongly in SKIP_TOOLS (should be layer 2)'
 assert 'Bash' in SHELL_TOOLS, 'Bash missing from SHELL_TOOLS'
 assert {'run_in_terminal', 'get_terminal_output'} <= SHELL_TOOLS, 'Qoder shell tools missing from SHELL_TOOLS'
-# Thresholds: Bash gets layer 2 (64K/128/8), Write gets layer 3 (1M/64K/32)
+# Thresholds: Bash gets layer 2 (64K/128/8), WebFetch gets layer 3 (1M/64K/32)
 bash_thr = get_thresholds('Bash')
-write_thr = get_thresholds('Write')
+webfetch_thr = get_thresholds('WebFetch')
 assert bash_thr == (65536, 128, 8), f'Bash thresholds wrong: {bash_thr}'
-assert write_thr == (1048576, 65536, 32), f'Write thresholds wrong: {write_thr}'
+assert webfetch_thr == (1048576, 65536, 32), f'WebFetch thresholds wrong: {webfetch_thr}'
 print('CLASSIFY_OK')
 " 2>&1)
     assert_contains "$class_out" "CLASSIFY_OK" "3-layer classification correct"

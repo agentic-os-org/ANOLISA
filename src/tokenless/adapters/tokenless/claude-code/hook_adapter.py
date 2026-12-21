@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 
@@ -28,6 +29,101 @@ _CLAUDE_MIN_REPLACE_VERSION = (2, 1, 121)
 _CLAUDE_VERSION_CACHE = os.path.join(
     os.path.expanduser("~"), ".tokenless", ".claude-version"
 )
+_MULTIMODAL_BLOCK_TYPES = frozenset(
+    {"image", "audio", "resource", "resource_link", "embedded_resource"}
+)
+_MULTIMODAL_PAYLOAD_KEYS = (
+    "data",
+    "mimeType",
+    "resource",
+    "uri",
+    "blob",
+    "source",
+    "url",
+)
+
+
+def _is_text_block(item: object) -> bool:
+    return (
+        isinstance(item, dict)
+        and item.get("type") == "text"
+        and isinstance(item.get("text"), str)
+    )
+
+
+def _is_multimodal_block(item: object) -> bool:
+    if not isinstance(item, dict):
+        return False
+    block_type = item.get("type")
+    return (
+        isinstance(block_type, str)
+        and block_type in _MULTIMODAL_BLOCK_TYPES
+        and any(key in item for key in _MULTIMODAL_PAYLOAD_KEYS)
+    )
+
+
+def _contains_multimodal_blocks(value: object) -> bool:
+    if isinstance(value, list):
+        return any(_is_multimodal_block(item) for item in value)
+    if isinstance(value, dict) and isinstance(value.get("content"), list):
+        return any(_is_multimodal_block(item) for item in value["content"])
+    return False
+
+
+def _is_content_block_list(value: object) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(_is_text_block(item) or _is_multimodal_block(item) for item in value)
+    )
+
+
+def _normalize_content_blocks(value: object) -> list[dict] | None:
+    """Wrap bare omission-notice strings emitted by Core as MCP text blocks."""
+    if not isinstance(value, list):
+        return None
+    normalized: list[dict] = []
+    for item in value:
+        if isinstance(item, str):
+            normalized.append({"type": "text", "text": item})
+        elif _is_text_block(item):
+            normalized.append(item)
+        else:
+            return None
+    return normalized
+
+
+def _is_cjk(codepoint: int) -> bool:
+    return (
+        0x4E00 <= codepoint <= 0x9FFF
+        or 0x3400 <= codepoint <= 0x4DBF
+        or 0xF900 <= codepoint <= 0xFAFF
+        or 0x20000 <= codepoint <= 0x2A6DF
+        or 0x2A700 <= codepoint <= 0x2B73F
+        or 0x2B740 <= codepoint <= 0x2B81F
+        or 0x2B820 <= codepoint <= 0x2CEAF
+        or 0x2CEB0 <= codepoint <= 0x2EBEF
+        or 0x30000 <= codepoint <= 0x3134F
+        or 0x3100 <= codepoint <= 0x312F
+        or 0xAC00 <= codepoint <= 0xD7AF
+        or 0x3040 <= codepoint <= 0x309F
+        or 0x30A0 <= codepoint <= 0x30FF
+    )
+
+
+def _estimate_tokens(text: str) -> int:
+    """Mirror tokenless_protocol::estimate_tokens (heuristic-v1)."""
+    cjk = sum(1 for ch in text if _is_cjk(ord(ch)))
+    return cjk + (len(text) - cjk + 3) // 4
+
+
+def _has_net_benefit(original: str, delivered: str, message: str) -> bool:
+    extra_chars = len(message) if message else 0
+    extra_tokens = _estimate_tokens(message) if message else 0
+    return (
+        len(delivered) + extra_chars < len(original)
+        and _estimate_tokens(delivered) + extra_tokens < _estimate_tokens(original)
+    )
 
 
 def _read_cached_claude_version(cache_key: str) -> tuple | None:
@@ -224,6 +320,8 @@ def response(data: dict) -> ToolResult:
             "Claude Code < 2.1.121 (or version unknown): "
             "updatedToolOutput unsupported, response compression disabled."
         )
+    elif field is None and _contains_multimodal_blocks(value):
+        can_replace = False
     command = (
         arguments.get("command")
         if origin == "command_output" and isinstance(arguments, dict)
@@ -263,12 +361,55 @@ def response(data: dict) -> ToolResult:
 
 
 def response_output(data: dict, result: ToolResult, output: str, message: str) -> dict:
+    if not result.replace_output:
+        warn("tokenless compress returned an applied result for non-replaceable Claude Code output.")
+        return diagnostic_output(message)
     updated = result.replacement(output)
     if updated is None:
         warn("tokenless compress returned non-JSON for a structured slot.")
         return diagnostic_output(message)
     if result.field is not None and isinstance(result.value, list):
         updated = [updated]
+    elif result.field is None and _is_content_block_list(result.value):
+        wrapped = isinstance(updated, list) and any(isinstance(i, str) for i in updated)
+        normalized = _normalize_content_blocks(updated)
+        if normalized is None:
+            return diagnostic_output(message)
+        serialized = json.dumps(normalized, separators=(",", ":"), ensure_ascii=False)
+        if not _has_net_benefit(result.content(), serialized, message):
+            return diagnostic_output(message)
+        if wrapped and not _has_net_benefit(
+            "".join(block["text"] for block in result.value),
+            "".join(block["text"] for block in normalized),
+            message,
+        ):
+            return diagnostic_output(message)
+        updated = normalized
+    elif (
+        result.field is None
+        and isinstance(result.value, dict)
+        and _is_content_block_list(result.value.get("content"))
+    ):
+        if not isinstance(updated, dict):
+            return diagnostic_output(message)
+        raw_blocks = updated.get("content")
+        wrapped = isinstance(raw_blocks, list) and any(
+            isinstance(i, str) for i in raw_blocks
+        )
+        normalized = _normalize_content_blocks(raw_blocks)
+        if normalized is None:
+            return diagnostic_output(message)
+        candidate = {**updated, "content": normalized}
+        serialized = json.dumps(candidate, separators=(",", ":"), ensure_ascii=False)
+        if not _has_net_benefit(result.content(), serialized, message):
+            return diagnostic_output(message)
+        if wrapped and not _has_net_benefit(
+            "".join(block["text"] for block in result.value["content"]),
+            "".join(block["text"] for block in normalized),
+            message,
+        ):
+            return diagnostic_output(message)
+        updated = candidate
     specific = {"hookEventName": "PostToolUse", "updatedToolOutput": updated}
     if message:
         specific["additionalContext"] = message
