@@ -13,21 +13,43 @@ LEGACY_PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 # A relative root is interpreted by the caller, so resolve it before it is used
 # as a symlink target or compared with one. -P resolves physically, matching
 # how the kernel would resolve the same path if it were already absolute —
-# including a directory symlink followed by "..". If it cannot be resolved,
-# keep the original value so the later source check reports it.
+# including a directory symlink followed by "..". If it cannot be resolved —
+# for example, the root moved after install — keep the original relative
+# value so the later source check reports it, and remember that it is
+# unresolved so is_managed_link can fall back to a suffix match below.
+adapter_dir_resolved=1
 if [ "${ADAPTER_DIR#/}" = "$ADAPTER_DIR" ]; then
     resolved_adapter_dir="$(CDPATH='' cd -P -- "$ADAPTER_DIR" 2>/dev/null && pwd -P)" || resolved_adapter_dir=""
-    [ -z "$resolved_adapter_dir" ] || ADAPTER_DIR="$resolved_adapter_dir"
+    if [ -n "$resolved_adapter_dir" ]; then
+        ADAPTER_DIR="$resolved_adapter_dir"
+    else
+        adapter_dir_resolved=0
+    fi
 fi
 PLUGIN_SOURCE="$ADAPTER_DIR/opencode/plugin.js"
 CONFIG_HOME="${TOKENLESS_OPENCODE_CONFIG_DIR:-${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}}"
 PLUGIN_LINK="$CONFIG_HOME/plugins/tokenless.js"
 
+# When the relative root cannot be resolved today (it moved or was removed),
+# the install-time absolute target can no longer be reconstructed. Fall back
+# to recognizing a link whose recorded target ends in exactly the unresolved
+# root plus "/opencode/plugin.js" — the same relative value this uninstall
+# was given, so a link some other install wrote from a different root cannot
+# match it by coincidence.
+is_unresolved_root_suffix_match() {
+    local suffix="${ADAPTER_DIR#./}/opencode/plugin.js"
+    case "$(readlink "$PLUGIN_LINK")" in
+        */"$suffix") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 is_managed_link() {
     [ -L "$PLUGIN_LINK" ] && {
         [ "$PLUGIN_LINK" -ef "$PLUGIN_SOURCE" ] ||
             [ "$(readlink "$PLUGIN_LINK")" = "$PLUGIN_SOURCE" ] ||
-            [ "$(readlink "$PLUGIN_LINK")" = "$LEGACY_PLUGIN_SOURCE" ]
+            [ "$(readlink "$PLUGIN_LINK")" = "$LEGACY_PLUGIN_SOURCE" ] ||
+            { [ "$adapter_dir_resolved" = 0 ] && is_unresolved_root_suffix_match; }
     }
 }
 

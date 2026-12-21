@@ -48,11 +48,18 @@ is_managed_link() {
 
 if [ -e "$PLUGIN_LINK" ] || [ -L "$PLUGIN_LINK" ]; then
     if is_managed_link; then
-        echo "[${COMPONENT}] ${AGENT} plugin already installed at ${PLUGIN_LINK}."
-        exit 0
+        if [ -e "$PLUGIN_LINK" ]; then
+            echo "[${COMPONENT}] ${AGENT} plugin already installed at ${PLUGIN_LINK}."
+            exit 0
+        fi
+        # A managed link that no longer resolves — written by a pre-fix
+        # installer, or left dangling after the adapter root moved — is
+        # ours to repair rather than leave broken.
+        rm -f "$PLUGIN_LINK"
+    else
+        echo "[${COMPONENT}] ERROR: refusing to replace unmanaged path: ${PLUGIN_LINK}" >&2
+        exit 1
     fi
-    echo "[${COMPONENT}] ERROR: refusing to replace unmanaged path: ${PLUGIN_LINK}" >&2
-    exit 1
 fi
 
 if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
