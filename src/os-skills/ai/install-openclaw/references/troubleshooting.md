@@ -22,9 +22,11 @@ file repeats a key within one object or contains a number that cannot be saved
 as standard JSON, such as `NaN` or `1e400`. Both files are left unchanged. Keep
 one copy of the repeated key or correct the number, then retry.
 
-For a retry, run the same entry script. It checks Node.js/npm, installs
-missing prerequisites with `dnf`/`yum` on Alibaba Cloud Linux 4 or Anolis-like
-images, installs OpenClaw with npm, writes config, and restarts the gateway.
+For a retry, run the same entry script. It uses `apt-get` on Debian and Ubuntu
+or `dnf`/`yum` on RPM-based systems to install missing Node.js and npm packages.
+If the repository provides only an older Node.js version, install Node.js 22
+or later and npm before you retry. The script checks the version again before
+it installs OpenClaw, writes the configuration, and restarts the gateway.
 
 ```bash
 python3 scripts/install_openclaw.py \
@@ -32,8 +34,10 @@ python3 scripts/install_openclaw.py \
   --api-key "$BAILIAN_API_KEY"
 ```
 
-If global npm install needs `/usr/local` permissions, the script automatically
-uses `sudo env NPM_CONFIG_REGISTRY=... npm install -g openclaw@latest`.
+For a non-root installation, the script uses `sudo --preserve-env` to pass
+proxy settings to the package manager and the selected registry to npm.
+If sudo rejects the request, ask your administrator to check the policy for
+the listed environment variables.
 
 ```bash
 openclaw --version

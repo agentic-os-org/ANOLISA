@@ -60,6 +60,8 @@ echo ':'
 """
 
 STUBS = {
+    "dpkg-query": "#!/bin/sh\necho 'install ok installed'\n",
+    "apt-get": "#!/bin/sh\nexit 1\n",
     "rpm": "#!/usr/bin/env bash\nexit 0\n",
     "sudo": "#!/usr/bin/env bash\nexit 0\n",
     "dnf": "#!/usr/bin/env bash\nexit 0\n",

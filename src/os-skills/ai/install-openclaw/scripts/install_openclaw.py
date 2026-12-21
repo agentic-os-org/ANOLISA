@@ -13,6 +13,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shlex
 import socket
 import subprocess
@@ -1222,22 +1223,33 @@ def _command_env(cmd, resolved_cmd, env=None):
     return updated
 
 
+def _redact_url_userinfo(value: str) -> str:
+    # A URL can also appear inside an option such as --registry=https://...
+    return re.sub(r"//[^/?#\s]*@", "//***@", value)
+
+
 def run_command(cmd, *, env=None, dry_run=False, check=True, timeout=None, capture_output=False):
     resolved_cmd = resolve_command(cmd, env=env)
     run_env = _command_env(cmd, resolved_cmd, env=env)
-    print("  $ " + " ".join(resolved_cmd), flush=True)
+    display_cmd = [_redact_url_userinfo(arg) for arg in resolved_cmd]
+    print("  $ " + " ".join(display_cmd), flush=True)
     if dry_run:
-        return subprocess.CompletedProcess(resolved_cmd, 0)
-    return subprocess.run(
+        return subprocess.CompletedProcess(display_cmd, 0)
+    result = subprocess.run(
         resolved_cmd,
         env=run_env,
-        check=check,
+        check=False,
         timeout=timeout,
         capture_output=capture_output,
         text=capture_output,
         encoding="utf-8" if capture_output else None,
         errors="replace" if capture_output else None,
     )
+    # check_returncode() includes result.args in the exception and CLI error.
+    result.args = display_cmd
+    if check:
+        result.check_returncode()
+    return result
 
 
 def find_command(name, *, path_env=None):
@@ -1309,40 +1321,45 @@ def _is_root():
     return geteuid is not None and geteuid() == 0
 
 
-def _proxy_env_assignments():
-    assignments = []
-    for name in (
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ):
-        value = os.environ.get(name)
-        if value:
-            assignments.append(f"{name}={value}")
-    return assignments
+PROXY_ENV_NAMES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
 
 
-def sudo_command(cmd):
+def sudo_command(cmd: list, *, extra_env: tuple = (), preserve_env: tuple = ()) -> list:
     resolved_cmd = resolve_command(cmd)
-    if _is_root():
-        return resolved_cmd
-    sudo_bin = find_command("sudo")
-    if not sudo_bin:
-        raise SystemExit("sudo is required for package installation.")
-    proxy_env = _proxy_env_assignments()
-    if proxy_env:
-        env_bin = find_command("env") or "env"
-        return [sudo_bin, env_bin, *proxy_env, *resolved_cmd]
-    return [sudo_bin, *resolved_cmd]
+    prefix = []
+    if not _is_root():
+        sudo_bin = find_command("sudo")
+        if not sudo_bin:
+            raise SystemExit("sudo is required for package installation.")
+        prefix.append(sudo_bin)
+        # Only names belong in sudo arguments. Proxy URLs can contain credentials.
+        names = [name for name in PROXY_ENV_NAMES if os.environ.get(name)]
+        names.extend(preserve_env)
+        if names:
+            prefix.append("--preserve-env=" + ",".join(names))
+    if extra_env:
+        prefix.extend([find_command("env") or "env", *extra_env])
+    return [*prefix, *resolved_cmd]
 
 
-def has_package_manager():
-    return command_exists("dnf") or command_exists("yum")
+def system_package_manager() -> str:
+    for manager in ("dnf", "yum", "apt-get"):
+        if command_exists(manager):
+            return manager
+    return ""
+
+
+def has_package_manager() -> bool:
+    return bool(system_package_manager())
 
 
 def dependency_precheck(args):
@@ -1371,14 +1388,14 @@ def dependency_precheck(args):
     openclaw_status = (
         command_output(["openclaw", "--version"]) if command_exists("openclaw") else "missing"
     )
-    package_manager = "dnf" if command_exists("dnf") else "yum" if command_exists("yum") else "missing"
+    package_manager = system_package_manager()
 
     print(f"  node={node_status}")
     print(f"  npm={npm_status}")
     print(f"  openclaw={openclaw_status}")
-    print(f"  package_manager={package_manager}")
+    print(f"  package_manager={package_manager or 'missing'}")
     print(f"  sudo={'available' if can_sudo else 'missing'}")
-    print(f"  npm_registry={args.npm_registry or 'default'}")
+    print(f"  npm_registry={_redact_url_userinfo(args.npm_registry or 'default')}")
 
     if args.skip_install_openclaw:
         print("  install_openclaw=skipped")
@@ -1392,18 +1409,25 @@ def dependency_precheck(args):
                 "but --skip-install-openclaw was passed and no CLI was found."
             )
     else:
+        npm_available_after_actions = npm_ok
         if node_ok and npm_ok:
             print("  node_npm=ok")
         elif args.no_install_node:
             issues.append("Node.js v22+ and npm are required, but --no-install-node was passed.")
-        elif not has_package_manager():
-            issues.append("Node.js/npm are missing or too old, and no dnf/yum package manager was found.")
+        elif not package_manager:
+            issues.append(
+                "Node.js/npm are missing or too old, and no dnf/yum/apt-get "
+                "package manager was found."
+            )
         elif not can_sudo:
             issues.append("Node.js/npm installation needs root or sudo.")
         else:
-            actions.append("Install Node.js/npm with dnf/yum.")
+            needed = (
+                "npm" if package_manager == "apt-get" and node_ok else "Node.js/npm"
+            )
+            actions.append(f"Install {needed} with {package_manager}.")
+            npm_available_after_actions = True
 
-        npm_available_after_actions = npm_ok or any("Node.js/npm" in action for action in actions)
         if openclaw_ok:
             print("  openclaw_cli=ok")
         elif not npm_available_after_actions:
@@ -1411,7 +1435,8 @@ def dependency_precheck(args):
         elif not can_sudo:
             issues.append("OpenClaw global npm installation needs root or sudo.")
         else:
-            actions.append(f"Install {args.openclaw_package} with npm.")
+            package = _redact_url_userinfo(args.openclaw_package)
+            actions.append(f"Install {package} with npm.")
 
     if not args.skip_gateway:
         if command_exists("ps"):
@@ -1446,19 +1471,21 @@ def print_api_key_guidance(args):
 
 
 def install_node_with_system_package_manager(args):
-    if command_exists("dnf"):
+    manager = system_package_manager()
+    if not manager:
+        raise SystemExit("Node.js/npm require a dnf/yum/apt-get package manager.")
+    packages = ["nodejs", "nodejs-npm"]
+    extra_env = ()
+    if manager == "apt-get":
+        packages = ["npm"] if node_major() >= 22 else ["nodejs", "npm"]
+        extra_env = ("DEBIAN_FRONTEND=noninteractive",)
         run_command(
-            sudo_command(["dnf", "install", "-y", "nodejs", "nodejs-npm"]),
-            dry_run=args.dry_run,
+            sudo_command([manager, "update"], extra_env=extra_env), dry_run=args.dry_run
         )
-        return
-    if command_exists("yum"):
-        run_command(
-            sudo_command(["yum", "install", "-y", "nodejs", "nodejs-npm"]),
-            dry_run=args.dry_run,
-        )
-        return
-    raise SystemExit("Node.js is missing and no dnf/yum package manager was found.")
+    run_command(
+        sudo_command([manager, "install", "-y", *packages], extra_env=extra_env),
+        dry_run=args.dry_run,
+    )
 
 
 def ensure_node_and_npm(args):
@@ -1506,37 +1533,17 @@ def npm_install_openclaw(args):
         )
         return
 
-    sudo_bin = find_command("sudo")
-    if not sudo_bin:
-        raise SystemExit("sudo is required for global npm install.")
-
-    env_bin = find_command("env") or "env"
     npm_bin = find_command("npm") or "npm"
     node_bin = find_command("node")
     extra_dirs = [str(Path(p).parent) for p in (npm_bin, node_bin) if _has_path_sep(p)]
     sudo_path, _ = _augment_path(os.environ.get("PATH", ""), extra_dirs)
 
-    sudo_env = [f"PATH={sudo_path}"] if extra_dirs and sudo_path else []
-    if args.npm_registry:
-        sudo_env.append(f"NPM_CONFIG_REGISTRY={args.npm_registry}")
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
-    ]:
-        value = os.environ.get(name)
-        if value:
-            sudo_env.append(f"{name}={value}")
-
-    run_command(
-        [sudo_bin, env_bin, *sudo_env, npm_bin, "install", "-g", args.openclaw_package],
-        dry_run=args.dry_run,
+    cmd = sudo_command(
+        [npm_bin, "install", "-g", args.openclaw_package],
+        extra_env=(f"PATH={sudo_path}",) if extra_dirs and sudo_path else (),
+        preserve_env=("NPM_CONFIG_REGISTRY",) if args.npm_registry else (),
     )
+    run_command(cmd, env=env, dry_run=args.dry_run)
 
 
 def ensure_openclaw(args):

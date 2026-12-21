@@ -36,7 +36,7 @@ class OpenClawSudoProxyEnvTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_installer()
 
-    def test_sudo_command_forwards_proxy_vars_via_env(self) -> None:
+    def test_sudo_command_preserves_only_proxy_names(self) -> None:
         mapping = {
             "sudo": "/usr/bin/sudo",
             "env": "/usr/bin/env",
@@ -62,11 +62,13 @@ class OpenClawSudoProxyEnvTest(unittest.TestCase):
         ):
             cmd = self.mod.sudo_command(["dnf", "install", "-y", "nodejs"])
 
-        self.assertEqual(cmd[:2], ["/usr/bin/sudo", "/usr/bin/env"])
-        self.assertIn("HTTP_PROXY=http://proxy.example:8080", cmd)
-        self.assertIn("HTTPS_PROXY=https://proxy.example:8443", cmd)
-        self.assertIn("NO_PROXY=localhost,127.0.0.1", cmd)
-        self.assertIn("no_proxy=localhost,.internal", cmd)
+        self.assertEqual(
+            cmd[:-4],
+            [
+                mapping["sudo"],
+                "--preserve-env=HTTP_PROXY,HTTPS_PROXY,NO_PROXY,no_proxy",
+            ],
+        )
         self.assertEqual(cmd[-4:], ["/usr/bin/dnf", "install", "-y", "nodejs"])
 
     def test_sudo_command_omits_env_wrapper_when_no_proxy_vars_set(self) -> None:
@@ -131,9 +133,9 @@ class OpenClawSudoProxyEnvTest(unittest.TestCase):
                     mock.patch.object(self.mod, "_is_root", return_value=False), \
                     mock.patch.object(Path, "is_file", autospec=True, side_effect=flaky_is_file):
                 cmd = self.mod.sudo_command(["dnf", "install", "-y", "nodejs"])
-        self.assertEqual(cmd[:2], [stubs["sudo"], stubs["env"]], "sudo_command() must resolve sudo and env past blocked PATH entries")
-        self.assertIn("HTTPS_PROXY=http://proxy.example:8443", cmd)
-        self.assertIn("NO_PROXY=localhost,127.0.0.1", cmd)
+        self.assertEqual(
+            cmd[:-4], [stubs["sudo"], "--preserve-env=HTTPS_PROXY,NO_PROXY"]
+        )
         self.assertEqual(cmd[-4:], [stubs["dnf"], "install", "-y", "nodejs"])
 
     def test_sudo_command_exits_cleanly_when_all_sudo_probes_raise_oserror(self) -> None:
