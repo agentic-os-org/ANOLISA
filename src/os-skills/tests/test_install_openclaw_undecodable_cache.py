@@ -93,6 +93,29 @@ class UndecodableCacheTest(unittest.TestCase):
             self.assertTrue(self.device_auth.exists())
             self.assertFalse(self.device_auth.with_name("device-auth.json.bak").exists())
 
+    def test_deeply_nested_and_surrogate_caches_fall_back_consistently(self) -> None:
+        deep_raw = b'{"x":{"y":{}}}'
+        self.paired.write_bytes(deep_raw)
+        self.device_auth.write_bytes(deep_raw)
+        with mock.patch.object(
+            self.module.json,
+            "loads",
+            side_effect=RecursionError("maximum recursion depth exceeded"),
+        ):
+            self.assertIsNone(self.module.clear_read_only_operator_pairings(self.args))
+            self.assertFalse(self.module.cached_operator_has_write_scope(self.args))
+            self.assertIsNone(self.module.clear_cached_operator_device_auth(self.args))
+        self.assertFalse(self.device_auth.exists())
+        self.assertEqual(self.device_auth.with_name("device-auth.json.bak").read_bytes(), deep_raw)
+
+        surrogate_raw = (
+            '{"tokens":{"operator":{"scopes":["operator.read"]},"other":"\\ud800"}}'
+        ).encode("ascii")
+        self.device_auth.write_bytes(surrogate_raw)
+        self.assertIsNone(self.module.clear_cached_operator_device_auth(self.args))
+        self.assertFalse(self.device_auth.exists())
+        self.assertEqual(self.device_auth.with_name("device-auth.json.bak").read_bytes(), surrogate_raw)
+
 
 class UndecodableConfigTest(unittest.TestCase):
     """The install main path reports the config instead of tracebacking."""

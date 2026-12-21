@@ -148,6 +148,24 @@ class TestOpenClawDeviceAuthWriteOSError(unittest.TestCase):
                 self.assertEqual(self.device_auth.read_bytes(), auth_raw)
                 self.assertFalse(self.device_auth_bak.exists())
 
+    def test_surrogate_write_backup_failure_preserves_original_device_auth(self) -> None:
+        raw = (
+            '{"tokens":{"operator":{"token":"placeholder-op-token","scopes":["operator.read"]},'
+            '"other":"\\ud800"}}'
+        ).encode("ascii")
+        self.device_auth.write_bytes(raw)
+        # A directory at device-auth.json.bak triggers a real OS replace error during surrogate fallback.
+        self.device_auth_bak.mkdir(exist_ok=True)
+        try:
+            with mock.patch.object(Path, "unlink", wraps=Path.unlink) as unlink_spy:
+                result, out, err = self._run_captured(
+                    lambda: self.ioc.clear_cached_operator_device_auth(self.args)
+                )
+            self.assertEqual(unlink_spy.call_count, 0, "must not unlink when surrogate fallback backup fails")
+            self._assert_warned_unchanged(self.device_auth, raw, result, out, err)
+        finally:
+            self.device_auth_bak.rmdir()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1789,11 +1789,19 @@ def device_operator_scopes(device):
     return scopes
 
 
+def _describe_json_write_error(exc):
+    if isinstance(exc, UnicodeEncodeError):
+        return "unpaired Unicode surrogate"
+    if isinstance(exc, RecursionError):
+        return "maximum recursion depth exceeded"
+    return "unserializable JSON value"
+
+
 def clear_read_only_operator_pairings(args):
     path = paired_devices_path(args)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return
     if not isinstance(data, dict):
         return
@@ -1816,6 +1824,13 @@ def clear_read_only_operator_pairings(args):
         except OSError as exc:
             print(f"Warning: could not update read-only operator pairings {path}: {exc}", file=sys.stderr)
             return
+        except (UnicodeEncodeError, ValueError, RecursionError) as exc:
+            print(
+                f"Warning: could not update read-only operator pairings {path}: "
+                f"{_describe_json_write_error(exc)}",
+                file=sys.stderr,
+            )
+            return
         print(f"  cleared read-only operator pairing: {path}")
 
 
@@ -1823,7 +1838,7 @@ def cached_operator_has_write_scope(args):
     path = device_auth_path(args)
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return False
     if not isinstance(data, dict):
         return False
@@ -1859,7 +1874,7 @@ def clear_cached_operator_device_auth(args):
         return
     try:
         data = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         _backup_and_remove_unreadable_device_auth(path, raw)
         return
     if not isinstance(data, dict):
@@ -1885,6 +1900,9 @@ def clear_cached_operator_device_auth(args):
             write_private_json(path, data)
         except OSError as exc:
             print(f"Warning: could not update cached operator device auth {path}: {exc}", file=sys.stderr)
+            return
+        except (UnicodeEncodeError, ValueError, RecursionError):
+            _backup_and_remove_unreadable_device_auth(path, raw)
             return
         print(f"  cleared cached operator device auth: {path}")
 
