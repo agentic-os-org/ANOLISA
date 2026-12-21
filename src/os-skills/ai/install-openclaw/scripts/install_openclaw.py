@@ -729,8 +729,21 @@ def extract_error_message(body):
         return fallback
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so pre-flight never forwards x-api-key elsewhere."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def preflight_hint(status, metadata):
     plan_name = BILLING_PLANS[metadata["billing"]]["name"]
+    if 300 <= status < 400:
+        return (
+            f"The endpoint returned a redirect (HTTP {status}). "
+            "Pre-flight refuses to follow redirects to avoid forwarding x-api-key; "
+            "pass the final endpoint URL via --base-url."
+        )
     if status in (401, 403):
         return (
             "Authentication failed. Check that the API key belongs to "
@@ -790,7 +803,8 @@ def preflight_model_call(args, metadata):
                 "x-api-key": metadata["api_key"],
             },
         )
-        with urllib.request.urlopen(request, timeout=args.preflight_timeout) as response:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(request, timeout=args.preflight_timeout) as response:
             response.read(1024)
     except urllib.error.HTTPError as exc:
         try:

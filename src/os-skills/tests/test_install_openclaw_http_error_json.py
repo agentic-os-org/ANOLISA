@@ -132,7 +132,7 @@ class TestOpenClawHttpErrorJsonExtraction(unittest.TestCase):
                 http_err = urllib.error.HTTPError(endpoint, status, "Error", hdrs=None, fp=io.BytesIO(body_text.encode("utf-8")))
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-                    stack.enter_context(mock.patch.object(self.ioc.urllib.request, "urlopen", side_effect=http_err))
+                    stack.enter_context(mock.patch.object(self.ioc.urllib.request.OpenerDirector, "open", side_effect=http_err))
                     if extra_patch is not None:
                         stack.enter_context(extra_patch)
                     with self.assertRaises(SystemExit) as raised:
