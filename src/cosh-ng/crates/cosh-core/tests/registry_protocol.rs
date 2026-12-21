@@ -1700,6 +1700,133 @@ fn registry_hooks_list_returns_success() {
 }
 
 #[test]
+fn registry_hooks_corrupt_state_fails_closed() {
+    let home = tempfile::tempdir().expect("temp home");
+    let extension = home.path().join(".copilot-shell/extensions/example.hooked");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(
+        extension.join("cosh-extension.json"),
+        r#"{
+            "name": "example.hooked",
+            "version": "1.0.0",
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "echo ok",
+                        "name": "guard-x"
+                    }]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let disabled = run_registry_request_with_context(
+        "hooks",
+        "disable",
+        serde_json::json!({"name": "guard-x"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(disabled["success"], true, "{disabled}");
+
+    let listed = run_registry_request_with_context("hooks", "list", Value::Null, home.path(), None);
+    let guard = listed["data"]
+        .as_array()
+        .expect("hooks list data should be array")
+        .iter()
+        .find(|item| item["name"] == "guard-x")
+        .expect("guard-x should be listed");
+    assert_eq!(guard["disabled"], true, "{listed}");
+
+    let corrupt = "{broken";
+    let state_path = home.path().join(".copilot-shell/states/hooks.json");
+    assert!(state_path.is_file(), "disable should persist hooks.json");
+    std::fs::write(&state_path, corrupt).unwrap();
+
+    // A corrupt hooks.json must not be reported as an empty disabled set.
+    let corrupted =
+        run_registry_request_with_context("hooks", "list", Value::Null, home.path(), None);
+    assert_eq!(corrupted["success"], false, "{corrupted}");
+    assert!(corrupted["data"].is_null(), "{corrupted}");
+    let error = corrupted["error"].as_str().expect("error must be set");
+    assert!(
+        error.contains("corrupt"),
+        "error should diagnose corruption: {error}"
+    );
+
+    // Enable must fail instead of silently rewriting the corrupt file and
+    // re-enabling the disabled hook.
+    let enabled = run_registry_request_with_context(
+        "hooks",
+        "enable",
+        serde_json::json!({"name": "guard-x"}),
+        home.path(),
+        None,
+    );
+    assert_eq!(enabled["success"], false, "{enabled}");
+    assert!(
+        enabled["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("hooks.json"),
+        "{enabled}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&state_path).unwrap(),
+        corrupt,
+        "corrupt state file must not be overwritten"
+    );
+}
+
+#[test]
+fn registry_hooks_unreadable_state_is_not_reported_as_corrupt() {
+    let home = tempfile::tempdir().expect("temp home");
+    let extension = home.path().join(".copilot-shell/extensions/example.hooked");
+    std::fs::create_dir_all(&extension).unwrap();
+    std::fs::write(
+        extension.join("cosh-extension.json"),
+        r#"{
+            "name": "example.hooked",
+            "version": "1.0.0",
+            "hooks": {
+                "PreToolUse": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": "echo ok",
+                        "name": "guard-x"
+                    }]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    // A directory where hooks.json belongs fails before any parsing; its
+    // contents are unknown, so it must not be called corrupt.
+    let state_path = home.path().join(".copilot-shell/states/hooks.json");
+    std::fs::create_dir_all(&state_path).unwrap();
+
+    let resp = run_registry_request_with_context("hooks", "list", Value::Null, home.path(), None);
+    assert_eq!(resp["success"], false, "{resp}");
+    assert!(resp["data"].is_null(), "{resp}");
+    let error = resp["error"].as_str().expect("error must be set");
+    assert!(
+        error.contains("cannot be read"),
+        "error should name the failure: {error}"
+    );
+    assert!(
+        !error.contains("corrupt"),
+        "unreadable is not corrupt: {error}"
+    );
+    assert!(
+        state_path.is_dir(),
+        "list must leave the state path untouched"
+    );
+}
+
+#[test]
 fn registry_auth_state_merges_user_auth_with_project_preferences() {
     let home = tempfile::tempdir().expect("temp home");
     let project = tempfile::tempdir().expect("temp project");
