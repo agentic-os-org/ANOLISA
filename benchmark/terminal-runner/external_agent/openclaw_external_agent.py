@@ -1608,10 +1608,9 @@ class OpenClawExternalAgent(BaseAgent):
         Tries two strategies:
 
         1. Filter by ``session_id`` (preferred).
-        2. Fallback: scan ``docker ps`` for names containing ``"__"`` and
-           ``"-main-"``.  **Note**: this heuristic depends on Harbor's
-           internal container naming convention and may break if that
-           convention changes.
+        2. Without a session, use the full Harbor trial name when
+           available. A task-only match must identify a single main
+           container, regardless of Docker's listing order.
         """
         try:
             raw_session = getattr(environment, "session_id", None)
@@ -1639,21 +1638,31 @@ class OpenClawExternalAgent(BaseAgent):
                         return candidate_id
                 return None
 
-            # Fallback (only when no session_id is available): heuristic
-            # container name matching scoped to self._task_name if known.
+            # setup() strips the trial suffix for skill lookup. Keep it
+            # here so parallel trials do not share image/workdir metadata.
+            env_name = getattr(environment, "environment_name", "")
+            trial = env_name if isinstance(env_name, str) and "__" in env_name else ""
+            candidates = []
             for candidate_id, cname in rows:
-                if "__" not in cname or "-main-" not in cname:
+                project, _, replica = cname.lstrip("/").rpartition("-main-")
+                if "__" not in project or not replica.isdigit():
                     continue
-                if self._task_name and not cname.lstrip("/").startswith(f"{self._task_name}__"):
+                if trial:
+                    if project.lower() != trial.lower():
+                        continue
+                elif self._task_name and not project.startswith(f"{self._task_name}__"):
                     continue
-                chk = await asyncio.create_subprocess_exec(
-                    "docker", "inspect", candidate_id,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
-                await chk.communicate()
-                if chk.returncode == 0:
-                    return candidate_id
+                candidates.append(candidate_id)
+            if len(candidates) != 1:
+                return None
+            chk = await asyncio.create_subprocess_exec(
+                "docker", "inspect", candidates[0],
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await chk.communicate()
+            if chk.returncode == 0:
+                return candidates[0]
         except Exception:
             _log.warning(
                 "%s: failed to detect Harbor container",

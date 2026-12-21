@@ -473,6 +473,36 @@ def test_herestring_is_not_mistaken_for_heredoc(runner: Any, tmp_path: Path) -> 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("env_name", "expected"),
+    [
+        ("mytask__abc", "current"),
+        ("mytask__absent", None),
+        ("mytask", None),
+    ],
+)
+def test_sessionless_trial_uses_its_own_container(
+    runner: Any, monkeypatch: pytest.MonkeyPatch, env_name: str, expected: str | None
+) -> None:
+    rows = [
+        b"older mytask__abc2-main-1",
+        b"current mytask__abc-main-1",
+    ]
+    agent = runner.OpenClawExternalAgent()
+    agent._task_name = "mytask"
+    environment = types.SimpleNamespace(environment_name=env_name)
+    for order in (rows, rows[::-1]):
+        listing = types.SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"\n".join(order), b""))
+        )
+        inspected = types.SimpleNamespace(
+            returncode=0, communicate=AsyncMock(return_value=(b"", b""))
+        )
+        docker = AsyncMock(side_effect=[listing, inspected])
+        monkeypatch.setattr(runner.asyncio, "create_subprocess_exec", docker)
+        assert asyncio.run(agent._detect_harbor_container(environment)) == expected
+
+
 def test_detect_harbor_container_avoids_prefix_and_empty_session_hijack(
     runner: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
