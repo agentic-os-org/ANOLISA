@@ -1604,13 +1604,32 @@ fn lifecycle_lock_path(socket_path: &Path) -> PathBuf {
 /// A non-blocking advisory lock (`flock(LOCK_EX | LOCK_NB)`) guarding a
 /// single control socket endpoint for the lifetime of the server.
 ///
-/// The kernel releases the lock automatically when the process exits, so a
-/// crashed instance never wedges the endpoint. The lock file itself is
-/// intentionally left in place on clean shutdown to avoid a delete/reopen
-/// race between a departing and an arriving instance.
+/// Unlink only the file this instance created, while still holding its
+/// flock. A contender that opened the old inode must validate it after
+/// acquiring the lock, before it can touch the socket.
 struct LifecycleLock {
-    // Held for RAII: dropping closes the fd and releases the flock.
-    _file: std::fs::File,
+    file: std::fs::File,
+    path: PathBuf,
+    created: bool,
+}
+
+impl LifecycleLock {
+    fn still_current(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let held = self.file.metadata()?;
+        let current = std::fs::symlink_metadata(&self.path)?;
+        Ok(held.is_file() && held.dev() == current.dev() && held.ino() == current.ino())
+    }
+}
+
+impl Drop for LifecycleLock {
+    fn drop(&mut self) {
+        if self.created && self.still_current().unwrap_or(false) {
+            if let Err(error) = std::fs::remove_file(&self.path) {
+                warn!(path = %self.path.display(), %error, "failed to remove lifecycle lock");
+            }
+        }
+    }
 }
 
 /// Acquire the lifecycle lock for `socket_path` without blocking.
@@ -1622,19 +1641,26 @@ fn acquire_lifecycle_lock(socket_path: &Path) -> Result<LifecycleLock, Box<dyn s
     use std::os::unix::io::AsRawFd;
 
     let lock_path = lifecycle_lock_path(socket_path);
-    let file = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .create(true)
-        .truncate(false)
         .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| {
-            format!(
-                "failed to open lifecycle lock '{}': {e}",
-                lock_path.display()
-            )
-        })?;
+        .custom_flags(libc::O_NOFOLLOW);
+    let (file, created) = match options.create_new(true).open(&lock_path) {
+        Ok(file) => Ok((file, true)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => options
+            .create_new(false)
+            .open(&lock_path)
+            .map(|file| (file, false)),
+        Err(error) => Err(error),
+    }
+    .map_err(|e| {
+        format!(
+            "failed to open lifecycle lock '{}': {e}",
+            lock_path.display()
+        )
+    })?;
 
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -1653,7 +1679,15 @@ fn acquire_lifecycle_lock(socket_path: &Path) -> Result<LifecycleLock, Box<dyn s
         .into());
     }
 
-    Ok(LifecycleLock { _file: file })
+    let lock = LifecycleLock {
+        file,
+        path: lock_path,
+        created,
+    };
+    if !lock.still_current()? {
+        return Err("control socket lifecycle lock changed during acquisition".into());
+    }
+    Ok(lock)
 }
 
 /// Read the `(dev, ino)` identity of the object at `path` without
@@ -5210,6 +5244,20 @@ mod tests {
             assert!(resp_str.contains("\"ok\":true"));
 
             handle1.shutdown();
+        }
+
+        #[test]
+        fn lifecycle_lock_preserves_replacements_and_existing_files() {
+            let dir = private_tempdir();
+            let socket = dir.path().join("test.sock");
+            let path = lifecycle_lock_path(&socket);
+            let lock = acquire_lifecycle_lock(&socket).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, b"replacement").unwrap();
+            assert!(!lock.still_current().unwrap());
+            drop(lock);
+            drop(acquire_lifecycle_lock(&socket).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         }
 
         #[test]
