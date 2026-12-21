@@ -15,8 +15,8 @@ use ws_ckpt_common::persist::{
 };
 use ws_ckpt_common::{
     load_workspace_policy, load_workspace_policy_with_failsafe, DaemonConfig, ErrorCode,
-    LoadPolicyOutcome, Response, SnapshotIndex, WorkspaceInfo, WorkspacePolicy, INDEXES_DIR,
-    INDEX_FILE,
+    LoadPolicyOutcome, Response, SnapshotIndex, WorkspaceInfo, WorkspacePolicy, WsCkptError,
+    INDEXES_DIR, INDEX_FILE,
 };
 
 use crate::fs_watcher::WorkspaceWatcher;
@@ -1013,13 +1013,14 @@ impl DaemonState {
     /// Per-ws tasks run concurrently (capped by semaphore) so a 500-ws fleet
     /// doesn't serialize into a multi-second reload; invariant #1 still holds
     /// per task because `policy_io_mu` is per-ws, not shared.
-    pub async fn reload_all_workspace_policies(&self) {
+    pub async fn reload_all_workspace_policies(&self) -> Vec<(String, String)> {
         // Cap to avoid flooding the blocking pool during reload.
         const RELOAD_CONCURRENCY: usize = 32;
         let sem = Arc::new(Semaphore::new(RELOAD_CONCURRENCY));
 
         let ws_ids = self.workspace_ids();
         let mut set = tokio::task::JoinSet::new();
+        let mut workspace_by_task = HashMap::new();
         for ws_id in ws_ids {
             let arc = match self.get_by_wsid(&ws_id) {
                 Some(a) => a,
@@ -1027,35 +1028,47 @@ impl DaemonState {
             };
             let dir = self.index_dir(&ws_id);
             let sem = Arc::clone(&sem);
-            set.spawn(async move {
+            let task_ws_id = ws_id.clone();
+            let abort_handle = set.spawn(async move {
                 let _permit = sem.acquire_owned().await.expect("semaphore not closed");
-                Self::reload_one_workspace_policy_inner(&ws_id, dir, &arc).await;
+                let result = Self::reload_one_workspace_policy_inner(&ws_id, dir, &arc).await;
+                (ws_id, result)
             });
+            workspace_by_task.insert(abort_handle.id(), task_ws_id);
         }
+
+        let mut failures = Vec::new();
         // Drain so a panicking task can't abort the reload.
-        while let Some(res) = set.join_next().await {
-            if let Err(e) = res {
-                warn!("reload: per-ws task panicked or was cancelled: {}", e);
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok((_ws_id, Ok(()))) => {}
+                Ok((ws_id, Err(error))) => failures.push((ws_id, error)),
+                Err(error) => {
+                    let ws_id = workspace_by_task
+                        .remove(&error.id())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    warn!("reload: per-ws task panicked or was cancelled for {ws_id}: {error}");
+                    failures.push((ws_id, format!("policy reload task failed: {error}")));
+                }
             }
         }
+        failures.sort_by(|a, b| a.0.cmp(&b.0));
+        failures
     }
 
-    /// Reload a single workspace's `policy.toml`. Returns `false` if the ws is
+    /// Reload a single workspace's `policy.toml`. Returns `None` if the ws is
     /// no longer registered. Same write-lock-first invariant as the bulk path.
-    pub async fn reload_workspace_policy(&self, ws_id: &str) -> bool {
-        let Some(arc) = self.get_by_wsid(ws_id) else {
-            return false;
-        };
+    pub async fn reload_workspace_policy(&self, ws_id: &str) -> Option<Result<(), String>> {
+        let arc = self.get_by_wsid(ws_id)?;
         let dir = self.index_dir(ws_id);
-        Self::reload_one_workspace_policy_inner(ws_id, dir, &arc).await;
-        true
+        Some(Self::reload_one_workspace_policy_inner(ws_id, dir, &arc).await)
     }
 
     async fn reload_one_workspace_policy_inner(
         ws_id: &str,
         dir: PathBuf,
         arc: &Arc<RwLock<WorkspaceState>>,
-    ) {
+    ) -> Result<(), String> {
         // (1) Tiny read lock: grab the per-ws fs serializer.
         let policy_io_mu = {
             let ws = arc.read().await;
@@ -1069,6 +1082,7 @@ impl DaemonState {
         let _io_guard = policy_io_mu.lock().await;
 
         // (3) Disk read on a blocking worker, with NO ws RwLock held.
+        let policy_path = dir.join("policy.toml");
         let outcome = tokio::task::spawn_blocking(move || load_workspace_policy(&dir)).await;
 
         // (4) Tiny write lock to commit the in-memory result. Disk is the
@@ -1086,15 +1100,29 @@ impl DaemonState {
                 ws.policy = p;
                 ws.policy_failsafe = false;
             }
-            Ok(Err(e)) => warn!(
-                "reload: failed to load policy for {}: {}; preserving live in-memory policy",
-                ws_id, e
-            ),
-            Err(join_err) => warn!(
-                "reload: spawn_blocking joined with error for {}: {}; preserving live policy",
-                ws_id, join_err
-            ),
+            Ok(Err(error)) => {
+                warn!(
+                    "reload: failed to load policy for {}: {}; preserving live in-memory policy",
+                    ws_id, error
+                );
+                let message = match &error {
+                    WsCkptError::Io(_) => format!("{}: {error}", policy_path.display()),
+                    _ => error.to_string(),
+                };
+                return Err(message);
+            }
+            Err(error) => {
+                warn!(
+                    "reload: spawn_blocking joined with error for {}: {}; preserving live policy",
+                    ws_id, error
+                );
+                return Err(format!(
+                    "failed to join policy load task for {}: {error}",
+                    policy_path.display()
+                ));
+            }
         }
+        Ok(())
     }
 
     /// True iff at least one workspace's effective policy (local-or-global)
@@ -2597,11 +2625,171 @@ mod tests {
             assert!(g.policy.is_empty());
         }
 
-        state.reload_all_workspace_policies().await;
+        let failures = state.reload_all_workspace_policies().await;
+        assert!(failures.is_empty(), "{failures:?}");
 
         let ws = state.get_by_wsid(ws_id).unwrap();
         let g = ws.read().await;
         assert_eq!(g.policy, new_policy);
+    }
+
+    #[tokio::test]
+    async fn reload_reports_all_policy_failures_and_preserves_live_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let retained = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(7)),
+        };
+        let failsafe = WorkspacePolicy {
+            auto_cleanup: Some(false),
+            auto_cleanup_keep: None,
+        };
+
+        for (ws_id, policy, policy_failsafe) in [
+            ("ws-bad-count", retained.clone(), false),
+            ("ws-bad-bool", failsafe, true),
+            ("ws-good", WorkspacePolicy::default(), false),
+        ] {
+            let path = PathBuf::from(format!("/tmp/{ws_id}"));
+            state
+                .register_workspace_with_policy(
+                    ws_id.to_string(),
+                    path.clone(),
+                    SnapshotIndex::new(path),
+                    policy,
+                    policy_failsafe,
+                )
+                .unwrap();
+            std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        }
+        std::fs::write(
+            state.index_dir("ws-bad-count").join("policy.toml"),
+            "auto_cleanup_keep = \"bogus\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            state.index_dir("ws-bad-bool").join("policy.toml"),
+            "auto_cleanup = \"not-a-bool\"\n",
+        )
+        .unwrap();
+        let good_policy = WorkspacePolicy {
+            auto_cleanup: Some(true),
+            auto_cleanup_keep: Some(CleanupRetention::Count(3)),
+        };
+        save_workspace_policy(&state.index_dir("ws-good"), &good_policy).unwrap();
+
+        let failures = state.reload_all_workspace_policies().await;
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert_eq!(failures[0].0, "ws-bad-bool");
+        assert_eq!(failures[1].0, "ws-bad-count");
+        assert!(failures
+            .iter()
+            .all(|(_, error)| { error.contains("policy.toml") && error.contains("auto_cleanup") }));
+
+        let bad_count = state.get_by_wsid("ws-bad-count").unwrap();
+        let bad_count = bad_count.read().await;
+        assert_eq!(bad_count.policy, retained);
+        assert!(!bad_count.policy_failsafe);
+        drop(bad_count);
+        let bad_bool = state.get_by_wsid("ws-bad-bool").unwrap();
+        let bad_bool = bad_bool.read().await;
+        assert!(bad_bool.policy_failsafe);
+        assert_eq!(bad_bool.policy.auto_cleanup, Some(false));
+        drop(bad_bool);
+        let good = state.get_by_wsid("ws-good").unwrap();
+        assert_eq!(good.read().await.policy, good_policy);
+
+        save_workspace_policy(&state.index_dir("ws-bad-count"), &retained).unwrap();
+        save_workspace_policy(
+            &state.index_dir("ws-bad-bool"),
+            &WorkspacePolicy {
+                auto_cleanup: Some(true),
+                auto_cleanup_keep: Some(CleanupRetention::Count(9)),
+            },
+        )
+        .unwrap();
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        assert!(
+            !state
+                .get_by_wsid("ws-bad-bool")
+                .unwrap()
+                .read()
+                .await
+                .policy_failsafe
+        );
+
+        std::fs::remove_file(state.index_dir("ws-good").join("policy.toml")).unwrap();
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        assert!(state
+            .get_by_wsid("ws-good")
+            .unwrap()
+            .read()
+            .await
+            .policy
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_unknown_policy_fields_forward_compatible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let ws_id = "ws-unknown-field";
+        let path = PathBuf::from("/tmp/ws-unknown-field");
+        state
+            .register_workspace_with_policy(
+                ws_id.to_string(),
+                path.clone(),
+                SnapshotIndex::new(path),
+                WorkspacePolicy::default(),
+                false,
+            )
+            .unwrap();
+        std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        std::fs::write(
+            state.index_dir(ws_id).join("policy.toml"),
+            "future_setting = \"ignored\"\nauto_cleanup_keep = 9\n",
+        )
+        .unwrap();
+
+        assert!(state.reload_all_workspace_policies().await.is_empty());
+        let policy = state
+            .get_by_wsid(ws_id)
+            .unwrap()
+            .read()
+            .await
+            .policy
+            .clone();
+        assert_eq!(policy.auto_cleanup_keep, Some(CleanupRetention::Count(9)));
+    }
+
+    #[tokio::test]
+    async fn reload_io_error_includes_policy_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(test_config(), test_backend(), tmp.path().to_path_buf());
+        let ws_id = "ws-invalid-utf8";
+        let path = PathBuf::from("/tmp/ws-invalid-utf8");
+        state
+            .register_workspace_with_policy(
+                ws_id.to_string(),
+                path.clone(),
+                SnapshotIndex::new(path),
+                WorkspacePolicy::default(),
+                false,
+            )
+            .unwrap();
+        std::fs::create_dir_all(state.index_dir(ws_id)).unwrap();
+        let policy_path = state.index_dir(ws_id).join("policy.toml");
+        std::fs::write(&policy_path, [0xff, 0xfe]).unwrap();
+
+        let Some(Err(error)) = state.reload_workspace_policy(ws_id).await else {
+            panic!("invalid UTF-8 must fail the policy reload");
+        };
+        assert!(
+            error.contains(&policy_path.display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("io error"), "{error}");
     }
 
     #[tokio::test]
@@ -2632,7 +2820,8 @@ mod tests {
         };
         save_workspace_policy(&state.index_dir(ws_id), &real_policy).unwrap();
 
-        state.reload_all_workspace_policies().await;
+        let failures = state.reload_all_workspace_policies().await;
+        assert!(failures.is_empty(), "{failures:?}");
 
         let ws = state.get_by_wsid(ws_id).unwrap();
         let g = ws.read().await;
