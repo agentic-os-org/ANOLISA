@@ -3,6 +3,7 @@
 ANOLISA 文档爬取脚本
 使用 markdownify 将 HTML 转换为标准 Markdown 格式
 """
+import copy
 import json
 import os
 import re
@@ -93,6 +94,81 @@ def _separate_cell_paragraphs(body):
             previous_paragraph = True
 
 
+def _cell_span(cell, attribute, limit):
+    """Return a span as markdownify reads colspan: ASCII digits, else 1."""
+    value = cell.get(attribute)
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value):
+        return 1
+    # Clamp the text first: int() rejects very long digit strings.
+    value = value.lstrip("0") or "0"
+    return limit if len(value) > len(str(limit)) else min(int(value), limit)
+
+
+def _child_tags(tag, names):
+    """Return the direct child elements of tag with one of the given names."""
+    return [child for child in tag.children if getattr(child, "name", None) in names]
+
+
+def _table_row_groups(table):
+    """Yield the rows of each row group in a table, without nested tables."""
+    rows = []
+    for child in _child_tags(table, ("tr", "thead", "tbody", "tfoot")):
+        if child.name == "tr":
+            rows.append(child)
+            continue
+        if rows:
+            yield rows
+            rows = []
+        yield _child_tags(child, ("tr",))
+    if rows:
+        yield rows
+
+
+def _expand_row_spans(body):
+    """Repeat each cell that spans rows in every row it covers."""
+    # Markdown tables have no rowspan. Without the copy, the next row starts
+    # one column early and its cells sit under the wrong headers.
+    # Inner tables go first, so copies of a cell that holds one are complete.
+    for table in reversed(body.find_all("table")):
+        for rows in _table_row_groups(table):
+            pending = {}  # first column -> [rows below, cell, width]
+            for index, row in enumerate(rows):
+                started = dict(pending)
+                carried = dict(pending)
+                column = 0
+
+                def fill(before):
+                    nonlocal column
+                    while column in carried:
+                        _, cell, width = carried.pop(column)
+                        clone = copy.copy(cell)
+                        del clone["rowspan"]
+                        if before is None:
+                            row.append(clone)
+                        else:
+                            before.insert_before(clone)
+                        column += width
+
+                for cell in _child_tags(row, ("td", "th")):
+                    fill(cell)
+                    width = max(1, _cell_span(cell, "colspan", 1000))
+                    # As in HTML, a span ends with its row group, and
+                    # rowspan="0" reaches that end.
+                    span = _cell_span(cell, "rowspan", 65534)
+                    span = min(span or len(rows), len(rows) - index)
+                    if span > 1:
+                        pending[column] = [span - 1, cell, width]
+                    column += width
+                for start in sorted(carried):
+                    if start >= column:
+                        column = start
+                        fill(None)
+                for start, entry in started.items():
+                    entry[0] -= 1
+                    if not entry[0] and pending.get(start) is entry:
+                        del pending[start]
+
+
 def _use_newlines_in_code_blocks(body):
     """Replace br inside pre with the newline it displays as."""
     for pre in body.find_all("pre"):
@@ -177,6 +253,7 @@ def extract_markdown(html, url, final_url=None):
                 resolved = f"<{resolved.replace('<', '%3C').replace('>', '%3E')}>"
             tag[attribute] = resolved
 
+    _expand_row_spans(markdown_body)
     _separate_cell_paragraphs(markdown_body)
     _use_newlines_in_code_blocks(markdown_body)
 
