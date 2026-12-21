@@ -917,5 +917,47 @@ mod tests {
             d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "readonly500"
         }));
         std::fs::set_permissions(&readonly_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Symlinked or overly permissive current UTC segment-date directory under
+        // otherwise private 0700 root/v1/segments must surface degraded health.
+        let date_str = Utc::now().format("%Y-%m-%d").to_string();
+        let dated_root = base_path.join("dated_symlink_root");
+        let dated_v1 = dated_root.join("v1");
+        let dated_segments = dated_v1.join("segments");
+        std::fs::create_dir_all(&dated_segments).unwrap();
+        for dir in [&dated_root, &dated_v1, &dated_segments] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let date_target = base_path.join("date_target");
+        std::fs::create_dir(&date_target).unwrap();
+        std::fs::set_permissions(&date_target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let today_link = dated_segments.join(&date_str);
+        symlink(&date_target, &today_link).unwrap();
+
+        let dated_linked = audit_status(
+            &dated_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(dated_linked.state_health, "degraded");
+        assert!(dated_linked.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "dated_symlink_root"
+        }));
+
+        // Replace symlink with an overly permissive 0755 current-date directory.
+        std::fs::remove_file(&today_link).unwrap();
+        std::fs::create_dir(&today_link).unwrap();
+        std::fs::set_permissions(&today_link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dated_755 = audit_status(
+            &dated_root,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
+        assert_eq!(dated_755.state_health, "degraded");
+        assert!(dated_755.diagnostics.iter().any(|d| {
+            d.kind == AuditDiagnosticKind::StorageUnavailable && d.source == "dated_symlink_root"
+        }));
     }
 }

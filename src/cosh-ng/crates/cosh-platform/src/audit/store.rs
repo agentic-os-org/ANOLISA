@@ -421,6 +421,10 @@ pub(crate) fn probe_storage_root(root: &Path) -> Result<(), CoshError> {
             let segments = v1.join("segments");
             if std::fs::symlink_metadata(&segments).is_ok() {
                 probe_private_dir_unix(&segments)?;
+                let today = segments.join(utc_date(Utc::now()));
+                if std::fs::symlink_metadata(&today).is_ok() {
+                    probe_private_dir_unix(&today)?;
+                }
             }
         }
     }
