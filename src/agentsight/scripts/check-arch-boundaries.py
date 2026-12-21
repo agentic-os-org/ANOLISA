@@ -190,19 +190,23 @@ def parse_grouped_import(text: str):
     return modules, True
 
 
+_LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
 def _mask_rust_comments_and_strings(text: str) -> str:
     """Blank Rust comments and string/char literals with spaces.
 
-    Line breaks are preserved so import line numbers stay accurate. Handles
-    line comments, nested block comments, normal/byte/c strings, raw strings,
-    and character literals while leaving lifetimes untouched.
+    Every character that str.splitlines() treats as a line boundary is
+    preserved so import line numbers stay accurate. Handles line comments,
+    nested block comments, normal/byte/c strings, raw strings, and character
+    literals while leaving lifetimes untouched.
     """
     chars = list(text)
     length = len(text)
 
     def blank(start: int, end: int) -> None:
         for pos in range(start, min(end, length)):
-            if chars[pos] not in "\r\n":
+            if chars[pos] not in _LINE_BREAKS:
                 chars[pos] = " "
 
     index = 0

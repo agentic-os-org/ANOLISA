@@ -88,6 +88,11 @@ def test_import_with_trailing_comment_only_yields_its_own_module():
     assert set(result) == {"storage"}
 
 
+def test_exotic_line_break_in_comment_does_not_shift_import_lines():
+    text = "// note\u2028use crate::server::Handler;\nuse crate::storage::db;\n"
+    assert {line for line, _ in checker.extract_imports(text)} == {3}
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
