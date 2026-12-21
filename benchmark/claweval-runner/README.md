@@ -243,6 +243,10 @@ the task YAML must match the `task_id` in the trace header. A mismatch reports
 both IDs and preserves the trace. If a regrade fails without replacing the trace,
 the runner reports the failure instead of using the previous score.
 
+If a configured judge cannot start or an evaluation returns no result after
+retries, grading fails without replacing the trace. Use `--retry-failed` to
+rerun affected batch trials. A returned score of zero is a valid result.
+
 Grading stages the complete UTF-8 trace beside the destination before replacing
 it. Serialization, write or replacement failures leave the previous trace intact
 and report an error so grading can be retried. Existing permissions and symlink

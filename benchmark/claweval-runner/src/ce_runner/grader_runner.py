@@ -112,6 +112,33 @@ def _normalize_judge_config(judge_config: dict | None) -> dict[str, str]:
     }
 
 
+class _TrialJudge:
+    """Remember a failed evaluation even if the task grader catches it."""
+
+    def __init__(self, judge: LLMJudge) -> None:
+        self._judge = judge
+        self.failed_method: str | None = None
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(self._judge, name)
+        if name not in ("evaluate", "evaluate_actions", "evaluate_visual"):
+            return target
+
+        def checked(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = target(*args, **kwargs)
+            except Exception:
+                self.failed_method = name
+                raise
+            # The pinned judge falls through after its last retry. A real
+            # zero score still has a result object and must be published.
+            if result is None:
+                self.failed_method = name
+            return result
+
+        return checked
+
+
 def _publish_graded_trace(
     trace_path: Path, events: list[dict[str, Any]], version: tuple[int, int, int, int, int]
 ) -> None:
@@ -206,7 +233,7 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
     normalized_judge = _normalize_judge_config(judge_config)
     if normalized_judge:
         try:
-            judge = LLMJudge(
+            configured = LLMJudge(
                 model_id=normalized_judge["model_id"],
                 api_key=normalized_judge["api_key"],
                 base_url=normalized_judge["base_url"],
@@ -215,8 +242,9 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
                 f"[grader]   judge: {normalized_judge['model_id'] or '?'} @ {normalized_judge['base_url'] or '?'}",
                 file=sys.stderr,
             )
-        except Exception as e:
-            print(f"[grader] WARN: Failed to init judge: {e}", file=sys.stderr)
+        except Exception as exc:
+            raise RuntimeError("Failed to initialize configured judge") from exc
+        judge = _TrialJudge(configured)
 
     # Run grading
     params = inspect.signature(grader.grade).parameters
@@ -227,6 +255,10 @@ def grade_trace(trace_path: str, task_yaml_path: str, judge_config: dict | None 
         kwargs["env_snapshot"] = env_snapshot_data
 
     scores = grader.grade(messages, dispatches, task, **kwargs)
+    if judge is not None and judge.failed_method:
+        raise RuntimeError(
+            f"Judge {judge.failed_method} failed, cannot publish a partial score"
+        )
 
     # Compute final score
     task_score = compute_task_score(scores)
