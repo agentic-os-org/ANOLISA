@@ -33,6 +33,19 @@ INVALID_VALUES = [
     ("bool_headers", "headers", False, "headers must be a JSON object (got bool)"),
 ]
 
+for label, key in (
+    ("env_name_equals", "DEMO=secret-sentinel"),
+    ("env_name_nul", "DEMO\x00secret-sentinel"),
+):
+    INVALID_VALUES.append(
+        (
+            label,
+            "env",
+            {"OK": "1", key: "secret-sentinel-value"},
+            "env entry 2 has an invalid name",
+        )
+    )
+
 for field in ("env", "headers"):
     for value in (123, 1.5, False, None, ["secret-sentinel"], {}, "secret-sentinel\x00x"):
         INVALID_VALUES.append(
@@ -114,13 +127,19 @@ class EnvAndHeadersShapeTests(unittest.TestCase):
             path = Path(tmp) / "settings.json"
             payload = {
                 "mcpServers": {
-                    "stdio": {"command": "npx", "env": {"API_KEY": "ok", "EMPTY": ""}},
+                    "stdio": {
+                        "command": "npx",
+                        "env": {"API_KEY": "ok", "EMPTY": "", "TOOL-OPTION": "x=y"},
+                    },
                     "empty_env": {"command": "npx", "env": {}},
                     "remote": {
                         "url": "https://example.com/mcp",
                         "headers": {"X-Api-Key": "${TOKEN}", "X-Empty": ""},
                     },
-                    "empty_headers": {"httpUrl": "https://example.com/mcp2", "headers": {}},
+                    "empty_headers": {
+                        "httpUrl": "https://example.com/mcp2",
+                        "headers": {},
+                    },
                 }
             }
             merged = _run_cli(json.dumps(payload), "--merge", str(path))
