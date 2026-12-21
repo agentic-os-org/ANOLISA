@@ -193,6 +193,28 @@ def test_eof_does_not_skip_waiting_for_process(
     assert result == (7, "", "")
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux select FD_SETSIZE")
+def test_high_numbered_pipes_keep_output_and_exit_status(
+    adapter: ModuleType, processes: list[subprocess.Popen[bytes]]
+) -> None:
+    import resource
+
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft != resource.RLIM_INFINITY and soft < 1100:
+        pytest.skip("requires room for descriptors above 1023")
+    reserved = []
+    try:
+        # Simulate an active worker with many existing files and pipes.
+        while not reserved or reserved[-1] < 1024:
+            reserved.append(os.open(os.devnull, os.O_RDONLY))
+        code = "import os; os.write(1, b'reply'); os.write(2, b'note'); os._exit(7)"
+        result = adapter.OpenClawExternalAgent._sync_run_openclaw([sys.executable, "-c", code])
+    finally:
+        for fd in reserved:
+            os.close(fd)
+    assert result == (7, "reply", "note")
+
+
 def test_collects_large_output_and_exit_status(
     adapter: ModuleType, processes: list[subprocess.Popen[bytes]]
 ) -> None:

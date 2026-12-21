@@ -89,7 +89,7 @@ import json
 import logging
 import os
 import re
-import select
+import selectors
 import signal
 import subprocess
 import tempfile
@@ -1348,7 +1348,7 @@ class OpenClawExternalAgent(BaseAgent):
     ) -> tuple[int, str, str]:
         """Run OpenClaw with real-time output streaming and safety guards.
 
-        Uses ``Popen`` + ``select`` to read output progressively, reporting
+        Uses ``Popen`` + ``DefaultSelector`` to read output progressively, reporting
         heartbeat status so long-running calls remain visible.  Three safety
         guards prevent runaway processes:
 
@@ -1420,9 +1420,13 @@ class OpenClawExternalAgent(BaseAgent):
         last_output_time = time.monotonic()
         total_stdout_bytes = 0
         total_stderr_bytes = 0
-        open_streams = [stream for stream in (proc.stdout, proc.stderr) if stream is not None]
-
+        selector = None
         try:
+            # select(2) cannot represent high-numbered pipes on busy workers.
+            selector = selectors.DefaultSelector()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    selector.register(stream, selectors.EVENT_READ)
             start = time.monotonic()
             while True:
                 elapsed = time.monotonic() - start
@@ -1478,13 +1482,13 @@ class OpenClawExternalAgent(BaseAgent):
                     )
                     break
 
-                ready, _, _ = select.select(open_streams, [], [], 0.5)
-                for stream in ready:
+                for key, _ in selector.select(timeout=0.5):
+                    stream = key.fileobj
                     # Read only available bytes, including after the direct
                     # child exits: descendants may still hold either pipe open.
                     chunk = os.read(stream.fileno(), 8192)
                     if not chunk:
-                        open_streams.remove(stream)
+                        selector.unregister(stream)
                         continue
                     if stream is proc.stdout:
                         stdout_chunks.append(chunk)
@@ -1497,7 +1501,7 @@ class OpenClawExternalAgent(BaseAgent):
                 # Keep proc unreaped while descendants still hold stdout/stderr
                 # open so proc.pid (and owned_pgid) cannot be recycled before
                 # any guard calls _kill_process_tree.
-                if not open_streams and proc.poll() is not None:
+                if not selector.get_map() and proc.poll() is not None:
                     break
 
                 now = time.monotonic()
@@ -1521,6 +1525,8 @@ class OpenClawExternalAgent(BaseAgent):
             )
             _kill_process_tree(proc, pgid=owned_pgid)
         finally:
+            if selector is not None:
+                selector.close()
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
