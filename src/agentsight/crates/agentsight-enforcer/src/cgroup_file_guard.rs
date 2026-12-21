@@ -19,7 +19,9 @@ mod identity;
 pub use file_identity::{FileObjectIdentity, inspect_file_objects};
 mod kernel_identity;
 mod lifetime;
+mod observed_identity;
 pub use lifetime::KernelCgroupState;
+pub(crate) use observed_identity::{SiblingObserver, verify_lsm_callback as verify_observed_lsm};
 mod provider;
 pub use identity::{RegisteredCgroup, current_boot_id};
 pub use provider::{RegisteredFileView, ResolvedFilePolicy, open_directory};
@@ -65,6 +67,9 @@ pub enum GuardError {
     /// 目标对象或内核不匹配。
     #[error("cgroup identity: {0}")]
     Identity(&'static str),
+    /// 不能取得可靠的无挂载核验结果。
+    #[error("cgroup observation unavailable: {0}")]
+    ObservationUnavailable(&'static str),
     /// 内核组件加载或 map 操作失败。
     #[error("cgroup BPF operation: {0}")]
     Bpf(String),
@@ -197,8 +202,8 @@ impl CgroupFileGuard {
     }
 
     /// 注册互不重叠的业务根；该操作本身不激活任何文件规则。
-    pub fn register(&mut self, registration: RegisteredCgroup) -> Result<Uuid, GuardError> {
-        registration.check_live()?;
+    pub fn register(&mut self, mut registration: RegisteredCgroup) -> Result<Uuid, GuardError> {
+        registration.establish_live()?;
         let target = registration.target();
         if let Some(existing) = self.bindings.get(&target.registration_id) {
             return if existing.registration.target == *target {
@@ -259,6 +264,14 @@ impl CgroupFileGuard {
             },
         );
         Ok(id)
+    }
+
+    pub(crate) fn verify_registration(&self, id: Uuid) -> Result<(), GuardError> {
+        self.bindings
+            .get(&id)
+            .ok_or(GuardError::NotFound)?
+            .registration
+            .check_live()
     }
 
     /// 先准备完整精确对象集合，再替换单条有效记录；失败保留旧策略。

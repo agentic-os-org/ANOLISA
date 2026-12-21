@@ -135,6 +135,10 @@ impl CgroupFileGuard {
             value.extend(mask.to_ne_bytes());
         }
         value.extend(transaction_id.as_bytes());
+        if let Err(error) = binding.registration.check_observed_live() {
+            self.remove_inactive(domain, generation);
+            return Err(error);
+        }
         if let Err(error) =
             self.map("cg_active")?
                 .update(&root_id.to_ne_bytes(), &value, MapFlags::ANY)

@@ -64,6 +64,98 @@ fn cgroup_extension_round_trips_without_changing_outer_version() {
     }
 }
 
+fn observed_params() -> serde_json::Value {
+    serde_json::json!({
+        "kernel_boot_id": Uuid::new_v4(),
+        "hierarchy": "v1_memory",
+        "cgroup_id": "18446744073709551615",
+        "root_level": 4,
+        "additional_attributes": {
+            "kubernetes": {
+                "pod_uid": Uuid::new_v4(),
+                "container_id": format!("containerd://{}", "ab".repeat(32))
+            }
+        }
+    })
+}
+
+#[test]
+fn observed_registration_distinguishes_common_and_kubernetes_validation() {
+    let params = observed_params();
+    let request: CgroupRequest = serde_json::from_value(serde_json::json!({"operation": {
+        "command": "register_observed_cgroup_target", "params": params
+    }}))
+    .unwrap();
+    request.validate().unwrap();
+    let CgroupOperation::RegisterObservedCgroupTarget(request) = request.operation else {
+        panic!("wrong observed registration operation");
+    };
+    assert_eq!(request.cgroup_id.get(), u64::MAX);
+    assert!(!request.kubernetes_identity().unwrap().pod_uid.is_nil());
+
+    let mut standalone = params.clone();
+    standalone
+        .as_object_mut()
+        .unwrap()
+        .remove("additional_attributes");
+    let request: ObservedCgroupRegistrationRequest =
+        serde_json::from_value(standalone.clone()).unwrap();
+    request.validate().unwrap();
+    assert!(matches!(
+        request.kubernetes_identity(),
+        Err(CgroupValidationError::MissingKubernetesIdentity)
+    ));
+    standalone["pod_uid"] = Uuid::new_v4().to_string().into();
+    assert!(serde_json::from_value::<ObservedCgroupRegistrationRequest>(standalone).is_err());
+
+    let mut missing = params.clone();
+    missing["additional_attributes"]["kubernetes"]
+        .as_object_mut()
+        .unwrap()
+        .remove("container_id");
+    assert!(serde_json::from_value::<ObservedCgroupRegistrationRequest>(missing).is_err());
+    let mut wrong_level = params.clone();
+    wrong_level["root_level"] = 4096.into();
+    assert!(
+        serde_json::from_value::<ObservedCgroupRegistrationRequest>(wrong_level)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    let mut number = params;
+    number["cgroup_id"] = u64::MAX.into();
+    assert!(serde_json::from_value::<ObservedCgroupRegistrationRequest>(number).is_err());
+}
+
+#[test]
+fn observed_registration_and_binding_share_the_target_shape() {
+    let mut target = observed_params();
+    target["registration_id"] = Uuid::new_v4().to_string().into();
+    target["file_view_generation"] = 1.into();
+    target["include_descendants"] = true.into();
+    let payload: ObservedCgroupTarget = serde_json::from_value(target.clone()).unwrap();
+    payload.validate().unwrap();
+    let registered = CgroupResponse::Observed(ObservedCgroupResponse::Registered(payload));
+    let wire = serde_json::json!({"response":"registered", "data":target});
+    assert_eq!(serde_json::to_value(&registered).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<CgroupResponse>(wire).unwrap(),
+        registered
+    );
+
+    let wire = serde_json::json!({"response":"binding", "data":{
+        "target": target, "binding_id": Uuid::new_v4(), "policy_id": "policy",
+        "policy_revision": "revision", "generation": 1, "state": "enforced",
+        "policy_committed": true, "coverage_ready": true, "audit_ready": false, "gaps": []
+    }});
+    let binding: CgroupResponse = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        &binding,
+        CgroupResponse::Observed(ObservedCgroupResponse::Binding(_))
+    ));
+    assert_eq!(serde_json::to_value(binding).unwrap(), wire);
+}
+
 #[test]
 fn unknown_fields_and_pid_sentinel_are_rejected() {
     let mut payload = serde_json::to_value(policy()).unwrap();

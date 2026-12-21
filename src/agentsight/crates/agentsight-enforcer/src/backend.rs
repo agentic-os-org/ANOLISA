@@ -94,6 +94,14 @@ pub(crate) fn structured_file_protection_unsupported() -> BackendError {
     BackendError::CompileFailure(STRUCTURED_FILE_PROTECTION_UNSUPPORTED.into())
 }
 
+pub(crate) fn observed_target_unavailable() -> RemoteError {
+    RemoteError {
+        code: "target_identity_unavailable".into(),
+        message: "no verified mount-free cgroup identity source; no registration was created"
+            .into(),
+    }
+}
+
 /// Privileged policy lifecycle and violation source.
 pub trait EnforcementBackend: Send + Sync + 'static {
     /// Reports whether the backend can accept policy operations.
@@ -113,6 +121,7 @@ pub trait EnforcementBackend: Send + Sync + 'static {
                     "cgroup_backend_not_integrated".into(), "restart_recovery_unavailable".into()],
                 ..CgroupCapabilities::default()
             })),
+            CgroupOperation::RegisterObservedCgroupTarget(_) => Err(observed_target_unavailable()),
             _ => Err(RemoteError {
                 code: "unsupported_environment".into(),
                 message: "cgroup control interface is available, but trusted target/file-object transport and persistent enforcement are not integrated; no binding was changed".into(),

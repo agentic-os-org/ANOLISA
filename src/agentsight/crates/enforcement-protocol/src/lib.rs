@@ -14,7 +14,9 @@ mod file_protection;
 mod replacement;
 pub mod security;
 pub use cgroup::{
-    CgroupHierarchy, CgroupId, CgroupRegistrationRequest, CgroupTarget, CgroupValidationError,
+    CgroupAdditionalAttributes, CgroupHierarchy, CgroupId, CgroupRegistrationRequest, CgroupTarget,
+    CgroupValidationError, KubernetesCgroupIdentity, ObservedCgroupRegistrationRequest,
+    ObservedCgroupTarget,
 };
 pub use cgroup_control::*;
 pub use cgroup_objects::*;

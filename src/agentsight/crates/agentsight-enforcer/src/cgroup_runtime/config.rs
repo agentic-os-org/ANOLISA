@@ -48,7 +48,7 @@ impl CgroupDeployment {
         anyhow::ensure!(
             root.keys().all(|key| matches!(
                 key.as_str(),
-                "version" | "trusted_uid" | "pin_directory" | "targets"
+                "version" | "trusted_uid" | "pin_directory" | "targets" | "observed_kubernetes"
             )),
             "unknown deployment field"
         );
@@ -70,6 +70,33 @@ impl CgroupDeployment {
                     .ok_or_else(|| anyhow::anyhow!("absolute pin_directory required"))?,
             )),
         };
+        if let Some(observed) = root.get("observed_kubernetes") {
+            anyhow::ensure!(
+                !root.contains_key("targets") && pin_directory.is_none(),
+                "mountless mode cannot mix directory targets or pinned recovery"
+            );
+            let fields = observed
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("observed_kubernetes object required"))?;
+            anyhow::ensure!(
+                fields.len() == 3,
+                "mountless configuration requires pod_uid, view and file_view_generation"
+            );
+            let pod_uid: uuid::Uuid = serde_json::from_value(observed["pod_uid"].clone())?;
+            anyhow::ensure!(!pod_uid.is_nil(), "nonzero Pod UID required");
+            let generation = observed["file_view_generation"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| anyhow::anyhow!("nonzero file view generation required"))?;
+            let view = open_directory(absolute_path(&observed["view"])?)?;
+            let mut provider = CgroupObjectProvider::default();
+            provider.set_observed_view(pod_uid, view, generation)?;
+            return Ok(Self {
+                provider,
+                trusted_uid,
+                pin_directory,
+            });
+        }
         let targets = value["targets"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("targets array required"))?;
