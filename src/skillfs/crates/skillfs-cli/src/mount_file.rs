@@ -10,6 +10,7 @@ use skillfs_core::{
     ParseConfig,
     plugin::{PackageStore, load_package},
     store::SkillStore,
+    views::ViewsConfig,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -103,6 +104,31 @@ pub(super) fn load(path: &Path) -> Result<Option<MountFile>> {
         return Err("canonical_root is reserved for managed workers".into());
     }
     Ok(Some(file))
+}
+
+/// Only an absent views file permits implicit default membership.
+pub(super) fn load_views(source: &Path) -> Result<Option<ViewsConfig>> {
+    let path = source.join("skillfs-views.toml");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A vanished source is not evidence that its views are absent.
+            std::fs::read_dir(source).map_err(|error| {
+                format!("cannot inspect views in '{}': {error}", source.display())
+            })?;
+            return Ok(None);
+        }
+        Err(error) => {
+            return Err(format!("cannot inspect views '{}': {error}", path.display()).into());
+        }
+    }
+    // Do not follow `exists()`: it would classify dangling symlinks and some
+    // permission failures as absence. Once observed, read failures stay errors.
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read views '{}': {error}", path.display()))?;
+    let views = toml::from_str(&text)
+        .map_err(|error| format!("invalid views '{}': {error}", path.display()))?;
+    Ok(Some(views))
 }
 
 /// Reject flags whose single-root semantics have not been adapted.

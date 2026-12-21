@@ -1539,8 +1539,16 @@ async fn cmd_mount(
 
     info!(count = store.len(), "skills loaded");
 
-    // Default membership is resolved from the store in memory. Rewriting a
-    // loaded views snapshot here would overwrite concurrent operator edits.
+    // Validate before creating the PID file or starting background workers.
+    // Package-only mounts have no legacy source for views.
+    let views_config = if mount_file
+        .as_ref()
+        .is_some_and(|file| file.sources.is_empty())
+    {
+        None
+    } else {
+        mount_file::load_views(runtime_roots.physical_source_root())?
+    };
 
     let shared_store: SharedSkillStore = Arc::new(parking_lot::RwLock::new(store));
 
@@ -2372,18 +2380,8 @@ async fn cmd_mount(
     let runtime_pruned_skill_count: u64;
     let runtime_token_saved_estimate: u64;
     {
-        // Load ViewsConfig once; derive all metrics from a single canonical set.
         let store_guard = shared_store.read();
         let total_skills = store_guard.len() as u64;
-        let views_config = if mount_file
-            .as_ref()
-            .is_some_and(|file| file.sources.is_empty())
-        {
-            None
-        } else {
-            ViewsConfig::load(runtime_roots.physical_source_root())
-        };
-
         // Build the canonical "real existing default-view skills" set.
         // Deduplicates and filters out stale/typo names not in the store.
         let default_served: std::collections::HashSet<String> = if let Some(ref cfg) = views_config

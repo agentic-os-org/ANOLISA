@@ -32,6 +32,7 @@ use tracing::warn;
 
 /// Configuration for a single named view.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewConfig {
     /// Unique view name (e.g. "major", "ai-tools", "other").
     pub name: String,
@@ -57,6 +58,7 @@ pub struct ViewConfig {
 
 /// Full views configuration loaded from `skillfs-views.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ViewsConfig {
     #[serde(rename = "view")]
     pub views: Vec<ViewConfig>,

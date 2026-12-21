@@ -379,7 +379,7 @@ stdout 可写。
 Views 阶段执行前的状态为 `unknown`，执行后为 `absent`、`loaded` 或
 `invalid_or_unreadable`。只有真正缺失才使用现有的无 views 配置行为。格式错误、
 权限失败以及悬空的 views 符号链接会使成员结论保持 unknown，并返回 exit 1，同时
-保留来源证据。这种更严格的诊断不会改变现有 mount 对配置的接受行为。只有首个来源
+保留来源证据。同样的错误也会导致新挂载失败。只有首个来源
 的文件生效，不会回退到后续来源的 views 文件。
 
 | `default_reason` | 有效默认视图成员关系 |
@@ -667,6 +667,10 @@ default = false
 description = "Additional skills accessible through skill-discover"
 skills = ["apple-notes", "blogwatcher"]
 ```
+
+顶层只允许使用 `view`。每个 `[[view]]` 只接受 `name`、`default`、
+`description` 和 `skills`。遇到未知字段时，`skillfs mount` 会失败。
+请先更正或删除该字段，再挂载源目录。
 
 default view 会直接出现在挂载后的 skill 视图中。Secondary views 由虚拟
 `skill-discover` skill 列出，其 `SKILL.md` 包含 skill 名称和 source path。

@@ -431,8 +431,8 @@ It does not infer whether an undiscovered name was missing or ignored.
 Views status is `unknown` until that phase runs, then `absent`, `loaded`, or
 `invalid_or_unreadable`. Only genuine absence selects the existing no-views
 behavior. Malformed files, permission failures and dangling views symlinks make
-membership unknown and return exit 1 while preserving source evidence. This
-stricter diagnostic does not change the existing mount acceptance behavior.
+membership unknown. The report retains the source evidence and the command
+exits with status 1. The same errors prevent a new mount.
 Only the first source's file contributes; later files are never fallback views.
 
 | `default_reason` | Effective default membership |
@@ -756,6 +756,10 @@ default = false
 description = "Additional skills accessible through skill-discover"
 skills = ["apple-notes", "blogwatcher"]
 ```
+
+Use only `view` at the top level. Each `[[view]]` accepts `name`, `default`,
+`description` and `skills`. If a key is unknown, `skillfs mount` fails.
+Correct or remove the key before you mount the source.
 
 The default view appears directly in the mounted skill view. Secondary views
 are listed by the virtual `skill-discover` skill, whose `SKILL.md` includes the
