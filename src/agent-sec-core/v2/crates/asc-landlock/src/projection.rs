@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use asc_policy_cedar::deployment::split_subject;
+use asc_policy_cedar::deployment::{SubjectSelector, split_subject};
 use asc_policy_types::cedar::CedarPolicySource;
 use cedar_policy::pst::{BinaryOp, Clause, Effect, Expr, ResourceConstraint, Template};
 use landlock::{ABI, AccessFs, BitFlags};
@@ -95,6 +95,30 @@ impl Plan {
     }
 }
 
+fn matches_launch(
+    subject: SubjectSelector,
+    is_cosh: bool,
+    executable: &Path,
+    uid: u32,
+    label: &str,
+) -> Result<bool, LandlockError> {
+    let SubjectSelector::Process {
+        agent_type,
+        owner_uid,
+    } = subject
+    else {
+        // Only ActPlane can verify a cgroup at the point of a file operation.
+        return Ok(false);
+    };
+    if !is_cosh {
+        return Err(invalid(format!(
+            "Cedar statement {label}: cannot verify agentType for {}",
+            executable.display()
+        )));
+    }
+    Ok(agent_type == "cosh" && owner_uid.is_none_or(|owner| owner == uid))
+}
+
 pub(super) fn compile(
     source: &CedarPolicySource,
     executable: &Path,
@@ -128,21 +152,15 @@ pub(super) fn compile(
             continue;
         }
         let (subject, residual) = split_subject(statement)?;
-        if let Some(subject) = subject {
-            if !is_cosh {
-                return Err(invalid(format!(
-                    "Cedar statement {label}: cannot verify agentType for {}",
-                    executable.display()
-                )));
-            }
-            if subject.agent_type != "cosh" || subject.owner_uid.is_some_and(|owner| owner != uid) {
-                plan.record(
-                    DiagnosticKind::NotApplicable,
-                    label,
-                    "subject does not match the launch",
-                );
-                continue;
-            }
+        if let Some(subject) = subject
+            && !matches_launch(subject, is_cosh, executable, uid, label)?
+        {
+            plan.record(
+                DiagnosticKind::NotApplicable,
+                label,
+                "subject does not match the launch",
+            );
+            continue;
         }
         // An applicable execution statement must never fall back to ambient
         // execution merely because its predicate cannot be represented.

@@ -4,7 +4,7 @@
 
 ## 统一 revision 后的部署约定
 
-新增部署统一使用自动 Scope。PAP 按后端逐条选择 Cedar 语句。文件保护要求已配置的 Agent 类别，Gateway 凭据授权还须限定非 root UID，Sandbox 按每个请求对主体求值。下文中的手工分配示例描述早期实现，当前操作与升级步骤见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。
+新增部署统一使用自动 Scope。PAP 按后端逐条选择 Cedar 语句。按进程部署的文件规则要求已配置的 Agent 类别，Gateway 凭据授权还须限定非 root UID。文件规则也可使用同一份 `seccore.system` revision 3 schema，通过 `SecCore::Cgroup` [选择本机 cgroup 或 Kubernetes 容器](../../v2/README.md#cgroup-file-policies)。Sandbox 按每个请求对主体求值。下文中的手工分配示例描述早期实现，当前操作与升级步骤见[Policy CLI 指南](../../../../docs/user-guide/zh/agent-sec-core/policy-cli.md#管理-scope)。
 
 下文保留最初分三个 schema revision 推出的设计。文中的 CLI 默认值、按 revision 分配策略及兼容规则均描述该阶段。
 

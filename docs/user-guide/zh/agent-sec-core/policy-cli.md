@@ -780,6 +780,7 @@ PAP 按每条语句的主体条件决定部署位置。
 |---|---|
 | 文件规则使用裸 `principal`，条件中也没有主体谓词 | 向匹配进程部署时，须给规则补充精确的 Agent 类别。 |
 | ActPlane 支持的文件规则包含 `principal has agentType && principal.agentType == "qoder"` | 自动绑定匹配的 Qoder 进程。可再用精确的 `ownerUid` 限定范围。Sandbox 收到请求时按原始条件求值。 |
+| `principal is SecCore::Cgroup` 的文件规则（预览） | 按本机 cgroup ID 或部署指定的 Kubernetes 容器发现目标，仅交给 AgentSight 处理。 |
 | HTTP 凭据授权 | 自动下发要求同一条授权写明精确 Agent 类别和非 root UID。 |
 | `process.spawn` 或整网权限 `network.use` | 由 Sandbox 按请求求值。 |
 
@@ -789,6 +790,23 @@ PAP 按每条语句的主体条件决定部署位置。
 文件 `forbid` 语句可以带非空的 `@id("label")`。标签保留在源策略中，不影响文件保护。
 
 混合策略可同时下发给文件后端和 Gateway。每个 ActPlane enforcer 同时支持一条生效的 Binding。
+
+**容器文件防护预览。** 使用上面的 `policy create` 发布以下规则，限制当前 Pod 中 `agent` 容器及其子 cgroup 读取指定文件。
+
+```cedar
+forbid(principal is SecCore::Cgroup,
+       action == SecCore::Action::"file.read", resource is SecCore::File)
+when { principal has kubernetes && principal.kubernetes.containerName == "agent"
+       && resource.path == "/workspace/secret" };
+```
+
+容器名须与防护侧配置一致。Pod UID 由部署注入。若要限定到一个 Pod 实例，再加上
+`principal.kubernetes has podUid && principal.kubernetes.podUid == "<pod-uuid>"`。
+单机选择器改用 `principal has cgroupId && principal.cgroupId == "5690"`，不能同时指定容器。
+单机下发需执行端支持，当前 Sight 预览版仅验证了 Kubernetes 的免挂载拦截。
+同一容器的多份 Policy 共用 Scope，各有独立 Binding。当前每个登记只能有一条活动 Binding。
+创建成功后，核对当前容器实例和策略修订对应的 Binding 是否为 `READY`。
+详见[部署条件与限制](../../../../src/agent-sec-core/v2/README.md#cgroup-file-policies)。
 
 相同进程目标的自动文件策略共用一个 Scope。daemon 按 Policy ID 独立检查文件规则。
 新修订已保存但编译失败时，daemon 在协调时撤销旧修订。同一 Scope 中的其他策略仍可下发、
@@ -838,13 +856,19 @@ root 拥有的 `/etc/agent-sec/agent-types.json` 中。
 或绝对路径参数 `cmdlineArg`。进程名和命令行参数用于发现进程，同 UID 的其他进程也可能
 匹配。凭据工作负载若需要和其他用户进程隔离，请使用独立的非 root UID。类别尚未配置
 时，可先保存 Policy，查询分配原因后再补上映射。文件缺失时使用内置映射。
-文件格式错误或无法读取时，自动下发暂停，新启动的根进程无法获得自动文件 Binding，自动凭据路由保持
-停用。修复文件后重启 daemon。Sandbox 请求仍可用。
+文件格式错误或无法读取时，针对进程的自动下发暂停，新启动的根进程无法获得自动文件 Binding，
+自动凭据路由保持停用。修复文件后重启 daemon。以 Kubernetes 容器或 `cgroupId` 为目标的
+文件策略仍可独立下发。Sandbox 请求仍可用。
 
 `policy get` 有自动分配结果时会返回 `automaticDiagnostics`，按策略修订列出规划状态、
 原因和可用的 `scopeId`。用 Scope ID 查询 Binding，可以查看每个进程的实际安装结果。
 进程发现无法验证主体条件时，诊断会标出相应语句和后端。更新凭据策略后，
 用 `gateway status` 核对正在服务的修订。若新修订准入失败，Gateway 撤下依赖旧修订的 Scope 路由，待当前计划通过准入后恢复。
+
+对于 Kubernetes 容器，选择条件与配置的 Pod 或容器不匹配时显示 `unassigned`，等待实例时显示
+`waitingForCgroup`。发现出错时显示 `failed` 和原因 `reason`，成功同步后清除错误。
+分配未变时，暂时无法确认实例会保留已有 Binding。确认新实例后会单独创建 Binding，旧实例同时清理。
+请检查新实例的 Binding 是否达到 `READY`。
 
 JSON 源码封装在文件内指定 schema，使用 `--language json` 导入：
 
@@ -871,8 +895,8 @@ HTTP 请求，凭据注入只是其中一项能力。当前混合部署支持独
 HTTP 凭据注入 `permit` 规则。凭据管理要求
 root。降级到不支持混合策略的版本前，先删除混合 Policy 并确认其部署已撤回，再恢复旧策略及分配。
 
-策略创建成功不代表目标 PEP 支持该策略。当前 PEP Translator 支持限制删除、普通写入和文件禁读的
-Cedar `forbid` 子集。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
+策略创建成功不代表目标 PEP 支持该策略。对于 PID 进程树绑定，AgentSight Translator 支持通过
+Cedar `forbid` 子集限制删除、普通写入和文件读取。`file.read` 的精确文件目标要求 AgentSight 报告 `file_read_protection`，
 目录树目标要求 `directory_tree_read_protection`。参见 [AgentSight 禁读边界](../agentsight/integrations.md#禁止读取目录树)。
 使用 AgentSight 文件后端时，`policy get` 的 `automaticDiagnostics` 会列出自动部署中跳过的每条文件 `permit`，
 包括源语句 ID 和原因 `UNSUPPORTED_EFFECT`。如果一份策略的文件规则全是 `permit`，

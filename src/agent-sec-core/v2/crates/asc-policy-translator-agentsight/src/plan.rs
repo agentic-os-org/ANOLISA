@@ -63,6 +63,10 @@ pub struct AgentSightPolicyPlan {
     deny_unknown_fields
 )]
 pub enum AgentSightScopePlan {
+    /// Container scope, including local replay fences.
+    Cgroup {
+        instance: asc_policy_types::binding::CgroupIdentity,
+    },
     /// Process tree rooted at the PID selected by the immutable Scope.
     ProcessTree {
         /// Positive PID accepted by the `AgentSight` apply protocol.

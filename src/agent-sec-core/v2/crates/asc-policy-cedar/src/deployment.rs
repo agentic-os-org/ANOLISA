@@ -1,4 +1,4 @@
-//! Derives process selectors and deployment views without changing the authored policy.
+//! Derives deployment selectors and deployment views without changing the authored policy.
 use std::sync::Arc;
 
 use asc_policy_types::cedar::CedarPolicySource;
@@ -10,11 +10,18 @@ use cedar_policy::{ActionConstraint, ResourceConstraint};
 
 use crate::CedarError;
 
-/// Positive subject equalities that process discovery can verify.
+/// One exact subject that the corresponding discovery worker can verify.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubjectSelector {
-    pub agent_type: String,
-    pub owner_uid: Option<u32>,
+pub enum SubjectSelector {
+    Process {
+        agent_type: String,
+        owner_uid: Option<u32>,
+    },
+    CgroupId(u64),
+    Kubernetes {
+        pod_uid: Option<String>,
+        container_name: String,
+    },
 }
 
 #[derive(Default)]
@@ -23,6 +30,17 @@ struct Predicates {
     uid: Option<u32>,
     has_agent: bool,
     has_uid: bool,
+    cgroup: CgroupPredicates,
+}
+
+#[derive(Default)]
+struct CgroupPredicates {
+    has_id: bool,
+    has_kubernetes: bool,
+    has_pod_uid: bool,
+    cgroup_id: Option<u64>,
+    pod_uid: Option<String>,
+    container_name: Option<String>,
 }
 
 fn uses_principal(expr: &Expr) -> bool {
@@ -33,6 +51,10 @@ fn uses_principal(expr: &Expr) -> bool {
     )
 }
 
+pub(crate) fn is_cgroup(policy: &StaticPolicy) -> bool {
+    matches!(&policy.body().principal, PrincipalConstraint::Is(ty) if ty.to_string()=="SecCore::Cgroup")
+}
+
 pub(crate) fn bare_principal(policy: &StaticPolicy) -> bool {
     let body = policy.body();
     matches!(body.principal, PrincipalConstraint::Any)
@@ -41,7 +63,122 @@ pub(crate) fn bare_principal(policy: &StaticPolicy) -> bool {
         })
 }
 
+fn kubernetes_attr(base: &Expr) -> bool {
+    matches!(base, Expr::GetAttr { expr, attr }
+        if matches!(expr.as_ref(), Expr::Var(Var::Principal)) && attr == "kubernetes")
+}
+
 impl Predicates {
+    fn finish(self, cgroup: bool) -> Result<Option<SubjectSelector>, &'static str> {
+        if self.cgroup.has_pod_uid && self.cgroup.pod_uid.is_none() {
+            return Err("podUid presence requires an exact value");
+        }
+        if !cgroup {
+            if self.cgroup.has_id
+                || self.cgroup.has_kubernetes
+                || self.cgroup.cgroup_id.is_some()
+                || self.cgroup.pod_uid.is_some()
+                || self.cgroup.container_name.is_some()
+            {
+                return Err("cgroup selectors require principal is SecCore::Cgroup");
+            }
+            if self.agent.is_none() && (self.has_agent || self.has_uid || self.uid.is_some()) {
+                return Err(
+                    "deployment requires an exact agentType and a value for each guarded attribute",
+                );
+            }
+            return Ok(self.agent.map(|agent_type| SubjectSelector::Process {
+                agent_type,
+                owner_uid: self.uid,
+            }));
+        }
+        if self.has_agent || self.has_uid || self.agent.is_some() || self.uid.is_some() {
+            return Err("process predicates cannot select a cgroup");
+        }
+        match (
+            self.cgroup.has_id,
+            self.cgroup.cgroup_id,
+            self.cgroup.has_kubernetes,
+            self.cgroup.container_name,
+            self.cgroup.pod_uid,
+        ) {
+            (true, Some(id), false, None, None) => Ok(Some(SubjectSelector::CgroupId(id))),
+            (false, None, true, Some(container_name), pod_uid) => {
+                Ok(Some(SubjectSelector::Kubernetes {
+                    pod_uid,
+                    container_name,
+                }))
+            }
+            _ => Err("select exactly one cgroupId or Kubernetes containerName"),
+        }
+    }
+
+    fn equality(&mut self, attr: &Expr, value: &Expr) -> Result<(), &'static str> {
+        match (attr, value) {
+            (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
+                if matches!(expr.as_ref(), Expr::Var(Var::Principal)) && attr == "cgroupId" =>
+            {
+                let id = value.parse::<u64>().map_err(|_| "invalid cgroupId")?;
+                if id <= 1
+                    || id.to_string() != value.as_str()
+                    || self
+                        .cgroup
+                        .cgroup_id
+                        .replace(id)
+                        .is_some_and(|prev| prev != id)
+                {
+                    return Err("expected one canonical non-root cgroupId");
+                }
+            }
+            (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
+                if kubernetes_attr(expr) =>
+            {
+                use asc_policy_types::scope::{valid_container_name, valid_uuid};
+                let slot = match attr.as_str() {
+                    "containerName" if valid_container_name(value) => {
+                        &mut self.cgroup.container_name
+                    }
+                    "podUid" if valid_uuid(value) => &mut self.cgroup.pod_uid,
+                    _ => return Err("invalid Kubernetes containerName or podUid"),
+                };
+                if slot
+                    .replace(value.to_string())
+                    .is_some_and(|prev| prev != value.as_str())
+                {
+                    return Err("inconsistent Kubernetes target");
+                }
+            }
+            (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
+                if matches!(expr.as_ref(), Expr::Var(Var::Principal))
+                    && attr == "agentType"
+                    && !value.is_empty() =>
+            {
+                if self
+                    .agent
+                    .replace(value.to_string())
+                    .is_some_and(|previous| previous != value.as_str())
+                {
+                    return Err("inconsistent agentType constraints");
+                }
+            }
+            (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::Long(value)))
+                if matches!(expr.as_ref(), Expr::Var(Var::Principal)) && attr == "ownerUid" =>
+            {
+                let uid =
+                    u32::try_from(*value).map_err(|_| "ownerUid is outside the supported range")?;
+                if self
+                    .uid
+                    .replace(uid)
+                    .is_some_and(|previous| previous != uid)
+                {
+                    return Err("inconsistent ownerUid constraints");
+                }
+            }
+            _ => return Err("deployment requires a constant principal equality"),
+        }
+        Ok(())
+    }
+
     fn take(&mut self, expr: &Arc<Expr>) -> Result<Option<Arc<Expr>>, &'static str> {
         match expr.as_ref() {
             Expr::BinaryOp {
@@ -64,10 +201,18 @@ impl Predicates {
                 if matches!(base.as_ref(), Expr::Var(Var::Principal)) && attrs.len() == 1 =>
             {
                 match attrs.head.as_str() {
+                    "cgroupId" => self.cgroup.has_id = true,
+                    "kubernetes" => self.cgroup.has_kubernetes = true,
                     "agentType" => self.has_agent = true,
                     "ownerUid" => self.has_uid = true,
                     _ => return Err("unsupported principal attribute in deployment selector"),
                 }
+                Ok(None)
+            }
+            Expr::HasAttr { expr: base, attrs }
+                if kubernetes_attr(base) && attrs.len() == 1 && attrs.head == "podUid" =>
+            {
+                self.cgroup.has_pod_uid = true;
                 Ok(None)
             }
             Expr::BinaryOp {
@@ -80,36 +225,7 @@ impl Predicates {
                 } else {
                     (left, right)
                 };
-                match (attr.as_ref(), value.as_ref()) {
-                    (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::String(value)))
-                        if matches!(expr.as_ref(), Expr::Var(Var::Principal))
-                            && attr == "agentType"
-                            && !value.is_empty() =>
-                    {
-                        if self
-                            .agent
-                            .replace(value.to_string())
-                            .is_some_and(|previous| previous != value.as_str())
-                        {
-                            return Err("inconsistent agentType constraints");
-                        }
-                    }
-                    (Expr::GetAttr { expr, attr }, Expr::Literal(Literal::Long(value)))
-                        if matches!(expr.as_ref(), Expr::Var(Var::Principal))
-                            && attr == "ownerUid" =>
-                    {
-                        let uid = u32::try_from(*value)
-                            .map_err(|_| "ownerUid is outside the supported range")?;
-                        if self
-                            .uid
-                            .replace(uid)
-                            .is_some_and(|previous| previous != uid)
-                        {
-                            return Err("inconsistent ownerUid constraints");
-                        }
-                    }
-                    _ => return Err("deployment requires a constant principal equality"),
-                }
+                self.equality(attr, value)?;
                 Ok(None)
             }
             _ if uses_principal(expr) => {
@@ -132,7 +248,9 @@ pub fn split_subject(
         policy_id: policy.id().to_string(),
         reason,
     };
-    if !(matches!(body.principal, PrincipalConstraint::Any)
+    let cgroup = is_cgroup(policy);
+    if !(cgroup
+        || matches!(body.principal, PrincipalConstraint::Any)
         || matches!(&body.principal, PrincipalConstraint::Is(ty) if ty.to_string()=="SecCore::Subject"))
     {
         return Err(reject("unsupported deployment principal header"));
@@ -154,19 +272,7 @@ pub fn split_subject(
             Clause::Unless(_) => clauses.push(clause.clone()),
         }
     }
-    // Every Linux process has an owner. With a verified agent target a presence
-    // guard alone is true for process deployment; Sandbox omits ownerUid.
-    if predicates.agent.is_none()
-        && (predicates.has_agent || predicates.has_uid || predicates.uid.is_some())
-    {
-        return Err(reject(
-            "deployment requires an exact agentType and a value for each guarded attribute",
-        ));
-    }
-    let selector = predicates.agent.map(|agent_type| SubjectSelector {
-        agent_type,
-        owner_uid: predicates.uid,
-    });
+    let selector = predicates.finish(cgroup).map_err(reject)?;
     let mut body = body
         .clone()
         .try_with_clauses(clauses)
@@ -254,7 +360,7 @@ fn deployment_fragment(
     Ok(residual)
 }
 
-/// Process deployment information for an individual authored statement.
+/// Deployment information for an individual authored statement.
 #[derive(Debug)]
 pub struct StatementTarget {
     original: cedar_policy::Policy,
@@ -334,6 +440,9 @@ impl StatementTarget {
     /// Whether this statement can participate in a Sandbox OS request.
     #[must_use]
     pub fn request_eligible(&self) -> bool {
+        if is_cgroup(&self.syntax) {
+            return false;
+        }
         // Sandbox requests never carry an owner UID. A leading presence test
         // short-circuits all later guards, including path expressions that the
         // launch-time compiler cannot represent.
@@ -351,6 +460,9 @@ impl StatementTarget {
     /// Whether the header can match a request in the consumer's action and resource domain.
     #[must_use]
     pub fn may_match(&self, actions: &[&str], resource: &str) -> bool {
+        if is_cgroup(&self.syntax) && resource != "SecCore::File" {
+            return false;
+        }
         header_may_match(&self.action, &self.resource, actions, resource)
     }
 }

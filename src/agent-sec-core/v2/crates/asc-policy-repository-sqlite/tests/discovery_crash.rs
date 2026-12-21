@@ -52,7 +52,7 @@ fn uncommitted_discovery_child() {
         .unwrap();
     let instances: Vec<_> = (0..count)
         .map(|offset| {
-            let mut process = binding.scope.process.clone();
+            let mut process = binding.scope.instance.process().unwrap().clone();
             process.pid += offset;
             process
         })
@@ -130,7 +130,7 @@ fn sigkill_before_discovery_commit_rolls_back_pin_and_all_bindings() {
         assert_eq!(repo.list_bindings(1000, 0).unwrap().total, 0);
         let instances: Vec<_> = (0..count)
             .map(|offset| {
-                let mut process = binding.scope.process.clone();
+                let mut process = binding.scope.instance.process().unwrap().clone();
                 process.pid += offset;
                 process
             })

@@ -90,7 +90,8 @@ cat report.txt
 
 同一个 `--permissions` 参数也接受使用 `seccore.system` schema revision 3 的原始 Cedar
 文本，或现有 `{"language":"cedar","content":{"schema":{"schemaId":"seccore.system",
-"revision":3},"text":"..."}}` 源码封装。格式按内容识别，不依赖文件名。原有 OS permission
+"revision":3},"text":"..."}}` 源码封装。
+Sandbox 权限不接受仅用于部署的 `SecCore::Cgroup` 主体。格式按内容识别，不依赖文件名。原有 OS permission
 JSON 行为不变；使用 Cedar 不会启用 PDP 调用或启动 daemon。
 
 例如，创建 `/tmp/asc-demo` 后，将以下内容保存为 `permissions.cedar`：

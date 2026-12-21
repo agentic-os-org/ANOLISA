@@ -1,6 +1,14 @@
 # AgentSight Deployment Client and Reconciler integration
 
-`AgentSightClient<T, R>` implements `asc_policy_target_contracts::TargetDeploymentClient` directly.
+Two clients implement `asc_policy_target_contracts::TargetDeploymentClient`.
+`AgentSightClient<T, R>` sends process-tree policies over HTTP(S). `CgroupClient`
+sends host and container cgroup policies to the enforcer over a private Unix
+socket. Both accept `agentsight.actplane.binding.v2` plans, derive the target
+UUID from Binding ID and revision, and return per-target observations. The core
+records the target reference before deployment. Prepared content is call-local.
+
+## Process trees over HTTP(S)
+
 The composition root registers `AgentSightClientFactory::default()` in the
 Reconciler's `TargetDeploymentClientFactory` registry. Registration performs no
 credential or network I/O. Each attempt opens a Client, reads the current token
@@ -9,10 +17,10 @@ Missing/unreadable/invalid credentials are retryable with sanitized codes
 `AGENTSIGHT_CREDENTIAL_UNAVAILABLE` or `AGENTSIGHT_INVALID_CREDENTIAL`. Invalid
 endpoint configuration is rejected as `AGENTSIGHT_INVALID_BASE_URL`. Credential
 changes take effect on the next attempt; retry remains bounded by the core policy.
-Tests can inject closures returning scripted Clients. No PEP-specific logic is
-added to the Reconciler, and the Client never reads or writes a repository.
+Tests can inject closures returning scripted Clients. The Client never reads or
+writes a repository.
 
-## Operations
+### Operations
 
 | Client API | Behavior |
 |---|---|
@@ -36,17 +44,16 @@ match it. The composition root must not reuse a route for a different PEP
 endpoint while saved targets refer to it; credential changes alone do not change
 the target identity. A wrong route/ID/cleanup tuple is rejected before HTTP.
 
-## Prepared request contract
+### Prepared request contract
 
-The Client accepts `agentsight.actplane.binding.v2`, schema version 2. Plans pin
-the process PID, start time, boot ID and PID namespace. `source.scopeId` is
-provenance; there is no `scopeRevision`. Target UUIDs depend on Binding ID/revision.
+Process plans use schema version 2 and pin PID, start time, boot ID and PID
+namespace. `source.scopeId` records provenance. There is no `scopeRevision`.
 
 The policy media type selects either `application/vnd.actplane.dsl.v1` or
 `application/vnd.agentsight.file-protection.v1+json`. Structured content is decoded
 using SecCore's shared `asc-agentsight-protocol` types and sent as
 `file_protection_policy`, with `policy_dsl` omitted. The policy payload itself has
-version 1; this is independent of the version-2 deployment plan. Existing DSL
+version 1 for both execution targets. Existing DSL
 prepared requests retain their original bytes.
 `protections.read` defaults to false and is omitted when false. Read denial
 supports `exact_file` and `directory_tree`. Directory trees accept target-owned
@@ -88,10 +95,11 @@ addresses or IPv6 `::1`. All other hosts require HTTPS. Use `127.0.0.1` or `[::1
 instead of `localhost` for local HTTP, avoiding reliance on name resolution.
 Certificate verification remains enabled and redirects remain disabled.
 
-Format: `agentsight.enforcement.apply.v2`. Opaque content contains schema version
-2, boot ID, PID namespace, exact POST body bytes and their SHA-256 digest. Cleanup
-contains schema version 2, endpoint and Binding ID/revision. Cleanup does not store
-process identity or request digests. Prepared content is call-local and is not persisted.
+`agentsight.enforcement.apply.v2` contains schema version 2, boot ID, PID
+namespace, exact POST body bytes and their SHA-256 digest. The client checks
+the returned request, state and domain. It queries the binding list to confirm
+a matching existing installation. Cleanup schema 2 contains only the endpoint
+and Binding ID/revision.
 
 Each retry verifies the process against the immutable Binding's pinned identity.
 Cleanup does not require a still-running process or regenerate a current policy.
@@ -111,7 +119,7 @@ time and boot identity. There is no default failure or unguarded apply path.
 reported as `AGENTSIGHT_PROCESS_EXITED`; callers exhaustively matching that enum
 must include the new variant.
 
-## Failure and update semantics
+### Failure and update semantics
 
 The Translator generates native DSL or structured file protection. Client preflight
 checks request integrity, process identity and target health/capability. Backend
@@ -136,6 +144,38 @@ cannot cause partial deletion of earlier valid references.
 After partial cleanup, the core may retry `update([], prepared)`; this posts the
 same new request and never deletes the new target first. A failed old deletion
 prevents POST, but already-confirmed deletions are still returned.
+
+## Cgroups over the private v5 Unix socket
+
+The daemon opens route `agentsight-cgroup` at `AGENTSIGHT_ENFORCER_SOCKET`
+(default `/run/agentsight/enforcer.sock`) without reading HTTP credentials.
+Plan schema 3 pins the boot ID, hierarchy and cgroup ID. Kubernetes instances
+also pin the Pod UID, container name and full container ID. Only structured
+`application/vnd.agentsight.file-protection.v1+json` policies are accepted.
+
+1. `prepare_apply` verifies the instance and calls `get_capabilities`. Read or
+   ordinary write requires `file_syscalls` coverage. Delete-only uses `full`.
+   The `agentsight.cgroup.apply.v2` content is the version-1 file policy bytes.
+   Cleanup schema 1 stores the socket, source Binding and Policy IDs and revisions,
+   Scope ID, instance, coverage mode (omitted for full) and a mode-bound digest.
+2. Each create, update or replay rechecks identity, sends a complete
+   `register_observed_cgroup_target` or `register_cgroup_target` and verifies the
+   response. SecCore never caches the registration. It checks `list_bindings`
+   for the requested installation and prior ownership. When Apply is needed,
+   `apply_cgroup_file_policy` uses the registration ID and file view generation
+   from this response, plus the expected generation from the checked history.
+3. A same-instance update confirms the new generation before retiring previous
+   versions in that call. A separate recovery scan can withdraw a failed Binding
+   with only older deployments. Protection can lapse before a replacement is ready.
+4. Withdrawal uses `get_binding` by the saved UUID, checks the instance and
+   policy, and sends `detach_cgroup_file_policy` for that registration, Binding
+   and generation. A matching detached status or correlated `not_found` on
+   lookup or detach confirms absence. Unconfirmed targets remain for retry.
+   On deletion, release of a verified retired registration is best effort and
+   requires no committed Binding. A conflict alone never authorizes release.
+   If registration succeeded but no Binding exists, v5 cannot recover the ID
+   by Binding lookup. The client reports `AGENTSIGHT_REGISTRATION_CONFLICT`
+   if the enforcer rejects a subsequent registration for that reason.
 
 ## Executable evidence
 
@@ -170,3 +210,6 @@ a token-file update. No daemon/CLI token configuration option is added.
 rejects unsupported versions and fields, and checks exact-byte retry, required
 capabilities before update cleanup, invalid artifacts and acknowledgements with
 changed protection flags.
+
+`tests/cgroup.rs` exercises registration, replay, generation checks, turnover
+and precise retirement against a scripted v5 socket.

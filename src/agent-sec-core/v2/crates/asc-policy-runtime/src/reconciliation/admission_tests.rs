@@ -288,7 +288,14 @@ fn admission_create_reports_saved_identity_and_policy_scope_remain_available() {
     asc_pap::ScopeBindingSink::sync_instances(
         &pap,
         &scope.scope_id,
-        &[record(1).binding.spec.scope.process],
+        &[record(1)
+            .binding
+            .spec
+            .scope
+            .instance
+            .process()
+            .unwrap()
+            .clone()],
     )
     .unwrap();
     let saved = pap.list_bindings(10, 0).unwrap().items.remove(0);
