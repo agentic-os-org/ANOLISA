@@ -82,6 +82,8 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
 ```
 
+安装脚本追加 `export PATH=...` 前会补齐 `~/.bashrc` 末尾缺失的换行（避免把导出语句粘到上一条命令上），只把非注释的 `PATH=` 行视为已存在，并在 `~/.bashrc` 不可写时给出警告而不中断安装。
+
 **Method B: npm Global Install (Fallback)**
 
 Requires Node.js 18+. Alinux 4 默认源的 Node.js 版本可能较低，建议先确认版本：
