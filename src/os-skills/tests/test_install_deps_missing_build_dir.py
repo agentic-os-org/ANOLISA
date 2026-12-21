@@ -66,9 +66,12 @@ class InstallDepsBuildDirTests(unittest.TestCase):
             path.write_text(body, encoding="utf-8")
             path.chmod(0o755)
 
+        for tool in ("unshare", "bash", "dirname"):
+            (self.stubs / tool).symlink_to(shutil.which(tool))
+
     def run_install(self):
         env = dict(os.environ)
-        env["PATH"] = f"{self.stubs}:/usr/bin:/bin"
+        env["PATH"] = str(self.stubs)
         return subprocess.run(
             ["unshare", "-r", "bash", str(SCRIPT)],
             env=env,

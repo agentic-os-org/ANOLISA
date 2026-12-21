@@ -14,8 +14,8 @@ usage() {
     printf '%s\n' \
         'Usage: sudo ./install-deps.sh [-h|--help]' \
         '' \
-        'Install Alinux4 kernel development dependencies and verify that the' \
-        'running kernel Kbuild directory is ready.'
+        'Install kernel development dependencies with apt-get, dnf or yum.' \
+        'Verify the Kbuild directory for the running kernel.'
 }
 
 while [ $# -gt 0 ]; do
@@ -90,30 +90,19 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-# Check OS compatibility
-if ! is_alinux_os_release "$OS_RELEASE_FILE"; then
+# shellcheck source-path=SCRIPTDIR source=packages.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/packages.sh"
+SUDO_CMD=""
+PKG_MGR=$(detect_package_manager) || exit 1
+set_package_lists
+if [ "$PKG_MGR" != apt-get ] && ! is_alinux_os_release "$OS_RELEASE_FILE"; then
     echo -e "${YELLOW}Warning: Not an Alinux4 system. Proceeding anyway...${NC}"
 fi
 
-# Detect package manager before attempting installation
-if command -v yum &>/dev/null; then
-    PKG_MGR="yum"
-elif command -v dnf &>/dev/null; then
-    PKG_MGR="dnf"
-else
-    echo "Error: neither yum nor dnf package manager was found in PATH." >&2
-    exit 1
-fi
-
-# Install common dependencies
+update_package_index || exit $?
 echo "Installing common dependencies..."
 rc=0
-"$PKG_MGR" install -y \
-    gcc gcc-c++ make binutils \
-    flex bison \
-    libelf-devel openssl-devel ncurses-devel \
-    pahole perl python3 python3-devel \
-    git ccache dwarves wget curl kmod || rc=$?
+install_packages "${COMMON_PACKAGES[@]}" || rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "Error: failed to install common dependencies via $PKG_MGR." >&2
     exit "$rc"
@@ -122,12 +111,11 @@ fi
 echo -e "${GREEN}✓ Common dependencies installed${NC}"
 echo ""
 
-# Install kernel-devel and kernel-headers
 echo "Installing kernel development packages..."
 rc=0
-"$PKG_MGR" install -y "kernel-devel-$KERNEL_VER" "kernel-headers-$KERNEL_VER" || rc=$?
+install_packages "${KERNEL_PACKAGES[@]}" || rc=$?
 if [ "$rc" -ne 0 ]; then
-    echo "Error: failed to install kernel development packages (kernel-devel-$KERNEL_VER, kernel-headers-$KERNEL_VER) via $PKG_MGR." >&2
+    echo "Error: failed to install kernel development packages (${KERNEL_PACKAGES[*]}) via $PKG_MGR." >&2
     exit "$rc"
 fi
 
@@ -173,7 +161,7 @@ fi
 
 echo ""
 if [ "$build_dir_ready" -ne 1 ]; then
-    # `yum install kernel-devel-<release>` can succeed while the build
+    # Package installation can succeed while the build
     # directory is still absent (no matching package, a custom kernel, or a
     # container without /lib/modules). Claiming completion here sends the user
     # to a build that cannot work, so fail the way check-env/setup/verify-env do.
@@ -184,7 +172,7 @@ if [ "$build_dir_ready" -ne 1 ]; then
     echo "${build_dir_issue}:"
     echo "  $BUILD_DIR"
     echo ""
-    echo "Install the kernel-devel package that matches the running kernel,"
+    echo "Install the ${KERNEL_PACKAGES[0]} package that matches the running kernel,"
     echo "then run './check-env.sh' to verify the environment."
     exit 1
 fi

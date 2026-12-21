@@ -1,6 +1,7 @@
 """Regression tests for check-env.sh kernel build directory validation."""
 
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -50,7 +51,10 @@ class TestCheckEnvBuildDir(unittest.TestCase):
             _write_exe(patched_script, text)
 
             env = os.environ.copy()
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            shutil.copy(SCRIPT.with_name("packages.sh"), root)
+            for tool in ("bash", "dirname", "grep", "cut", "head", "readlink"):
+                (fake_bin / tool).symlink_to(shutil.which(tool))
+            env["PATH"] = str(fake_bin)
             return subprocess.run(
                 ["bash", str(patched_script)],
                 capture_output=True,

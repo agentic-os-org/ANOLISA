@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -103,13 +104,17 @@ class KernelDevOsReleaseAndEofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             env = _make_stub_env(root, os_release_text="ID=alnx\nVERSION_ID=4\n")
+            shutil.copy(SCRIPTS_DIR / "packages.sh", root)
             chk = root / "check-env.sh"
             ver = root / "verify-env.sh"
             _rewrite_script_os_release(SCRIPTS_DIR / "check-env.sh", chk, root / "os-release")
             _rewrite_script_os_release(SCRIPTS_DIR / "verify-env.sh", ver, root / "os-release")
 
+            for tool in ("bash", "dirname", "grep", "head", "cut"):
+                (root / "bin" / tool).symlink_to(shutil.which(tool))
             r_chk = subprocess.run(
-                ["bash", str(chk)], env=env, capture_output=True, text=True, encoding="utf-8", check=False
+                ["bash", str(chk)], env={**env, "PATH": str(root / "bin")},
+                capture_output=True, text=True, encoding="utf-8", check=False,
             )
             self.assertIn("Alinux4", r_chk.stdout)
             self.assertIn("Required Packages:", r_chk.stdout)
