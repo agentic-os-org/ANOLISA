@@ -190,6 +190,94 @@ def parse_grouped_import(text: str):
     return modules, True
 
 
+def _mask_rust_comments_and_strings(text: str) -> str:
+    """Blank Rust comments and string/char literals with spaces.
+
+    Line breaks are preserved so import line numbers stay accurate. Handles
+    line comments, nested block comments, normal/byte/c strings, raw strings,
+    and character literals while leaving lifetimes untouched.
+    """
+    chars = list(text)
+    length = len(text)
+
+    def blank(start: int, end: int) -> None:
+        for pos in range(start, min(end, length)):
+            if chars[pos] not in "\r\n":
+                chars[pos] = " "
+
+    index = 0
+    while index < length:
+        ch = text[index]
+        if ch == "/" and index + 1 < length:
+            nxt = text[index + 1]
+            if nxt == "/":
+                end = text.find("\n", index + 2)
+                end = length if end == -1 else end
+                blank(index, end)
+                index = end
+                continue
+            if nxt == "*":
+                depth = 1
+                end = index + 2
+                while end < length and depth:
+                    pair = text[end:end + 2]
+                    if pair == "/*":
+                        depth += 1
+                        end += 2
+                    elif pair == "*/":
+                        depth -= 1
+                        end += 2
+                    else:
+                        end += 1
+                blank(index, end)
+                index = end
+                continue
+        if ch == "r" or (ch in "bc" and index + 1 < length and text[index + 1] == "r"):
+            end = index + 1 if ch == "r" else index + 2
+            hashes = 0
+            while end < length and text[end] == "#":
+                hashes += 1
+                end += 1
+            if end < length and text[end] == '"':
+                closing = '"' + "#" * hashes
+                close_at = text.find(closing, end + 1)
+                end = length if close_at == -1 else close_at + len(closing)
+                blank(index, end)
+                index = end
+                continue
+        if ch == '"':
+            end = index + 1
+            while end < length:
+                if text[end] == "\\":
+                    end += 2
+                    continue
+                if text[end] == '"':
+                    end += 1
+                    break
+                end += 1
+            blank(index, end)
+            index = end
+            continue
+        if ch == "'":
+            end = index + 1
+            if end < length and text[end] == "\\":
+                end += 2
+                while end < length and text[end] not in "'\r\n":
+                    end += 1
+                if end < length and text[end] == "'":
+                    end += 1
+                    blank(index, end)
+                    index = end
+                    continue
+            elif end + 1 < length and text[end] not in "'\r\n" and text[end + 1] == "'":
+                end += 2
+                blank(index, end)
+                index = end
+                continue
+        index += 1
+    return "".join(chars)
+
+
 def extract_imports(text: str):
     """Yield (line_no, target_module) tuples for crate-internal imports.
 
@@ -203,7 +291,7 @@ def extract_imports(text: str):
       - Does not handle `use super::super::` cross-module references; code
         convention must enforce `use crate::` for cross-module imports.
     """
-    lines = text.splitlines()
+    lines = _mask_rust_comments_and_strings(text).splitlines()
     in_test_block = False
     test_block_depth = 0  # brace depth at which the test block was opened
     depth = 0
