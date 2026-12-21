@@ -12,10 +12,16 @@ from pathlib import Path
 from typing import cast
 
 
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def seed(package: Path, source: Path) -> list[Path]:
     """Publish the complete seed once; never overwrite an existing Ledger tree."""
     package = package.resolve(strict=True)
-    if source.is_symlink():
+    if not package.is_dir():
+        raise ValueError(f"package must be a directory: {package}")
+    if _is_link(source) or _is_link(source.parent):
         raise ValueError("source must not be a symlink")
     source = source.resolve()
     if (
@@ -24,6 +30,8 @@ def seed(package: Path, source: Path) -> list[Path]:
         or package.is_relative_to(source)
     ):
         raise ValueError("package and source must be separate trees")
+    if source.exists() and not source.is_dir():
+        raise ValueError(f"source must be a directory: {source}")
     skills = sorted(p for p in package.iterdir() if not p.name.startswith("."))
     skills = [p for p in skills if p.is_dir() and (p / "SKILL.md").is_file()]
     if not skills:
@@ -32,7 +40,7 @@ def seed(package: Path, source: Path) -> list[Path]:
     for skill in skills:
         for path in [skill, *sorted(skill.rglob("*"))]:
             mode = path.lstat().st_mode
-            if path.is_symlink() or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            if _is_link(path) or not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                 raise ValueError(f"bundle contains a link or special file: {path}")
             if ".skill-meta" in path.relative_to(package).parts:
                 raise ValueError(f"bundle must not supply Ledger state: {path}")
@@ -40,12 +48,21 @@ def seed(package: Path, source: Path) -> list[Path]:
             if path.is_file():
                 with path.open("rb") as stream:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            inventory[str(path.relative_to(package))] = [digest, mode & 0o111]
+            inventory[path.relative_to(package).as_posix()] = [digest, mode & 0o111]
 
     marker = source / ".skillfs-seed.json"
     if source.exists() and any(source.iterdir()):
         # ponytail: upgrades use a new volume; add migration only with a version policy.
-        if not marker.is_file() or json.loads(marker.read_text()) != inventory:
+        try:
+            marker_mode = marker.lstat().st_mode
+            if _is_link(marker) or not stat.S_ISREG(marker_mode):
+                raise ValueError("marker is not a regular file")
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise ValueError(
+                "seed differs or is unrecognized; use a new source volume and rescan"
+            ) from exc
+        if recorded != inventory:
             raise ValueError(
                 "seed differs or is unrecognized; use a new source volume and rescan"
             )
@@ -68,7 +85,7 @@ def seed(package: Path, source: Path) -> list[Path]:
                     shutil.copyfile(package / relative, target)
                     target.chmod(0o644 | cast(int, executable))
             (staged / marker.name).write_text(
-                json.dumps(inventory, sort_keys=True) + "\n"
+                json.dumps(inventory, sort_keys=True) + "\n", encoding="utf-8"
             )
             # POSIX rename replaces an empty directory atomically and leaves
             # it intact on failure. A nonempty destination still wins.
