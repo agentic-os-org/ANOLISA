@@ -51,6 +51,9 @@ mounted filesystem while ordinary skill files remain backed by the source tree.
 | `mkfifo` | Passthrough | Passthrough | FIFO only; device/socket nodes are rejected. |
 | `xattr user.*` | Passthrough | Passthrough | Ordinary passthrough paths only. |
 
+In the flat layout, `mkdir` and `rename` reject skill names that start with a dot,
+except for configured installer staging roots.
+
 ## Scope
 
 - Public CLI commands are `mount`, `stop`, `explain`, `classify`, `validate`, `list`, and `tools` (experimental, requires mcpfs-fusefs).

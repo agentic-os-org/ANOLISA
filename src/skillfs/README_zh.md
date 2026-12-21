@@ -48,6 +48,8 @@ SkillFS 是面向 agent skill 的本地 FUSE 文件系统。它解析 `SKILL.md`
 | `mkfifo` | 透传 | 透传 | 仅 FIFO；device/socket node 拒绝。 |
 | `xattr user.*` | 透传 | 透传 | 仅普通 passthrough 路径。 |
 
+在 flat 布局中，`mkdir` 和 `rename` 拒绝以点号开头的 Skill 名称，已配置的安装暂存目录除外。
+
 ## 范围
 
 - 公开 CLI 命令是 `mount`、`stop`、`explain`、`classify`、`validate`、`list` 和 `tools`（实验功能，需安装 mcpfs-fusefs）。

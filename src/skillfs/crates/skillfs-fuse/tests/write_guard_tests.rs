@@ -199,6 +199,38 @@ fn test_read_ops_succeed() {
         .output();
 }
 
+#[test]
+fn flat_skill_names_cannot_start_with_a_dot() {
+    skip_if_no_fuse!();
+
+    let seed = |src: &Path| common::create_skill_dir(src, "alpha");
+    for fx in [
+        common::MountFixture::normal(seed),
+        common::MountFixture::in_place(seed),
+    ] {
+        let alpha = fx.skill_path("alpha");
+        let hidden = fx.skill_path(".hidden");
+        assert_eq!(
+            std::fs::create_dir(&hidden).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            std::fs::rename(&alpha, &hidden).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert!(!fx.source().join(".hidden").try_exists().unwrap());
+        assert!(fx.source().join("alpha/SKILL.md").is_file());
+        assert!(
+            !common::list_dir_names(&fx.skills_root())
+                .iter()
+                .any(|n| n == ".hidden")
+        );
+
+        std::fs::create_dir(alpha.join(".cache")).unwrap();
+        std::fs::rename(alpha.join(".cache"), alpha.join(".data")).unwrap();
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Immediate consistency: mkdir new skill dir → visible in readdir at once
 // ─────────────────────────────────────────────────────────────────────────────
