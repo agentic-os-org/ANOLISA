@@ -120,7 +120,7 @@ export function registerHooks(api: OpenClawPluginApi, config: PluginConfig): voi
   api.on("session_start", async (_event: unknown) => {
     // Sync cron schedules — independent of autoCheckpoint
     const cronWs = pluginState.resolvedConfig?.workspace;
-    if (cronWs) {
+    if (cronWs && cronWs.trim() && !/[\x00-\x1f\x7f]/.test(cronWs)) {
       const schedules = config.cronSchedules ?? [];
       if (schedules.length > 0) {
         try {

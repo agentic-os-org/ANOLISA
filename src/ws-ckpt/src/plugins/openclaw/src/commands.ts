@@ -287,6 +287,11 @@ export class CommandExecutor {
     { requireAbsolutePathOrId = false } = {},
   ): Promise<string> {
     const configHint = "Use an absolute path or a registered workspace ID.";
+    if (!workspace || !workspace.trim() || /[\x00-\x1f\x7f]/.test(workspace)) {
+      throw new Error(
+        `Cannot resolve workspace ${JSON.stringify(workspace)}: workspace must be a non-empty single-line path or ID without control characters.`,
+      );
+    }
     // Mirror the CLI's ID-or-path distinction; a local directory with the
     // same name must not override the daemon's ID lookup. Dot entries are paths.
     if (isWorkspacePathSelector(workspace)) {
@@ -299,8 +304,13 @@ export class CommandExecutor {
       const report = JSON.parse(output.stdout);
       const entries = report?.workspaces;
       const entry = Array.isArray(entries) && entries.length === 1 ? entries[0] : undefined;
-      if (typeof entry?.path !== "string" || !isAbsolute(entry.path)) {
-        throw new Error("expected one registered workspace with an absolute path");
+      if (
+        typeof entry?.path !== "string"
+        || !entry.path.trim()
+        || /[\x00-\x1f\x7f]/.test(entry.path)
+        || !isAbsolute(entry.path)
+      ) {
+        throw new Error("expected one registered workspace with a valid single-line absolute path");
       }
       // Status can resolve a bare relative directory as well as an ID.
       if (requireAbsolutePathOrId && entry.ws_id !== workspace) {

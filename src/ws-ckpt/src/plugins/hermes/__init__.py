@@ -102,7 +102,7 @@ def _on_session_start(session_id: str = "", model: str = "", **_: Any) -> None:
         ws = manager.config.workspace
         has_workspace = _has_configured_workspace(ws)
         schedules = manager.config.cron_schedules
-        if has_workspace and "\x00" not in ws and schedules:
+        if has_workspace and not re.search(r"[\x00-\x1f\x7f]", ws) and schedules:
             try:
                 CrontabManager.clear_last_lock_error()
                 if CrontabManager.sync_with_retry(ws, schedules):

@@ -1242,4 +1242,16 @@ describe("handleRollback — numAncestors", () => {
     expect(migrateSpy).not.toHaveBeenCalled();
     migrateSpy.mockRestore();
   });
+
+  it.each(["   ", "\t", "/ws\x00x", "/ws\tx", "/ws\x1b[31m", "/ws\x7f"])(
+    "update workspace rejects whitespace-only or control-character value: %j",
+    async (bad) => {
+      const migrateSpy = vi.spyOn(CrontabManager, "migrate").mockResolvedValue([]);
+      const r = await handleConfig("update", "workspace", bad);
+      expect(r.isError).toBe(true);
+      expect(pluginState.resolvedConfig!.workspace).toBe("/ws");
+      expect(migrateSpy).not.toHaveBeenCalled();
+      migrateSpy.mockRestore();
+    },
+  );
 });

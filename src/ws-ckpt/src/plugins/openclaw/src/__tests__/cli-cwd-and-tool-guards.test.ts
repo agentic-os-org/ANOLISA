@@ -173,6 +173,27 @@ describe("CommandExecutor — leading-dash option value binding", () => {
       ]);
     }
   });
+
+  it("rejects blank and control-character workspace selectors before calling status", async () => {
+    const exec = new CommandExecutor();
+    execMock.mockClear();
+
+    for (const bad of ["", "   ", "\t", "/ws\x00x", "ws\n* * * * *", "ws\r", "ws\x1b[31m", "ws\x7f"]) {
+      await expect(exec.resolveWorkspacePath(bad)).rejects.toThrow(/Cannot resolve workspace/);
+    }
+    expect(execMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects daemon-returned workspace paths with control characters", async () => {
+    const exec = new CommandExecutor();
+    for (const badPath of ["/ws\x00evil", "/ws\n* * * * *", "/ws\x1b[0m", "/ws\x7f"]) {
+      execMock.mockResolvedValue({
+        stdout: JSON.stringify({ workspaces: [{ path: badPath }] }),
+        stderr: "",
+      });
+      await expect(exec.resolveWorkspacePath("my-ws")).rejects.toThrow(/valid single-line absolute path/);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

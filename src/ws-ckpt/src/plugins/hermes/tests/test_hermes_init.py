@@ -456,6 +456,20 @@ class TestOnSessionStart:
         mock_init.assert_not_called()
         mock_ckpt.assert_not_called()
 
+    @pytest.mark.parametrize("ws_value", ["/tmp/bad\nws", "/tmp/bad\rws", "/tmp/bad\x1bws", "/tmp/bad\x7fws"])
+    @patch("hermes.CrontabManager.sync_with_retry")
+    def test_skips_cron_when_workspace_has_control_chars(
+        self, mock_sync: MagicMock, ws_value: str
+    ) -> None:
+        cfg = HermesPluginConfig(
+            workspace=ws_value, auto_checkpoint=False, cron_schedules=["0 * * * *"]
+        )
+        mgr = CheckpointManager(cfg)
+        with patch("hermes.get_manager", return_value=mgr):
+            h._on_session_start()
+
+        mock_sync.assert_not_called()
+
     def test_sibling_prefix_directory_does_not_falsely_refuse(self) -> None:
         cfg = HermesPluginConfig(workspace="ws-default", auto_checkpoint=True)
         mgr = MagicMock(spec=CheckpointManager)
