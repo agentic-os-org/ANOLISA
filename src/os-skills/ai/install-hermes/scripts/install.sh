@@ -368,44 +368,95 @@ install_uv() {
 }
 
 check_python() {
+    local cand="" py_ver=""
+
     if [ "$DISTRO" = "termux" ]; then
         log_info "Checking Termux Python..."
-        if command -v python >/dev/null 2>&1; then
-            PYTHON_PATH="$(command -v python)"
-            if "$PYTHON_PATH" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-                PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-                log_success "Python found: $PYTHON_FOUND_VERSION"
-                return 0
+        if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ]; then
+            if { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
+                && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+                && py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python found: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
             fi
+            log_warn "Termux Python at $cand is unusable or older than 3.11; installing via pkg..."
         fi
 
         log_info "Installing Python via pkg..."
-        pkg install -y python >/dev/null
-        PYTHON_PATH="$(command -v python)"
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python installed: $PYTHON_FOUND_VERSION"
-        return 0
+        if ! pkg install -y python >/dev/null; then
+            log_error "Failed to install Python via pkg"
+            log_info "Install Python 3.11+ manually: pkg install python"
+            exit 1
+        fi
+        hash -r 2>/dev/null || true
+        if cand="$(command -v python 2>/dev/null)" && [ -n "$cand" ] \
+            && { [ "${cand#*/}" = "$cand" ] || { [ -f "$cand" ] && [ -x "$cand" ]; }; } \
+            && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null \
+            && py_ver="$("$cand" --version 2>/dev/null)"; then
+            py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+            py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+            if [ -n "$py_ver" ]; then
+                PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                log_success "Python installed: $PYTHON_FOUND_VERSION"
+                return 0
+            fi
+        fi
+        log_error "Python installation via pkg did not produce a usable Python 3.11+ binary"
+        log_info "Install Python 3.11+ manually: pkg install python"
+        exit 1
     fi
 
     log_info "Checking Python $PYTHON_VERSION..."
 
     # Let uv handle Python — it can download and manage Python versions
     # First check if a suitable Python is already available
-    if PYTHON_PATH="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python found: $PYTHON_FOUND_VERSION"
-        return 0
+    if cand="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
+        cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
+        cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
+        if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ]; then
+            if py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python found: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
+            fi
+            log_warn "Python candidate at $cand is unusable; installing via uv..."
+        else
+            log_warn "uv python find returned an unusable path (${cand:-empty}); installing via uv..."
+        fi
     fi
 
     # Python not found — use uv to install it (no sudo needed!)
     log_info "Python $PYTHON_VERSION not found, installing via uv..."
     if "$UV_CMD" python install "$PYTHON_VERSION"; then
-        PYTHON_PATH="$("$UV_CMD" python find "$PYTHON_VERSION")"
-        PYTHON_FOUND_VERSION="$("$PYTHON_PATH" --version 2>/dev/null)"
-        log_success "Python installed: $PYTHON_FOUND_VERSION"
+        if cand="$("$UV_CMD" python find "$PYTHON_VERSION" 2>/dev/null)"; then
+            cand="${cand%%$'\n'*}"; cand="${cand//$'\r'/}"
+            cand="${cand#"${cand%%[![:space:]]*}"}"; cand="${cand%"${cand##*[![:space:]]}"}"
+            if [ -n "$cand" ] && [ -f "$cand" ] && [ -x "$cand" ] \
+                && py_ver="$("$cand" --version 2>/dev/null)"; then
+                py_ver="${py_ver%%$'\n'*}"; py_ver="${py_ver//$'\r'/}"
+                py_ver="${py_ver#"${py_ver%%[![:space:]]*}"}"; py_ver="${py_ver%"${py_ver##*[![:space:]]}"}"
+                if [ -n "$py_ver" ]; then
+                    PYTHON_PATH="$cand"; PYTHON_FOUND_VERSION="$py_ver"
+                    log_success "Python installed: $PYTHON_FOUND_VERSION"
+                    return 0
+                fi
+            fi
+        fi
+        log_error "Python $PYTHON_VERSION was installed via uv but no usable interpreter could be executed"
+        log_info "Try running: uv python install $PYTHON_VERSION"
+        exit 1
     else
         log_error "Failed to install Python $PYTHON_VERSION"
-        log_info "Install Python $PYTHON_VERSION manually, then re-run this script"
+        log_info "Install Python $PYTHON_VERSION manually (e.g. uv python install $PYTHON_VERSION), then re-run this script"
         exit 1
     fi
 }
