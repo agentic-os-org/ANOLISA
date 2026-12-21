@@ -855,6 +855,26 @@ fn test_audit_check_missing_required_flags_is_403() {
     }
 }
 
+#[test]
+fn test_audit_trace_rejects_inverted_time_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("audit.log");
+    for subcommand in [&["audit", "events"][..], &["audit", "trace", "someid"][..]] {
+        let output = cosh_bin_with_audit_sandbox(&log)
+            .args(subcommand)
+            .args([
+                "--since",
+                "2020-01-01T00:00:00Z",
+                "--until",
+                "2000-01-01T00:00:00Z",
+            ])
+            .output()
+            .unwrap();
+        let json = assert_audit_failure(&output);
+        assert_eq!(json["error"]["code"], "InvalidInput", "{subcommand:?}");
+    }
+}
+
 // --- audit log: envelope ---
 
 #[test]
