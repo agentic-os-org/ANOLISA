@@ -110,6 +110,7 @@ def test_names_inventory_selects_exact_directory_names(
         ("category", "'\"bar\"'", '"bar"'),
         ("task_name", "Plain title'", "Plain title'"),
         ("category", "'Single quoted'", "Single quoted"),
+        ("task_name", "'Alice''s inbox'", "Alice's inbox"),
         ("task_name", '"Double quoted"', "Double quoted"),
         ("task_name", '"Foo # one\'" # comment', "Foo # one'"),
     ],
