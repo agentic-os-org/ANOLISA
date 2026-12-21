@@ -54,6 +54,37 @@ fn prompt_scans_whole_stdin_with_fast_mode_and_turn_trace() {
 }
 
 #[test]
+fn prompt_bounds_submit_trace_fields_before_starting_the_cli() {
+    for (value, expected) in [
+        // The request schema allows 512 characters including the six padding characters.
+        ("x".repeat(506), "x".repeat(242) + "...[truncated]"),
+        ("界".repeat(256), "界".repeat(256)),
+        ("🦀".repeat(257), "🦀".repeat(242) + "...[truncated]"),
+        (String::new(), String::new()),
+    ] {
+        let directory = support::Directory::new(json!({"stdout":result("pass")}));
+        let mut request = request();
+        let padded = format!("\u{1c} \t{value}\n \u{1f}");
+        request["event"]["session_id"] = json!(padded);
+        request["event"]["turn_id"] = json!(padded);
+        let reply = run(request, &directory.cli());
+        assert_eq!(reply["status"], "ok");
+        let args = directory.argv();
+        assert_eq!(args[0], "--trace-context");
+        let context_arg = args[1].as_str().unwrap();
+        assert!(context_arg.len() < 8192);
+        let context: Value = serde_json::from_str(context_arg).unwrap();
+        let expected = if expected.is_empty() {
+            json!({"agent_name":"qoder-sdk"})
+        } else {
+            json!({"agent_name":"qoder-sdk","session_id":expected,"run_id":expected})
+        };
+        assert_eq!(context, expected);
+        directory.assert_stopped();
+    }
+}
+
+#[test]
 fn prompt_risk_and_scan_failures_are_distinct() {
     for verdict in ["warn", "deny"] {
         let reply = cli_response(request(), json!({"stdout":result(verdict)}));
