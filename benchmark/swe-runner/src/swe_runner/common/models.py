@@ -173,14 +173,19 @@ class DatasetConfig(BaseModel):
         if self.slice_range is None:
             return None
 
-        parts = self.slice_range.split(":")
-        if len(parts) != 2:
-            return None
+        start_text, separator, end_text = self.slice_range.partition(":")
+        message = f"Invalid slice_range {self.slice_range!r}: expected start:end with non-negative bounds"
+        if not separator:
+            raise ValueError(message)
 
-        start_str, end_str = parts
-        start = int(start_str) if start_str else 0
-        end = int(end_str) if end_str else -1
+        try:
+            start = int(start_text) if start_text else 0
+            end = int(end_text) if end_text else -1
+        except ValueError as exc:
+            raise ValueError(message) from exc
 
+        if start < 0 or (end_text and end < start):
+            raise ValueError(f"{message} and end >= start")
         return (start, end)
 
 

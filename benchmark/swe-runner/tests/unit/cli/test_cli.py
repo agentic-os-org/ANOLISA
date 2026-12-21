@@ -87,6 +87,20 @@ def test_run_rejects_invalid_filter_before_setup(pattern):
     assert "Invalid --filter" in result.output
 
 
+@pytest.mark.parametrize("window", ["", "5", "-1:3", "5:2"])
+def test_run_rejects_invalid_slice_before_setup(window: str) -> None:
+    with (
+        patch("swe_runner.cli_commands.setup_logging") as logging,
+        patch("swe_runner.cli_commands.RunSession") as session,
+    ):
+        result = runner.invoke(app, ["run", "--agent", "cosh", "--slice", window])
+
+    assert result.exit_code == 1
+    assert "--slice:" in result.output
+    logging.assert_not_called()
+    session.assert_not_called()
+
+
 def test_run_rejects_skill_and_per_case_prompt_together():
     result = runner.invoke(app, ["run", "--agent", "openclaw", "--use-skill", "--per-case-prompt"])
 
