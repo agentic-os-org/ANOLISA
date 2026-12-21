@@ -117,6 +117,8 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             fail_next_input_request_install: false,
             #[cfg(test)]
             fail_next_input_unknown_cleanup: false,
+            #[cfg(test)]
+            fail_next_tick_open_guard: None,
         })
     }
 
@@ -173,6 +175,11 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
     #[cfg(test)]
     fn fail_next_input_unknown_cleanup_for_test(&mut self) {
         self.fail_next_input_unknown_cleanup = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_tick_open_guard_for_test(&mut self, guard: &'static str) {
+        self.fail_next_tick_open_guard = Some(guard);
     }
 
 }

@@ -536,4 +536,6 @@ pub struct TaskScheduler<F> {
     fail_next_input_request_install: bool,
     #[cfg(test)]
     fail_next_input_unknown_cleanup: bool,
+    #[cfg(test)]
+    fail_next_tick_open_guard: Option<&'static str>,
 }
