@@ -182,6 +182,24 @@ class CrawlDocsOutputDirArgValidationTests(unittest.TestCase):
                 self.assertEqual(list(workdir.iterdir()), [], "__main__ must not create dirs in cwd on invalid arg")
                 self.assertFalse((home_dir / ".cache").exists(), "__main__ must not fall back to default ~/.cache")
 
+    def test_valid_output_dir_reports_clean_error_when_lock_helper_load_fails(self) -> None:
+        for label, exc in (
+            ("missing_setup_env", FileNotFoundError(2, "No such file or directory", "setup_env.py")),
+            ("unreadable_setup_env", PermissionError(13, "Permission denied", "setup_env.py")),
+            ("missing_loader_spec", ImportError("无法加载目录锁辅助模块: setup_env.py")),
+            ("missing_helper_attr", AttributeError("module 'setup_env' has no attribute 'acquire_dir_lock'")),
+            ("corrupt_syntax", SyntaxError("invalid syntax in setup_env.py")),
+            ("import_runtime_error", RuntimeError("setup_env initialization failed")),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as td:
+                _, workdir, home_dir = _make_dirs(td)
+                with mock.patch.object(self.crawl_docs, "_load_dir_lock_helpers", side_effect=exc):
+                    res = self._run_main_isolated(workdir, home_dir, ["--output-dir", "nested/lock-fail-out"])
+                self.assertEqual((res["rc"], res["stdout"]), (1, ""), f"{label}: main() must exit 1 with empty stdout")
+                self.assertTrue("错误: 无法加载目录锁辅助模块:" in res["stderr"] and "Traceback" not in res["stderr"])
+                res["crawl_mock"].assert_not_called()
+                self.assertEqual(list(workdir.iterdir()), [], f"{label}: must not create --output-dir before helpers load")
+
 
 if __name__ == "__main__":
     unittest.main()
