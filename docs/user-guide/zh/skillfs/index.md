@@ -952,6 +952,10 @@ Agent 或 installer 通过 SkillFS 写入
   -> skill 变为 live、fallback 或 hidden
 ```
 
+在 `.skill-meta/activation.json` 中，将快照的 `target` 设为
+`.skill-meta/versions/<version>.snapshot`。如果路径包含 `.` 或 `..` 分量、连续的斜杠
+或末尾的斜杠，SkillFS 会隐藏该技能。
+
 `--activation-reload-mode poll` 需要 `--notify-socket` 或
 `--activation-events-log`，因为 SkillFS 需要触发源来启动 polling。
 
