@@ -195,6 +195,67 @@ fn legacy_socket_and_mismatched_provider_options_never_silently_drop_security() 
 }
 
 #[test]
+fn template_variables_require_a_template_before_writing_configuration() {
+    for args in [
+        vec!["--provider", "none"],
+        vec!["--provider", "none", "--short"],
+        vec![
+            "--provider",
+            "command",
+            "--check",
+            "/usr/bin/true",
+            "--effect",
+            "block",
+            "--reason-code",
+            "denied",
+        ],
+        vec![],
+    ] {
+        let f = Fixture::new();
+        let output = f
+            .command()
+            .args(&args)
+            .args(["--template-var", "PREFIX=x"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = if args.is_empty() {
+            "--template <ABS_FILE>"
+        } else {
+            "template variables require --template"
+        };
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!f.config().exists());
+        assert!(!f.config().with_extension("deployment.json").exists());
+        assert!(!f.prefix.exists());
+    }
+}
+
+#[test]
+fn orphan_template_variables_return_a_private_json_error() {
+    let f = Fixture::new();
+    let output = f
+        .command()
+        .args([
+            "--provider",
+            "none",
+            "--template-var",
+            "PREFIX=private-value",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["error"]["code"], "package_contract");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-value"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("private-value"));
+    assert!(!f.config().exists());
+}
+
+#[test]
 fn explicit_template_preserves_literal_variables_and_rejects_invalid_inputs() {
     let f = Fixture::new();
     let template = f.directory.path().join("provider-template.json");
