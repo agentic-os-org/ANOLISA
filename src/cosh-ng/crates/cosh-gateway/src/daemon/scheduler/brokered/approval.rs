@@ -116,6 +116,12 @@ impl<F: RuntimeFactory> TaskScheduler<F> {
             0,
             now_ms,
         )?;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_brokered_result_prepare) {
+            return Err(GatewayDaemonError::Protocol(
+                "injected transient brokered result prepare failure".to_owned(),
+            ));
+        }
         let prepared_outcome = match &resolution.source {
             BrokeredResolutionSource::ApprovalDenied { approval_id } => self
                 .coordinator
