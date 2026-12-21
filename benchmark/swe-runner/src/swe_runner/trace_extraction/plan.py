@@ -76,6 +76,9 @@ class TraceCollectionPlan(BaseModel):
 
         if resolved_start_ns is None:
             raise ExtractionError("Unable to determine trace window start time")
+        raw_end_ns = _metadata_timestamp_ns(metadata, "ended_at_ns") if end == "now" else None
+        if raw_end_ns is not None and raw_end_ns < resolved_start_ns:
+            raise ExtractionError("Trace window end must be greater than or equal to start")
         if resolved_end_ns < resolved_start_ns:
             raise ExtractionError("Trace window end must be greater than or equal to start")
 
@@ -117,7 +120,7 @@ def _load_metadata(run_metadata_path: Path | None) -> dict[str, object] | None:
     if run_metadata_path is None:
         return None
     try:
-        payload = json.loads(run_metadata_path.read_text(encoding="utf-8"))
+        payload = json.loads(run_metadata_path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise ExtractionError(f"Failed to load run metadata: {run_metadata_path}") from exc
     if not isinstance(payload, dict):
@@ -129,9 +132,11 @@ def _metadata_timestamp_ns(metadata: dict[str, object] | None, field: str) -> in
     if metadata is None:
         return None
     value = metadata.get(field)
-    if isinstance(value, bool):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ExtractionError(f"Run metadata field {field} must be an integer nanosecond timestamp")
-    return value if isinstance(value, int) else None
+    return value
 
 
 def _resolve_start_ns(start: str | None, metadata: dict[str, object] | None) -> int | None:
