@@ -735,6 +735,9 @@ with v0.6.1 only checks shell commands.
 For copilot-shell chat logs, `skill_usage_from_chat_logs.py` ranks skills by
 decreasing call count, then by ascending name before applying `--top N`
 (default: 50). The optional `--all-tools` list uses the same rule separately.
+If a discovered chat log cannot be opened or read completely, the script
+names it on stderr, reports totals for fully read sessions and exits with
+status 1. If no session can be read, it omits the totals.
 
 ## Views and Discovery
 
