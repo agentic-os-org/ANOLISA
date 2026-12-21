@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -131,6 +132,90 @@ class OpenClawExtraDirsPreservationTests(unittest.TestCase):
         self.assertEqual(
             self._read_load(), {"extraDirs": ["/fixture/alpha", "/fixture/beta", "/fixture/gamma"], "watch": False}
         )
+
+    # An existing value that new directories cannot join, and its diagnostic.
+    MALFORMED_EXISTING = (
+        (["/fixture/private-one", 42, "/fixture/private-two"], '"skills.load.extraDirs[1]" must be a path string, found a number'),
+        (["/fixture/private-one", None], '"skills.load.extraDirs[1]" must be a path string, found null'),
+        ([True, "/fixture/private-one"], '"skills.load.extraDirs[0]" must be a path string, found a boolean'),
+        (["/fixture/private-one", ["/fixture/private-two"]], '"skills.load.extraDirs[1]" must be a path string, found an array'),
+        ([{"path": "/fixture/private-one"}], '"skills.load.extraDirs[0]" must be a path string, found an object'),
+        ("/fixture/private-one", '"skills.load.extraDirs" must be a JSON array of paths, found a string'),
+        ({"path": "/fixture/private-one"}, '"skills.load.extraDirs" must be a JSON array of paths, found an object'),
+    )
+
+    def _run_cli(self, *extra_argv):
+        return subprocess.run(
+            [
+                sys.executable, "-B", str(SCRIPT), "--config", str(self.config_path),
+                "--api-key", "test-placeholder-key", "--skip-preflight", "--skip-install-openclaw", "--skip-gateway",
+                *extra_argv,
+            ],
+            env={"HOME": str(self.root), "PATH": os.defpath, "PYTHONUTF8": "1"},
+            capture_output=True, text=True, check=False, timeout=30,
+        )
+
+    def _snapshot(self):
+        return {
+            path.name: (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            for path in self.root.iterdir()
+        }
+
+    def test_cli_refuses_to_append_to_malformed_existing_dirs(self) -> None:
+        for existing_dirs, message in self.MALFORMED_EXISTING:
+            for old_backup in (None, b"older backup"):
+                with self.subTest(existing_dirs=existing_dirs, old_backup=old_backup):
+                    self._seed_existing({"skills": {"load": {"extraDirs": existing_dirs, "watch": False}}})
+                    self.config_path.chmod(0o640)
+                    self.backup_path.unlink(missing_ok=True)
+                    if old_backup is not None:
+                        self.backup_path.write_bytes(old_backup)
+                    before = self._snapshot()
+                    # The second run used to replace the only good backup.
+                    for _ in range(2):
+                        result = self._run_cli("--skills-extra-dir", "/fixture/new")
+                        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                        self.assertIn(message, result.stderr)
+                        self.assertIn(str(self.config_path), result.stderr)
+                        self.assertNotIn("private", result.stdout + result.stderr)
+                        self.assertNotIn("Traceback", result.stderr)
+                        self.assertNotIn("Config written", result.stdout)
+                        self.assertEqual(self._snapshot(), before)
+
+    def test_cli_without_new_dirs_keeps_malformed_existing_dirs(self) -> None:
+        for existing_dirs, _ in self.MALFORMED_EXISTING:
+            for flags in ((), ("--skills-extra-dir", "")):
+                with self.subTest(existing_dirs=existing_dirs, flags=flags):
+                    original = self._seed_existing({"skills": {"load": {"extraDirs": existing_dirs, "watch": False}}})
+                    result = self._run_cli(*flags)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self._read_load(), {"extraDirs": existing_dirs, "watch": False})
+                    self.assertEqual(self.backup_path.read_text(encoding="utf-8"), original)
+
+    def test_apply_config_refuses_to_clear_malformed_existing_dirs(self) -> None:
+        original = self._seed_existing({"skills": {"load": {"extraDirs": ["/fixture/one", 42]}}})
+        for value in ([], [""], None, [99], ["/fixture/new"]):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(SystemExit, "skills.load.extraDirs"):
+                    self._apply({"skills": {"load": {"extraDirs": value}}})
+                self.assertEqual(self.config_path.read_text(encoding="utf-8"), original)
+                self.assertFalse(self.backup_path.exists())
+
+    def test_cli_appends_when_existing_dirs_are_usable(self) -> None:
+        for existing_load, expected in (
+            ({"extraDirs": ["/fixture/b", "/fixture/a"], "watch": False}, ["/fixture/b", "/fixture/a", "/fixture/new"]),
+            ({"extraDirs": [], "watch": False}, ["/fixture/new"]),
+            ({"extraDirs": None, "watch": False}, ["/fixture/new"]),
+            ({"watch": False}, ["/fixture/new"]),
+        ):
+            with self.subTest(existing_load=existing_load):
+                self._seed_existing({"skills": {"load": existing_load, "entries": {"x": 1}}})
+                for _ in range(2):
+                    result = self._run_cli("--skills-extra-dir", "/fixture/new")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self._read_load(), {"extraDirs": expected, "watch": False})
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["skills"]["entries"], {"x": 1})
 
 
 if __name__ == "__main__":

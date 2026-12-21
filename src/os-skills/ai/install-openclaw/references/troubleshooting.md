@@ -202,6 +202,10 @@ If schema validation says `must NOT have additional properties`, remove unsuppor
 
 If the installer exits with `Invalid OpenClaw config in ...: "plugins" must be a JSON object` or `"plugins.allow" must be a JSON array of plugin names`, the existing `openclaw.json` carries a malformed plugin section (for example `"plugins": null` or `"allow": "dingtalk"`). Nothing is written or backed up in that case. Edit the file so `plugins` is an object and `plugins.allow` is an array of plugin name strings, then rerun the installer.
 
+## Existing Skill Directories Are Malformed
+
+If the installer exits with `Invalid OpenClaw config in ...: "skills.load.extraDirs[N]" must be a path string` or `"skills.load.extraDirs" must be a JSON array of paths`, the existing `openclaw.json` has a skill directory list that `--skills-extra-dir` cannot extend without losing entries. Nothing is written or backed up in that case. `N` counts from 0. Show the list to the user, confirm which directories to keep, and change it to an array of path strings such as `["/opt/skills"]`. Then rerun the installer with the same `--skills-extra-dir`.
+
 ## Device Identity Required
 
 If the dashboard/browser reports `device identity required`, reset pending devices before opening the dashboard again:
