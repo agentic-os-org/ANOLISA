@@ -24,7 +24,9 @@ pub use language::{
     resolve_language_setting, write_user_language_config, Language, LanguageConfigStatus,
     LanguageSetting,
 };
-pub(crate) use language::{read_guidance_language, saved_language_setting};
+pub(crate) use language::{
+    read_guidance_language, resolve_saved_session_language, saved_language_setting,
+};
 pub use load::load_config;
 pub(crate) use load::{load_guidance_config, parse_recommendations_environment_override};
 pub(crate) use model::ConsentedProjectHook;

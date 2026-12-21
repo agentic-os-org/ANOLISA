@@ -32,7 +32,7 @@ fn raw_cli_config_language_save_applies_to_current_session_help() {
     let output = run_raw_cli_with_args_env_and_delayed_input(
         "fake",
         &[],
-        &[("HOME", &home_str)],
+        &[("HOME", &home_str), ("COSH_SHELL_LANG", RAW_CLI_UNSET_ENV)],
         vec![
             (b"/config language zh-CN\n".to_vec(), Duration::ZERO),
             (b"\n".to_vec(), Duration::from_millis(1_200)),
@@ -205,6 +205,37 @@ fn raw_cli_config_language_selector_cancel_does_not_write_file() {
     assert!(output.contains("Config unchanged"), "{output}");
     assert!(output.contains("No config file was changed."), "{output}");
     assert!(output.contains("after-config-cancel"), "{output}");
+    assert!(!output.contains("bash: /config"), "{output}");
+}
+
+#[test]
+fn raw_cli_config_language_save_keeps_env_override_session_language() {
+    let home = temp_shell_home("config-language-env-override-save");
+    let home_str = home.to_string_lossy().to_string();
+    let output = run_raw_cli_with_args_env_and_delayed_input(
+        "fake",
+        &[],
+        &[("HOME", &home_str), ("COSH_SHELL_LANG", "en-US")],
+        vec![
+            (b"/config language zh-CN\n".to_vec(), Duration::ZERO),
+            (b"\n".to_vec(), Duration::from_millis(1_200)),
+            (b"/help\n".to_vec(), Duration::from_millis(200)),
+            (b"/config\n".to_vec(), Duration::from_millis(200)),
+            (b"exit\n".to_vec(), Duration::from_millis(100)),
+        ],
+    );
+
+    let config_path = home.join(".copilot-shell/config.toml");
+    let content = fs::read_to_string(&config_path).expect("read saved config");
+    assert!(content.contains("language = \"zh-CN\""), "{content}");
+    assert!(output.contains("Config saved"), "{output}");
+    assert!(
+        output.contains("Current session language: en-US."),
+        "{output}"
+    );
+    assert!(!output.contains("当前会话语言: zh-CN"), "{output}");
+    assert!(output.contains("Slash commands"), "{output}");
+    assert!(output.contains("language: en-US source: env"), "{output}");
     assert!(!output.contains("bash: /config"), "{output}");
 }
 
