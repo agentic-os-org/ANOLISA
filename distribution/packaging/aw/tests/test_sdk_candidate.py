@@ -131,6 +131,7 @@ class ReleaseVersionTests(unittest.TestCase):
                 *repo.glob("src/aw/crates/*/Cargo.toml"),
                 repo / "providers/agent-sec-core/Cargo.toml",
                 repo / "providers/tokenless/Cargo.toml",
+                repo / "providers/ws-ckpt/Cargo.toml",
             ]
             for kind, _, directory in candidate.SDK_PACKAGES:
                 manifests.append(repo / directory / ("package.json" if kind == "npm" else "pyproject.toml"))
