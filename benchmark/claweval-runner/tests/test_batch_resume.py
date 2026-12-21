@@ -20,6 +20,7 @@ import json
 import os
 import stat
 import sys
+import threading
 import types
 from pathlib import Path
 from typing import Any
@@ -811,6 +812,17 @@ def test_run_batch_missing_fixtures_check_only_inspects_pending_tasks(
 def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    exit_hooks = []
+    monkeypatch.setattr(
+        batch_runner,
+        "atexit",
+        types.SimpleNamespace(register=exit_hooks.append, unregister=exit_hooks.remove),
+    )
+
+    def sweep_threads():
+        return {t for t in threading.enumerate() if t.name == "orphan-sweep"}
+
+    original_sweeps = sweep_threads()
     tasks_root = tmp_path / "tasks"
     _make_task_dir(tasks_root, "T001_first", "T001_first")
     _make_task_dir(tasks_root, "T002_second", "T002_second")
@@ -830,6 +842,12 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
         score_by_call={("T001_first", 1): {"task_score": 0.9, "passed": True}},
     )
 
+    cleaned = []
+
+    def record_cleanup(_config, setup, **_kwargs):
+        cleaned.extend(slot["task_id"] for slot in setup["task_slots"].values())
+
+    monkeypatch.setattr(batch_runner, "cleanup_parallel_workers", record_cleanup)
     restart_calls = {"count": 0}
 
     def flaky_restart(*_a, **_kw):
@@ -852,6 +870,10 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert exc.value.code == 1
     assert executed == [("T001_first", 1)]
 
+    assert cleaned == ["T001_first", "T002_second"]
+    assert not exit_hooks
+    assert sweep_threads() == original_sweeps
+
     # Chunk 1 progress was persisted atomically before chunk 2 failed
     ckpt = json.loads((trace_out / batch_resume.CHECKPOINT_FILENAME).read_text(encoding="utf-8"))
     assert ckpt["completed_runs"] == 1
@@ -870,6 +892,18 @@ def test_run_batch_persists_incremental_checkpoint_after_chunk_before_crash(
     assert executed == [("T001_first", 1), ("T002_second", 1)]
     summary = json.loads((trace_out / "batch_summary.json").read_text(encoding="utf-8"))
     assert summary["tasks"] == 2
+
+    # Process exit must not replace the resumed reports with the first chunk.
+    def reports():
+        return {path.name: path.read_bytes() for path in trace_out.glob("*.json")}
+
+    published = reports()
+    for cleanup in reversed(exit_hooks):
+        cleanup()
+    assert reports() == published
+    assert not exit_hooks
+    assert cleaned == ["T001_first", "T002_second", "T002_second"]
+    assert sweep_threads() == original_sweeps
 
 
 def test_load_resume_state_rejects_invalid_trials_argument(tmp_path: Path) -> None:
