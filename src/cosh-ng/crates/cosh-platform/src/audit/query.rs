@@ -849,8 +849,12 @@ mod tests {
         let private = base_path.join("private");
         std::fs::create_dir(&private).unwrap();
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let healthy =
-            audit_status(&private, AuditRootSource::Environment, AuditSettings::default()).unwrap();
+        let healthy = audit_status(
+            &private,
+            AuditRootSource::Environment,
+            AuditSettings::default(),
+        )
+        .unwrap();
         assert_eq!(healthy.state_health, "missing");
         assert!(healthy.diagnostics.is_empty());
 
