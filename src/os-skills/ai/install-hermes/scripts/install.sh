@@ -240,6 +240,8 @@ get_hermes_command_path() {
 # ============================================================================
 
 detect_os() {
+    local os_release="/etc/os-release"
+    local distro_id="" line="" val=""
     case "$(uname -s)" in
         Linux*)
             if is_termux; then
@@ -247,12 +249,32 @@ detect_os() {
                 DISTRO="termux"
             else
                 OS="linux"
-                if [ -f /etc/os-release ]; then
-                    . /etc/os-release
-                    DISTRO="$ID"
-                else
-                    DISTRO="unknown"
+                if [ -f "$os_release" ] && [ -r "$os_release" ]; then
+                    while IFS= read -r line || [ -n "$line" ]; do
+                        line="${line%$'\r'}"
+                        case "$line" in
+                            ID=*)
+                                val="${line#ID=}"
+                                val="${val#"${val%%[![:space:]]*}"}"
+                                val="${val%"${val##*[![:space:]]}"}"
+                                case "$val" in
+                                    \"*\")
+                                        val="${val#\"}"
+                                        val="${val%\"}"
+                                        ;;
+                                    \'*\')
+                                        val="${val#\'}"
+                                        val="${val%\'}"
+                                        ;;
+                                esac
+                                val="${val#"${val%%[![:space:]]*}"}"
+                                val="${val%"${val##*[![:space:]]}"}"
+                                distro_id="$val"
+                                ;;
+                        esac
+                    done 2>/dev/null < "$os_release" || true
                 fi
+                DISTRO="${distro_id:-unknown}"
             fi
             ;;
         Darwin*)
