@@ -696,7 +696,13 @@ and activates only when `TOKENLESS_HERMES_PRETOOL_RTK=1` is set in the Hermes en
 `tokenless` resolves on the shell `PATH`, a Marker can ask Hermes to run `tokenless retrieve`; the
 successful recovery result is returned without another compression pass. For failing shell commands
 without a separate host `error` envelope field, Hermes forwards `exit_code`
-so Core can compress large diagnostic output while preserving facts cleanly.
+so Core can compress large diagnostic output while preserving facts cleanly. A `terminal` call that
+exits non-zero or times out counts as failed even when Hermes labels it `ok`.
+
+JSON returned by other Hermes tools stays valid JSON with its top-level fields, because Hermes reads
+values such as `bytes_written` and `success` from it. These results do not use TOON or another text
+form. `todo` results are never shortened, because Hermes restores its todo list from them. Diagnostics
+for a failed JSON object result are added as an `additional_context` field.
 
 Uninstall disables the plugin and removes the installed `plugin.yaml` and
 `__init__.py` links. Other files in the plugin directory are preserved.

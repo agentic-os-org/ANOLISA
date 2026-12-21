@@ -341,6 +341,54 @@ def _extract_hermes_exit_code(parsed: dict[str, Any]) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
+def _parse_json(text: str) -> Any:
+    """Return the decoded JSON document, or ``None`` when *text* is not JSON."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _terminal_failed(result: str) -> bool:
+    """Report a non-zero ``exit_code`` in a Hermes terminal envelope."""
+    parsed = _parse_json(result)
+    return isinstance(parsed, dict) and _extract_hermes_exit_code(parsed) not in (None, 0)
+
+
+def _can_replace(structured: dict | list | None, output: Any, *, lossless: bool) -> bool:
+    """Check that *output* can stand in for the result Hermes returned.
+
+    Hermes applies any string, so a blank one would erase the result, and a
+    JSON result has to keep its container type and top-level fields. With
+    *lossless*, every value has to survive.
+    """
+    if not isinstance(output, str) or not output.strip():
+        return False
+    if structured is None:
+        return True
+    replacement = _parse_json(output)
+    if lossless:
+        return replacement == structured
+    if isinstance(structured, dict):
+        return isinstance(replacement, dict) and structured.keys() <= replacement.keys()
+    return isinstance(replacement, list)
+
+
+def _with_error_context(result: str, context: str) -> str | None:
+    """Add a Core diagnostic to a failed result without breaking its JSON."""
+    parsed = _parse_json(result)
+    if parsed is None:
+        return f"{result}\n\n{context}"
+    # Only an object has room for another field. Splice it into the original
+    # text, so every host field keeps its exact spelling.
+    if not isinstance(parsed, dict) or "additional_context" in parsed:
+        return None
+    body = result.rstrip()[:-1].rstrip()
+    separator = ", " if parsed else ""
+    field = json.dumps({"additional_context": context}, ensure_ascii=False)[1:]
+    return f"{body}{separator}{field}"
+
+
 def _protocol_status(status: Any, result: str, *, is_shell: bool = True) -> str | None:
     """Map Hermes status, deriving it for hosts that omit the field."""
     if isinstance(status, str) and status:
@@ -497,6 +545,12 @@ def on_transform_tool_result(
     protocol_status = _protocol_status(status, result, is_shell=tool_name in _SHELL_TOOLS)
     if protocol_status is None:
         return None
+    # Hermes derives "ok" from an empty `error` field alone, so a terminal
+    # command that exits non-zero or times out still arrives as "ok". Only
+    # `terminal` reports its own failure this way: `process` returns the exit
+    # code of the process it inspects or kills.
+    if protocol_status == "success" and tool_name == "terminal" and _terminal_failed(result):
+        protocol_status = "error"
     tokenless_bin = _resolve_binary("tokenless", _TOKENLESS_FALLBACK)
     if not tokenless_bin:
         return None
@@ -538,6 +592,15 @@ def on_transform_tool_result(
             elif protocol_status == "error":
                 replace_output = False
 
+    # Hermes reads fields such as `bytes_written`, `success`, and `exit_code`
+    # from the transformed string, so a JSON result has to stay JSON.
+    structured = _parse_json(result) if shell_envelope is None else None
+    if not isinstance(structured, (dict, list)):
+        structured = None
+    # Hermes rebuilds its todo list from the last result in the conversation,
+    # so an omitted entry would be lost for good.
+    lossless = tool_name == "todo"
+
     request = build_post_tool_request(
         content,
         AGENT_ID,
@@ -557,6 +620,7 @@ def on_transform_tool_result(
                     )
                     and output_optimization == "none"
                     and not is_retrieve_cmd
+                    and not lossless
                     and tokenless_retrieve_command_available()
                 )
                 else "none"
@@ -565,7 +629,7 @@ def on_transform_tool_result(
         session_id=str(session_id),
         tool_use_id=str(tool_call_id),
         replace_output=replace_output,
-        replace_with_text=replace_output,
+        replace_with_text=replace_output and structured is None,
         command=command if isinstance(command, str) else None,
         exit_code=exit_code,
     )
@@ -574,7 +638,10 @@ def on_transform_tool_result(
         return None
     additional_context = response.get("additional_context")
     has_context = isinstance(additional_context, str) and bool(additional_context)
-    if response.get("disposition") == "applied":
+    applied = response.get("disposition") == "applied"
+    if applied and not _can_replace(structured, response.get("output"), lossless=lossless):
+        return None
+    if applied:
         output = response.get("output")
         if isinstance(output, str):
             logger.info("tokenless: Core optimized %s", tool_name)
@@ -585,7 +652,7 @@ def on_transform_tool_result(
         return None
     if response.get("disposition") == "tool_error":
         if has_context:
-            return f"{result}\n\n{additional_context}"
+            return _with_error_context(result, additional_context)
     return None
 
 
