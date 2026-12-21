@@ -57,6 +57,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -1050,6 +1051,9 @@ def run_check_mode(config_path: str | Path | None = None):
 
     resolved_config = resolve_openclaw_config_path(config_path)
     openclaw_dir = resolved_config.parent
+    config_suffix = (
+        f" --config {shlex.quote(str(resolved_config))}" if config_path else ""
+    )
 
     print("=" * 60)
     print("  ce-runner Environment Check (read-only)")
@@ -1148,6 +1152,7 @@ def run_check_mode(config_path: str | Path | None = None):
         errors.append(
             f"openclaw config not found: {resolved_config}. "
             f"Fix: run 'openclaw' once, then python scripts/configure_openclaw.py"
+            f"{config_suffix}"
         )
     else:
         try:
@@ -1174,7 +1179,7 @@ def run_check_mode(config_path: str | Path | None = None):
                 if cc.get("enabled") is not True:
                     cfg_errors.append(
                         "gateway.http.endpoints.chatCompletions.enabled not set. "
-                        "Fix: python scripts/configure_openclaw.py"
+                        f"Fix: python scripts/configure_openclaw.py{config_suffix}"
                     )
             errors.extend(cfg_errors)
             if not cfg_errors:
@@ -1333,7 +1338,7 @@ def run_check_mode(config_path: str | Path | None = None):
     if occupied:
         errors.append(
             f"Mock service ports occupied: {occupied}. "
-            f"Fix: python scripts/check_openclaw_env.py --fix"
+            f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
         )
     else:
         log("  ✅ Mock service ports free")
@@ -1364,7 +1369,7 @@ def run_check_mode(config_path: str | Path | None = None):
                 if leftover_agents:
                     errors.append(
                         f"Residual claweval agents: {leftover_agents}. "
-                        f"Fix: python scripts/check_openclaw_env.py --fix"
+                        f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
                     )
                 mcp_section = oc_config.get("mcp")
                 servers = (
@@ -1383,7 +1388,7 @@ def run_check_mode(config_path: str | Path | None = None):
                 if leftover_servers:
                     errors.append(
                         f"Residual MCP servers: {leftover_servers}. "
-                        f"Fix: python scripts/check_openclaw_env.py --fix"
+                        f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
                     )
         except (json.JSONDecodeError, OSError, UnicodeError):
             pass
@@ -1399,7 +1404,7 @@ def run_check_mode(config_path: str | Path | None = None):
     if leftover_dirs:
         errors.append(
             f"Residual workspace dirs: {len(leftover_dirs)} found. "
-            f"Fix: python scripts/check_openclaw_env.py --fix"
+            f"Fix: python scripts/check_openclaw_env.py{config_suffix} --fix"
         )
     if not any("Residual" in e for e in errors):
         log("  ✅ No residual artifacts")
@@ -1415,7 +1420,10 @@ def run_check_mode(config_path: str | Path | None = None):
         for e in errors:
             log(f"  ✗ {e}")
         print()
-        log("Fix the issues above, then re-run: python scripts/setup_env.py --check")
+        log(
+            "Fix the issues above, then re-run: "
+            f"python scripts/setup_env.py --check{config_suffix}"
+        )
         sys.exit(1)
     else:
         log("✅ All checks passed — ce-runner is ready to run")
