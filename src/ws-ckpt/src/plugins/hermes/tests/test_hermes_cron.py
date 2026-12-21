@@ -263,18 +263,18 @@ class TestMatchWorkspace:
 class TestReadCrontab:
     @patch("hermes.cron.subprocess.run")
     def test_success(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0, stdout="line1\nline2\n", stderr="")
+        mock_run.return_value = MagicMock(returncode=0, stdout=b"line1\nline2\n", stderr=b"")
         result = _read_crontab()
         assert result == ["line1", "line2"]
 
     @patch("hermes.cron.subprocess.run")
     def test_no_crontab(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1, stderr="no crontab for user")
+        mock_run.return_value = MagicMock(returncode=1, stderr=b"no crontab for user")
         assert _read_crontab() == []
 
     @patch("hermes.cron.subprocess.run")
     def test_other_error(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1, stderr="permission denied")
+        mock_run.return_value = MagicMock(returncode=1, stderr=b"permission denied")
         assert _read_crontab() is None
 
     @patch("hermes.cron.subprocess.run", side_effect=OSError("boom"))
@@ -288,7 +288,7 @@ class TestWriteCrontab:
         mock_run.return_value = MagicMock(returncode=0)
         assert _write_crontab(["line1", "line2"]) is True
         args = mock_run.call_args
-        assert args[1]["input"].endswith("\n")
+        assert args[1]["input"].endswith(b"\n")
 
     @patch("hermes.cron.subprocess.run")
     def test_failure(self, mock_run):
@@ -306,7 +306,7 @@ class TestCrontabManagerSync:
         launch = tmp_path / f"launch{separator}dir"
         launch.mkdir()
         monkeypatch.chdir(launch)
-        original = f"# unrelated{separator}comment\n"
+        original = f"# unrelated{separator}comment\n".encode("utf-8")
         table = original
 
         def crontab(args, **kwargs):
@@ -324,7 +324,7 @@ class TestCrontabManagerSync:
             for schedule in ["5 4 * * *", "7 6 * * *"]:
                 assert CrontabManager.sync("./project", [schedule])
                 assert CrontabManager.list_installed("./project") == [schedule]
-                assert table.count("checkpoint -w") == 1
+                assert table.count(b"checkpoint -w") == 1
             assert CrontabManager.remove("./project")
             assert table == original
 
@@ -1078,3 +1078,173 @@ class TestCrontabLockDiagnostics:
             assert "cron lock directory" not in warning
         assert CrontabManager.last_lock_error() is None
         assert caplog.records == []
+
+
+class TestCrontabUtf8AndDedupe:
+    def test_read_and_write_crontab_c_locale_env_roundtrip_and_cr_preservation(self, tmp_path):
+        import shlex
+        import subprocess as sp
+        import sys
+        from pathlib import Path
+
+        store = tmp_path / "crontab.bin"
+        raw_unrelated = (
+            b"# \xe6\xaf\x8f\xe6\x97\xa5\xe5\xa4\x87\xe4\xbb\xbd\n"
+            b"# legacy-\x80-comment\n"
+            b"15 3 * * * /bin/true # keep\r0 1 * * * /bin/false\n"
+        )
+        store.write_bytes(raw_unrelated)
+        quoted_store = shlex.quote(str(store))
+        stub = tmp_path / "crontab"
+        stub.write_text(
+            f'#!/bin/sh\n[ "$1" = "-l" ] && cat {quoted_store} && exit 0\n'
+            f'[ "$1" = "-" ] && cat > {quoted_store} && exit 0\nexit 1\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        ws_bin = tmp_path / "ws-ckpt"
+        ws_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ws_bin.chmod(0o755)
+        plugin_root = Path(__file__).resolve().parents[2]
+        code = (
+            f"import os, sys; sys.path.insert(0, {str(plugin_root)!r}); "
+            "from hermes.cron import CrontabManager; "
+            "ws = os.environ['WS_CKPT_WORKSPACE']; "
+            "assert CrontabManager.sync(ws, ['0 * * * *', '  0 * * * *  ']) is True; "
+            "assert CrontabManager.sync(ws, ['0 * * * *']) is True; "
+            "assert CrontabManager.list_installed(ws) == ['0 * * * *']; "
+            "assert CrontabManager.list_installed(ws + '-other') == []; "
+            "assert CrontabManager.remove(ws) is True; "
+            "assert CrontabManager.list_installed(ws) == []"
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+            "TMPDIR": str(tmp_path),
+            "WS_CKPT_WORKSPACE": "/tmp/\u6d4b\u8bd5",
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        proc = sp.run([sys.executable, "-B", "-c", code], env=env, capture_output=True)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        # After sync twice + remove, unrelated legacy bytes and embedded CR
+        # must remain byte-for-byte identical without splitting the CR record.
+        assert store.read_bytes() == raw_unrelated
+
+    def test_sync_c_locale_env_installs_single_utf8_job_and_keeps_unrelated_cr(self, tmp_path):
+        import shlex
+        import subprocess as sp
+        import sys
+        from pathlib import Path
+
+        store = tmp_path / "crontab.bin"
+        raw_unrelated = b"15 3 * * * /bin/true # legacy-\x80\r0 1 * * * /bin/false\n"
+        store.write_bytes(raw_unrelated)
+        quoted_store = shlex.quote(str(store))
+        stub = tmp_path / "crontab"
+        stub.write_text(
+            f'#!/bin/sh\n[ "$1" = "-l" ] && cat {quoted_store} && exit 0\n'
+            f'[ "$1" = "-" ] && cat > {quoted_store} && exit 0\nexit 1\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        ws_bin = tmp_path / "ws-ckpt"
+        ws_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ws_bin.chmod(0o755)
+        plugin_root = Path(__file__).resolve().parents[2]
+        code = (
+            f"import os, sys; sys.path.insert(0, {str(plugin_root)!r}); "
+            "from hermes.cron import CrontabManager; "
+            "ws = os.environ['WS_CKPT_WORKSPACE']; "
+            "assert CrontabManager.sync(ws, ['0 * * * *', '  0 * * * *  ']) is True; "
+            "assert CrontabManager.sync(ws, ['0 * * * *']) is True; "
+            "assert CrontabManager.list_installed(ws) == ['0 * * * *']"
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+            "TMPDIR": str(tmp_path),
+            "WS_CKPT_WORKSPACE": "/tmp/\u6d4b\u8bd5",
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        proc = sp.run([sys.executable, "-B", "-c", code], env=env, capture_output=True)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        final_bytes = store.read_bytes()
+        assert final_bytes.startswith(raw_unrelated)
+        assert final_bytes.count(b"0 * * * *") == 1
+        assert final_bytes.count(b"\n") == 2
+        assert "/tmp/\u6d4b\u8bd5".encode("utf-8") in final_bytes
+
+    def test_sync_deduplicates_duplicate_schedules_and_preserves_order(self, monkeypatch):
+        written: List[List[str]] = []
+        monkeypatch.setattr("hermes.cron._read_crontab", lambda: [])
+        monkeypatch.setattr("hermes.cron._write_crontab", lambda lines: written.append(lines) or True)
+        monkeypatch.setattr("hermes.cron.shutil.which", lambda _name: "/usr/local/bin/ws-ckpt")
+        monkeypatch.setattr(CrontabManager, "_with_lock", staticmethod(lambda fn: fn()))
+
+        assert CrontabManager.sync("/tmp/ws", ["0 * * * *", "  0 * * * *  ", "30 2 * * *", "0 * * * *"]) is True
+        assert len(written) == 1
+        assert len(written[0]) == 2
+        assert written[0][0].startswith("0 * * * * ")
+        assert written[0][1].startswith("30 2 * * * ")
+
+    def test_list_and_remove_handle_crlf_managed_line_preserving_unrelated_bytes(self, tmp_path):
+        import shlex
+        import subprocess as sp
+        import sys
+        from pathlib import Path
+
+        store = tmp_path / "crontab.bin"
+        raw_unrelated = b"15 3 * * * /bin/true # legacy-\x80\r0 1 * * * /bin/false\n"
+        store.write_bytes(raw_unrelated)
+        quoted_store = shlex.quote(str(store))
+        stub = tmp_path / "crontab"
+        stub.write_text(
+            f'#!/bin/sh\n[ "$1" = "-l" ] && cat {quoted_store} && exit 0\n'
+            f'[ "$1" = "-" ] && cat > {quoted_store} && exit 0\nexit 1\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        ws_bin = tmp_path / "ws-ckpt"
+        ws_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ws_bin.chmod(0o755)
+        plugin_root = Path(__file__).resolve().parents[2]
+        code_sync = (
+            f"import os, sys; sys.path.insert(0, {str(plugin_root)!r}); "
+            "from hermes.cron import CrontabManager; "
+            "assert CrontabManager.sync(os.environ['WS_CKPT_WORKSPACE'], ['0 * * * *']) is True"
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+            "TMPDIR": str(tmp_path),
+            "WS_CKPT_WORKSPACE": "/tmp/\u6d4b\u8bd5",
+            "LC_ALL": "C",
+            "LANG": "C",
+            "PYTHONUTF8": "0",
+            "PYTHONCOERCECLOCALE": "0",
+        }
+        proc = sp.run([sys.executable, "-B", "-c", code_sync], env=env, capture_output=True)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+        content = store.read_bytes()
+        assert content.startswith(raw_unrelated)
+        managed_line = content[len(raw_unrelated):]
+        assert managed_line.endswith(b"\n") and not managed_line.endswith(b"\r\n")
+        # Simulate an external editor converting only the managed line to CRLF.
+        store.write_bytes(raw_unrelated + managed_line[:-1] + b"\r\n")
+        code_remove = (
+            f"import os, sys; sys.path.insert(0, {str(plugin_root)!r}); "
+            "from hermes.cron import CrontabManager; "
+            "ws = os.environ['WS_CKPT_WORKSPACE']; "
+            "assert CrontabManager.list_installed(ws) == ['0 * * * *']; "
+            "assert CrontabManager.remove(ws) is True; "
+            "assert CrontabManager.list_installed(ws) == []"
+        )
+        proc2 = sp.run([sys.executable, "-B", "-c", code_remove], env=env, capture_output=True)
+        assert proc2.returncode == 0, proc2.stderr.decode("utf-8", "replace")
+        assert store.read_bytes() == raw_unrelated

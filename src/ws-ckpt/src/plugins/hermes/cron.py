@@ -168,21 +168,35 @@ def _build_cron_line(workspace: str, schedule: str, binary: str) -> str:
     return f"{schedule} {shlex.quote(binary)} {_snapshot_args(workspace, '-s')}"
 
 
+def _decode_crontab_bytes(data: bytes) -> str:
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def _encode_crontab_bytes(text: str) -> bytes:
+    return text.encode("utf-8", errors="surrogateescape")
+
+
 def _read_crontab() -> Optional[List[str]]:
     """Return current crontab lines, or None on failure."""
     try:
         result = subprocess.run(
             ["crontab", "-l"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True,
+            timeout=10,
         )
         if result.returncode != 0:
+            stderr = _decode_crontab_bytes(result.stderr or b"")
             # "no crontab for <user>" is normal (exit 1 on first use)
-            if result.returncode == 1 and "no crontab for" in (result.stderr or ""):
+            if result.returncode == 1 and "no crontab for" in stderr:
                 return []
             return None
-        # text=True already normalizes CR/LF. Other Unicode line separators
-        # can be part of a quoted path and must stay inside the same cron job.
-        return [line for line in result.stdout.split("\n") if line]
+        # Split strictly on LF bytes so embedded CR bytes inside unrelated
+        # commands or comments are preserved verbatim across rewrites.
+        return [
+            _decode_crontab_bytes(line)
+            for line in (result.stdout or b"").split(b"\n")
+            if line
+        ]
     except Exception:
         return None
 
@@ -194,7 +208,9 @@ def _write_crontab(lines: List[str]) -> bool:
     try:
         result = subprocess.run(
             ["crontab", "-"],
-            input=content, capture_output=True, text=True, timeout=10,
+            input=_encode_crontab_bytes(content),
+            capture_output=True,
+            timeout=10,
         )
         return result.returncode == 0
     except Exception:
@@ -211,9 +227,15 @@ def _match_workspace(line: str, workspace: str, target: Optional[str] = None) ->
     ):
         return False
     # Older jobs used the literal relative selector or the original -i flag.
-    args = line[job.end():]
+    # Compare lossless wire bytes so surrogate-escaped C-locale env/path
+    # strings match the UTF-8 crontab entry written on disk. Ignore only a
+    # single trailing CR (e.g., an external CRLF edit) without stripping
+    # embedded CR bytes.
+    args_bytes = _encode_crontab_bytes(line[job.end():])
+    if args_bytes.endswith(b"\r"):
+        args_bytes = args_bytes[:-1]
     return any(
-        args == _snapshot_args(selector, flag)
+        args_bytes == _encode_crontab_bytes(_snapshot_args(selector, flag))
         for selector in {workspace, target} if selector is not None
         for flag in ("-s", "-i")
     )
@@ -221,6 +243,18 @@ def _match_workspace(line: str, workspace: str, target: Optional[str] = None) ->
 
 def _trim_cron_padding(expr: str) -> str:
     return expr.strip(" \t")
+
+
+def dedupe_cron_schedules(schedules: List[str]) -> List[str]:
+    """Return schedules deduplicated by space/tab-trimmed expression while preserving order."""
+    seen: set[str] = set()
+    unique: List[str] = []
+    for entry in schedules:
+        normalized = _trim_cron_padding(entry)
+        if normalized not in seen:
+            seen.add(normalized)
+            unique.append(normalized)
+    return unique
 
 
 def _schedule_index(schedules: List[str], expr: str) -> Optional[int]:
@@ -406,7 +440,7 @@ class CrontabManager:
             if lines is None:
                 return False
             kept = [l for l in lines if not _match_workspace(l, workspace, target)]
-            for s in schedules:
+            for s in dedupe_cron_schedules(schedules):
                 kept.append(_build_cron_line(target, s, binary))
             return _write_crontab(kept)
         return CrontabManager._with_lock(_do)
