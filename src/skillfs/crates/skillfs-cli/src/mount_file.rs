@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use skillfs_core::{
     ParseConfig,
-    plugin::{PackageStore, load_package},
+    plugin::{DiagnosticSeverity, PackageStore, load_package},
     store::SkillStore,
     views::ViewsConfig,
 };
@@ -243,7 +243,8 @@ pub(super) fn load_packages(
                 config.root,
                 validation
                     .diagnostics
-                    .first()
+                    .iter()
+                    .find(|d| d.severity == DiagnosticSeverity::RejectPlugin)
                     .map_or("invalid manifest", |d| d.message)
             )
         })?;

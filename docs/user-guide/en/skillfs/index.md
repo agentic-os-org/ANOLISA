@@ -420,6 +420,9 @@ argument parsing still emit the report, provided stdout can be written.
 | `skills[].effective_default`, `default_reason` | Boolean membership or `"unknown"`, plus the reason below |
 | `skills[].configured_views`, `secondary_views` | All configured/secondary view names in configuration order, or `null` while unknown |
 
+If validation rejects a package, `blocker` includes the first `reject-plugin`
+message. Run `skillfs validate --package DIR --format json` to see all diagnostics.
+
 For a projection, `selected.source` is the canonical package root. Both
 configuration and supported runtime reports include `selected.package_id`
 and the declared `selected.version` when present. Skills available only in
