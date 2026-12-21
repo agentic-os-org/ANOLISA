@@ -35,7 +35,7 @@ def _load_installer():
 
 def _make_args(**overrides):
     defaults = {
-        "config": "",
+        "config": "~/.openclaw/openclaw.json",
         "doctor_fix": False,
         "dry_run": False,
         "gateway_command_timeout": 1,
@@ -116,6 +116,21 @@ class OpenClawGatewayReadyFailureTest(unittest.TestCase):
             write_scope_called,
             "ensure_gateway_write_scope must not run when the gateway port is not listening",
         )
+
+    def test_gateway_check_env_rejects_invalid_config_paths_before_spawning_commands(self) -> None:
+        cases = (
+            ("", "empty or whitespace-only"),
+            ("   ", "empty or whitespace-only"),
+            ("/tmp/openclaw-cfgdir/", "not a directory"),
+            ("/tmp/openclaw-\x00bad/openclaw.json", "NUL bytes"),
+            ("..", "not a directory"),
+        )
+        for bad_config, expected_fragment in cases:
+            with self.subTest(bad_config=bad_config):
+                with self.assertRaises(SystemExit) as raised:
+                    self.mod.gateway_check_env(_make_args(config=bad_config))
+                self.assertIn("Invalid --config path", str(raised.exception))
+                self.assertIn(expected_fragment, str(raised.exception))
 
 
 if __name__ == "__main__":
