@@ -20,6 +20,7 @@ import pathlib
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -125,6 +126,23 @@ class TestMalformedExistingPluginsRejected(ApplyConfigTestCase):
         self.write_existing('{"plugins": {"allow": "tokenless"}}')
         self.assertIsNone(self.apply(NO_PLUGIN_CONFIG, dry_run=True))
         self.assertFalse(self.backup_path.exists())
+
+    def test_deeply_nested_existing_config_rejected_before_plugin_merge_and_backup(self):
+        secret = "plugin-test-secret-placeholder"
+        before = self.write_existing('{"plugins": {"allow": ["tokenless"]}, "token": "' + secret + '", "extra": ' + '{"a":' * 1500 + "{}" + "}" * 1500 + "}")
+        message = self.apply(DINGTALK_CONFIG)
+        self.assert_rejected(message, "nesting is too deep")
+        self.assertNotIn(secret, message)
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(list(self.tmp.iterdir()), [self.config_path])
+
+    def test_deep_merge_recursion_error_leaves_existing_plugins_untouched(self):
+        before = self.write_existing('{"plugins": {"allow": ["tokenless"]}}')
+        with mock.patch.object(ioc, "deep_merge", side_effect=RecursionError("depth")):
+            message = self.apply(DINGTALK_CONFIG)
+        self.assert_rejected(message, "Cannot safely update OpenClaw config", "config nesting is too deep")
+        self.assertEqual(self.config_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(list(self.tmp.iterdir()), [self.config_path])
 
 
 class TestValidAllowlistMerge(ApplyConfigTestCase):
