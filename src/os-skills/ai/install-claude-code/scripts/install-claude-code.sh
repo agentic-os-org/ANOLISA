@@ -64,8 +64,26 @@ ensure_path() {
   if [[ ":$PATH:" != *":$dir:"* ]]; then
     export PATH="$dir:$PATH"
     local rc="$HOME/.bashrc"
-    if ! grep -qF "$dir" "$rc" 2>/dev/null; then
-      echo "export PATH=\"$dir:\$PATH\"" >> "$rc"
+    local line="export PATH=\"$dir:\$PATH\""
+    # Only an uncommented PATH assignment counts as an existing entry: a
+    # comment that mentions the directory must not hide the export.
+    # Drain the pipeline: grep -q can cause upstream SIGPIPE under pipefail.
+    if ! grep -v '^[[:space:]]*#' "$rc" 2>/dev/null | grep -F 'PATH=' | grep -F -- "$dir" >/dev/null; then
+      # Appending with `echo >>` glues the export onto a last line that has no
+      # trailing newline (for example an alias), breaking that command and the
+      # PATH update. Read the file as-is to detect the missing newline.
+      local existing=""
+      IFS= read -r -d '' existing 2>/dev/null < "$rc" || true
+      if [[ -n "$existing" && "${existing: -1}" != $'\n' ]]; then
+        if ! printf '\n' 2>/dev/null >> "$rc"; then
+          warn "Could not update $rc — add: $line"
+          return 0
+        fi
+      fi
+      if ! printf '%s\n' "$line" 2>/dev/null >> "$rc"; then
+        warn "Could not update $rc — add: $line"
+        return 0
+      fi
       info "Added $dir to PATH in $rc"
     fi
   fi
