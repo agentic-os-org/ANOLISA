@@ -1730,6 +1730,8 @@ fn brokered_ack_pre_dispatch_lease_expiry_prevents_started_and_write() {
         .submit(&actor_id, submission("brokered-ack-pre-dispatch-expired"))
         .unwrap();
     let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
     let started_at = now_ms().unwrap().saturating_add(1);
     let mut scheduler = TaskScheduler::open(
         &database_path,
@@ -1742,7 +1744,12 @@ fn brokered_ack_pre_dispatch_lease_expiry_prevents_started_and_write() {
             fail_result: false,
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls,
+        resolve_calls,
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
     assert!(matches!(
         scheduler.tick(started_at).unwrap(),
         SchedulerTick::Started(_)
@@ -1797,6 +1804,8 @@ fn assert_brokered_ack_post_write_unknown_cleanup(expire_lease: bool) {
         )
         .unwrap();
     let writes = Arc::new(Mutex::new(RuntimeWrites::default()));
+    let target_calls = Arc::new(Mutex::new(0));
+    let resolve_calls = Arc::new(Mutex::new(0));
     let started_at = now_ms().unwrap().saturating_add(1);
     let mut scheduler = TaskScheduler::open(
         &database_path,
@@ -1809,7 +1818,12 @@ fn assert_brokered_ack_post_write_unknown_cleanup(expire_lease: bool) {
             fail_result: false,
         },
     )
-    .unwrap();
+    .unwrap()
+    .with_brokered_execution_driver(Box::new(ConclusiveDriver {
+        target_calls,
+        resolve_calls,
+        mode: ConclusiveDriverMode::CompletionUnknownAfterCommit,
+    }));
     assert!(matches!(
         scheduler.tick(started_at).unwrap(),
         SchedulerTick::Started(_)
