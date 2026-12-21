@@ -444,8 +444,9 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
-`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择最新的含有 `batch_results.json`
-的目录，因此较新的单任务运行或未完成的批次不会遮蔽已完成的批量结果。
+指定父目录时，`scripts/analyze.py` 与 `scripts/summarize_results.py` 选择
+`batch_results.json` 修改时间最新的子目录。时间相同时，优先选择目录修改时间较新的子目录，
+若仍相同则选择目录名字典序最大的子目录。缺少该文件的单任务运行或未完成批次不会遮蔽已完成的批量结果。
 配置中的 `defaults.trace_dir` 可以指向批次目录或其父目录；相对路径以配置文件所在目录
 为基准解析。`summarize_results.py` 的 `--input` 仍然精确选择指定的文件。
 

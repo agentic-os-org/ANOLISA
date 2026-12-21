@@ -18,7 +18,7 @@ from pathlib import Path
 
 
 def find_latest_batch_dir(trace_root: Path) -> Path | None:
-    """Accept a batch directory or find its newest child with batch results."""
+    """Accept a batch directory or find the child with the newest batch results."""
     if (trace_root / "batch_results.json").is_file():
         return trace_root
     if not trace_root.is_dir():
@@ -29,5 +29,11 @@ def find_latest_batch_dir(trace_root: Path) -> Path | None:
         if child.is_dir() and (child / "batch_results.json").is_file()
     ]
     return max(
-        candidates, key=lambda child: (child.stat().st_mtime, child.name), default=None
+        candidates,
+        key=lambda child: (
+            (child / "batch_results.json").stat().st_mtime,
+            child.stat().st_mtime,
+            child.name,
+        ),
+        default=None,
     )

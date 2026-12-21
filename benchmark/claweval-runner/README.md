@@ -497,9 +497,10 @@ python scripts/list_tasks.py --tasks-dir ./custom-tasks --difficulty hard --form
 uv run ce-runner batch --tasks-dir ./custom-tasks --tasks-file selected-tasks.txt --config claw-eval/config.yaml
 ```
 
-`scripts/analyze.py` and `scripts/summarize_results.py` select the latest directory containing
-`batch_results.json`, so a newer single-task run or unfinished batch does not hide completed
-batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
+When given a parent directory, `scripts/analyze.py` and `scripts/summarize_results.py` select
+the child with the most recently modified `batch_results.json`. Ties favor the newer directory,
+then the lexicographically greatest directory name. A newer single-task run or unfinished batch
+without that file does not hide completed batch results. A configured `defaults.trace_dir` can name a batch directory or its parent;
 relative paths are resolved from the configuration file's directory. `--input` remains an
 exact file selection for `summarize_results.py`.
 

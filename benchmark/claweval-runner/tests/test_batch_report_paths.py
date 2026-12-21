@@ -50,6 +50,19 @@ def _newer_single(root: Path) -> None:
     os.utime(directory, (300, 300))
 
 
+def test_summary_ignores_unrelated_files_added_to_older_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _script("summarize_results", monkeypatch)
+    root = tmp_path / "claw-eval" / "traces"
+    old = _batch(root, "old-batch", 100)
+    expected = _batch(root, "new-batch", 200)
+    os.utime(old / "batch_results.json", (100, 100))
+    os.utime(expected / "batch_results.json", (200, 200))
+    (old / "notes.txt").touch()
+    assert module.find_latest_trace_dir(tmp_path) == expected
+
+
 def test_default_summary_ignores_newer_single_task(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
