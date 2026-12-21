@@ -22,7 +22,7 @@ import sys
 import shutil
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 try:
     import fcntl
@@ -101,20 +101,23 @@ def release_dir_lock(fd) -> None:
             os.close(fd)
 
 
+def _inspect_dir_path(path: Path) -> Tuple[bool, Optional[OSError]]:
+    """Return (is_unsafe, stat_error) for a managed directory path, failing closed on OSError."""
+    try:
+        return path.is_symlink() or (path.exists() and not path.is_dir()), None
+    except OSError as exc:
+        return True, exc
+
+
 def _has_safe_venv_dirs() -> bool:
     """Return True when VENV_DIR, its parent, and its bin subdirectory are real directories."""
-    return (
-        not VENV_DIR.parent.is_symlink()
-        and VENV_DIR.parent.is_dir()
-        and not VENV_DIR.is_symlink()
-        and VENV_DIR.is_dir()
-        and not (VENV_DIR / "bin").is_symlink()
-        and (VENV_DIR / "bin").is_dir()
-    )
+    try:
+        return all(not p.is_symlink() and p.is_dir() for p in (VENV_DIR.parent, VENV_DIR, VENV_DIR / "bin"))
+    except OSError:
+        return False
 
 
-def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
-    """Return True if a managed venv subdir or pyvenv.cfg is an unsafe symlink or wrong type."""
+def _probe_unsafe_venv_subdirs(venv_dir: Path) -> bool:
     for name in VENV_MANAGED_SUBDIRS:
         subdir = venv_dir / name
         if subdir.is_symlink():
@@ -133,8 +136,16 @@ def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
     return cfg_path.is_symlink() or (cfg_path.exists() and cfg_path.is_dir())
 
 
+def _has_unsafe_venv_subdirs(venv_dir: Path) -> bool:
+    """Return True if a managed venv subdir or pyvenv.cfg is an unsafe symlink, wrong type, or inaccessible."""
+    try:
+        return _probe_unsafe_venv_subdirs(venv_dir)
+    except OSError:
+        return True
+
+
 def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
-    """Return True if cache_dir or any managed parent is a symlink or non-directory."""
+    """Return True if cache_dir or any managed parent is a symlink, non-directory, or inaccessible."""
     candidates = [cache_dir, cache_dir.parent]
     try:
         rel = cache_dir.relative_to(base_dir)
@@ -145,10 +156,7 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
             candidates.append(current)
     except ValueError:
         pass
-    for path in candidates:
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
-            return True
-    return False
+    return any(_inspect_dir_path(path)[0] for path in candidates)
 
 
 ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
@@ -174,7 +182,10 @@ def check_venv() -> bool:
         return False
 
     venv_python = get_venv_python()
-    if not venv_python.exists():
+    try:
+        if not venv_python.exists():
+            return False
+    except OSError:
         return False
 
     # 尝试导入依赖
@@ -195,15 +206,17 @@ def check_venv() -> bool:
 def create_venv() -> bool:
     """创建虚拟环境"""
     if (
-        VENV_DIR.parent.is_symlink()
-        or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir())
-        or VENV_DIR.is_symlink()
-        or (VENV_DIR.exists() and not VENV_DIR.is_dir())
+        _inspect_dir_path(VENV_DIR.parent)[0]
+        or _inspect_dir_path(VENV_DIR)[0]
         or _has_unsafe_cache_path(CACHE_DIR, USER_CACHE_DIR)
     ):
         return False
 
-    venv_exists = VENV_DIR.exists()
+    try:
+        venv_exists = VENV_DIR.exists()
+    except OSError:
+        return False
+
     if venv_exists and _has_unsafe_venv_subdirs(VENV_DIR):
         return False
 
@@ -238,7 +251,10 @@ def install_dependencies() -> bool:
         return False
 
     venv_python = get_venv_python()
-    if not venv_python.exists():
+    try:
+        if not venv_python.exists():
+            return False
+    except OSError:
         return False
 
     try:
@@ -266,14 +282,25 @@ def _report_error(message: str) -> None:
     print(f"[失败] {message}", file=sys.stderr)
 
 
-def main():
+def _ensure_safe_parent_dir(parent_dir: Path) -> None:
+    """Abort with a stderr diagnostic when VENV_DIR's parent is unsafe or unreadable."""
+    unsafe_parent, parent_err = _inspect_dir_path(parent_dir)
+    if parent_err is not None:
+        _report_error(f"无法访问虚拟环境父目录: {parent_dir} ({parent_err})")
+        sys.exit(1)
+    if unsafe_parent:
+        _report_error(f"虚拟环境父目录不安全: {parent_dir}")
+        sys.exit(1)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
     import argparse
     
     parser = argparse.ArgumentParser(description="创建虚拟环境")
     parser.add_argument("--check", action="store_true", help="仅检查状态")
     parser.add_argument("--force", action="store_true", help="强制重建")
     
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     
     # 仅检查
     if args.check:
@@ -287,9 +314,7 @@ def main():
     if not args.force and check_venv():
         print(f"[跳过] 虚拟环境已就绪: {get_venv_python()}")
         sys.exit(0)
-    if VENV_DIR.parent.is_symlink() or (VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()):
-        _report_error(f"虚拟环境父目录不安全: {VENV_DIR.parent}")
-        sys.exit(1)
+    _ensure_safe_parent_dir(VENV_DIR.parent)
     try:
         VENV_DIR.parent.mkdir(parents=True, exist_ok=True)
         lock_fd, _ = acquire_dir_lock(VENV_DIR.parent)
@@ -308,20 +333,16 @@ def main():
 def _run_locked_setup(args):
     # 强制重建
     if args.force:
-        if VENV_DIR.parent.is_symlink() or (
-            VENV_DIR.parent.exists() and not VENV_DIR.parent.is_dir()
-        ):
-            _report_error(f"虚拟环境父目录不安全: {VENV_DIR.parent}")
-            sys.exit(1)
-        if VENV_DIR.is_symlink() or VENV_DIR.exists():
-            try:
+        _ensure_safe_parent_dir(VENV_DIR.parent)
+        try:
+            if VENV_DIR.is_symlink() or VENV_DIR.exists():
                 if VENV_DIR.is_symlink() or VENV_DIR.is_file():
                     VENV_DIR.unlink()
                 else:
                     shutil.rmtree(VENV_DIR)
-            except OSError as e:
-                _report_error(f"无法清理旧虚拟环境: {e}")
-                sys.exit(1)
+        except OSError as e:
+            _report_error(f"无法清理旧虚拟环境: {e}")
+            sys.exit(1)
     
     # 检查是否已就绪
     if check_venv():

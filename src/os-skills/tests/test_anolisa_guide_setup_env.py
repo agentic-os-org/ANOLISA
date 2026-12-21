@@ -149,6 +149,20 @@ class SetupEnvironmentTests(unittest.TestCase):
             self.assertEqual(install_call[2]["HTTPS_PROXY"], polluted_env["HTTPS_PROXY"])
             self.assertEqual(install_call[2]["PIP_INDEX_URL"], polluted_env["PIP_INDEX_URL"])
 
+    def test_stat_permission_error_degrades_check_and_setup_without_traceback(self):
+        spec = importlib.util.spec_from_file_location("guide_setup_oserror", SCRIPT)
+        guide = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guide)
+        real_symlink, out, err = Path.is_symlink, io.StringIO(), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            guide.USER_CACHE_DIR, guide.VENV_DIR, guide.CACHE_DIR = Path(tmp) / "locked", Path(tmp) / "locked" / ".venv", Path(tmp) / "locked" / "skills" / "anolisa-guide" / "reference"
+            deny = lambda p: (_ for _ in ()).throw(PermissionError(13, "Permission denied", str(p))) if str(p).startswith(str(guide.USER_CACHE_DIR)) else real_symlink(p)
+            with patch.object(Path, "is_symlink", deny), patch.object(guide.subprocess, "run") as run_mock, contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as check_exit: guide.main(["--check"])
+                with self.assertRaises(SystemExit) as setup_exit: guide.main([])
+            self.assertEqual((check_exit.exception.code, out.getvalue().strip(), setup_exit.exception.code, "[失败]" in err.getvalue()), (1, "NOT_READY", 1, True))
+            run_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
