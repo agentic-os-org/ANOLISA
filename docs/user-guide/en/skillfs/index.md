@@ -887,6 +887,9 @@ SkillFS keeps `npm run` and `npm test` when the command uses `--` to forward
 arguments. For example, `npm run build -- --mode local` passes `--mode local`
 to the script. Replacing npm with pnpm or modern Yarn can pass an extra `--`
 to the script and cause its option parser to ignore the requested mode.
+SkillFS also keeps npm when an option follows the script name, such as
+`npm run lint --if-present`: npm reads it as its own setting, while pnpm and
+Yarn pass it to the script.
 Other commands on the same line are checked separately.
 
 Both stages are optional: you can run both, directive-only (the default),

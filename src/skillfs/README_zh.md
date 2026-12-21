@@ -285,6 +285,7 @@ Linux 上直接检查 `PATH` 中的可执行文件，无需额外安装 `which`�
 - `npm install` -> `pnpm install` / `yarn install`
 - `npm run` 和 `npm test` 使用 `--` 转发参数时保留 npm。例如，
   `npm run build -- --mode local` 仍将 `--mode local` 传给构建脚本。
+- 脚本名后带选项时（如 `npm run lint --if-present`）也保留 npm，因为 pnpm 和 Yarn 会把选项传给脚本。
 
 ## 读时转换流水线
 
