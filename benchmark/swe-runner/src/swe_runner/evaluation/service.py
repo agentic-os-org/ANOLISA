@@ -384,7 +384,7 @@ def generate_report_text(report: EvalReport) -> str:
     for result in report.instance_results:
         patch_str = "Yes" if result.patch_applied else "No"
         status = result.resolution_status
-        table.add_row(result.instance_id, patch_str, Text(status, style=status_styles.get(status, "")))
+        table.add_row(Text(result.instance_id), patch_str, Text(status, style=status_styles.get(status, "")))
 
     buf = StringIO()
     console = Console(file=buf, force_terminal=True)
