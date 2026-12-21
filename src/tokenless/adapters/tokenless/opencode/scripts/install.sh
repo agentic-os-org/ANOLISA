@@ -46,6 +46,7 @@ is_managed_link() {
     }
 }
 
+repair_dangling_link=0
 if [ -e "$PLUGIN_LINK" ] || [ -L "$PLUGIN_LINK" ]; then
     if is_managed_link; then
         if [ -e "$PLUGIN_LINK" ]; then
@@ -55,7 +56,7 @@ if [ -e "$PLUGIN_LINK" ] || [ -L "$PLUGIN_LINK" ]; then
         # A managed link that no longer resolves — written by a pre-fix
         # installer, or left dangling after the adapter root moved — is
         # ours to repair rather than leave broken.
-        rm -f "$PLUGIN_LINK"
+        repair_dangling_link=1
     else
         echo "[${COMPONENT}] ERROR: refusing to replace unmanaged path: ${PLUGIN_LINK}" >&2
         exit 1
@@ -69,10 +70,16 @@ if [ "${ANOLISA_DRY_RUN:-0}" = "1" ]; then
     if [ ! -d "$PLUGIN_DIR" ]; then
         echo "DRY-RUN: mkdir -p ${PLUGIN_DIR}"
     fi
+    if [ "$repair_dangling_link" = 1 ]; then
+        echo "DRY-RUN: rm ${PLUGIN_LINK}"
+    fi
     echo "DRY-RUN: ln -s ${PLUGIN_SOURCE} ${PLUGIN_LINK}"
     exit 0
 fi
 
+if [ "$repair_dangling_link" = 1 ]; then
+    rm -f "$PLUGIN_LINK"
+fi
 mkdir -p "$PLUGIN_DIR"
 ln -s "$PLUGIN_SOURCE" "$PLUGIN_LINK"
 if ! is_managed_link; then
