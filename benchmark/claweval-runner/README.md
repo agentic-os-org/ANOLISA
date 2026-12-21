@@ -351,8 +351,10 @@ Both are registered via `openclaw mcp set` (persisted, stdio transport). The san
 Parallel workers use the same port offset for health checks, resets, tool calls,
 and audit requests to `localhost`, `127.0.0.1`, or `[::1]`. The offset changes only
 the explicit port on a loopback host. Remote hosts, paths, queries, and fragments
-are preserved. When the converter uses saved data, it records the same worker URL
-in `audit_snapshot` without making another request.
+are preserved. For example, with an offset of 50, a tool configured on
+`localhost:9100` appears on `localhost:9150` in `tool_dispatch.endpoint_url`
+for both native MCP and virtual mcporter calls. With saved audit data,
+`audit_snapshot.audit_url` uses the same offset without another request.
 
 If a task requires an action in `expected_actions` (`required` defaults to
 `true`), the runner needs that service's audit response to grade the trial.

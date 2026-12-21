@@ -493,7 +493,10 @@ def convert_session_to_trace(
     task_tools = {name for tool in task.get("tools", []) if isinstance(name := tool.get("name"), str)}
     endpoint_urls = {}
     for endpoint in task.get("tool_endpoints", []):
-        endpoint_urls.setdefault(endpoint.get("tool_name"), endpoint.get("url", ""))
+        url = endpoint.get("url", "")
+        if isinstance(url, str):
+            url = _shift_url(url, mock_port_offset)
+        endpoint_urls.setdefault(endpoint.get("tool_name"), url)
 
     # --- mcporter extraction helper ---
     def _try_extract_mcporter_dispatch(

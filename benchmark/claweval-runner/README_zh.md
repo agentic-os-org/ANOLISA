@@ -312,8 +312,10 @@ Agent 前重置服务。如果已通过健康检查的服务未响应其声明�
 
 并发 worker 访问 `localhost`、`127.0.0.1` 或 `[::1]` 时，健康检查、重置、
 工具调用和审计请求使用相同的端口偏移。偏移只调整回环地址的显式端口，
-远程主机、路径、查询参数和片段保持不变。即使转换器直接使用已保存的数据、
-不再发起请求，`audit_snapshot` 也会记录该 worker 的审计 URL。
+远程主机、路径、查询参数和片段保持不变。例如，偏移为 50 时，配置在
+`localhost:9100` 的工具在原生 MCP 调用和 mcporter 虚拟调用的
+`tool_dispatch.endpoint_url` 中都会显示为 `localhost:9150`。使用已保存的审计数据时，
+`audit_snapshot.audit_url` 采用相同的偏移，转换器不会再次发起审计请求。
 
 当任务在 `expected_actions` 中指定必需操作（`required` 默认为 `true`）时，
 评分需要对应服务的审计响应。若请求返回 HTTP 错误、超时或响应无法解析为 JSON 对象，
