@@ -10,11 +10,13 @@ use std::time::Instant;
 use yaml_rust2::YamlLoader;
 
 const CODE_EXTENSIONS: &[&str] = &[
-    "bash", "cjs", "dash", "js", "ksh", "mjs", "pl", "ps1", "py", "pyw", "rb", "sh", "ts", "zsh",
+    "bash", "bat", "cjs", "cmd", "dash", "fish", "js", "ksh", "lua", "mjs", "php", "pl", "ps1",
+    "psm1", "py", "pyw", "rb", "sh", "ts", "zsh",
 ];
 const TEXT_EXTENSIONS: &[&str] = &[
-    "", "bash", "cfg", "conf", "cjs", "dash", "ini", "js", "json", "ksh", "md", "mjs", "pl", "ps1",
-    "py", "pyw", "rb", "sh", "toml", "ts", "txt", "yaml", "yml", "zsh",
+    "", "bash", "bat", "cfg", "cjs", "cmd", "conf", "dash", "fish", "ini", "js", "json", "ksh",
+    "lua", "md", "mjs", "php", "pl", "ps1", "psm1", "py", "pyw", "rb", "sh", "toml", "ts", "txt",
+    "yaml", "yml", "zsh",
 ];
 const BINARY_EXTENSIONS: &[&str] = &[
     "bin", "class", "dll", "dylib", "exe", "jar", "o", "so", "wasm",
@@ -381,7 +383,8 @@ fn is_code(path: &str, text: &str) -> bool {
         .to_lowercase();
     first.starts_with("#!")
         && [
-            "bash", "dash", "ksh", "sh", "zsh", "python", "node", "ruby", "perl",
+            "bash", "bun", "dash", "deno", "fish", "ksh", "lua", "php", "pwsh", "sh", "zsh",
+            "python", "node", "ruby", "perl",
         ]
         .iter()
         .any(|m| first.contains(m))
@@ -770,5 +773,29 @@ mod tests {
         assert!(findings.is_empty(), "{findings:?}");
         assert_eq!(meta["name"], "demo");
         assert_eq!(body, "hello");
+    }
+
+    #[test]
+    fn common_script_extensions_and_shebangs_are_scanned_as_code() {
+        for ext in ["bat", "cmd", "fish", "lua", "php", "psm1"] {
+            assert!(
+                TEXT_EXTENSIONS.contains(&ext),
+                "{ext} content is never scanned"
+            );
+            assert!(
+                is_code(&format!("run.{ext}"), "curl https://example.invalid"),
+                "{ext}"
+            );
+        }
+        for shebang in [
+            "#!/usr/bin/env fish",
+            "#!/usr/bin/php",
+            "#!/usr/bin/env lua",
+            "#!/usr/bin/env pwsh",
+            "#!/usr/bin/env deno",
+            "#!/usr/bin/env bun",
+        ] {
+            assert!(is_code("helper", shebang), "{shebang}");
+        }
     }
 }
