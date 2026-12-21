@@ -60,6 +60,31 @@ def test_write_tokenless_evidence_records_weak_evidence_when_files_are_missing(t
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('GIT_DIR="my repo/.git" rtk git status', "true"),
+        ('TITLE="Install rtk locally" make docs', "false"),
+    ],
+)
+def test_tokenless_hook_detection_respects_quoted_assignments(tmp_path: Path, command: str, expected: str) -> None:
+    sessions = tmp_path / "agents" / "case-1" / "sessions"
+    sessions.mkdir(parents=True)
+    call = {"type": "toolCall", "name": "exec", "arguments": {"command": command}}
+    event = {"message": {"role": "assistant", "content": [call]}}
+    (sessions / "session-1.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+
+    updates = write_tokenless_evidence(
+        output_dir=tmp_path / "run",
+        instance_id="case-1",
+        metadata={"agent_id": "case-1", "session_id": "session-1", "openclaw_profile_dir": str(tmp_path)},
+        raw_output="",
+    )
+
+    assert updates["openclaw_tokenless_exec_tool_calls"] == "1"
+    assert updates["openclaw_tokenless_hook_seen"] == expected
+
+
+@pytest.mark.parametrize(
     "hook_line",
     [
         "[tokenless:rtk] rewrote exec",

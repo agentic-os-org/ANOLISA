@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shlex
 from pathlib import Path
 
 from swe_runner.agents.openclaw.artifacts import OpenClawArtifacts
@@ -84,7 +85,10 @@ def _extract_exec_command(arguments: object) -> str | None:
 
 
 def _is_rtk_command(command: str) -> bool:
-    tokens = command.strip().split()
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
     idx = 0
     while idx < len(tokens):
         token = tokens[idx]
