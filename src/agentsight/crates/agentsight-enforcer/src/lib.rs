@@ -3,6 +3,11 @@
 #[cfg(feature = "actplane")]
 mod actplane;
 mod backend;
+#[cfg(feature = "cgroup-file-guard")]
+pub mod cgroup_file_guard;
+pub mod cgroup_object_channel;
+#[cfg(feature = "cgroup-file-guard")]
+pub mod cgroup_runtime;
 mod event_hub;
 #[cfg(feature = "mock-backend")]
 mod mock;

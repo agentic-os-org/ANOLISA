@@ -7,9 +7,17 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+mod cgroup;
+mod cgroup_control;
+mod cgroup_objects;
 mod file_protection;
 mod replacement;
 pub mod security;
+pub use cgroup::{
+    CgroupHierarchy, CgroupId, CgroupRegistrationRequest, CgroupTarget, CgroupValidationError,
+};
+pub use cgroup_control::*;
+pub use cgroup_objects::*;
 pub use file_protection::*;
 pub use replacement::*;
 pub use security::*;
@@ -48,6 +56,8 @@ impl Request {
 pub enum Command {
     /// Reports backend readiness.
     Health,
+    /// 独立 cgroup 子协议；旧服务端拒绝该新命令，不回退 PID。
+    Cgroup(CgroupRequest),
     /// Compiles and attaches one policy binding.
     ApplyPolicy(ApplyPolicy),
     /// Applies a policy only while the named required evidence stream is live.
@@ -434,6 +444,8 @@ pub struct Response {
 pub enum ResponseBody {
     /// Backend readiness information.
     Health(HealthStatus),
+    /// cgroup 专属响应，不伪装成旧 PID Binding。
+    Cgroup(CgroupResponse),
     /// Binding returned after apply.
     Applied(Binding),
     /// Typed result of an atomic policy-ownership handoff.

@@ -1,0 +1,91 @@
+//! 复用既有UDS分发，将cgroup和旧PID后端保持在同一服务入口。
+use super::{CgroupProvider, CgroupRuntime, failure};
+
+/// 唯一cgroup执行核心或其私有代理；旧PID后端不参与cgroup策略生命周期。
+pub trait CgroupExecution: Send {
+    /// 失败或响应未知时不得生成新绑定、回退PID或撤销原策略。
+    fn execute(&mut self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError>;
+}
+impl<P: CgroupProvider> CgroupExecution for CgroupRuntime<P> {
+    fn execute(&mut self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
+        self.dispatch(request)
+    }
+}
+use crate::{BackendError, EnforcementBackend, SubscriberClass};
+use agentsight_enforcement_protocol::{
+    ApplyCredentialPolicy, ApplyPolicy, Binding, CgroupRequest, CgroupResponse, HealthStatus,
+    RemoteError, ReplaceOutcome, ReplacePolicy, SecurityEvent, ViolationEvent,
+};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+/// 一个业务核心供私有UDS与HTTP客户端使用，不改变旧PID订阅、更新和关闭语义。
+pub struct CgroupBackend<B, P> {
+    pid: Arc<B>,
+    runtime: Mutex<P>,
+}
+
+impl<B, P> CgroupBackend<B, P> {
+    /// 已完成对象/内核初始化的核心；不隐式开启serve或装载未知目标。
+    pub fn new(pid: Arc<B>, runtime: P) -> Self {
+        Self {
+            pid,
+            runtime: Mutex::new(runtime),
+        }
+    }
+}
+
+impl<B: EnforcementBackend, P: CgroupExecution + 'static> EnforcementBackend
+    for CgroupBackend<B, P>
+{
+    fn health(&self) -> Result<HealthStatus, BackendError> {
+        self.pid.health()
+    }
+    fn cgroup(&self, request: CgroupRequest) -> Result<CgroupResponse, RemoteError> {
+        let mut runtime = self.runtime.lock().map_err(|_| {
+            failure(
+                "commit_indeterminate",
+                "cgroup execution lock poisoned; reconcile before mutation",
+            )
+        })?;
+        runtime.execute(request)
+    }
+    fn apply(&self, request: ApplyPolicy) -> Result<Binding, BackendError> {
+        self.pid.apply(request)
+    }
+    fn apply_credential_policy(
+        &self,
+        request: ApplyCredentialPolicy,
+    ) -> Result<Binding, BackendError> {
+        self.pid.apply_credential_policy(request)
+    }
+    fn replace(&self, request: ReplacePolicy) -> Result<ReplaceOutcome, BackendError> {
+        self.pid.replace(request)
+    }
+    fn detach(&self, binding_id: Uuid) -> Result<(), BackendError> {
+        self.pid.detach(binding_id)
+    }
+    fn bindings(&self) -> Result<Vec<Binding>, BackendError> {
+        self.pid.bindings()
+    }
+    fn subscribe(&self, id: Uuid, class: SubscriberClass) -> Receiver<ViolationEvent> {
+        self.pid.subscribe(id, class)
+    }
+    fn unsubscribe(&self, id: Uuid) {
+        self.pid.unsubscribe(id);
+    }
+    fn record_required_delivery_loss(&self, count: u64) {
+        self.pid.record_required_delivery_loss(count);
+    }
+    fn subscribe_security_events(&self) -> Receiver<SecurityEvent> {
+        self.pid.subscribe_security_events()
+    }
+    fn record_security_delivery_loss(&self, count: u64) {
+        self.pid.record_security_delivery_loss(count);
+    }
+    // 关闭旧PID逻辑不触碰cgroup有效记录；不能使用旧required订阅断连的回滚机制。
+    fn shutdown(&self) -> Result<(), BackendError> {
+        self.pid.shutdown()
+    }
+}

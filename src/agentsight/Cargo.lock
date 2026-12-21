@@ -345,6 +345,7 @@ dependencies = [
  "ctrlc",
  "ebpf-ifc-engine",
  "env_filter",
+ "libbpf-rs",
  "libc",
  "log 0.4.33",
  "serde_json",

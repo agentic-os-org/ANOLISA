@@ -174,6 +174,286 @@ with a bind alias, a submount, an exclusion and a held descriptor. The full
 object for `bpf_d_path` kernels and both aarch64 objects were rebuilt but not
 loaded on a live kernel.
 
+## ACS cgroup v1 component preview
+
+The `feature/sight/cgroup-file-guard` worktree, based on ANOLISA commit
+`1b09964d0f40510f4f1854f612ca8200b03e1906`, adds an opt-in **source-validation
+component**, not a released ACS integration. `agentsight-enforcer` exposes
+`cgroup_file_guard` only with the `cgroup-file-guard` feature. The default daemon,
+Host PID backend, HTTP routes and attested release build are unchanged. The cgroup
+subprotocol is now version 2 over v5 UDS/NDJSON, with minimal registration, optional
+level validation and single-binding version replacement. An explicit
+AGENTSIGHT_CGROUP_CONFIG wires verified container views through the existing UDS;
+exact-file deletion now has a native apply path; read/write requests still fail
+closed without complete mapping admission. Registration/query/release alone is
+not READY. This is not full ACS acceptance.
+
+### Implemented and verified
+
+- A trusted caller supplies a memory cgroup directory FD and regular-file FDs.
+  `RegisteredCgroup::verify` checks boot ID, v1 filesystem, controller presence,
+  inode ID and complete-view root level. It does **not** authenticate the provider
+  or prove the FD belongs to the claimed Pod/container; these remain integration
+  responsibilities. A root FD alone does not grant private-directory traversal.
+- The BPF component reads the current task's v1 memory controller using the BTF
+  enum and matches `cgroup.ancestor_ids[root_level]`. It does not use local PID,
+  v2 helpers, `bpf_d_path` or `bpf_loop`. The original 32-step parent walk allowed
+  access from a 40-level subtree; direct ancestor identity fixed that fixture.
+- Ten hooks cover tested exact-inode opens, ordinary reads/writes, unlink,
+  truncate, rename, link, new mappings and mprotect. Root/descendant overlap is
+  rejected; up to eight roots are reserved until unload. Full generations are
+  staged before replacing one hash activation record. Stale/empty updates and
+  root-capacity exhaustion retain the old active policy. Detach removes only the
+  chosen root's activation. Old file references and rules are retained until
+  unload, with a 4096-rule limit including previous generations.
+- The source fixture was run on Anolis `5.10.134-19.2.an8.x86_64` with active
+  BPF-LSM and separate PID/mount namespaces. Its 102 checks include denial,
+  non-target allows, fork/thread, held FD operations, 40-level descendants,
+  shared-inode isolation, failed updates, detach, mapping-preflight rejection and
+  **expected gap reproductions**. The count is not 102 security guarantees. Workers retained their full available
+  capabilities; this is not proof against administrative-capability attacks.
+
+### ACS non-LSM integration checks
+
+Two isolated runs used actual ACS Lifsea `5.10.134-18.0.13.lifsea8.x86_64`,
+without loading BPF-LSM, changing boot parameters or granting the business
+container additional capabilities. A raw-tracepoint fixture in the Sight
+sidecar observed the business, Sight and SecCore memory cgroup identities.
+
+- The sidecar requested only BPF, PERFMON and SYS_RESOURCE, with NoNewPrivs=1;
+  neither privileged, SYS_ADMIN nor SYS_PTRACE was used. With unchanged effective
+  capabilities, a minimal map and two-instruction program returned EPERM at
+  64 KiB memlock and loaded successfully after raising it to 64 MiB. This is a
+  test value, not a final minimum or capacity guarantee for the full component.
+- After raising the limit, removing effective/permitted SYS_RESOURCE left only
+  BPF/PERFMON; the minimal map, simple program and raw-tracepoint observer still
+  loaded and attached. SYS_RESOURCE was used to raise the hard limit and can be
+  avoided when the platform presets sufficient memlock before startup.
+- With distinct PID namespaces, kernel memory cgroup IDs, root levels and names
+  matched container-local directory inodes and Kubernetes container IDs. Newly
+  launched child processes had the same container identities. All nine assertions
+  in the later run passed.
+- Both shared-volume views had equal device/inode identities, and the Sight
+  read-only mount prevented writes. Private STREAM and SEQPACKET sockets carried
+  CLOEXEC cgroup FDs. Cross-PID-namespace peer PID was zero; PID or shared UID0
+  alone cannot authenticate SecCore.
+
+These checks establish non-LSM loading and operation-time identity observation,
+not released container discovery, registration or file-enforcement acceptance.
+The fixture samples test getpgid calls, not an event-free complete discovery
+inventory; no descendant cgroup was created through the read-only cgroupfs.
+Trusted ownership/object integration remains incomplete, and reading an ID does
+not satisfy the current RegisteredCgroup complete-view verification. Both test
+pods were deleted and non-pinned observers unloaded; existing services and pins
+were untouched.
+
+### Directory execution and control-core source increment
+
+- `RegisteredFileView` uses openat2 relative to a trusted directory FD, rejecting
+  symlinks, cross-mount paths and noncanonical paths rather than resolving against
+  the service root. Same-mount directory rules use runtime dentry ancestor
+  boundaries to cover files and directories created after apply; existing subtree
+  exclusions have per-target bitmaps without canceling overlapping target rules.
+- The directory fixture passed 47 live checks: existing/new files, new directories,
+  fork/threads, exclusions, non-target allows, link import/export denial, directory
+  rename/removal, failed-update retention and detach.
+  Arbitrary mount topology, exact-name exclusions, missing exclusion directories,
+  existing hard-link aliases and preexisting mappings remain outside full support.
+  Indeterminate file paths beyond 64 levels are denied rather than silently allowed.
+- `RegisteredCgroup::verify_with_kernel` reads the current process's actual FD
+  kernfs/cgroup identity, full level and ancestor array, retaining boot, v1 memory
+  type and inode validation. A scoped bind-mount fixture rejects the old userspace
+  parent walk and passes the kernel check, without shared PID, complete parent
+  cgroupfs or additional SYS_ADMIN. This new source entry is not yet tested on ACS.
+- `CgroupRuntime` and `CgroupControlService` provide a typed execution core, explicit
+  UID authorization, registration conflicts, binding idempotency, generations and
+  terminal-state checks; control disconnect does not detach. These are source APIs,
+  not a replacement default daemon entry. The built-in object provider rejects
+  commits lacking complete preflight and independent-lifetime proof; this is not
+  yet an available product execution backend.
+- `pin_kernel` retains maps/links only in a deployment-prepared private empty bpffs
+  directory, without clearing other pins. Independent real-object holding and
+  recovery takeover remain incomplete. The object channel is now exported and
+  passes four real SEQPACKET/SCM_RIGHTS, type/count and UID-authorization regressions.
+- Rule/tree maps allocate entries on demand. Control metadata is budgeted at
+  512 KiB with at most 256 binding records, eight roots and 4096 rules/boundaries
+  including retained generations. There is no fixed 64 MiB preallocation; actual
+  process, kernel-object and retained-reference overhead still requires measurement.
+
+### cgroup v2 and single-binding wiring increment
+
+The unified hierarchy uses task->cgroups->dfl_cgrp; v1 retains memory CSS matching.
+Each root records its hierarchy. Mixed v1/v2 roots in one instance are rejected to
+avoid first-match ambiguity for the same task. The local 5.10 v2 fixture passed
+104 exact-file checks including 40-level descendants, frozen-task mapping checks,
+VMA capacity rejection/recovery and expected gaps. Native UDS
+fixtures passed 16 checks each for v1/v2 registration, actual-FD levels,
+idempotent IDs, version rejection, release and no fake binding after rejection.
+This is not successful production UDS apply/recovery acceptance; ACS hierarchy
+and boot parameters were unchanged.
+
+The SecCore long-lived FD keeper experiment has been removed; Sight owns real
+references and recovery. Six lifecycle decision regressions cover new-ID version
+replacement and old-detach isolation; complete preflight/recovery still block
+production apply. Rules/boundaries and retained references are independently
+bounded at 4096, control metadata at 512 KiB, and the trusted UDS entry at eight
+concurrent requests. There is no 64 MiB preallocation. A pending-save lock on the
+directory Python fixture remains unresolved; it was not bypassed.
+
+### Mapping preflight and verified-object takeover
+
+The 5.10 mapping iterator rejects partial caller PID namespaces, failed kernel
+reads, over-budget or inconsistent counts, invalid protection masks and empty
+explicit inspection sets. v1 uses PF_FROZEN; v2 checks the task frozen bit and
+cgroup completion flag. Frozen v2 tasks with no unsafe mappings pass the detector;
+existing protected mappings still fail. A detector pass is not a freeze lease
+held through production commit; native read/write apply remains blocked.
+
+The private-bpffs takeover fixture passed 27 checks, including rejection of
+non-private pins without changing kernel state. Opening existing links
+verifies the relocated program and its map references without clearing policies.
+Restore rejects mismatched transactions/generations and missing or wrong file
+allocation identities, leaves kernel state unchanged, and retains protection when
+the old Sight holder exits after the new holder has acquired references. This is
+not persistent runtime metadata or proof of an unprotected crash-gap-free restart;
+`pinned_restart_recovery` remains false. The two-pass program-info query resets
+unrequested buffer lengths to avoid an EFAULT on 5.10.
+
+### Nonfreezing admission and enforcer-process retention
+
+This stage does not freeze business tasks and covers enforcer-worker restart only,
+not the whole sidecar or holder exit. With AGENTSIGHT_CGROUP_CONFIG set, a Sight
+holder owns the single execution core; the enforcer worker uses the original UDS
+and forwards requests over a parent-child socketpair. FD3 validates the same-UID
+parent and socket type. Lost, timed-out or mismatched replies are indeterminate,
+not a reason to create a blank engine. Business rejection keeps the channel usable.
+A private lock rejects duplicate holders before kernel initialization. Worker
+spawn failures retry within a budget; holder death terminates its worker to avoid
+an orphan endpoint claiming protection.
+
+The v1/v2 fixtures passed 22 checks each for registration/release retention after
+worker SIGKILL/SIGINT, partial external requests, business rejection, duplicates,
+forged worker mode and holder death. The additive enforcer_restart_recovery field
+defaults to false and is true only in holder mode; pinned_restart_recovery remains
+false. These tests do not validate successful apply or active-policy recovery.
+
+The target 5.10 BTF lacks a task_vma iterator, and the live single-VMA helper probe
+is rejected by the verifier with unknown func bpf_find_vma#180. A helper enum is
+not runtime support. Unlocked mm->mmap/vm_next scanning remains diagnostic;
+complete nonfreezing mapping admission is unverified. Native read/write apply
+returns unsupported_environment with an explicit mapping-admission failure.
+Exact-file deletion is checked separately because existing mappings do not delete
+entries; neither request bits nor file ranges are silently narrowed.
+
+The idle debug pair reports approximately 13.3 MiB combined RSS and 5.9 MiB PSS;
+five maps report 839680 bytes_memlock in total. These are a synthetic snapshot and
+map accounting, not total BPF physical overhead or an ACS/full-capacity guarantee.
+The 64 MiB memlock ceiling does not preallocate that memory.
+
+### Native exact-file deletion lifecycle
+
+Policies consisting only of exact-file deletion targets, without exclusions, now
+pass operation-specific admission. Existing mappings cannot perform directory
+entry deletion; real file identity and deletion hooks still require verification.
+Read/write and directory requests are rejected as a whole, leaving previous
+protection unchanged. This blocks new LSM authorizations after commit and does not
+revoke operations already authorized before commit.
+
+The v1/v2 native UDS fixtures passed 61 checks each on 5.10. They cover real
+apply/enforced responses, deletion EPERM, read/write and non-target allows,
+failed-update retention, new binding IDs, old detach isolation, lost-reply
+reconciliation, 40-level descendants, active-policy worker restart and explicit
+detach/release. Tested io_uring UNLINKAT completions, including IOSQE_ASYNC and
+after worker restart, deny protected files and allow the synthetic control.
+This is not all asynchronous operations or the complete read/write/ACS feature.
+Capabilities expose exact_file_delete_protection=true only in holder mode, with
+file_read_protection/ordinary_write_protection=false; restart_recovery remains
+scoped to the enforcer worker, not the whole holder or sidecar.
+
+Restricted UID0 holders with only BPF/PERFMON and NoNewPrivs=1 passed the same 61
+checks each for v1/v2, without SYS_ADMIN/SYS_PTRACE. The two-capability configuration
+still failed loading with 64 MiB memlock on this shared test kernel; inheriting an
+unlimited ceiling passed. This is an experimental resource condition, not a
+production default, preallocation, or proof that 64 MiB is sufficient. The
+fixture permits SIGHT_NATIVE_MINIMAL_CAPS=1 and SIGHT_NATIVE_MEMLOCK_BYTES=unlimited
+for that explicit comparison only.
+
+### Native directory deletion and exact-name exclusions
+
+Directory deletion now uses the native UDS and runtime tree matching, not static
+enumeration of future files. Existing subtree exclusions retain directory objects.
+Exact-name exclusions use the parent allocation identity plus name, cover a new
+inode at that name, and do not exempt same-inode aliases or all descendants of an
+excluded directory entry. Overlapping targets remain deny-first. Root/ancestor
+anchors prevent target tasks from relocating the entire protected tree by
+renaming or removing its ancestors. Cross-mount paths, symlinks and unavailable
+exclusion parents still reject explicitly.
+
+The current 5.10 native directory fixtures passed 38 checks each for v1/v2,
+including new files, name/subtree exclusions, overlap, asynchronous UNLINKAT,
+failed-update retention, replacement, old-detach isolation, active worker restart
+and explicit detach. Queries verify the real cgroup control file and active kernel
+generation. An O_PATH directory survives rmdir; neither nlink nor a cached status
+proves READY. Destroying the target root returned degraded in the live fixture.
+
+A new names map has 288-byte keys; tree values grow from 16 to 24 bytes to retain
+ancestor anchors. Old pins reject incompatible ABI without clearing/rebuilding.
+The earlier 47-check directory component report and five-map memory snapshot are
+historical, not current-layout completeness or memory evidence.
+directory_tree_delete_protection distinguishes deletion-only support; full
+directory_tree/read/write capabilities remain false. Nonfreezing read/write
+mapping admission remains incomplete, not all gaps resolved. Whole-sidecar
+recovery stays outside this stage.
+
+### Boundaries and ownership
+
+**Remaining AgentSight work:** complete exclusion/mount-view classification;
+preexisting-map preflight; published protocol/coordinator/provider authentication;
+pinned restart recovery and safe garbage collection; complete violation audit;
+container destruction/recreation verification and packaging. An unpinned preview
+unloads when dropped; kernel pins alone do not establish complete daemon-exit continuity. Mapping stores through a
+shared writable mapping created before apply still succeed; this was reproduced
+by writing a byte and checking the file. Replacement inodes require a new policy.
+Asynchronous io_uring/AIO and syscall-complete mediation are unverified.
+
+**ACS assessment inputs:** actual same-kernel placement; trusted container-to-v1
+memory identities and complete hierarchy view; target file FDs or authorized
+resolution; active BPF-LSM/BTF and hook availability; allowed enforcer capabilities,
+memlock/seccomp; actual cgroup migration/delegation and lifecycle notifications;
+management isolation. Writable external migration was reproduced to leave scope.
+Customer capability reduction, a read-only cgroup mount, shared PID, v2 migration
+and enabling BPF-LSM are not silently imposed by this component. Missing ACS
+conditions must be reported, not replaced by synthetic IDs or binding success.
+
+### Source validation
+
+From `src/agentsight/`, with native Linux, readable kernel BTF, clang, bpftool and
+libbpf build dependencies:
+
+```bash
+cargo test -p agentsight-enforcer -p agentsight-enforcement-protocol --features cgroup-file-guard --locked --offline
+cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features cgroup-file-guard --locked --offline
+sudo python3 crates/agentsight-enforcer/tests/cgroup_file_guard_live.py target/debug/examples/cgroup_file_guard
+sudo python3 crates/agentsight-enforcer/tests/cgroup_holder_live.py target/debug/agentsight-enforcer
+sudo python3 crates/agentsight-enforcer/tests/cgroup_holder_live.py target/debug/agentsight-enforcer --v2
+sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py target/debug/agentsight-enforcer
+sudo python3 crates/agentsight-enforcer/tests/cgroup_delete_native_live.py target/debug/agentsight-enforcer --v2
+sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer
+sudo python3 crates/agentsight-enforcer/tests/cgroup_directory_native_live.py target/debug/agentsight-enforcer --v2
+```
+
+Rebuild that feature-specific binary before live tests. Do not concurrently build
+without the feature into the same output path. The holder fixture stops/kills only
+its own processes to test process-level retention; customer tasks are unchanged.
+
+The deletion fixture additionally needs cc to compile its bounded io_uring probe.
+The live fixture requires an enabled v1 memory mount and BPF-LSM, permission to
+create isolated cgroups/namespace workers and sufficient memlock. It creates only
+random test cgroups and synthetic files under `/data`, stops its owned processes
+and unloads its non-pinned hooks; test files and empty cgroups are retained. It
+never replaces existing AgentSight services or pins. It is not an ACS deployment
+command; the example's generated identities are test-only.
+
 ## Build Contract
 
 `make build-enforcer` invokes `scripts/build-enforcer.sh`. The script:
