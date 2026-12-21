@@ -107,6 +107,24 @@ class TestDiscoverTasksFilter:
         assert len(results) == 2
 
 
+@pytest.mark.parametrize(
+    "tags", ["general_extra", "general", "{general: true}", "null", "42"]
+)
+def test_skip_non_list_tags_before_range(tmp_path: Path, tags: str) -> None:
+    from ce_runner.run_task import discover_tasks
+
+    for name, value in [("T01", tags), ("T02", "[General]"), ("T03", "[general]")]:
+        task = tmp_path / name
+        task.mkdir()
+        (task / "task.yaml").write_text(
+            f"task_id: {name}\ntags: {value}\n", encoding="utf-8"
+        )
+
+    selected = discover_tasks(str(tmp_path), tag="general", range_str="1-1")
+    assert selected == [str(tmp_path / "T03")]
+    assert len(discover_tasks(str(tmp_path))) == 3
+
+
 class TestDiscoverTasksTag:
     """Test --tag exact matching."""
 
