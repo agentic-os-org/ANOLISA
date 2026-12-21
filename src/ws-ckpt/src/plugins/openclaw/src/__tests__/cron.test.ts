@@ -84,6 +84,17 @@ describe("validateCronExpr", () => {
   ])("rejects line breaks and percent in %j", (expr) => {
     expect(validateCronExpr(expr)).toBe(false);
   });
+
+  it.each(["# 0 * * *", "PATH=/tmp 0 * * *", "0\u000b* * * *", "0\u007f * * * *"])(
+    "rejects comment, assignment and control tokens in %j",
+    (expr) => {
+      // Comment/assignment fields cannot be recognized as plugin-owned
+      // by CRON_JOB, so a schedule written from them could never be
+      // listed or removed. Control tokens are rejected by validator
+      // policy even where the ownership matcher would still match.
+      expect(validateCronExpr(expr)).toBe(false);
+    },
+  );
 });
 
 describe("parseSchedulesUpdate", () => {
@@ -524,6 +535,14 @@ describe("cron executable discovery", () => {
     },
   );
 
+  it.each(["# 0 * * *", "PATH=/tmp 0 * * *", "not-a-cron"])(
+    "fails closed on unownable schedule %j before touching crontab",
+    async (schedule) => {
+      expect(await CrontabManager.sync("/ws", [schedule])).toBe(false);
+      expect(mockRunCrontab).not.toHaveBeenCalled();
+    },
+  );
+
   it("fails closed when a schedule contains % before reading or writing crontab", async () => {
     expect(await CrontabManager.sync("/ws", ["0 * * * *%id"])).toBe(false);
     expect(mockRunCrontab).not.toHaveBeenCalled();
@@ -704,6 +723,13 @@ describe("CrontabManager.listInstalled", () => {
 
     const result = await CrontabManager.listInstalled("/ws");
     expect(result).toEqual(["0 * * * *"]);
+  });
+
+  it("keeps all five fields when the line is indented", async () => {
+    const line = `  0 2 * * 1 ws-ckpt ${legacyArgs}`;
+    mockRunCrontab.mockResolvedValue({ exitCode: 0, stdout: line + "\n", stderr: "" });
+
+    expect(await CrontabManager.listInstalled("/ws")).toEqual(["0 2 * * 1"]);
   });
 
   it("returns empty for no match", async () => {

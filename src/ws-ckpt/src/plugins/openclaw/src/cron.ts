@@ -4,7 +4,13 @@ import { tmpdir } from "os";
 import { delimiter, dirname, isAbsolute, join } from "path";
 import { runCrontab } from "./commands.js";
 
-const CRON_RE = /^\S+(?:[ \t]+\S+){4}$/;
+// Fields exclude # and = so a validated schedule is always recognizable
+// as a plugin-owned crontab line by CRON_JOB below.
+const CRON_RE = /^[^\s#=]+(?:[ \t]+[^\s#=]+){4}$/;
+// Validator policy, separate from ownership matching: CRON_JOB would
+// still match some control-character fields (e.g. DEL), so this explicit
+// check is what keeps such schedules out.
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f]/;
 const LINE_BREAK_RE = /[\n\r]/;
 const UNSAFE_SCHEDULE_RE = /[\n\r%]/;
 // Cron pairs backslashes before %, so a literal backslash before % cannot be
@@ -45,7 +51,7 @@ function scheduleIndex(schedules: string[], expr: string): number {
 }
 
 export function validateCronExpr(expr: string): boolean {
-  if (UNSAFE_SCHEDULE_RE.test(expr)) return false;
+  if (UNSAFE_SCHEDULE_RE.test(expr) || CONTROL_RE.test(expr)) return false;
   return CRON_RE.test(trimCronPadding(expr));
 }
 
@@ -388,7 +394,7 @@ export class CrontabManager {
       // could split a line or inject stdin via % (see buildCronLine).
       if (
         LINE_BREAK_RE.test(target) ||
-        schedules.some((s) => UNSAFE_SCHEDULE_RE.test(s))
+        schedules.some((s) => !validateCronExpr(s))
       ) {
         return false;
       }
@@ -495,7 +501,7 @@ export class CrontabManager {
     const result: string[] = [];
     for (const line of lines) {
       if (!matchesWorkspace(line, workspace, target)) continue;
-      const parts = line.split(/\s+/);
+      const parts = line.replace(/^[ \t]+/, "").split(/\s+/);
       if (parts.length >= 5) result.push(parts.slice(0, 5).join(" "));
     }
     return result;
