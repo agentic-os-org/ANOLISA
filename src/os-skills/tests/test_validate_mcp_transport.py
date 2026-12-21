@@ -83,6 +83,63 @@ class TransportValidationTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original)
                 self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_bad_remote_addresses_do_not_replace_working_servers(self) -> None:
+        servers = {
+            "docs": {"httpUrl": "https://example.com:bad/mcp?token=$KEY"},
+            "events": {"url": "/sse"},
+            "missing": {"url": "https:///sse"},
+            "invalid": {"httpUrl": "http://[::1/mcp"},
+            "port": {"url": "http://localhost:65536/"},
+            "scheme": {"httpUrl": "ftp://example.com/data"},
+            "space": {"url": "https://example .com/sse"},
+            "control": {"httpUrl": "https://example.com/\npath"},
+            "bad_var_port": {"httpUrl": "http://$HOST:bad/mcp"},
+            "invalid_var": {"url": "$"},
+        }
+        check = self.run_check(servers)
+        self.assertEqual(check.returncode, 1, check.stdout)
+        for name, config in servers.items():
+            (field,) = config
+            self.assertIn(f"ERROR: [{name}] {field}", check.stderr)
+            self.assertNotIn(config[field], check.stderr)
+        self.assertNotIn("Traceback", check.stderr)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            original = b'{"mcpServers":{"docs":{"httpUrl":"https://example.com"}}}\n'
+            path.write_bytes(original)
+            servers["extra"] = {"command": "node"}
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, check.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_remote_addresses_and_runtime_templates_round_trip(self) -> None:
+        servers = {
+            "local": {"url": "http://localhost:8080/sse"},
+            "ipv6": {"httpUrl": "http://[::1]:3000/mcp"},
+            "remote": {"httpUrl": "HTTPS://example.com/path?q=1%202"},
+            "base": {"url": "$BASE_URL/sse"},
+            "braced": {"url": "${EVENTS_URL}"},
+            "bind": {"httpUrl": "http://[${IPV6}]:${PORT}/mcp"},
+            "template": {"httpUrl": "https://${HOST}:$PORT/mcp"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            result = self.run_cli(
+                json.dumps({"mcpServers": servers}), "--merge", str(path)
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8"))["mcpServers"], servers
+            )
+            check = self.run_cli("--check", str(path))
+            self.assertEqual(check.returncode, 0, check.stderr)
+
     def test_empty_arguments_and_literal_backslashes_are_valid(self) -> None:
         result = self.run_check({"demo": {"command": "node", "args": ["", r"\u0000"]}})
         self.assertEqual(result.returncode, 0, result.stderr)

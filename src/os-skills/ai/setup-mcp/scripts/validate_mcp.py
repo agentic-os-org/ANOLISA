@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 FORBIDDEN_FIELDS = {"type", "transport", "disabled", "alwaysAllow", "scope"}
 
@@ -485,6 +486,34 @@ def check(config_path):
     sys.exit(0 if ok else 1)
 
 
+def _valid_remote_address(value: str) -> bool:
+    """Check the literal HTTP(S) endpoint without resolving or contacting it."""
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        return False
+
+    # Copilot Shell expands $VAR and ${VAR} at runtime. A variable can
+    # supply the entire URL. Use stand-ins for host and port variables so
+    # a placeholder in a query cannot hide a malformed literal address.
+    value = value.strip()
+    variable = r"\$(?:\w+|\{[^}]+\})"
+    if re.match(variable, value):
+        return True
+    value = re.sub(r"\[" + variable + r"\]", "[::1]", value)
+    value = re.sub(variable, "1", value)
+
+    try:
+        parts = urlsplit(value)
+        # Accessing .port checks both the numeric form and the range.
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme in ("http", "https")
+        and bool(parts.hostname)
+        and not re.search(r"[\s\\]", parts.netloc)
+    )
+
+
 def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -> bool:
     ok = True
     for name, cfg in servers.items():
@@ -520,6 +549,13 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
                 print(
                     f"ERROR: [{name}] {field} must be a non-empty string "
                     f"(got {type(value).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+            elif field in ("httpUrl", "url") and not _valid_remote_address(value):
+                print(
+                    f"ERROR: [{name}] {field} must be an absolute HTTP(S) URL "
+                    "with a host and a valid optional port",
                     file=sys.stderr,
                 )
                 ok = False
