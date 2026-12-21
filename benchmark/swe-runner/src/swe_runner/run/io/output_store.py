@@ -19,7 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
+import tempfile
 import threading
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -33,13 +36,38 @@ _PREDICTIONS_FILE = "preds.json"
 _RESULTS_DIR = "results"
 _RUN_METADATA_FILE = "run_metadata.json"
 _predictions_lock = threading.Lock()
+_run_metadata_lock = threading.Lock()
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
-    """Replace *path* with *payload* without leaving a truncated file behind."""
-    tmp_path = path.with_name(f"{path.name}.tmp")
-    tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(tmp_path, path)
+    """Replace *path* with *payload* without leaving a truncated or temp file behind."""
+    serialized = json.dumps(payload, indent=2)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    previous_mode: int | None = None
+    with suppress(OSError):
+        previous_mode = stat.S_IMODE(path.stat().st_mode)
+    fd, raw_tmp = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    fd_closed = False
+    try:
+        tmp_path = Path(raw_tmp)
+        os.close(fd)
+        fd_closed = True
+        # Keep Path.write_text() so tests patching Path.write_text still intercept staging writes.
+        tmp_path.write_text(serialized, encoding="utf-8")
+        if previous_mode is not None:
+            os.chmod(tmp_path, previous_mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if not fd_closed:
+            with suppress(OSError):
+                os.close(fd)
+        with suppress(OSError):
+            os.unlink(raw_tmp)
+        raise
 
 
 class RunOutputStore:
@@ -78,9 +106,7 @@ class RunOutputStore:
         except FileNotFoundError:
             return {}
         except ValueError as exc:
-            logger.warning(
-                "OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc
-            )
+            logger.warning("OUTPUT_LOAD_PREDICTIONS_FAILED file=%s error=%s", self.predictions_path, exc)
             return {}
         if not isinstance(loaded, dict):
             logger.warning(
@@ -94,8 +120,9 @@ class RunOutputStore:
     def write_run_metadata(self, snapshot: RunMetadataSnapshot) -> Path:
         """Write batch-level run timing metadata for later trace export."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
-        self.run_metadata_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with _run_metadata_lock:
+            payload = merge_run_metadata(self._load_existing_run_metadata(), snapshot.to_payload())
+            _write_json_atomic(self.run_metadata_path, payload)
         logger.info(
             "OUTPUT_WRITE_RUN_METADATA file=%s started_at_ns=%s ended_at_ns=%s instances=%s runs=%s",
             self.run_metadata_path,
@@ -111,7 +138,7 @@ class RunOutputStore:
         self.results_dir.mkdir(parents=True, exist_ok=True)
         summary = build_instance_result_summary(result)
         result_file = self.results_dir / f"{result.instance.instance_id}.json"
-        result_file.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        _write_json_atomic(result_file, summary)
 
         logger.info(
             "OUTPUT_WRITE_INSTANCE_RESULT instance=%s success=%s patch_produced=%s file=%s",
