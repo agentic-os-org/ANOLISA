@@ -772,7 +772,8 @@ Hermes reserves the top-level name `skill-discover` for the generated
 `SKILL.md`. If a physical category has this name, its contents are hidden
 from discovery and direct reads through the mount. Rename the category
 in the source and remount to expose its Skills.
-The reserved `.skill-meta` directory stays hidden.
+The reserved `.skill-meta` directory stays hidden from ordinary callers.
+A direct `stat` on this directory returns `ENOENT`, including at the skills root.
 
 Skills not assigned to any view are included in the effective default view
 in memory. Mounting does not rewrite `skillfs-views.toml`; edit it explicitly
