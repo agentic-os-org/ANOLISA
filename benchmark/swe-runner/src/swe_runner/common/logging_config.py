@@ -18,6 +18,10 @@ import logging
 from pathlib import Path
 
 
+class _RunFileHandler(logging.FileHandler):
+    """Identify logs owned by the runner when a host reconfigures logging."""
+
+
 def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = None) -> None:
     """Configure file-only logging for the application.
 
@@ -29,11 +33,9 @@ def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = 
     output_dir.mkdir(parents=True, exist_ok=True)
 
     root = logging.getLogger()
-    root.handlers.clear()
-
     log_name = "swe-runner.log" if not suffix else f"swe-runner.{suffix}.log"
     log_file = output_dir / log_name
-    file_handler = logging.FileHandler(str(log_file), mode="w", encoding="utf-8")
+    file_handler = _RunFileHandler(str(log_file), mode="w", encoding="utf-8")
 
     formatter = logging.Formatter(
         "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -41,5 +43,9 @@ def setup_logging(output_dir: Path, verbose: bool = False, suffix: str | None = 
     )
     file_handler.setFormatter(formatter)
 
+    for handler in root.handlers[:]:
+        root.removeHandler(handler)
+        if isinstance(handler, _RunFileHandler):
+            handler.close()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.addHandler(file_handler)
