@@ -543,6 +543,19 @@ def _check_servers(servers: dict, *, warn_unsupported: bool, check_args: bool) -
             ):
                 print(f"ERROR: [{name}] args must not contain NUL", file=sys.stderr)
                 ok = False
+            # Copilot Shell hands cwd to Node's spawn, which throws for any
+            # other type or a NUL. null and "" start in the current directory
+            # there, as when cwd is left out, so they stay valid.
+            cwd = cfg.get("cwd")
+            if cwd is not None and not isinstance(cwd, str):
+                print(
+                    f"ERROR: [{name}] cwd must be a string (got {type(cwd).__name__})",
+                    file=sys.stderr,
+                )
+                ok = False
+            elif isinstance(cwd, str) and "\x00" in cwd:
+                print(f"ERROR: [{name}] cwd must not contain NUL", file=sys.stderr)
+                ok = False
         for field in has:
             value = cfg[field]
             if not isinstance(value, str) or not value.strip():
