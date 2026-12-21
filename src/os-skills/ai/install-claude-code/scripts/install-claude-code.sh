@@ -700,7 +700,7 @@ find_tokenless_adapter_dir() {
   )
   # Source tree layout relative to this script
   local script_dir
-  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  script_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
   candidates+=("$script_dir/../../../../tokenless/adapters/tokenless")
 
   for candidate in "${candidates[@]}"; do
