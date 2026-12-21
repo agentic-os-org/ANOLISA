@@ -3,7 +3,7 @@ use agentsight_enforcement_protocol::*;
 
 #[test]
 fn documented_examples_decode_as_real_wire_types() {
-    let document = include_str!("../../../docs/design/acs-cgroup-seccore-interface_zh.md");
+    let document = include_str!("../../../docs/design/cgroup-file-protection-interface_zh.md");
     let mut count = 0;
     let mut successful_types = std::collections::BTreeSet::new();
     for block in document.split("```json\n").skip(1) {
@@ -90,8 +90,8 @@ fn documented_examples_decode_as_real_wire_types() {
 
 #[test]
 fn observed_registration_document_decodes_as_a_v5_request() {
-    let document = include_str!("../../../docs/design/acs-cgroup-seccore-interface_zh.md");
-    let section = document.split_once("### 4.1 ACS").unwrap().1;
+    let document = include_str!("../../../docs/design/cgroup-file-protection-interface_zh.md");
+    let section = document.split_once("### 4.1 Kubernetes").unwrap().1;
     let example = section.split_once("```text\n").unwrap().1;
     let frame = example.split_once("\n```").unwrap().0;
     let request: Request = serde_json::from_str(frame).unwrap();

@@ -196,16 +196,16 @@ Applies to branch `feature/sight/cgroup-file-guard`, using the new nested capabi
 - Cross-mount, symlink, special-file and preexisting tree hard-link layouts reject. Directory ancestry is bounded at 64 levels; deeper/unknown identities conservatively deny. Replaced exact objects or changed identities need reapply; there is no automatic tracking.
 - Roots and historical generations consume bounded capacity: eight roots, 256 Binding records, 4096 rules/boundaries, 4096 held references and 512 KiB policy metadata. Exhaustion rejects, not eviction or unlimited updates.
 - Scope covers registered roots and descendants only. Outside-root migration, external execution services and same-process Session isolation are not automatically covered.
-- Control authorization uses private socket permissions and explicit trusted_uid; there is no extra SecCore-process or per-tenant Binding authorization. Business containers must not access control resources.
+- Control authorization uses private socket permissions and explicit trusted_uid; there is no separate client-process or per-tenant Binding authorization. Business containers must not access control resources.
 - No zero-overhead or unverified production-performance promise. Host Linux 5.10 v1/v2 verification does not replace actual ACS deployment acceptance.
 
 ### Integration and verification
 
-Business tasks and Sight must share a kernel with active BPF-LSM, readable BTF, effective BPF/PERFMON and verified sufficient memlock. A trusted source provides real container cgroup directories and business file views; an ID or same-named sidecar file alone is insufficient. Shared PID, privileged, SYS_ADMIN/SYS_PTRACE and long-lived SecCore FD retention are not required.
+Business tasks and Sight must share a kernel with active BPF-LSM, readable BTF, effective BPF/PERFMON and verified sufficient memlock. A trusted source provides real container cgroup directories and business file views; an ID or same-named sidecar file alone is insufficient. Shared PID, privileged, SYS_ADMIN/SYS_PTRACE and long-lived FD retention by the client are not required.
 
 AGENTSIGHT_CGROUP_CONFIG starts the Sight holder and worker through the existing UDS with outer protocol_version=5 and cgroup.operation only, not HTTP/serve. Accept READY only for matching identity, Binding, coverage_mode and generation with enforced/coverage_ready; reconcile unknown outcomes before retrying, never detach first.
 
-See the [interface contract](acs-cgroup-seccore-interface_zh.md) for configuration, requests, fields and errors. Build and test from `src/agentsight/`:
+See the [interface contract](cgroup-file-protection-interface_zh.md) for configuration, requests, fields and errors. Build and test from `src/agentsight/`:
 
 ```bash
 cargo build -p agentsight-enforcer --bins --example cgroup_file_guard --features cgroup-file-guard --locked
