@@ -230,7 +230,11 @@ def _has_unsafe_cache_path(cache_dir: Path, base_dir: Path) -> bool:
     return any(_inspect_dir_path(path)[0] for path in candidates)
 
 
-ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH")
+# PYTHONWARNINGS=error turns any import warning (for example urllib3's
+# NotOpenSSLWarning) into a failed check_venv() probe, so the healthy venv is
+# treated as broken and rebuilt with --clear. PYTHONINSPECT would leave an
+# interactive prompt waiting on stdin for the venv/pip probes.
+ISOLATED_PYTHON_ENV_VARS = ("PYTHONHOME", "PYTHONPATH", "PYTHONWARNINGS", "PYTHONINSPECT")
 ISOLATED_PIP_OVERRIDE_ENV_VARS = (
     "PIP_USER", "PIP_TARGET", "PIP_PREFIX", "PIP_ROOT", "PIP_DRY_RUN", "PIP_NO_DEPS",
 )
