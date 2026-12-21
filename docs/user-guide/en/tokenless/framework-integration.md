@@ -356,6 +356,11 @@ compression. Multiple blocks, images, Code Mode child successes, and canonical
 values replaced by a later waterfall listener remain untouched. A missing,
 failing, or timed-out CLI also preserves the original content.
 
+When a command reports `aborted: true` or a `stopped` reason, Tokenless
+treats the result as interrupted and leaves the output unchanged, even
+with exit code zero. If the first text block already displays the tool
+error message, the adapter sends it to Core only once.
+
 DSH removes inherited `TOKENLESS_*` variables from model shell commands. The
 adapter publishes managed aliases for the selected data directory and optional
 statistics/Stash database overrides so Core and the shell recover from the same

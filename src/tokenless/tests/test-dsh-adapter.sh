@@ -916,7 +916,18 @@ let request = requests()[0].request
 assert.equal(request.input.status, 'error')
 assert.equal(request.input.capabilities.replace_output, false)
 assert.equal(request.input.capabilities.replace_with_text, false)
-assert.match(request.input.content, /command not found: jq/)
+assert.equal(request.input.content, 'command not found: jq\njq could not run')
+
+// DSH renders an MCP tool error in the first text block as well as in error.message.
+for (const text of ['permission denied', 'Error: permission denied']) {
+  clearRequests()
+  await listener(exec, {
+    isError: true,
+    error: { message: 'permission denied', info: { code: 'MCP_TOOL_ERROR' } },
+    content: [{ type: 'text', text }, { type: 'text', text: 'check the workspace' }],
+  }, async () => ({ kind: 'accept' }))
+  assert.equal(requests()[0].request.input.content, `${text}\ncheck the workspace`)
+}
 
 clearRequests()
 await listener(exec, {
@@ -1030,10 +1041,28 @@ assert.equal(request.input.content_origin, 'command_output')
 assert.equal(request.input.capabilities.replace_output, false)
 assert.equal(request.input.content, 'terminated by signal: SIGTERM')
 
+// A foreground stop can arrive with a normal exit code and a live signal.
+process.env.TOKENLESS_TEST_MODE = 'applied'
+for (const flags of [{ aborted: true }, { stopped: 'user requested stop' }]) {
+  const value = { ...shellValue(), ...flags }
+  for (const decision of [{ kind: 'accept' }, { kind: 'accept', value }]) {
+    clearRequests()
+    const result = success(shellStdout, decision.value ? shellValue() : value)
+    const accepted = await listener(shellSuccessExec, result, async () => decision)
+    assert.strictEqual(accepted, decision)
+    const { input } = requests()[0].request
+    assert.equal(input.status, 'interrupted')
+    assert.equal(input.capabilities.replace_output, false)
+    assert.equal(input.capabilities.recovery.kind, 'none')
+  }
+}
+
 // Shell-shaped business data from an API tool remains a successful result.
 process.env.TOKENLESS_TEST_MODE = 'applied'
 clearRequests()
 const businessResult = await listener(exec, success('business record', {
+  aborted: true,
+  stopped: 'archived stop reason',
   exitCode: 1,
   timedOut: true,
   stderr: { text: 'archived failure text' },

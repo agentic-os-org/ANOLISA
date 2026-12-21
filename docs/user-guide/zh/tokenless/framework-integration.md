@@ -295,6 +295,10 @@ TOON 选择、大小门禁、基于工具来源的阈值和最终接受均由 Co
 成功结果，以及后续 Waterfall Listener 已替换的 Canonical Value 均保持不变。CLI 缺失、
 失败或超时也会保留原始内容。
 
+如果命令返回 `aborted: true` 或通过 `stopped` 给出停止原因，即使退出码为零，
+Tokenless 也会将结果标记为中断并保留原始输出。如果首个文本块已经显示了工具的
+错误消息，适配器只向 Core 发送一次该消息。
+
 DSH 会从模型 Shell 命令中移除继承的 `TOKENLESS_*` 环境变量。Adapter 会发布选定数据目录
 以及可选统计库和 Stash 库路径的受控别名，让 Core 与 Shell 使用同一份恢复状态。默认状态
 位于会话工作区下的 `.tokenless`。Adapter 会创建内容为 `*` 的

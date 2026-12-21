@@ -200,21 +200,23 @@ function singleText(content) {
 }
 
 /** Treat shell-shaped values as execution status only for known command tools. */
-function commandFailed(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+function commandFailureStatus(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  if (value.aborted === true || typeof value.stopped === 'string') return 'interrupted'
   const exitCode = value.exit_code ?? value.exitCode
   const numericExit = typeof exitCode === 'number'
     ? exitCode
     : (typeof exitCode === 'string' && /^-?\d+$/.test(exitCode.trim())
         ? Number(exitCode)
         : 0)
-  return numericExit !== 0
+  if (numericExit !== 0
     || (typeof value.signal === 'string' && value.signal.length > 0)
     || value.timed_out === true
     || value.timedOut === true
     || value.isError === true
     || value.success === false
-    || value.ok === false
+    || value.ok === false) return 'error'
+  return undefined
 }
 
 /** Match the host bash tool's `renderResult` framing for dual-stream output.
@@ -286,7 +288,12 @@ function structuredShellStreams(value, rendered) {
 function failureText(result, value) {
   const parts = []
   if (result?.isError === true && typeof result.error?.message === 'string') {
-    parts.push(result.error.message)
+    const message = result.error.message
+    const first = result.content?.[0]
+    // DSH may already render the error in its leading text block.
+    if (first?.type !== 'text' || (first.text !== message && first.text !== `Error: ${message}`)) {
+      parts.push(message)
+    }
   }
   if (Array.isArray(result?.content)) {
     parts.push(...result.content
@@ -546,7 +553,7 @@ export function apply(ctx, config = {}) {
     const isCommand = COMMAND_TOOLS.has(toolName)
     const replacesValue = Object.prototype.hasOwnProperty.call(decision, 'value')
     const effectiveValue = replacesValue ? decision.value : result.value
-    const structuredFailure = isCommand && commandFailed(effectiveValue)
+    const structuredFailure = isCommand ? commandFailureStatus(effectiveValue) : undefined
 
     if (replacesValue) {
       if (!structuredFailure) return decision
@@ -555,7 +562,7 @@ export function apply(ctx, config = {}) {
         exec,
         config,
         content,
-        'error',
+        structuredFailure,
         'command_output',
         false,
         'tool',
@@ -569,9 +576,9 @@ export function apply(ctx, config = {}) {
     }
 
     const abortCode = result?.isError === true ? result.error?.info?.code : undefined
-    const interrupted = INTERRUPTED_CODES.has(abortCode)
-    const failed = result?.isError === true || structuredFailure
-    const status = interrupted ? 'interrupted' : (failed ? 'error' : 'success')
+    const status = INTERRUPTED_CODES.has(abortCode)
+      ? 'interrupted'
+      : structuredFailure ?? (result?.isError === true ? 'error' : 'success')
 
     if (status === 'success') {
       if (!compressionEnabled || exec.parent !== undefined) return decision
