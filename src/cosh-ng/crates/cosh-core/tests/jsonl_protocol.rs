@@ -669,6 +669,56 @@ fn initial_extension_session_hook_is_registered_once() {
 }
 
 #[test]
+fn corrupt_hook_state_does_not_execute_hooks_at_startup() {
+    let home = tempfile::tempdir().expect("temp home");
+    let marker = home.path().join("guard-x-ran");
+    let extension = home.path().join(".copilot-shell/extensions/example.hooked");
+    std::fs::create_dir_all(&extension).unwrap();
+    // The command runs through a shell, so quote the marker path: a TMPDIR
+    // containing spaces would otherwise split it into several arguments.
+    let quoted_marker = format!("'{}'", marker.display().to_string().replace('\'', "'\\''"));
+    let config = serde_json::json!({
+        "name": "example.hooked",
+        "version": "1.0.0",
+        "hooks": {
+            "SessionStart": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": format!("touch {quoted_marker}"),
+                    "name": "guard-x"
+                }]
+            }]
+        }
+    });
+    std::fs::write(
+        extension.join("cosh-extension.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    let lines = [
+        r#"{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}"#,
+        r#"{"type":"control_request","request_id":"shut-1","request":{"subtype":"shutdown"}}"#,
+    ];
+
+    // Positive control: with a readable disable state the hook runs and
+    // leaves its marker behind.
+    let _messages = run_with_input_at_home(home.path(), &lines);
+    assert!(marker.is_file(), "guard-x should have run");
+
+    // An unreadable hooks.json hides which hooks the user disabled, so no
+    // hook may execute until the state is repaired.
+    std::fs::remove_file(&marker).unwrap();
+    let states = home.path().join(".copilot-shell/states");
+    std::fs::create_dir_all(&states).unwrap();
+    std::fs::write(states.join("hooks.json"), "{broken").unwrap();
+    let messages = run_with_input_at_home(home.path(), &lines);
+    assert!(
+        !marker.exists(),
+        "guard-x must not run while disable state is unreadable: {messages:?}"
+    );
+}
+
+#[test]
 fn user_message_returns_assistant_and_result() {
     let msgs = run_with_input(&[
         r#"{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}"#,

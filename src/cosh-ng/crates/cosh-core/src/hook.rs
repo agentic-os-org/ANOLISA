@@ -273,6 +273,11 @@ pub struct HookSystem {
     enabled: bool,
     allow_extension_auto_enable: bool,
     disabled: HashSet<String>,
+    /// Set when the persisted disable set could not be read. Which hooks the
+    /// user disabled is then unknown, so no hook runs until the state file
+    /// is repaired and this instance is rebuilt; treating the set as empty
+    /// would execute them.
+    disable_state_unreadable: bool,
     hooks: HashMap<HookEventName, Vec<RegisteredHook>>,
     /// Current run_id, set at the start of each agent run.
     run_id: Option<String>,
@@ -333,8 +338,25 @@ impl HookSystem {
     pub fn from_config(config: &HooksConfig) -> Self {
         let enabled = config.enabled;
 
-        // Read disabled hooks from states/hooks.json
-        let disabled = crate::state::load_disabled(crate::state::HOOKS_STATE);
+        // Read disabled hooks from states/hooks.json. When the disable state
+        // cannot be read the set of user-disabled hooks is unknown, so the
+        // system fails closed: no hook runs until the file is repaired or
+        // removed, instead of every disabled hook silently executing again.
+        // The flag is read once here; repairing the file does not revive
+        // this instance, so the warning must tell the user to restart.
+        let (disabled, disable_state_unreadable) =
+            match crate::state::load_disabled_checked(crate::state::HOOKS_STATE) {
+                Ok(disabled) => (disabled, false),
+                Err(error) => {
+                    eprintln!(
+                        "[cosh-core] Warning: hook {}; no hooks will run in this cosh-core \
+                         instance. Repair or remove the state file, then restart cosh-core: \
+                         the disable state is read only at startup",
+                        error.summary()
+                    );
+                    (HashSet::new(), true)
+                }
+            };
 
         // Filter out hooks without name (enforced for all sources).
         let filter_named = |defs: &[HookDefinition]| -> Vec<RegisteredHook> {
@@ -397,6 +419,7 @@ impl HookSystem {
             enabled,
             allow_extension_auto_enable: config.enabled_override != Some(false),
             disabled,
+            disable_state_unreadable,
             hooks,
             run_id: None,
         }
@@ -412,6 +435,7 @@ impl HookSystem {
             enabled: false,
             allow_extension_auto_enable: true,
             disabled: HashSet::new(),
+            disable_state_unreadable: false,
             hooks: HashMap::new(),
             run_id: None,
         }
@@ -489,6 +513,9 @@ impl HookSystem {
     }
 
     fn active_hooks(&self, event: HookEventName) -> Vec<&RegisteredHook> {
+        if self.disable_state_unreadable {
+            return Vec::new();
+        }
         self.hooks
             .get(&event)
             .map(|defs| {
@@ -1843,6 +1870,43 @@ mod tests {
             assert!(system.enabled, "{event:?}");
             assert_eq!(system.active_hooks(event).len(), 1);
         }
+    }
+
+    #[test]
+    fn unreadable_disable_state_fails_closed_for_every_event() {
+        let config: HooksConfig =
+            toml::from_str("[[PreToolUse]]\nname = 'guard-x'\ncommand = 'true'\n").unwrap();
+        let mut system = HookSystem::from_config(&config);
+        system.register_extension_hooks(&extension_pre_tool_hook("true"));
+        assert_eq!(system.active_hooks(HookEventName::PreToolUse).len(), 2);
+
+        // Which hooks the user disabled is unknown, so nothing may run even
+        // though the registry itself is enabled and holds definitions.
+        system.disable_state_unreadable = true;
+        for event in [
+            HookEventName::PreToolUse,
+            HookEventName::PostToolUse,
+            HookEventName::PostToolUseFailure,
+            HookEventName::UserPromptSubmit,
+            HookEventName::SessionStart,
+            HookEventName::Stop,
+            HookEventName::BeforeModel,
+            HookEventName::AfterModel,
+        ] {
+            assert!(system.enabled, "{event:?}");
+            assert!(system.active_hooks(event).is_empty(), "{event:?}");
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result = rt.block_on(system.fire_pre_tool_use(
+            "s1",
+            "/tmp",
+            "tool-1",
+            "shell",
+            &Value::Null,
+            None,
+        ));
+        assert_eq!(result.decision, HookDecision::Passthrough);
     }
 
     fn extension_pre_tool_hook(command: &str) -> crate::extension::ExtensionHooks {
