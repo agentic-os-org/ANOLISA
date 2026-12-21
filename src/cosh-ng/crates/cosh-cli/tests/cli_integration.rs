@@ -2831,6 +2831,36 @@ fn test_pkg_remove_rejects_shell_metachar() {
     assert_eq!(json["error"]["code"], "InvalidInput");
 }
 
+#[test]
+fn test_pkg_install_and_remove_reject_leading_dash_operands() {
+    for subcmd in ["install", "remove"] {
+        for bad in ["--help", "--assumeyes", "-badname"] {
+            let output = cosh_bin()
+                .args(["pkg", subcmd, "--dry-run", "--", bad])
+                .output()
+                .unwrap();
+
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "expected exit 1 for pkg {subcmd} --dry-run -- {bad}"
+            );
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+            assert_eq!(json["ok"], false, "pkg {subcmd} {bad}: {json}");
+            assert_eq!(
+                json["error"]["code"], "InvalidInput",
+                "pkg {subcmd} {bad}: {json}"
+            );
+            assert!(json["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Package name cannot start with '-'")));
+        }
+    }
+}
+
 // --- No subcommand ---
 
 /// When cosh-cli is invoked with no arguments, clap reports missing subcommand.
